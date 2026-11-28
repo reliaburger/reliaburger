@@ -1,0 +1,40 @@
+Lima host agent log lines for the colliding ports, 28 Nov 2026 (times GMT)
+
+Source: ~/.lima/reliaburger-test/ha.stderr.log on the Mac Studio, read at
+about 10:25 GMT on 28 Nov. Restarting the VM at 15:27 to add the
+portForwards rule truncated that file, so these lines are transcribed from
+that reading, not a copy of the file.
+
+## 29014 (n1's Raft port, version_form_rolls_the_nodes_platform_build_countersigned_by_relish)
+06:42:15 Forwarding TCP from 127.0.0.1:29014 to 127.0.0.1:29014
+06:43:08 Port forwarding closed proto:tcp host:127.0.0.1:29014 guest:127.0.0.1:29014
+06:59:13 Forwarding TCP from 127.0.0.1:29014 to 127.0.0.1:29014
+06:59:14 tcp proxy for guestAddr: 127.0.0.1:29014 closed   (x2: Mac peers' connections proxied into the guest)
+06:59:57 Port forwarding closed proto:tcp host:127.0.0.1:29014 guest:127.0.0.1:29014
+07:15:36 Forwarding TCP from 127.0.0.1:29014 to 127.0.0.1:29014
+07:16:18 Port forwarding closed proto:tcp host:127.0.0.1:29014 guest:127.0.0.1:29014
+
+## 28758 (the last node's API port, a_registry_outage_at_directive_time_does_not_pause_the_upgrade)
+06:22:55 Forwarding TCP from 127.0.0.1:28758 to 127.0.0.1:28758
+06:23:21 Port forwarding closed proto:tcp host:127.0.0.1:28758 guest:127.0.0.1:28758
+07:31:59 guest agent event: added_local_ports:{protocol:"tcp" ip:"127.0.0.1" port:28758}
+07:31:59 Forwarding TCP from 127.0.0.1:28758 to 127.0.0.1:28758
+07:31:59-07:32:00 tcp proxy for guestAddr: 127.0.0.1:28758 closed   (x3)
+07:32:42 Port forwarding closed proto:tcp host:127.0.0.1:28758 guest:127.0.0.1:28758
+
+## 27464 (registry-new-leader failure, test started 06:58:43, failed after 43.8 s)
+06:59:14 Forwarding TCP from 127.0.0.1:27464 to 127.0.0.1:27464
+06:59:48 Port forwarding closed proto:tcp host:127.0.0.1:27464 guest:127.0.0.1:27464
+06:59:48 Forwarding TCP from 127.0.0.1:27464 to 127.0.0.1:27464
+07:00:06 Port forwarding closed proto:tcp host:127.0.0.1:27464 guest:127.0.0.1:27464
+
+## 28236 (registry-new-leader failure, test started 07:01:42, failed after 44.0 s)
+07:01:49 Forwarding TCP from 127.0.0.1:28236 to 127.0.0.1:28236
+07:02:20 Port forwarding closed proto:tcp host:127.0.0.1:28236 guest:127.0.0.1:28236
+07:02:20 Forwarding TCP from 127.0.0.1:28236 to 127.0.0.1:28236
+07:02:36 Port forwarding closed proto:tcp host:127.0.0.1:28236 guest:127.0.0.1:28236
+
+## After the fix (15:28 GMT, guest listeners on 28123 and 12000, TCP and UDP)
+15:28:25 Not forwarding UDP 127.0.0.1:28123
+15:28:35 Not forwarding TCP 127.0.0.1:12000
+15:28:35 Not forwarding UDP 127.0.0.1:12000
