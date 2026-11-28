@@ -117,7 +117,7 @@ The work runs as a factory line (maintainer, 6 November 2026). The Mac Studio is
 - **TUI framework**: ratatui + crossterm
 - **Testing**: [cargo-nextest](https://nexte.st) (`make test`) plus `make test-doc` for doctests; proptest for property-based, insta for snapshots
 - **MSRV**: `rust-version` in `Cargo.toml`; release builds pin the compiler (see "Compiler baseline" in [docs/releasing.md](docs/releasing.md))
-- **Toolchain**: CI uses the latest stable Rust, so keep your local `stable` current and lint with `-D warnings`, or lints diverge
+- **Toolchain**: CI pins the compiler in the workflows (`toolchain: 1.98.0` in 22 jobs, 1.97.0 for the minimum-Rust job; see "Compiler baseline" in [docs/releasing.md](docs/releasing.md)). Lint with that version (`cargo +1.98.0 clippy --all-targets -- -D warnings`), or lints diverge
 - **Formatting**: rustfmt defaults, enforced in CI
 - **Linting**: clippy with default lints, warnings are errors
 - **Logging**: diagnostics go to stderr via `eprintln!`; there is no `tracing` or `log` crate
