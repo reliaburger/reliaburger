@@ -670,13 +670,13 @@ evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-check
 
 [[group.feature]]
 name = "Snapshots and scheduled backups"
-status = "beta"
+status = "ready"
 since = "0.1.0"
 summary = "Instant copy-on-write snapshots of managed volumes, on a schedule, uploaded off the node."
 restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots."
-issues = [287]
+issues = []
 docs = ["docs/manual/11_images-and-volumes.md#snapshots"]
-evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations). Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted. #287 stays open for the V02 loop reruns."
+evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations). Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
 
 [[group.feature]]
 name = "Moving volumes between nodes"
@@ -700,9 +700,9 @@ status = "ready"
 since = "0.1.0"
 summary = "An OCI registry built into the cluster: push once and nodes pull layers from each other."
 restrictions = "Deleting by digest isn't supported: an image leaves by losing its tags. One Bun per writable image store."
-issues = [2128]
+issues = []
 docs = ["docs/manual/11_images-and-volumes.md#where-images-come-from", "docs/design/registry-pickle.md"]
-evidence = "Gate: 7 images pushed and re-verified in the 0.2.7 V02 fast tier (Data). Manual 'Deleting a tag'; docs/README 'Scope and limits'. 0.3.0 ships with #2128: in its 8-hour final, one of 59 catalogue deploys from the cluster registry stalled for 5 minutes after a disk fault and recovered by itself, cause unverified. It didn't recur in 0.3.1's, 0.3.2's or 0.3.3's gates, but each ships with it: two possible causes are fixed in 0.3.1, 0.3.2 logs what a stalled helper is doing, and the cause isn't proven."
+evidence = "Gate: 7 images pushed and re-verified in the 0.2.7 V02 fast tier (Data). Manual 'Deleting a tag'; docs/README 'Scope and limits'. In 0.3.0's 8-hour final, one of 59 catalogue deploys from the cluster registry stalled for 5 minutes after a disk fault and recovered by itself (#2128). It didn't recur in 0.3.1's, 0.3.2's or 0.3.3's gates. Two possible causes are fixed in 0.3.1, 0.3.2 logs what a stalled exec helper is doing, and since 0.3.4 each round of the test's status reads has its own bound, so a stall names its step. The 0.3.0 cause stays unproven."
 
 [[group.feature]]
 name = "Building images in the cluster"
@@ -1092,11 +1092,11 @@ name = "Policies"
 status = "beta"
 since = "0.2.4"
 summary = "CEL rules kept in the council deny, warn about or audit an apply, or fill in fields an app leaves out, for `relish apply` and GitOps alike."
-restrictions = "Apps that arrive in a job manifest aren't fenced by policies yet, and policy audit of jobs is incomplete."
-issues = [1312, 1322]
+restrictions = "A policy committed while a job manifest deploys doesn't stop that manifest's apps, which were judged when it was applied. A policy GitOps writes leaves no audit record on the node, only the git and sync history."
+issues = [1312]
 docs = ["docs/manual/10_security.md#policies"]
-evidence = "Gate: three soak policies checked in force 118 times (0.2.7 V02 fast tier, Data); 0.2.4 exit test #1126. Beta for the open follow-ups #1312 and #1322 (no milestone)."
-needs_maintainer = "The gate exercises policies, so this is Ready but for #1312 and #1322. Are those serious enough to hold it at Beta?"
+evidence = "Gate: three soak policies checked in force 118 times (0.2.7 V02 fast tier, Data); 0.2.4 exit test #1126. Since 0.3.4 the audit judges a job by the image it declared, tag and digest, as it does an app (#1322). Beta for the open follow-up #1312 (Later)."
+needs_maintainer = "The gate exercises policies, so this is Ready but for #1312. Is that serious enough to hold it at Beta?"
 
 [[group.feature]]
 name = "Templates"
@@ -1114,9 +1114,9 @@ status = "beta"
 since = "0.2.4"
 summary = "A controller is an ordinary app with a namespace-scoped token that reads the API and event stream and claims the apps it manages with an `owner`."
 restrictions = "Before 1.0, any release may change the JSON shapes it reads and writes."
-issues = [1322]
+issues = []
 docs = ["docs/manual/15_writing-a-controller.md", "docs/manual/15_writing-a-controller.md#how-stable-is-this"]
-evidence = "Shapes pinned by snapshot tests (manual 15 'How stable is this?'); 0.2.4 exit test #1126. Since 0.3.3 a controller reads one app's spec back, redacted (`GET /v1/apps/{app}/{namespace}/spec`), and a scoped token sees its own events on a busy cluster; the rest of #1322 is in 0.3.4."
+evidence = "Shapes pinned by snapshot tests (manual 15 'How stable is this?'); 0.2.4 exit test #1126. Since 0.3.3 a controller reads one app's spec back, redacted (`GET /v1/apps/{app}/{namespace}/spec`), and a scoped token sees its own events on a busy cluster (#1322)."
 
 [[group.feature]]
 name = "Wasm extension modules"
