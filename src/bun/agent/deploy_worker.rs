@@ -76,7 +76,7 @@ pub(super) struct AbortedRollout<'a> {
 /// the caller still has the exit status to report.
 pub(super) async fn captured_stderr_tail(stem: &std::path::Path) -> Option<String> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let mut file = tokio::fs::File::open(stem.with_extension("stderr"))
+    let mut file = crate::off_runtime_drop::open(stem.with_extension("stderr"))
         .await
         .ok()?;
     let length = file.metadata().await.ok()?.len();

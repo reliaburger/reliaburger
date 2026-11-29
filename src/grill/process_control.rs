@@ -709,6 +709,7 @@ impl ProcessControl {
         tokio::time::timeout(OWNER_SOCKET_EXEC_TIMEOUT, async {
             let socket = deliver_exec_request(&path, &request).await?;
             let mut bytes = Vec::new();
+            // BLOCKING-OK: tokio's `read_until` on a socket, a future that `report_if_slow` awaits
             report_if_slow(
                 tokio::io::BufReader::new(socket)
                     .take(process_owner::exec::RESPONSE_LIMIT + 1)

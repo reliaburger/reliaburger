@@ -182,7 +182,7 @@ async fn capture_gone(readers: &[CaptureReader]) -> bool {
 async fn follows_a_newline(path: &Path, offset: u64) -> bool {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let previous = async {
-        let mut file = tokio::fs::File::open(path).await?;
+        let mut file = crate::off_runtime_drop::open(path).await?;
         file.seek(io::SeekFrom::Start(offset - 1)).await?;
         let mut byte = [0u8; 1];
         file.read_exact(&mut byte).await?;
@@ -200,7 +200,7 @@ async fn follows_a_newline(path: &Path, offset: u64) -> bool {
 /// of exactly [`CAPTURE_CHUNK_BYTES`] means more may be waiting.
 pub async fn read_capture_chunk(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let mut file = match tokio::fs::File::open(path).await {
+    let mut file = match crate::off_runtime_drop::open(path).await {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -422,7 +422,7 @@ impl TailSnapshot {
         let mut snapshot = Self::default();
         for suffix in ["stdout", "stderr"] {
             let path = stem.with_extension(suffix);
-            let Ok(mut file) = tokio::fs::File::open(&path).await else {
+            let Ok(mut file) = crate::off_runtime_drop::open(&path).await else {
                 continue;
             };
             let Ok(meta) = file.metadata().await else {

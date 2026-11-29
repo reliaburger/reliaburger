@@ -1088,6 +1088,64 @@ async fn status_answers_while_a_consumer_sync_journals_to_a_slow_disk() {
     );
 }
 
+/// A file handle whose close holds the thread that runs it for
+/// [`CLOSE_STALL`], the way the last close of an unlinked file waits for
+/// the ext4 journal on a busy disk (#2565).
+struct StalledClose;
+
+/// How long a [`StalledClose`] holds its thread: well past the turn budget.
+const CLOSE_STALL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+impl Drop for StalledClose {
+    fn drop(&mut self) {
+        std::thread::sleep(CLOSE_STALL);
+    }
+}
+
+/// The 0.3.4 jobs final (#2565): a `consumer_sync/activate` turn took
+/// 1,073 ms against its 500 ms deadline. The step's journal write was slow,
+/// so the turn waited on `timeout_at(turn_deadline)`, but the timer fired
+/// 570 ms late: no thread was driving tokio's timers. A tokio worker drives
+/// them only while it parks, and the one that last did was blocked in a
+/// file `close()` some other task made on it, behind a journal commit.
+///
+/// Here a sibling task wakes on a timer while a consumer step's journal
+/// write is stalled, on a two-worker runtime like Bun's, and drops a handle
+/// whose close takes 1.5 s. It drops it the way Bun's async code now must,
+/// through [`DropOffRuntime`](crate::off_runtime_drop::DropOffRuntime), so
+/// the close runs on the blocking pool and every turn still ends at its
+/// deadline. With a plain `drop(StalledClose)` in its place, the worst
+/// turn took 1.70 s in every one of six runs, the 0.3.4 shape exactly. That
+/// variant isn't kept as a test: it pins tokio's scheduling (which worker
+/// holds the timer driver), not ours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_stalled_on_another_task_does_not_hold_a_consumer_turn_past_its_deadline() {
+    let (agent, _root, catalog, ingress) = recovered_consumer().await;
+    let running = run_restarted(agent);
+    running.stalls.set(LoopStall::Persist, STALL);
+    running.measure_from_here();
+    let reply = sync_consumer(&running.tx, 1, catalog, ingress).await;
+    let sibling = tokio::spawn(async {
+        // Woken by the timer, so on the worker that was driving it.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(crate::off_runtime_drop::DropOffRuntime::new(StalledClose));
+    });
+    sibling.await.unwrap();
+    // Long enough for the inline close to have held the loop throughout.
+    tokio::time::sleep(CLOSE_STALL).await;
+    let worst = running.meter.worst_turn();
+    drop(reply);
+    stop(running).await;
+
+    let worst = worst.expect("no turn ran");
+    let bound = TURN_RUNTIME_BUDGET + DEADLINE_MARGIN;
+    assert!(
+        worst.took < bound,
+        "the worst loop turn took {worst} while another task's close stalled; a turn \
+         that gives up at its deadline ends within {bound:?}"
+    );
+}
+
 /// Counting the writes makes the split independent of the disk: whatever a
 /// write costs, no consumer step pays for two. A recovery's first answer
 /// journals five (withdrawing, withdrawn, receipts proven, publishing,

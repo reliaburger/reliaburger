@@ -1120,7 +1120,7 @@ async fn blob_get(state: &PickleState, _name: &str, digest_str: &str) -> Respons
     let Ok(digest) = Digest::new(digest_str) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Ok(file) = tokio::fs::File::open(state.store.blob_path(&digest)).await else {
+    let Ok(file) = crate::off_runtime_drop::open(state.store.blob_path(&digest)).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let length = match file.metadata().await {

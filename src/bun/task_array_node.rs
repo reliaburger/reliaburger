@@ -38,6 +38,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::off_runtime_drop::DropOffRuntime;
+
 use super::task_executor::{
     Attempt, CapturedOutput, ChunkWork, FakeRunner, PoolConfig, ProcessRunner, TaskFinal,
     TaskInvocation, TaskPool, TaskRecord, TaskRunner,
@@ -501,7 +503,7 @@ struct ArrayRun {
     ledger: LedgerHandle,
     /// The ledger's group-commit writer. It returns once every handle,
     /// this run's and its chunks', is dropped, after its last fsync.
-    writer: tokio::task::JoinHandle<Result<Ledger, LedgerError>>,
+    writer: task_ledger::WriterTask,
     cancel: CancellationToken,
     /// Chunks started, by chunk id: the attempt and its cancel token.
     chunks: HashMap<u32, (u64, CancellationToken)>,
@@ -618,7 +620,7 @@ const COMPACTION_RETRY: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct Compaction {
     /// Ledger writers still closing, by run.
-    closing: HashMap<u64, tokio::task::JoinHandle<Result<Ledger, LedgerError>>>,
+    closing: HashMap<u64, task_ledger::WriterTask>,
     /// When compacting a run last failed.
     failed: HashMap<u64, tokio::time::Instant>,
 }
@@ -1252,10 +1254,13 @@ impl TaskArrayNode {
                 Ok::<_, TaskArrayNodeError>((Ledger::open(&path)?, resumed, grants))
             })
             .await??;
-        self.indexes
+        let replaced = self
+            .indexes
             .lock()
             .await
             .insert(assignment.batch_id, ledger.index());
+        // An index holds its file open (#2565).
+        drop(replaced.map(DropOffRuntime::new));
         let (handle, writer) = task_ledger::spawn_writer(ledger, self.config.group_commit);
         let config = PoolConfig {
             concurrency: self.concurrency(&assignment.spec),
@@ -1564,7 +1569,15 @@ impl TaskArrayNode {
 
     /// Delete the directories of arrays the cluster no longer lists.
     async fn delete_unknown(&self, claim: &SyncClaim, known: &[u64]) {
-        self.indexes.lock().await.retain(|id, _| known.contains(id));
+        // The forgotten indexes hold their files open, and the removal below
+        // unlinks them, so they close on the blocking pool (#2565).
+        let forgotten: Vec<_> = self
+            .indexes
+            .lock()
+            .await
+            .extract_if(|id, _| !known.contains(id))
+            .collect();
+        drop(DropOffRuntime::new(forgotten));
         let root = self.config.root.clone();
         let known = known.to_vec();
         let result = claim
@@ -1662,10 +1675,15 @@ impl TaskArrayNode {
             }
         };
         let mut indexes = self.indexes.lock().await;
+        // Compaction has just unlinked each run's live index, so the last
+        // close of one is the kernel freeing its inode, which waits on the
+        // filesystem journal: it goes to the blocking pool, never a worker
+        // (#2565).
+        let mut replaced = Vec::new();
         for (batch_id, result) in results {
             match result {
                 Ok(Some(index)) => {
-                    indexes.insert(batch_id, index);
+                    replaced.extend(indexes.insert(batch_id, index));
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -1678,6 +1696,7 @@ impl TaskArrayNode {
                 }
             }
         }
+        drop(DropOffRuntime::new(replaced));
     }
 
     /// The durable outcome of every task this node ran for the array, in

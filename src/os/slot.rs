@@ -481,7 +481,7 @@ impl OsSlot {
     async fn check_architecture(&self, uki: &Path) -> Result<(), String> {
         use tokio::io::AsyncReadExt;
         let mut head = Vec::new();
-        tokio::fs::File::open(uki)
+        crate::off_runtime_drop::open(uki)
             .await
             .map_err(|e| format!("{}: {e}", uki.display()))?
             .take(PE_HEAD_BYTES)
@@ -647,7 +647,7 @@ async fn download(
     if !response.status().is_success() {
         return Err(format!("{url}: {}", response.status()));
     }
-    let mut file = tokio::fs::File::create(path)
+    let mut file = crate::off_runtime_drop::create(path)
         .await
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
