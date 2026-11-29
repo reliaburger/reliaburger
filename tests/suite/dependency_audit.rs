@@ -297,3 +297,52 @@ fn only_dependencies_lock_the_unmaintained_time_crates_and_audit_excuses_only_th
         );
     }
 }
+
+/// RUSTSEC-2026-0620: curve25519-dalek before 5.1.0 can compute a wrong scalar
+/// multiplication on its AVX-512 backend. In 4.1.3 that backend exists only
+/// when the crate is built with a nightly compiler (its build script emits
+/// `cfg(nightly)` only then), and our release builds use stable. Only
+/// x25519-dalek, through age, locks it, and x25519's x-only multiplication
+/// is unaffected anyway. Reliaburger must not depend on curve25519-dalek
+/// itself, nothing may force its backend or an AVX-512 target CPU, and the
+/// exception must go once no curve25519-dalek before 5.1.0 is locked.
+#[test]
+fn only_x25519_locks_curve25519_dalek_4_and_audit_excuses_it_only_while_locked() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
+    let packages: Vec<&str> = lock.split("[[package]]").collect();
+    let vulnerable_locked = packages.iter().any(|package| {
+        package.contains("\nname = \"curve25519-dalek\"\n")
+            && (package.contains("\nversion = \"4.") || package.contains("\nversion = \"5.0."))
+    });
+    for package in &packages {
+        let depends = package.contains("\n \"curve25519-dalek\",\n")
+            || package.contains("\n \"curve25519-dalek ");
+        if depends {
+            assert!(
+                package.contains("\nname = \"x25519-dalek\"\n"),
+                "a crate other than x25519-dalek depends on curve25519-dalek:{package}"
+            );
+        }
+    }
+    let ignored = audit.contains("\"RUSTSEC-2026-0620\"");
+    assert!(
+        vulnerable_locked || !ignored,
+        ".cargo/audit.toml ignores RUSTSEC-2026-0620 but Cargo.lock no longer locks curve25519-dalek before 5.1.0"
+    );
+    let config = std::fs::read_to_string(root.join(".cargo/config.toml")).unwrap_or_default();
+    for forced in ["curve25519_dalek_backend", "target-cpu", "avx512"] {
+        assert!(
+            !config.contains(forced),
+            ".cargo/config.toml sets {forced}, which could select curve25519-dalek's AVX-512 backend"
+        );
+    }
+    for file in ["rust-toolchain", "rust-toolchain.toml"] {
+        let toolchain = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+        assert!(
+            !toolchain.contains("nightly"),
+            "{file} picks nightly, which compiles curve25519-dalek 4's AVX-512 backend"
+        );
+    }
+}
