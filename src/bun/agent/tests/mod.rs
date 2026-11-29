@@ -2506,6 +2506,7 @@ fn worker_with_hand_driven_ops(
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         budget: agent.execution_budget(),
+        perimeter: agent.published_ports.clone(),
     };
     (worker, ops_rx)
 }
@@ -2736,6 +2737,7 @@ async fn a_batch_of_retirements_waits_out_the_patience_once() {
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         budget: agent.execution_budget(),
+        perimeter: agent.published_ports.clone(),
     };
     let ids: Vec<InstanceId> = (0..6)
         .map(|n| InstanceId(format!("default__web-{n}")))
@@ -2796,6 +2798,7 @@ async fn a_failed_retirement_in_a_batch_leaves_the_others_retired() {
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         budget: agent.execution_budget(),
+        perimeter: agent.published_ports.clone(),
     };
     let retire = worker.retire_old_instances(&ids, std::time::Duration::ZERO);
     tokio::pin!(retire);
@@ -4883,6 +4886,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             egress: self.egress_resolver(),
             secrets: self.secret_providers.clone(),
             budget: self.execution_budget(),
+            perimeter: self.published_ports.clone(),
         };
         let events = events.clone();
         let mut task = tokio::spawn(async move { worker.run_deploy(config, events).await });

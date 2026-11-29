@@ -823,10 +823,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.service_map_tx.send_replace(merged);
     }
 
-    /// Reconcile the perimeter firewall if cluster membership changed. The
-    /// `nft` subprocess runs off the loop; until it reports back, the tick
-    /// leaves the firewall alone.
-    pub(super) fn reconcile_firewall(&mut self) {
+    /// Reconcile the perimeter firewall if cluster membership or the
+    /// published host ports changed. The `nft` subprocess runs off the loop;
+    /// until it reports back, the tick leaves the firewall alone.
+    ///
+    /// A released port leaves the `published` set here, at the next tick. A
+    /// newly allocated one is added by its launch before the runtime creates
+    /// it (`PublishedPorts::cover`), and the next tick's rebuild keeps it.
+    pub(super) async fn reconcile_firewall(&mut self) {
         if !self.perimeter_config.enabled || self.firewall_applying.is_some() {
             return;
         }
@@ -844,59 +848,26 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .as_ref()
                 .map(|addresses| addresses.borrow().clone())
                 .unwrap_or_default(),
+            // LOOP-INLINE: in-memory lock, no I/O
+            published: self.published_ports.wanted().await,
         };
-        if self.last_firewall_inputs.as_ref() == Some(&inputs) {
+        if self.last_firewall_inputs.as_ref() == Some(&inputs)
+            && !self.published_ports.needs_rebuild()
+        {
             return;
         }
 
-        let ruleset = match crate::firewall::rules::generate_ruleset(
-            &inputs.config(&self.perimeter_config),
-            &inputs.nodes,
-        ) {
-            Ok(ruleset) => ruleset,
-            Err(e) => {
-                // A malformed operator CIDR never reaches nft (NET8); the
-                // previous ruleset stays in force.
-                crate::diag!("warning: firewall ruleset generation failed: {e}");
-                return;
-            }
-        };
-
-        if self.last_firewall_inputs.is_none() {
-            self.warn_about_foreign_listeners();
+        // A malformed operator CIDR never reaches nft (NET8); the previous
+        // ruleset stays in force. The apply renders again with the ports
+        // the allocator holds by then.
+        let config = inputs.config(&self.perimeter_config);
+        if let Err(e) =
+            crate::firewall::rules::generate_ruleset(&config, &inputs.nodes, &inputs.published)
+        {
+            crate::diag!("warning: firewall ruleset generation failed: {e}");
+            return;
         }
-        self.spawn_perimeter_apply(ruleset, inputs);
-    }
-
-    /// Name each service that listens inside the host-port range without
-    /// being Bun's own or one of its workloads'. The perimeter closes the
-    /// whole range to non-members, so outsiders lose it (#2479).
-    fn warn_about_foreign_listeners(&self) {
-        let range = self.perimeter_config.host_port_range;
-        let mut own: std::collections::BTreeSet<u16> = self
-            .perimeter_config
-            .service_ports
-            .iter()
-            .copied()
-            .collect();
-        own.extend(&self.perimeter_config.cluster_ports);
-        own.insert(self.perimeter_config.management_port);
-        own.extend(
-            self.supervisor
-                .list_instances()
-                .iter()
-                .filter_map(|instance| instance.host_port),
-        );
-        for port in crate::firewall::rules::foreign_listeners_on_this_node(range, &own) {
-            crate::diag!(
-                "warning: something that isn't Bun listens on TCP port {port}, inside \
-                 [network] port_range ({}-{}); the perimeter firewall closes that range \
-                 to everything outside the cluster, so outsiders can't reach it. Move \
-                 port_range or the service",
-                range.0,
-                range.1
-            );
-        }
+        self.spawn_perimeter_apply(config, inputs);
     }
 
     /// Withdraw local routing and poll request release without blocking the agent loop.

@@ -11,7 +11,7 @@
     "gate": "oci-interruptions",
     "group": "owned_network",
     "runtime": "linux-network-namespaces",
-    "source_sha256": "b5b276c7965d86b75f0d34fdabe062394fc233ae88d33d2157b454296528e3cc",
+    "source_sha256": "14861cbaf8394b0d64a5f2e6335636433fb72e33c98f0361228cee673c5b4819",
     "case_id": "legacy-oci-owned_network-owned_network_setup_and_forwarding_retire_through_the_generation"
   },
   {
@@ -26,7 +26,7 @@
     "gate": "oci-interruptions",
     "group": "owned_network",
     "runtime": "linux-network-namespaces",
-    "source_sha256": "b5b276c7965d86b75f0d34fdabe062394fc233ae88d33d2157b454296528e3cc",
+    "source_sha256": "14861cbaf8394b0d64a5f2e6335636433fb72e33c98f0361228cee673c5b4819",
     "case_id": "legacy-oci-owned_network-killed_network_caller_cannot_publish_a_veth_after_recovered_retirement"
   },
   {
@@ -41,7 +41,7 @@
     "gate": "oci-interruptions",
     "group": "owned_network",
     "runtime": "linux-network-namespaces",
-    "source_sha256": "b5b276c7965d86b75f0d34fdabe062394fc233ae88d33d2157b454296528e3cc",
+    "source_sha256": "14861cbaf8394b0d64a5f2e6335636433fb72e33c98f0361228cee673c5b4819",
     "case_id": "legacy-oci-owned_network-same_node_containers_have_independent_host_and_peer_routes"
   },
   {
@@ -56,7 +56,7 @@
     "gate": "oci-interruptions",
     "group": "owned_network",
     "runtime": "linux-network-namespaces",
-    "source_sha256": "b5b276c7965d86b75f0d34fdabe062394fc233ae88d33d2157b454296528e3cc",
+    "source_sha256": "14861cbaf8394b0d64a5f2e6335636433fb72e33c98f0361228cee673c5b4819",
     "case_id": "legacy-oci-owned_network-operator_cidr_reaches_the_api_port_but_not_cluster_ports"
   },
   {
@@ -71,7 +71,7 @@
     "gate": "oci-interruptions",
     "group": "owned_network",
     "runtime": "linux-network-namespaces",
-    "source_sha256": "b5b276c7965d86b75f0d34fdabe062394fc233ae88d33d2157b454296528e3cc",
+    "source_sha256": "14861cbaf8394b0d64a5f2e6335636433fb72e33c98f0361228cee673c5b4819",
     "case_id": "legacy-oci-owned_network-published_ports_answer_members_only_and_rewrite_only_local_destinations"
   },
   {
@@ -86,7 +86,7 @@
     "gate": "oci-interruptions",
     "group": "owned_network",
     "runtime": "linux-network-namespaces",
-    "source_sha256": "b5b276c7965d86b75f0d34fdabe062394fc233ae88d33d2157b454296528e3cc",
+    "source_sha256": "14861cbaf8394b0d64a5f2e6335636433fb72e33c98f0361228cee673c5b4819",
     "case_id": "legacy-oci-owned_network-a_sweep_leaves_a_young_unclaimed_test_namespace_alone"
   },
   {
@@ -101,7 +101,7 @@
     "gate": "oci-interruptions",
     "group": "owned_network",
     "runtime": "linux-network-namespaces",
-    "source_sha256": "b5b276c7965d86b75f0d34fdabe062394fc233ae88d33d2157b454296528e3cc",
+    "source_sha256": "14861cbaf8394b0d64a5f2e6335636433fb72e33c98f0361228cee673c5b4819",
     "case_id": "legacy-oci-owned_network-a_sweep_leaves_a_claimed_namespace_alone_and_its_guard_deletes_it"
   },
   {
@@ -116,8 +116,23 @@
     "gate": "oci-interruptions",
     "group": "owned_network",
     "runtime": "linux-network-namespaces",
-    "source_sha256": "b5b276c7965d86b75f0d34fdabe062394fc233ae88d33d2157b454296528e3cc",
+    "source_sha256": "14861cbaf8394b0d64a5f2e6335636433fb72e33c98f0361228cee673c5b4819",
     "case_id": "legacy-oci-owned_network-a_sweep_releases_the_namespace_of_a_test_that_died"
+  },
+  {
+    "source": "tests/owned_network.rs",
+    "function": "an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones",
+    "binary": "reliaburger::owned_network",
+    "test": "an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones",
+    "declared_owner": [
+      "make",
+      "test-linux"
+    ],
+    "gate": "oci-interruptions",
+    "group": "owned_network",
+    "runtime": "linux-network-namespaces",
+    "source_sha256": "14861cbaf8394b0d64a5f2e6335636433fb72e33c98f0361228cee673c5b4819",
+    "case_id": "legacy-oci-owned_network-an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones"
   },
   {
     "source": "tests/owned_runc.rs",

@@ -91,16 +91,33 @@ The Bun API also has to listen on a routable address (`bun --listen
   (`192.168.0.17/24`; the error names `192.168.0.0/24`).
 - It's read at startup; there's no live reload.
 
-Container host ports (`[network] port_range`, 10000-32767 by default) answer
-only cluster members and the node itself. That holds for ports published to
-containers too, which the node's own containers can also reach. Clients
-outside the cluster reach apps through Wrapper's ingress ports instead.
+The host ports Bun publishes for workloads (drawn from `[network]
+port_range`, 10000-32767 by default) answer only cluster members and the node
+itself. That holds for ports published to containers too, which the node's
+own containers can also reach. Clients outside the cluster reach apps through
+Wrapper's ingress ports instead.
 
-The perimeter closes the whole range, including ports Bun never allocated.
-If another service on the node listens inside it (a monitoring agent on
-10050, memcached on 11211), clients outside the cluster can't reach it while
-Bun runs. Bun names each such listener in a warning when it starts. Move
-`[network] port_range` away from it, or move the service.
+The perimeter closes only the ports Bun has published, not the whole range.
+Bun adds a port to the perimeter before its workload starts and takes it out
+once the workload has gone, so a published port is never open to outsiders.
+If it can't add the port (`nft` fails, or the perimeter isn't loaded within 30
+seconds of Bun starting), that launch fails rather than start the workload
+unprotected: a deploy reports it, and a restart retries with its usual
+backoff.
+Another service on the node that listens inside the range (a monitoring agent
+on 10050, memcached on 11211) keeps answering everyone, and Bun never hands
+out a port something already listens on. A host app (`exec` or `script`)
+listens on its own `port`: inside the range, the perimeter closes it like any
+other published port; outside it (8080, say), the perimeter leaves it alone,
+and clients outside the cluster can reach it there. To see the ports closed
+right now:
+
+```sh
+sudo nft list set ip reliaburger_fw published
+```
+
+After a crash, the restarted Bun rebuilds that list from the workloads it
+adopted before it publishes any new port.
 
 A graceful stop (`systemctl stop`) that stops every workload also removes the
 perimeter's nftables tables. After a crash, or a stop that left something
@@ -112,7 +129,7 @@ sudo nft delete table ip reliaburger_fw
 sudo nft delete table ip6 reliaburger_fw
 ```
 
-Bun never publishes a workload on one of its own ports, and its own ports keep
+Bun never publishes a workload on one of its own ports, so its own ports keep
 their usual policy inside the range. Put the API port there
 (`--listen 0.0.0.0:29117`, say) and `operator_cidrs` still reach it; put
 ingress there (`http_port = 28080`) and it answers everyone, as it would on 80.
