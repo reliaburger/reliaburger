@@ -935,6 +935,23 @@ Both PATCH and PUT reject expired sessions and repository mismatches. These
 limits bound active request processing, not total temporary disk usage; storage
 quotas and the expiry sweep still matter.
 
+One thing the chunk handler didn't look at for a long time was where a chunk
+said it belonged. The OCI spec lets a client label each `PATCH` with
+`Content-Range: <start>-<end>`, and says a chunk that arrives out of order must
+get 416 (Range Not Satisfiable). Pickle ignored the header and appended
+whatever came. Now picture a client whose 202 got lost on the way back: it
+resends the same chunk, Pickle appends it a second time, and the push carries
+on happily until the final `PUT`, where the digest doesn't match and the whole
+layer has to start again. `check_content_range` now runs before a single byte
+is written. It compares the chunk's start with the size of the upload file,
+and on a mismatch answers 416 with a `Range: 0-<held - 1>` header, so the
+client knows where to resume. The session survives the refusal. A `PATCH`
+without the header is a streamed upload, and still appends. The parser accepts
+the OCI spelling (`0-4`) and RFC 9110's (`bytes 0-4/*`), and returns
+`Option<(u64, u64)>`: `?` works on an `Option` too, returning `None` from the
+function at the first part that doesn't parse, just as it returns the error
+from a function that gives back a `Result` (#2539).
+
 The regression test sends half a body, waits until those bytes reach the upload
 file, and only then sends the rest. An implementation that buffers until EOF
 cannot pass it. Other tests leave an unauthorised body unfinished, saturate the

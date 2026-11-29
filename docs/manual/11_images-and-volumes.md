@@ -416,6 +416,12 @@ in one request, and we haven't found a setting in any of them that splits it.
 `relish build` uploads each blob in one request too. So keep every layer under
 512 MiB: split a large `COPY` or `RUN` into several steps.
 
+A client that does send chunks names each one's place in the layer with a
+`Content-Range` header. A chunk that doesn't start where the upload ends, such
+as one resent after its answer was lost, gets 416 and changes nothing. The
+answer's `Range` header says how many bytes the registry holds, so the client
+can carry on from there.
+
 At most four write requests run at once on a node. Clients push layers in
 parallel, so a fifth waits for a free slot, for up to 6 minutes, longer than
 an upload may take, and only then gets 429. Copies between nodes have slots of

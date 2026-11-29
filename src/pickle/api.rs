@@ -1276,6 +1276,9 @@ async fn blob_upload_patch(
     }
     let _writer = writer;
     let _repository_writer = access;
+    if let Err(response) = check_content_range(state, name, upload_id, headers_in).await {
+        return response;
+    }
     match stream_upload(state, upload_id, body).await {
         Ok(total) => {
             // The OCI distribution spec requires a Location on every
@@ -1296,6 +1299,79 @@ async fn blob_upload_patch(
         }
         Err(response) => response,
     }
+}
+
+/// The inclusive byte range a chunk's `Content-Range` claims, read from
+/// `<start>-<end>` (the OCI spelling) or `bytes <start>-<end>/<total or *>`
+/// (RFC 9110's). `None` when the value is neither, or ends before it starts.
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let value = value.strip_prefix("bytes ").unwrap_or(value);
+    let range = value.split_once('/').map_or(value, |(range, _)| range);
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    (start <= end).then_some((start, end))
+}
+
+/// Check a chunk's `Content-Range` before any of its bytes are appended
+/// (#2539). A chunk without one is a streamed upload and passes. A chunk
+/// that doesn't start where the upload ends gets 416, as the OCI
+/// distribution spec says, with the `Range` the registry holds so the client
+/// can resume; the session and its bytes stay.
+#[allow(clippy::result_large_err)]
+async fn check_content_range(
+    state: &PickleState,
+    name: &str,
+    upload_id: &str,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    let Some(value) = headers.get(axum::http::header::CONTENT_RANGE) else {
+        return Ok(());
+    };
+    let invalid = |message: String| {
+        oci_error(
+            StatusCode::BAD_REQUEST,
+            "BLOB_UPLOAD_INVALID",
+            format!("Content-Range {message}"),
+        )
+    };
+    let Some((start, end)) = value.to_str().ok().and_then(parse_content_range) else {
+        return Err(invalid("must be <start>-<end>".to_string()));
+    };
+    let claimed = end - start + 1;
+    let length = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.parse::<u64>().ok());
+    if let Some(length) = length.filter(|length| *length != claimed) {
+        return Err(invalid(format!(
+            "covers {claimed} bytes but Content-Length is {length}"
+        )));
+    }
+    let held = match state.store.upload_size(upload_id).await {
+        Ok(held) => held,
+        Err(error) => return Err(registry_write_error(error)),
+    };
+    if start == held {
+        return Ok(());
+    }
+    let location = format!("/v2/{name}/blobs/uploads/{upload_id}");
+    let range = format!("0-{}", held.saturating_sub(1));
+    let headers = match registry_headers(&[
+        ("location", &location),
+        ("docker-upload-uuid", upload_id),
+        ("range", &range),
+    ]) {
+        Ok(headers) => headers,
+        Err(status) => return Err(status.into_response()),
+    };
+    let mut response = oci_error(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "BLOB_UPLOAD_INVALID",
+        format!("chunk starts at byte {start}, but the upload holds {held} bytes"),
+    );
+    response.headers_mut().extend(headers);
+    Err(response)
 }
 
 /// The calling request owns the writer; retain a fenced session on cleanup error.
@@ -5368,6 +5444,122 @@ mod tests {
         assert!(resp.headers().contains_key("location"));
 
         digest
+    }
+
+    /// Helper: start an upload session and return its location.
+    async fn open_upload_session(app: &Router, name: &str) -> String {
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/v2/{name}/blobs/uploads/"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        resp.headers()["location"].to_str().unwrap().to_string()
+    }
+
+    /// Helper: send one chunk with a `Content-Range` header.
+    async fn patch_chunk(
+        app: &Router,
+        location: &str,
+        content_range: &str,
+        chunk: &[u8],
+    ) -> Response {
+        app.clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PATCH")
+                    .uri(location)
+                    .header("content-range", content_range)
+                    .header("content-length", chunk.len())
+                    .body(Body::from(chunk.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// #2539: chunks that say where they start, in order, make one blob.
+    #[tokio::test]
+    async fn in_order_content_range_chunks_complete_the_upload() {
+        let (state, _dir) = test_state();
+        let app = test_router(state);
+        let location = open_upload_session(&app, "chunked").await;
+        let first = patch_chunk(&app, &location, "0-4", b"hello").await;
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        assert_eq!(first.headers()["range"], "0-4");
+        let second = patch_chunk(&app, &location, "5-10", b" world").await;
+        assert_eq!(second.status(), StatusCode::ACCEPTED);
+        assert_eq!(second.headers()["range"], "0-10");
+
+        let digest = compute_sha256(b"hello world");
+        let done = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("{location}?digest={}", digest.as_str()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status(), StatusCode::CREATED);
+    }
+
+    /// #2539: a chunk that doesn't start where the upload ends is refused
+    /// with 416, as the OCI distribution spec says, and the upload keeps its
+    /// bytes. The 416 says how much the registry has, so the client can
+    /// resume. A retried chunk whose first answer was lost is the common
+    /// case: before, its bytes were appended twice and the push failed only
+    /// at the final digest check.
+    #[tokio::test]
+    async fn an_out_of_order_patch_chunk_is_refused_with_416() {
+        let (state, _dir) = test_state();
+        let app = test_router(state);
+        let location = open_upload_session(&app, "chunked").await;
+        let first = patch_chunk(&app, &location, "0-4", b"hello").await;
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+        // The same chunk again (its 202 was lost), and one that skips ahead.
+        for (range, chunk) in [("0-4", &b"hello"[..]), ("7-12", &b" world"[..])] {
+            let refused = patch_chunk(&app, &location, range, chunk).await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "chunk {range}"
+            );
+            assert_eq!(refused.headers()["range"], "0-4");
+            assert!(refused.headers().contains_key("location"));
+        }
+
+        // The session survived: the right next chunk is accepted.
+        let next = patch_chunk(&app, &location, "5-10", b" world").await;
+        assert_eq!(next.status(), StatusCode::ACCEPTED);
+        assert_eq!(next.headers()["range"], "0-10");
+    }
+
+    /// #2539: a `Content-Range` that isn't `<start>-<end>`, or whose length
+    /// disagrees with the body's `Content-Length`, is a bad request.
+    #[tokio::test]
+    async fn a_malformed_content_range_is_refused() {
+        let (state, _dir) = test_state();
+        let app = test_router(state);
+        let location = open_upload_session(&app, "chunked").await;
+        for range in ["", "five-ten", "4-0", "0-", "-4"] {
+            let refused = patch_chunk(&app, &location, range, b"hello").await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "range {range:?}");
+        }
+        let short = patch_chunk(&app, &location, "0-9", b"hello").await;
+        assert_eq!(short.status(), StatusCode::BAD_REQUEST);
+        // `bytes 0-4/*` is the RFC 9110 spelling some clients send.
+        let rfc = patch_chunk(&app, &location, "bytes 0-4/*", b"hello").await;
+        assert_eq!(rfc.status(), StatusCode::ACCEPTED);
     }
 
     #[tokio::test]
