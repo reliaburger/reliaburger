@@ -1194,6 +1194,7 @@ mod tests {
         let spec = crate::grill::oci::OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -1269,6 +1270,7 @@ mod tests {
         let spec = crate::grill::oci::OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -1347,6 +1349,7 @@ mod tests {
         let spec = crate::grill::oci::OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -1454,6 +1457,7 @@ mod tests {
         let spec = crate::grill::oci::OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -1766,6 +1770,7 @@ mod tests {
             |value: &str, initial_delay: u64, final_delay: u64| crate::grill::oci::OciSpec {
                 managed_volumes: Vec::new(),
                 host_path_sources: Vec::new(),
+                mount_bind_backs: Vec::new(),
                 reusable_executor: false,
                 host_process: false,
                 initialiser: false,
@@ -1945,6 +1950,7 @@ mod tests {
         let spec = crate::grill::oci::OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -2018,6 +2024,7 @@ mod tests {
         let spec = crate::grill::oci::OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -2227,6 +2234,7 @@ mod tests {
         let spec = crate::grill::oci::OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,

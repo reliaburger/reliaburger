@@ -27,6 +27,7 @@ fn spec(script: &str) -> OciSpec {
     OciSpec {
         managed_volumes: Vec::new(),
         host_path_sources: Vec::new(),
+        mount_bind_backs: Vec::new(),
         reusable_executor: false,
         host_process: true,
         initialiser: false,
