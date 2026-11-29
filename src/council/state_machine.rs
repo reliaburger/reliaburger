@@ -947,6 +947,14 @@ impl StateMachineInner {
                     return Some(CouncilResponse::Refused { reason });
                 }
             }
+            RaftRequest::PruneTag(prune) => {
+                // Recheck at apply time: a push, deploy or upgrade may have
+                // landed between the leader's plan and this entry.
+                let pins = self.state.tag_pins();
+                if let Err(reason) = self.state.manifest_catalog.apply_prune_tag(prune, &pins) {
+                    return Some(CouncilResponse::Refused { reason });
+                }
+            }
             RaftRequest::AutoscaleOverride {
                 app_id,
                 replicas,
@@ -7408,6 +7416,77 @@ mod tests {
         );
     }
 
+    /// #2539: tag retention untags through Raft, and apply rechecks what
+    /// pins the tag. An app that names it, or an active upgrade whose
+    /// binary its image references, keeps it; with both gone, it goes.
+    #[test]
+    fn prune_tag_refuses_a_tag_an_app_or_an_upgrade_pins() {
+        use crate::pickle::types::TagPins;
+        let mut inner = StateMachineInner::default();
+        let old = test_manifest_commit();
+        let digest = old.manifest.digest.clone();
+        inner.apply_request(&RaftRequest::ManifestCommit(old.clone()));
+        let mut newer = old;
+        newer.manifest.digest = test_digest("m2");
+        newer.manifest.pushed_at =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60);
+        newer.tag = "v2".into();
+        inner.apply_request(&RaftRequest::ManifestCommit(newer));
+        let plan = inner.state.manifest_catalog.tags_beyond_keep(
+            std::num::NonZeroU32::MIN,
+            120_000,
+            &TagPins::default(),
+        );
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].tag, "latest");
+        let prune = || RaftRequest::PruneTag(plan[0].clone());
+
+        inner.state.apps.insert(
+            AppId::new("web", "prod"),
+            AppSpec {
+                image: Some("myapp".into()),
+                ..default_spec()
+            },
+        );
+        let response = inner.apply_request(&prune());
+        assert!(
+            matches!(response, Some(CouncilResponse::Refused { .. })),
+            "{response:?}"
+        );
+        inner.state.apps.clear();
+
+        let mut upgrade = upgrade_state("up-1");
+        upgrade.binaries = vec![crate::upgrade::types::PlatformBinary {
+            platform: "linux-x86_64".into(),
+            sha256: test_digest("cfg").hex().into(),
+            embedded_signature: String::new(),
+            external_signature: None,
+        }];
+        inner.state.active_upgrade = Some(upgrade);
+        let response = inner.apply_request(&prune());
+        assert!(
+            matches!(response, Some(CouncilResponse::Refused { .. })),
+            "{response:?}"
+        );
+        inner.state.active_upgrade = None;
+
+        assert_eq!(inner.apply_request(&prune()), None);
+        assert!(
+            inner
+                .state
+                .manifest_catalog
+                .get_manifest_by_tag("myapp", "latest")
+                .is_none()
+        );
+        assert_eq!(
+            inner
+                .state
+                .manifest_catalog
+                .untagged_since("myapp", &digest),
+            Some(120_000)
+        );
+    }
+
     /// #697: an app in desired state that pins the digest keeps the
     /// manifest, however long it has been untagged.
     #[test]
@@ -13710,7 +13789,7 @@ mod tests {
     #[test]
     fn a_placement_pass_does_not_copy_state_it_does_not_touch() {
         let mut inner = state_with_a_manifest();
-        let before = inner.state.manifest_catalog.manifests.as_ptr();
+        let before = std::ptr::from_ref(&*inner.state.manifest_catalog);
         assert!(
             inner
                 .apply_request(&RaftRequest::SchedulingDecisions {
@@ -13727,7 +13806,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(inner.state.scheduling.len(), 1);
-        assert_eq!(inner.state.manifest_catalog.manifests.as_ptr(), before);
+        assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
     }
 
     /// #2435: the other three staged entries, a deployment's begin and
@@ -13737,7 +13816,7 @@ mod tests {
     fn deployments_and_proposals_do_not_copy_state_they_do_not_touch() {
         use crate::meat::task_array_store::TaskArrayWrite;
         let mut inner = state_with_a_manifest();
-        let before = inner.state.manifest_catalog.manifests.as_ptr();
+        let before = std::ptr::from_ref(&*inner.state.manifest_catalog);
         let op = "0123456789abcdef0123456789abcdef".to_string();
         let config = crate::config::Config::parse(
             "[app.web]\nimage='web:v1'\n[job.once]\nruntime='process'\nexec='/bin/true'",
@@ -13755,7 +13834,7 @@ mod tests {
             !matches!(begin, Some(CouncilResponse::Refused { .. })),
             "{begin:?}"
         );
-        assert_eq!(inner.state.manifest_catalog.manifests.as_ptr(), before);
+        assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
         let commit = inner.apply_request(&RaftRequest::JobApplyCommit {
             operation_id: op,
             now_epoch_secs: 11,
@@ -13765,7 +13844,7 @@ mod tests {
             "{commit:?}"
         );
         assert!(inner.state.apps.contains_key(&AppId::new("web", "default")));
-        assert_eq!(inner.state.manifest_catalog.manifests.as_ptr(), before);
+        assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
 
         inner.apply_request(&RaftRequest::AppSpec {
             app_id: web_app(),
@@ -13777,6 +13856,6 @@ mod tests {
             crate::proposal::ProposalOutcome::Applied { .. } => {}
             other => panic!("{other:?}"),
         }
-        assert_eq!(inner.state.manifest_catalog.manifests.as_ptr(), before);
+        assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
     }
 }

@@ -322,7 +322,7 @@ Image manifests are small (typically < 10KB) and must be consistent across the c
 
 This ensures that tag resolution (which digest does `myapp:v1.4.2` point to?) is always consistent, even during concurrent pushes. Layer location data is updated asynchronously via the reporting tree but committed to Raft periodically to survive leader elections.
 
-As shipped, the tables live in `ManifestCatalog` (`src/pickle/types.rs`) as vectors of pairs: manifests, tags keyed `repository:tag`, and blob holders. Lookups are linear scans, which is cheap at the sizes a cluster reaches but grows with a CI system that tags every build. GC builds a holder lookup once per sweep (`ManifestCatalog::holder_index`), and a push keeps one copy of the catalogue for rollback and writes `catalog.json` as compact JSON (#2427). Re-typing the tables as `BTreeMap`s changes the stored format and is left for a format-changing release, with tag retention (tagged images never expire today).
+As shipped, the tables live in `ManifestCatalog` (`src/pickle/types.rs`) as `BTreeMap`s: manifests keyed `repository@digest`, tags keyed `repository:tag`, blob holders keyed by digest, and untagging times keyed like the manifests. A `BTreeMap` serialises in key order, so every replica writes the same snapshot bytes whatever order the pushes arrived in, and lookups cost O(log n) instead of a scan. Neither `@` nor `:` can appear in a repository name, so one repository's manifests or tags are a contiguous key range, found by a range scan (`repository_manifests`, `tags_for_repository`). A push keeps one copy of the catalogue for rollback and writes `catalog.json` as compact JSON (#2427). The tables were vectors of pairs until 0.4.0 (#2539); the re-type changed the durable state, so 0.4.0 needs a fresh cluster.
 
 ### 3.5 Layer Storage on Disk
 
@@ -696,7 +696,7 @@ Pickle implements the OCI Distribution Spec push flow:
 
 1. **Initiate upload session.** Client calls `POST /v2/<name>/blobs/uploads/` to start a chunked upload. Bun returns an upload UUID and a `Location` header.
 
-2. **Upload layer chunks.** Client sends `PATCH /v2/<name>/blobs/uploads/<uuid>` with chunk data. Bun streams chunks to `tmp/upload-<uuid>/data`, tracking byte offsets.
+2. **Upload layer chunks.** Client sends `PATCH /v2/<name>/blobs/uploads/<uuid>` with chunk data. Bun streams chunks to `tmp/upload-<uuid>/data`, tracking byte offsets. A chunk with a `Content-Range` must start at the upload's current size, or it gets 416 (§11.6).
 
 3. **Complete layer upload.** Client calls `PUT /v2/<name>/blobs/uploads/<uuid>?digest=sha256:...`. Bun:
    - Computes SHA-256 of the received data.
@@ -884,6 +884,8 @@ async fn resolve_external(
 Pickle splits cleanup in two. **Expiry** decides that an *image* is gone and removes its manifest from the Raft catalogue. **Garbage collection** reclaims *blobs* nothing references any more. GC never decides an image is gone; it only follows expiry.
 
 **Untagging.** Pushing a tag that already points somewhere moves it, and the manifest it left loses that tag. `DELETE /v2/<name>/manifests/<tag>` (or `relish images delete repo:tag`) removes a tag outright; it needs the same repository write scope as a push. Either way, when a manifest loses its last real tag the catalogue records `untagged_at` for it, keyed `repository@digest`. The time comes from the Raft entry: the new push's `pushed_at` for a tag move, the leader's clock (stamped when the deletion becomes a Raft request) for a deletion. No replica ever reads its own clock while applying. A manifest pushed by digest only (a multi-platform image's platform manifests are) counts as untagged from the moment it arrives. An untagged manifest stays in the catalogue and stays pullable by digest. Deleting by digest answers `405 UNSUPPORTED`.
+
+**Tag retention.** Untagged images expire, but a CI system that tags every build `app:<git sha>` never untags anything, so without retention the catalogue only grows (#2427). On every GC tick, before expiry, the council leader lists each repository's real tags (not digest pushes) by when each was last pushed (`TagRecord::tagged_at_unix_ms`, the pushing entry's time, not the image's), keeps the newest `[images] keep_tags` (50 by default; 0 turns retention off) and proposes `PruneTag { repository, tag, tagged_at_unix_ms, keep, pruned_at_unix_ms }` for each older one, oldest first. A tag something pins is never planned, and doesn't take one of the newest N places: one an app, init container, sidecar, rollback target, job or task array names (with or without a registry host, `latest` when the reference has no tag), one whose image or any blob it references an app or job pins by digest, or an active upgrade (paused included) distributes as a binary, and on the leader one an instance on the leader runs. The state machine rechecks at apply time and refuses when the tag is gone or was pushed again (its `tagged_at` differs), something pins it now, or fewer than `keep` of its repository's tags are newer than it. An accepted `PruneTag` untags exactly as a deletion does, with `pruned_at_unix_ms` as the untagging time, so the image stays pullable by digest and expires `gc_retain_days` later. A standalone node applies the same rule to its own catalogue (#2539).
 
 **Expiry.** On every GC tick the council leader lists manifests untagged for at least `gc_retain_days` and proposes `ExpireManifest { repository, digest, untagged_at_unix_ms }` for each. The state machine rechecks at apply time and refuses (`Refused`) when:
 
@@ -1161,7 +1163,12 @@ redundancy = 2
 # pins never expire. Default: 7
 gc_retain_days = 7
 
-# Hours between expiry and GC passes. Default: 1
+# Tags each repository keeps. Every GC pass untags the ones older than the
+# newest N (§5.5), unless an app, job or upgrade pins them; their images then
+# expire after gc_retain_days. 0 keeps every tag. Default: 50
+keep_tags = 50
+
+# Hours between retention, expiry and GC passes. Default: 1
 gc_interval_hours = 1
 
 # External registries for pull-through caching (see the pull_through flag).
@@ -1184,9 +1191,9 @@ require_signatures = false
 ```
 
 > **Not shipped as config keys:** the `push_sync` toggle does not exist — there
-> is no synchronous-push mode to switch off (§3.2). `gc_retain_tags`
-> (retain-N-tags-per-repo) and `pre_pull` (§5.7 proactive distribution) are
-> **planned — not yet implemented**, and are not parsed today.
+> is no synchronous-push mode to switch off (§3.2). `pre_pull` (§5.7
+> proactive distribution) is **planned — not yet implemented**, and is not
+> parsed today. Retaining N tags per repository shipped as `keep_tags` (§5.5).
 
 **Corresponding Rust config struct (original sketch):** the shipped struct is `ImagesSection` in `src/config/node.rs`, which keeps `max_storage` as a string (`"0"` by default) and adds `max_files`, the registry and build settings, mirrors and the trust policy. `PickleConfig` below was never written.
 
@@ -1570,7 +1577,7 @@ Traditional container registries (Docker Hub, GitHub Container Registry, Amazon 
 
 **Reference:** [OCI Distribution Spec](https://github.com/opencontainers/distribution-spec)
 
-Pickle implements the push and pull subset of the OCI Distribution Specification (blob `HEAD`/`GET`, monolithic and chunked uploads, manifest `HEAD`/`GET`/`PUT`, tag listing). Tools that speak it (docker, crane, buildah, podman, skopeo, oras) should work without modification, subject to the authentication rules in §1.2: Basic-auth clients need a TLS listener and an API token. docker, podman, skopeo and crane are exercised end to end with CA verification by `tests/suite/registry_standard_clients.rs` (§1.2, "Tested clients"); buildah and oras are not. Repository names and tags follow the spec's grammar: a request naming anything else is refused with 400 `NAME_INVALID` or `TAG_INVALID` before it is authorised or stored, and the catalogue drops a commit that fails the same check. The cluster's own `_buildcontext` scratch repository and `cache/` copies (whose upstream host may carry a port) are accepted by rule. Tag `DELETE` exists (§5.5). Not implemented: manifest `DELETE` by digest, blob `DELETE`, cross-repository mounts (a `mount` request falls back to an ordinary upload, as the spec allows), the referrers API, the catalogue endpoint, `Range` requests on blob `GET` (a blob is always served whole, with 200), upload status (`GET` on an upload session answers 405, so a client can't ask how much of an interrupted upload arrived) and `Content-Range` checking on `PATCH` (a chunk sent twice is appended twice, and the upload fails only at the final digest check).
+Pickle implements the push and pull subset of the OCI Distribution Specification (blob `HEAD`/`GET`, monolithic and chunked uploads, manifest `HEAD`/`GET`/`PUT`, tag listing). Tools that speak it (docker, crane, buildah, podman, skopeo, oras) should work without modification, subject to the authentication rules in §1.2: Basic-auth clients need a TLS listener and an API token. docker, podman, skopeo and crane are exercised end to end with CA verification by `tests/suite/registry_standard_clients.rs` (§1.2, "Tested clients"); buildah and oras are not. Repository names and tags follow the spec's grammar: a request naming anything else is refused with 400 `NAME_INVALID` or `TAG_INVALID` before it is authorised or stored, and the catalogue drops a commit that fails the same check. The cluster's own `_buildcontext` scratch repository and `cache/` copies (whose upstream host may carry a port) are accepted by rule. Tag `DELETE` exists (§5.5). Not implemented: manifest `DELETE` by digest, blob `DELETE`, cross-repository mounts (a `mount` request falls back to an ordinary upload, as the spec allows), the referrers API, the catalogue endpoint, `Range` requests on blob `GET` (a blob is always served whole, with 200), upload status (`GET` on an upload session answers 405, so a client can't ask how much of an interrupted upload arrived). A `PATCH` that carries `Content-Range` must start where the upload ends: one that doesn't (a chunk resent after its 202 was lost, or one that skips ahead) is refused with 416 `BLOB_UPLOAD_INVALID` before any of its bytes are written, with a `Range` header naming what the upload holds; the session stays open, so the client can resume. A malformed `Content-Range`, or one whose length disagrees with `Content-Length`, is 400. A `PATCH` without `Content-Range` is a streamed chunk and is appended as before (#2539).
 
 ---
 

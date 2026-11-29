@@ -1053,6 +1053,11 @@ pub struct ImagesSection {
     /// last tag moved or was deleted this long ago leaves the registry,
     /// unless an app or job pins it. GC then reclaims its layers.
     pub gc_retain_days: u32,
+    /// Tags each repository keeps: on every GC sweep the newest this many
+    /// stay, and older ones are untagged (then expire after
+    /// `gc_retain_days`), unless an app, job or upgrade pins them. `0`
+    /// keeps every tag.
+    pub keep_tags: u32,
     /// Hours between GC sweeps (and expiry checks).
     pub gc_interval_hours: u32,
     /// Port for the OCI Distribution API (Pickle registry).
@@ -1234,6 +1239,14 @@ impl TrustPolicySection {
     }
 }
 
+impl ImagesSection {
+    /// How many tags per repository retention keeps, or `None` when
+    /// `keep_tags = 0` turns it off.
+    pub fn tag_retention(&self) -> Option<std::num::NonZeroU32> {
+        std::num::NonZeroU32::new(self.keep_tags)
+    }
+}
+
 impl Default for ImagesSection {
     fn default() -> Self {
         Self {
@@ -1241,6 +1254,7 @@ impl Default for ImagesSection {
             max_files: 65_536,
             redundancy: 2,
             gc_retain_days: 7,
+            keep_tags: 50,
             gc_interval_hours: 1,
             registry_port: 5050,
             registry_bind: "127.0.0.1".to_string(),
@@ -1522,6 +1536,17 @@ mod tests {
         assert_eq!(NodeConfig::parse("").unwrap().images.max_files, 65_536);
         let raised = NodeConfig::parse("[images]\nmax_files = 1000000\n").unwrap();
         assert_eq!(raised.images.max_files, 1_000_000);
+    }
+
+    /// #2539: a repository keeps its newest 50 tags unless the node says
+    /// otherwise, and `keep_tags = 0` turns retention off.
+    #[test]
+    fn images_keep_tags_defaults_to_50_and_zero_keeps_every_tag() {
+        let defaults = NodeConfig::parse("").unwrap().images;
+        assert_eq!(defaults.keep_tags, 50);
+        assert_eq!(defaults.tag_retention(), std::num::NonZeroU32::new(50));
+        let off = NodeConfig::parse("[images]\nkeep_tags = 0\n").unwrap();
+        assert_eq!(off.images.tag_retention(), None);
     }
 
     #[test]

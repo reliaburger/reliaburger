@@ -183,7 +183,8 @@ list for good.
 [images]
 redundancy = 2          # copies of every layer, the pushing node's included
 gc_retain_days = 7      # how long an untagged image is kept
-gc_interval_hours = 1   # how often expiry and GC run
+keep_tags = 50          # tags each repository keeps; 0 keeps them all
+gc_interval_hours = 1   # how often retention, expiry and GC run
 ```
 
 ### Deleting a tag
@@ -207,6 +208,23 @@ collected on every node. An image that an app or job pins
 long ago its tag moved. Expiry is what keeps the blob store bounded: without
 it, a CI job pushing `:latest` a few times a day would fill `max_storage`
 until every push and pull got a 413.
+
+### Old tags
+
+A CI job that tags every build `web:<git sha>` never moves or deletes a tag,
+so nothing would ever become untagged and nothing would expire. So each
+repository keeps its newest 50 tags (`keep_tags`), counted by when each tag
+was last pushed. Every hour the cluster untags the older ones, oldest first,
+and from then on they're ordinary untagged images: pullable by digest for
+`gc_retain_days`, then gone. Pushing `latest` again makes it new, however old
+its image is.
+
+A tag that an app, init container, sidecar, job or rollback target names
+(`web:v1`, `node1:5050/web:v1` or just `web`, which means `web:latest`) is
+never untagged, and neither is one whose image an app or job pins by digest,
+or one a rolling upgrade still needs. Those don't use up one of the 50 places
+either, so a repository can keep more than 50 tags. Set `keep_tags = 0` to keep
+every tag.
 
 ### Unpacked images
 
@@ -415,6 +433,12 @@ several `PATCH` chunks, but docker, podman, skopeo and crane each send a layer
 in one request, and we haven't found a setting in any of them that splits it.
 `relish build` uploads each blob in one request too. So keep every layer under
 512 MiB: split a large `COPY` or `RUN` into several steps.
+
+A client that does send chunks names each one's place in the layer with a
+`Content-Range` header. A chunk that doesn't start where the upload ends, such
+as one resent after its answer was lost, gets 416 and changes nothing. The
+answer's `Range` header says how many bytes the registry holds, so the client
+can carry on from there.
 
 At most four write requests run at once on a node. Clients push layers in
 parallel, so a fifth waits for a free slot, for up to 6 minutes, longer than

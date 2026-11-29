@@ -122,7 +122,7 @@ The state machine applies it: stores the manifest, creates the tag→digest mapp
 
 ## Garbage collection
 
-Disk space isn't infinite. Cleanup comes in two steps, and keeping them apart is the point. **Expiry** decides an *image* is gone: a manifest that has had no tag for `gc_retain_days` (default 7) leaves the Raft catalogue, unless an app or job pins it. **GC** then deletes *blobs* nothing references any more, with three safety rails:
+Disk space isn't infinite. Cleanup comes in two steps, and keeping them apart is the point. **Expiry** decides an *image* is gone: a manifest that has had no tag for `gc_retain_days` (default 7) leaves the Raft catalogue, unless an app or job pins it. Tags themselves don't last for ever either: each repository keeps its newest `keep_tags` (default 50), and older ones lose their tag and expire the same way. **GC** then deletes *blobs* nothing references any more, with three safety rails:
 
 1. **Reference protection.** A blob any catalogued manifest references is never deleted. The Raft state machine checks this when it approves a deletion, not just the node that asked.
 2. **Sole-copy protection.** A blob is deleted from a node only while some other node also holds it. You can't accidentally destroy the last copy.
@@ -432,35 +432,63 @@ pub fn write_blob(&self, data: &[u8], expected_digest: &Digest) -> Result<(), Pi
 
 Validate the digest *before* writing. The data hits disk only after verification passes. If we wrote first and checked after, a crash between write and check would leave a corrupt blob. Failure-first validation is a pattern worth internalising.
 
-### Upsert with Vec, not HashMap
+### From a Vec of pairs to a BTreeMap
 
-The `ManifestCatalog` stores manifests as `Vec<(String, ImageManifest)>` instead of `HashMap`. Why? Raft state must serialise deterministically. `HashMap` iterates in an undefined order — serialise it twice and you might get different bytes, which breaks Raft's log comparison. `Vec` preserves insertion order and serialises identically every time.
+The first `ManifestCatalog` stored its tables as `Vec<(String, ImageManifest)>`, `Vec<(String, String)>` and so on, not as `HashMap`s. Why? Raft state must serialise deterministically. `HashMap` iterates in an undefined order: serialise it twice and you might get different bytes, which breaks Raft's log comparison. A `Vec` keeps insertion order and serialises the same every time. Every lookup was a linear scan, and at the dozens of images a small cluster holds, that's fine.
 
-The trade-off is O(n) lookups instead of O(1). With thousands of images, you'd want a `BTreeMap` (deterministic order). With dozens — which is the realistic case for a single cluster's registry — a linear scan is faster because it avoids the overhead of tree rebalancing and hashing.
+"Dozens of images" is an assumption, and a CI pipeline that tags every build `app:<git sha>` breaks it: tagged images never expired, so the catalogue only grew (#2427). Two costs grew with it and didn't need to. GC asked `layer_holders` about every local blob, and each answer was a linear scan of `layer_locations`, so a sweep cost blobs times entries. And each push cloned the catalogue twice and wrote it to disk pretty-printed. 0.3.4 took the fixes that didn't change the stored format: one holder lookup per sweep, one clone per push, compact JSON.
+
+0.4.0 changes the format anyway, so the tables themselves changed (#2539):
 
 ```rust
-pub fn apply_manifest_commit(&mut self, commit: &ManifestCommit) {
-    let digest_str = commit.manifest.digest.0.clone();
-    let tag_key = format!("{}:{}", commit.manifest.repository, commit.tag);
+pub struct ManifestCatalog {
+    pub repository_owners: BTreeMap<String, String>,
+    /// Per-repository manifest rows, keyed `repository@digest`.
+    pub manifests: BTreeMap<String, ImageManifest>,
+    /// Keyed `repository:tag`: the digest, and when the tag was pushed.
+    pub tags: BTreeMap<String, TagRecord>,
+    /// Keyed by blob digest.
+    pub layer_locations: BTreeMap<String, BTreeSet<u64>>,
+    pub untagged_at: BTreeMap<String, u64>,
+}
+```
 
-    // Remove old tag pointing to a different digest
-    self.tags.retain(|(k, _)| k != &tag_key);
-    self.tags.push((tag_key, digest_str.clone()));
+A `BTreeMap` is a sorted map: a B-tree, the structure databases use for indexes. Lookups cost O(log n), and iteration always walks the keys in order, so two replicas that applied the same entries serialise the same bytes whatever order the pushes arrived in. That's the guarantee the `Vec` gave us, without the scans. If you know Go, it's the map you wish `map` was when you range over it. Python's `dict` keeps insertion order, which is the `Vec`'s guarantee, not this one: two dicts with the same keys inserted in a different order iterate differently. `a_catalogue_serialises_the_same_whatever_the_push_order` commits three pushes in three orders and compares the JSON.
 
-    // Upsert: add tag to existing manifest, or insert new
-    if let Some((_, existing)) = self.manifests.iter_mut().find(|(d, _)| d == &digest_str) {
-        existing.tags.insert(commit.tag.clone());
-    } else {
-        let mut manifest = commit.manifest.clone();
-        manifest.tags.insert(commit.tag.clone());
-        self.manifests.push((digest_str, manifest));
+Sorted keys buy a second thing: prefix scans. A manifest's key is `repository@digest`, and `@` can't appear in a repository name, so every row of `web` sits between `web@` and the first key that doesn't start with it. `range` finds the start in O(log n), and `take_while` stops at the end:
+
+```rust
+fn with_prefix<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    prefix: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a V)> + 'a {
+    map.range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .take_while(move |(key, _)| key.starts_with(prefix))
+}
+```
+
+Two bits of syntax there. `'a` is a lifetime: it says the iterator borrows from the map and the prefix, so it can't outlive either, and the compiler checks every caller against that. `range::<str, _>` is a "turbofish", explicit type arguments on a call. The map's keys are `String`, but we search with a `&str`: `String` implements `Borrow<str>`, so a `BTreeMap<String, V>` can be searched with a borrowed `str` without allocating a `String` for it. We have to name `str` because the compiler can't work out which borrowed form we mean.
+
+Applying a push now reads like what it does:
+
+```rust
+let previous = self
+    .tags
+    .insert(tag_key(repository, &commit.tag), record);
+if let Some(previous) = previous {
+    let key = manifest_key(repository, &previous.digest);
+    if let Some(manifest) = self.manifests.get_mut(&key)
+        && manifest.tags.remove(&commit.tag)
+        && !has_real_tag(manifest)
+    {
+        self.untagged_at.entry(key).or_insert(committed_at);
     }
 }
 ```
 
-The `retain` + `push` pattern for updating the tag list is idiomatic Rust for "replace if exists, insert if not" on a `Vec`. It's not the most efficient approach, but it's clear and correct. At registry scale (hundreds of tags, not millions), clarity wins.
+`insert` returns the value it replaced, so moving a tag tells us which manifest lost it, with no scan of the repository's manifests. `if let ... && ...` is a let chain (Rust 2024): the pattern must match *and* the conditions hold, and the bindings from the pattern are in scope for the conditions after it. The old manifest only loses the tag. A pull may already have verified and pinned its digest, so it stays in the catalogue until expiry.
 
-"Hundreds of tags" is an assumption, and a CI pipeline that tags every build `app:<git sha>` breaks it: tagged images never expire, so the catalogue only grows (#2427). Two costs grew with it and didn't need to. GC asked `layer_holders` about every local blob, and each answer was a linear scan of `layer_locations`, so a sweep cost blobs times entries. It now builds a lookup once with `holder_index`, a `HashMap<&str, &BTreeSet<u64>>` whose keys and values borrow from the catalogue instead of copying it. In Go terms it's a map of pointers into a slice that the compiler promises won't change while the map exists. And each push cloned the catalogue twice and wrote it to disk pretty-printed. It now keeps one clone for rollback, changes the guarded catalogue in place, and writes compact JSON. Re-typing the tables themselves as `BTreeMap`s, which keep the deterministic order Raft needs, changes the stored format, so it waits for a release that changes the format anyway. So does tag retention, which would let old build tags expire.
+The catalogue is part of every Raft snapshot and of `catalog.json`, so this is a durable-state change, and Bun refuses state from the release before. Before 1.0 we don't migrate: start a fresh cluster. The alternative was to keep the vectors on disk and convert with `#[serde(with = ...)]` adapters on the way in and out. That's code to maintain for a format nobody would need once 1.0 sets one.
 
 That joined key, `repository:tag`, only works while it splits one way. For a long time the registry took the repository as whatever came before `/manifests/` in the URL and the tag as whatever came after, so a hand-made push of tag `x:y` to `team/app` and of tag `y` to `team/app:x` produced the same key, and the second quietly replaced the first (#2413). Stock clients never send such names, because the OCI distribution spec has a grammar for them: lowercase path components joined by single `.`, `_`, `__` or runs of `-`, and tags of letters, digits, `_`, `.` and `-` that can't start with `.` or `-`. `dispatch_v2` now checks both before anything else reads the name, answering 400 `NAME_INVALID` or `TAG_INVALID`. `apply_manifest_commit` checks again and drops a commit that fails, the same way on every replica, so a name that reaches Raft by some other path can't collide either. Two kinds of name the cluster makes for itself pass by rule rather than by grammar: the `_buildcontext` scratch repository, and pull-through cache copies under `cache/`, whose upstream host may carry a port.
 
@@ -934,6 +962,23 @@ reads discard their partial upload; abandoned sessions remain subject to expiry.
 Both PATCH and PUT reject expired sessions and repository mismatches. These
 limits bound active request processing, not total temporary disk usage; storage
 quotas and the expiry sweep still matter.
+
+One thing the chunk handler didn't look at for a long time was where a chunk
+said it belonged. The OCI spec lets a client label each `PATCH` with
+`Content-Range: <start>-<end>`, and says a chunk that arrives out of order must
+get 416 (Range Not Satisfiable). Pickle ignored the header and appended
+whatever came. Now picture a client whose 202 got lost on the way back: it
+resends the same chunk, Pickle appends it a second time, and the push carries
+on happily until the final `PUT`, where the digest doesn't match and the whole
+layer has to start again. `check_content_range` now runs before a single byte
+is written. It compares the chunk's start with the size of the upload file,
+and on a mismatch answers 416 with a `Range: 0-<held - 1>` header, so the
+client knows where to resume. The session survives the refusal. A `PATCH`
+without the header is a streamed upload, and still appends. The parser accepts
+the OCI spelling (`0-4`) and RFC 9110's (`bytes 0-4/*`), and returns
+`Option<(u64, u64)>`: `?` works on an `Option` too, returning `None` from the
+function at the first part that doesn't parse, just as it returns the error
+from a function that gives back a `Result` (#2539).
 
 The regression test sends half a body, waits until those bytes reach the upload
 file, and only then sends the rest. An implementation that buffers until EOF
@@ -1733,10 +1778,8 @@ The fix is a definition. An image's **effective holders** are the recorded holde
 
 ```rust
 pub fn effective_holders(&self, digest: &str, live: &BTreeSet<u64>) -> BTreeSet<u64> {
-    self.layer_locations
-        .iter()
-        .find(|(d, _)| d == digest)
-        .map(|(_, holders)| holders.intersection(live).copied().collect())
+    self.holders(digest)
+        .map(|holders| holders.intersection(live).copied().collect())
         .unwrap_or_default()
 }
 ```
@@ -1779,6 +1822,44 @@ pub fn image_pin_digest(image: &str) -> Option<&str> {
 `rsplit_once` splits at the *last* `@` and gives back `Option<(&str, &str)>`, both halves borrowed from `image`: no allocation, and the lifetime in the signature says the result lives as long as the input does. `map` keeps the right half, and `filter` turns an `Option` into `None` when the predicate fails, so a reference with a stray `@` but no digest pins nothing.
 
 Deleting by digest answers `405 UNSUPPORTED`. The OCI spec allows a registry to refuse, and refusing keeps one rule: an image leaves by losing its tags, and only after the retention window. That window is your undo. An untagged image stays pullable by digest for a week by default, and `relish rollback` can still reach it.
+
+### Old tags have to go too
+
+Expiry has a blind spot, and #2427 found it. An image leaves by losing its tags, but a CI pipeline that tags every build `web:<git sha>` never moves a tag and never deletes one. Fifty builds a day is eighteen thousand tagged images a year, none of them untagged, none of them expiring. The catalogue grew, and so did the disk.
+
+So each repository now keeps its newest N tags, `[images] keep_tags`, 50 by default. On every GC tick, before expiry, the leader plans to untag the rest, oldest first, and expiry takes their images `gc_retain_days` later. Retention doesn't delete anything itself. It only feeds the path that already knew how to delete safely.
+
+"Newest" needed a clock per tag. Until now the catalogue only knew when an *image* arrived, and that's the wrong age for a tag: push `latest` back onto last month's image and the tag is minutes old, however old its image. So a tag's value grew from a digest string into a record:
+
+```rust
+pub struct TagRecord {
+    pub digest: String,
+    pub tagged_at_unix_ms: u64,
+}
+```
+
+The time is the pushing entry's `pushed_at`, so every replica stores the same number. `apply_manifest_commit` already had it as `committed_at`, for the untagging clock; the tag gets it too.
+
+Planning is a sort. `real_tags_by_repository` walks the tag table once, groups by repository, and sorts each group's `(tagged_at, tag)` tuples. Rust compares tuples element by element, like Python, so ties on time break by name and two leaders would plan the same list. Everything before the newest `keep` is a candidate:
+
+```rust
+let beyond = tags.len().saturating_sub(keep_count);
+for &(tagged_at, tag) in &tags[..beyond] {
+```
+
+`saturating_sub` stops at zero instead of wrapping around: a repository with fewer tags than `keep` has none beyond it, not four billion. And `&tags[..beyond]` is a slice, a borrowed view of the first `beyond` elements, with no copy. `for &(tagged_at, tag) in` destructures each borrowed tuple in the loop header, copying out the `u64` and the `&str`.
+
+The candidates then go through the same refusal check apply will run. A tag stays when:
+
+- an app, init container, sidecar, rollback target, job or task array names it. `TagPins::pin_image` records every repository suffix of every image name, so `node1:5050/team/web:v1` pins `team/web:v1` and `web:v1`, and a name with no tag pins `latest`. It can't tell a registry host from a repository component, so it keeps a tag or two more than it strictly must, never fewer;
+- its image, or any blob the image references, is pinned by digest: an apply stores `web:v1@sha256:…`, and an active upgrade pins its binaries;
+- it was pushed again since the plan, or is now among its repository's newest `keep` because others went.
+
+A pinned tag doesn't take one of the newest N places either. If the oldest tag of a repository runs in production, the 50 newest builds still stay, and the repository holds 51.
+
+The planned untagging travels as its own Raft request, `PruneTag`, not as the `DeleteTag` an operator sends. A `DeleteTag` is an instruction: delete this tag. A `PruneTag` is a proposal with its evidence attached (the tag's push time, the keep count), and the state machine rechecks it against desired state at the moment it applies, the way `ExpireManifest` does. Between the leader's plan and the commit, someone can push the tag again or deploy an app that uses it. With a bare `DeleteTag` we'd untag it anyway. The tests are `tags_beyond_the_keep_count_are_planned_for_untagging_oldest_first`, `retention_never_plans_a_tag_an_app_or_upgrade_pins`, `a_planned_untagging_is_refused_when_the_tag_changed_since` and, through the state machine, `prune_tag_refuses_a_tag_an_app_or_an_upgrade_pins`.
+
+`keep_tags = 0` turns retention off. In the config that's a plain `u32`, because TOML has no way to spell "none". The code never sees the zero: `ImagesSection::tag_retention` turns it into `Option<NonZeroU32>`, and the planner takes a `NonZeroU32`. That type can't hold zero, so "keep none of them" can't be asked for by accident, and `Option<NonZeroU32>` is the same four bytes as a `u32`: the compiler uses the impossible zero to mean `None`.
 
 ### A plaintext cluster has no registry
 

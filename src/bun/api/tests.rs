@@ -9117,8 +9117,8 @@ async fn namespace_scoped_token_lists_only_its_namespace_images() {
     let mut catalog = ManifestCatalog::default();
     for (index, repository) in ["team-a/web", "team-b/web", "web"].iter().enumerate() {
         let digest = Digest::from_sha256_hex(&format!("{index:064x}"));
-        catalog.manifests.push((
-            digest.as_str().to_string(),
+        catalog.manifests.insert(
+            format!("{repository}@{}", digest.as_str()),
             ImageManifest {
                 digest: digest.clone(),
                 config: LayerDescriptor {
@@ -9135,7 +9135,7 @@ async fn namespace_scoped_token_lists_only_its_namespace_images() {
                 pushed_by: 1,
                 signature: None,
             },
-        ));
+        );
     }
     let scoped = crate::sesame::token::create_token(
         "team-a-puller",
