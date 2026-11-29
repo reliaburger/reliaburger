@@ -262,13 +262,15 @@ impl RuncGrill {
 }
 
 impl RuncGrill {
+    /// Prepare the bundle for `spec`. Returns the stop signal the image asks
+    /// for, when the caller has one to record (#1309).
     async fn prepare_with_commands(
         &self,
         instance: &InstanceId,
         spec: &OciSpec,
         container_index: Option<u16>,
         commands: &impl RuntimeCommandExecutor,
-    ) -> Result<(), GrillError> {
+    ) -> Result<Option<super::stop::StopSignal>, GrillError> {
         let bundle_dir = self.bundle_base.join(&instance.0);
         // The bundle will hold the decrypted environment: root-only.
         let private = bundle_dir.clone();
@@ -400,12 +402,26 @@ impl RuncGrill {
 
         // If root.path looks like an image reference, pull and unpack it
         let from_image = looks_like_image_ref(&spec.root.path);
+        let mut image_stop_signal = None;
         if from_image {
             let pulled = self
                 .image_store
                 .pull_and_unpack(&spec.root.path)
                 .await
                 .map_err(GrillError::ImagePull)?;
+            // The image's STOPSIGNAL (#1309). One Reliaburger can't send
+            // doesn't stop the launch: the stop sends SIGTERM, and the
+            // grace's force-kill still ends it.
+            image_stop_signal = match pulled.config.stop_signal_for(spec.stop.as_ref()) {
+                Ok(signal) => signal,
+                Err(error) => {
+                    eprintln!(
+                        "grill: {instance}: the image's STOPSIGNAL can't be used, so a stop \
+                         sends SIGTERM; set stop_signal in the app to choose another: {error}"
+                    );
+                    None
+                }
+            };
             let lower = pulled.rootfs;
             // Resolving the image's user reads the rootfs, and handing the
             // identity directory over chowns a tree: the blocking pool's work
@@ -563,7 +579,7 @@ impl RuncGrill {
             self.collect_images_in_background();
         }
 
-        Ok(())
+        Ok(image_stop_signal)
     }
 
     /// Start an image collection pass on its own task when one is due
@@ -2718,6 +2734,49 @@ mod tests {
         }
         assert_eq!(writable_state, Some(ContainerState::Running));
         assert_eq!(read_only_state, Some(ContainerState::Running));
+    }
+
+    /// #1309: an app that names no stop signal is stopped with its image's
+    /// `STOPSIGNAL`. nginx's image asks for SIGQUIT, its graceful shutdown,
+    /// and nginx logs each signal it gets. An app that names its own signal
+    /// still gets that one.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_stops_an_image_with_its_stopsignal_unless_the_app_names_one() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let cases = [
+            (
+                "default__image-stopsignal-0",
+                "",
+                "signal 3 (SIGQUIT) received",
+            ),
+            (
+                "default__own-stopsignal-0",
+                "stop_signal = \"SIGTERM\"\n",
+                "signal 15 (SIGTERM) received",
+            ),
+        ];
+        for (instance, own_signal, received) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let id = InstanceId(instance.to_string());
+            remove_test_network(&id);
+            let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+            let (grill, spec) = image_app(
+                tmp.path(),
+                &id,
+                &format!("image = \"{NGINX_IMAGE}\"\n{own_signal}"),
+            );
+
+            grill.create(&id, &spec).await.unwrap();
+            grill.start(&id).await.unwrap();
+            wait_for_log(&grill, &id, "start worker process").await;
+
+            grill.stop(&id).await.unwrap();
+            wait_for_log(&grill, &id, received).await;
+
+            grill.kill(&id).await.unwrap();
+        }
     }
 
     /// Z1.1/D1: image root binds port 80 and nginx's workers drop to their

@@ -52,6 +52,26 @@ fn retire_timeout(io_timeout: Duration, stop_confirmation_timeout: Duration) -> 
     io_timeout + crate::bun::agent::stop_completion_bound(stop_confirmation_timeout)
 }
 
+/// The deadline for retiring the app `state` records (#1309): `base`, plus
+/// what the app's own stop hooks and sidecars add to a stop
+/// ([`crate::bun::agent::app_stop_allowance`]). Only an applied assignment
+/// records the spec it ran; a pending one keeps `base`.
+fn retirement_deadline(
+    base: Duration,
+    state: Option<&AssignmentState>,
+    stop_confirmation_timeout: Duration,
+) -> Duration {
+    let Some(AssignmentState::Applied { fingerprint }) = state else {
+        return base;
+    };
+    serde_json::from_str::<AppSpec>(fingerprint).map_or(base, |spec| {
+        base.saturating_add(crate::bun::agent::app_stop_allowance(
+            &spec,
+            stop_confirmation_timeout,
+        ))
+    })
+}
+
 /// The longest one owner may take, once a test lease is released, to confirm
 /// its share of the cleanup: waiting for its next placement poll, one whole
 /// retirement, then its acknowledgement to the leader. Owners retire side by
@@ -2920,12 +2940,15 @@ pub fn spawn_placement_reconciler(
         state_dir,
         RECONCILE_IO_TIMEOUT,
         retire_timeout(RECONCILE_IO_TIMEOUT, stop_confirmation_timeout),
+        stop_confirmation_timeout,
     )
 }
 
 /// [`spawn_placement_reconciler`] with an explicit deadline for each leader
 /// request and agent reply, and for each retirement, so tests of a stalled
-/// peer need not wait out the production deadlines.
+/// peer need not wait out the production deadlines. `retire_timeout` is
+/// the deadline for an app with no stop hooks of its own; an app's hooks
+/// add to it ([`retirement_deadline`]).
 #[allow(clippy::too_many_arguments)]
 fn spawn_placement_reconciler_with_io_timeout(
     node_name: String,
@@ -2939,6 +2962,7 @@ fn spawn_placement_reconciler_with_io_timeout(
     state_dir: Option<std::path::PathBuf>,
     io_timeout: Duration,
     retire_timeout: Duration,
+    stop_confirmation_timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let client = cluster_http.client().clone();
@@ -2982,6 +3006,7 @@ fn spawn_placement_reconciler_with_io_timeout(
             shutdown: &shutdown,
             io_timeout,
             retire_timeout,
+            stop_confirmation_timeout,
         };
 
         loop {
@@ -3376,7 +3401,11 @@ struct Retirer<'a> {
     checkpoint_path: Option<&'a std::path::Path>,
     shutdown: &'a CancellationToken,
     io_timeout: Duration,
+    /// The deadline for retiring an app with no stop hooks of its own.
     retire_timeout: Duration,
+    /// The runtime's stop confirmation timeout, which a sidecar's stop
+    /// adds to the deadline.
+    stop_confirmation_timeout: Duration,
 }
 
 impl Retirer<'_> {
@@ -3413,13 +3442,25 @@ impl Retirer<'_> {
                 removed.entry(key).or_default().push(retirement.clone());
             }
         }
-        let retire_timeout = self.retire_timeout;
+        // The app's own stop hooks lengthen its stop (#1309). Read now,
+        // since the results below update `applied` as they arrive.
+        let removed: Vec<_> = removed
+            .into_iter()
+            .map(|(key, confirmations)| {
+                let deadline = retirement_deadline(
+                    self.retire_timeout,
+                    applied.get(&key),
+                    self.stop_confirmation_timeout,
+                );
+                (key, confirmations, deadline)
+            })
+            .collect();
         // Retirements run side by side: each may wait out a stubborn
         // workload's stop grace, and one must not hold up the rest.
         // Each future owns its inputs: a spawned task can't hold futures
         // that borrow from a closure's arguments.
         let mut retirements = futures_util::stream::iter(removed.into_iter().map(
-            |((name, namespace), confirmations)| {
+            |((name, namespace), confirmations, retire_timeout)| {
                 let cmd_tx = self.cmd_tx.clone();
                 async move {
                     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
@@ -3448,7 +3489,7 @@ impl Retirer<'_> {
                             .map_err(|_| "agent dropped retirement response")
                     };
                     let retired = tokio::time::timeout(retire_timeout, retire).await;
-                    (name, namespace, confirmations, retired)
+                    (name, namespace, confirmations, retire_timeout, retired)
                 }
             },
         ))
@@ -3458,7 +3499,7 @@ impl Retirer<'_> {
                 _ = self.shutdown.cancelled() => return None,
                 next = retirements.next() => next,
             };
-            let Some((name, namespace, confirmations, retired)) = next else {
+            let Some((name, namespace, confirmations, retire_timeout, retired)) = next else {
                 return Some(());
             };
             let key = (name, namespace);
@@ -3786,6 +3827,7 @@ mod tests {
             Some(directory.to_path_buf()),
             Duration::from_secs(2),
             retire_timeout,
+            crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
         )
     }
 
@@ -3798,6 +3840,182 @@ mod tests {
         let deadline = retire_timeout(RECONCILE_IO_TIMEOUT, confirmation);
         assert!(deadline > crate::bun::agent::stop_completion_bound(confirmation));
         assert!(deadline > RECONCILE_IO_TIMEOUT);
+    }
+
+    fn applied(spec_toml: &str) -> AssignmentState {
+        let spec: AppSpec = toml::from_str(spec_toml).unwrap();
+        AssignmentState::Applied {
+            fingerprint: serde_json::to_string(&spec).unwrap(),
+        }
+    }
+
+    /// #1309: the deadline for retiring an app grows with its own stop
+    /// hooks: the whole `pre_stop` bound, and as much of `stop_grace` as
+    /// the node's own grace doesn't already cover.
+    #[test]
+    fn the_retirement_deadline_grows_with_pre_stop_and_a_long_stop_grace() {
+        let base = Duration::from_secs(50);
+        let confirmation = Duration::from_secs(5);
+        let state = applied(
+            "image = \"app:v1\"\nstop_grace = \"2m\"\n\
+             pre_stop = [\"/bin/drain\"]\npre_stop_timeout = \"45s\"\n",
+        );
+        assert_eq!(
+            retirement_deadline(base, Some(&state), confirmation),
+            base + Duration::from_secs(120 - 10) + Duration::from_secs(45)
+        );
+    }
+
+    #[test]
+    fn a_short_stop_grace_never_shortens_the_retirement_deadline() {
+        let base = Duration::from_secs(50);
+        let state = applied("image = \"app:v1\"\nstop_grace = \"2s\"\n");
+        assert_eq!(
+            retirement_deadline(base, Some(&state), Duration::from_secs(5)),
+            base
+        );
+    }
+
+    /// Each sidecar stops after its app, one at a time, with the node's
+    /// grace and its own confirmations.
+    #[test]
+    fn each_sidecar_adds_its_own_stop_to_the_retirement_deadline() {
+        let base = Duration::from_secs(50);
+        let confirmation = Duration::from_secs(5);
+        let state = applied(
+            "image = \"app:v1\"\n\
+             [[sidecar]]\nname = \"proxy\"\nimage = \"envoy:v1\"\n\
+             [[sidecar]]\nname = \"logs\"\ncommand = [\"/bin/ship\"]\n",
+        );
+        let one_sidecar = Duration::from_secs(10) + confirmation * 4;
+        assert_eq!(
+            retirement_deadline(base, Some(&state), confirmation),
+            base + one_sidecar * 2
+        );
+    }
+
+    /// Only an applied assignment records the spec it ran. A pending one
+    /// (or an unreadable record) keeps the node's deadline.
+    #[test]
+    fn a_pending_or_unreadable_assignment_keeps_the_base_deadline() {
+        let base = Duration::from_secs(50);
+        let confirmation = Duration::from_secs(5);
+        assert_eq!(
+            retirement_deadline(base, Some(&AssignmentState::Pending), confirmation),
+            base
+        );
+        assert_eq!(retirement_deadline(base, None, confirmation), base);
+        let garbled = AssignmentState::Applied {
+            fingerprint: "not a spec".into(),
+        };
+        assert_eq!(
+            retirement_deadline(base, Some(&garbled), confirmation),
+            base
+        );
+    }
+
+    /// #1309: an app whose `pre_stop` outlasts the node's retirement
+    /// deadline still retires on its first attempt. Before, the deadline
+    /// passed mid-stop, the retirement was retried and joined the stop
+    /// still running instead of finishing cleanly.
+    #[tokio::test]
+    async fn an_app_whose_stop_hooks_outlast_the_base_deadline_retires_first_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/v1/placements/worker",
+            axum::routing::get(|| async { axum::Json(NodeAssignments::default()) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
+        crate::cluster::applied::save(
+            &checkpoint,
+            &[(
+                ("hooked".to_string(), "default".to_string()),
+                applied(
+                    "image = \"app:v1\"\npre_stop = [\"/bin/drain\"]\n\
+                     pre_stop_timeout = \"3s\"\n",
+                ),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        // The node's own deadline is one second; the app's pre_stop may
+        // take three, and this stop takes two.
+        let stop_takes = Duration::from_secs(2);
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler =
+            reconciler_with_retire_deadline(address, root.path(), commands, Duration::from_secs(1));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = attempts.clone();
+        // The instance runs, so the restarted reconciler keeps the applied
+        // spec, and with it the app's stop hooks.
+        let running = crate::bun::agent::InstanceStatus {
+            id: "default__hooked-0".into(),
+            app_name: "hooked".into(),
+            namespace: "default".into(),
+            state: "running".into(),
+            restart_count: 0,
+            host_port: None,
+            exit_code: None,
+            pid: Some(42),
+            runtime_unknown: false,
+            status_age_ms: None,
+            age_seconds: None,
+            image: None,
+            data_on_node: false,
+            sidecars: Vec::new(),
+            reason: None,
+        };
+        let agent = tokio::spawn(async move {
+            while let Some(command) = received.recv().await {
+                match command {
+                    AgentCommand::Status { response } => {
+                        let _ = response.send(vec![running.clone()]);
+                    }
+                    AgentCommand::SyncClusterConsumer { response, .. } => {
+                        let _ = response.send(Ok(crate::bun::agent::ConsumerUpdate {
+                            published: true,
+                            receipts: vec![],
+                            requires_allocations: false,
+                        }));
+                    }
+                    AgentCommand::Retire { response, .. } => {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(stop_takes).await;
+                            let _ = response.send(Ok(()));
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(45), async {
+            while !crate::cluster::applied::load(&checkpoint)
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the retirement never completed");
+        reconciler.abort();
+        let _ = reconciler.await;
+        agent.abort();
+        let _ = agent.await;
+        server.abort();
+        let _ = server.await;
+
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the retirement must wait out the app's pre_stop, not time out and retry"
+        );
     }
 
     /// A released lease's owner first waits for its next poll, then retires,

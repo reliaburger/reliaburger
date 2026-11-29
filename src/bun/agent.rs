@@ -232,6 +232,36 @@ pub fn stop_completion_bound(confirmation_timeout: std::time::Duration) -> std::
     std::time::Duration::from_secs(STOP_GRACE_SECS) * 2 + confirmation_timeout * 3
 }
 
+/// How much longer than [`stop_completion_bound`] retiring one of `spec`'s
+/// instances may take (#1309): the whole `pre_stop` bound, the part of
+/// `stop_grace` beyond the node's own grace, and a stop of each sidecar,
+/// which follow the app one at a time. A `stop_grace` shorter than the
+/// node's adds nothing: the bound never shrinks below the node's.
+pub fn app_stop_allowance(
+    spec: &crate::config::app::AppSpec,
+    confirmation_timeout: std::time::Duration,
+) -> std::time::Duration {
+    let node_grace = std::time::Duration::from_secs(STOP_GRACE_SECS);
+    let policy = crate::grill::stop::StopPolicy::from_app(spec);
+    let pre_stop = policy
+        .as_ref()
+        .and_then(|policy| policy.pre_stop.as_ref())
+        .map_or(std::time::Duration::ZERO, |pre_stop| pre_stop.timeout);
+    let longer_grace = policy
+        .as_ref()
+        .and_then(|policy| policy.grace)
+        .map_or(std::time::Duration::ZERO, |grace| {
+            grace.saturating_sub(node_grace)
+        });
+    // A sidecar's stop: its state check, the signal and grace, then the
+    // force-kill and its exit check, each within one confirmation.
+    let sidecar = node_grace.saturating_add(confirmation_timeout.saturating_mul(4));
+    let sidecars = u32::try_from(spec.sidecar.len()).unwrap_or(u32::MAX);
+    pre_stop
+        .saturating_add(longer_grace)
+        .saturating_add(sidecar.saturating_mul(sidecars))
+}
+
 /// The longest Bun's own shutdown spends stopping its instances: the
 /// graceful budget, then a kill round for the apps and one for their
 /// sidecars. A harness that SIGTERMs Bun and kills it sooner cuts the

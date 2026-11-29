@@ -977,7 +977,7 @@ before their Phase 15 cases can use this contract.
 1. Transition to `Stopping`. Remove from Onion service map.
 2. Wrapper stops routing new connections. Existing connections drain for `drain_timeout`.
 3. Run the app's `pre_stop` command inside it, if it has one, within `pre_stop_timeout`. Its failure is logged and ignored (#1121).
-4. Send the app's `stop_signal` (SIGTERM by default) to the container's PID 1.
+4. Send the app's `stop_signal` to the container's PID 1. Without one, runc sends the image's `STOPSIGNAL`, recorded in the runtime intent when the image was pulled, then SIGTERM (#1309).
 5. Wait up to `stop_grace` for the container to exit (`drain_timeout` in a deploy without one, 10 s for any other stop).
 6. If still running, send SIGKILL.
 6a. Once its exit is confirmed, stop each sidecar the same way: SIGTERM, the same grace, SIGKILL (#1120). This is best effort; retirement kills every registered sidecar and confirms its exit before it forgets the instance, so none outlives it.
