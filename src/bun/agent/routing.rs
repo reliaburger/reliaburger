@@ -685,10 +685,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.service_map_tx.send_replace(merged);
     }
 
-    /// Reconcile the perimeter firewall if cluster membership changed. The
-    /// `nft` subprocess runs off the loop; until it reports back, the tick
-    /// leaves the firewall alone.
-    pub(super) fn reconcile_firewall(&mut self) {
+    /// Reconcile the perimeter firewall if cluster membership or the
+    /// published host ports changed. The `nft` subprocess runs off the loop;
+    /// until it reports back, the tick leaves the firewall alone.
+    ///
+    /// A released port leaves the `published` set here, at the next tick. A
+    /// newly allocated one is added by its launch before the runtime creates
+    /// it (`PublishedPorts::cover`), and the next tick's rebuild keeps it.
+    pub(super) async fn reconcile_firewall(&mut self) {
         if !self.perimeter_config.enabled || self.firewall_applying.is_some() {
             return;
         }
@@ -700,25 +704,26 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let inputs = crate::firewall::rules::PerimeterInputs {
             nodes: self.collect_cluster_node_ips(),
             admitted: self.join_windows.active(std::time::Instant::now()),
+            // LOOP-INLINE: in-memory lock, no I/O
+            published: self.supervisor.port_allocator.ports().await,
         };
-        if self.last_firewall_inputs.as_ref() == Some(&inputs) {
+        if self.last_firewall_inputs.as_ref() == Some(&inputs)
+            && !self.published_ports.needs_rebuild()
+        {
             return;
         }
 
-        let ruleset = match crate::firewall::rules::generate_ruleset(
-            &inputs.config(&self.perimeter_config),
-            &inputs.nodes,
-        ) {
-            Ok(ruleset) => ruleset,
-            Err(e) => {
-                // A malformed operator CIDR never reaches nft (NET8); the
-                // previous ruleset stays in force.
-                eprintln!("warning: firewall ruleset generation failed: {e}");
-                return;
-            }
-        };
-
-        self.spawn_perimeter_apply(ruleset, inputs);
+        // A malformed operator CIDR never reaches nft (NET8); the previous
+        // ruleset stays in force. The apply renders again with the ports
+        // the allocator holds by then.
+        let config = inputs.config(&self.perimeter_config);
+        if let Err(e) =
+            crate::firewall::rules::generate_ruleset(&config, &inputs.nodes, &inputs.published)
+        {
+            eprintln!("warning: firewall ruleset generation failed: {e}");
+            return;
+        }
+        self.spawn_perimeter_apply(config, inputs);
     }
 
     /// Withdraw local routing and poll request release without blocking the agent loop.

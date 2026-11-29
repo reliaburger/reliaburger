@@ -109,50 +109,6 @@ const DEFAULT_SLOTS: u32 = 256;
 /// held an owner for 27 s (#1902); this is twice that, with room to spare.
 const EXIT_POLL_PATIENCE: Duration = Duration::from_secs(60);
 
-/// The fewest unanswered exit polls in a row that make an attempt Unknown,
-/// so one read that hangs past the patience can't do it alone.
-const EXIT_POLL_MIN_MISSES: u32 = 3;
-
-/// A running attempt's exit polls the runtime hasn't answered, in a row.
-struct UnansweredPolls {
-    patience: Duration,
-    since: Option<tokio::time::Instant>,
-    misses: u32,
-}
-
-impl UnansweredPolls {
-    fn new(patience: Duration) -> Self {
-        Self {
-            patience,
-            since: None,
-            misses: 0,
-        }
-    }
-
-    /// The runtime answered: the next miss starts a new run.
-    fn answered(&mut self) {
-        self.since = None;
-        self.misses = 0;
-    }
-
-    /// Count a poll the runtime didn't answer. `Err` with the outcome's
-    /// reason once the misses have lasted the patience, and there have
-    /// been at least [`EXIT_POLL_MIN_MISSES`] of them.
-    fn missed(&mut self, error: &crate::grill::GrillError) -> Result<(), String> {
-        let since = *self.since.get_or_insert_with(tokio::time::Instant::now);
-        self.misses = self.misses.saturating_add(1);
-        let waited = since.elapsed();
-        if self.misses < EXIT_POLL_MIN_MISSES || waited < self.patience {
-            return Ok(());
-        }
-        Err(format!(
-            "no exit poll answered for {:.1}s ({} in a row); last: {error}",
-            waited.as_secs_f64(),
-            self.misses
-        ))
-    }
-}
-
 /// Owned execution backend; host execution retains its separate admission policy.
 pub struct OwnedRunner<G: Grill + Clone> {
     runtime: G,
@@ -265,7 +221,7 @@ impl<G: Grill + Clone> OwnedRunner<G> {
         }
         let identities = match &self.secrets {
             Some((council, ikm)) => crate::sesame::secret::namespace_identities(
-                &council.security_state().await,
+                &*council.security_state().await,
                 resolved.namespace.as_deref().unwrap_or("default"),
                 ikm,
             ),
@@ -696,6 +652,12 @@ impl OwnedRunner<AnyGrill> {
     pub fn supports_host(&self) -> bool {
         self.runtime
             .supports_runtime(crate::grill::records::RuntimeKind::Process)
+    }
+    /// Whether this runner's host tasks start in the node's mount view
+    /// (#714): fresh attempts and native executors both launch through
+    /// the runtime's owner, which builds it.
+    pub fn isolates_host_mounts(&self) -> bool {
+        self.runtime.isolates_host_mounts()
     }
     /// Whether this runner runs a single container task, with CPU or memory
     /// `limits` or without. A singleton preserves the configured runtime's
@@ -1161,7 +1123,8 @@ impl<G: Grill + Clone + 'static> TaskRunner for OwnedRunner<G> {
             // and the next poll asks again. Only polls unanswered for the
             // runner's patience make the outcome Unknown (#2288).
             let observe = async {
-                let mut unanswered = UnansweredPolls::new(self.exit_poll_patience);
+                let mut unanswered =
+                    super::unanswered::UnansweredReads::new("exit poll", self.exit_poll_patience);
                 loop {
                     #[cfg(all(feature = "ebpf", target_os = "linux"))]
                     if namespace_enforced && let Some(policy) = &self.namespace_policy {

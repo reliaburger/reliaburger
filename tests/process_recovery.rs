@@ -27,6 +27,7 @@ fn spec(script: &str) -> OciSpec {
     OciSpec {
         managed_volumes: Vec::new(),
         host_path_sources: Vec::new(),
+        mount_bind_backs: Vec::new(),
         reusable_executor: false,
         host_process: true,
         initialiser: false,
@@ -35,6 +36,7 @@ fn spec(script: &str) -> OciSpec {
             readonly: false,
         },
         process: OciProcess {
+            no_new_privileges: false,
             rlimits: Vec::new(),
             args: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: vec!["OWNER_TEST=preserved".into()],
@@ -47,6 +49,9 @@ fn spec(script: &str) -> OciSpec {
         },
         mounts: vec![],
         linux: OciLinux {
+            seccomp: None,
+            masked_paths: Vec::new(),
+            readonly_paths: Vec::new(),
             namespaces: vec![],
             resources: None,
             cgroups_path: None,
@@ -1080,7 +1085,7 @@ async fn exec_returns_output_only_after_retiring_surviving_children() {
 }
 
 #[tokio::test]
-async fn exec_rejects_empty_commands_and_excessive_output() {
+async fn exec_rejects_empty_commands_and_cuts_excessive_output() {
     let directory = tempfile::tempdir().unwrap();
     let grill = runtime(directory.path());
     let id = InstanceId("default__exec-limits-0".into());
@@ -1119,8 +1124,172 @@ async fn exec_rejects_empty_commands_and_excessive_output() {
         long_request.unwrap().output,
         format!("{}\n", "x".repeat(2048))
     );
-    assert!(oversized.unwrap_err().to_string().contains("1 MiB"));
+    // Past 1 MiB the output is cut, not refused (#2392).
+    let oversized = oversized.unwrap();
+    assert_eq!(oversized.exit_code, 0);
+    assert!(oversized.output.ends_with(CUT_MARKER), "not cut");
     assert_eq!(following.unwrap().output, "still-running\n");
+}
+
+/// What an exec's output ends with once it's been cut at 1 MiB.
+const CUT_MARKER: &str = "[output cut at 1 MiB]\n";
+const MEBIBYTE: usize = 1024 * 1024;
+
+/// #2392: a command that prints 4 MiB gets its first mebibyte back, and a
+/// marker saying the rest was cut, instead of an error and nothing.
+#[tokio::test]
+async fn exec_output_past_the_limit_is_cut_and_the_first_mebibyte_returned() {
+    let directory = tempfile::tempdir().unwrap();
+    let grill = runtime(directory.path());
+    let id = InstanceId("default__exec-cut-0".into());
+    grill.create(&id, &spec("sleep 60")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let result = grill
+        .exec(
+            &id,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "head -c 4194304 /dev/zero | tr '\\0' 'a'".into(),
+            ],
+        )
+        .await;
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+    let result = result.unwrap();
+    assert_eq!(result.exit_code, 0);
+    let output = result.output;
+    assert!(output.len() > MEBIBYTE, "{} bytes", output.len());
+    assert!(
+        output.len() <= MEBIBYTE + 1 + CUT_MARKER.len(),
+        "{} bytes",
+        output.len()
+    );
+    assert!(output.ends_with(CUT_MARKER), "{:?}", &output[MEBIBYTE..]);
+    assert!(output[..MEBIBYTE].bytes().all(|byte| byte == b'a'));
+}
+
+/// The largest `output.stdout` of any exec helper under `owners`.
+fn largest_exec_output(owners: &Path) -> u64 {
+    let Ok(instances) = std::fs::read_dir(owners) else {
+        return 0;
+    };
+    let mut largest = 0;
+    for instance in instances.filter_map(Result::ok) {
+        let Ok(helpers) = std::fs::read_dir(instance.path()) else {
+            continue;
+        };
+        for helper in helpers.filter_map(Result::ok) {
+            if let Ok(metadata) = std::fs::metadata(helper.path().join("output.stdout")) {
+                largest = largest.max(metadata.len());
+            }
+        }
+    }
+    largest
+}
+
+/// #2392: the cap holds while the command runs, not only when its output
+/// is read back, so a chatty command can't fill the node's disk.
+#[tokio::test]
+async fn exec_output_file_never_grows_past_its_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let grill = std::sync::Arc::new(runtime(directory.path()));
+    let id = InstanceId("default__exec-disk-0".into());
+    grill.create(&id, &spec("sleep 60")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let task = {
+        let grill = grill.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            let command = "yes & writer=$!; sleep 2; kill $writer".to_string();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                grill.exec(&id, &["/bin/sh".into(), "-c".into(), command]),
+            )
+            .await
+        })
+    };
+    let owners = directory.path().join("process-owners");
+    let mut largest = 0;
+    while !task.is_finished() {
+        largest = largest.max(largest_exec_output(&owners));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let result = task.await.unwrap();
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+    assert!(
+        largest <= 2 * MEBIBYTE as u64,
+        "output.stdout reached {largest} bytes"
+    );
+    let output = result.expect("exec timed out").unwrap().output;
+    assert!(output.ends_with(CUT_MARKER), "not cut");
+}
+
+/// `voluntary_ctxt_switches` of `pid`: how many times it has gone to sleep.
+#[cfg(target_os = "linux")]
+fn voluntary_switches(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// #2447: an owner whose workload is idle sleeps until something happens,
+/// rather than waking a hundred times a second to look.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_idle_owner_does_not_wake_on_a_timer() {
+    let directory = tempfile::tempdir().unwrap();
+    let grill = runtime(directory.path());
+    let id = InstanceId("default__idle-owner-0".into());
+    grill.create(&id, &spec("sleep 60")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let (record, _) = owner_file(directory.path(), &id);
+    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    let workload = record["phase"]["pid"].as_u64().unwrap();
+    // The workload is the owner's child: field 4 of its stat, after the
+    // parenthesised name.
+    let stat = std::fs::read_to_string(format!("/proc/{workload}/stat")).unwrap();
+    let owner: u32 = stat[stat.rfind(')').unwrap() + 1..]
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Let the start's own traffic settle first.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = voluntary_switches(owner);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let woken = voluntary_switches(owner) - before;
+    // What one owner costs in memory, for the design doc's per-app figure.
+    let memory = std::fs::read_to_string(format!("/proc/{owner}/smaps_rollup")).unwrap_or_default();
+    let proportional = memory.lines().find(|line| line.starts_with("Pss:"));
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+    eprintln!("the idle owner woke {woken} times in 2 s; {proportional:?}");
+    assert!(woken < 40, "the idle owner woke {woken} times in 2 s");
+}
+
+/// #2447: an owner that sleeps until something happens still sees its
+/// workload exit at once.
+#[tokio::test]
+async fn an_owner_sees_its_workload_exit_promptly() {
+    let directory = tempfile::tempdir().unwrap();
+    let grill = runtime(directory.path());
+    let id = InstanceId("default__prompt-exit-0".into());
+    grill.create(&id, &spec("sleep 1")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let started = std::time::Instant::now();
+    stopped(&grill, &id).await;
+    let took = started.elapsed();
+    // One second of sleep, then the exit: well inside the owner's long
+    // safety-net wait, so only a prompt wake-up gets here in time.
+    assert!(took < Duration::from_secs(3), "exit seen after {took:?}");
 }
 
 #[tokio::test]
@@ -1884,5 +2053,102 @@ async fn a_live_launch_keeps_its_environment_until_it_retires() {
             .adopt(&id, &adoption_record(&id, "sleep 30"))
             .await
             .unwrap()
+    );
+}
+
+/// Leave in `owner`, an instance's owner directory, what a crash or power
+/// loss can: an exec helper directory whose record was never written, and
+/// the temporary of an atomic write that never got its rename (#2363).
+fn leave_crash_leftovers(owner: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(owner.join("exec-crashed"))
+        .unwrap();
+    std::fs::write(owner.join(".reliaburger-crashed"), b"{").unwrap();
+}
+
+/// The names in `owner` a crash can leave behind.
+fn owner_leftovers(owner: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(owner)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("exec-") || name.starts_with(".reliaburger-"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// A live launch and its running exec keep every file; its retirement
+/// removes what an earlier crash left, and so does a later startup.
+#[tokio::test]
+async fn retirement_and_startup_remove_what_a_crash_left_behind() {
+    let directory = tempfile::tempdir().unwrap();
+    let owners = directory.path().join("process-owners");
+    let id = InstanceId("default__leftovers-0".into());
+    let owner = owners.join(&id.0);
+    let grill = std::sync::Arc::new(runtime(directory.path()));
+    grill.create(&id, &spec("sleep 60")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let marker = directory.path().join("exec-pid");
+    let command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("echo $$ > '{}'; exec sleep 60", marker.display()),
+    ];
+    let exec = {
+        let grill = grill.clone();
+        let id = id.clone();
+        tokio::spawn(async move { grill.exec(&id, &command).await })
+    };
+    let exec_pid = read_exec_pid(&marker).await;
+    leave_crash_leftovers(&owner);
+    let live = owner_leftovers(&owner);
+    assert_eq!(live.len(), 3, "{live:?}");
+
+    // Startup while the launch and its exec run touches none of it.
+    runtime(directory.path())
+        .remove_owner_leftovers()
+        .await
+        .unwrap();
+    assert_eq!(owner_leftovers(&owner), live);
+    let helper = live
+        .iter()
+        .find(|name| name.starts_with("exec-") && *name != "exec-crashed")
+        .unwrap();
+    assert!(owner.join(helper).join("owner.json").exists());
+    assert!(reliaburger::grill::records::process_start_time(exec_pid).is_some());
+
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+    // The kill interrupts the exec; its answer doesn't matter here.
+    let _ = exec.await;
+    assert!(exec_process_is_gone(exec_pid).await);
+    assert_eq!(owner_leftovers(&owner), Vec::<String>::new());
+
+    // A power cut after retirement: startup recovery tidies it, and an
+    // unpublished preparation abandoned long ago, but keeps the record.
+    leave_crash_leftovers(&owner);
+    let staging = owners.join(".preparing-crashed");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging)
+            .unwrap();
+    }
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::open(&staging)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    let recovered = runtime(directory.path());
+    recovered.remove_owner_leftovers().await.unwrap();
+    assert_eq!(owner_leftovers(&owner), Vec::<String>::new());
+    assert!(!staging.exists());
+    assert_eq!(recovered.state(&id).await.unwrap(), ContainerState::Stopped);
+    assert_eq!(
+        recovered.launch_inventory().await.unwrap().unwrap()[0].instance_id,
+        id
     );
 }

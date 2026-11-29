@@ -33,7 +33,7 @@
 
 release = "0.3.3"
 released = "27 November 2026"
-reviewed = "10 November 2026"
+reviewed = "27 November 2026"
 
 # GitHub milestone numbers, for the links on planned rows.
 [milestones]
@@ -114,10 +114,10 @@ name = "Clusters of hundreds of nodes"
 status = "alpha"
 since = "0.1.0"
 summary = "Nothing stops you adding more nodes, but every release is soaked on three, and measurements at 500 and 1,000 simulated nodes found limits."
-restrictions = "The leader refuses report connections from 500 nodes up, its API slows sharply between 500 and 1,000, and gossip at 1,000 doesn't settle within six minutes."
-issues = [1411, 1412, 1413]
+restrictions = "The leader's API slows sharply between 500 and 1,000 nodes, and gossip at 1,000 doesn't settle within six minutes."
+issues = [1412, 1413]
 docs = ["docs/qualification/2026-10-28-hollow-nodes.md"]
-evidence = "Hollow-node record of 28 October 2026 (measurements, not a gate) and #1411-#1413 in Later. Every soak is three nodes (docs/website/index.html, 'What the soaks don't prove')."
+evidence = "Hollow-node record of 28 October 2026 (measurements, not a gate) and #1412-#1413 in Later; since 0.3.4 the leader admits every report from 500 nodes instead of refusing thousands (#1411). Every soak is three nodes (docs/website/index.html, 'What the soaks don't prove')."
 
 [[group.feature]]
 name = "Contributor clusters from a checkout"
@@ -294,7 +294,7 @@ status = "planned"
 milestone = "0.4.0"
 summary = "Cordon, drain and uncordon, and cold moves that carry volumes."
 restrictions = "Today a managed-volume app stays with its node. Keeping memory across a move is planned for VM apps only (0.4.5); container checkpoints by CRIU are in Later (#658)."
-issues = [2106, 656, 657, 659]
+issues = [2106, 656, 657, 658, 659]
 docs = ["docs/roadmap.md#releases-after-010"]
 evidence = "Roadmap 0.4.0; issues in milestone 0.4.0."
 
@@ -360,10 +360,10 @@ name = "Host jobs"
 status = "beta"
 since = "0.2.0"
 summary = "Allowlisted host commands, for speed when you don't need a container boundary."
-restrictions = "No isolation. Each binary must be allowlisted, explicit runc mode refuses them, and task arrays need `mount_isolation = false` until they can run under process mount isolation."
+restrictions = "No container boundary. Each binary must be allowlisted and explicit runc mode refuses them. From 0.4.0 they run in a mount view that hides Bun's paths, which needs Linux and a root Bun; elsewhere a node with `mount_isolation` on refuses them."
 issues = [714]
 docs = ["docs/manual/14_batch-jobs.md#execution-and-capacity-limits"]
-evidence = "The gate runs process jobs (504,800 in the 0.2.7 V02 fast tier), with mount_isolation=false. TODO(#714) in src/bun/task_array_node.rs; `relish test` refuses host workloads until #714."
+evidence = "The gate runs process jobs (504,800 in the 0.2.7 V02 fast tier), with mount_isolation=false. tests/host_mount_isolation.rs (make test-linux) proves a fresh job and a native task can't see Bun's paths under the 0.4.0 view."
 
 [[group.feature]]
 name = "Resident model workers"
@@ -538,7 +538,7 @@ evidence = "Every staged install enrols two nodes this way (2026-11-07 record, '
 name = "API tokens with roles and scopes"
 status = "ready"
 since = "0.1.0"
-summary = "Tokens carry a role and namespace scopes, expire after 90 days by default, and rotate with a grace period."
+summary = "Tokens carry a role and namespace scopes and rotate with a grace period. Deployer and read-only tokens expire after 90 days by default; admin tokens don't expire."
 restrictions = "On a plaintext cluster, the first API token needs a master key; `relish token create` refuses it without one."
 issues = []
 docs = ["docs/manual/10_security.md#api-tokens"]
@@ -548,8 +548,8 @@ evidence = "Rotation and lifetimes since 0.1.6. The gate's harness runs with its
 name = "Workload identity"
 status = "ready"
 since = "0.1.0"
-summary = "Every workload gets a SPIFFE certificate that rotates on its own."
-restrictions = ""
+summary = "Every app instance on a cluster gets a SPIFFE certificate that rotates on its own."
+restrictions = "Job tasks don't get an identity yet, and a standalone node issues none."
 issues = []
 docs = ["docs/manual/10_security.md#workload-identity"]
 evidence = "Gate: 9 workload identity rotations per node in the 0.2.7 V02 fast tier (soak-identity app)."
@@ -670,13 +670,13 @@ evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-check
 
 [[group.feature]]
 name = "Snapshots and scheduled backups"
-status = "beta"
+status = "ready"
 since = "0.1.0"
 summary = "Instant copy-on-write snapshots of managed volumes, on a schedule, uploaded off the node."
-restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots. The uploader hasn't been qualified under power cuts."
-issues = [287]
+restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots."
+issues = []
 docs = ["docs/manual/11_images-and-volumes.md#snapshots"]
-evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations). V02 leftovers (#287, Later): the snapshot uploader under power cuts."
+evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations). Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
 
 [[group.feature]]
 name = "Moving volumes between nodes"
@@ -700,9 +700,9 @@ status = "ready"
 since = "0.1.0"
 summary = "An OCI registry built into the cluster: push once and nodes pull layers from each other."
 restrictions = "Deleting by digest isn't supported: an image leaves by losing its tags. One Bun per writable image store."
-issues = [2128]
+issues = []
 docs = ["docs/manual/11_images-and-volumes.md#where-images-come-from", "docs/design/registry-pickle.md"]
-evidence = "Gate: 7 images pushed and re-verified in the 0.2.7 V02 fast tier (Data). Manual 'Deleting a tag'; docs/README 'Scope and limits'. 0.3.0 ships with #2128: in its 8-hour final, one of 59 catalogue deploys from the cluster registry stalled for 5 minutes after a disk fault and recovered by itself, cause unverified. It didn't recur in 0.3.1's, 0.3.2's or 0.3.3's gates, but each ships with it: two possible causes are fixed in 0.3.1, 0.3.2 logs what a stalled helper is doing, and the cause isn't proven."
+evidence = "Gate: 7 images pushed and re-verified in the 0.2.7 V02 fast tier (Data). Manual 'Deleting a tag'; docs/README 'Scope and limits'. In 0.3.0's 8-hour final, one of 59 catalogue deploys from the cluster registry stalled for 5 minutes after a disk fault and recovered by itself (#2128). It didn't recur in 0.3.1's, 0.3.2's or 0.3.3's gates. Two possible causes are fixed in 0.3.1, 0.3.2 logs what a stalled exec helper is doing, and since 0.3.4 each round of the test's status reads has its own bound, so a stall names its step. The 0.3.0 cause stays unproven."
 
 [[group.feature]]
 name = "Building images in the cluster"
@@ -744,7 +744,7 @@ title = "Observability: metrics, logs and alerts"
 name = "Metrics"
 status = "ready"
 since = "0.1.0"
-summary = "Each node scrapes its own workloads, including anything with `prometheus.io` annotations, and `relish metrics`, `relish top`, the TUI and the dashboard read them."
+summary = "Each node scrapes the apps that ask for it with `metrics = {}`, and `relish metrics`, `relish top`, the TUI and the dashboard read them. An imported Kubernetes manifest gets `metrics` from its `prometheus.io` annotations."
 restrictions = "No PromQL: read metrics through `relish metrics`, the dashboards and the API."
 issues = []
 docs = ["docs/manual/04_observability.md#metrics"]
@@ -1067,7 +1067,7 @@ status = "beta"
 since = "0.2.8"
 summary = "Ask the cluster why it did something, with one merged timeline of an incident."
 restrictions = "The `/v1/timeline` endpoint, GitOps and log events are #1084 in 0.4.2."
-issues = []
+issues = [1084]
 docs = ["docs/manual/07_diagnostics.md#relish-timeline-what-changed-and-why-did-it-do-that"]
 evidence = "Shipped in 0.2.8 (#1685); unit and cluster tests on the train, and the five-minute tour's kill step. #1084 (machine-readable timeline) in 0.4.2."
 
@@ -1092,11 +1092,11 @@ name = "Policies"
 status = "beta"
 since = "0.2.4"
 summary = "CEL rules kept in the council deny, warn about or audit an apply, or fill in fields an app leaves out, for `relish apply` and GitOps alike."
-restrictions = "Apps that arrive in a job manifest aren't fenced by policies yet, and policy audit of jobs is incomplete."
-issues = [1312, 1322]
+restrictions = "A policy committed while a job manifest deploys doesn't stop that manifest's apps, which were judged when it was applied. A policy GitOps writes leaves no audit record on the node, only the git and sync history."
+issues = [1312]
 docs = ["docs/manual/10_security.md#policies"]
-evidence = "Gate: three soak policies checked in force 118 times (0.2.7 V02 fast tier, Data); 0.2.4 exit test #1126. Beta for the open follow-ups #1312 and #1322 (no milestone)."
-needs_maintainer = "The gate exercises policies, so this is Ready but for #1312 and #1322. Are those serious enough to hold it at Beta?"
+evidence = "Gate: three soak policies checked in force 118 times (0.2.7 V02 fast tier, Data); 0.2.4 exit test #1126. Since 0.3.4 the audit judges a job by the image it declared, tag and digest, as it does an app (#1322). Beta for the open follow-up #1312 (Later)."
+needs_maintainer = "The gate exercises policies, so this is Ready but for #1312. Is that serious enough to hold it at Beta?"
 
 [[group.feature]]
 name = "Templates"
@@ -1114,9 +1114,9 @@ status = "beta"
 since = "0.2.4"
 summary = "A controller is an ordinary app with a namespace-scoped token that reads the API and event stream and claims the apps it manages with an `owner`."
 restrictions = "Before 1.0, any release may change the JSON shapes it reads and writes."
-issues = [1322]
+issues = []
 docs = ["docs/manual/15_writing-a-controller.md", "docs/manual/15_writing-a-controller.md#how-stable-is-this"]
-evidence = "Shapes pinned by snapshot tests (manual 15 'How stable is this?'); 0.2.4 exit test #1126. Since 0.3.3 a controller reads one app's spec back, redacted (`GET /v1/apps/{app}/{namespace}/spec`), and a scoped token sees its own events on a busy cluster; the rest of #1322 is in 0.3.4."
+evidence = "Shapes pinned by snapshot tests (manual 15 'How stable is this?'); 0.2.4 exit test #1126. Since 0.3.3 a controller reads one app's spec back, redacted (`GET /v1/apps/{app}/{namespace}/spec`), and a scoped token sees its own events on a busy cluster (#1322)."
 
 [[group.feature]]
 name = "Wasm extension modules"
@@ -1149,7 +1149,7 @@ name = "Web dashboard"
 status = "beta"
 since = "0.1.0"
 summary = "`relish dashboard` opens a read-only web dashboard through your authenticated CLI session."
-restrictions = "Read-only."
+restrictions = "Read-only through `relish dashboard`. Signed in on the leader's own port, its Proposals page can approve, reject and undo a proposal with your API token."
 issues = []
 docs = ["docs/manual/04_observability.md#events-and-dashboards", "docs/design/ui-brioche.md"]
 evidence = "Documented and tested; not exercised by the release gate."
@@ -1179,7 +1179,7 @@ name = "`relish test`"
 status = "ready"
 since = "0.1.0"
 summary = "A live-cluster test catalogue you can point at your own cluster."
-restrictions = "Refuses host workloads until they can run under process mount isolation."
+restrictions = "Skips host workload cases on a node that can't build the mount view its `mount_isolation` asks for (before 0.4.0, on every node with it on)."
 issues = [714]
 docs = ["docs/manual/07_diagnostics.md#relish-test-does-the-cluster-do-what-it-says"]
 evidence = "Gate: the catalogue pulse in every V02 run (0.2.7 fast tier). Manual 07 names #714."

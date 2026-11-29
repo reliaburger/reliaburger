@@ -1167,6 +1167,7 @@ mod tests {
         let spec = crate::grill::oci::OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -1177,6 +1178,7 @@ mod tests {
                 readonly: false,
             },
             process: crate::grill::oci::OciProcess {
+                no_new_privileges: false,
                 rlimits: Vec::new(),
                 args: vec!["/bin/sleep".to_string(), "30".to_string()],
                 env: vec!["TEST=1".to_string()],
@@ -1189,6 +1191,9 @@ mod tests {
             },
             mounts: vec![],
             linux: crate::grill::oci::OciLinux {
+                seccomp: None,
+                masked_paths: Vec::new(),
+                readonly_paths: Vec::new(),
                 namespaces: vec![],
                 resources: None,
                 cgroups_path: None,
@@ -1256,6 +1261,7 @@ mod tests {
         let spec = crate::grill::oci::OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -1266,6 +1272,7 @@ mod tests {
                 readonly: false,
             },
             process: crate::grill::oci::OciProcess {
+                no_new_privileges: false,
                 rlimits: Vec::new(),
                 args: vec![
                     "/bin/sh".to_string(),
@@ -1284,6 +1291,9 @@ mod tests {
             },
             mounts: vec![],
             linux: crate::grill::oci::OciLinux {
+                seccomp: None,
+                masked_paths: Vec::new(),
+                readonly_paths: Vec::new(),
                 namespaces: vec![],
                 resources: None,
                 cgroups_path: None,
@@ -1357,6 +1367,7 @@ mod tests {
         let spec = crate::grill::oci::OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -1367,6 +1378,7 @@ mod tests {
                 readonly: false,
             },
             process: crate::grill::oci::OciProcess {
+                no_new_privileges: false,
                 rlimits: Vec::new(),
                 args: vec!["sleep".to_string(), "300".to_string()],
                 env: vec![],
@@ -1379,6 +1391,9 @@ mod tests {
             },
             mounts: vec![],
             linux: crate::grill::oci::OciLinux {
+                seccomp: None,
+                masked_paths: Vec::new(),
+                readonly_paths: Vec::new(),
                 namespaces: vec![],
                 resources: None,
                 cgroups_path: None,

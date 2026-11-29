@@ -32,8 +32,14 @@ pub struct WorkloadInstance {
     pub state: ContainerState,
     /// Health check counters for this instance.
     pub health_counters: HealthCounters,
-    /// Number of times this instance has been restarted.
+    /// Number of times this instance has been restarted, over its life:
+    /// what `relish apps` shows as RESTARTS.
     pub restart_count: u32,
+    /// How far up its backoff the instance is: like `restart_count`, but
+    /// back to 0 once a run lasts [`RESTART_FORGIVEN_AFTER`] (#2373).
+    ///
+    /// [`RESTART_FORGIVEN_AFTER`]: crate::bun::restart::RESTART_FORGIVEN_AFTER
+    pub backoff_step: u32,
     /// When the last restart occurred.
     pub last_restart: Option<Instant>,
     /// Host port allocated for this instance, if any.
@@ -289,18 +295,25 @@ impl<G: Grill> WorkloadSupervisor<G> {
     }
 
     /// The host process workloads this node runs, as `admit_app` judges
-    /// them: the runtime must run host processes, mount isolation must be
-    /// off (#714), and only the allowlisted binaries run. The leader
-    /// places `exec` and `script` apps on this (#702).
+    /// them: the runtime must run host processes, and build the mount view
+    /// when `mount_isolation` is on (#714), and only the allowlisted
+    /// binaries run. The leader places `exec` and `script` apps on this
+    /// (#702).
     pub fn process_capability(&self) -> crate::meat::cluster_state::ProcessWorkloadCapability {
         let config = self.process_manager.config();
         crate::meat::cluster_state::ProcessWorkloadCapability {
             enabled: self
                 .grill
                 .supports_runtime(crate::grill::records::RuntimeKind::Process)
-                && !config.mount_isolation,
+                && !self.mount_isolation_unavailable(),
             allowed_binaries: config.allowed_binaries.clone(),
         }
+    }
+
+    /// Whether `[process_workloads] mount_isolation` is on and this node's
+    /// runtime can't build the view, so it refuses every host workload.
+    fn mount_isolation_unavailable(&self) -> bool {
+        self.process_manager.config().mount_isolation && !self.grill.isolates_host_mounts()
     }
 
     /// Whether this node's runtime runs containers, which an image app
@@ -427,7 +440,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
         self.admit_gpu(app_name, spec.gpu.unwrap_or(0))?;
         self.admit_rootless_limits(
             app_name,
-            spec.memory.is_some() || spec.cpu.is_some(),
+            spec.memory.is_some() || spec.cpu.is_some() || spec.pids.is_some(),
             spec.exec.is_some() || spec.script.is_some(),
         )?;
         self.admit_egress(
@@ -561,24 +574,20 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 },
             ));
         }
-        // Mount-namespace isolation for host `exec`/`script` workloads is
-        // documented and on by default (on Linux), but it is NOT implemented:
-        // the process is spawned with no namespace of its own. Refuse a host
-        // workload that requests isolation rather than run it unprotected while
-        // signalling that it's contained — such a process reads every other
-        // workload's volumes and the node's identity/secret material as root.
-        // An operator who accepts an unisolated host process must say so
-        // explicitly with `mount_isolation = false`.
+        // Under `mount_isolation` (on by default on Linux) a host workload
+        // runs in a mount view that hides Bun's paths (#714). A node that
+        // can't build one (macOS, a non-root Bun) refuses the workload
+        // rather than run it unprotected while signalling that it's
+        // contained: such a process reads every other workload's volumes and
+        // the node's identity and secret material as root.
         let is_host_workload = exec.is_some() || script.is_some();
-        if is_host_workload && self.process_manager.config().mount_isolation {
+        if is_host_workload && self.mount_isolation_unavailable() {
             return Err(BunError::DeployFailed {
                 app_name: app_name.to_string(),
-                reason: "process workload requests mount isolation \
-                         ([process_workloads] mount_isolation, on by default on Linux) but \
-                         mount-namespace isolation is not yet implemented; set \
-                         mount_isolation = false to run it unisolated on the host, or run it \
-                         as a container instead"
-                    .to_string(),
+                reason: format!(
+                    "process workload rejected: {}",
+                    crate::grill::mount_view::UNAVAILABLE
+                ),
             });
         }
         Ok(())
@@ -871,6 +880,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 state: ContainerState::Pending,
                 health_counters: HealthCounters::new(),
                 restart_count: 0,
+                backoff_step: 0,
                 last_restart: None,
                 host_port,
                 container_ip: None,
@@ -1096,10 +1106,16 @@ impl<G: Grill> WorkloadSupervisor<G> {
             });
         }
 
-        // Check backoff timing
+        // A long run since the last restart forgives the earlier ones, so a
+        // crash after months of uptime waits seconds, not five minutes.
+        if instance.last_restart.is_some_and(|last| {
+            now.saturating_duration_since(last) >= crate::bun::restart::RESTART_FORGIVEN_AFTER
+        }) {
+            instance.backoff_step = 0;
+        }
         let required_backoff = instance
             .restart_policy
-            .compute_backoff(instance.restart_count);
+            .compute_backoff(instance.backoff_step);
         if let Some(last) = instance.last_restart
             && now.duration_since(last) < required_backoff
         {
@@ -1116,6 +1132,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
         instance.state = instance.state.transition_to(ContainerState::Pending)?;
         instance.retry_pending = false;
         instance.restart_count += 1;
+        instance.backoff_step = instance.backoff_step.saturating_add(1);
         instance.last_restart = Some(now);
         instance.health_counters.reset();
 
@@ -1216,6 +1233,7 @@ mod tests {
             health: None,
             memory: None,
             cpu: None,
+            pids: None,
             gpu: None,
             env: Default::default(),
             config_file: Vec::new(),
@@ -1342,9 +1360,16 @@ mod tests {
                 .unwrap_or_default()
                 .is_empty()
         );
+        // The runtime pins its subnet in `.network-leases.json` (and its
+        // lock) when it's built (#2420); no refused app may leave a bundle.
         assert!(
             std::fs::read_dir(root.path().join("bundles"))
-                .map(|mut entries| entries.next().is_none())
+                .map(|entries| entries.filter_map(Result::ok).all(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".network-leases")
+                }))
                 .unwrap_or(true)
         );
     }
@@ -2004,6 +2029,7 @@ mod tests {
         let instance = sup.get_instance_mut(&ids[0]).unwrap();
         instance.state = ContainerState::Stopped;
         instance.restart_count = 1;
+        instance.backoff_step = 1;
         instance.last_restart = Some(now);
 
         // Too soon: backoff for restart_count=1 is 2s
@@ -2018,6 +2044,34 @@ mod tests {
             .await
             .unwrap();
         assert!(restarted);
+    }
+
+    #[tokio::test]
+    async fn a_long_healthy_run_forgives_earlier_restarts() {
+        let mut sup = test_supervisor();
+        let now = Instant::now();
+        let spec = basic_app_spec(Some(8080));
+        let ids = sup.deploy_app("web", "default", &spec, now).await.unwrap();
+
+        let instance = sup.get_instance_mut(&ids[0]).unwrap();
+        instance.restart_count = 9;
+        instance.backoff_step = 9;
+        instance.last_restart = Some(now);
+        instance.state = ContainerState::Stopped;
+
+        // An hour of running since the last restart forgives the earlier
+        // ones, so the next crash backs off as a fresh instance's would.
+        let later = now + Duration::from_secs(3600);
+        assert!(sup.maybe_restart(&ids[0], later).await.unwrap());
+        sup.get_instance_mut(&ids[0]).unwrap().state = ContainerState::Stopped;
+        assert!(
+            sup.maybe_restart(&ids[0], later + Duration::from_secs(3))
+                .await
+                .unwrap()
+        );
+
+        // RESTARTS stays a lifetime count.
+        assert_eq!(sup.get_instance(&ids[0]).unwrap().restart_count, 11);
     }
 
     #[tokio::test]
@@ -2070,24 +2124,42 @@ mod tests {
         assert_eq!(ids.len(), 1);
     }
 
-    #[tokio::test]
-    async fn host_workload_requesting_mount_isolation_is_refused() {
-        // Even with the binary allowlisted, a host workload that requests mount
-        // isolation (the Linux default) is refused: mount-namespace isolation
-        // is not implemented, so admitting it would run an unprotected host
-        // process while signalling it is contained. Only an explicit
-        // `mount_isolation = false` opt-out (see `allowlisted_host_exec_runs`)
-        // admits an unisolated host workload.
+    /// A supervisor with `/usr/bin/python3` allowlisted and mount isolation
+    /// on, over a runtime that can or can't build the view.
+    fn supervisor_under_isolation(isolates: bool) -> WorkloadSupervisor<MockGrill> {
         let grill = MockGrill::new();
-        let port_allocator = PortAllocator::new(30000, 31000);
-        let mut sup = WorkloadSupervisor::with_process_config(
+        grill.set_isolates_host_mounts(isolates);
+        WorkloadSupervisor::with_process_config(
             grill,
-            port_allocator,
+            PortAllocator::new(30000, 31000),
             crate::config::process_workloads::ProcessWorkloadsConfig {
                 allowed_binaries: vec![std::path::PathBuf::from("/usr/bin/python3")],
                 mount_isolation: true,
             },
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn host_workload_runs_under_available_mount_isolation() {
+        let mut sup = supervisor_under_isolation(true);
+        let spec = exec_app_spec("/usr/bin/python3");
+        let ids = sup
+            .deploy_app("runner", "default", &spec, Instant::now())
+            .await
+            .expect("an isolating runtime runs the host workload");
+        assert_eq!(ids.len(), 1);
+        assert!(sup.process_capability().enabled);
+    }
+
+    #[tokio::test]
+    async fn host_workload_is_refused_where_mount_isolation_is_unavailable() {
+        // Even with the binary allowlisted, a node that can't build the
+        // view (macOS, a non-root Bun) refuses a host workload under mount
+        // isolation, rather than run it unprotected while signalling that
+        // it's contained. Only an explicit `mount_isolation = false` opt-out
+        // (see `allowlisted_host_exec_runs`) admits an unisolated one.
+        let mut sup = supervisor_under_isolation(false);
+        assert!(!sup.process_capability().enabled);
         let spec = exec_app_spec("/usr/bin/python3");
         let err = sup
             .deploy_app("runner", "default", &spec, Instant::now())
@@ -2095,6 +2167,7 @@ mod tests {
             .unwrap_err();
         match err {
             BunError::DeployFailed { reason, .. } => {
+                assert!(reason.contains("can't provide"), "reason: {reason}");
                 assert!(reason.contains("mount_isolation"), "reason: {reason}");
             }
             other => panic!("expected DeployFailed, got {other:?}"),

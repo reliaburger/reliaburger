@@ -1485,16 +1485,80 @@ in desired state needs the task-array machinery, so #1119 covered it by
 review (#1322). The tests now go through the real router instead, which
 already has that machinery: they submit a job to `/v1/jobs/runs`, commit a
 jobs policy, and read the audit. One checks a scheduled job is judged with
-its schedule put back, by a rule that names `job.schedule`. Two pin
-decisions the review left open. A one-off job is judged while a run refers
+its schedule put back, by a rule that names `job.schedule`. Another pins a
+decision the review left open: a one-off job is judged while a run refers
 to it; once its last run is pruned its definition expires, and so does its
 place in the audit, because a job that will never run again has nothing
-left to refuse. And a job pinned as `report:latest@sha256:…` is judged as
-`report:latest`. Apps escape that because #1118 keeps the declared spec next
-to the stored one; jobs have no declared spec, so `unbound` can't tell a
-digest the caller wrote from one the leader bound. Keeping one means new
-fields in Raft state and job definitions, a protocol and state bump, so it
-waits for a release that bumps them anyway.
+left to refuse.
+
+The third decision didn't stay a decision for long. Take a job pinned as
+`report:latest@sha256:…`. It runs exactly that digest, so a rule against
+`:latest` has nothing to say about it. But the audit judged it as
+`report:latest`, because it read every job image back through `unbound`.
+It had to: `report:latest` bound by the leader is stored as
+`report:latest@sha256:…` too, and nothing in the definition said which of
+the two the caller wrote. Apps escaped that because #1118 keeps the declared
+spec beside the stored one. Since 0.3.4 jobs do the same.
+
+What does a job's declared spec hold? We looked at what admission changes.
+Policy defaults fill in apps, not jobs. Binding swaps a tag for a digest,
+and a signature check pins a signed image the same way. That's the whole
+list, and both touch only the image. So `JobDefinition` grew one field
+rather than a second copy of itself:
+
+```rust
+/// The image the job declared, kept when admission bound its tag to a
+/// digest or pinned a signed image, so the stored image differs.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub declared_image: Option<String>,
+```
+
+`declared_spec()` is `to_spec()` with that image put back, and the audit
+judges it. A whole `JobSpec` would have doubled every definition, and they
+all count against a 20 KiB cap. If jobs ever take policy defaults, the
+field grows into a spec then.
+
+Admission settles the field in one place, `admit_definition`, which every
+route that keeps a definition calls:
+
+```rust
+let declared = definition.template.image.clone();
+super::task_array_api::admit_template_image(state, binder, &mut definition.template).await?;
+definition.settle_declared_image(declared);
+```
+
+and `settle_declared_image` is one line:
+
+```rust
+self.declared_image = declared.filter(|declared| {
+    self.template.image.as_deref() != Some(declared.as_str())
+});
+```
+
+`Option::filter` keeps the value only when the closure says yes, so the
+field is `None` whenever the image came through unchanged. One stored form
+for one definition matters here: the definition's digest decides whether a
+retried submission is the same run, and `validate` refuses a declared image
+equal to the stored one, or one beside no image at all. `/v1/jobs/runs`
+takes a whole `JobDefinition` as JSON, so a caller could name a
+`declared_image` of their own. `admit_definition` clears it before anything
+reads it: the declared image is what admission saw, never what the request
+claims.
+
+The awkward part was the two writes that don't carry definitions. A batch
+(`RegisterJobs`) and a job manifest (`DeployBegin`) carry `JobSpec`s, and
+the store turns them into definitions itself, later in a deployment's case,
+once its apps commit. A `JobSpec` is the manifest's own type, so a field
+there would be one any manifest could set. Instead each write carries a map
+beside its specs, `declared_images: BTreeMap<String, String>`, job name to
+image, and a deployment keeps it in its record until its jobs commit. The
+store refuses a name the write doesn't carry, and a replayed deployment
+must match its declared images as well as its config.
+
+`JobDefinition` and `DeploymentRecord` refuse unknown fields, and they live
+in Raft state, so an older node can't read what a newer one writes. That's
+a protocol and state bump, which is why this waited for a release that
+bumped the format anyway: 0.3.4.
 
 ### The exec secret provider
 
@@ -1935,8 +1999,8 @@ fields into the instance's spec as a `StopPolicy`:
 
 ```rust
 pub struct StopPolicy {
-    #[serde(default)]
-    pub signal: StopSignal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<StopSignal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grace: Option<Duration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2068,6 +2132,96 @@ holds up a reboot, and a node that takes minutes to reboot makes every OS
 rollout slower. Moving the app off the node first is the better answer for
 anything that needs longer, and it's what the rollout does for every app it
 can move.
+
+#### The image has a say too
+
+Look at the `signal` field above. It started life as a plain `StopSignal`
+with SIGTERM as its default, and that turned out to be one default too many.
+Images carry a stop signal of their own: a Dockerfile's `STOPSIGNAL` lands
+in the image config as `StopSignal`, and the official nginx image sets it to
+SIGQUIT, which is nginx's graceful shutdown. Docker and Kubernetes send it
+when you don't say otherwise. We sent SIGTERM, which tells nginx to drop
+everything at once (#1309).
+
+The fix sounds like one line: use the image's signal when the app doesn't
+name one. But with a plain `StopSignal`, "the app doesn't name one" and "the
+app asked for SIGTERM" are the same value. An app that sets `stop_signal =
+"SIGTERM"` on purpose, because its image's choice is wrong for it, must get
+SIGTERM. So the field became `Option<StopSignal>`, and the order is a chain
+of `Option`s:
+
+```rust
+pub fn signal_with_image(policy: Option<&Self>, image: Option<StopSignal>) -> StopSignal {
+    policy
+        .and_then(|policy| policy.signal)
+        .or(image)
+        .unwrap_or_default()
+}
+```
+
+If you write Go, read `and_then` as "if there's a policy, look inside it",
+`or` as "otherwise take this one", and `unwrap_or_default` as "otherwise the
+type's `Default`", which is SIGTERM. No sentinel value, and the compiler
+made us visit every place that built a policy with a bare signal.
+
+The harder question was where to keep the image's answer. The stop policy
+lives in the instance's `OciSpec`, which runc writes to its intent journal
+before it does anything else, so a crash at any point leaves a record of
+what was asked for. The image is pulled after that, so the intent's spec
+can't hold the image's signal, and we can't change it afterwards either:
+adoption after a restart compares that spec with the supervisor's, field by
+field. Keeping the signal in memory would have been easy, and it would have
+been wrong after every Bun upgrade, which keeps containers running and
+forgets everything in memory.
+
+So the intent got one more field beside the spec, `image_stop_signal`,
+written by `record_image_stop_signal` once the image config is read and
+before the container starts, the same way `retain_network` records an
+address once it's reserved. `RuntimeIntent::stop_signal` puts the chain
+above together, and `runc kill` sends what it returns. An image that asks for
+a signal we can't send (systemd images want `SIGRTMIN+3`) still runs; Bun
+logs it, and the stop sends SIGTERM. Docker would run that image, so
+refusing it would only make Reliaburger the odd one out.
+
+The test that proves it runs nginx under real runc, stops it, and reads
+nginx's own log for `signal 3 (SIGQUIT) received`, then does the same with
+`stop_signal = "SIGTERM"` and expects signal 15. It's the only way to know
+the signal reached PID 1 rather than just our journal.
+
+#### A deadline that knows the app
+
+One deadline didn't move with the hooks. When the leader moves a replica off
+a node, the node's placement loop sends its agent a retirement and waits for
+the answer, but only for `retire_timeout`, which was sized for the node's
+10 s grace. An app with a two-minute `stop_grace` overran it every time. The
+loop logged a timeout, kept ownership, asked again on its next pass, and
+that second request joined the stop still running. It worked, but it said
+"failed" for a stop that was going exactly as planned. That matters more in
+0.4.0, because a drain retires everything on a node through this path.
+
+The fix is `retirement_deadline`: the base deadline plus what the app's own
+hooks add, its whole `pre_stop_timeout`, whatever its `stop_grace` exceeds
+the node's 10 s by, and a stop for each sidecar, since they go one at a time
+after their app. The loop already has the spec: an assignment it finished
+deploying is recorded as `Applied`, with the serialised `AppSpec` as its
+fingerprint.
+
+Writing it met the borrow checker in a way worth showing. The retirements
+are a lazy stream, built by mapping over the apps to remove, and a first
+draft read each deadline from `applied` inside that `map`. But the loop
+below it updates `applied` as each retirement finishes, and a lazy iterator
+keeps its borrow alive until it's done:
+
+```text
+error[E0502]: cannot borrow `*applied` as mutable because it is also borrowed as immutable
+```
+
+In Go this would compile and read the map while you wrote to it. Rust
+refuses, so the deadlines are now read first, into a `Vec`, and the stream
+owns that. A `Pending` assignment has no spec, so it keeps the base
+deadline. That's the honest limit: an app whose deploy never finished, or
+whose instances weren't all running when the node restarted, can still
+overrun and be asked twice.
 
 ### Sidecars
 
@@ -3655,6 +3809,39 @@ a 404 whose `error` says the leader may run an older release, the rule
 #2302 settled for every forwarded read. Adding a route is additive, so the
 protocol version stays where it was.
 
+The rule only holds if every read of a spec follows it, and one didn't.
+Each deploy history entry carries the spec that deploy ran, and `GET
+/v1/deploys/history/{app}` handed the entries back whole to any token, so a
+read-only token got from the history route exactly what the spec route took
+out (#2400). The history route now runs each entry's spec through the same
+`redact_spec`, made `pub(crate)` for it, unless the caller is the service
+principal:
+
+```rust
+if let Some(spec) = entry.row.spec.as_mut() {
+    **spec = crate::bun::spec_read::redact_spec(spec, "spec", &mut Vec::new());
+}
+```
+
+`spec` is a `&mut Box<AppSpec>` here, so it takes two `*`s to reach the
+`AppSpec`: one through the reference, one through the box. The exception
+is there because nodes read each other's history over this same route, and
+a rollback applies what they return; a peer that got `[redacted]` back
+would roll the app onto the placeholder. The first version forgot the
+cluster with no tokens yet, where a peer sends no token at all and the
+handler sees no `AuthContext`: `make test-cluster` caught a rollback
+restoring `VERSION = "[redacted]"`. With no tokens nothing is
+access-controlled anyway, so `Option::is_none_or` now reads "no caller, or
+the service principal" in one call. A rollback on the node you asked
+calls `cluster_deploy_history` in-process, and only the handler redacts,
+so that path never sees a redacted spec. The dashboard's env page followed
+the same rule for the same reason: a browser session is read-only, so
+`safe_env` now shows `[redacted]` for a plain value, as it already did
+`[encrypted]` for a sealed one, and keeps a provider reference.
+`deploy_history_leaves_out_env_values_and_config_content` and
+`a_peer_reading_history_for_a_rollback_still_gets_the_full_spec` pin both
+sides.
+
 **A scoped token's events, filtered first.** A controller reads events
 through a token scoped to its namespace (#1125). The first version read
 each node's whole buffer, merged them, took the newest `limit` and only then
@@ -4117,6 +4304,23 @@ it serving until every node has dropped its backend (#1355). A node that
 never confirms mustn't hold the stop for ever, so the test answers
 "pending" to every ask, on tokio's paused clock, and checks the wait gives
 up at its 5 s patience, not before and not after.
+
+The image's signal and the retirement deadline (#1309) have tests at each
+layer. `an_image_stop_signal_is_read_by_name_or_by_its_linux_number` and its
+refusing twin cover the image's spelling, and
+`the_apps_own_signal_beats_the_images_and_sigterm_is_the_last_resort` pins
+the order. `an_image_stop_signal_survives_recovery_and_yields_to_the_apps_own`
+records SIGQUIT in a real intent journal, drops the claim, reads the journal
+back as a restarted Bun would, and still gets SIGQUIT. Under `make
+test-linux`, `runc_stops_an_image_with_its_stopsignal_unless_the_app_names_one`
+is the nginx test above. For the deadline,
+`the_retirement_deadline_grows_with_pre_stop_and_a_long_stop_grace` and three
+siblings check the arithmetic, and
+`an_app_whose_stop_hooks_outlast_the_base_deadline_retires_first_time` runs
+the placement loop against a stand-in agent whose stop takes 2 s, with a
+1 s base deadline and a 3 s `pre_stop_timeout`. It must see exactly one
+retirement. With the old deadline it never finished: each attempt timed out
+after a second and the next began a fresh two-second stop.
 
 ### Testing sidecars
 

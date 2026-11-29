@@ -258,6 +258,192 @@ pub struct ExpireManifest {
     pub untagged_at_unix_ms: u64,
 }
 
+/// Untag one tag that tag retention (`[images] keep_tags`) found beyond the
+/// newest N of its repository (#2539).
+///
+/// The leader plans it; the state machine rechecks at apply time, so a tag
+/// pushed again, pinned since, or back among the newest N survives. Like a
+/// [`DeleteTag`], it only untags: the image stays pullable by digest until
+/// [`ExpireManifest`] removes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneTag {
+    /// Repository holding the tag.
+    pub repository: String,
+    /// The tag to remove.
+    pub tag: String,
+    /// When the tag was pushed, as the leader saw it. Apply refuses if the
+    /// tag has been pushed again since.
+    pub tagged_at_unix_ms: u64,
+    /// How many of the repository's newest tags retention keeps. Apply
+    /// refuses if this tag is now among them.
+    pub keep: std::num::NonZeroU32,
+    /// When the leader planned it, in Unix milliseconds: the image's
+    /// untagging time if this was its last tag.
+    pub pruned_at_unix_ms: u64,
+}
+
+/// What tag retention must leave alone: the tags apps, jobs and rollback
+/// targets name, and the digests they, or an active upgrade, pin.
+#[derive(Debug, Clone, Default)]
+pub struct TagPins {
+    /// `repository:tag`, for every repository suffix of every image name, so
+    /// `node1:5050/team/web:v1` pins `team/web:v1` and `web:v1`.
+    tags: std::collections::HashSet<String>,
+    /// Digests no tag whose image references one may lose.
+    digests: std::collections::HashSet<String>,
+}
+
+impl TagPins {
+    /// Pin what an image reference names: its tag (`latest` when it names
+    /// none) and, for `name@sha256:…`, its digest.
+    ///
+    /// A registry host isn't told apart from a repository component, so
+    /// every suffix of the name is pinned. That keeps a tag or two more
+    /// than it must, never fewer.
+    pub fn pin_image(&mut self, image: &str) {
+        let (name, digest) = image.rsplit_once('@').unwrap_or((image, ""));
+        if is_digest_tag(digest) {
+            self.digests.insert(digest.to_string());
+        }
+        let last_slash = name.rfind('/').map_or(0, |index| index + 1);
+        let (path, tag) = match name[last_slash..].rsplit_once(':') {
+            Some((_, tag)) => (&name[..name.len() - tag.len() - 1], tag),
+            None => (name, "latest"),
+        };
+        let mut suffix = path;
+        loop {
+            self.tags.insert(tag_key(suffix, tag));
+            let Some((_, rest)) = suffix.split_once('/') else {
+                break;
+            };
+            suffix = rest;
+        }
+    }
+
+    /// Pin a blob digest: an image that references it keeps its tags.
+    pub fn pin_digest(&mut self, digest: &str) {
+        self.digests.insert(digest.to_string());
+    }
+
+    /// Whether some image reference names this tag.
+    pub fn pins_tag(&self, repository: &str, tag: &str) -> bool {
+        self.tags.contains(&tag_key(repository, tag))
+    }
+
+    /// Whether this tag must stay: it's named, or its image (or anything
+    /// the image references) is pinned by digest.
+    fn pins(&self, repository: &str, tag: &str, image: Option<&ImageManifest>) -> bool {
+        self.pins_tag(repository, tag)
+            || image.is_some_and(|image| {
+                image
+                    .referenced_digests()
+                    .into_iter()
+                    .any(|digest| self.digests.contains(digest.as_str()))
+            })
+    }
+}
+
+/// One tag: the image it names and when it was last pushed (#2539).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagRecord {
+    /// The manifest digest the tag points at.
+    pub digest: String,
+    /// When this tag was last pushed, in Unix milliseconds. Tag retention
+    /// keeps the newest by this, not by when the image itself arrived.
+    pub tagged_at_unix_ms: u64,
+}
+
+/// Longest repository name the OCI distribution spec allows.
+const MAX_REPOSITORY_NAME: usize = 255;
+/// Longest tag the OCI distribution spec allows.
+const MAX_TAG: usize = 128;
+
+/// Whether `name` is a repository name the registry stores (#2413).
+///
+/// That is the OCI distribution grammar: one or more `/`-separated
+/// components, each lowercase letters and digits joined by single `.`, `_`,
+/// `__` or runs of `-`, at most 255 bytes in all. Two kinds of name the
+/// cluster makes itself pass as well: the build-context scratch repository
+/// `_buildcontext`, and pull-through cache copies under `cache/`, whose
+/// upstream host segment may carry a port (`cache/localhost:5000/app`).
+/// Clients can't write either (the cache prefix is reserved, and the scratch
+/// repository takes bare blobs only).
+pub fn valid_repository_name(name: &str) -> bool {
+    if name == crate::pickle::build::BUILD_CONTEXT_REPOSITORY {
+        return true;
+    }
+    if name.len() > MAX_REPOSITORY_NAME {
+        return false;
+    }
+    if let Some(upstream) = name.strip_prefix("cache/") {
+        return upstream.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'.' | b'_' | b'-' | b':')
+                })
+        });
+    }
+    name.split('/').all(valid_name_component)
+}
+
+/// One path component: `[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*`, checked by hand
+/// so the registry needs no regular-expression engine.
+fn valid_name_component(component: &str) -> bool {
+    let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let bytes = component.as_bytes();
+    let mut index = 0;
+    loop {
+        // A run of letters and digits, which must not be empty.
+        let run_start = index;
+        while bytes.get(index).is_some_and(alphanumeric) {
+            index += 1;
+        }
+        if index == run_start {
+            return false;
+        }
+        // Then the end, or one separator followed by another run.
+        match bytes.get(index) {
+            None => return true,
+            Some(b'.') => index += 1,
+            Some(b'_') => {
+                index += 1;
+                if bytes.get(index) == Some(&b'_') {
+                    index += 1;
+                }
+            }
+            Some(b'-') => {
+                while bytes.get(index) == Some(&b'-') {
+                    index += 1;
+                }
+            }
+            Some(_) => return false,
+        }
+    }
+}
+
+/// Whether `tag` is an OCI tag (#2413): a letter, digit or `_`, then up to
+/// 127 letters, digits, `_`, `.` or `-`. A tag can never hold a `:`, so the
+/// catalogue's `repository:tag` key always splits one way.
+pub fn valid_tag(tag: &str) -> bool {
+    let mut bytes = tag.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    tag.len() <= MAX_TAG
+        && (first.is_ascii_alphanumeric() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+/// Whether `reference` may sit in a manifest's tag position: a tag, or a
+/// digest for a push or pull by digest.
+pub fn valid_reference(reference: &str) -> bool {
+    valid_tag(reference) || Digest::new(reference).is_ok()
+}
+
 /// Whether a catalogue "tag" is really a digest. Pushing by digest
 /// (`PUT /v2/<name>/manifests/sha256:…`) records the digest in the tag
 /// position, and a platform manifest of a multi-platform image only ever
@@ -287,9 +473,29 @@ fn has_real_tag(manifest: &ImageManifest) -> bool {
     manifest.tags.iter().any(|tag| !is_digest_tag(tag))
 }
 
-/// The key of a manifest's untagging time: `repository@digest`.
-fn untagged_key(repository: &str, digest: &str) -> String {
+/// The key of a manifest row and of its untagging time: `repository@digest`.
+/// `@` can't appear in a repository name, so the rows of one repository sort
+/// next to each other and a range scan finds them.
+fn manifest_key(repository: &str, digest: &str) -> String {
     format!("{repository}@{digest}")
+}
+
+/// The key of a tag: `repository:tag`. `:` can't appear in a repository name.
+fn tag_key(repository: &str, tag: &str) -> String {
+    format!("{repository}:{tag}")
+}
+
+/// The entries of `map` whose keys start with `prefix`, found by a range
+/// scan: a `BTreeMap` keeps its keys sorted, so they sit next to each other.
+fn with_prefix<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    prefix: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a V)> + 'a {
+    map.range::<str, _>((
+        std::ops::Bound::Included(prefix),
+        std::ops::Bound::Unbounded,
+    ))
+    .take_while(move |(key, _)| key.starts_with(prefix))
 }
 
 // ---------------------------------------------------------------------------
@@ -335,13 +541,14 @@ pub struct PlatformSummary {
 pub struct ManifestCatalog {
     /// Exact lease generation owning each reserved repository, even before a manifest.
     pub repository_owners: BTreeMap<String, String>,
-    /// Per-repository manifest rows, carrying their content digest as the key.
-    /// Identical content may have independent tags in several repositories.
-    pub manifests: Vec<(String, ImageManifest)>,
-    /// Tag→digest mappings. Key is `"repository:tag"`, value is digest string.
-    pub tags: Vec<(String, String)>,
+    /// Per-repository manifest rows, keyed `repository@digest`. Identical
+    /// content may have independent tags in several repositories.
+    pub manifests: BTreeMap<String, ImageManifest>,
+    /// Tags, keyed `"repository:tag"`. A push by digest records the digest
+    /// as its tag.
+    pub tags: BTreeMap<String, TagRecord>,
     /// Layer→holders mappings. Key is digest string, value is set of node IDs.
-    pub layer_locations: Vec<(String, BTreeSet<u64>)>,
+    pub layer_locations: BTreeMap<String, BTreeSet<u64>>,
     /// When each untagged manifest lost its last real tag, in Unix
     /// milliseconds, keyed `repository@digest`. Expiry counts
     /// `gc_retain_days` from here, not from the push.
@@ -383,10 +590,7 @@ impl ManifestCatalog {
             Some(_) => Err(PickleError::LeaseDenied(
                 "repository belongs to another lease generation".into(),
             )),
-            None if self
-                .manifests
-                .iter()
-                .any(|(_, manifest)| manifest.repository == repository)
+            None if self.repository_manifests(repository).next().is_some()
                 || !self.tags_for_repository(repository).is_empty() =>
             {
                 Err(PickleError::LeaseDenied(
@@ -416,9 +620,8 @@ impl ManifestCatalog {
     /// gave one a real tag.
     pub fn images(&self) -> Vec<ImageSummary> {
         let platform_manifest = |repository: &str, digest: &str| {
-            self.manifests.iter().any(|(_, manifest)| {
-                manifest.repository == repository
-                    && manifest.is_index()
+            self.repository_manifests(repository).any(|manifest| {
+                manifest.is_index()
                     && manifest
                         .layers
                         .iter()
@@ -426,13 +629,14 @@ impl ManifestCatalog {
             })
         };
         self.manifests
-            .iter()
-            .filter(|(digest, manifest)| {
+            .values()
+            .filter(|manifest| {
                 // Pushing by digest records the digest as the "tag".
                 let only_digest_tags = manifest.tags.iter().all(|tag| tag.starts_with("sha256:"));
-                !(only_digest_tags && platform_manifest(&manifest.repository, digest))
+                !(only_digest_tags
+                    && platform_manifest(&manifest.repository, manifest.digest.as_str()))
             })
-            .map(|(digest, manifest)| self.summarise(digest, manifest))
+            .map(|manifest| self.summarise(manifest.digest.as_str(), manifest))
             .collect()
     }
 
@@ -482,54 +686,56 @@ impl ManifestCatalog {
 
     /// Project one repository without exposing unrelated manifests, tags or holders.
     pub fn repository_view(&self, repository: &str) -> Self {
-        let prefix = format!("{repository}:");
+        let tag_prefix = tag_key(repository, "");
+        let manifest_prefix = manifest_key(repository, "");
         let mut view = Self {
             repository_owners: self
                 .repository_owners
-                .iter()
-                .filter(|(name, _)| name.as_str() == repository)
+                .get_key_value(repository)
                 .map(|(name, owner)| (name.clone(), owner.clone()))
+                .into_iter()
                 .collect(),
-            manifests: self
-                .manifests
-                .iter()
-                .filter(|(_, manifest)| manifest.repository == repository)
-                .cloned()
+            manifests: with_prefix(&self.manifests, &manifest_prefix)
+                .map(|(key, manifest)| (key.clone(), manifest.clone()))
                 .collect(),
-            tags: self
-                .tags
-                .iter()
-                .filter(|(name, _)| name.starts_with(&prefix))
-                .cloned()
+            tags: with_prefix(&self.tags, &tag_prefix)
+                .map(|(key, record)| (key.clone(), record.clone()))
                 .collect(),
-            layer_locations: Vec::new(),
-            untagged_at: self
-                .untagged_at
-                .iter()
-                .filter(|(key, _)| {
-                    key.rsplit_once('@')
-                        .is_some_and(|(name, _)| name == repository)
-                })
+            layer_locations: BTreeMap::new(),
+            untagged_at: with_prefix(&self.untagged_at, &manifest_prefix)
                 .map(|(key, at)| (key.clone(), *at))
                 .collect(),
         };
-        let referenced = view.referenced_digest_set();
-        view.layer_locations = self
-            .layer_locations
-            .iter()
-            .filter(|(digest, _)| referenced.contains(digest))
-            .cloned()
+        view.layer_locations = view
+            .referenced_digest_set()
+            .into_iter()
+            .filter_map(|digest| {
+                let holders = self.layer_locations.get(&digest)?.clone();
+                Some((digest, holders))
+            })
             .collect();
         view
+    }
+
+    /// One repository's manifest rows, found by a range scan of their keys.
+    pub fn repository_manifests<'a>(
+        &'a self,
+        repository: &str,
+    ) -> impl Iterator<Item = &'a ImageManifest> + 'a {
+        let prefix = manifest_key(repository, "");
+        // `with_prefix` borrows the prefix, so the iterator owns it here.
+        self.manifests
+            .range(prefix.clone()..)
+            .take_while(move |(key, _)| key.starts_with(&prefix))
+            .map(|(_, manifest)| manifest)
     }
 
     /// Look up shared content by digest, without selecting repository metadata.
     /// Repository-aware callers must use `get_repository_manifest` instead.
     pub fn get_manifest(&self, digest: &str) -> Option<&ImageManifest> {
         self.manifests
-            .iter()
-            .find(|(d, _)| d == digest)
-            .map(|(_, m)| m)
+            .values()
+            .find(|manifest| manifest.digest.as_str() == digest)
     }
 
     /// Look up one repository's manifest metadata for content with this digest.
@@ -538,42 +744,46 @@ impl ManifestCatalog {
         repository: &str,
         digest: &str,
     ) -> Option<&ImageManifest> {
-        self.manifests
-            .iter()
-            .find(|(stored, manifest)| stored == digest && manifest.repository == repository)
-            .map(|(_, manifest)| manifest)
+        self.manifests.get(&manifest_key(repository, digest))
     }
 
     /// Look up a manifest by repository and tag.
     pub fn get_manifest_by_tag(&self, repository: &str, tag: &str) -> Option<&ImageManifest> {
-        let key = format!("{repository}:{tag}");
-        let digest = self.tags.iter().find(|(k, _)| k == &key).map(|(_, v)| v)?;
-        self.get_repository_manifest(repository, digest)
+        let record = self.tags.get(&tag_key(repository, tag))?;
+        self.get_repository_manifest(repository, &record.digest)
     }
 
     /// Get all tags for a repository.
     pub fn tags_for_repository(&self, repository: &str) -> Vec<String> {
-        let prefix = format!("{repository}:");
-        self.tags
-            .iter()
-            .filter(|(k, _)| k.starts_with(&prefix))
-            .map(|(k, _)| k.strip_prefix(&prefix).unwrap_or(k).to_string())
+        let prefix = tag_key(repository, "");
+        with_prefix(&self.tags, &prefix)
+            .map(|(key, _)| key[prefix.len()..].to_string())
             .collect()
+    }
+
+    /// The recorded holders of a blob, without copying them, or `None` when
+    /// the catalogue doesn't track it. A map lookup, so GC can ask about
+    /// every local blob without scanning the table each time (#2427).
+    pub fn holders(&self, digest: &str) -> Option<&BTreeSet<u64>> {
+        self.layer_locations.get(digest)
     }
 
     /// Get the set of nodes holding a layer.
     pub fn layer_holders(&self, digest: &str) -> BTreeSet<u64> {
-        self.layer_locations
-            .iter()
-            .find(|(d, _)| d == digest)
-            .map(|(_, holders)| holders.clone())
-            .unwrap_or_default()
+        self.holders(digest).cloned().unwrap_or_default()
     }
 
     /// Apply a ManifestCommit.
     pub fn apply_manifest_commit(&mut self, commit: &ManifestCommit) {
+        // The API refuses these with NAME_INVALID or TAG_INVALID before they
+        // reach Raft. Anything that arrives by another path is dropped the
+        // same way on every replica, so it can never share a tag key with a
+        // valid pair (#2413).
+        if !valid_repository_name(&commit.manifest.repository) || !valid_reference(&commit.tag) {
+            return;
+        }
         let digest_str = commit.manifest.digest.0.clone();
-        let tag_key = format!("{}:{}", commit.manifest.repository, commit.tag);
+        let repository = &commit.manifest.repository;
 
         // Signatures attest content, while tags and retirement belong to a
         // repository. A new repository copy preserves the content signature.
@@ -581,36 +791,39 @@ impl ManifestCatalog {
             self.get_manifest(&digest_str)
                 .and_then(|manifest| manifest.signature.clone())
         });
-        // A pull may already have verified and pinned the old digest. Moving
-        // its tag must not discard the metadata needed to finish that pull.
-        self.tags.retain(|(key, _)| key != &tag_key);
         // The push time travels in the Raft entry, so every replica records
         // the same untagging time for a manifest that loses its last tag.
         let committed_at = unix_millis(commit.manifest.pushed_at);
-        for (digest, manifest) in self
-            .manifests
-            .iter_mut()
-            .filter(|(_, manifest)| manifest.repository == commit.manifest.repository)
-        {
-            if manifest.tags.remove(&commit.tag) && !has_real_tag(manifest) {
-                self.untagged_at
-                    .entry(untagged_key(&manifest.repository, digest))
-                    .or_insert(committed_at);
+        // A pull may already have verified and pinned the old digest. Moving
+        // its tag must not discard the metadata needed to finish that pull:
+        // the old manifest only loses the tag.
+        let record = TagRecord {
+            digest: digest_str.clone(),
+            tagged_at_unix_ms: committed_at,
+        };
+        let previous = self.tags.insert(tag_key(repository, &commit.tag), record);
+        if let Some(previous) = previous {
+            let key = manifest_key(repository, &previous.digest);
+            if let Some(manifest) = self.manifests.get_mut(&key)
+                && manifest.tags.remove(&commit.tag)
+                && !has_real_tag(manifest)
+            {
+                self.untagged_at.entry(key).or_insert(committed_at);
             }
         }
-        self.tags.push((tag_key, digest_str.clone()));
 
-        if let Some((_, existing)) = self.manifests.iter_mut().find(|(digest, manifest)| {
-            digest == &digest_str && manifest.repository == commit.manifest.repository
-        }) {
-            existing.tags.insert(commit.tag.clone());
-        } else {
-            let mut manifest = commit.manifest.clone();
-            manifest.tags = BTreeSet::from([commit.tag.clone()]);
-            manifest.signature = signature;
-            self.manifests.push((digest_str.clone(), manifest));
+        let key = manifest_key(repository, &digest_str);
+        match self.manifests.get_mut(&key) {
+            Some(existing) => {
+                existing.tags.insert(commit.tag.clone());
+            }
+            None => {
+                let mut manifest = commit.manifest.clone();
+                manifest.tags = BTreeSet::from([commit.tag.clone()]);
+                manifest.signature = signature;
+                self.manifests.insert(key.clone(), manifest);
+            }
         }
-        let key = untagged_key(&commit.manifest.repository, &digest_str);
         if is_digest_tag(&commit.tag) {
             // Pushed by digest only: untagged from the moment it arrives,
             // unless it already carries a real tag.
@@ -628,19 +841,10 @@ impl ManifestCatalog {
         // manifest's own blob included (REG1), or GC and the heal loop
         // treat it as an orphan.
         for layer in commit.manifest.referenced_digests() {
-            let layer_str = layer.0.clone();
-            if let Some((_, holders)) = self
-                .layer_locations
-                .iter_mut()
-                .find(|(d, _)| d == &layer_str)
-            {
-                for node in &commit.holder_nodes {
-                    holders.insert(*node);
-                }
-            } else {
-                self.layer_locations
-                    .push((layer_str, commit.holder_nodes.clone()));
-            }
+            self.layer_locations
+                .entry(layer.0.clone())
+                .or_default()
+                .extend(commit.holder_nodes.iter().copied());
         }
     }
 
@@ -652,16 +856,10 @@ impl ManifestCatalog {
         };
         let digests: Vec<Digest> = manifest.referenced_digests().into_iter().cloned().collect();
         for digest in digests {
-            if let Some((_, holders)) = self
-                .layer_locations
-                .iter_mut()
-                .find(|(key, _)| key == digest.as_str())
-            {
-                holders.insert(node_id);
-            } else {
-                self.layer_locations
-                    .push((digest.0, BTreeSet::from([node_id])));
-            }
+            self.layer_locations
+                .entry(digest.0)
+                .or_default()
+                .insert(node_id);
         }
         true
     }
@@ -669,16 +867,7 @@ impl ManifestCatalog {
     /// Apply an UpdateLayerLocations.
     pub fn apply_update_locations(&mut self, update: &UpdateLayerLocations) {
         for (digest, nodes) in &update.updates {
-            let digest_str = digest.0.clone();
-            if let Some((_, holders)) = self
-                .layer_locations
-                .iter_mut()
-                .find(|(d, _)| d == &digest_str)
-            {
-                *holders = nodes.clone();
-            } else {
-                self.layer_locations.push((digest_str, nodes.clone()));
-            }
+            self.layer_locations.insert(digest.0.clone(), nodes.clone());
         }
     }
 
@@ -714,13 +903,8 @@ impl ManifestCatalog {
             if referenced.contains(digest.as_str()) {
                 continue;
             }
-            let digest_str = &digest.0;
-            match self
-                .layer_locations
-                .iter_mut()
-                .find(|(d, _)| d == digest_str)
-            {
-                Some((_, holders)) => {
+            match self.layer_locations.get_mut(digest.as_str()) {
+                Some(holders) => {
                     let others = holders.iter().filter(|&&n| n != report.node_id).count();
                     if others >= 1 {
                         // Approval may already have removed this holder before
@@ -747,7 +931,7 @@ impl ManifestCatalog {
     /// mutably afterwards.
     pub fn referenced_digest_set(&self) -> std::collections::HashSet<String> {
         let mut set = std::collections::HashSet::new();
-        for (_, manifest) in &self.manifests {
+        for manifest in self.manifests.values() {
             for digest in manifest.referenced_digests() {
                 set.insert(digest.0.clone());
             }
@@ -760,30 +944,26 @@ impl ManifestCatalog {
     pub fn retire_repository(&mut self, repository: &str) {
         self.repository_owners.remove(repository);
         let candidates: std::collections::HashSet<_> = self
-            .manifests
-            .iter()
-            .filter(|(_, manifest)| manifest.repository == repository)
-            .flat_map(|(_, manifest)| {
+            .repository_manifests(repository)
+            .flat_map(|manifest| {
                 manifest
                     .referenced_digests()
                     .into_iter()
                     .map(|digest| digest.0.clone())
             })
             .collect();
+        let manifest_prefix = manifest_key(repository, "");
         self.manifests
-            .retain(|(_, manifest)| manifest.repository != repository);
-        let prefix = format!("{repository}:");
-        self.tags
-            .retain(|(reference, _)| !reference.starts_with(&prefix));
-        self.untagged_at.retain(|key, _| {
-            key.rsplit_once('@')
-                .is_none_or(|(name, _)| name != repository)
-        });
+            .retain(|key, _| !key.starts_with(&manifest_prefix));
+        let tag_prefix = tag_key(repository, "");
+        self.tags.retain(|key, _| !key.starts_with(&tag_prefix));
+        self.untagged_at
+            .retain(|key, _| !key.starts_with(&manifest_prefix));
         let referenced = self.referenced_digest_set();
         // Otherwise the normal last-copy guard would preserve unreferenced test
         // bytes forever. This changes metadata only; blob GC still rechecks refs.
         self.layer_locations
-            .retain(|(digest, _)| !candidates.contains(digest) || referenced.contains(digest));
+            .retain(|digest, _| !candidates.contains(digest) || referenced.contains(digest));
     }
 
     /// Serialise the catalog to a JSON file crash-safely (REG5): write to
@@ -798,7 +978,8 @@ impl ManifestCatalog {
     /// Single-node mode has no Raft to remember the catalog, and even
     /// cluster nodes want their local holder view back after a restart.
     pub fn persist_to(&self, path: &std::path::Path) -> Result<(), PickleError> {
-        let json = serde_json::to_vec_pretty(self)
+        // Compact: every push rewrites this file (#2427).
+        let json = serde_json::to_vec(self)
             .map_err(|error| PickleError::CatalogPersist(error.to_string()))?;
         let parent = path
             .parent()
@@ -827,10 +1008,10 @@ impl ManifestCatalog {
     /// state machine can refuse instead of no-opping (JOB7).
     pub fn apply_attach_signature(&mut self, attach: &AttachSignature) -> bool {
         let mut found = false;
-        for (_, manifest) in self
+        for manifest in self
             .manifests
-            .iter_mut()
-            .filter(|(digest, _)| digest == &attach.manifest_digest.0)
+            .values_mut()
+            .filter(|manifest| manifest.digest == attach.manifest_digest)
         {
             manifest.signature = Some(attach.signature.clone());
             found = true;
@@ -844,32 +1025,124 @@ impl ManifestCatalog {
     ///
     /// Returns whether the tag existed.
     pub fn apply_delete_tag(&mut self, delete: &DeleteTag) -> bool {
-        let tag_key = format!("{}:{}", delete.repository, delete.tag);
-        let Some(digest_str) = self
-            .tags
-            .iter()
-            .find(|(k, _)| k == &tag_key)
-            .map(|(_, v)| v.clone())
-        else {
+        let Some(record) = self.tags.remove(&tag_key(&delete.repository, &delete.tag)) else {
             return false;
         };
-        self.tags.retain(|(k, _)| k != &tag_key);
-        for (digest, manifest) in self.manifests.iter_mut().filter(|(digest, manifest)| {
-            digest == &digest_str && manifest.repository == delete.repository
-        }) {
-            if manifest.tags.remove(&delete.tag) && !has_real_tag(manifest) {
-                self.untagged_at
-                    .entry(untagged_key(&manifest.repository, digest))
-                    .or_insert(delete.deleted_at_unix_ms);
-            }
+        let key = manifest_key(&delete.repository, &record.digest);
+        if let Some(manifest) = self.manifests.get_mut(&key)
+            && manifest.tags.remove(&delete.tag)
+            && !has_real_tag(manifest)
+        {
+            self.untagged_at
+                .entry(key)
+                .or_insert(delete.deleted_at_unix_ms);
         }
         true
+    }
+
+    /// Every real tag, grouped by repository: `(tagged_at, tag)` pairs in
+    /// ascending order, so the oldest comes first. Digest pushes aren't
+    /// tags and are left out.
+    fn real_tags_by_repository(&self) -> BTreeMap<&str, Vec<(u64, &str)>> {
+        let mut repositories: BTreeMap<&str, Vec<(u64, &str)>> = BTreeMap::new();
+        for (key, record) in &self.tags {
+            // A tag can't contain `:`, so the last one splits the key. A
+            // push by digest records `repository:sha256:<hex>`: that splits
+            // into a "repository" ending `:sha256`, and isn't a tag.
+            let Some((repository, tag)) = key.rsplit_once(':') else {
+                continue;
+            };
+            if repository.ends_with(":sha256") || !valid_tag(tag) {
+                continue;
+            }
+            repositories
+                .entry(repository)
+                .or_default()
+                .push((record.tagged_at_unix_ms, tag));
+        }
+        for tags in repositories.values_mut() {
+            tags.sort_unstable();
+        }
+        repositories
+    }
+
+    /// The tags retention should untag at `now_unix_ms`: in each
+    /// repository, every real tag older than its newest `keep`, oldest
+    /// first, except the ones `pins` protects. A pinned tag stays on top of
+    /// the newest `keep`; it doesn't take one of their places.
+    pub fn tags_beyond_keep(
+        &self,
+        keep: std::num::NonZeroU32,
+        now_unix_ms: u64,
+        pins: &TagPins,
+    ) -> Vec<PruneTag> {
+        let keep_count = usize::try_from(keep.get()).unwrap_or(usize::MAX);
+        let mut plan = Vec::new();
+        for (repository, tags) in self.real_tags_by_repository() {
+            let beyond = tags.len().saturating_sub(keep_count);
+            for &(tagged_at, tag) in &tags[..beyond] {
+                let prune = PruneTag {
+                    repository: repository.to_string(),
+                    tag: tag.to_string(),
+                    tagged_at_unix_ms: tagged_at,
+                    keep,
+                    pruned_at_unix_ms: now_unix_ms,
+                };
+                if self.prune_refusal(&prune, pins).is_none() {
+                    plan.push(prune);
+                }
+            }
+        }
+        plan
+    }
+
+    /// Why this tag must not be untagged now, or `None` when it may.
+    fn prune_refusal(&self, prune: &PruneTag, pins: &TagPins) -> Option<&'static str> {
+        let key = tag_key(&prune.repository, &prune.tag);
+        let Some(record) = self.tags.get(&key) else {
+            return Some("tag no longer exists");
+        };
+        if record.tagged_at_unix_ms != prune.tagged_at_unix_ms {
+            return Some("tag was pushed again since retention was planned");
+        }
+        let image = self.get_repository_manifest(&prune.repository, &record.digest);
+        if pins.pins(&prune.repository, &prune.tag, image) {
+            return Some("an app, job or upgrade pins this tag");
+        }
+        // Count the repository's tags newer than this one, ties broken by
+        // name the way planning sorts them.
+        let this = (record.tagged_at_unix_ms, prune.tag.as_str());
+        let prefix = tag_key(&prune.repository, "");
+        let newer = with_prefix(&self.tags, &prefix)
+            .filter(|(key, other)| {
+                let tag = &key[prefix.len()..];
+                valid_tag(tag) && (other.tagged_at_unix_ms, tag) > this
+            })
+            .count();
+        if newer < usize::try_from(prune.keep.get()).unwrap_or(usize::MAX) {
+            return Some("tag is among its repository's newest");
+        }
+        None
+    }
+
+    /// Apply a PruneTag: recheck the plan against `pins` (what desired state
+    /// pins now), then untag the way [`Self::apply_delete_tag`] does.
+    pub fn apply_prune_tag(&mut self, prune: &PruneTag, pins: &TagPins) -> Result<(), String> {
+        if let Some(reason) = self.prune_refusal(prune, pins) {
+            return Err(reason.to_string());
+        }
+        self.apply_delete_tag(&DeleteTag {
+            repository: prune.repository.clone(),
+            tag: prune.tag.clone(),
+            deleted_at_unix_ms: prune.pruned_at_unix_ms,
+        });
+        Ok(())
     }
 
     /// When a manifest lost its last real tag, if it has none now.
     pub fn untagged_since(&self, repository: &str, digest: &Digest) -> Option<u64> {
         self.untagged_at
-            .get(&untagged_key(repository, digest.as_str()))
+            .get(&manifest_key(repository, digest.as_str()))
             .copied()
     }
 
@@ -884,12 +1157,13 @@ impl ManifestCatalog {
         pinned: &std::collections::HashSet<String>,
     ) -> Vec<ExpireManifest> {
         let retain_ms = u64::try_from(retain.as_millis()).unwrap_or(u64::MAX);
-        self.manifests
+        // Every untagged manifest has an `untagged_at` entry, under the same
+        // key as its row: walk the (usually short) clock table, not the
+        // catalogue.
+        self.untagged_at
             .iter()
-            .filter_map(|(digest, manifest)| {
-                let untagged_at = *self
-                    .untagged_at
-                    .get(&untagged_key(&manifest.repository, digest))?;
+            .filter_map(|(key, &untagged_at)| {
+                let manifest = self.manifests.get(key)?;
                 (now_unix_ms.saturating_sub(untagged_at) >= retain_ms).then(|| ExpireManifest {
                     repository: manifest.repository.clone(),
                     digest: manifest.digest.clone(),
@@ -923,9 +1197,8 @@ impl ManifestCatalog {
         }
         // A platform manifest stays while its multi-platform index is
         // catalogued: the index names it, and a pull resolves through it.
-        let in_index = self.manifests.iter().any(|(_, index)| {
-            index.repository == expire.repository
-                && index.is_index()
+        let in_index = self.repository_manifests(&expire.repository).any(|index| {
+            index.is_index()
                 && index.digest != expire.digest
                 && index
                     .layers
@@ -966,21 +1239,19 @@ impl ManifestCatalog {
                     .collect()
             })
             .unwrap_or_default();
-        self.manifests.retain(|(stored, manifest)| {
-            stored != digest || manifest.repository != expire.repository
-        });
-        self.untagged_at
-            .remove(&untagged_key(&expire.repository, digest));
+        let key = manifest_key(&expire.repository, digest);
+        self.manifests.remove(&key);
+        self.untagged_at.remove(&key);
         let referenced = self.referenced_digest_set();
         self.layer_locations
-            .retain(|(digest, _)| !candidates.contains(digest) || referenced.contains(digest));
+            .retain(|digest, _| !candidates.contains(digest) || referenced.contains(digest));
         Ok(())
     }
 
     /// Forget a node in every holder set: it was decommissioned, and its
     /// copies will never serve again.
     pub fn remove_node_holdings(&mut self, node_id: u64) {
-        for (_, holders) in &mut self.layer_locations {
+        for holders in self.layer_locations.values_mut() {
             holders.remove(&node_id);
         }
     }
@@ -988,10 +1259,8 @@ impl ManifestCatalog {
     /// The recorded holders of a blob that are live right now. `live` is the
     /// set of nodes gossip reports Alive or Suspect (plus the caller itself).
     pub fn effective_holders(&self, digest: &str, live: &BTreeSet<u64>) -> BTreeSet<u64> {
-        self.layer_locations
-            .iter()
-            .find(|(d, _)| d == digest)
-            .map(|(_, holders)| holders.intersection(live).copied().collect())
+        self.holders(digest)
+            .map(|holders| holders.intersection(live).copied().collect())
             .unwrap_or_default()
     }
 
@@ -1010,7 +1279,8 @@ impl ManifestCatalog {
     /// `repository@digest` for an untagged manifest; sorted, no duplicates.
     pub fn lost_images(&self, live: &BTreeSet<u64>) -> Vec<String> {
         let mut lost = BTreeSet::new();
-        for (digest, manifest) in &self.manifests {
+        for manifest in self.manifests.values() {
+            let digest = manifest.digest.as_str();
             let platform_lost = manifest.is_index()
                 && manifest.layers.iter().any(|entry| {
                     entry.digest != manifest.digest
@@ -1099,6 +1369,13 @@ pub struct AttachSignature {
 pub enum PickleError {
     #[error("physical image storage quota exceeded")]
     StorageQuotaExceeded,
+    /// The store holds as many payload files as `[images] max_files` allows
+    /// (#2431). Each uploaded blob is two files: the blob and its receipt.
+    #[error(
+        "image store holds {limit} files, the limit set by [images] max_files; \
+         raise it, or let GC reclaim unused images"
+    )]
+    StorageFileLimitExceeded { limit: usize },
     /// Lease authority or exact repository ownership could not be established.
     #[error("repository lease denied: {0}")]
     LeaseDenied(String),
@@ -1166,7 +1443,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.json");
         let catalog: ManifestCatalog = serde_json::from_value(serde_json::json!({
-            "manifests": [], "tags": [], "layer_locations": [],
+            "manifests": {}, "tags": {}, "layer_locations": {},
             "repository_owners": {"rbtest-run1/web": "run1"}
         }))
         .unwrap();
@@ -1567,6 +1844,167 @@ mod tests {
             serde_json::to_value(&catalog).unwrap(),
             serde_json::to_value(saved).unwrap()
         );
+    }
+
+    /// #2413: tags are keyed `repository:tag`, so a repository with a `:`
+    /// or a tag with one could share a key with another pair. The catalogue
+    /// takes only names and tags from the OCI grammar, whatever path a
+    /// commit arrived by, so no two pairs can collide.
+    #[test]
+    fn tags_of_two_repositories_never_share_a_key() {
+        let mut catalog = ManifestCatalog::default();
+        let commit = |repository: &str, suffix: &str, tag: &str| ManifestCommit {
+            observed_gc_generation: 0,
+            manifest: test_manifest(repository, suffix),
+            tag: tag.into(),
+            holder_nodes: BTreeSet::from([1]),
+        };
+        catalog.apply_manifest_commit(&commit("a", "a", "x"));
+        catalog.apply_manifest_commit(&commit("a:x", "b", "y"));
+        catalog.apply_manifest_commit(&commit("a", "c", "x:y"));
+        assert_eq!(
+            catalog
+                .get_manifest_by_tag("a", "x")
+                .map(|m| m.digest.clone()),
+            Some(test_digest("a"))
+        );
+        assert!(catalog.get_manifest_by_tag("a:x", "y").is_none());
+        assert!(catalog.get_manifest_by_tag("a", "x:y").is_none());
+        assert_eq!(catalog.tags_for_repository("a"), vec!["x".to_string()]);
+        assert_eq!(catalog.manifests.len(), 1);
+    }
+
+    /// #2539: the catalogue is part of every Raft snapshot and of
+    /// `catalog.json`, so the same images serialise to the same bytes
+    /// whatever order their pushes arrived in.
+    #[test]
+    fn a_catalogue_serialises_the_same_whatever_the_push_order() {
+        let pushes = [
+            ("web", "one", "v1"),
+            ("api", "two", "v1"),
+            ("web", "three", "v2"),
+        ];
+        let catalogue = |order: &[usize]| {
+            let mut catalog = ManifestCatalog::default();
+            for &index in order {
+                let (repository, digest, tag) = pushes[index];
+                catalog.apply_manifest_commit(&ManifestCommit {
+                    observed_gc_generation: 0,
+                    manifest: test_manifest(repository, digest),
+                    tag: tag.into(),
+                    holder_nodes: BTreeSet::from([1]),
+                });
+            }
+            serde_json::to_string(&catalog).unwrap()
+        };
+        assert_eq!(catalogue(&[0, 1, 2]), catalogue(&[2, 1, 0]));
+        assert_eq!(catalogue(&[0, 1, 2]), catalogue(&[1, 0, 2]));
+    }
+
+    /// #2427: GC asks for the holders of every local blob, so the lookup is
+    /// a map lookup, not a scan of `layer_locations` per blob.
+    #[test]
+    fn layer_holders_is_answered_from_an_index() {
+        let catalog = ManifestCatalog {
+            layer_locations: (0..10_000u64)
+                .map(|index| {
+                    (
+                        test_digest(&format!("{index:x}")).0,
+                        BTreeSet::from([index]),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(catalog.layer_locations.len(), 10_000);
+        let last = test_digest(&format!("{:x}", 9_999));
+        assert_eq!(
+            catalog.holders(last.as_str()),
+            Some(&BTreeSet::from([9_999]))
+        );
+        assert_eq!(catalog.holders(test_digest("absent").as_str()), None);
+    }
+
+    /// #2427: every push rewrites the catalogue file, so it's compact JSON,
+    /// not pretty-printed.
+    #[test]
+    fn the_persisted_catalogue_is_compact_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.json");
+        let mut catalog = ManifestCatalog::default();
+        catalog.apply_manifest_commit(&ManifestCommit {
+            observed_gc_generation: 0,
+            manifest: test_manifest("web", "a"),
+            tag: "v1".into(),
+            holder_nodes: BTreeSet::from([1]),
+        });
+        catalog.persist_to(&path).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        assert!(!written.contains(&b'\n'), "pretty-printed catalogue");
+        let reloaded = ManifestCatalog::load_from(&path).unwrap();
+        assert!(reloaded.get_manifest_by_tag("web", "v1").is_some());
+    }
+
+    #[test]
+    fn repository_names_follow_the_oci_grammar() {
+        for name in [
+            "web",
+            "team-a/web",
+            "a/b/c",
+            "web.api",
+            "web_api",
+            "web__api",
+            "web---api",
+            "0web",
+            "reliaburger-bun",
+            "rbtest-1234/web",
+            // Names the cluster makes itself.
+            "_buildcontext",
+            "cache/docker.io/library/redis",
+            "cache/localhost:5000/team/app",
+        ] {
+            assert!(valid_repository_name(name), "{name:?}");
+        }
+        let too_long = format!("{}/web", "a".repeat(252));
+        for name in [
+            "",
+            "Web",
+            "web/",
+            "/web",
+            "team//web",
+            "-web",
+            "web-",
+            "web..api",
+            "web___api",
+            "web._api",
+            "web:x",
+            "Web%20App",
+            "_other",
+            "cache/",
+            "cache/../web",
+            too_long.as_str(),
+        ] {
+            assert!(!valid_repository_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn tags_follow_the_oci_grammar() {
+        let longest = "t".repeat(128);
+        for tag in [
+            "v1",
+            "latest",
+            "_x",
+            "1.2.3-rc.1",
+            "A_b-C.d",
+            longest.as_str(),
+        ] {
+            assert!(valid_tag(tag), "{tag:?}");
+        }
+        let too_long = "t".repeat(129);
+        for tag in ["", ".x", "-x", "x:y", "x/y", "x y", too_long.as_str()] {
+            assert!(!valid_tag(tag), "{tag:?}");
+        }
     }
 
     fn test_manifest(repo: &str, digest_suffix: &str) -> ImageManifest {
@@ -2277,6 +2715,149 @@ mod tests {
             tag: tag.to_string(),
             holder_nodes: BTreeSet::from([1]),
         });
+    }
+
+    /// Commit `web:v1` … `web:v<count>`, each its own image, pushed at
+    /// `1000 * n` ms, so v1 is the oldest.
+    fn catalogue_with_web_tags(count: usize) -> (ManifestCatalog, Vec<ImageManifest>) {
+        let mut catalog = ManifestCatalog::default();
+        let images: Vec<ImageManifest> = (1..=count)
+            .map(|n| {
+                let mut image = test_manifest("web", &format!("w{n}"));
+                image.config = test_layer(&format!("cfg-w{n}"), 1024);
+                image
+            })
+            .collect();
+        for (index, image) in images.iter().enumerate() {
+            let n = index + 1;
+            commit_at(&mut catalog, image, &format!("v{n}"), 1000 * n as u64);
+        }
+        (catalog, images)
+    }
+
+    fn planned_tags(plan: &[PruneTag]) -> Vec<&str> {
+        plan.iter().map(|prune| prune.tag.as_str()).collect()
+    }
+
+    fn keep(count: u32) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(count).unwrap()
+    }
+
+    /// #2539 (#2427): a repository keeps its newest `keep_tags` tags, and
+    /// retention plans the rest for untagging, oldest first. Untagging is
+    /// all it does: expiry removes the image `gc_retain_days` later.
+    #[test]
+    fn tags_beyond_the_keep_count_are_planned_for_untagging_oldest_first() {
+        let (catalog, _) = catalogue_with_web_tags(5);
+        let plan = catalog.tags_beyond_keep(keep(3), 9_000, &TagPins::default());
+        assert_eq!(planned_tags(&plan), vec!["v1", "v2"]);
+        assert_eq!(plan[0].repository, "web");
+        assert_eq!(plan[0].tagged_at_unix_ms, 1_000);
+        assert_eq!(plan[0].keep, keep(3));
+        assert_eq!(plan[0].pruned_at_unix_ms, 9_000);
+        assert!(
+            catalog
+                .tags_beyond_keep(keep(5), 9_000, &TagPins::default())
+                .is_empty()
+        );
+    }
+
+    /// A tag's age is when it was last pushed, not when its image was:
+    /// `latest` moved back onto an old image this morning is new.
+    #[test]
+    fn a_tag_counts_from_its_own_push_not_its_images() {
+        let (mut catalog, images) = catalogue_with_web_tags(3);
+        commit_at(&mut catalog, &images[0], "latest", 10_000);
+        let plan = catalog.tags_beyond_keep(keep(2), 11_000, &TagPins::default());
+        assert_eq!(planned_tags(&plan), vec!["v1", "v2"]);
+    }
+
+    /// Each repository counts its own tags, and digest "tags" (a push by
+    /// digest) aren't tags: retention never plans them.
+    #[test]
+    fn retention_counts_per_repository_and_skips_digest_pushes() {
+        let (mut catalog, _) = catalogue_with_web_tags(2);
+        let api = test_manifest("api", "a1");
+        commit_at(&mut catalog, &api, "v1", 500);
+        let by_digest = test_manifest("web", "bydigest");
+        commit_at(&mut catalog, &by_digest, by_digest.digest.as_str(), 100);
+        let plan = catalog.tags_beyond_keep(keep(1), 9_000, &TagPins::default());
+        assert_eq!(planned_tags(&plan), vec!["v1"]);
+        assert_eq!(plan[0].repository, "web");
+    }
+
+    /// An app, a job or a rolling upgrade that names a tag, or pins its
+    /// image by digest, keeps the tag, however old. Those tags don't count
+    /// against the newest N either.
+    #[test]
+    fn retention_never_plans_a_tag_an_app_or_upgrade_pins() {
+        let (catalog, images) = catalogue_with_web_tags(5);
+        let mut pins = TagPins::default();
+        // By name, through the registry's address, as a deploy may write it.
+        pins.pin_image("node1:5050/web:v1");
+        // By digest, as an apply stores it.
+        pins.pin_image(&format!("web:v9@{}", images[1].digest.as_str()));
+        // An upgrade pins blobs; a manifest that references one is kept.
+        pins.pin_digest(images[2].config.digest.as_str());
+        let plan = catalog.tags_beyond_keep(keep(1), 9_000, &pins);
+        assert_eq!(planned_tags(&plan), vec!["v4"]);
+
+        let mut pins = TagPins::default();
+        pins.pin_image("web:v1");
+        let plan = catalog.tags_beyond_keep(keep(2), 9_000, &pins);
+        assert_eq!(planned_tags(&plan), vec!["v2", "v3"]);
+    }
+
+    /// A bare name means `:latest`, and only that repository's tag.
+    #[test]
+    fn an_image_without_a_tag_pins_latest() {
+        let mut pins = TagPins::default();
+        pins.pin_image("registry.example.com:5000/team/web");
+        assert!(pins.pins_tag("team/web", "latest"));
+        assert!(pins.pins_tag("web", "latest"));
+        assert!(!pins.pins_tag("team/web", "v1"));
+        assert!(!pins.pins_tag("team/api", "latest"));
+    }
+
+    /// Apply rechecks the plan: a tag pushed again, deleted, pinned since,
+    /// or back among the newest N because others went, stays.
+    #[test]
+    fn a_planned_untagging_is_refused_when_the_tag_changed_since() {
+        let (catalog, images) = catalogue_with_web_tags(4);
+        let plan = catalog.tags_beyond_keep(keep(2), 9_000, &TagPins::default());
+        assert_eq!(planned_tags(&plan), vec!["v1", "v2"]);
+        let none = TagPins::default();
+
+        let mut moved = catalog.clone();
+        commit_at(&mut moved, &images[3], "v1", 10_000);
+        assert!(moved.apply_prune_tag(&plan[0], &none).is_err());
+
+        let mut pinned = catalog.clone();
+        let mut pins = TagPins::default();
+        pins.pin_image("web:v1");
+        assert!(pinned.apply_prune_tag(&plan[0], &pins).is_err());
+
+        let mut newest = catalog.clone();
+        for tag in ["v3", "v4"] {
+            newest.apply_delete_tag(&DeleteTag {
+                repository: "web".into(),
+                tag: tag.into(),
+                deleted_at_unix_ms: 9_500,
+            });
+        }
+        assert!(newest.apply_prune_tag(&plan[0], &none).is_err());
+
+        let mut applied = catalog.clone();
+        for prune in &plan {
+            applied.apply_prune_tag(prune, &none).unwrap();
+        }
+        assert_eq!(applied.tags_for_repository("web"), vec!["v3", "v4"]);
+        // Untagged, not gone: expiry takes it after `gc_retain_days`.
+        assert_eq!(
+            applied.untagged_since("web", &images[0].digest),
+            Some(9_000)
+        );
+        assert!(applied.apply_prune_tag(&plan[0], &none).is_err());
     }
 
     fn expire(repository: &str, digest: &Digest, untagged_at_unix_ms: u64) -> ExpireManifest {

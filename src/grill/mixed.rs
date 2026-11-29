@@ -39,8 +39,17 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> MixedGrill<C, H> {
     pub fn container(&self) -> &C {
         &self.container
     }
+    /// The runtime that runs host processes.
+    pub fn host(&self) -> &H {
+        &self.host
+    }
     pub fn with_container(mut self, container: C) -> Self {
         self.container = container;
+        self
+    }
+    /// This router with its host backend replaced by `change(host)`.
+    pub fn map_host(mut self, change: impl FnOnce(H) -> H) -> Self {
+        self.host = change(self.host);
         self
     }
     fn error(id: &InstanceId, reason: impl std::fmt::Display) -> GrillError {
@@ -753,6 +762,9 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> Grill for MixedGril
     }
     fn places_host_processes(&self) -> bool {
         self.host.places_host_processes()
+    }
+    fn isolates_host_mounts(&self) -> bool {
+        self.host.isolates_host_mounts()
     }
     #[cfg(target_os = "linux")]
     fn host_executor_runtime(&self) -> Option<super::ProcessGrill> {

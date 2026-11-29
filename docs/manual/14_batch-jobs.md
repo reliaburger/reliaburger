@@ -236,6 +236,9 @@ Each profile is one active run, so a manifest counts against the active-run
 limits under [Execution and capacity limits](#execution-and-capacity-limits). Reduce chunk
 size for expensive tasks and straggler tails; larger chunks amortise dispatch
 and consensus overhead. Chunk size defaults to 1,024 and is capped at 65,536.
+An array also has at most 65,536 chunks, so `count` divided by `chunk_size`
+(rounded up) can't exceed it: a million tasks need a chunk size of at least
+16, and a smaller one is refused.
 
 ## Observe summaries and inspect selected tasks
 
@@ -274,7 +277,7 @@ contact at most eight workers. A page can end earlier when tiny chunks span
 more workers. An
 empty failure page can still contain `next_after`: continue with that cursor.
 Only the worker and grant whose completion was accepted can supply an outcome
-or retained task output. Unreachable workers are explicit. Singletons keep bounded successful output as
+or retained task output. Unreachable workers are explicit: `unreachable` lists every worker whose call failed and every recorded owner that no longer holds its results. Once a run has passed 4,096 accepted ranges the cluster stops recording which worker ran each chunk and asks every worker; one that never ran the array isn't listed, so a lost worker's tasks can then be missing without a name beside them. Singletons keep bounded successful output as
 well as failure output; larger arrays discard successful output. Control reports keep exact failure counts and at most 256 index
 ranges per chunk; indexed detail remains available beyond that preview.
 Retained output keeps a bounded head and tail. Each chunk keeps the output
@@ -289,7 +292,9 @@ Detail remains on the worker disk for one hour **after completion**. Each
 namespace keeps its newest 20 finished submissions, and the cluster keeps 24
 in all: when more finish, the namespace keeping the most loses its oldest
 first, so a per-minute cron in one namespace can't push out another
-namespace's runs. The leader checks every second and prunes expired runs with
+namespace's runs. A finite batch (`relish batch FILE`) counts against the
+namespace its jobs share; one whose jobs span several namespaces counts
+against `default`. The leader checks every second and prunes expired runs with
 one replicated write, whether or not anyone submits new work; workers then
 delete the run's ledger, index and kept output on their next sync. For a mixed manifest,
 the clock starts when its last profile finishes; profiles are pruned together.
@@ -390,10 +395,14 @@ Every namespace shares the cluster, so no namespace may take all of it:
 | Job definitions per namespace | 64 | Refused; one-off definitions expire with their last run |
 | Job definitions, whole cluster | 1,024 | Refused |
 | Retained run receipts, whole cluster | 2,048 | Retention keeps it below this backstop |
+| Runs and batch profiles held, running or finished, whole cluster | 2,048 | Refused until retention prunes finished ones; a batch keeps its finished jobs while any of them runs |
+| Batches (`relish batch` and `relish batch submit`) held, whole cluster | 120 | Refused |
+| Completed `relish apply` receipts kept | 20 | The oldest receipt is dropped |
 | Finished submissions kept per namespace | 20 | The namespace's oldest detail is pruned |
 | Finished submissions kept, whole cluster | 24 | The namespace keeping the most loses its oldest |
 | Outcomes remembered per definition | 10 | The oldest outcome is dropped |
 | Named jobs in one finite batch | 64 | Refused |
+| Chunks in one array (`count` / `chunk_size`, rounded up) | 65,536 | Refused; raise the chunk size |
 
 Cron fires and deployment hooks never compete with bulk work for their
 headroom, so a tenant filling its arrays can't stop another tenant's nightly
@@ -412,13 +421,17 @@ costs up to one node's slots at once, so set `--concurrency` (per-node
 concurrency) low enough for one node's share to fit the quota.
 
 The leader syncs every node once a second and writes one Raft entry per tick
-for all running arrays together, however many there are. It waits for the
+for all running arrays together, however many there are. A run's template goes
+to each node once; later syncs carry only the node's chunks of it. It waits for the
 nodes' answers for half a second at most. A node that's slow or hung (still in
 gossip, but its API doesn't answer) delays only its own grants: the others are
 planned from the answers that arrived, and the slow node's call carries over
 into later ticks rather than being repeated. Its chunks stay with it until it
 has been silent for 30 seconds, then go to other nodes at the next attempt, as
-for a node that left.
+for a node that left. The same happens, after three ticks, to a node that keeps
+reporting a finished chunk the leader can't accept (its counts don't add up);
+the leader's log names the run, chunk, attempt, node and reason once, in a
+line starting `bun: task array N: refused chunk`.
 
 Small chunks spread across many nodes are safe for the replicated state. The
 leader records which node and grant finished each chunk, and once that record
@@ -469,7 +482,10 @@ bench-task-arrays` fails above either bound). `relish batch results` and
 at most 16 tasks' head and tail per chunk. All of it goes when the run retires. Task data,
 together with the node's audit log, counts toward disk pressure: past a quarter of the filesystem, or with less
 than 1 GiB free, a worker finishes the chunks it holds but advertises no
-free slots, so it takes no new grants until retention frees space.
+free slots, so it takes no new grants until retention frees space. The free
+space is checked on every sync; the size of the task data and audit log is
+measured every 30 seconds, so a worker can take up to that long to notice its
+data passing a quarter of the disk.
 
 After council disaster recovery advances the recovery epoch, workers with old
 array directories stop their attempts and persist a refusal. Old results and
@@ -488,24 +504,21 @@ per regular output or scratch file (`RLIMIT_FSIZE`).
 
 ### Host commands
 
-**Before you run host commands on Linux, turn mount isolation off.** Linux
-turns `[process_workloads] mount_isolation` on by default, including on nodes
-`relish setup --ssh` installs, and no host workload runs under it yet: not an
-array, not a single `[job]`, not an `exec` or `script` app (#714). A node with
-it on refuses every host command it's given. Each node that should run host
-jobs needs mount isolation off and the job's binary on its allowlist:
+Each node that should run host jobs needs the job's binary on its
+allowlist:
 
 ```toml
 [process_workloads]
 allowed_binaries = ["/usr/bin/printf"]
-mount_isolation = false
 ```
 
-Restart Bun after the change. With isolation off, host commands run
-unisolated: they see the node's whole filesystem as Bun's user. If that's
-more than you want to give them, leave mount isolation on and give the job
-an image instead; image tasks run in containers and don't need either
-setting.
+Restart Bun after the change. Linux turns `[process_workloads]
+mount_isolation` on by default, including on nodes `relish setup --ssh`
+installs, and host jobs run under it in a mount view of their own (below).
+Building the view needs a root Bun. Where Bun isn't root, either set
+`mount_isolation = false`, so host commands run unisolated and see the node's
+whole filesystem as Bun's user, or give the job an image instead; image tasks
+run in containers and don't need either setting.
 
 On Linux, Bun's `auto` and `mixed` modes select the backend per workload.
 Jobs select `runtime = "runc"` (the default), `runtime = "process"`, or
@@ -516,24 +529,46 @@ Jobs select `runtime = "runc"` (the default), `runtime = "process"`, or
 On Linux, `bun --runtime mixed` enables both owned backends. `--runtime auto`
 can detect both when runc is available. Explicit `--runtime runc` is
 container-only and refuses host jobs; `--runtime process` is host-only.
-Host commands need the allowlist and `mount_isolation = false` shown
-above. On rootful Linux, process batches (`relish run
+Host commands still need the executable allowlist. On rootful Linux, process batches (`relish run
 --batch`) use native executors and enforce CPU/memory limits before execution.
 Ordinary `[job]` host commands, and every host command on other platforms, use
 the original owned process backend and refuse explicit limits. Containers and native jobs
 keep separate execution capabilities.
 
-Forget mount isolation and the cluster says so straight away. A standalone node refuses the
-submission (`relish run`, `relish apply`, `POST /v1/jobs/runs`) with HTTP 422
-and the reason. So does a cluster: every node advertises over gossip what
-kinds of job it runs (host commands, containers, limits it can enforce,
-`mount_isolation`, whether its `allowed_binaries` names anything), and the
-leader refuses a run that every live node says it can't take, with HTTP 422
-and a reason such as:
+Linux turns `[process_workloads] mount_isolation` on by default, and host jobs
+run under it. Each one starts in a mount namespace of its own: the host's
+filesystem, minus Bun's storage, configuration, sockets, cgroups and pinned
+eBPF maps, with a private `/tmp`, `/var/tmp` and `/dev/shm`. Manual 13 lists
+exactly what's hidden and what isolation doesn't stop.
+
+The tasks of one native executor share one `/tmp`. An executor only ever
+serves one job, so that's tasks of the same job, which trust each other
+already; another job's executor, and every fresh attempt, gets its own. The
+`/tmp` and `/var/tmp` of one executor share 256 MiB, and `/dev/shm` has
+64 MiB, charged to the executor's memory cgroup.
+
+Building the view needs Linux and a root Bun. A node that can't build it
+(macOS with `mount_isolation = true`, a non-root Bun) refuses host jobs rather
+than run them without it, and the cluster says so straight away. A standalone
+node refuses the submission (`relish run`, `relish apply`,
+`POST /v1/jobs/runs`) with HTTP 422 and the reason. So does a cluster: every
+node advertises over gossip what kinds of job it runs (host commands,
+containers, limits it can enforce, whether it can build the mount view,
+whether its `allowed_binaries` names anything), and the leader refuses a run
+that every live node says it can't take, with HTTP 422 and a reason such as:
 
 ```text
-no node can run job default/hello: host jobs don't run under
-[process_workloads] mount_isolation yet (on by default on Linux); ...
+no node can run job default/hello: this node can't provide
+[process_workloads] mount_isolation (it needs Linux and a root Bun); ...
+```
+
+A host job that mounts things, traces other processes or loads BPF can't do it
+under isolation: the view drops those capabilities. Run it on a node with this
+in its config:
+
+```toml
+[process_workloads]
+mount_isolation = false
 ```
 
 The leader refuses only when it's sure. It checks the binary against each
@@ -541,7 +576,9 @@ node's `allowed_binaries` from that node's capability report; until a node
 has reported, it only knows whether the allowlist names anything. If a node
 hasn't advertised yet, or might allow the binary, the run is admitted, and
 the leader fails it
-within a sync or two once every node it can reach has refused it. The same
+within a sync or two once every node it can reach has refused it. A node that
+stops answering (restarting, say) still holds the run open for the silence
+timeout, 30 seconds by default, in case it's the one node that could run it. The same
 happens when a node leaves or changes its configuration after admission.
 `relish batch-status` and `relish jobs` then show `Failed`, every task not
 run, and a `refused:` line quoting the nodes' reason; the JSON summary
@@ -711,14 +748,16 @@ latency alongside launch rates; container reuse alone does not qualify the
 
 Authorised scripts and encrypted environment values use the common path. Workers
 decrypt with live keys for the job's namespace. Decrypted configuration stays
-execution-local; captured output uses normal scoped retention. Host jobs require the owned process runtime, an absolute
-allowlisted binary (or `/bin/sh` for scripts) and disabled mount isolation.
+execution-local; captured output uses normal scoped retention. Host jobs require the owned process runtime and an absolute
+allowlisted binary (or `/bin/sh` for scripts).
 Rootful Linux process jobs use bounded native executors and accept explicit
 CPU/memory ranges and `pids`. Each fresh command is born inside its limited task cgroup;
 helper overhead stays reserved while its executor is idle. Commands retain
-Bun's user, privileges and host filesystem access: under a root Bun they run
-as root with every capability, and nothing sets `no_new_privs`. Use trusted
-allowlisted workloads.
+Bun's user and the host's filesystem, minus what mount isolation hides: under
+a root Bun they run as root with every capability except the five isolation
+drops (`CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`, `CAP_BPF`,
+`CAP_SYS_BOOT`), and nothing sets `no_new_privs`. Use trusted allowlisted
+workloads.
 Every host command, on every backend, starts with only `PATH`, `HOME`, `LANG`,
 `LANGUAGE`, `TZ`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR` and `LC_*` from Bun's
 environment, then the job's own `env`. Other Bun variables, such as cloud
@@ -895,7 +934,9 @@ The three public scenarios use your normal endpoint, token and CA context. Bun
 must support the selected runtime: `auto`/`mixed` allows both; explicit `runc`
 refuses host processes. Host jobs execute an explicitly allowlisted BusyBox
 binary, defaulting to `/bin/busybox`. They require the supported rootful Linux
-native backend and `mount_isolation = false`. The benchmark doesn't change the
+native backend. The published runs used `mount_isolation = false`; with it on,
+each executor start also builds the mount view, which the jobs soak measures
+from 0.4.0. The benchmark doesn't change the
 node's allowlist or grant itself host execution. Use `--exec /absolute/busybox`
 or set `RELIABURGER_BENCH_EXEC` for a different allowed path.
 
@@ -989,8 +1030,8 @@ python3 scripts/demo/record-job-bench.py \
 ```
 
 Provide CLI credentials privately. Enable `mixed` or supported Linux `auto` on
-Bun, allowlist the matching host binary, and set `mount_isolation = false` for
-trusted native host commands. The observer selects that same executable for the
+Bun, allowlist the matching host binary, and set `mount_isolation = false` to
+compare with the published recordings, which ran without the mount view. The observer selects that same executable for the
 local baseline through `RELIABURGER_BENCH_EXEC`. Relish's raw baseline doesn't
 start a second Bun or allocate another node subnet.
 

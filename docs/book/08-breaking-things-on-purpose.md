@@ -143,6 +143,10 @@ std::fs::write(&io_max_path, value.as_bytes())?;
 
 `io.max` is per-device, so the throttle has to name a `major:minor`. We resolve it from the disk backing the node's volumes directory, where workloads actually write. Reversal writes `rbps=max wbps=max` back to the same file.
 
+"The disk backing" turned out to be doing a lot of work in that sentence (#2463). We used to take the `st_dev` of the volumes directory and write it straight in, falling back to `8:0` if the `stat` failed. On a stock cloud image, the appliance or the Lima VM, `/var/lib` sits on a partition: `/dev/vda1`, device `253:1`. The kernel's `io.max` takes whole disks only, and we checked by hand in the VM: writing `253:1 rbps=1048576 wbps=1048576` failed with `No such device`, and `253:0` (the disk, `vda`) was accepted. So `relish fault disk-io` failed on exactly the machines people run. Our only test wrote to an ordinary file with a hard-coded `8:0`, so the kernel never got a say.
+
+The fix asks sysfs. `/sys/dev/block/253:1` is a symlink into the device tree; a partition's directory has a `partition` file and sits inside its disk's directory, whose `dev` file says `253:0`. `whole_disk_of` follows that, and returns `None` for a device with no entry at all: Btrfs, overlayfs and tmpfs report an anonymous device with major 0, and there's nothing to throttle there. The agent turns `None` into an error that names the directory and the device, and the fault is refused with it instead of guessing `8:0`. We also unpack `st_dev` the way glibc's `gnu_dev_major` does, high bits included, since an NVMe partition's minor can pass 255. The unit test builds a fake `/sys/dev/block` from directories and symlinks in a temp directory, and `cgroup_disk_io_throttle_is_accepted_by_a_real_cgroup` writes a real `io.max` under `make test-linux`.
+
 All resource faults are Linux-only. On macOS, the functions return `ResourceFaultError::UnsupportedPlatform`, and `apply_fault` turns that into a clear "requires Linux cgroups" rejection rather than a fake success. The pure computation (the quota arithmetic) is unit-tested everywhere; the actual cgroup writes and their reversal are tested against real cgroup files under `make test-linux`.
 
 ## Network faults: eBPF
@@ -1282,14 +1286,16 @@ The allowlist is configured per node:
 ```toml
 [process_workloads]
 allowed_binaries = ["/usr/local/bin/metrics-exporter", "/usr/bin/python3"]
-mount_isolation = false
 ```
 
 An empty or omitted allowlist refuses host `exec`/`script` workloads. Scripts
 need their interpreter (`/bin/sh`) on the list. `mount_isolation` defaults to
-`true` on Linux, but process mode doesn't implement a mount namespace, so a host
-workload is refused until you set it to `false` and accept running unisolated.
-Use Linux containers when the workload needs that boundary.
+`true` on Linux. For a long time process mode didn't implement a mount
+namespace, so a host workload was refused until you set it to `false` and
+accepted running unisolated. From 0.4.0 a root Bun on Linux builds one: the
+host's filesystem minus Bun's own paths, with a private `/tmp`. Chapter 17's
+"Building the view" tells that story. It's still not a container boundary, so
+use Linux containers when the workload needs one.
 
 The phase-8 example used to say the opposite: an empty allowlist "allows all".
 It never did. `examples/phase-8/proc-exec-app.toml` now says deny-by-default,
@@ -2089,6 +2095,61 @@ image nginx:1.27, and this node's runtime is process`, and the instance shows
 scheduler keeps image apps off such nodes in the first place (see "Finding
 Friends").
 
+### Sweeping up after a crash
+
+An owner directory holds more than `owner.json`. Every `relish exec` gets an
+`exec-*` directory with its helper's own record, lock and output. Every record
+write goes through `atomic_write_mode`, which writes a `.reliaburger-*`
+temporary and renames it over the old file. And a brand-new instance is staged
+in a `.preparing-*` directory beside the others, then renamed into place. On a
+good day each of these is gone a moment later. Pull the plug at the wrong
+instant and it isn't. Nothing removed an `exec-*` directory whose owner died
+before tidying it, a temporary that never got its rename, or a staging
+directory that was never published, so they piled up until the instance was
+forgotten ([#2363](https://github.com/reliaburger/reliaburger/issues/2363)).
+Inventory already skipped them, so nothing went wrong. It was just untidy.
+
+The hard part is knowing what's safe to delete, and the owner's state machine
+already answers that. Once a launch is `Retiring`, `Retired` or `Cancelled`,
+only the holder of its owner lock writes its record, and no new helper can
+start under it. So
+`process_owner::remove_leftovers` runs only on a finished launch, holding its
+owner lock, and goes through the directory:
+
+- Every `.reliaburger-*` file is a temporary nobody can still be writing, so it
+  goes. This is the same `remove_abandoned_atomic_writes` that runc already
+  calls on its bundles.
+- Each `exec-*` directory is a helper, and a helper can outlive its parent. A
+  dead parent owner doesn't take its exec helpers with it, since they lead
+  their own process groups. So a helper whose owner still holds its own lock,
+  or whose recorded command still has a process group, keeps its directory.
+  Any other is removed: one never started, finished or cancelled, one whose
+  command has gone or whose boot has passed, and one whose parent crashed
+  before writing its record.
+
+`complete_retirement` calls it just before it publishes `Retired`, so
+whichever process finishes the retirement, the owner itself or a Bun that
+found it dead, also tidies, and whoever reads `Retired` finds the directory
+tidy. Our first version tidied just after, and the integration test below
+caught Bun reading `Retired` before the owner had finished. A failure is only
+logged: the launch retires either way. Bun also calls `ProcessGrill::remove_owner_leftovers` once
+at startup, before recovery, which covers a launch that retired before the
+crash, and removes any `.preparing-*` directory older than ten minutes whose
+operation lock it can take. Publication renames a staging directory away, so a
+staging name that's still there never granted anything permission to run.
+
+The tests build each leftover by hand, the way a crash leaves it, and check
+that a sweep removes it. They also check that a live owner's lock, a prepared
+or running launch, or an exec helper with a running command keep every file.
+One integration test, `retirement_and_startup_remove_what_a_crash_left_behind`,
+does the whole thing with real owners: it starts a workload and an exec, adds
+the leftovers, shows that a startup sweep leaves them alone while the launch
+runs, kills the launch and watches retirement remove them, then adds them again
+and lets a fresh runtime's startup sweep finish the job.
+
+Runc's intent records had the same temporaries, written by the same helper, so
+`IntentClaim::retire` now removes them from the record's directory too.
+
 ## Batch scheduling
 
 The allocator below explains the original finite-batch design. Public jobs now
@@ -2169,13 +2230,69 @@ committed reservation still stays reserved, because timing out the caller
 doesn't prove Raft refused the write. The ordinary scheduler bounds its
 whole-pass proposal and replans from committed state on the next tick.
 
+"Bounds" was a promise the code didn't keep until 0.3.4. The state machine
+refused a pass of more than 4,096 decisions or 131,072 placements, and the
+planner, `plan_pass` in `src/cluster/orchestrate.rs`, had no such cap: it
+made one decision for every app whose placements changed. A zone failure that
+moved 5,000 apps planned 5,000 decisions, the council refused them all, and
+the next tick planned the same 5,000 from the same committed state, for ever
+([#2366](https://github.com/reliaburger/reliaburger/issues/2366)). Both
+numbers are now constants beside `SchedulingDecision` in `src/meat/types.rs`,
+`MAX_PASS_DECISIONS` and `MAX_PASS_PLACEMENTS`, and both sides read them.
+Before the planner plans an app that needs a decision, it checks that the
+decision would still fit, and an app that wouldn't is deferred to the next
+pass:
+
+```rust
+if decisions.len() >= crate::meat::types::MAX_PASS_DECISIONS
+    || (!decisions.is_empty()
+        && placements_in_pass.saturating_add(want)
+            > crate::meat::types::MAX_PASS_PLACEMENTS)
+{
+    deferred += 1;
+    // ... keep the app's recorded quota and shortfall reasons
+    continue;
+}
+```
+
+Checking before planning works because a decision never holds more than the
+app's `want` placements, and it means a deferred app reserves nothing in the
+pass's cache. `saturating_add` stops at `usize::MAX` instead of wrapping, so
+even an absurd `want` can't make the sum look small. Apps go in name order and
+the ones just committed converge, so the next pass starts where this one
+stopped. One app can be too big to share a pass, a daemon set on more than
+131,072 nodes, so the state machine now admits a pass of a single decision of
+any size. The tests plan 5,000 one-replica apps and 140 daemon sets on 1,000
+nodes, and check that each pass fits and that the passes after it finish the
+job.
+
 The fixtures taught us that "nobody else is writing" is never a safe
 assumption. A leader's job loop commits entries of its own, a cron observation
 on its first tick and again every minute. A fixture that read the position
 and then wrote now and then lost that race and was refused with "admission
 revision changed" ([#735](https://github.com/reliaburger/reliaburger/issues/735)).
-The state machine was right. The fixture now replans on that refusal, as the
-scheduler does.
+The state machine was right. The fixture now replans on that refusal.
+
+The scheduler didn't, and it was its own worst rival
+([#2369](https://github.com/reliaburger/reliaburger/issues/2369)). A leader
+tick reads the desired state, publishes the endpoint catalogue if a backend
+changed, records any rollout that finished, and only then plans the pass, with
+the position it read at the top. Its own two writes had moved the log, so in
+every tick that published anything the pass was refused, and a rollout
+publishes on most ticks. The fix has two parts. A tick that wrote reads the
+state again before planning, so the pass is planned from where the log really
+is, and a released rollout is in the state it plans from. And a pass refused
+for a changed revision is planned again from a fresh read, at most three
+times a tick (`MAX_PASS_PLANS`), because other writers are entitled to land
+in between. The loop that does it is a Rust `loop` used as an expression:
+`break (quota_blocked, unschedulable)` leaves it with a value, the way a
+function returns one, and `continue 'tick` jumps to the next turn of the outer
+loop, which carries the label `'tick:`, from inside the inner one. Go has
+labelled `continue` too; C would need a `goto`. The test,
+`a_pass_is_admitted_in_the_tick_that_also_publishes_the_catalogue`, starts a
+one-node council whose first tick has a catalogue to publish and an app to
+place, and checks the app is placed before the second tick could have done
+it.
 
 Durable retirement excludes a worker even while gossip and reports still call
 it alive. The planner filters it, and Raft refuses a registration assigned to
@@ -2590,7 +2707,35 @@ pub fn replicas_out_of_service(fault_type: &FaultType) -> u32 {
 }
 ```
 
-Match arms are tried in order, so `Kill { count: 0 }` (every replica) is caught before the general `Kill { count }` binds the count. `KILL_ALL_REPLICAS` is `u16::MAX`: more replicas than any service has, but small enough that adding a few never overflows the `u32` the rail sums in (`fold(0, u32::saturating_add)` makes sure of that anyway). The same function serves the node's own registry and the cluster-wide evidence a routed kill is judged by, which reads each node's fault list over HTTP and recovers the type from its displayed form. A replica that restarts within the ten seconds counts as gone a little longer than it is, which only makes the rail stricter. The `relish fault list` line a kill leaves for those ten seconds is the visible side of it.
+Match arms are tried in order, so `Kill { count: 0 }` (every replica) is caught before the general `Kill { count }` binds the count. `KILL_ALL_REPLICAS` is `u16::MAX`: more replicas than any service has, but small enough that adding a few never overflows the `u32` the rail sums in (`fold(0, u32::saturating_add)` makes sure of that anyway). The same function serves the node's own registry and the cluster-wide evidence a routed kill is judged by, which reads each node's fault list over HTTP. A replica that restarts within the ten seconds counts as gone a little longer than it is, which only makes the rail stricter. The `relish fault list` line a kill leaves for those ten seconds is the visible side of it.
+
+At first that evidence recovered each fault's type from its displayed form: `"pause"`, `"kill 2"`, `"kill (all)"`, parsed back into a `FaultType`. It worked, and it was a trap. The fault list's `fault_type` is text for people, and whoever next makes it friendlier (`"SIGKILL x2"`, say) would have turned every peer's kill into "not a kill" without a single test going red, because the parser just returns zero for text it doesn't know. A safety rail that a copy edit can weaken isn't a rail (#2353).
+
+So in 0.4.0 the fault list carries the type as data too. `FaultSummary` gains a `kind` beside the text:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum FaultKind {
+    Delay,
+    Drop,
+    // ...one variant per FaultType...
+    Kill { count: u32 },
+    Pause,
+    // ...
+}
+```
+
+It's `FaultType` with the parameters people read stripped off, except a kill's count, which the rail needs. `#[serde(tag = "type")]` is the same *internally tagged* representation `FaultType` uses: the variant's name goes in a `"type"` field next to its own fields, so a kill of two crosses the wire as `{"type": "Kill", "count": 2}` and a pause as `{"type": "Pause"}`. `From<&FaultType>` builds one with an exhaustive `match`, so adding a fault type without deciding its kind doesn't compile, and `replicas_out_of_service` now lives on `FaultKind` and lists every variant rather than ending in `_ => 0`. The free function the registry calls is one line, `FaultKind::from(fault_type).replicas_out_of_service()`, so the node's own count and the cluster's can't drift apart.
+
+The evidence then reads the field and nothing else:
+
+```rust
+.map(|fault| fault.kind.replicas_out_of_service())
+.fold(0, u32::saturating_add);
+```
+
+The test that keeps it honest builds fault lists whose text lies: a kill shown as `"SIGKILL x1 (settling)"`, a pause shown as `"frozen"`, an NXDOMAIN shown as `"pause"`, a resume shown as `"kill 5"`. The rail must count exactly the kill and the pause. `kind` is a required field, so a list from a node that doesn't send it fails to decode instead of reading as "nothing out of service". That's a wire change, and it rides 0.4.0's one protocol bump (62/77), so a 0.3.x node is refused at the door rather than half understood.
 
 The game keeps a rule of its own as well: in kill mode it holds fire while a kill is out. That isn't the protection any more; the server is. It's about what the screen says. The console gives bun ten seconds, and the server's path can take longer (a leader read, the cluster-wide evidence, the signal), so a timeout doesn't mean the kill failed. Only a 4xx is a clear no, which brings the invader back. A timeout, a dropped connection or a 5xx is `KillAnswer::Unknown`: the game says so, and holds fire until the workload list shows the instance has left `running` or restarted (its restart count moved), or 30 seconds have passed, by which time the server's own window has closed too.
 

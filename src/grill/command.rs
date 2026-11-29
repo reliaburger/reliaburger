@@ -142,6 +142,7 @@ impl OwnedCommands {
         let spec = OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -150,6 +151,7 @@ impl OwnedCommands {
                 readonly: false,
             },
             process: OciProcess {
+                no_new_privileges: false,
                 rlimits: Vec::new(),
                 args: std::iter::once(program.to_owned())
                     .chain(arguments.iter().cloned())
@@ -167,6 +169,9 @@ impl OwnedCommands {
             },
             mounts: Vec::new(),
             linux: OciLinux {
+                seccomp: None,
+                masked_paths: Vec::new(),
+                readonly_paths: Vec::new(),
                 namespaces: Vec::new(),
                 resources: None,
                 cgroups_path: None,

@@ -68,6 +68,24 @@ so `relish apply` refuses `memory = "8Mi"` instead of letting the start fail.
 The request can still be smaller (`memory = "4Mi-16Mi"`). Host apps (`exec` or
 `script`) have no floor.
 
+An image app's container can hold at most 4,096 processes and threads at once
+(its cgroup's `pids.max`), and so can each sidecar. One fork bomb or leaking
+thread pool then fills its own container, not the node's process table, and
+Bun can still start `runc` to stop it. Threads count, so an app that runs more
+(a big JVM, a database with thousands of connections) sets its own, up to
+32,768:
+
+```toml
+[app.search]
+image = "ghcr.io/example/search:8.1"
+memory = "2Gi-4Gi"
+pids = 16384
+```
+
+Before 0.3.4 a container had no limit, so an app that already runs more than
+4,096 threads needs `pids` before it moves to 0.3.4. `pids` doesn't apply to
+`exec` and `script` apps, which run on the node itself.
+
 Names (apps, jobs, namespaces) are lowercase DNS labels. Secrets go in `env`
 encrypted; see `security`. Ingress, firewall and egress rules are in
 `networking`, metrics scraping in `observability`. Every `[app.*]` field is
@@ -92,7 +110,9 @@ initial_delay = 0         # seconds before the first probe (default 0)
 `health.port` works without an app `port`, so an app can probe a separate
 admin listener. `relish apply` refuses a health check with neither, a zero
 interval, timeout or threshold, an `interval` or `initial_delay` over a day
-(86400 seconds), and a `timeout` longer than the `interval`. Leave `timeout` out and it's 5 seconds or the interval,
+(86400 seconds), a `timeout` longer than the `interval`, and a `path` that
+doesn't start with a single `/` or that holds whitespace or a control
+character. A query string is fine: `path = "/healthz?full=1"`. Leave `timeout` out and it's 5 seconds or the interval,
 whichever is shorter, so `interval = 2` on its own is fine.
 
 A new instance that crashes before its first passing probe is restarted at
@@ -103,6 +123,12 @@ minutes at the default interval). The node stops its process and marks it
 `failed` instead of restarting it, and records why under
 `restart.never_healthy`. Restarting wouldn't help: the same probe fails the
 same way. Fix the check and apply again.
+
+An app instance that crashes is restarted after a backoff that doubles with
+each restart: 1 s, 2 s, 4 s, up to five minutes. A run of ten minutes
+forgives the earlier restarts, so the next crash waits a second again, as a
+sidecar's does. The RESTARTS column in `relish apps` still counts every
+restart over the instance's life.
 
 ## Init containers
 
@@ -117,6 +143,9 @@ command = ["migrate", "up"]
 
 Init containers run one after another before the app starts, each to
 completion; a failure (or 300 seconds without finishing) fails the instance.
+A runtime that's slow to say how an init container is doing doesn't: Bun asks
+again, and fails the instance only when the runtime hasn't answered for 60
+seconds in a row, with "no state read answered for ..." in the reason.
 Each runs its own `image` (pulled, trust-checked and pinned to a digest like
 the app's), or the app's when it has none. It gets the app's environment,
 with secrets decrypted, and the app's volume and config-file mounts, so a
@@ -405,8 +434,17 @@ next scheduling pass places the rest.
 
 An `exec` or `script` app only goes to nodes that would run it: the node's
 `[process_workloads] allowed_binaries` must name the `exec` path (`/bin/sh` for
-a script), and `mount_isolation` must be off. A node whose allowlist stops
-covering the binary loses the replica to one that still does.
+a script), and a node with `mount_isolation` on (the Linux default) must be
+able to build the mount view, which takes Linux and a root Bun. A node whose
+allowlist stops covering the binary loses the replica to one that still does.
+
+Under `mount_isolation`, an isolated host app sees the host's filesystem with
+Bun's own directories hidden: its storage (`/var/lib/reliaburger` by default),
+`/etc/reliaburger`, `/run/reliaburger`, `/sys/fs/bpf` and every other
+workload's cgroup. Its `/tmp` and `/var/tmp` are private and share 256 MiB, and
+`/dev/shm` has 64 MiB, all charged to its memory limit. `relish exec` and the
+stop hook join the app's view, so they see its `/tmp`. Manual 13 says what
+isolation doesn't stop.
 
 ## When the binary isn't there
 
@@ -469,7 +507,11 @@ relish delete web                # remove the app from the cluster
 `relish exec` runs its command once, with no stdin and no terminal, so
 `relish exec web sh` exits straight away: name the command you want, as in
 `relish exec web ls /data`. Relish prints the output and exits with the
-command's exit code.
+command's exit code. It returns at most 1 MiB of output, stdout first and
+then stderr. Past that the output is cut, and its last line reads
+`[output cut at 1 MiB]`; the command still runs to the end and keeps its
+exit code. For more, have the command write to a file in a volume, or pipe
+it through `head`, `tail` or `grep` inside the instance.
 
 `apply` and `deploy` check the file's syntax and field values locally. In a cluster, the leader checks permission/build namespace references against both the file and namespaces already created. You don't need to repeat a namespace declaration, which could replace its existing budget. `relish lint` works offline, so it requires those references to be declared in the file. Applying a build declaration validates its namespace; use `relish build` to execute the build.
 
@@ -926,7 +968,8 @@ containers and `strategy = "blue-green"`, for a cluster with runc.
 `relish lint` and `apply` refuse a `[deploy]` table they can't honour: a
 `strategy` other than `rolling` or `blue-green`, and a `drain_timeout` or
 `health_timeout` that isn't a whole number of seconds, minutes or hours
-(`"90s"`, `"5m"`, `"1h"`; not `"1m30s"` or `"500ms"`).
+(`"90s"`, `"5m"`, `"1h"`; not `"1m30s"` or `"500ms"`). `health_timeout` is
+at most a day (`"24h"`) and `drain_timeout` at most an hour (`"1h"`).
 
 ## Stopping gracefully
 
@@ -957,6 +1000,16 @@ A stop then runs four steps, each with its own limit:
 3. `stop_grace`, while Bun waits for the instance to exit.
 4. SIGKILL, if it's still running.
 
+An image can ask for its own signal too, with `STOPSIGNAL` in its
+Dockerfile; the official nginx image asks for SIGQUIT. When the app sets no
+`stop_signal`, a container gets its image's, as under Docker and Kubernetes,
+and SIGTERM only when the image doesn't say. The image's signal may be a name
+or a Linux number (`3` is SIGQUIT). One Reliaburger can't send, such as
+systemd's `SIGRTMIN+3`, doesn't stop the app from starting: Bun logs it and
+the stop sends SIGTERM, so set `stop_signal` if that's wrong for your app.
+Host (`exec` or `script`) workloads have no image, so theirs is always
+`stop_signal` or SIGTERM.
+
 The grace counts from when Bun first asks for the signal. On the process
 runtime, a process owner stalled by a long disk flush can miss its 2 s
 request timeout; Bun then asks again until the grace runs out. The owner may
@@ -975,10 +1028,12 @@ can't move it off its node first, so make sure it can stop cleanly in well
 under 20 s.
 
 The longest a stop can now take is `pre_stop_timeout` plus `stop_grace` plus
-a few seconds for the runtime. That can outlast the placement loop's deadline
-for one retirement, which is sized for the default grace. The loop then logs
-that the retirement ran over and asks again on its next pass, and that
-request joins the stop already running, so a long grace is still honoured.
+a few seconds for the runtime, and then each sidecar's own stop. When the
+leader moves a replica off a node, the placement loop waits that long for the
+retirement: its deadline grows by the whole `pre_stop_timeout`, by however
+much `stop_grace` exceeds the node's 10 s, and by a stop for each sidecar.
+Two limits still cap the hooks: Bun's own shutdown, which shares 20 s across
+the node as above, and an hour for any one step.
 
 `relish lint` and `apply` refuse a signal outside that list (`SIGKILL`
 included, since that's what the grace ends in, and numbers, which differ
@@ -1067,8 +1122,9 @@ Use the ID returned by submission. Each task has its own retry, timeout and
 stable identity. Applications and actual batch attempts share CPU and memory
 requests; a queued chunk does not consume its full task count's resources.
 Image tasks use rootful Linux isolation and runtime limits. Host tasks require
-an allowlisted binary, disabled mount isolation and the owned process runtime;
-that backend refuses explicit resource limits it cannot enforce.
+an allowlisted binary and the owned process runtime, and run in the same mount
+view as host apps; that backend refuses explicit resource limits it cannot
+enforce.
 
 Mixed-profile manifests, rates, duration distributions, indexed pages,
 retention and at-least-once effects are covered in `relish manual batch`.

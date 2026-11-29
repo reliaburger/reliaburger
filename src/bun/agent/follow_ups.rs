@@ -456,9 +456,6 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         );
     }
 
-    /// Apply `ruleset` for `inputs` with `nft`, off the loop. A test
-    /// that stalls the firewall stands in for `nft` entirely, so the harness
-    /// never rewrites the host's firewall.
     /// Apply a forward-path isolation ruleset with `nft`, off the loop.
     /// One apply runs at a time; a newer ruleset waits for it, and an
     /// unchanged one is not applied again.
@@ -478,13 +475,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.isolation_rules.applying = Some(task.id());
     }
 
+    /// Rebuild the perimeter off the loop: the `published` set renders
+    /// with the allocator's ports as they are when the apply takes its lock,
+    /// which `inputs.published` then records. A test that stalls the
+    /// firewall stands in for `nft` entirely, so the harness never rewrites
+    /// the host's firewall.
     pub(super) fn spawn_perimeter_apply(
         &mut self,
-        ruleset: String,
-        inputs: crate::firewall::rules::PerimeterInputs,
+        config: crate::firewall::rules::PerimeterConfig,
+        mut inputs: crate::firewall::rules::PerimeterInputs,
     ) {
         #[cfg(test)]
         let stalls = std::sync::Arc::clone(&self.loop_stalls);
+        let published = self.published_ports.clone();
         let task = self.follow_ups.spawn(async move {
             #[cfg(test)]
             if stalls.hold(super::LoopStall::Firewall).await {
@@ -493,7 +496,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     result: Ok(()),
                 };
             }
-            let result = crate::firewall::rules::apply_ruleset(&ruleset).await;
+            let nodes = inputs.nodes.clone();
+            let result = published
+                .rebuild(|ports| crate::firewall::rules::generate_ruleset(&config, &nodes, ports))
+                .await
+                .map(|ports| inputs.published = ports);
             FollowUp::FirewallApplied { inputs, result }
         });
         self.firewall_applying = Some(task.id());

@@ -1,12 +1,17 @@
 /// Perimeter firewall rules via nftables.
 ///
-/// Protects Reliaburger's own ports from external access. We only
-/// block our ports (container host ports, cluster ports, management
-/// port) — everything else (SSH, operator services) is untouched.
+/// Protects Reliaburger's ports from external access: the cluster ports,
+/// the management port and the host ports Bun has published for its
+/// workloads. The published ports live in an nftables set, `published`,
+/// which follows the port allocator: a port joins it before its workload
+/// starts and leaves it after the port is released (#2537, see
+/// `firewall::published`). Any other port in `[network] port_range` is left
+/// alone, so another service listening there keeps answering outsiders.
+/// Everything outside these ports (SSH, operator services) is untouched.
 ///
 /// The chain policy is `accept`. We add explicit `drop` rules for
-/// our port ranges from non-cluster, non-operator sources. This way
-/// we never lock operators out of their own machines.
+/// our ports from non-cluster, non-operator sources. This way we never
+/// lock operators out of their own machines.
 ///
 /// Rules are rendered for both the `ip` and `ip6` families (NET8): an
 /// IPv4-only perimeter left every drop rule void over IPv6. All
@@ -24,15 +29,6 @@ pub struct PerimeterConfig {
     /// Whether the firewall is enabled. Defaults to `true` on Linux
     /// with root, `false` in rootless mode (nftables needs CAP_NET_ADMIN).
     pub enabled: bool,
-    /// Container host port range. In production this is set from the node's
-    /// configured `[network] port_range` (the same range the port allocator
-    /// draws from), so the ports dropped for outsiders exactly match the host
-    /// ports Bun hands out. The default mirrors that config default. External
-    /// access to these ports is blocked on the input hook. Ports published to
-    /// containers are held to the same policy on the forward hook, after the
-    /// port map's rewrite. Traffic reaches containers via Wrapper on the
-    /// ingress ports instead.
-    pub host_port_range: (u16, u16),
     /// Cluster communication ports (gossip, Raft, reporting).
     /// Only accessible from cluster node IPs.
     pub cluster_ports: Vec<u16>,
@@ -47,24 +43,16 @@ pub struct PerimeterConfig {
     /// before gossip discovers them. Does not open container host ports.
     #[serde(default)]
     pub bootstrap_peers: Vec<String>,
-    /// Ports Bun itself serves on (`NodeConfig::service_ports` and the API
-    /// port). One inside `host_port_range` keeps the policy it would have
-    /// outside it: ingress, the registry and DNS answer everyone, while the
-    /// API and cluster ports keep their own operator and member rules.
-    #[serde(default)]
-    pub service_ports: Vec<u16>,
 }
 
 impl Default for PerimeterConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            host_port_range: (10000, 32767),
             cluster_ports: vec![9443, 9444, 9445],
             operator_cidrs: Vec::new(),
             management_port: 9117,
             bootstrap_peers: Vec::new(),
-            service_ports: Vec::new(),
         }
     }
 }
@@ -88,6 +76,19 @@ pub enum FirewallError {
 
     #[error("invalid CIDR {value:?}: {reason}")]
     InvalidCidr { value: String, reason: String },
+
+    /// A port was to be published before the perimeter was first applied
+    /// (#2537): with no drop rule loaded yet, publishing it would open it
+    /// to everyone.
+    #[error(
+        "the perimeter firewall wasn't in place within {waited_secs}s to close host port {port}"
+    )]
+    NotInPlace { port: u16, waited_secs: u64 },
+
+    /// A port was to be published without being allocated first, so the
+    /// perimeter's set, which follows the allocator, would drop it again.
+    #[error("host port {port} isn't allocated, so the perimeter can't close it")]
+    NotAllocated { port: u16 },
 }
 
 /// The set of cluster node IPs (maintained from gossip membership).
@@ -100,6 +101,9 @@ pub struct PerimeterInputs {
     pub nodes: ClusterNodes,
     /// Addresses in an open join window, let in as bootstrap peers are.
     pub admitted: BTreeSet<IpAddr>,
+    /// The host ports published to workloads, as the port allocator holds
+    /// them: the `published` set's elements.
+    pub published: BTreeSet<u16>,
 }
 
 impl PerimeterInputs {
@@ -228,6 +232,7 @@ fn render_family_table(
     node_ips: &[IpAddr],
     operator_cidrs: &[(IpAddr, u8)],
     bootstrap_peers: &[(IpAddr, u8)],
+    published: &BTreeSet<u16>,
 ) -> String {
     let mut rules = String::new();
 
@@ -248,6 +253,7 @@ fn render_family_table(
     rules.push_str(&format!("delete table {family} reliaburger_fw\n"));
 
     rules.push_str(&format!("table {family} reliaburger_fw {{\n"));
+    rules.push_str(&render_published_set(published));
     rules.push_str("  chain input {\n");
     rules.push_str("    type filter hook input priority 0; policy accept;\n");
     rules.push('\n');
@@ -322,30 +328,11 @@ fn render_family_table(
         rules.push('\n');
     }
 
-    // Bun's own public listeners (ingress, registry, DNS) inside the range
-    // answer as they would outside it. The API and cluster ports are left
-    // out: their own drops below keep them to operators and members.
-    let open_service_ports: BTreeSet<u16> = config
-        .service_ports
-        .iter()
-        .copied()
-        .filter(|port| *port != config.management_port && !config.cluster_ports.contains(port))
-        .collect();
-    if !open_service_ports.is_empty() {
-        let ports = open_service_ports
-            .iter()
-            .map(u16::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        rules.push_str("    # Bun's own listeners keep their usual policy inside the range\n");
-        rules.push_str(&format!("    tcp dport {{ {ports} }} accept\n"));
-        rules.push('\n');
-    }
-
-    // Block external access to container host port range
-    let (port_start, port_end) = config.host_port_range;
-    rules.push_str("    # Block external access to container host ports\n");
-    rules.push_str(&format!("    tcp dport {port_start}-{port_end} drop\n"));
+    // Block external access to the host ports Bun has published. Only the
+    // set's ports: the rest of `[network] port_range` belongs to whoever
+    // listens there (#2537).
+    rules.push_str("    # Block external access to published host ports\n");
+    rules.push_str(&format!("    tcp dport @{PUBLISHED_SET} drop\n"));
     rules.push('\n');
 
     // Block external access to cluster ports on both protocols. Gossip is
@@ -369,6 +356,37 @@ fn render_family_table(
     rules.push_str("}\n");
 
     rules
+}
+
+/// The nftables set holding the host ports Bun has published, in each
+/// family's `reliaburger_fw` table.
+pub const PUBLISHED_SET: &str = "published";
+
+/// Declare the `published` set with `ports` as its elements. Rendered inside
+/// the table, so a re-application replaces the elements along with the
+/// rules, in the same transaction.
+fn render_published_set(ports: &BTreeSet<u16>) -> String {
+    let mut set = format!("  set {PUBLISHED_SET} {{\n    type inet_service\n");
+    if !ports.is_empty() {
+        let elements = ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        set.push_str(&format!("    elements = {{ {elements} }}\n"));
+    }
+    set.push_str("  }\n");
+    set
+}
+
+/// The ruleset that adds `port` to both families' `published` sets, so the
+/// input chain drops it for outsiders. `add element` is idempotent, and the
+/// two adds land in one transaction.
+pub fn published_port_addition(port: u16) -> String {
+    ["ip", "ip6"]
+        .iter()
+        .map(|family| format!("add element {family} reliaburger_fw {PUBLISHED_SET} {{ {port} }}\n"))
+        .collect()
 }
 
 /// Render the chain that holds published host ports to the input chain's
@@ -408,7 +426,9 @@ fn render_forward_chain(saddr_keyword: &str, node_ips: &[IpAddr]) -> String {
 
 /// Generate the nftables ruleset for the perimeter firewall — one
 /// `reliaburger_fw` table per family (`ip` and `ip6`), with family-
-/// appropriate source addresses and identical port policy.
+/// appropriate source addresses and identical port policy. `published` is
+/// what the `published` set holds once it's applied: the host ports
+/// published to workloads, which only cluster members reach.
 ///
 /// Policy is `accept` — we only drop traffic to Reliaburger's own
 /// ports from non-authorised sources. SSH and everything else the
@@ -419,6 +439,7 @@ fn render_forward_chain(saddr_keyword: &str, node_ips: &[IpAddr]) -> String {
 pub fn generate_ruleset(
     config: &PerimeterConfig,
     cluster_nodes: &ClusterNodes,
+    published: &BTreeSet<u16>,
 ) -> Result<String, FirewallError> {
     let (operator_v4, operator_v6) = parse_cidrs_by_family(&config.operator_cidrs)?;
     let (bootstrap_v4, bootstrap_v6) = parse_cidrs_by_family(&config.bootstrap_peers)?;
@@ -434,7 +455,15 @@ pub fn generate_ruleset(
         .filter(IpAddr::is_ipv6)
         .collect();
 
-    let mut rules = render_family_table("ip", "ip", config, &nodes_v4, &operator_v4, &bootstrap_v4);
+    let mut rules = render_family_table(
+        "ip",
+        "ip",
+        config,
+        &nodes_v4,
+        &operator_v4,
+        &bootstrap_v4,
+        published,
+    );
     rules.push_str(&render_family_table(
         "ip6",
         "ip6",
@@ -442,8 +471,23 @@ pub fn generate_ruleset(
         &nodes_v6,
         &operator_v6,
         &bootstrap_v6,
+        published,
     ));
     Ok(rules)
+}
+
+/// The ruleset that removes the perimeter: both families' `reliaburger_fw`
+/// tables, each created empty first so the delete succeeds when it's
+/// already gone. Only the perimeter goes; the `reliaburger` table's port map
+/// and masquerade, and `reliaburger_isolation`, stay for the containers
+/// that use them (#2479).
+pub fn removal_ruleset() -> String {
+    ["ip", "ip6"]
+        .iter()
+        .map(|family| {
+            format!("table {family} reliaburger_fw {{}}\ndelete table {family} reliaburger_fw\n")
+        })
+        .collect()
 }
 
 /// Parse CIDRs (or bare addresses), split into IPv4 and IPv6.
@@ -464,12 +508,24 @@ fn parse_cidrs_by_family(values: &[String]) -> Result<CidrsByFamily, FirewallErr
 /// Apply the firewall ruleset to the kernel via nftables. The `nft`
 /// invocation is bounded by a timeout — a wedged nft must not hang the
 /// agent event loop forever.
-#[cfg(target_os = "linux")]
 pub async fn apply_ruleset(ruleset: &str) -> Result<(), FirewallError> {
+    apply_ruleset_with(&["nft".to_string()], ruleset).await
+}
+
+/// Apply `ruleset` with `command` standing in for `nft` (its program and
+/// leading arguments, such as `ip netns exec NAME nft`), as `nft -f -`.
+#[cfg(target_os = "linux")]
+pub async fn apply_ruleset_with(command: &[String], ruleset: &str) -> Result<(), FirewallError> {
     use tokio::io::AsyncWriteExt;
 
+    let (program, leading) = command
+        .split_first()
+        .ok_or_else(|| FirewallError::ApplyFailed {
+            reason: "no nft command".to_string(),
+        })?;
     let apply = async {
-        let mut child = tokio::process::Command::new("nft")
+        let mut child = tokio::process::Command::new(program)
+            .args(leading)
             .arg("-f")
             .arg("-")
             .stdin(std::process::Stdio::piped())
@@ -518,7 +574,7 @@ pub async fn apply_ruleset(ruleset: &str) -> Result<(), FirewallError> {
 
 /// No-op on non-Linux platforms.
 #[cfg(not(target_os = "linux"))]
-pub async fn apply_ruleset(_ruleset: &str) -> Result<(), FirewallError> {
+pub async fn apply_ruleset_with(_command: &[String], _ruleset: &str) -> Result<(), FirewallError> {
     Ok(())
 }
 
@@ -546,8 +602,12 @@ mod tests {
             bootstrap_peers: vec!["192.168.9.9".to_string()],
             ..PerimeterConfig::default()
         };
-        let rules =
-            generate_ruleset(&config, &cluster_with_nodes(&["10.0.1.1", "fd00::1"])).unwrap();
+        let rules = generate_ruleset(
+            &config,
+            &cluster_with_nodes(&["10.0.1.1", "fd00::1"]),
+            &published(&[21000]),
+        )
+        .unwrap();
         assert!(!rules.contains("chain prerouting"), "{rules}");
         let chains = forward_chains(&rules);
         assert_eq!(chains.len(), 2, "one per family:\n{rules}");
@@ -577,37 +637,64 @@ mod tests {
         }
     }
 
-    /// Ingress or the registry on a port inside the host-port range answers
-    /// as it would outside it. The API and cluster ports keep their own
-    /// operator and member rules even when listed.
+    /// #2537: the input chain drops the published ports and nothing else
+    /// in `[network] port_range`. A port nobody allocated (another service,
+    /// ingress or the registry inside the range) is left to its listener.
     #[test]
-    fn service_ports_inside_the_range_keep_their_usual_policy() {
-        let config = PerimeterConfig {
-            service_ports: vec![28080, 25050, 9117, 9443, 28080],
-            ..PerimeterConfig::default()
-        };
-        let rules = generate_ruleset(&config, &ClusterNodes::new()).unwrap();
-        for table in rules.split("chain input").skip(1) {
-            let accept = table
-                .find("    tcp dport { 25050, 28080 } accept\n")
-                .unwrap_or_else(|| panic!("no service-port accept in:\n{table}"));
-            let drop = table.find("tcp dport 10000-32767 drop").unwrap();
-            assert!(accept < drop, "the accept must precede the range drop");
-            // The API and cluster ports still answer only operators and
-            // members.
-            assert!(table.contains("tcp dport 9117 drop"));
-            assert!(table.contains("tcp dport 9443 drop"));
+    fn only_the_published_ports_are_closed_inside_the_range() {
+        let rules = generate_ruleset(
+            &PerimeterConfig::default(),
+            &ClusterNodes::new(),
+            &published(&[21000, 21001]),
+        )
+        .unwrap();
+        for table in rules
+            .split("table ")
+            .skip(1)
+            .filter(|t| t.contains("chain input"))
+        {
+            let set = table
+                .find("  set published {\n    type inet_service\n    elements = { 21000, 21001 }\n  }\n")
+                .unwrap_or_else(|| panic!("no published set in:\n{table}"));
+            let drop = table
+                .find("    tcp dport @published drop\n")
+                .unwrap_or_else(|| panic!("no set drop in:\n{table}"));
+            assert!(set < drop, "the set is declared before the chain uses it");
+            // No range: a port outside the set isn't mentioned.
+            assert!(!table.contains("10000-32767"), "{table}");
+            assert!(!table.contains("tcp dport {"), "{table}");
         }
-        // No service ports, no accept line.
-        let rules = generate_ruleset(&PerimeterConfig::default(), &ClusterNodes::new()).unwrap();
-        let input = rules.split("chain input").nth(1).unwrap();
-        let input = &input[..input.find("chain forward").unwrap()];
-        assert!(!input.contains("tcp dport {"), "{input}");
+    }
+
+    /// With nothing published the set is declared empty, which nft accepts
+    /// and which drops nothing.
+    #[test]
+    fn an_empty_published_set_is_declared_without_elements() {
+        let rules = generate(&default_config(), &ClusterNodes::new());
+        assert_eq!(
+            rules
+                .matches("  set published {\n    type inet_service\n  }\n")
+                .count(),
+            2,
+            "{rules}"
+        );
+        assert!(!rules.contains("elements"), "{rules}");
+    }
+
+    /// Covering a port adds it to both families' sets in one transaction,
+    /// without touching the rules.
+    #[test]
+    fn a_port_addition_adds_it_to_both_families_sets() {
+        assert_eq!(
+            published_port_addition(21000),
+            "add element ip reliaburger_fw published { 21000 }\n\
+             add element ip6 reliaburger_fw published { 21000 }\n"
+        );
     }
 
     #[test]
     fn outbound_replies_are_allowed_before_container_port_drops() {
-        let rules = generate_ruleset(&PerimeterConfig::default(), &ClusterNodes::new()).unwrap();
+        let rules = generate(&PerimeterConfig::default(), &ClusterNodes::new());
         for table in rules.split("chain input").skip(1) {
             let replies = table
                 .find("ct direction reply ct state established,related accept")
@@ -615,7 +702,7 @@ mod tests {
             assert!(
                 replies
                     < table
-                        .find("# Block external access to container host ports")
+                        .find("# Block external access to published host ports")
                         .unwrap()
             );
             assert!(
@@ -643,11 +730,12 @@ mod tests {
         let inputs = PerimeterInputs {
             nodes: ClusterNodes::new(),
             admitted: BTreeSet::from([address]),
+            published: BTreeSet::new(),
         };
         let config = inputs.config(&PerimeterConfig::default());
         assert_eq!(config.bootstrap_peers, ["192.168.1.60"]);
         assert!(
-            generate_ruleset(&config, &inputs.nodes)
+            generate_ruleset(&config, &inputs.nodes, &inputs.published)
                 .unwrap()
                 .contains("192.168.1.60")
         );
@@ -659,13 +747,13 @@ mod tests {
             bootstrap_peers: vec!["192.168.104.5".to_string(), "fd00::5".to_string()],
             ..Default::default()
         };
-        let rules = generate_ruleset(&config, &ClusterNodes::new()).unwrap();
+        let rules = generate_ruleset(&config, &ClusterNodes::new(), &BTreeSet::new()).unwrap();
         assert!(
             rules.contains("ip saddr 192.168.104.5 tcp dport { 9117, 9443, 9444, 9445 } accept")
         );
         assert!(rules.contains("ip6 saddr fd00::5 tcp dport { 9117, 9443, 9444, 9445 } accept"));
         assert!(!rules.contains("ip saddr 192.168.104.5 accept"));
-        assert!(rules.contains("tcp dport 10000-32767 drop"));
+        assert!(rules.contains("tcp dport @published drop"));
         assert!(rules.contains("tcp dport 9117 drop"));
         assert!(
             rules.find("ip saddr 192.168.104.5").unwrap()
@@ -679,13 +767,13 @@ mod tests {
             bootstrap_peers: vec!["192.168.104.0/24".to_string(), "fd00::/64".to_string()],
             ..Default::default()
         };
-        let rules = generate_ruleset(&config, &ClusterNodes::new()).unwrap();
+        let rules = generate_ruleset(&config, &ClusterNodes::new(), &BTreeSet::new()).unwrap();
         assert!(
             rules.contains("ip saddr 192.168.104.0/24 tcp dport { 9117, 9443, 9444, 9445 } accept")
         );
         assert!(rules.contains("ip6 saddr fd00::/64 tcp dport { 9117, 9443, 9444, 9445 } accept"));
         assert!(!rules.contains("ip saddr 192.168.104.0/24 accept"));
-        assert!(rules.contains("tcp dport 10000-32767 drop"));
+        assert!(rules.contains("tcp dport @published drop"));
     }
 
     #[test]
@@ -696,7 +784,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                generate_ruleset(&config, &ClusterNodes::new()).is_err(),
+                generate_ruleset(&config, &ClusterNodes::new(), &BTreeSet::new()).is_err(),
                 "{bad}"
             );
         }
@@ -713,7 +801,11 @@ mod tests {
     }
 
     fn generate(config: &PerimeterConfig, nodes: &ClusterNodes) -> String {
-        generate_ruleset(config, nodes).unwrap()
+        generate_ruleset(config, nodes, &BTreeSet::new()).unwrap()
+    }
+
+    fn published(ports: &[u16]) -> BTreeSet<u16> {
+        ports.iter().copied().collect()
     }
 
     #[test]
@@ -771,13 +863,43 @@ mod tests {
         assert!(!rules.contains("policy drop"));
     }
 
+    /// #2479: with the perimeter off, Bun removes its tables rather than
+    /// leaving the drops loaded until a reboot. Each delete is preceded by
+    /// the empty `table` line that makes it succeed when the table is gone.
     #[test]
-    fn host_port_range_blocked() {
-        let config = default_config();
-        let nodes = ClusterNodes::new();
-        let rules = generate(&config, &nodes);
+    fn a_disabled_perimeter_renders_the_removal_of_its_tables() {
+        let removal = removal_ruleset();
+        for family in ["ip", "ip6"] {
+            let create = format!("table {family} reliaburger_fw {{}}\n");
+            let delete = format!("delete table {family} reliaburger_fw\n");
+            let created = removal.find(&create).expect("no table line");
+            let deleted = removal.find(&delete).expect("no delete line");
+            assert!(created < deleted, "{removal}");
+        }
+        // Only the perimeter goes: the port map and isolation stay for the
+        // containers still running.
+        assert!(!removal.contains("table ip reliaburger "), "{removal}");
+        assert!(!removal.contains("reliaburger_isolation"), "{removal}");
+        assert!(!removal.contains("drop"), "{removal}");
+    }
 
-        assert!(rules.contains("tcp dport 10000-32767 drop"));
+    #[test]
+    fn an_enabled_perimeter_still_renders_its_drops() {
+        let rules = generate(&default_config(), &ClusterNodes::new());
+        assert!(rules.contains("tcp dport @published drop"), "{rules}");
+        assert!(rules.contains("tcp dport 9117 drop"), "{rules}");
+    }
+
+    #[test]
+    fn published_ports_are_blocked() {
+        let rules = generate_ruleset(
+            &default_config(),
+            &ClusterNodes::new(),
+            &published(&[10001]),
+        )
+        .unwrap();
+        assert!(rules.contains("elements = { 10001 }"));
+        assert!(rules.contains("tcp dport @published drop"));
     }
 
     #[test]
@@ -825,7 +947,7 @@ mod tests {
 
         // The accept rule must come before the drop rules
         let accept_pos = rules.find("10.0.1.1, 10.0.1.2 } accept").unwrap();
-        let drop_pos = rules.find("10000-32767 drop").unwrap();
+        let drop_pos = rules.find("@published drop").unwrap();
         assert!(accept_pos < drop_pos);
     }
 
@@ -856,20 +978,8 @@ mod tests {
     }
 
     #[test]
-    fn custom_host_port_range() {
-        let mut config = default_config();
-        config.host_port_range = (40000, 41000);
-        let nodes = ClusterNodes::new();
-        let rules = generate(&config, &nodes);
-
-        assert!(rules.contains("tcp dport 40000-41000 drop"));
-        assert!(!rules.contains("10000-32767"));
-    }
-
-    #[test]
     fn default_config_values() {
         let config = default_config();
-        assert_eq!(config.host_port_range, (10000, 32767));
         assert_eq!(config.cluster_ports, vec![9443, 9444, 9445]);
         assert_eq!(config.management_port, 9117);
     }
@@ -896,7 +1006,7 @@ mod tests {
     fn malformed_operator_cidr_is_rejected_not_interpolated() {
         let mut config = default_config();
         config.operator_cidrs = vec!["10.0.0.0/8; drop".to_string()];
-        let err = generate_ruleset(&config, &ClusterNodes::new()).unwrap_err();
+        let err = generate_ruleset(&config, &ClusterNodes::new(), &BTreeSet::new()).unwrap_err();
         assert!(
             matches!(err, FirewallError::InvalidCidr { .. }),
             "got {err}"
@@ -907,14 +1017,14 @@ mod tests {
     fn operator_cidr_prefix_out_of_range_rejected() {
         let mut config = default_config();
         config.operator_cidrs = vec!["10.0.0.0/33".to_string()];
-        assert!(generate_ruleset(&config, &ClusterNodes::new()).is_err());
+        assert!(generate_ruleset(&config, &ClusterNodes::new(), &BTreeSet::new()).is_err());
     }
 
     #[test]
     fn operator_cidr_garbage_rejected() {
         let mut config = default_config();
         config.operator_cidrs = vec!["not-a-cidr".to_string()];
-        assert!(generate_ruleset(&config, &ClusterNodes::new()).is_err());
+        assert!(generate_ruleset(&config, &ClusterNodes::new(), &BTreeSet::new()).is_err());
     }
 
     #[test]
@@ -935,7 +1045,7 @@ mod tests {
         // leaves every drop rule void for v6 traffic.
         let ip6_start = rules.find("table ip6 reliaburger_fw {\n").unwrap();
         let ip6_rules = &rules[ip6_start..];
-        assert!(ip6_rules.contains("tcp dport 10000-32767 drop"));
+        assert!(ip6_rules.contains("tcp dport @published drop"));
         assert!(ip6_rules.contains("tcp dport 9117 drop"));
         assert!(ip6_rules.contains("udp dport 9443 drop"));
     }
@@ -991,7 +1101,7 @@ mod tests {
             ]
         );
         // Operators never get a blanket accept, UDP, or the cluster ports.
-        for port in ["9443", "9444", "9445", "10000-32767"] {
+        for port in ["9443", "9444", "9445", "@published"] {
             assert!(
                 operator_lines.iter().all(|line| !line.contains(port)),
                 "operator rule mentions {port}"

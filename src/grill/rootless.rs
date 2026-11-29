@@ -106,6 +106,7 @@ mod tests {
         OciSpec {
             managed_volumes: Vec::new(),
             host_path_sources: Vec::new(),
+            mount_bind_backs: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -116,6 +117,7 @@ mod tests {
                 readonly: false,
             },
             process: OciProcess {
+                no_new_privileges: false,
                 rlimits: Vec::new(),
                 args: vec!["sh".to_string()],
                 env: vec![],
@@ -149,6 +151,9 @@ mod tests {
                 },
             ],
             linux: OciLinux {
+                seccomp: None,
+                masked_paths: Vec::new(),
+                readonly_paths: Vec::new(),
                 namespaces: vec![
                     OciNamespace {
                         ns_type: "pid".to_string(),

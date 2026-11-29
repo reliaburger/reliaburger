@@ -78,6 +78,32 @@ impl StopSignal {
         }
     }
 
+    /// The signal an image's `StopSignal` names (its Dockerfile's
+    /// `STOPSIGNAL`), by name or by number.
+    ///
+    /// Images are Linux images, so a number is read as Linux numbers it
+    /// (`3` is `SIGQUIT`), whatever the platform reading it. A signal
+    /// outside [`StopSignal::ALL`] (`SIGRTMIN+3`, which systemd images ask
+    /// for, or `SIGKILL`) is refused with the image's own spelling.
+    pub fn from_image(value: &str) -> Result<Self, StopSettingError> {
+        let by_number = match value.trim() {
+            "1" => Some(StopSignal::Hup),
+            "2" => Some(StopSignal::Int),
+            "3" => Some(StopSignal::Quit),
+            "10" => Some(StopSignal::Usr1),
+            "12" => Some(StopSignal::Usr2),
+            "15" => Some(StopSignal::Term),
+            "28" => Some(StopSignal::Winch),
+            _ => None,
+        };
+        match by_number {
+            Some(signal) => Ok(signal),
+            None => value
+                .parse()
+                .map_err(|_| StopSettingError::UnknownSignal(value.to_string())),
+        }
+    }
+
     /// The signal as `kill(2)` takes it on this platform.
     pub fn to_nix(self) -> nix::sys::signal::Signal {
         use nix::sys::signal::Signal;
@@ -219,9 +245,10 @@ pub struct PreStop {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StopPolicy {
-    /// The signal the runtime sends on a graceful stop.
-    #[serde(default)]
-    pub signal: StopSignal,
+    /// The signal the runtime sends on a graceful stop, when the app names
+    /// one. `None` leaves it to the image's `STOPSIGNAL`, then SIGTERM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<StopSignal>,
     /// Time to exit after the signal. `None` keeps the caller's own: the
     /// deploy's `drain_timeout`, or the node's stop grace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,7 +272,7 @@ impl StopPolicy {
             return None;
         }
         Some(Self {
-            signal: spec.stop_signal.unwrap_or_default(),
+            signal: spec.stop_signal,
             grace: spec.stop_grace.map(StopDuration::duration),
             pre_stop,
         })
@@ -253,7 +280,17 @@ impl StopPolicy {
 
     /// The signal `policy` asks for, SIGTERM without one.
     pub fn signal_of(policy: Option<&Self>) -> StopSignal {
-        policy.map(|policy| policy.signal).unwrap_or_default()
+        Self::signal_with_image(policy, None)
+    }
+
+    /// The signal a graceful stop sends (#1309): the app's own, else the
+    /// one its image asks for, else SIGTERM. The order Docker and
+    /// Kubernetes use.
+    pub fn signal_with_image(policy: Option<&Self>, image: Option<StopSignal>) -> StopSignal {
+        policy
+            .and_then(|policy| policy.signal)
+            .or(image)
+            .unwrap_or_default()
     }
 }
 
@@ -356,7 +393,7 @@ mod tests {
         assert_eq!(
             StopPolicy::from_app(&spec),
             Some(StopPolicy {
-                signal: StopSignal::Int,
+                signal: Some(StopSignal::Int),
                 grace: Some(Duration::from_secs(45)),
                 pre_stop: Some(PreStop {
                     command: vec!["/bin/echo".into(), "bye".into()],
@@ -370,7 +407,7 @@ mod tests {
     fn pre_stop_without_a_timeout_gets_the_default_bound() {
         let spec = app("pre_stop = [\"/bin/true\"]\n").unwrap();
         let policy = StopPolicy::from_app(&spec).unwrap();
-        assert_eq!(policy.signal, StopSignal::Term);
+        assert_eq!(policy.signal, None);
         assert_eq!(policy.grace, None);
         assert_eq!(policy.pre_stop.unwrap().timeout, DEFAULT_PRE_STOP_TIMEOUT);
     }
@@ -408,9 +445,73 @@ mod tests {
     }
 
     #[test]
+    fn an_image_stop_signal_is_read_by_name_or_by_its_linux_number() {
+        assert_eq!(StopSignal::from_image("SIGQUIT"), Ok(StopSignal::Quit));
+        assert_eq!(StopSignal::from_image("quit"), Ok(StopSignal::Quit));
+        assert_eq!(StopSignal::from_image(" 3 "), Ok(StopSignal::Quit));
+        assert_eq!(StopSignal::from_image("1"), Ok(StopSignal::Hup));
+        assert_eq!(StopSignal::from_image("2"), Ok(StopSignal::Int));
+        assert_eq!(StopSignal::from_image("10"), Ok(StopSignal::Usr1));
+        assert_eq!(StopSignal::from_image("12"), Ok(StopSignal::Usr2));
+        assert_eq!(StopSignal::from_image("15"), Ok(StopSignal::Term));
+        assert_eq!(StopSignal::from_image("28"), Ok(StopSignal::Winch));
+    }
+
+    #[test]
+    fn an_image_stop_signal_reliaburger_cant_send_is_refused_by_name() {
+        for refused in ["SIGRTMIN+3", "SIGKILL", "9", "37", "SIGPWR", ""] {
+            assert_eq!(
+                StopSignal::from_image(refused),
+                Err(StopSettingError::UnknownSignal(refused.into())),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_policy_without_a_signal_leaves_the_choice_to_the_image() {
+        let spec = app("stop_grace = \"45s\"\n").unwrap();
+        let policy = StopPolicy::from_app(&spec).unwrap();
+        assert_eq!(policy.signal, None);
+        assert_eq!(
+            StopPolicy::signal_with_image(Some(&policy), Some(StopSignal::Quit)),
+            StopSignal::Quit
+        );
+        assert_eq!(
+            StopPolicy::signal_with_image(None, Some(StopSignal::Winch)),
+            StopSignal::Winch
+        );
+    }
+
+    #[test]
+    fn the_apps_own_signal_beats_the_images_and_sigterm_is_the_last_resort() {
+        let spec = app("stop_signal = \"SIGTERM\"\n").unwrap();
+        let policy = StopPolicy::from_app(&spec).unwrap();
+        assert_eq!(
+            StopPolicy::signal_with_image(Some(&policy), Some(StopSignal::Quit)),
+            StopSignal::Term,
+            "an app that names SIGTERM means it, whatever the image says"
+        );
+        assert_eq!(StopPolicy::signal_with_image(None, None), StopSignal::Term);
+        assert_eq!(StopPolicy::signal_of(Some(&policy)), StopSignal::Term);
+    }
+
+    #[test]
+    fn a_policy_without_a_signal_writes_none() {
+        let policy = StopPolicy {
+            signal: None,
+            grace: Some(Duration::from_secs(5)),
+            pre_stop: None,
+        };
+        let json = serde_json::to_string(&policy).unwrap();
+        assert!(!json.contains("signal"), "{json}");
+        assert_eq!(serde_json::from_str::<StopPolicy>(&json).unwrap(), policy);
+    }
+
+    #[test]
     fn policy_survives_a_json_round_trip() {
         let policy = StopPolicy {
-            signal: StopSignal::Quit,
+            signal: Some(StopSignal::Quit),
             grace: Some(Duration::from_secs(20)),
             pre_stop: Some(PreStop {
                 command: vec!["/bin/true".into()],

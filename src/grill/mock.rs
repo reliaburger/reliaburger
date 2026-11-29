@@ -47,6 +47,9 @@ pub struct MockGrill {
     /// What `shares_network_namespaces` answers: true unless a test models
     /// a runtime that can't run sidecars (#1120).
     shares_network: Arc<AtomicBool>,
+    /// What `isolates_host_mounts` answers: false unless a test models an
+    /// owned process runtime with a mount view (#714).
+    isolates_host_mounts: Arc<AtomicBool>,
     runtime_kind: Arc<Mutex<crate::grill::records::RuntimeKind>>,
     pid: Arc<Mutex<Option<u32>>>,
     /// The processes `workload_pids` names, when they differ from `pid`.
@@ -120,6 +123,9 @@ pub struct MockGrill {
     inspection_failures: Arc<Mutex<std::collections::HashSet<InstanceId>>>,
     /// Instances whose `adopt` fails, as an uncertain runtime's does.
     adopt_failures: Arc<Mutex<std::collections::HashSet<InstanceId>>>,
+    /// How long `adopt` of an instance takes, as a loaded host makes runc
+    /// take (#2541).
+    adopt_delays: Arc<Mutex<HashMap<InstanceId, std::time::Duration>>>,
     /// Whether `forget_retired` really forgets, as runc's deletes the
     /// intent journal: a later kill or state read is `NotFound`.
     forget_for_real: Arc<AtomicBool>,
@@ -161,6 +167,7 @@ impl Default for MockGrill {
             honours_cgroup_path: Arc::default(),
             applies_runtime_knobs: Arc::default(),
             shares_network: Arc::new(AtomicBool::new(true)),
+            isolates_host_mounts: Arc::new(AtomicBool::new(false)),
             runtime_kind: Arc::new(Mutex::new(crate::grill::records::RuntimeKind::Process)),
             pid: Arc::default(),
             workload_pids: Arc::default(),
@@ -206,6 +213,7 @@ impl Default for MockGrill {
             unanswered: Arc::default(),
             inspection_failures: Arc::default(),
             adopt_failures: Arc::default(),
+            adopt_delays: Arc::default(),
             forget_for_real: Arc::default(),
             forgotten: Arc::default(),
             exit_code_failures: Arc::default(),
@@ -326,6 +334,14 @@ impl MockGrill {
     /// Make `adopt` of `instance` fail, as a runtime that can't tell does.
     pub fn set_adopt_failure(&self, instance: &InstanceId) {
         self.adopt_failures.lock().unwrap().insert(instance.clone());
+    }
+
+    /// Make `adopt` of `instance` take `delay` before it answers.
+    pub fn set_adopt_delay(&self, instance: &InstanceId, delay: std::time::Duration) {
+        self.adopt_delays
+            .lock()
+            .unwrap()
+            .insert(instance.clone(), delay);
     }
 
     /// Make `forget_retired` forget, as runc's does: until it's created
@@ -490,6 +506,12 @@ impl MockGrill {
             .lock()
             .unwrap()
             .insert(instance.clone());
+    }
+
+    /// Make `isolates_host_mounts()` report `value`, as the owned process
+    /// runtime of a root Linux Bun with a mount view would with `true`.
+    pub fn set_isolates_host_mounts(&self, value: bool) {
+        self.isolates_host_mounts.store(value, Ordering::SeqCst);
     }
 
     /// Make `shares_network_namespaces()` report `value`, as Apple Container
@@ -1081,6 +1103,10 @@ impl super::Grill for MockGrill {
         self.shares_network.load(Ordering::SeqCst)
     }
 
+    fn isolates_host_mounts(&self) -> bool {
+        self.isolates_host_mounts.load(Ordering::SeqCst)
+    }
+
     async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {
         let prompt = {
             let mut prompt = self.prompt_workload_cgroup_reads.lock().unwrap();
@@ -1180,6 +1206,10 @@ impl super::Grill for MockGrill {
             .lock()
             .unwrap()
             .push(("adopt".to_string(), instance.clone()));
+        let delay = self.adopt_delays.lock().unwrap().get(instance).copied();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.adopt_failures.lock().unwrap().contains(instance) {
             return Err(GrillError::StateUnavailable {
                 instance: instance.clone(),

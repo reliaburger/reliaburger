@@ -86,6 +86,7 @@ mod commands;
 mod consumer;
 mod council_requests;
 mod deploy_ops;
+pub use deploy_ops::DeployHistory;
 mod deploy_worker;
 mod discovery_ownership;
 mod discovery_recovery;
@@ -144,8 +145,33 @@ use trace::MAX_CONCURRENT_TRACES;
 use trace::backend_addresses;
 
 /// Maximum time an init container may run before the deploy fails. Bounds the
-/// init wait so a hung init can't wedge the agent event loop indefinitely.
-const INIT_TIMEOUT_SECS: u64 = 300;
+/// init wait so a hung init can't hold its deploy indefinitely.
+const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long an init container's state reads may go unanswered in a row
+/// (`StateUnavailable`) before it counts as lost and the deploy fails
+/// (#2293). A disk stall has held a process owner for 27 s (#1902); this is
+/// twice that, with room to spare, as for a batch attempt's exit polls.
+const INIT_READ_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a deploy waits on each of its init containers.
+#[derive(Debug, Clone, Copy)]
+pub struct InitWait {
+    /// The most an init container may run before the deploy fails.
+    pub timeout: std::time::Duration,
+    /// How long its state reads may go unanswered in a row before it
+    /// counts as lost, within `timeout`.
+    pub patience: std::time::Duration,
+}
+
+impl Default for InitWait {
+    fn default() -> Self {
+        Self {
+            timeout: INIT_TIMEOUT,
+            patience: INIT_READ_PATIENCE,
+        }
+    }
+}
 
 /// Most bytes of an init container's captured stderr carried into its failure.
 /// Runc prints why it refused to start (an occupied cgroup, a missing binary)
@@ -229,6 +255,36 @@ const PENDING_RESTART_TICK_BUDGET: std::time::Duration = std::time::Duration::fr
 /// Callers that wait for a stop or retirement size their deadline from this.
 pub fn stop_completion_bound(confirmation_timeout: std::time::Duration) -> std::time::Duration {
     std::time::Duration::from_secs(STOP_GRACE_SECS) * 2 + confirmation_timeout * 3
+}
+
+/// How much longer than [`stop_completion_bound`] retiring one of `spec`'s
+/// instances may take (#1309): the whole `pre_stop` bound, the part of
+/// `stop_grace` beyond the node's own grace, and a stop of each sidecar,
+/// which follow the app one at a time. A `stop_grace` shorter than the
+/// node's adds nothing: the bound never shrinks below the node's.
+pub fn app_stop_allowance(
+    spec: &crate::config::app::AppSpec,
+    confirmation_timeout: std::time::Duration,
+) -> std::time::Duration {
+    let node_grace = std::time::Duration::from_secs(STOP_GRACE_SECS);
+    let policy = crate::grill::stop::StopPolicy::from_app(spec);
+    let pre_stop = policy
+        .as_ref()
+        .and_then(|policy| policy.pre_stop.as_ref())
+        .map_or(std::time::Duration::ZERO, |pre_stop| pre_stop.timeout);
+    let longer_grace = policy
+        .as_ref()
+        .and_then(|policy| policy.grace)
+        .map_or(std::time::Duration::ZERO, |grace| {
+            grace.saturating_sub(node_grace)
+        });
+    // A sidecar's stop: its state check, the signal and grace, then the
+    // force-kill and its exit check, each within one confirmation.
+    let sidecar = node_grace.saturating_add(confirmation_timeout.saturating_mul(4));
+    let sidecars = u32::try_from(spec.sidecar.len()).unwrap_or(u32::MAX);
+    pre_stop
+        .saturating_add(longer_grace)
+        .saturating_add(sidecar.saturating_mul(sidecars))
 }
 
 /// The longest Bun's own shutdown spends stopping its instances: the
@@ -384,7 +440,13 @@ async fn stop_instance_alone<G: Grill>(
     if let Some(pre_stop) = &stop.pre_stop {
         run_pre_stop(grill, id, pre_stop).await;
     }
-    let grace_ends = tokio::time::Instant::now() + stop.grace;
+    // `Instant + Duration` panics when the sum doesn't fit the clock
+    // (#2378), so a grace too large to add gets the longest stop step.
+    let now = tokio::time::Instant::now();
+    let grace_ends = now
+        .checked_add(stop.grace)
+        .or_else(|| now.checked_add(crate::grill::stop::MAX_STOP_DURATION))
+        .unwrap_or(now);
     let signalled = ask_until_answered(grace_ends, |_left| async {
         tokio::time::timeout(confirmation_timeout, grill.stop(id))
             .await
@@ -888,16 +950,19 @@ pub struct BunAgent<G: Grill> {
     retired_discovery_services: std::collections::HashSet<crate::onion::service_id::ServiceId>,
     /// Perimeter firewall config. Disabled in rootless mode.
     perimeter_config: crate::firewall::rules::PerimeterConfig,
-    /// Last applied cluster-node set and join windows for firewall
-    /// reconciliation. `None` until the first apply, so a standalone node
+    /// The perimeter's `published` set, following the port allocator. Every
+    /// launch covers its host port here before the runtime creates it
+    /// (#2537).
+    published_ports: crate::firewall::published::PublishedPorts,
+    /// Last applied cluster-node set, join windows and published ports for
+    /// firewall reconciliation. `None` until the first apply, so a standalone node
     /// (empty set) still gets the firewall; comparing the set (not a count)
     /// catches node swaps (M18).
     last_firewall_inputs: Option<crate::firewall::rules::PerimeterInputs>,
     /// Addresses let through the perimeter for a while to enrol (G2).
     join_windows: crate::firewall::rules::JoinWindows,
     /// Deploy history (shared with API for query access).
-    pub(crate) deploy_history:
-        Arc<tokio::sync::RwLock<Vec<crate::meat::deploy_types::DeployHistoryEntry>>>,
+    pub(crate) deploy_history: Arc<tokio::sync::RwLock<DeployHistory>>,
     /// Real apply-worker activity and bounded terminal outcomes for the API.
     deploy_operations: crate::bun::deploy_operations::DeployOperationTracker,
     /// Initialisers whose runtime must retire before parent policy and records.
@@ -1019,6 +1084,9 @@ pub struct BunAgent<G: Grill> {
     /// How long an ordinary stop waits after SIGTERM before SIGKILL.
     /// `STOP_GRACE_SECS` unless a test shortens it with `set_stop_grace`.
     stop_grace: std::time::Duration,
+    /// How long a deploy waits on each init container, and on its runtime
+    /// to answer about one. [`InitWait::default`] unless a test shortens it.
+    init_wait: InitWait,
     /// How long node shutdown may spend stopping instances gracefully:
     /// `SHUTDOWN_STOP_BUDGET` unless a test shortens it.
     shutdown_budget: std::time::Duration,
@@ -1129,6 +1197,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // Deploy tasks drive their authoritative steps back through this
         // channel; the loop drains it in `run` (DEP4/codex-M3).
         let (deploy_ops_tx, deploy_ops_rx) = mpsc::channel(256);
+        let published_ports = crate::firewall::published::PublishedPorts::new(
+            port_allocator.clone(),
+            crate::firewall::published::Nft::default(),
+        );
         Self {
             supervisor: WorkloadSupervisor::new(grill, port_allocator),
             command_rx,
@@ -1220,9 +1292,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 enabled: false,
                 ..Default::default()
             },
+            published_ports,
             last_firewall_inputs: None,
             join_windows: Default::default(),
-            deploy_history: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
             initialisers: std::collections::HashMap::new(),
             sidecars: sidecars::Sidecars::default(),
@@ -1255,6 +1328,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             health_inflight: std::collections::HashSet::new(),
             drains: new_shared_drains(),
             stop_grace: std::time::Duration::from_secs(STOP_GRACE_SECS),
+            init_wait: InitWait::default(),
             shutdown_budget: SHUTDOWN_STOP_BUDGET,
             pending_stops: PendingStops::new(),
             stop_waits: tokio::task::JoinSet::new(),
@@ -1288,10 +1362,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         trust_domain: String,
     ) -> Self {
         let (deploy_ops_tx, deploy_ops_rx) = mpsc::channel(256);
-        // Capture the allocator's port range before it moves into the
-        // supervisor, so the perimeter firewall drops exactly the host ports
-        // Bun actually hands out (not a hardcoded 30000-31000 guess).
-        let host_port_range = port_allocator.range();
+        // The perimeter's set follows the allocator, so it closes exactly
+        // the host ports Bun hands out.
+        let published_ports = crate::firewall::published::PublishedPorts::new(
+            port_allocator.clone(),
+            crate::firewall::published::Nft::default(),
+        );
+        #[cfg(target_os = "linux")]
+        published_ports.set_enabled(!crate::grill::rootless::is_rootless());
         Self {
             supervisor: WorkloadSupervisor::new(grill, port_allocator),
             command_rx,
@@ -1379,24 +1457,20 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             discovery_reopen: None,
             retired_discovery_services: std::collections::HashSet::new(),
             #[cfg(target_os = "linux")]
-            perimeter_config: {
-                let mut cfg = if crate::grill::rootless::is_rootless() {
-                    crate::firewall::rules::PerimeterConfig::for_rootless()
-                } else {
-                    crate::firewall::rules::PerimeterConfig::default()
-                };
-                cfg.host_port_range = host_port_range;
-                cfg
+            perimeter_config: if crate::grill::rootless::is_rootless() {
+                crate::firewall::rules::PerimeterConfig::for_rootless()
+            } else {
+                crate::firewall::rules::PerimeterConfig::default()
             },
             #[cfg(not(target_os = "linux"))]
             perimeter_config: crate::firewall::rules::PerimeterConfig {
                 enabled: false,
-                host_port_range,
                 ..Default::default()
             },
+            published_ports,
             last_firewall_inputs: None,
             join_windows: Default::default(),
-            deploy_history: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
             initialisers: std::collections::HashMap::new(),
             sidecars: sidecars::Sidecars::default(),
@@ -1429,6 +1503,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             health_inflight: std::collections::HashSet::new(),
             drains: new_shared_drains(),
             stop_grace: std::time::Duration::from_secs(STOP_GRACE_SECS),
+            init_wait: InitWait::default(),
             shutdown_budget: SHUTDOWN_STOP_BUDGET,
             pending_stops: PendingStops::new(),
             stop_waits: tokio::task::JoinSet::new(),
@@ -1466,9 +1541,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Get a shared handle to the deploy history for the API.
-    pub fn deploy_history_handle(
-        &self,
-    ) -> Arc<tokio::sync::RwLock<Vec<crate::meat::deploy_types::DeployHistoryEntry>>> {
+    pub fn deploy_history_handle(&self) -> Arc<tokio::sync::RwLock<DeployHistory>> {
         Arc::clone(&self.deploy_history)
     }
 
@@ -1648,23 +1721,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Configure the actual protected listener ports, explicit enrolment peers
-    /// and operator networks allowed to the management port, and Bun's own
-    /// service ports, which keep their usual policy inside the host-port
-    /// range. This grants network reachability only; protocol authentication
-    /// still applies.
+    /// and operator networks allowed to the management port. This grants
+    /// network reachability only; protocol authentication still applies.
     pub fn configure_perimeter(
         &mut self,
         cluster_ports: Vec<u16>,
         management_port: u16,
         bootstrap_peers: Vec<String>,
         operator_cidrs: Vec<String>,
-        service_ports: Vec<u16>,
     ) {
         self.perimeter_config.cluster_ports = cluster_ports;
         self.perimeter_config.management_port = management_port;
         self.perimeter_config.bootstrap_peers = bootstrap_peers;
         self.perimeter_config.operator_cidrs = operator_cidrs;
-        self.perimeter_config.service_ports = service_ports;
         self.last_firewall_inputs = None;
     }
 
@@ -1673,6 +1742,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// shared host firewall (`with_cluster` enables it by default on Linux).
     pub fn set_perimeter_enabled(&mut self, enabled: bool) {
         self.perimeter_config.enabled = enabled;
+        self.published_ports.set_enabled(enabled);
     }
 
     /// Construct after startup retirement, sharing the agent's exact runtime.
@@ -1774,6 +1844,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// of waiting the full ten seconds.
     pub fn set_stop_grace(&mut self, grace: std::time::Duration) {
         self.stop_grace = grace;
+    }
+
+    /// Override how long a deploy waits on each init container and on the
+    /// runtime to answer about one. Production keeps [`InitWait::default`];
+    /// tests whose runtime never answers on purpose use a short patience.
+    pub fn set_init_wait(&mut self, wait: InitWait) {
+        self.init_wait = wait;
     }
 
     /// Override how long node shutdown may spend stopping instances
@@ -2078,7 +2155,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.relaunch_due_sidecars();
         self.drive_pending_restarts().await;
         self.expire_faults().await;
-        self.reconcile_firewall();
+        self.reconcile_firewall().await;
         if self.namespace_firewall_stale || self.delegated_network_changed() {
             self.sync_firewall_ebpf().await;
         }

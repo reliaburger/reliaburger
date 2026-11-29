@@ -35,6 +35,7 @@ fn workload(script: &str) -> OciSpec {
     OciSpec {
         managed_volumes: Vec::new(),
         host_path_sources: Vec::new(),
+        mount_bind_backs: Vec::new(),
         reusable_executor: false,
         host_process: true,
         initialiser: false,
@@ -43,6 +44,7 @@ fn workload(script: &str) -> OciSpec {
             readonly: false,
         },
         process: OciProcess {
+            no_new_privileges: false,
             rlimits: Vec::new(),
             args: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: Vec::new(),
@@ -55,6 +57,9 @@ fn workload(script: &str) -> OciSpec {
         },
         mounts: vec![],
         linux: OciLinux {
+            seccomp: None,
+            masked_paths: Vec::new(),
+            readonly_paths: Vec::new(),
             namespaces: vec![],
             resources: None,
             cgroups_path: None,

@@ -354,8 +354,8 @@ pub fn plan_heal<'a>(
 ) -> Vec<HealCandidate<'a>> {
     let mut candidates: Vec<HealCandidate<'a>> = catalog
         .manifests
-        .iter()
-        .filter_map(|(_, manifest)| {
+        .values()
+        .filter_map(|manifest| {
             let mut full_holders: Option<BTreeSet<u64>> = None;
             for digest in manifest.referenced_digests() {
                 let holders = catalog.effective_holders(digest.as_str(), live);
@@ -1039,7 +1039,7 @@ mod tests {
         let manifest_digest = heal_digest(30); // "three-copies", holders {1,2,3}
         catalog
             .layer_locations
-            .retain(|(d, _)| d != manifest_digest.as_str());
+            .retain(|d, _| d != manifest_digest.as_str());
 
         let candidates = plan_heal(&catalog, &all_live(), 3, 10);
         assert!(

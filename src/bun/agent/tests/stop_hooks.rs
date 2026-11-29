@@ -22,6 +22,7 @@ fn workload(script: &str, stop: StopPolicy) -> OciSpec {
     OciSpec {
         managed_volumes: Vec::new(),
         host_path_sources: Vec::new(),
+        mount_bind_backs: Vec::new(),
         reusable_executor: false,
         host_process: true,
         initialiser: false,
@@ -30,6 +31,7 @@ fn workload(script: &str, stop: StopPolicy) -> OciSpec {
             readonly: false,
         },
         process: OciProcess {
+            no_new_privileges: false,
             rlimits: Vec::new(),
             args: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: Vec::new(),
@@ -42,6 +44,9 @@ fn workload(script: &str, stop: StopPolicy) -> OciSpec {
         },
         mounts: Vec::new(),
         linux: OciLinux {
+            seccomp: None,
+            masked_paths: Vec::new(),
+            readonly_paths: Vec::new(),
             namespaces: Vec::new(),
             resources: None,
             cgroups_path: None,
@@ -95,7 +100,7 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
     let grill = ProcessGrill::new();
     let id = InstanceId("default__trap-0".into());
     let policy = StopPolicy {
-        signal: StopSignal::Int,
+        signal: Some(StopSignal::Int),
         grace: Some(Duration::from_secs(10)),
         pre_stop: None,
     };
@@ -135,7 +140,7 @@ async fn a_workload_that_ignores_its_signal_is_killed_once_the_grace_runs_out() 
     let id = InstanceId("default__stubborn-0".into());
     let grace = Duration::from_secs(1);
     let policy = StopPolicy {
-        signal: StopSignal::Term,
+        signal: Some(StopSignal::Term),
         grace: Some(grace),
         pre_stop: None,
     };
@@ -172,7 +177,7 @@ async fn pre_stop_runs_inside_the_workloads_environment_before_the_signal() {
     let grill = ProcessGrill::new();
     let id = InstanceId("default__hooked-0".into());
     let policy = StopPolicy {
-        signal: StopSignal::Term,
+        signal: Some(StopSignal::Term),
         grace: Some(Duration::from_secs(10)),
         pre_stop: Some(PreStop {
             command: vec![
@@ -210,7 +215,7 @@ async fn a_failing_pre_stop_never_prevents_the_stop() {
         let grill = ProcessGrill::new();
         let id = InstanceId("default__broken-0".into());
         let policy = StopPolicy {
-            signal: StopSignal::Quit,
+            signal: Some(StopSignal::Quit),
             grace: Some(Duration::from_secs(10)),
             pre_stop: Some(PreStop {
                 command: command.clone(),
@@ -243,7 +248,7 @@ async fn a_pre_stop_that_overruns_costs_only_its_own_bound() {
     let id = InstanceId("default__slow-0".into());
     let bound = Duration::from_secs(1);
     let policy = StopPolicy {
-        signal: StopSignal::Term,
+        signal: Some(StopSignal::Term),
         grace: Some(Duration::from_secs(10)),
         pre_stop: Some(PreStop {
             command: vec!["/bin/sleep".into(), "30".into()],
@@ -279,7 +284,7 @@ fn an_instance_without_a_policy_keeps_the_callers_grace_and_no_pre_stop() {
     assert_eq!(stop.grace, Duration::from_secs(30));
     assert_eq!(stop.pre_stop, None);
     let signal_only = StopPolicy {
-        signal: StopSignal::Int,
+        signal: Some(StopSignal::Int),
         grace: None,
         pre_stop: None,
     };
@@ -400,7 +405,7 @@ async fn a_rolling_deploy_runs_the_old_instances_pre_stop_before_retiring_it() {
 async fn running_mock(id: &InstanceId) -> MockGrill {
     let grill = MockGrill::new();
     let policy = StopPolicy {
-        signal: StopSignal::Term,
+        signal: Some(StopSignal::Term),
         grace: Some(Duration::from_secs(5)),
         pre_stop: None,
     };
@@ -457,6 +462,19 @@ async fn a_runtime_busy_for_good_still_ends_the_stop_within_its_bounds() {
         "the grace ran out, so the instance is killed"
     );
     assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// A grace too large to add to the clock still stops the instance, rather
+/// than panicking (#2378, #2527): a drain timeout stands in for the grace
+/// when the app sets none.
+#[tokio::test]
+async fn a_grace_too_large_to_add_to_the_clock_does_not_panic() {
+    let id = InstanceId("default__forever-0".into());
+    let grill = running_mock(&id).await;
+    let stop = InstanceStop::for_policy(None, Duration::MAX);
+    stop_runtime_instance(&grill, &id, &stop, CONFIRMATION)
+        .await
+        .expect("a mock that stops at once is a confirmed stop");
 }
 
 #[tokio::test]

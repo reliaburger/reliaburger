@@ -17,6 +17,7 @@ mod inventory;
 pub mod kernel;
 pub mod knobs;
 pub mod mixed;
+pub mod mount_view;
 // Also exposed under the `ebpf` feature: the Lima-gated integration
 // tests drive the agent's pre-start egress programming through a mock
 // grill (a runtime whose `pid()` is `None`), which unit tests can't.
@@ -45,6 +46,7 @@ pub mod rootless;
 #[cfg(target_os = "linux")]
 pub mod runc;
 pub mod runc_intent;
+pub mod seccomp;
 pub mod snapshot;
 pub mod state;
 pub mod stop;
@@ -416,9 +418,9 @@ pub struct RuntimeLaunch {
     pub generation: RuntimeGeneration,
     /// Canonical workload identity.
     pub instance_id: InstanceId,
-    /// Specification committed for this generation. A retired Runc generation
-    /// keeps environment variable names only, so compare it with
-    /// [`RuntimeLaunch::launched`], never `==`.
+    /// Specification committed for this generation. A retired generation,
+    /// runc or process, keeps environment variable names only, so compare it
+    /// with [`RuntimeLaunch::launched`], never `==`.
     pub spec: OciSpec,
     /// Original address hold or release receipt from the same durable runtime intent.
     /// Process runtimes have no reusable container address and return None.
@@ -645,6 +647,13 @@ pub trait Grill: Send + Sync {
         false
     }
 
+    /// Whether host commands start in the mount view `[process_workloads]
+    /// mount_isolation` asks for (#714): only the owned process runtime
+    /// of a root Bun on Linux, built with the node's view, does.
+    fn isolates_host_mounts(&self) -> bool {
+        false
+    }
+
     /// Owned rootful host backend capable of bounded native command executors.
     #[cfg(target_os = "linux")]
     fn host_executor_runtime(&self) -> Option<ProcessGrill> {
@@ -826,12 +835,38 @@ pub enum AnyGrill {
 }
 
 impl AnyGrill {
+    /// Remove what a crash or power loss left under the process runtime's
+    /// owners, as [`ProcessGrill::remove_owner_leftovers`] describes. A
+    /// runtime without process owners has nothing to tidy.
+    pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
+        match self {
+            Self::Process(runtime) => runtime.remove_owner_leftovers().await,
+            #[cfg(target_os = "linux")]
+            Self::Mixed(runtime) => runtime.host().remove_owner_leftovers().await,
+            #[allow(unreachable_patterns)]
+            _ => Ok(()),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn runc_runtime(&self) -> Option<&runc::RuncGrill> {
         match self {
             Self::Runc(g) => Some(g),
             Self::Mixed(g) => Some(g.container()),
             _ => None,
+        }
+    }
+    /// This runtime with its host processes launched in `view`
+    /// (`[process_workloads] mount_isolation`, #714). Container runtimes
+    /// have no host processes and are returned as they are.
+    pub fn with_mount_view(self, view: Option<mount_view::MountView>) -> Self {
+        match self {
+            Self::Process(runtime) => Self::Process(runtime.with_mount_view(view)),
+            #[cfg(target_os = "linux")]
+            Self::Mixed(runtime) => {
+                Self::Mixed(runtime.map_host(|host| host.with_mount_view(view)))
+            }
+            other => other,
         }
     }
     #[cfg(target_os = "linux")]
@@ -1152,6 +1187,17 @@ impl Grill for AnyGrill {
             AnyGrill::Runc(_) => false,
             #[cfg(target_os = "linux")]
             AnyGrill::Mixed(g) => g.places_host_processes(),
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(_) => false,
+        }
+    }
+    fn isolates_host_mounts(&self) -> bool {
+        match self {
+            AnyGrill::Process(g) => g.isolates_host_mounts(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(_) => false,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.isolates_host_mounts(),
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(_) => false,
         }

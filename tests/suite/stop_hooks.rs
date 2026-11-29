@@ -40,6 +40,7 @@ fn workload(script: &str, stop: StopPolicy) -> OciSpec {
     OciSpec {
         managed_volumes: Vec::new(),
         host_path_sources: Vec::new(),
+        mount_bind_backs: Vec::new(),
         reusable_executor: false,
         host_process: true,
         initialiser: false,
@@ -48,6 +49,7 @@ fn workload(script: &str, stop: StopPolicy) -> OciSpec {
             readonly: false,
         },
         process: OciProcess {
+            no_new_privileges: false,
             rlimits: Vec::new(),
             args: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: Vec::new(),
@@ -60,6 +62,9 @@ fn workload(script: &str, stop: StopPolicy) -> OciSpec {
         },
         mounts: vec![],
         linux: OciLinux {
+            seccomp: None,
+            masked_paths: Vec::new(),
+            readonly_paths: Vec::new(),
             namespaces: vec![],
             resources: None,
             cgroups_path: None,
@@ -105,7 +110,7 @@ async fn an_owned_workload_gets_its_own_signal_after_its_pre_stop() {
     let id = InstanceId("default__owned-hooks-0".into());
     let bound = PRE_STOP_BOUND;
     let policy = StopPolicy {
-        signal: StopSignal::Int,
+        signal: Some(StopSignal::Int),
         grace: Some(Duration::from_secs(10)),
         pre_stop: Some(PreStop {
             command: vec![
@@ -160,7 +165,7 @@ async fn an_owned_workload_that_ignores_its_signal_is_killed_after_its_grace() {
     let id = InstanceId("default__owned-stubborn-0".into());
     let grace = Duration::from_secs(1);
     let policy = StopPolicy {
-        signal: StopSignal::Usr1,
+        signal: Some(StopSignal::Usr1),
         grace: Some(grace),
         pre_stop: None,
     };

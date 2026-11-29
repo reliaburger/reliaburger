@@ -119,6 +119,39 @@ The `::<RECORD_BYTES>` is a *turbofish*, the syntax for passing a generic parame
 
 A block cut short by a crash at the very end is truncated before new records are appended: nobody was told those records were durable. Damage anywhere earlier is an error, not a skip, because skipping would silently re-run or lose finished tasks. Anything in a held chunk without a terminal record runs again. That's at-least-once execution, and it's a deliberate trade for tasks this short.
 
+"Cut short" isn't the only shape a crash leaves, though (#2377). Some
+filesystems and mount modes (ext4 with `data=writeback`, some network
+filesystems) can record a file's new size before its data, so after a power
+cut the last, unsynced block comes back as zeros. Its header then says it
+holds zero records, and the scan used to call that corruption unless less than
+one block's worth of bytes followed. The node refused the whole array and the
+leader ran its held chunks again, including outcomes that were already
+durable. Now a header of all zeros, followed by nothing but zeros to the end of
+the file, is a torn tail too: `Ledger::open` truncates it and carries on. The
+check reads the rest in 64 KiB buffers, so it doesn't load the tail into
+memory. It's deliberately that narrow. Zeros followed by anything else are
+still corruption, as `zeros_followed_by_data_are_still_corruption` checks,
+because forgiving any bad final region would also hide real damage in the
+middle of a file. `a_zero_filled_tail_is_a_torn_tail` appends 4,096 zero bytes
+to a one-record ledger and expects that record back and the file trimmed.
+
+The failure-output segments in `task_output.rs` had the same gap, with a
+quieter symptom (#2525). Their entries carry no checksum, so a zero-filled
+tail parsed cleanly as a run of entries for task 0 with no output: `relish
+batch logs` showed an empty output for a task that may never have failed. The
+scan now stops where everything to the end of the file is zeros, and the next
+append cuts that off, as it already did for a short entry. The rule is
+narrower than the ledger's, because here an all-zero header is a real entry:
+task 0 failing with no output writes eight zero bytes. So one all-zero header
+at the end stays an entry, zeros followed by data stay entries, and only a
+zero tail longer than one header is torn. The price is a corner case: a lost
+batch that was exactly one empty output reads as task 0's. Telling them apart
+would take a checksum or a marker byte in every entry, a format change we
+didn't think was worth it for output that's kept on a best-effort basis
+anyway. `a_zero_filled_tail_is_a_torn_tail_not_task_zero_output` and
+`an_empty_output_for_task_zero_followed_by_more_entries_is_kept` pin both
+sides.
+
 #### A stopping node starts no new attempts
 
 The 0.3.0 rehearsal's soak stops the whole cluster gracefully and starts it again. During one of those stops, an ordinary task used all three of its attempts and failed for good: `wget: download timed out` ([#1965](https://github.com/reliaburger/reliaburger/issues/1965)). Its node's Bun took 9 seconds to shut down. Its peers' VMs were already off by then, and the soak's verifier on the same node was stopping too, so every attempt the task started in that window failed. Bun got SIGTERM and then went on retrying.
@@ -176,7 +209,7 @@ let pause = match read {
 
 `error @ GrillError::StateUnavailable { .. }` is a *binding pattern*: the arm matches only that variant, and `error` binds the whole value so the arm can still use it. `{ .. }` ignores the fields. The exit code read goes through the same match, because a runtime that has said the workload exited can still miss the next question, what it exited with. Any other error, such as `NotFound`, still ends the attempt at once: that's an answer, and a bad one.
 
-Asking again can't go on for ever. A runtime that has really lost the instance would hold the attempt, and its slot, until the job's own timeout, and a job may not have one. `UnansweredPolls` counts the misses in a row and remembers when the first one came back, and any answer resets both. The attempt becomes `Unknown` once the polls have gone unanswered for `EXIT_POLL_PATIENCE`, 60 s, and at least `EXIT_POLL_MIN_MISSES`, three, have missed. The longest owner stall we've seen was 27 s, in #1902, so 60 s is twice that with room to spare. The minimum count means one read that hangs for a minute can't do it alone. After a miss the loop waits 100 ms instead of 10 ms, so a struggling owner isn't asked a hundred times a second. The outcome's reason, which the event carries, says what happened:
+Asking again can't go on for ever. A runtime that has really lost the instance would hold the attempt, and its slot, until the job's own timeout, and a job may not have one. `UnansweredPolls` (now `UnansweredReads`) counts the misses in a row and remembers when the first one came back, and any answer resets both. The attempt becomes `Unknown` once the polls have gone unanswered for `EXIT_POLL_PATIENCE`, 60 s, and at least three have missed. The longest owner stall we've seen was 27 s, in #1902, so 60 s is twice that with room to spare. The minimum count means one read that hangs for a minute can't do it alone. After a miss the loop waits 100 ms instead of 10 ms, so a struggling owner isn't asked a hundred times a second. The outcome's reason, which the event carries, says what happened:
 
 ```text
 no exit poll answered for 60.4s (31 in a row); last: container ... state unavailable: process owner request timed out
@@ -184,7 +217,7 @@ no exit poll answered for 60.4s (31 in a row); last: container ... state unavail
 
 The price is that a runtime that really has lost track takes a minute to say so, where it used to take 2 s. We'll take that: the old way turned healthy runs on a busy host into replays.
 
-The init container wait in `deploy_worker.rs` has the same `?` on its state and exit code reads, so one late answer fails a deploy. We left it alone for now. A test there injects an initialiser the runtime never answers about and expects the deploy to fail promptly, so asking again changes what a lost init costs a deploy, from one read to the init's whole 300 s bound. That's a decision of its own, not a copy of this one.
+The init container wait in `deploy_worker.rs` had the same `?` on its state and exit code reads, so one late answer failed a deploy. We left it alone at first. A test there injects an initialiser the runtime never answers about and expects the deploy to fail promptly, so asking again changed what a lost init costs a deploy, from one read to the init's whole 300 s bound. That was a decision of its own, not a copy of this one. 0.4.0 made it ([#2293](https://github.com/reliaburger/reliaburger/issues/2293)): `UnansweredPolls` became `UnansweredReads` in `src/bun/unanswered.rs`, shared by both loops, and the init wait gives up on 60 s of unanswered reads, well inside its 300 s. Chapter 1 has the details.
 
 Three tests in `src/bun/task_runtime.rs` use `MockGrill::set_state_unavailable_times`, which answers the next *n* state reads with `StateUnavailable`. `an_exit_poll_the_runtime_did_not_answer_is_asked_again` misses four polls and then lets the workload exit with code 3. The attempt must end `Exited { code: 3 }`; before the fix it ended `Unknown`. `an_exit_code_read_the_runtime_did_not_answer_is_asked_again` does the same for the exit code read. `exit_polls_unanswered_past_the_patience_end_the_attempt_unknown` cuts the patience to 200 ms and misses ten polls in a row: the attempt must end `Unknown`, with a reason that says for how long and why.
 
@@ -220,6 +253,10 @@ pub fn apply(
 The leader runs one loop, on every node, which does nothing unless the node leads. Once a second it reads the replicated arrays and sends each node its share: the chunks it holds, each with its grant attempt. The node's answer is its free slots and the chunks it has finished. For each running array the leader then plans a `Sync` holding both the finished chunks and the next grants, and it commits every array's `Sync` together as one `Tick` entry (the section on dispatch at scale, below, explains why it isn't one entry per array). To plan grants that account for the chunks being retired in the same entry, the leader applies the results to a copy of the array's state and plans against that. A node that finished a chunk gets its replacement in the same entry, and `apply` re-checks everything anyway. A holder that hasn't answered for 30 seconds gets a `Requeue` in the same tick, and the fence from earlier makes its late reports harmless.
 
 The node persists the highest recovery/term/index control version and the highest grant generation per chunk. It reconstructs work from the next valid snapshot: every sync tells it what it holds, and it starts what it isn't running, cancels what it no longer holds, and keeps reporting a finished chunk until the leader stops listing it. That makes a restarted leader and a restarted node the same case as a normal tick. There was one trap. Finished results sat in a map keyed by chunk id, with the attempt stored beside the result. If the leader takes a chunk back and later re-grants it to the same node at the next attempt, the old run (cancelled, but still finishing) could land after the new one and overwrite it, and the chunk would never be reported again. Keying the map by `(chunk, attempt)` makes that impossible, rather than unlikely.
+
+A third way for a chunk to get stuck turned up in the November 2026 audit (#2372). `apply` refuses a finished chunk whose counts don't add up to its size, and the leader dropped that refusal on the floor: no log, no write. The node, meanwhile, kept the result and reported it again on every sync. It answered every call, so it wasn't silent, and it didn't refuse the array, so it wasn't a refusing holder either. The chunk stayed held and the run stayed `Running` until someone cancelled it. How could the counts be wrong? The executor runs each task as its own tokio task in a `JoinSet` and, before this, threw away any that failed to join, which only happens when the task panicked. A panic in a runner would have turned into a run that never finishes.
+
+Both ends changed. The executor now spawns with `JoinSet::spawn`, which hands back an `AbortHandle`, and keeps a map from the handle's `tokio::task::Id` to the task's index. `join_next_with_id` gives the id back with every result, including a `JoinError`, so a panicked task gets a `Failed` record at its index and the chunk always accounts for every task. Failed, not not-run: the task started, and nobody knows it ended cleanly. On the leader, `plan_sync_reporting` returns each refused report from the chunk's current holder at its current attempt (a stale attempt is normal after a re-grant, and resolves itself). The leader logs one line per report the first time, and a `RefusedReports` counter in its memory hands the holder's chunks back to the queue, like a refusing holder's, after three ticks of the same refusal.
 
 Two smaller Rust points came out of the node. The first is that `TaskRunner` can't be used as a trait object. Its method returns `impl Future`, a type each implementation picks for itself, and `dyn TaskRunner` would need one type known up front. So the node holds an enum, `NodeRunner::Owned`, `NodeRunner::Process` or `NodeRunner::Fake`, whose own `run` matches and forwards. With two implementations that's three lines, and the API state can hold one concrete node type. The second is that Clippy rejected our first version of "open the array if we haven't yet", a `contains_key` followed by `insert`, because it looks the key up twice. The `Entry` API does it once:
 
@@ -399,6 +436,36 @@ schedule text. Before checking the shared counter, the store computes whether
 this exact write needs an ID. Replaying an accepted run or skipping an occurrence
 still works when the counter has no IDs left.
 
+"A candidate clone" used to mean a clone of the whole store, and that got
+expensive (#2445). `TaskArrays` holds every retained array's chunk sets and
+every deployment's whole config, up to 128 KiB each, so it can run to
+megabytes. Admitting one manual job copied all of it three times inside one
+Raft apply, on every council member, while every other write waited: once to
+count the ids it needed, once in that preview's own capacity check, and once
+more in the real apply. Now a read-only `admit_job(&self, ...)` makes every
+check against borrowed state and a copy of the job catalogue alone, and returns
+a `JobAdmission` enum saying what would happen. `apply_job` publishes it;
+counting ids just matches on it. Capacity doesn't need a pruned copy either,
+because pruning only ever removes finished runs, so the active count is the
+same before and after. What pruning would do to the catalogue, it does to the
+catalogue's copy, by asking `expired` the same question `prune` asks.
+
+`&self` in that signature is the point. The borrow checker won't let a
+function that takes `&self` change the store, so "the preview can't leak into
+the real state" isn't a convention any more; it's checked. A test-only counter
+in `copy_for_preview` pins the cost: `admitting_one_job_copies_the_store_at_most_once`
+failed at 3 and now sees none. Deployment writes still try the whole
+transaction on one candidate copy, which is what makes them atomic. One level
+up, the state machine previews a deployment's apps on a staged copy of the
+whole desired state, and commits a deployment's apps the same way. That copy
+used to take everything; since #2435 the big collections of `DesiredState` are
+shared copy-on-write, so the staged copy costs a few pointers plus the app maps
+it writes ([chapter 2](02-finding-friends.md#all-or-nothing-without-copying-everything)
+explains `Arc::make_mut`). The `relish
+apply` stream that polls ten times a second now reads its one deployment
+through `read_control` instead of copying the store, and so does the leader's
+`settle`.
+
 The public paths now use those transactions. TOML apply persists a deployment
 intent, admits prerequisite hooks, and waits for accepted successful results.
 A leader commits app publication and ordinary run admission together. The
@@ -408,7 +475,8 @@ event stream. Tokio's `OwnedMutexGuard` keeps an `Arc` reference to the mutex,
 so a spawned task can hold it without borrowing a departed stack frame.
 
 Standalone writes clone the checkpoint, preflight identities and progress
-capacity, then publish private JSON with file and directory fsync. Only durable
+capacity, then publish private JSON with file and directory fsync. The JSON is
+serialised once and the same bytes are sized, reserved for and written. Only durable
 publication replaces the in-memory value. An I/O error fences later writes and
 dispatch.
 
@@ -482,6 +550,52 @@ leads. Production deposition had the same flaw, and 0.2.1 gave it the same fix
 (chapter 2, "Deposed is not replaced"). The test also registers its schedule early in a minute: the minute a
 schedule lands in counts as already seen, so a request sent at 59 seconds could
 miss the occurrence it was waiting for.
+
+### Every bound the decoder checks, `apply` must keep
+
+`TaskArrays` doesn't trust what it reads back. It deserialises through
+`#[serde(try_from = "ArraysWire")]`, the same trick `IndexRangeSet` uses at the
+start of this chapter, and the `TryFrom` refuses a store that's too big: too
+many arrays, too many manifests, too many deployment receipts. That's the right
+instinct for a Raft snapshot, which can come from another node or from a
+backup. It has a sharp edge, though. The decoder's bounds only protect you if
+`apply`, the one function that changes the state, never goes past them. If it
+does, a node writes a snapshot that it and every other node refuses to read,
+and a council node that restarts doesn't start at all.
+
+That could happen three ways in 0.3.3 (#2365). Completed deployment receipts
+were trimmed to 19 when a deployment began, never when one settled, so two
+overlapping `relish apply` runs that settled in turn left 21 where the decoder
+allowed 20. The decoder allowed 84 manifests, one namespace's worth of active
+runs plus its finished ones, while admission let 96 run across namespaces. And
+nothing counted arrays against the decoder's 2,048: a finite batch with one
+long job keeps all its finished siblings, so 32 of them fill the store.
+
+The fix names every number as a constant (`MAX_ARRAYS`, `MAX_MANIFESTS`,
+`MAX_COMPLETED_DEPLOYMENTS`, `MAX_UNSETTLED_DEPLOYMENTS`) and uses the same
+constant in the decoder and in `apply`. Settling now trims receipts too. A new
+`check_room` refuses a registration that would leave more than `MAX_ARRAYS`
+arrays or `MAX_MANIFESTS` manifests once pruning has run. It asks `expired`,
+the function pruning itself uses, what a prune would drop, so it can refuse
+before it changes anything. `MAX_MANIFESTS` is now what admission can really
+reach: the 96 bulk slots plus the 24 finished units retention keeps.
+
+One bound goes the other way. A cluster running 0.3.3 may already hold more
+than 20 completed receipts. If the decoder stayed at 20, the fixed binary
+couldn't open that cluster's snapshot either, and the operator would be
+hand-editing `snapshot.redb`. So the decoder accepts up to
+`MAX_DECODED_COMPLETED_DEPLOYMENTS`, 84, the most the old code could write, and
+the next deployment trims the store back to 20. Loosening a decoder bound
+doesn't change the format: everything that decoded before still decodes.
+
+Three tests drive `apply` the way the state machine does and round-trip the
+store through JSON after each step: `completed_receipts_stay_within_decoder_bound`,
+`active_manifests_across_namespaces_stay_within_decoder_bound` and
+`arrays_retained_by_running_batches_stay_within_decoder_bound`. Each failed
+before the fix with "job state exceeds its capacity or clock bounds". The
+generated lifecycle test now also begins and settles deployments and registers
+manifests and finite batches, so its `Reopen` step checks the same invariant
+over random sequences.
 
 ### A contract you can retry, and can't misspell
 
@@ -793,6 +907,34 @@ Failed tasks were the other leak. Each kept its output in its own fsynced file, 
 
 Last, task data now counts toward disk pressure. Past a quarter of the filesystem, or with less than a gibibyte free, a worker finishes and reports what it holds but advertises no free slots, so it stops attracting grants before it fails rather than after. Our first version said "95% full", the council's resignation threshold, and promptly stopped every job test on a laptop with 28 GiB free on a 926 GiB disk. On a big disk 5% is millions of tasks of headroom, so the floor is absolute. And `[logs]` and `[metrics]` finally ship size caps (2 GiB and 1 GiB) instead of "unlimited", with `0` kept as a deliberate opt-out. Bun refuses a cap bigger than the filesystem, since that's just "unlimited" in a costume.
 
+How does a worker know how much task data it holds? At first, by walking it:
+a recursive `read_dir` and one `stat` per file, under the task-array directory
+and the audit log, on every leader sync (#2446). That's once a second, while the
+node holds its single sync claim. A run of 65,536 one-task chunks that mostly
+fail keeps one output segment per chunk, and with a cold dentry cache that walk
+can outlast the leader's three-second timeout, after which the next call is
+refused as busy and the healthy node looks dead.
+
+The fix splits the check in two. The free-space floor is one `statvfs`, cheap
+enough for every sync. The byte count is cached on the executor in a small
+`TaskDataSize` behind a tokio `Mutex`: the first sync measures it under the
+claim, so a full node never takes a grant unmeasured, and after that a sync
+uses the last number and, once it's 30 seconds old, spawns one background walk
+on the blocking pool to replace it. A `refreshing` flag keeps it to one walk at
+a time, so a disk that hangs costs one thread, the same promise the sync claim
+makes. The price is that a node may take up to 30 seconds and a sync to notice
+its own data passing the quarter. `a_sync_does_not_walk_the_task_data_tree`
+counts walks across ten syncs over a thousand files (ten before, one now), and
+`a_node_over_its_task_data_limit_stops_offering_slots_within_one_refresh` uses a
+test-only byte offset to push a node over its limit and watches its slots go to
+zero.
+
+The walk itself is a closure the executor hands to `spawn_blocking`, returned
+as `impl FnOnce() -> u64 + Send + 'static`, the same return-position `impl
+Trait` Chapter 7 used for a predicate. The new part is `'static`: the closure
+must own everything it captures (cloned paths and `Arc`s), because it runs on
+another thread and may outlive the sync that started it.
+
 ### Thirty flushes for one echo
 
 `integration::job_runs_to_completion` applies a job that runs `/bin/echo` and
@@ -1023,6 +1165,22 @@ damages both slots: the run is refused and starts nothing.
 `fence_file`'s own tests cover a payload outgrowing its slot (a new file, two
 flushes, then in place again), a fence of the wrong kind, and the FIFO.
 
+That still left the map growing (#2429). Entries were only ever added, so the
+fence held every chunk the node had been granted, and each new grant rewrote
+all of it. A 65,536-chunk array on one node ends with a 768 KiB fence, and
+summed over a run that's well over a gibibyte written to record sixteen new
+entries a tick. Now, when a sync brings a new grant, the node first drops every
+entry the leader's request no longer lists. Is that safe? A chunk leaves the
+list when the leader retires it or takes it back. Only a stale leader could
+name its old attempt again, and the control fence has refused any request older
+than the one the node last accepted before `reconcile` runs. A current leader
+never re-grants a retired chunk, and one it takes back comes back at a higher
+attempt. The file layout doesn't change, it just holds fewer entries, so this is
+no format change. `a_retired_chunk_leaves_the_grant_fence` retires four of
+eight one-task chunks and reads back a fence of four, and
+`a_restart_after_chunks_retire_still_refuses_an_older_attempt` restarts the
+node and checks a stale attempt of a held chunk still runs at the newer one.
+
 The same throwaway measurement, rewritten for grants: one node, 200 syncs,
 each granting one more chunk of one array whose tasks never finish (so the
 ledger stays quiet and the grant fence is the only flush). With the 40 busy
@@ -1212,6 +1370,18 @@ write by hand, without an extra level of nesting. The `rev()` is for
 determinism: `max_by_key` keeps the *last* maximum it sees, so walking the
 `BTreeMap` backwards makes ties go to the first namespace by name. Every Raft
 replica prunes the same runs, or their snapshots disagree.
+
+Per namespace needs to know whose a run is, and finite batches got that wrong
+(#2519). `relish batch FILE` stores its parent under `default`, whatever its
+jobs' namespaces, because one batch may span several. So a tenant in `team-a`
+running twenty batches filled `default`'s twenty slots and pushed out runs that
+really were `default`'s. Retention now asks `retention_namespace`, which looks
+through a finite batch to its jobs: if they all share a namespace, the batch
+counts there, and only a batch spanning several stays under `default`. That
+reads the children, not a new field, so nothing stored changes and batches
+already retained are counted right too.
+`finite_batches_are_retained_under_their_jobs_namespace` registers twenty
+`team-a` batches beside one `default` run and checks that run survives a prune.
 
 **Counters live on the node that ran the attempts.** The leader already
 computed accepted rates, but in memory: they reset whenever leadership moved.
@@ -1506,6 +1676,102 @@ page and the logs endpoint ask every node for that grant instead of one.
 after a round trip through JSON: the attempt always survives, and the owner is
 either right or absent.
 
+Asking every node had a side effect (#2473). A node that
+never ran any of the array answers "not found", and the results handler filed
+that answer under `unreachable`, the list for nodes whose tasks are missing.
+On a 30-node cluster where ten nodes ran a folded array, a complete page came
+back listing twenty healthy nodes as unreachable. Now a small `node_answer`
+function decides what each answer means, and it needs one more fact: whether
+the node was asked because the record names it as an owner. A named owner that
+holds nothing really has lost its detail, so it's still listed. Any node whose
+call fails is listed too. A node asked only because the owners are forgotten,
+and that holds nothing, just has nothing to add. The test
+`a_node_holding_nothing_for_a_folded_array_is_not_reported_unreachable` checks
+all four cases. What the folded page can't do is tell a node that lost its
+ledger from one that never had it: both say "not found". The manual's rule
+still holds, never read missing detail as success.
+
+One cost was still there in November 2026 (#2444). Every tick, the leader built
+a sync request for every node, and each request carried every active run's
+whole job template (up to 16 KiB), plus the program, arguments and
+environment derived from it. It did that under the council state's read lock,
+which a Raft apply waits behind, and did it all again after the tick committed,
+for the follow-up calls. Two hundred nodes and 128 active runs made 25,600
+template copies a tick, twice, and each node got up to 2 MiB a second it had
+already seen.
+
+A run's template never changes, so a node only needs it once. The leader now
+keeps a `TemplatesSent` record in its memory: which runs each node has been
+sent. A later request sets `template_known` on the assignment and leaves
+`template`, `program`, `args` and `env` empty. The node keeps a copy of each
+running array's definition and fills them back in. A node that has no copy
+(it restarted, or the first call carrying it failed) answers
+`template_unknown`, and the leader forgets that one entry and sends it again on
+the next tick. A failed call forgets everything sent to that node, and a new
+leader starts with an empty record, so the worst a lost copy costs is a tick.
+The node treats a run it can't describe the way it treats a passing fault:
+zero slots, not a refusal for good, so the unrunnable rule above never fires
+on it.
+
+The lock went the same way. Inside `read_control` the leader now builds a
+`RequestPlan`: per active run, one shared assignment with no held chunks and
+each holder's chunks. The template is copied once per run, and only while some
+node still lacks it; in the steady state, not at all. The per-node requests are
+built from the plan after the lock is released, so `requests_for` no longer
+runs under it. The manifest profile map, which the old code rebuilt for every
+node, is built once per plan.
+
+The two new fields are an incompatible wire change: an older node would read a
+request with no template and no program as a host job with an empty binary.
+That's what the `protocol` number in `src/compatibility.rs` is for, and before
+1.0 a bump means a fresh cluster, not a compatibility shim. The test pins the
+size rather than the mechanism: `a_node_that_already_has_a_template_is_not_sent_it_again`
+checks that the second request for eight runs is under a quarter of the first,
+and `control_state_stays_within_budget_at_the_global_cap` now checks that a
+node's steady-state call at the 128-run cap stays under 64 KiB. A new
+`sync_requests` Criterion group puts numbers on it, with 96 runs (the most bulk
+runs admission allows) carrying 1 KiB templates and 200 nodes. On the Mac
+Studio, building every node's request the old way took about 12.7 ms, all of it
+under the lock, and twice a tick; the requests came to 48 MB. In the steady
+state the plan takes about 0.56 ms under the lock, the requests another 0.71 ms
+after it, and they come to 5.9 MB, most of it the per-run spec and labels a
+node still needs to report its slots.
+
+Two smaller copies were left after that (#2532). The first delivery of a
+template still carried the program, arguments and environment the leader had
+derived from it, the same bytes twice. Now the template goes alone, and
+`ArrayAssignment::derive_definition` on the node works them out the way the
+leader used to: `exec`, or `/bin/sh -c` for a script; `command` as the
+arguments; the plain environment plus `RELIABURGER_JOB_NAME`, taken from the
+run's `definition` label. The node does it once, when the template arrives,
+and keeps the result with its copy. Only a run with no template at all still
+sends a program, and the wire format says so: an empty `program` is left out.
+`with_definition` already returned a `Cow`; the first delivery is now its
+owned arm too, because the node changes the assignment before it keeps it.
+The test `a_first_delivery_carries_the_template_without_what_derives_from_it`
+checks the leader leaves the three fields empty and that deriving them gives
+back what it used to send, and
+`a_node_derives_the_program_from_a_template_sent_alone` runs tasks from a
+template with no program beside it. In the `sync_requests` group, the round
+that sends every node every template (a new leader's first tick) went from
+48.2 MB to 27.0 MB, and from 9.5 ms to 6.6 ms to build, on the Mac Studio.
+The steady state didn't move, as it shouldn't: it carried no templates before
+either.
+
+The second was the cron schedules. Once a second, `due_schedules` parsed the
+cron expression of every scheduled definition, up to 1,024 of them, under the
+same lock. The leader now keeps a `CronCache` in its memory: each definition's
+expression and what parsing it gave. A tick parses only an expression it
+hasn't seen, which is a string comparison, not a parse, for the rest, and drops
+the entries of definitions that are gone. The cache keys on the expression
+text rather than the definition's revision, so it can never serve a stale
+parse: any change to the expression is a different string. The read that uses
+it runs inside `read_control`, whose closure must own what it touches, so the
+cache goes in with `std::mem::take` and comes back out in the result, the way
+the run-event tracker does. The test
+`a_cron_expression_is_parsed_once_until_it_changes` counts the parses across
+three ticks and one changed definition.
+
 The Criterion suite now has a `leader_tick` group, so the cost is a number,
 not a hunch (`make bench-task-arrays`): one tick for sixty-four arrays on three
 nodes, and one for a single array of one-task chunks on ten nodes, planned,
@@ -1518,9 +1784,10 @@ budget of three Raft entries a second (#668).
 
 ### A run nobody can take
 
-Linux turns `[process_workloads] mount_isolation` on by default, and host
-tasks don't run under it yet (that's #714). So what happened when you
-submitted `runtime = "process"` work to a default Linux node? The node said
+Linux turns `[process_workloads] mount_isolation` on by default, and until
+0.4.0 host tasks didn't run under it (that was #714, and "Building the view"
+below is how it ended). So what happened when you submitted
+`runtime = "process"` work to a default Linux node? The node said
 no, politely, every second, in its sync answer. The leader noted the refusal,
 granted nothing, and moved on. The run sat in `Running` with every task
 queued until its deadline, or for ever if it had none. `relish test`'s job
@@ -1532,8 +1799,8 @@ missing was anyone asking the obvious question: can *any* node run this?
 
 Not every refusal answers that question, though. A node that can't open its
 task ledger because the disk hiccuped might be fine next second. A node whose
-allowlist lacks the binary, or whose `mount_isolation` is on, will say the
-same thing until someone edits its config. So the node's answer now says
+allowlist lacks the binary, or whose `mount_isolation` it can't honour, will
+say the same thing until someone edits its config. So the node's answer now says
 which kind it is:
 
 ```rust
@@ -1553,9 +1820,45 @@ node's own configuration and runtime) set it.
 The leader decides in `unrunnable_reason`. A run fails when nothing holds its
 chunks, something is still queued, and every *eligible* node answered about
 it this tick with an unrunnable refusal. Eligible means every node the leader
-syncs whose last call didn't fail. A node whose call is still out keeps the
-run open until it answers or times out (three seconds at most), and a dead
-node falls out of gossip membership. The check reads like this:
+syncs, unless its calls have kept failing for longer than the silence timeout
+(30 seconds by default). A node whose call is still out keeps the run open
+until it answers or times out, and a dead node falls out of gossip membership.
+
+The first version dropped a node from the eligible set the moment one call to
+it failed (#2371). That's wrong for the case the rule was built for: if the
+only node that runs host jobs is restarting for an upgrade, one refused
+connection takes it out, the other nodes' refusals are all that's left, and a
+cron run fails for good two seconds before the node is back. Now the leader
+keeps a `HashMap<NodeId, Instant>` of when each node started failing, and a
+small pure function decides who still counts:
+
+```rust
+pub fn eligible_nodes(
+    targets: &[NodeId],
+    failing_since: &HashMap<NodeId, Instant>,
+    now: Instant,
+    grace: Duration,
+) -> BTreeSet<NodeId> {
+    targets
+        .iter()
+        .filter(|node| {
+            failing_since
+                .get(*node)
+                .is_none_or(|since| now.saturating_duration_since(*since) <= grace)
+        })
+        .cloned()
+        .collect()
+}
+```
+
+The grace is the silence timeout, the same patience the leader gives a silent
+holder before it takes its chunks back, so both rules read alike. Being a pure
+function, it's tested without a clock: one test fails a node "zero seconds
+ago" and checks the run stays open, another fails it 31 seconds ago and checks
+the run fails. `Option::is_none_or` is true for `None` and otherwise asks the
+closure, so a node that isn't failing at all passes without a branch.
+
+The check itself reads like this:
 
 ```rust
 for node in eligible {
@@ -1605,7 +1908,7 @@ pub struct JobCapabilities {
     pub singleton_image_limits: bool,
     pub encrypted_env: bool,
     pub network_policy: bool,
-    pub mount_isolation: bool,
+    pub mount_isolation_unavailable: bool,
     pub binaries: bool,
 }
 ```
@@ -1665,9 +1968,12 @@ might allow the binary. In each of those cases the tick from #777 stays the back
 for the races: a node that leaves, or changes its configuration, after
 admission. When admission does refuse, it quotes the reasons through the same
 `quote_reasons` helper the tick uses, so `relish run` prints `no node can run
-job default/render: host jobs don't run under [process_workloads]
-mount_isolation yet …` whether the leader caught it at the door or a tick
-later.
+job default/render: this node can't provide [process_workloads]
+mount_isolation …` whether the leader caught it at the door or a tick later.
+(Until 0.4.0 the flag was `mount_isolation`, the setting itself, and the
+reason said host jobs didn't run under it "yet". When the view arrived the
+flag flipped to what the leader actually needs to know, and renaming a
+gossiped field bumped the wire protocol.)
 
 The node publishes its summary through a `tokio::sync::watch` channel, because
 gossip starts long before the task executor exists. Gossip reads the latest
@@ -1677,10 +1983,309 @@ to it over the wire.
 
 One more thing was quietly wrong. A node's capability report said it ran
 process workloads whenever its allowlist wasn't empty, even with
-`mount_isolation` on, when it refuses every one of them. `relish test`
-believed it and ran the host cases into the wall. The report now says no
-unless the allowlist is set *and* isolation is off, so those cases skip with a
-reason instead. A capability report that lies is worse than none.
+`mount_isolation` on, when it refused every one of them. `relish test`
+believed it and ran the host cases into the wall. The report then said no
+unless the allowlist was set *and* isolation was off, so those cases skipped
+with a reason instead. A capability report that lies is worse than none.
+
+### Building the view
+
+That refusal was the right call and a poor place to stay. On a default Linux
+node no host workload ran at all: not an app, not a job, not a task array.
+The operator's way out was `mount_isolation = false`, which hands an
+allowlisted binary everything Bun can see, as root: the node's identity key,
+every other workload's `owner.json` (its whole resolved environment, decrypted
+secrets included) and the volumes of the containers next to it. 0.4.0 builds
+the view instead (#714).
+
+What should the view be? We looked at two answers. One is an allowlisted
+filesystem: `/usr`, `/lib`, `/etc/ssl` read-only, plus whatever the operator
+grants, the way Nomad's `exec` driver builds a chroot and bubblewrap builds a
+sandbox. The other is the host's root minus Bun's own paths, the way systemd's
+`InaccessiblePaths=` and `PrivateTmp=` work. We took the second. A workload
+that's happy in an allowlisted view is happy in a container, and we already
+have containers. Host workloads exist for work that needs the host: the log
+shipper reading `/var/log`, the backup agent writing to `/srv/backups`. What
+the operator who allowlisted `/usr/bin/restic` hasn't said is that it may read
+Bun's keys.
+
+So the view hides a list Bun computes from its own `node.toml`: the storage
+directories (their parent when it's Bun's own `reliaburger` directory), the
+identity directory, the key files, the config directory, `/run/reliaburger`,
+`/sys/fs/bpf` and Bun's cgroup tree. `/tmp`, `/var/tmp` and `/dev/shm` become
+private. Everything else stays where it was, read-write.
+
+#### Who builds it
+
+Every production host launch already went through one place: the process
+owner's execution gate, the tiny pre-Tokio process that waits for
+activation, checks the durable record, joins the workload's cgroup and
+`exec`s the command. The native host helper from later in this chapter is a
+launch like any other, and its tasks are its `CLONE_VM|CLONE_VFORK` children,
+which inherit its mount namespace. Build the view in the gate before it
+`exec`s the helper, and every task the helper ever starts runs in it, without
+a line of the helper's C changing.
+
+We could have built it in `helper.c` instead, next to the container helper's
+private scratch mounts. Three things argued against that. The host helper
+drops `CAP_SYS_ADMIN` on purpose, because on the host it's a real privilege,
+and giving it back to a long-lived process that talks to a socket would undo
+that. The helper's child shares the helper's memory until it `exec`s, so it
+may only make async-signal-safe calls; resolving paths and reporting errors
+there is the hardest code in the project to get right. And a namespace per
+task costs every task, where a namespace per executor costs once per
+thousands of tasks. The price is that tasks of one executor share one `/tmp`.
+An executor only ever serves one job, so that's tasks that already trust each
+other.
+
+#### Eight steps in one process
+
+The record carries the view. `ProcessLaunch` grew one field:
+
+```rust
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub mount_isolation: Option<super::mount_view::MountIsolation>,
+```
+
+and `MountIsolation` is an enum with data in its variants:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MountIsolation {
+    Build { view: MountView },
+    Join { pid: u32 },
+}
+```
+
+`#[serde(tag = "mode")]` makes serde write the variant's name as a field next
+to its data, `{"mode":"build","view":{…}}`, the shape you'd design by hand for
+a Go struct with a `Mode string` and optional fields. The difference is that
+Rust won't let you read `view` from a `Join`: the `match` that unpacks the
+enum gives you only the fields that variant has.
+
+The gate runs the steps in order, each a Linux system call:
+
+1. `unshare(CLONE_NEWNS)` gives the gate a mount namespace of its own: a copy
+   of the host's mount table that it can change without the host seeing.
+   It's Go's `syscall.Unshare` or Python's `os.unshare`. The kernel refuses it
+   with `EINVAL` in a process whose threads share a filesystem context, which
+   is every multi-threaded process. The gate runs before Tokio starts its
+   worker threads, and it checks `/proc/self/task` first, so a regression
+   fails with "the execution gate has 5 threads" instead of a bare `EINVAL`.
+2. `mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL)` sets how mounts flow
+   between the namespaces. More on this choice below; it's the one that
+   matters.
+3. `open_tree(OPEN_TREE_CLONE)` takes a detached copy of each path the
+   workload must keep although its parent is about to vanish: its own cgroup,
+   and, for the native helper, its binary, control socket and cgroup subtree.
+4. One 256 MiB tmpfs, its two directories bound at `/tmp` and `/var/tmp` so
+   they share the cap, and a 64 MiB tmpfs on `/dev/shm`.
+5. An empty, read-only, mode-000 tmpfs on each hidden directory, and a bind of
+   `/dev/null` on each hidden file.
+6. `move_mount` attaches each detached copy back where it was, and the
+   read-only ones are remounted read-only.
+7. `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`, `CAP_BPF` and
+   `CAP_SYS_BOOT` go from the bounding, inheritable and ambient sets.
+8. Every descriptor above standard error is marked close-on-exec, then
+   `exec`.
+
+Steps 5 and 6 never act on a path as written. Each target is opened with
+`openat2` and `RESOLVE_NO_SYMLINKS`, which fails if any component is a
+symlink: the paths were resolved when Bun computed the view, so a symlink
+now means someone renamed an ancestor or planted a decoy. The mask is then
+mounted on that descriptor (through its `/proc/self/fd/N` name) and checked
+to be a fresh tmpfs where we put it, and the read-only remounts and
+`move_mount`s use descriptors too. A target that doesn't exist is logged and
+skipped: there's nothing to hide there.
+
+Step 3 solves a chicken-and-egg problem. Once a mask covers
+`/var/lib/reliaburger`, the helper's own directory under it is gone too, so a
+plain bind mount after the mask has no source to bind. `open_tree(2)` (Linux
+5.2, under our 5.8 floor) returns a file descriptor for a mount that isn't
+attached anywhere yet, and `move_mount(2)` attaches it later. The descriptor
+holds the copy alive in between, the way an open file keeps an unlinked file's
+data.
+
+`nix`, the crate that wraps POSIX calls in Rust types, has `unshare`, `mount`
+and `setns`, each returning a `Result` instead of `-1` and `errno`. It doesn't
+wrap `open_tree` or `move_mount`, so the module calls them through
+`libc::syscall`, the same `syscall(SYS_..., …)` you'd write in C:
+
+```rust
+fn open_tree_clone(path: &Path) -> io::Result<OwnedFd> {
+    let path = c_path(path)?;
+    // SAFETY: open_tree reads a NUL-terminated path that outlives the
+    // call and returns a new descriptor or -1; nothing else is touched.
+    let fd = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_open_tree,
+            nix::libc::AT_FDCWD,
+            path.as_ptr(),
+            OPEN_TREE_CLONE | nix::libc::O_CLOEXEC as nix::libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this descriptor and nothing else
+    // owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+```
+
+Two `unsafe` blocks, each with its reason. The first is there because the
+compiler can't check what a system call does with a pointer. `c_path` builds a
+`CString`, Rust's owned, NUL-terminated C string, and it lives until the end of
+the function, so the pointer stays valid for the call. The second is there
+because `from_raw_fd` trusts us that nobody else will close the descriptor.
+`OwnedFd` then closes it when it goes out of scope, which is Go's
+`defer f.Close()` without the line you can forget. Everything that isn't Linux
+sits in `#[cfg(target_os = "linux")] mod linux`, so the macOS build never sees
+it, and the portable part (what to hide, which bind-backs to attach) is plain
+code with plain unit tests.
+
+Errors carry the step. A helper builds the `map_err` closure:
+
+```rust
+fn failed(step: impl std::fmt::Display) -> impl FnOnce(io::Error) -> io::Error {
+    move |error| io::Error::other(format!("mount isolation: {step}: {error}"))
+}
+```
+
+`impl FnOnce(io::Error) -> io::Error` is a return type that says "some closure
+you can call once", without naming its type (every Rust closure has its own,
+unnameable type). `move` puts `step` inside the closure, so it outlives the
+call to `failed`. The gate's report then reads `mount isolation: cannot hide
+/var/lib/reliaburger: …`, and `relish inspect` shows that instead of an exit
+code.
+
+#### Slave, not private
+
+The container helper already had private scratch mounts, with
+`mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)`. Copying it was the
+obvious move, and it's wrong for the host's root. Every mount has a
+*propagation type* that says whether mounts and unmounts under it spread to
+other namespaces. A private mount shares nothing: the namespace keeps a copy
+of every mount that existed when it was made, and nothing the host does later
+reaches it.
+
+Inside a container that's what you want. On a `runc+process` node, Bun keeps
+mounting and unmounting container root filesystems and volumes. A host app
+started under `MS_PRIVATE` would keep its own copy of every one that existed
+at its start; Bun's unmount would succeed in Bun's namespace and leave the
+filesystem busy in the app's. The Btrfs subvolume wouldn't delete, and the
+volume's size couldn't be applied again. A slave mount receives the host's
+mounts and unmounts and sends nothing back, which is what systemd does for its
+sandboxed units. The test `bun_can_unmount_a_volume_while_a_host_workload_runs`
+mounts a tmpfs under the volumes directory, starts a workload, unmounts it on
+the host and waits for it to leave the workload's `/proc/<pid>/mountinfo`.
+Under `MS_PRIVATE` it waits for ever, and we watched it fail once to be sure.
+
+Doesn't a slave then show the workload a volume Bun mounts under a hidden
+directory? No. The propagated mount lands on the namespace's copy of the
+directory underneath, below the mask, so a lookup through the mask never
+reaches it. `a_volume_bun_mounts_after_the_workload_starts_stays_hidden`
+checks exactly that.
+
+#### Root is still root
+
+A mount namespace changes what paths resolve to. It doesn't change who you
+are. A host workload runs as root, and in the initial user namespace root
+holds `CAP_SYS_ADMIN`, so without step 7 it could `umount` any mask in one
+call, or `setns` into `/proc/1/ns/mnt` and be back on the host. With
+`CAP_SYS_PTRACE` it could read `/proc/<bun's pid>/root/var/lib/reliaburger`,
+which walks Bun's own view.
+
+Capabilities are Linux's split of root's powers into about forty bits. Each
+process has several sets of them, and `exec` computes the new program's from
+the old one's. For root the rule is short: the program it `exec`s is
+*permitted* every capability in the old process's *bounding* set, plus every
+one in its *inheritable* set, plus its *ambient* set. So dropping a
+capability from the bounding set alone isn't enough; a stray inheritable bit
+would bring it straight back. The gate takes the five out of all three:
+`prctl(PR_CAPBSET_DROP, cap)` lowers the bounding set, which can never be
+raised again; `capset` clears them from the inheritable set; and
+`PR_CAP_AMBIENT_CLEAR_ALL` empties the ambient set. The gate keeps its own
+effective capabilities until `exec`, because it still needs them to finish
+the view, and the command starts without the five. The gated test reads
+`CapInh`, `CapPrm`, `CapEff`, `CapBnd` and `CapAmb` from the workload's
+`/proc/self/status` and checks all five bits are clear in each. A workload that needs them (one that
+mounts things, traces other processes or loads BPF) needs
+`mount_isolation = false`, and the manual says so.
+
+Could the workload create a user namespace, where it's root with every
+capability, and unmount from there? Not usefully. Mounts a namespace inherits
+from a more privileged one are *locked*: they can't be unmounted on their own,
+precisely so a mask can't come off that way. The gated test tries `umount`,
+`umount -l`, `nsenter -t 1 -m`, both `/proc/<pid>/root` routes and
+`unshare -Urm`, and expects all six to fail.
+
+This still isn't a sandbox, and it's worth being blunt about how far from one
+it is. Root can open the raw disk under `/dev` and read the filesystem
+underneath. It keeps `CAP_DAC_READ_SEARCH`, so `open_by_handle_at` can reach a
+file by its handle without a path through any mask. There's no PID
+namespace, so it can read the `/proc/<pid>/root` and `/proc/<pid>/environ` of
+every process with no more capabilities than it has. That includes every runc
+container on the node: same uid, and the workload's capabilities are a
+superset of the container's, so their root filesystems, volumes, identities
+and environments are all one path away. And the host's root is read-write, so
+root can write itself back in: a systemd unit under `/etc/systemd`, a cron
+entry, Bun's own binary directory, a knob under `/proc/sys`. The view stops
+an honest binary from tripping over Bun's secrets and a careless one from
+deleting its neighbours' `/tmp`. It doesn't stop a hostile one.
+PID namespaces ([#360](https://github.com/reliaburger/reliaburger/issues/360))
+close the `/proc` route; the rest is what containers are for. Manual 13
+lists both sides. If you don't trust the binary, give the workload an image.
+
+#### Joining instead of building
+
+`relish exec` into a host app starts a nested owner whose gate reads the
+app's recorded launch. Had it built a fresh view, the command would have had
+its own empty `/tmp`, and `relish exec api -- cat /tmp/app.pid` would find
+nothing. That's not what `docker exec` does. So the nested record carries
+`MountIsolation::Join { pid }`, the app's root process, and its gate joins the
+running namespace:
+
+```rust
+let fd = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, pid, 0) };
+// ...
+setns(&pidfd, CloneFlags::CLONE_NEWNS)
+```
+
+A *pidfd* is a file descriptor that names one process, not a number that a
+new process could reuse. `setns` has taken one since Linux 5.8, so the gate
+never opens `/proc/<pid>/ns/mnt` by a path that could point at someone else.
+The parent owner holds the app's root unreaped, so even the PID can't be
+recycled before the pidfd exists. Stop hooks run through the same exec path,
+so they see what their app sees too.
+
+#### Refusing less
+
+The refusals didn't go away; they changed meaning. One question now decides
+them all: is isolation on, and can this node build the view? The process
+runtime knows, because Bun hands it the view at start-up only when it's on
+Linux and running as root, and the `Grill` trait grew one method to ask:
+
+```rust
+fn isolates_host_mounts(&self) -> bool {
+    false
+}
+```
+
+A default method on a trait is one that implementations get for free and may
+override, like an embedded struct's method in Go. Every runtime says no;
+the owned process runtime says yes when it has a view, and the mixed runtime
+asks its host half. The supervisor's `admit_app`, the scheduler's
+`ProcessWorkloadCapability`, `relish test`'s capability report and the task
+executor's gossiped `mount_isolation_unavailable` all read it. A Mac with
+`mount_isolation = true` still refuses, with "this node can't provide
+[process_workloads] mount_isolation (it needs Linux and a root Bun)" rather
+than "not implemented yet".
+
+The owner record's format went from 3 to 4 and the gossiped field changed
+meaning, so `CURRENT` in `src/compatibility.rs` bumped both numbers: a 0.3
+cluster starts afresh on its upgrade to 0.4.0, as the pre-1.0 policy says.
 
 ## Short jobs without fresh containers
 
@@ -2954,7 +3559,8 @@ original one-owner-per-attempt backend and refuse explicit CPU or memory
 limits, since they can't enforce them.
 
 What's different is that this is *trusted* host execution with resource
-controls, not a sandbox. Commands run as Bun's user, with the host filesystem.
+controls, not a sandbox. Commands run as Bun's user, with the host filesystem
+(from 0.4.0 minus Bun's own paths: see "Building the view" above).
 That made us look hard at what the helper itself is allowed to do, and the
 answer was "too much" in three places:
 
@@ -3851,6 +4457,22 @@ walk of `/proc` runs on rayon's threads, where no `reliaburger::` frame
 survives, so the map now files any `sysinfo::` frame under metrics. It
 matches `sysinfo::` rather than rayon: `sysinfo` is the only crate that uses
 rayon today, but the next one to bring it in won't be Mayo's.
+
+"Every release" didn't survive contact with the calendar. Releases came two
+to four days apart, the profile wants the quiet host for an hour or more, and
+after 0.2.4 only 0.2.8 got one. Then 0.3.1's job demo ran 22 to 28% slower
+than 0.2.8's (#2209), and there was no profile from 0.3.0, 0.3.1 or 0.3.2 to
+say where the time went. When [0.3.3's](../qualification/2026-11-28-v0.3.3-profile/README.md)
+came, it ran 0.3.3 and 0.2.8 side by side on one guest and found them equally
+fast, which points at the quickstart guest's move to Ubuntu 26.04, not at
+Reliaburger. A rule nobody keeps is worse than a smaller one,
+because it reads as if the work were done. So the rule is now every minor
+release, plus any patch release that touches the job path or follows a
+throughput regression, and a test holds it: it finds the newest `X.Y.0` in
+the release log and fails until `docs/qualification/` has a profile record
+from that series (#2488). It stayed ignored until the 0.3 series had its
+record, since that took the quiet host, not a code change; the record turned
+it on.
 
 ### What the measurements do and don't show
 
@@ -5904,6 +6526,13 @@ command's children are gone. An empty cgroup isn't proof the kernel has
 forgotten it was killed. A missing directory record isn't proof nothing was
 published. Positive retirement, acting only on a receipt or an observed empty
 state, is slower to write and much faster to debug.
+
+**Copy the obvious flag carefully.** The container helper's `MS_PRIVATE` was
+right for a container and would have been wrong for a host app: every volume
+that existed when the app started would have stayed busy until it exited.
+Nothing in a unit test would have shown it. The gated test that unmounts a
+volume under a running workload did, the one time we tried it with the
+copied flag.
 
 **Mocks can't see the kernel.** The `kill_seq` bug, the swap that let a
 memory-limited command survive, the racing image mountpoint and the oversized

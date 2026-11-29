@@ -309,10 +309,14 @@ impl RuncGrill {
                             .await?,
                     )
                 };
-                runtime
+                let image_stop_signal = runtime
                     .prepare_with_commands(&id, &spec, index, &context)
                     .await
                     .map_err(io::Error::other)?;
+                // Before the start, so no stop can come first (#1309).
+                if let Some(signal) = image_stop_signal {
+                    context.record_image_stop_signal(signal).await?;
+                }
                 if runtime.rootless {
                     runtime.owned_prepare_rootless(&id, &context).await?;
                 }
@@ -684,8 +688,9 @@ impl RuncGrill {
                     .owned_cleanup_after(&id, &context, Some(launcher))
                     .await;
             }
-            // The app's own stop signal (#1121), from its original intent.
-            let signal = context.intent().await?.spec.stop_signal().name();
+            // The app's own stop signal (#1121), else its image's (#1309),
+            // as the intent recorded them.
+            let signal = context.intent().await?.stop_signal().name();
             let output = runtime
                 .owned_runc_command(&context, &["kill", &id.0, signal])
                 .await?;

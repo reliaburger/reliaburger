@@ -1,5 +1,9 @@
 # Deployments & Rollouts
 
+**Status:** Partly shipped (see the implementation status note below).
+**Reconciled against:** not reconciled (§7.5 checked against 0.3.4, #2515)
+**Sketches:** the library `DeployState` in §4 (see the note below), the cluster-wide defaults in §6, §13.3
+
 Cross-cutting design for Reliaburger's deployment system: rolling deploys with zero downtime, automatic rollback on health check failure, dependency ordering via `run_before`, deploy history and audit trail, blue-green deploys, and built-in autoscaling.
 
 This subsystem is cross-cutting. It doesn't live in a single component; it coordinates across Meat (scheduling), Bun (container lifecycle), Wrapper (connection draining and routing pool updates), Onion (service map backend updates), and Ketchup (deploy event logging). The deploy orchestration loop itself runs on the leader node as part of the Meat scheduler.
@@ -691,7 +695,7 @@ When a new instance fails its health check, the deploy halts immediately. The sy
 - Instances that haven't yet been rolled remain on the old version.
 - The failed instance is stopped (it never entered the routing pool).
 
-The operator can inspect the situation via `relish status`, which clearly shows the partial rollout state (e.g., "web: 1/3 instances on v2, 2/3 on v1, deploy halted"). The operator then decides whether to fix the issue and continue or manually roll back. (The `relish deploy --continue` resume flow and a dedicated `relish rollback` command are **planned — not yet implemented**; rollback today is a fresh deploy of the previous spec version.)
+The operator can inspect the situation via `relish status`, which clearly shows the partial rollout state (e.g., "web: 1/3 instances on v2, 2/3 on v1, deploy halted"). The operator then decides whether to fix the issue and continue or manually roll back. (The `relish deploy --continue` *(planned)* resume flow is **planned, not yet implemented**. `relish rollback <app>` rolls back to the previous version, as a fresh deploy of the previous spec version.)
 
 **Mode 2: Active Revert (default, `auto_rollback = true`)**
 
@@ -753,7 +757,7 @@ web deploys:
   #1  2026-02-01 10:00  (initial deploy)   completed in 45s    (alice@myorg via relish deploy)
 ```
 
-Rollback re-deploys a previous spec version through the same rolling mechanism, creating a new deploy history entry with `initiated_by: Rollback`. A single `relish rollback web --to v1.4.1` command that targets a named version, and one-click rollback in Brioche, are **planned — not yet implemented**.
+Rollback re-deploys a previous spec version through the same rolling mechanism, creating a new deploy history entry with `initiated_by: Rollback`. A single `relish rollback web --to v1.4.1` *(planned)* command that targets a named version, and one-click rollback in Brioche, are **planned — not yet implemented**.
 
 ### 5.4 Dependency Ordering (`run_before`)
 
@@ -886,6 +890,8 @@ pre_stop_timeout = "20s"    # default 30s, 1s to 1h
 
 **Who sends the signal.** Each runtime reads the signal from the spec it holds: `ProcessGrill` signals the process group itself or asks the process owner, which reads its launch spec; runc runs `runc kill <id> <SIGNAL>` from the runtime intent; Apple Container runs `container kill --signal <SIGNAL>`, not `container stop`, which would kill the workload after its own 5 s default and cut every longer `stop_grace` short (#1435). Every runtime's `stop` only signals; Bun waits out the grace and sends the kill. Every graceful stop, including a Bun shutdown, therefore sends the app's signal, and `Grill::stop` keeps its one-argument shape.
 
+**The image's signal (#1309).** An app that sets no `stop_signal` gets its image's `StopSignal` (the Dockerfile's `STOPSIGNAL`), then SIGTERM, as Docker and Kubernetes do. So `StopPolicy::signal` is an `Option`: `None` means the app left it to the image, and `Some(SIGTERM)` means it chose SIGTERM over whatever the image says. Only runc pulls images, and it pulls them after it has published the runtime intent, so the intent's `spec` can't carry the image's signal. `ImageConfig` reads `StopSignal`, `ImageConfig::stop_signal_for` decides whether there's one to record (the app names none, and the image asks for something other than SIGTERM), and `owned_create` records it in the intent as `image_stop_signal` before the container starts. `RuntimeIntent::stop_signal` resolves app, then image, then SIGTERM, and `owned_stop` sends that. Because it's in the intent, an instance adopted after a Bun restart or upgrade still gets its image's signal. The image's value may be a name or a Linux number; one outside `StopSignal::ALL` (systemd's `SIGRTMIN+3`, or `SIGKILL`) is logged at create and the stop sends SIGTERM, rather than refusing an image Docker would run. Apple Container and host workloads don't read it: host workloads have no image, and the Apple adapter is deferred.
+
 **Who runs the sequence.** `bun::agent::stop_runtime_instance` runs the four steps, each with its own bound:
 
 1. `pre_stop` through `Grill::exec`, within `pre_stop_timeout`. A non-zero exit, a refused exec or an overrun is logged and the stop carries on. Dropping the exec future ends the command (the owner closes it; the plain process runtime spawns it with `kill_on_drop`).
@@ -897,7 +903,7 @@ Operator stops and retirements (`app_exit_wait`) read each instance's policy fro
 
 **Validation.** The signal and durations parse into `StopSignal` and `StopDuration`, so an unknown signal, a number, `SIGKILL`, a zero or an over-an-hour duration is a TOML parse error with the field's line. `validate_app` refuses a `pre_stop_timeout` without a `pre_stop`, an empty program, and, on an `exec` or `script` app, a program that isn't an absolute path. Such an app's pre-stop runs on the host, so it joins the app's host binaries for placement (`WorkloadRequirements::host_binaries`) and for the node's `allowed_binaries` check.
 
-**Deadlines.** The placement reconciler's deploy deadline adds `pre_stop_timeout` and `stop_grace` per replica. Its retirement deadline is still sized for the default grace; a longer stop overruns it, is retried on the next pass and joins the pending stop.
+**Deadlines.** The placement reconciler's deploy deadline adds `pre_stop_timeout` and `stop_grace` per replica. Its retirement deadline (`retirement_deadline`) starts from `retire_timeout`, sized for the node's 10 s grace by `bun::agent::stop_completion_bound`, and adds `bun::agent::app_stop_allowance`: the whole `pre_stop_timeout`, the part of `stop_grace` beyond 10 s, and one stop per sidecar (the node's grace and four confirmation timeouts), since sidecars stop one at a time after their app (#1309). It reads the spec from the assignment's `Applied` fingerprint, which is the serialised `AppSpec`. A `Pending` assignment has no spec, so it keeps the base deadline; a long stop there still overruns, is retried and joins the pending stop. That happens only for an assignment whose deploy never finished or whose instances weren't all running when the node restarted. Bun's own shutdown has a separate cap: 20 s for every stop on the node, inside the units' 30 s `TimeoutStopSec`.
 
 **Kubernetes.** `relish import` maps `terminationGracePeriodSeconds`, `lifecycle.stopSignal` and an exec `lifecycle.preStop` to the three fields and warns about the difference in how the bound works; `relish export` maps them back. `pre_stop_timeout` has no Kubernetes field.
 
@@ -995,8 +1001,14 @@ evaluates one.
   kept, else the stored one with its image read back as its tag) through
   `judge_app`, as the owner's token (with its role) for apps a controller
   owns (#1125), as `gitops` for apps GitOps owns and as the system caller
-  `audit` otherwise, including an owned app whose token is gone, and every job definition (schedule restored, image read
-  back) through `judge_job`. It changes nothing. `relish policy audit` prints
+  `audit` otherwise, including an owned app whose token is gone, and every job definition through `judge_job`, as
+  `JobDefinition::declared_spec`: schedule and run policy restored, and the
+  image the job declared. Admission keeps that as
+  `JobDefinition::declared_image` when binding or pinning changed the image
+  (#1322); `RegisterJobs` and `DeployBegin` carry it as `declared_images`
+  (job name to image), and a deployment keeps it in its record until its
+  jobs commit. Binding is the only change admission makes to a job, so the
+  image is the whole difference between the declared and stored spec. It changes nothing. `relish policy audit` prints
   it, and `relish wtf` reads it into a `policies` evidence row
   (`policy-would-deny`, `policy-audit`, `policy-broken`).
 - **Cost and coverage (#1126, #1311).** `benches/policy.rs` (in `make bench`)
@@ -1351,11 +1363,12 @@ In a cluster either outcome marks the app `RolloutFailed` (Section 5.2), so the 
 
 **Behaviour:** `relish scale` refuses an autoscaled app (5.13): the autoscaler owns its count between `min` and `max`, so a manual count would only be undone. A git push or an apply that changes the `replicas` field resets the autoscaler's runtime override. The autoscaler respects the new base count and re-evaluates from there. However, if the autoscaler's evaluation window still shows low utilisation, it may scale back down to 3 on the next evaluation cycle.
 
-**Mitigation:** To temporarily override the autoscaler, operators can:
+**Mitigation:** To override the autoscaler, operators change the app's file and apply it (or push it, under GitOps):
 
-- Set `min` to the desired floor: `relish config set app.web.autoscale.min 5`
-- Disable autoscaling temporarily: `relish config set app.web.autoscale.enabled false`
-- Both are runtime overrides stored in Raft and don't modify the git config.
+- Raise `min` in `[app.web.autoscale]` to the floor you want.
+- Remove the `[app.web.autoscale]` table to stop autoscaling: the app returns to its `replicas` count.
+
+Nothing overrides the autoscaler at runtime without a change to the file.
 
 ### 7.6 Image Pull Failure
 
@@ -1392,8 +1405,8 @@ A user with this permission can deploy and scale the `web` and `api` apps but ca
 | `relish deploy` | `deploy` | Must include the target app |
 | `relish rollback` | `deploy` | Must include the target app (rollback is a deploy) |
 | `relish scale` | `scale` | Must include the target app |
-| `relish deploy --continue` (resume halted deploy) | `deploy` | Must include the target app |
-| `relish deploy --cancel` | `deploy` | Must include the target app |
+| `relish deploy --continue` *(planned)* (resume halted deploy) | `deploy` | Must include the target app |
+| `relish deploy --cancel` *(planned)* | `deploy` | Must include the target app |
 | Autoscaler scale events | (system-initiated) | No user permission required; logged as actor `Autoscaler` |
 | GitOps-triggered deploys | (system-initiated) | Lettuce acts with system privileges; logged with commit SHA |
 
@@ -1636,7 +1649,7 @@ Should the deploy system support manual approval gates (e.g., "deploy to staging
 **Implementation considerations:**
 
 - This is a pipeline concern rather than a single-cluster concern. Reliaburger manages one cluster; multi-stage pipelines (staging -> production) span multiple clusters.
-- For single-cluster gates (e.g., "pause after canary phase for approval"), a `Paused` state could be added to the deploy state machine with a `relish deploy --approve` command to resume.
+- For single-cluster gates (e.g., "pause after canary phase for approval"), a `Paused` state could be added to the deploy state machine with a `relish deploy --approve` *(planned)* command to resume.
 - Lettuce (GitOps) already provides a natural approval gate: the git merge/PR process. The deploy only happens when the change is merged.
 
 **Current stance:** Not in v1. Git-based approval via Lettuce covers the majority of use cases. Explicit in-deploy approval gates may be added in v2 alongside canary support, where pausing after the canary phase for human review would be the primary use case.

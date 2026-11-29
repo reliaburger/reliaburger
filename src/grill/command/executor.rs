@@ -387,6 +387,25 @@ impl ClaimedCommandExecutor {
         .map_err(io::Error::other)?
     }
 
+    /// Record the image's stop signal (#1309) without cancellation
+    /// releasing the generation claim.
+    pub async fn record_image_stop_signal(
+        &self,
+        signal: crate::grill::stop::StopSignal,
+    ) -> io::Result<()> {
+        if self.cleanup {
+            return Err(io::Error::other("cleanup cannot record a stop signal"));
+        }
+        let mut guard = self.commands.clone().lock_owned().await;
+        tokio::spawn(async move {
+            let current = guard.take().ok_or_else(unavailable)?;
+            *guard = Some(current.record_image_stop_signal(signal).await?);
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     /// Keep the claim through a durable, generation-matched release receipt.
     pub async fn release_network(
         &self,

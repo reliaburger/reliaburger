@@ -330,7 +330,7 @@ async fn current_registry_capability(
     };
     let authoritative;
     let local;
-    let catalog = if let Some(council) = council {
+    let catalog: &reliaburger::pickle::types::ManifestCatalog = if let Some(council) = council {
         authoritative = council.manifest_catalog().await;
         &authoritative
     } else {
@@ -460,7 +460,7 @@ fn enforce_mtls_mode(
     }
     anyhow::bail!(
         "[security] require_mtls is set but this node has no identity yet at {dir}: \
-         run `relish join --token <token> --node-id {} <member-api-url>` to enrol, then restart bun",
+         run `relish join --token <token> --node-id {} --ca-fingerprint <root-ca-fingerprint> <member-api-url>` to enrol, then restart bun",
         params.node_name
     );
 }
@@ -567,9 +567,9 @@ async fn refresh_leader_security_view(
         return;
     }
     let metrics = council.metrics();
-    let leader = reliaburger::cluster::directory::leader_api_address(Some(&metrics), directory);
+    let leader = reliaburger::cluster::directory::leader_api_target(Some(&metrics), directory);
     let result = match leader {
-        Some(leader) => client.fetch(leader).await,
+        Some((leader, address)) => client.fetch(council, &leader.0, address).await,
         None => Err("no council leader is known yet".to_string()),
     };
     match result {
@@ -838,11 +838,29 @@ async fn run_testapp(
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // A flag the new release renamed or removed stops it right here,
+            // so a fresh self-upgrade counts this boot first (#2415). Help
+            // and version output are not boots.
+            if error.use_stderr() {
+                count_upgrade_boot(&std::env::args().collect::<Vec<_>>());
+            }
+            error.exit()
+        }
+    };
     if cli.compatibility {
+        // The version too, so an upgrade can check a binary is the release
+        // it's labelled as (#2403).
+        let version = std::env::current_exe()
+            .map(|exe| reliaburger::upgrade::resolve_running_version(&exe))
+            .unwrap_or_else(|_| reliaburger::upgrade::version::compiled_version());
         println!(
             "{}",
-            serde_json::to_string(&reliaburger::compatibility::CURRENT)?
+            serde_json::to_string(&reliaburger::upgrade::CompatibilityAnswer::this_binary(
+                version
+            ))?
         );
         return Ok(());
     }
@@ -1014,12 +1032,60 @@ async fn prepare_storage_directory(
     }
 }
 
-async fn storage_directory(configured: &std::path::Path, label: &str) -> anyhow::Result<PathBuf> {
-    let fallback = dirs::data_local_dir()
+/// Where Bun keeps its storage when it can't create the directories
+/// `node.toml` names: the user's local data directory, `reliaburger`.
+fn storage_fallback_root() -> PathBuf {
+    dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp/reliaburger"))
         .join("reliaburger")
-        .join(label);
+}
+
+async fn storage_directory(configured: &std::path::Path, label: &str) -> anyhow::Result<PathBuf> {
+    let fallback = storage_fallback_root().join(label);
     prepare_storage_directory(configured, &fallback, label).await
+}
+
+/// Count this boot against an in-flight self-upgrade, and exec the previous
+/// version if the new one has used up its attempts (#2415).
+///
+/// Runs before the config is read, so it needs nothing but the executable
+/// and the command line. A failure here is reported and left to startup
+/// recovery: never stop a boot over upgrade bookkeeping.
+fn count_upgrade_boot(original_argv: &[String]) -> reliaburger::upgrade::manager::EarlyBoot {
+    use reliaburger::upgrade::manager::{self, EarlyBoot};
+    let Ok(exe_path) = std::env::current_exe() else {
+        return EarlyBoot::Uncounted;
+    };
+    let running_version = reliaburger::upgrade::resolve_running_version(&exe_path);
+    // BLOCKING-OK: startup, before the agent loop or any workload runs
+    match manager::count_upgrade_boot(&exe_path, &running_version) {
+        Ok(EarlyBoot::ExecPrevious { symlink }) => {
+            // Only returns on error; on success the process is replaced.
+            let error = manager::exec_symlink(&symlink, original_argv);
+            eprintln!("bun: warning: cannot exec the previous version: {error}");
+            EarlyBoot::Uncounted
+        }
+        Ok(early) => early,
+        Err(error) => {
+            eprintln!("bun: warning: cannot count this boot of an upgrade: {error}");
+            EarlyBoot::Uncounted
+        }
+    }
+}
+
+/// Is there a `{exe}{suffix}` file next to the resolved executable? The
+/// self-upgrade tests poison a version this way.
+fn debug_sidecar_exists(exe_path: &std::path::Path, suffix: &str) -> bool {
+    // BLOCKING-OK: startup, before the agent loop or any workload runs
+    let Ok(resolved) = std::fs::canonicalize(exe_path) else {
+        return false;
+    };
+    let mut name = resolved
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(suffix);
+    resolved.with_file_name(name).exists()
 }
 
 async fn run_agent(cli: Cli) -> anyhow::Result<()> {
@@ -1062,6 +1128,19 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             reliaburger::upgrade::version::build_commit()
         )
     );
+    // Count a fresh self-upgrade's boot before anything here can fail: a
+    // release that can't read this node's config must still revert by
+    // itself (#2415).
+    let original_argv: Vec<String> = std::env::args().collect();
+    let early_boot = count_upgrade_boot(&original_argv);
+
+    // Debug-only test hook: a `{exe}.fail-early` sidecar makes this process
+    // exit before it reads its config, as a release that rejects it would.
+    // Release builds never contain this branch.
+    if cfg!(debug_assertions) && debug_sidecar_exists(&exe_path, ".fail-early") {
+        eprintln!("bun: fail-early sidecar present; exiting (test hook)");
+        std::process::exit(101);
+    }
 
     // A rootless runc cluster is a contradiction between the command line
     // and the host, so refuse it before loading config or touching storage.
@@ -1155,9 +1234,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     let data_base = if std::fs::create_dir_all(&config.storage.data).is_ok() {
         config.storage.data.clone()
     } else {
-        let fallback = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("/tmp/reliaburger"))
-            .join("reliaburger");
+        let fallback = storage_fallback_root();
         // BLOCKING-OK: startup, before the agent loop or any workload runs
         std::fs::create_dir_all(&fallback)
             .map_err(|e| anyhow::anyhow!("failed to create data directory: {e}"))?;
@@ -1188,6 +1265,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         )
         .await
         .context("cannot account physical image storage")?;
+    blob_store
+        .configure_file_limit(config.images.max_files)
+        .context("cannot set images.max_files")?;
 
     // Instance records + process log files ({data}/instances). Started
     // workloads are recorded here so a future bun process (crash restart or
@@ -1200,7 +1280,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Self-upgrade: build the manager and run startup recovery BEFORE any
     // subsystem starts. A crash-looping new version reverts here; a freshly
     // swapped-in version gets a verification marker to prove itself against.
-    let original_argv: Vec<String> = std::env::args().collect();
     let upgrade_manager = match reliaburger::upgrade::manager::UpgradeManager::new(
         &config.upgrades,
         &data_base,
@@ -1217,7 +1296,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     let mut upgrade_verify = None;
     if let Some(manager) = &upgrade_manager {
         use reliaburger::upgrade::manager::StartupAction;
-        match manager.startup_action() {
+        match manager.startup_action(&early_boot) {
             Ok(StartupAction::Continue { verify }) => upgrade_verify = verify,
             Ok(StartupAction::ExecPrevious) => {
                 // Only returns on error; on success the process is replaced.
@@ -1238,18 +1317,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // runs AFTER startup recovery so each failed boot burns an attempt and
     // the crash-loop revert machinery gets exercised for real. Release
     // builds never contain this branch.
-    // BLOCKING-OK: startup, before the agent loop or any workload runs
-    if cfg!(debug_assertions)
-        && let Ok(resolved) = std::fs::canonicalize(&exe_path)
-        && {
-            let mut name = resolved
-                .file_name()
-                .map(|n| n.to_os_string())
-                .unwrap_or_default();
-            name.push(".fail-boot");
-            resolved.with_file_name(name).exists()
-        }
-    {
+    if cfg!(debug_assertions) && debug_sidecar_exists(&exe_path, ".fail-boot") {
         eprintln!("bun: fail-boot sidecar present; exiting (test hook)");
         std::process::exit(101);
     }
@@ -1262,7 +1330,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         &config.images.mirrors,
         config.runtime.stop_confirmation_timeout(),
     )
-    .await?;
+    .await?
+    .with_mount_view(host_mount_view(
+        &config,
+        cli.config.as_deref(),
+        &[data_base.clone(), pickle_dir.clone()],
+    )?);
+    // Housekeeping before recovery: a failure leaves files, never a workload.
+    if let Err(error) = runtime.remove_owner_leftovers().await {
+        eprintln!("bun: cannot tidy process owner leftovers: {error}");
+    }
     #[cfg(target_os = "linux")]
     let (durable_discovery, durable_kernel) = match &runtime {
         AnyGrill::Runc(runtime) if runtime.is_rootless() => {
@@ -1317,6 +1394,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Under ProcessGrill an app's `image` is a placeholder nobody pulls, so
     // there's nothing to bind to a digest at apply (F03 U1, decision 5).
     let runtime_pulls_images = !matches!(runtime, AnyGrill::Process(_));
+    let isolates_host_mounts = {
+        use reliaburger::grill::Grill;
+        runtime.isolates_host_mounts()
+    };
     let runtime_version = runtime_version(runtime_kind).await;
     let host_kernel = host_kernel().await;
     // Image-store handle for installing the cluster P2P image source
@@ -1420,6 +1501,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Gossip membership for the pickle replication loop (cluster only).
     let mut replication_membership = None;
     let mut registry_directory = None;
+    let mut expected_council = None;
     // Address peers use for this node, captured before ClusterParams moves.
     let mut registry_cluster_advertise = None;
     // Peer API addresses for cross-node fan-out and apply forwarding.
@@ -1507,6 +1589,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         // replication loop derives its peer list from gossip.
         replication_membership = Some(handle.membership_rx.clone());
         registry_directory = Some(cluster_runtime.directory_rx.clone());
+        expected_council = Some(cluster_runtime.expected_council.clone());
         api_gossip_stats = Some(cluster_runtime.gossip_stats.clone());
         api_backup_monitor = Some(reliaburger::council::backup::BackupMonitor(
             cluster_runtime.backup_rx.clone(),
@@ -1631,9 +1714,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         api_port,
         config.security.bootstrap_peers.clone(),
         config.security.operator_cidrs.clone(),
-        // Bun's own listeners keep their usual policy inside the host-port
-        // range.
-        config.service_ports(),
     );
     agent.set_smoker_config(config.smoker.to_smoker_config());
     agent.set_node_leaf_lifetime(config.security.node_leaf_lifetime());
@@ -2052,12 +2132,18 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     if let Some(council) = &api_council {
         // A node with no Raft seat reads the leader's view of the security
         // state instead of its own empty replica (#1477).
-        let view_client = match (&api_identity, &crl_refresh, service_token.as_deref()) {
-            (Some(identity), Some(crl), Some(token)) => {
+        let view_client = match (
+            &api_identity,
+            &crl_refresh,
+            service_token.as_deref(),
+            &expected_council,
+        ) {
+            (Some(identity), Some(crl), Some(token), Some(expected)) => {
                 match reliaburger::sesame::security_view::SecurityViewClient::new(
                     identity,
                     crl.clone(),
                     token,
+                    expected.clone(),
                 ) {
                     Ok(client) => Some(Arc::new(client)),
                     Err(error) => {
@@ -2441,11 +2527,15 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         ));
     }
 
-    let agent_handle = reliaburger::bun::readiness::spawn_owned(
+    // The loop is what supervises every workload: if it ends, Bun exits and
+    // the service manager starts one that adopts them (#2379).
+    let owner_failure = reliaburger::bun::readiness::OwnerFailure::default();
+    let agent_handle = reliaburger::bun::readiness::spawn_fatal_owned(
         "agent",
         true,
         readiness.clone(),
         shutdown.clone(),
+        Arc::clone(&owner_failure),
         move |ready| async move {
             agent.run_with_readiness(ready).await;
         },
@@ -2727,13 +2817,15 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             loop {
                 tokio::select! {
                     _ = rollup_flush_shutdown.cancelled() => {
-                        if let Err(e) = rollup_store.write().await.flush().await {
+                        if let Err(e) = reliaburger::mayo::rollup_store::flush_off_lock(&rollup_store).await {
                             eprintln!("bun: final rollup flush error: {e}");
                         }
                         break;
                     }
                     _ = tick.tick() => {
-                        if let Err(e) = rollup_store.write().await.flush().await {
+                        // The write runs outside the store lock, so the
+                        // aggregator's ingest and queries go on (#2443).
+                        if let Err(e) = reliaburger::mayo::rollup_store::flush_off_lock(&rollup_store).await {
                             eprintln!("bun: rollup flush error: {e}");
                         }
                     }
@@ -3029,8 +3121,17 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
 
     // Create the alert evaluator (shared between the API and the
     // evaluation loop so /v1/alerts always reflects current state).
+    // Firing alerts survive a restart, so a condition that clears while
+    // Bun is down still gets its resolve sent (#2478).
+    let alerts_state_path = data_base.join("alerts-firing.json");
     let alerts: Option<Arc<RwLock<AlertEvaluator>>> = if config.metrics.alerts_enabled {
-        Some(Arc::new(RwLock::new(AlertEvaluator::with_defaults())))
+        let mut evaluator = AlertEvaluator::with_defaults();
+        // BLOCKING-OK: startup, before the evaluation loop runs; one small file
+        let restored = evaluator.restore_firing(&alerts_state_path);
+        if restored > 0 {
+            println!("bun: {restored} firing alert(s) restored");
+        }
+        Some(Arc::new(RwLock::new(evaluator)))
     } else {
         None
     };
@@ -3238,7 +3339,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             .is_some(),
         // Host execution is deny-by-default: an empty allowlist refuses
         // every process workload.
-        process_workloads: host_workloads_enabled(runtime_kind, &config.process_workloads),
+        process_workloads: host_workloads_enabled(
+            runtime_kind,
+            &config.process_workloads,
+            isolates_host_mounts,
+        ),
         // CPU/memory/disk faults need writable cgroup v2 control files.
         cgroup_faults: {
             #[cfg(target_os = "linux")]
@@ -3257,6 +3362,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             storage_paths: diagnostic_storage_paths,
             node_certificate: None,
             export_holds: export_holds.clone(),
+            image_store: cluster_image_store
+                .as_ref()
+                .map(reliaburger::grill::ImageStore::status)
+                .unwrap_or_default(),
         },
         test_policy: config.testing.clone(),
         token_lifetime: config.security.token_lifetime(),
@@ -3272,6 +3381,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             .security_state()
             .await
             .oidc_signing_config
+            .clone()
             .map(|oidc| {
                 reliaburger::sesame::auth::WorkloadJwtVerifier::new(oidc, &config.cluster.name)
             }),
@@ -3575,6 +3685,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         let eval_alerts = Arc::clone(alert_evaluator);
         let eval_shutdown = shutdown.clone();
         let eval_interval = config.alerts.evaluation_interval_secs;
+        let eval_state_path = alerts_state_path.clone();
         let cluster_name = config.cluster.name.clone();
 
         let webhook_client = reliaburger::http_client::builder()
@@ -3607,15 +3718,28 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                             .as_secs();
                         let latest = gather_latest_values(&eval_mayo, now_secs).await;
 
-                        let transitions = {
+                        let (transitions, firing) = {
                             let mut eval = eval_alerts.write().await;
-                            eval.evaluate(&latest)
+                            let transitions = eval.evaluate(&latest);
+                            let firing = (!transitions.is_empty()).then(|| eval.firing_records());
+                            (transitions, firing)
                         };
+                        // Saved whenever the firing set changed, before the
+                        // next evaluation, so saves can't land out of order.
+                        if let Some(firing) = firing {
+                            let path = eval_state_path.clone();
+                            let saved = tokio::task::spawn_blocking(move || firing.save(&path)).await;
+                            if let Ok(Err(error)) = saved {
+                                eprintln!("bun: saving firing alerts to {}: {error}", eval_state_path.display());
+                            }
+                        }
 
-                        for t in transitions {
+                        // One task per evaluation, not per transition; the
+                        // dispatcher bounds how many posts run at once (#2387).
+                        if !transitions.is_empty() {
                             let d = dispatcher.clone();
                             tokio::spawn(async move {
-                                d.dispatch(&t).await;
+                                d.dispatch_all(transitions).await;
                             });
                         }
                     }
@@ -3706,7 +3830,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             )),
             pull_through: config.images.pull_through,
             cache_recheck_secs: config.images.cache_recheck_secs,
-            fill_lock: tokio::sync::Mutex::new(()),
+            fill_locks: Default::default(),
         });
         if let Some(source) = &signature_source {
             source.use_cache(cluster_source.clone());
@@ -3903,10 +4027,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         let gc_retain =
             std::time::Duration::from_secs(u64::from(config.images.gc_retain_days) * 86_400);
         let gc_shutdown = shutdown.clone();
+        let gc_keep_tags = config.images.tag_retention();
         let gc_config = GcConfig {
             retain_days: config.images.gc_retain_days,
             node_id: node_raft_id,
             orphan_grace: std::time::Duration::from_secs(3600),
+            pinned_digests: Default::default(),
         };
         let gc_interval = std::time::Duration::from_secs(
             u64::from(config.images.gc_interval_hours.max(1)) * 3600,
@@ -3944,7 +4070,27 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     }
                 };
 
-                // Expiry first (#697): untagged manifests older than
+                // Tag retention first (#2539): tags beyond each
+                // repository's newest `keep_tags` lose their tag, so the
+                // expiry below picks their images up `gc_retain_days` later.
+                if let Some(keep) = gc_keep_tags {
+                    match gc_registry
+                        .prune_tags(
+                            reliaburger::pickle::types::unix_millis(std::time::SystemTime::now()),
+                            keep,
+                            &active,
+                        )
+                        .await
+                    {
+                        Ok(pruned) if !pruned.is_empty() => {
+                            println!("bun: untagged {} old tag(s)", pruned.len());
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!("bun: tag retention will retry: {error}"),
+                    }
+                }
+
+                // Expiry next (#697): untagged manifests older than
                 // `gc_retain_days` leave the catalogue (through Raft on the
                 // leader, locally standalone), so this sweep can reclaim
                 // their layers. Images running here count as pinned.
@@ -3975,11 +4121,25 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 // arbiter refuse anything still referenced.
                 let catalog_snapshot = match (&gc_council, gc_registry.forwarder.is_some()) {
                     (Some(council), _) => council.manifest_catalog().await,
-                    (None, true) => reliaburger::pickle::types::ManifestCatalog::default(),
-                    (None, false) => gc_catalog.read().await.clone(),
+                    (None, true) => Arc::default(),
+                    (None, false) => Arc::new(gc_catalog.read().await.clone()),
                 };
                 let store = Arc::clone(&gc_store);
-                let gc_cfg = gc_config.clone();
+                let mut gc_cfg = gc_config.clone();
+                // An active upgrade's binaries are untracked blobs nodes still
+                // need (#2419). The arbiter keeps them as well; this only
+                // saves nominating them.
+                if let Some(council) = &gc_council {
+                    gc_cfg.pinned_digests = council
+                        .read_desired(|state| {
+                            state
+                                .active_upgrade
+                                .as_ref()
+                                .map(reliaburger::upgrade::types::ClusterUpgradeState::binary_digests)
+                                .unwrap_or_default()
+                        })
+                        .await;
+                }
                 let nominated = tokio::task::spawn_blocking(move || {
                     gc_candidates(&store, &catalog_snapshot, &active, &gc_cfg)
                 })
@@ -4131,6 +4291,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     if let Some(reason) = raft_failure.get() {
         anyhow::bail!("council Raft core stopped: {reason}");
     }
+    if let Some(reason) = owner_failure.get() {
+        anyhow::bail!("{reason}");
+    }
 
     Ok(())
 }
@@ -4259,15 +4422,58 @@ fn create_runc_runtime(
     )?)
 }
 
-// Host workloads are refused under mount isolation until #714 implements it,
-// so a node with it on doesn't advertise them.
+/// The mount view host workloads start in, when `[process_workloads]
+/// mount_isolation` is on and this Bun can build it (#714): Linux, as root.
+/// Elsewhere `None`, and the supervisor and the task executor refuse host
+/// workloads under isolation instead.
+///
+/// `/run/reliaburger` is created here when it's missing: a hidden path
+/// that doesn't exist when a workload starts can't be masked, and Bun
+/// creates its sockets there later.
+///
+/// `resolved` is the storage Bun settled on, which differs from
+/// `node.toml`'s when it fell back; see [`hidden_storage`].
+fn host_mount_view(
+    config: &reliaburger::config::NodeConfig,
+    config_file: Option<&std::path::Path>,
+    resolved: &[PathBuf],
+) -> anyhow::Result<Option<reliaburger::grill::mount_view::MountView>> {
+    use reliaburger::grill::mount_view::{self, MountView};
+    if !config.process_workloads.mount_isolation || !mount_view::mount_isolation_available() {
+        return Ok(None);
+    }
+    // BLOCKING-OK: startup, before the agent loop or any workload runs
+    std::fs::create_dir_all(mount_view::RUN_DIRECTORY)
+        .with_context(|| format!("cannot create {}", mount_view::RUN_DIRECTORY))?;
+    Ok(Some(
+        MountView::for_node(config, config_file)
+            .with_hidden_directories(&hidden_storage(config, resolved)),
+    ))
+}
+
+/// Storage the view hides beyond what `node.toml` names: the directories
+/// Bun actually resolved (data and images, which may have fallen back), the
+/// identity directory as Bun computes it, and the fallback root itself,
+/// where the logs and metrics stores land if they fall back later.
+fn hidden_storage(config: &reliaburger::config::NodeConfig, resolved: &[PathBuf]) -> Vec<PathBuf> {
+    let mut hidden = resolved.to_vec();
+    hidden.push(node_identity_dir(config));
+    hidden.push(storage_fallback_root());
+    hidden
+}
+
+/// Whether this node advertises host workloads: a runtime that runs host
+/// processes, a non-empty allowlist, and, under `mount_isolation`, a runtime
+/// that builds the mount view (#714). A node that would refuse them doesn't
+/// advertise them, so `relish test` skips their cases (#777).
 fn host_workloads_enabled(
     runtime: &str,
     policy: &reliaburger::config::process_workloads::ProcessWorkloadsConfig,
+    isolates_host_mounts: bool,
 ) -> bool {
     matches!(runtime, "process" | "runc+process")
         && !policy.allowed_binaries.is_empty()
-        && !policy.mount_isolation
+        && (!policy.mount_isolation || isolates_host_mounts)
 }
 
 async fn runtime_version(runtime: &str) -> Option<String> {
@@ -4646,8 +4852,8 @@ mod tests {
                 mount_isolation: false,
             };
             let name = if host { "runc+process" } else { "runc" };
-            assert_eq!(host_workloads_enabled(name, &policy), host);
-            assert!(!host_workloads_enabled(name, &Default::default()));
+            assert_eq!(host_workloads_enabled(name, &policy, false), host);
+            assert!(!host_workloads_enabled(name, &Default::default(), true));
         }
     }
 
@@ -4741,17 +4947,49 @@ mod tests {
     }
 
     #[test]
-    fn host_workloads_are_not_advertised_under_mount_isolation() {
-        // Host apps and jobs are refused under mount isolation (#714), so
-        // `relish test` must skip their cases instead of waiting on them (#777).
+    fn host_workloads_are_advertised_under_available_mount_isolation() {
+        // A node that builds the mount view runs host apps and jobs under
+        // isolation (#714); one that can't refuses them, so `relish test`
+        // must skip their cases instead of waiting on them (#777).
         let mut policy = reliaburger::config::process_workloads::ProcessWorkloadsConfig {
             allowed_binaries: vec!["/bin/true".into()],
             mount_isolation: false,
         };
-        assert!(host_workloads_enabled("process", &policy));
+        assert!(host_workloads_enabled("process", &policy, false));
         policy.mount_isolation = true;
-        assert!(!host_workloads_enabled("process", &policy));
-        assert!(!host_workloads_enabled("runc+process", &policy));
+        assert!(host_workloads_enabled("process", &policy, true));
+        assert!(host_workloads_enabled("runc+process", &policy, true));
+        assert!(!host_workloads_enabled("process", &policy, false));
+        assert!(!host_workloads_enabled("runc+process", &policy, false));
+        assert!(!host_workloads_enabled("runc", &policy, true));
+    }
+
+    #[test]
+    fn the_view_hides_the_storage_bun_fell_back_to() {
+        let config = reliaburger::config::NodeConfig::default();
+        let fallback_data = storage_fallback_root();
+        let fallback_images = storage_fallback_root().join("images");
+        let hidden = hidden_storage(&config, &[fallback_data.clone(), fallback_images.clone()]);
+        assert!(hidden.contains(&fallback_data), "{hidden:?}");
+        assert!(hidden.contains(&fallback_images), "{hidden:?}");
+        assert!(hidden.contains(&node_identity_dir(&config)), "{hidden:?}");
+        let view = reliaburger::grill::mount_view::MountView::for_node(&config, None)
+            .with_hidden_directories(&hidden);
+        assert!(view.hides(&fallback_data.join("instances/a/owner.json")));
+        assert!(view.hides(&storage_fallback_root().join("logs/app.log")));
+    }
+
+    #[test]
+    fn no_mount_view_is_built_where_isolation_is_off_or_unavailable() {
+        let mut config = reliaburger::config::NodeConfig::default();
+        config.process_workloads.mount_isolation = false;
+        assert!(host_mount_view(&config, None, &[]).unwrap().is_none());
+        config.process_workloads.mount_isolation = true;
+        let view = host_mount_view(&config, None, &[]).unwrap();
+        assert_eq!(
+            view.is_some(),
+            reliaburger::grill::mount_view::mount_isolation_available()
+        );
     }
 
     #[test]

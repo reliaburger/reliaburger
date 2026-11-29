@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -133,7 +134,16 @@ pub struct ProcessLaunch {
     pub instance_id: super::InstanceId,
     /// Runtime specification retained across Bun death.
     pub spec: super::oci::OciSpec,
+    /// The mount view the gate builds or joins before `exec` (#714). `None`
+    /// when `[process_workloads] mount_isolation` is off: the command sees
+    /// the host as Bun does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_isolation: Option<super::mount_view::MountIsolation>,
 }
+
+/// The owner record format this build writes and reads. 4 added
+/// [`ProcessLaunch::mount_isolation`] (#714).
+pub(crate) const RECORD_SCHEMA: u32 = 4;
 
 /// Short private socket location independent of the node's data path length.
 pub fn socket_path(record: &OwnerRecord) -> PathBuf {
@@ -151,7 +161,7 @@ pub(crate) fn load(directory: &Path) -> io::Result<OwnerRecord> {
         RECORD_LIMIT,
         crate::durable::Access::Regular,
     )?;
-    if record.schema != 3
+    if record.schema != RECORD_SCHEMA
         || record
             .command
             .first()
@@ -353,6 +363,7 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         ));
     }
     become_subreaper()?;
+    let wakeup = Wakeup::install()?;
     exec::install_cancellation_handler()?;
     let socket_path = socket_path(record);
     let parent = socket_path
@@ -378,6 +389,18 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(directory.join(format!("output.{suffix}")))
     };
+    // A workload writes straight into its capture files, which Ketchup
+    // follows and reclaims. An exec helper's command writes into pipes this
+    // owner drains, so its files stay under the exec output limit (#2392).
+    let mut drains = Vec::new();
+    let (stdout, stderr) = if exec::is_helper_directory(directory) {
+        let (stdout, stdout_sink) = exec::OutputDrain::new(log("stdout")?)?;
+        let (stderr, stderr_sink) = exec::OutputDrain::new(log("stderr")?)?;
+        drains = vec![stdout, stderr];
+        (Stdio::from(stdout_sink), Stdio::from(stderr_sink))
+    } else {
+        (Stdio::from(log("stdout")?), Stdio::from(log("stderr")?))
+    };
     // The gate's stdin is one end of a socket pair, not a pipe, so the gate
     // can answer on it: activation goes one way, its report the other.
     let (mut channel, gate_end) = UnixStream::pair()?;
@@ -386,8 +409,8 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         .arg(directory)
         .process_group(0)
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(gate_end)))
-        .stdout(log("stdout")?)
-        .stderr(log("stderr")?)
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()?;
     let mut owned = OwnedChild {
         child,
@@ -406,6 +429,9 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
     let mut exit_code = None;
     let mut executions = Vec::new();
     loop {
+        // Clear the wake-ups before looking, so one that lands while the
+        // loop looks stays pending and ends the next wait at once.
+        wakeup.clear();
         if exec::cancelled() {
             owned.signal(Signal::SIGKILL)?;
         }
@@ -417,11 +443,18 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         if exit_code.is_none() {
             exit_code = observe_exit(owned.child.id())?;
         }
+        for drain in &mut drains {
+            drain.drain();
+        }
         let executions_retired = exec::poll(&mut executions, exit_code.is_some())?;
         if let Some(code) = exit_code
             && executions_retired
             && retire_children(&mut owned)?
         {
+            // Every writer the group held has gone: keep its last words.
+            for drain in &mut drains {
+                drain.drain();
+            }
             record.phase = OwnerPhase::Retiring { exit_code: code };
             persist(directory, record)?;
             drop(listener);
@@ -435,8 +468,116 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
             complete_retirement(directory, record)?;
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // Exec helpers and retirement are written as polling state
+        // machines, so they keep the short tick. An owner with nothing in
+        // flight sleeps until a client connects, a child exits, the command
+        // writes or the owner is cancelled (#2447).
+        let busy = exit_code.is_some() || !executions.is_empty() || exec::cancelled();
+        let mut sources = vec![listener.as_fd(), wakeup.receiver.as_fd()];
+        sources.extend(drains.iter().filter_map(exec::OutputDrain::source));
+        wait_for_any(&sources, if busy { BUSY_TICK } else { IDLE_WAIT })?;
     }
+}
+
+/// How often the owner's loop turns while an exec or a retirement is in
+/// flight.
+const BUSY_TICK: Duration = Duration::from_millis(10);
+
+/// Longest an idle owner sleeps without an event. Every event it waits for
+/// wakes it, so this is a safety net: a missed wake-up delays work, but
+/// never loses it.
+const IDLE_WAIT: Duration = Duration::from_secs(5);
+
+/// Where the owner's signal handlers write to wake its loop: the write end
+/// of [`Wakeup`]'s channel, or -1 before one is installed.
+static WAKE_SENDER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Wake the owner's loop from a signal handler: the self-pipe trick. Only
+/// async-signal-safe calls: an atomic load and `write(2)`, with `errno`
+/// saved around them so the interrupted code sees its own.
+pub(super) extern "C" fn wake(_: nix::libc::c_int) {
+    let saved = nix::errno::Errno::last_raw();
+    let sender = WAKE_SENDER.load(std::sync::atomic::Ordering::Relaxed);
+    if sender >= 0 {
+        // SAFETY: `sender` is the open, non-blocking write end that
+        // `Wakeup` keeps for the owner's whole life, and the buffer is a
+        // one-byte static. A full channel already holds a wake-up, so a
+        // failed write loses nothing.
+        unsafe { nix::libc::write(sender, b"!".as_ptr().cast(), 1) };
+    }
+    nix::errno::Errno::set_raw(saved);
+}
+
+/// The owner's wake-up channel. SIGCHLD, for the workload, an exec helper
+/// or an adopted orphan exiting, and SIGTERM, for cancellation, each write
+/// a byte to it, so a loop sleeping in [`wait_for_any`] wakes at once.
+struct Wakeup {
+    receiver: UnixStream,
+    /// Kept open for the handlers, which write to its descriptor.
+    _sender: UnixStream,
+}
+
+impl Wakeup {
+    /// Open the channel and route SIGCHLD to it.
+    fn install() -> io::Result<Self> {
+        use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
+        use std::os::fd::AsRawFd;
+        let (receiver, sender) = UnixStream::pair()?;
+        receiver.set_nonblocking(true)?;
+        sender.set_nonblocking(true)?;
+        WAKE_SENDER.store(sender.as_raw_fd(), std::sync::atomic::Ordering::Relaxed);
+        // A stopped or continued child changes nothing the loop acts on.
+        let action = SigAction::new(
+            SigHandler::Handler(wake),
+            SaFlags::SA_RESTART | SaFlags::SA_NOCLDSTOP,
+            SigSet::empty(),
+        );
+        // SAFETY: this pre-Tokio helper is single-threaded, and `wake` only
+        // makes async-signal-safe calls.
+        unsafe { sigaction(Signal::SIGCHLD, &action) }.map_err(io::Error::from)?;
+        Ok(Self {
+            receiver,
+            _sender: sender,
+        })
+    }
+
+    /// Read every pending wake-up byte.
+    fn clear(&self) {
+        let mut bytes = [0u8; 64];
+        while matches!((&self.receiver).read(&mut bytes), Ok(read) if read > 0) {}
+    }
+}
+
+/// Sleep until one of `sources` is readable (or hung up), or `timeout`
+/// passes. A signal that interrupts the wait counts as a wake-up.
+fn wait_for_any(sources: &[std::os::fd::BorrowedFd<'_>], timeout: Duration) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut polled: Vec<nix::libc::pollfd> = sources
+        .iter()
+        .map(|source| nix::libc::pollfd {
+            fd: source.as_raw_fd(),
+            events: nix::libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let milliseconds =
+        nix::libc::c_int::try_from(timeout.as_millis()).unwrap_or(nix::libc::c_int::MAX);
+    // SAFETY: `polled` is a live array of `polled.len()` initialised
+    // `pollfd`s, each naming a descriptor its borrow keeps open for the call.
+    let result = unsafe {
+        nix::libc::poll(
+            polled.as_mut_ptr(),
+            polled.len() as nix::libc::nfds_t,
+            milliseconds,
+        )
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Wait for the execution gate to say whether its `exec` worked: silence
@@ -474,10 +615,29 @@ pub(crate) fn process_group_absent(leader: u32) -> io::Result<bool> {
     }
 }
 
+/// Tidy a `Retiring` launch's directory and remove its socket, then
+/// publish `Retired`. The caller holds the owner lock.
 pub(crate) fn complete_retirement(directory: &Path, record: &mut OwnerRecord) -> io::Result<()> {
     let OwnerPhase::Retiring { exit_code } = record.phase else {
         return Err(io::Error::other("process retirement has no absence proof"));
     };
+    // Retiring already proves the launch has stopped for good, and tidying
+    // first means whoever reads Retired finds it tidy. Tidying is
+    // housekeeping, though: the launch retires whether or not it works, and
+    // startup recovery tries again (#2363).
+    if let Err(error) = remove_leftovers(directory) {
+        eprintln!(
+            "process owner: cannot tidy {} on retirement: {error}",
+            directory.display()
+        );
+    }
+    remove_control_socket(record)?;
+    record.phase = OwnerPhase::Retired { exit_code };
+    persist(directory, record)
+}
+
+/// Remove `record`'s private control socket and its directory, if present.
+pub(crate) fn remove_control_socket(record: &OwnerRecord) -> io::Result<()> {
     let socket = socket_path(record);
     let parent = socket
         .parent()
@@ -485,13 +645,85 @@ pub(crate) fn complete_retirement(directory: &Path, record: &mut OwnerRecord) ->
     match validate_socket_directory(parent) {
         Ok(()) => {
             remove_socket(&socket)?;
-            std::fs::remove_dir(parent)?;
+            std::fs::remove_dir(parent)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    record.phase = OwnerPhase::Retired { exit_code };
-    persist(directory, record)
+}
+
+/// Remove what a crash or power loss can leave in a finished launch's
+/// directory: the temporaries of atomic writes that never got their rename,
+/// and `exec-*` helper directories that no helper can still use (#2363).
+///
+/// Call it only while holding `directory`'s owner lock, with its launch
+/// retiring, retired or cancelled: then no owner can write its record or
+/// start another helper. A helper that still holds its own lock, or whose command
+/// still runs, keeps its directory.
+pub(crate) fn remove_leftovers(directory: &Path) -> io::Result<()> {
+    crate::sesame::identity::remove_abandoned_atomic_writes(directory)?;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let helper = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("exec-"));
+        // `file_type` doesn't follow a symlink, so only a real directory
+        // is ever removed.
+        if helper && entry.file_type()?.is_dir() {
+            remove_finished_helper(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove one exec helper's directory if nothing can still use it.
+fn remove_finished_helper(directory: &Path) -> io::Result<()> {
+    if crate::durable::validate_directory(directory).is_err() {
+        return Ok(());
+    }
+    // A live helper owner holds this lock for its whole life. Holding it
+    // also fences one that was spawned but hasn't started: it can't lock a
+    // directory that has gone.
+    let _helper = match lock_owner(directory) {
+        Ok(lock) => lock,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let record = match load(directory) {
+        Ok(record) => Some(record),
+        // Its parent created the directory and crashed before the record:
+        // no helper was ever started for it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        // An unreadable record proves nothing, so it stays for a person.
+        Err(_) => return Ok(()),
+    };
+    if let Some(record) = &record {
+        let finished = match record.phase {
+            OwnerPhase::Prepared
+            | OwnerPhase::Cancelled
+            | OwnerPhase::Retiring { .. }
+            | OwnerPhase::Retired { .. } => true,
+            OwnerPhase::Running { pid } => {
+                from_previous_boot(record)? || process_group_absent(pid)?
+            }
+        };
+        if !finished {
+            return Ok(());
+        }
+        remove_control_socket(record)?;
+    }
+    match std::fs::remove_dir_all(directory) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn validate_socket_directory(directory: &Path) -> io::Result<()> {
@@ -575,7 +807,6 @@ fn raise_oom_score(spec: &super::oci::OciSpec) -> io::Result<()> {
 /// EOF, malformed activation or a mismatched durable child identity refuses
 /// before user code. The gate PID remains the workload PID across `exec`.
 pub fn run_execution_gate(directory: &Path) -> io::Result<()> {
-    use std::os::fd::AsFd;
     // A close-on-exec copy of the owner's channel. A successful `exec`
     // closes it silently; a failure is written on it below (#905).
     let report = io::stdin()
@@ -583,7 +814,10 @@ pub fn run_execution_gate(directory: &Path) -> io::Result<()> {
         .try_clone_to_owned()
         .map(UnixStream::from)
         .ok();
-    let (error, errno) = match activate_execution(directory) {
+    let (error, errno) = match activate_execution(directory).and_then(|record| {
+        close_inherited_descriptors()?;
+        Ok(record)
+    }) {
         Ok(record) => {
             let error = Command::new(&record.command[0])
                 .args(&record.command[1..])
@@ -607,6 +841,41 @@ pub fn run_execution_gate(directory: &Path) -> io::Result<()> {
     Err(error)
 }
 
+/// Mark every descriptor above standard error close-on-exec, so nothing
+/// the gate inherited reaches the workload. `close_range(3, ~0U,
+/// CLOSE_RANGE_CLOEXEC)` (Linux 5.11) rather than closing them: the gate's
+/// report channel must stay open until `exec`, so a failed `exec` can still
+/// say why (#905). Older kernels get the same by walking `/proc/self/fd`.
+fn close_inherited_descriptors() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        const CLOSE_RANGE_CLOEXEC: nix::libc::c_uint = 1 << 2;
+        // SAFETY: close_range takes two descriptor numbers and flags and only
+        // sets the close-on-exec flag on this process's descriptors.
+        let result = unsafe {
+            nix::libc::syscall(
+                nix::libc::SYS_close_range,
+                3 as nix::libc::c_uint,
+                nix::libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let descriptors: Vec<i32> = std::fs::read_dir("/proc/self/fd")?
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|fd| *fd > 2)
+            .collect();
+        for fd in descriptors {
+            // SAFETY: F_SETFD only changes the descriptor's flags; one that
+            // closed meanwhile (the directory walk's own) answers EBADF.
+            unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) };
+        }
+    }
+    Ok(())
+}
+
 /// Wait for activation and check it against the durable record, joining the
 /// workload's cgroup and taking the workload's OOM score. Returns the record
 /// whose command the gate runs.
@@ -626,7 +895,33 @@ fn activate_execution(directory: &Path) -> io::Result<OwnerRecord> {
     }
     enter_workload_cgroup(&record.launch.spec)?;
     raise_oom_score(&record.launch.spec)?;
+    isolate_mounts(&record.launch)?;
     Ok(record)
+}
+
+/// Build or join the launch's mount view, then drop the capabilities that
+/// would undo it (#714). After the cgroup join, so the view's tmpfs pages
+/// are charged to the workload from the first byte. Nothing without a view.
+fn isolate_mounts(launch: &ProcessLaunch) -> io::Result<()> {
+    let Some(isolation) = &launch.mount_isolation else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use super::mount_view::MountIsolation;
+        match isolation {
+            MountIsolation::Build { view } => {
+                super::mount_view::build(view, workload_cgroup(&launch.spec).as_deref())?
+            }
+            MountIsolation::Join { pid } => super::mount_view::join(*pid)?,
+        }
+        super::mount_view::drop_capabilities()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = isolation;
+        Err(io::Error::other(super::mount_view::UNAVAILABLE))
+    }
 }
 
 struct OwnedChild {
@@ -794,6 +1089,10 @@ fn respond(
     child: &OwnedChild,
     executions: &mut Vec<exec::Execution>,
 ) -> io::Result<()> {
+    // macOS hands out accepted sockets non-blocking, like the listener.
+    // The owner now accepts the moment a client connects, often before its
+    // request has arrived, so the read must wait for it, up to its timeout.
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
     socket.set_write_timeout(Some(Duration::from_millis(100)))?;
     let mut bytes = Vec::new();
@@ -1089,7 +1388,7 @@ mod tests {
     pub(super) fn record(boot_id: String) -> OwnerRecord {
         use super::super::oci::{OciLinux, OciProcess, OciRoot, OciSpec, OciUser};
         OwnerRecord {
-            schema: 3,
+            schema: RECORD_SCHEMA,
             boot_id,
             nonce: "0".repeat(32),
             command: vec!["true".into()],
@@ -1101,6 +1400,7 @@ mod tests {
                 spec: OciSpec {
                     managed_volumes: Vec::new(),
                     host_path_sources: Vec::new(),
+                    mount_bind_backs: Vec::new(),
                     reusable_executor: false,
                     host_process: false,
                     initialiser: false,
@@ -1109,6 +1409,7 @@ mod tests {
                         readonly: false,
                     },
                     process: OciProcess {
+                        no_new_privileges: false,
                         rlimits: Vec::new(),
                         args: vec!["true".into()],
                         env: vec![],
@@ -1121,6 +1422,9 @@ mod tests {
                     },
                     mounts: vec![],
                     linux: OciLinux {
+                        seccomp: None,
+                        masked_paths: Vec::new(),
+                        readonly_paths: Vec::new(),
                         namespaces: vec![],
                         resources: None,
                         cgroups_path: None,
@@ -1133,8 +1437,71 @@ mod tests {
                     stop: None,
                     runtime_knobs: None,
                 },
+                mount_isolation: None,
             },
         }
+    }
+
+    #[test]
+    fn owner_record_round_trips_its_mount_view() {
+        use super::super::mount_view::{BindBack, MountIsolation, MountView};
+        let directory = tempfile::tempdir().unwrap();
+        let mut written = record(current_boot_id().unwrap().unwrap());
+        let view = MountView::for_node(&crate::config::NodeConfig::default(), None)
+            .with_bind_backs(&[BindBack {
+                path: "/run/reliaburger/host-executors/abc".into(),
+                writable: true,
+            }]);
+        written.launch.mount_isolation = Some(MountIsolation::Build { view });
+        persist(directory.path(), &written).unwrap();
+        let read = load(directory.path()).unwrap();
+        assert_eq!(read.schema, 4);
+        assert_eq!(read.launch.mount_isolation, written.launch.mount_isolation);
+    }
+
+    #[test]
+    fn an_owner_record_without_a_view_launches_as_before() {
+        let directory = tempfile::tempdir().unwrap();
+        let written = record(current_boot_id().unwrap().unwrap());
+        persist(directory.path(), &written).unwrap();
+        let bytes = std::fs::read_to_string(directory.path().join("owner.json")).unwrap();
+        assert!(!bytes.contains("mount_isolation"), "{bytes}");
+        let read = load(directory.path()).unwrap();
+        assert!(read.launch.mount_isolation.is_none());
+        // No view means the gate leaves mounts and capabilities alone.
+        isolate_mounts(&read.launch).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_gate_leaves_no_inherited_descriptor_open_across_exec() {
+        use std::os::fd::AsRawFd;
+        let inherited = File::open("/dev/null").unwrap();
+        nix::fcntl::fcntl(
+            &inherited,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        )
+        .unwrap();
+        close_inherited_descriptors().unwrap();
+        let flags = nix::fcntl::fcntl(&inherited, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        assert_ne!(
+            flags & nix::libc::FD_CLOEXEC,
+            0,
+            "fd {}",
+            inherited.as_raw_fd()
+        );
+        // Standard input, output and error stay as they are.
+        let stdin = nix::fcntl::fcntl(std::io::stdin(), nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        assert_eq!(stdin & nix::libc::FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn an_owner_record_from_the_previous_schema_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut written = record(current_boot_id().unwrap().unwrap());
+        written.schema = 3;
+        persist(directory.path(), &written).unwrap();
+        assert!(load(directory.path()).is_err());
     }
 
     #[test]
@@ -1378,5 +1745,140 @@ mod tests {
         assert!(!from_previous_boot(&record(current)).unwrap());
         let other = "00000000-0000-4000-8000-000000000000".to_owned();
         assert!(from_previous_boot(&record(other)).unwrap());
+    }
+
+    /// A record with its own generation, so no two tests share a control
+    /// socket path under `/tmp`.
+    fn unique_record(phase: OwnerPhase) -> OwnerRecord {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut nonce = [0u8; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let mut record = record(current_boot_id().unwrap().unwrap());
+        record.nonce = hex::encode(nonce);
+        record.phase = phase;
+        record
+    }
+
+    /// An owner directory holding `record`, as `prepare` publishes one.
+    fn owner_directory(parent: &Path, name: &str, record: &OwnerRecord) -> PathBuf {
+        let directory = parent.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        persist(&directory, record).unwrap();
+        directory
+    }
+
+    /// A process group that has already gone: its leader ran `true` and
+    /// was reaped.
+    fn absent_group() -> u32 {
+        let mut child = Command::new("true").process_group(0).spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    }
+
+    /// What a crash or power loss can leave beside a launch's record:
+    /// helpers that never started, finished, or ran a command that has
+    /// since gone, a helper directory whose record was never written, and
+    /// the temporary of an atomic write that never got its rename.
+    fn leave_crash_leftovers(launch: &Path) {
+        for (name, phase) in [
+            ("exec-prepared", OwnerPhase::Prepared),
+            ("exec-cancelled", OwnerPhase::Cancelled),
+            ("exec-retiring", OwnerPhase::Retiring { exit_code: Some(0) }),
+            ("exec-retired", OwnerPhase::Retired { exit_code: Some(0) }),
+            (
+                "exec-gone",
+                OwnerPhase::Running {
+                    pid: absent_group(),
+                },
+            ),
+        ] {
+            owner_directory(launch, name, &unique_record(phase));
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(launch.join("exec-unwritten"))
+            .unwrap();
+        std::fs::write(launch.join(".reliaburger-abandoned"), b"{\"partial").unwrap();
+    }
+
+    fn entries(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A finished launch keeps its record and loses every leftover that no
+    /// helper can still use.
+    #[test]
+    fn a_finished_launch_loses_the_leftovers_of_a_crash() {
+        let parent = tempfile::tempdir().unwrap();
+        let launch = owner_directory(
+            parent.path(),
+            "launch",
+            &unique_record(OwnerPhase::Retired { exit_code: Some(0) }),
+        );
+        leave_crash_leftovers(&launch);
+
+        remove_leftovers(&launch).unwrap();
+
+        assert_eq!(entries(&launch), ["owner.json"]);
+    }
+
+    /// A helper whose owner still holds its lock, or whose command still
+    /// runs, keeps its directory: its record, output and lock are in use.
+    #[test]
+    fn a_live_exec_helper_keeps_its_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let launch = owner_directory(
+            parent.path(),
+            "launch",
+            &unique_record(OwnerPhase::Retired { exit_code: Some(0) }),
+        );
+        let locked = owner_directory(&launch, "exec-locked", &unique_record(OwnerPhase::Prepared));
+        let _helper_owner = lock_owner(&locked).unwrap();
+        let mut command = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        owner_directory(
+            &launch,
+            "exec-running",
+            &unique_record(OwnerPhase::Running { pid: command.id() }),
+        );
+
+        let result = remove_leftovers(&launch);
+        let _ = command.kill();
+        let _ = command.wait();
+
+        result.unwrap();
+        assert_eq!(
+            entries(&launch),
+            ["exec-locked", "exec-running", "owner.json"]
+        );
+        assert!(locked.join("owner.json").exists());
+    }
+
+    /// Retirement is the moment a launch finishes, so it tidies there too.
+    #[test]
+    fn retirement_removes_the_leftovers_of_a_crash() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut record = unique_record(OwnerPhase::Retiring { exit_code: Some(3) });
+        let launch = owner_directory(parent.path(), "launch", &record);
+        leave_crash_leftovers(&launch);
+
+        complete_retirement(&launch, &mut record).unwrap();
+
+        assert!(matches!(
+            load(&launch).unwrap().phase,
+            OwnerPhase::Retired { exit_code: Some(3) }
+        ));
+        assert_eq!(entries(&launch), ["owner.json"]);
     }
 }
