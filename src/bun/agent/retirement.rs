@@ -583,9 +583,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 _ => return,
             }
         }
-        let removal = crate::firewall::rules::removal_ruleset();
-        // LOOP-INLINE: shutdown's last turn; `apply_ruleset` bounds nft itself
-        match crate::firewall::rules::apply_ruleset(&removal).await {
+        // LOOP-INLINE: shutdown's last turn; the nft apply bounds itself
+        match self.published_ports.remove().await {
             Ok(()) => eprintln!("bun: every workload stopped; perimeter firewall removed"),
             Err(error) => eprintln!("warning: removing the perimeter firewall failed: {error}"),
         }

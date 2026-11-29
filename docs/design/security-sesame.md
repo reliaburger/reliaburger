@@ -664,6 +664,10 @@ pub struct NftablesState {
     /// Operator CIDR ranges allowed to reach the API port (only that port).
     pub operator_cidrs: Vec<IpNet>,
 
+    /// Host ports published to workloads: the `published` set, which only
+    /// cluster members reach. Follows the port allocator (#2537).
+    pub published_ports: BTreeSet<u16>,
+
     /// Per-app egress sets (app name -> resolved destinations).
     pub egress_sets: HashMap<String, Vec<ResolvedEgressEntry>>,
 
@@ -1830,6 +1834,23 @@ unaffected. Token and mTLS authentication on the API are unchanged; this is a
 packet-filter setting only. The list is read at startup; changing it means
 restarting Bun.
 
+The perimeter closes the host ports Bun has published, not the whole
+`[network] port_range` (#2537). The input chain drops `tcp dport @published`,
+an `inet_service` set in each family's `reliaburger_fw` table that follows the
+port allocator (`firewall::published::PublishedPorts`). Ordering is the
+contract: a port joins the set before its workload is created
+(`create_with_secrets` covers it with `add element`), and leaves it only when a
+rebuild of the whole table renders the allocator after the port was released.
+One lock, held across each write and the allocator read inside it, makes the
+writes land in the order they were decided, so a rebuild can never drop a port
+a cover added after its read. A cover waits for the process's first rebuild:
+after a crash, adoption reserves the surviving workloads' ports before the
+loop starts, the first tick's rebuild renders exactly those (plus anything
+allocated since), and nothing new is published until it has landed. A cover
+that can't complete fails the launch rather than publish an unprotected port.
+Ports published to containers are also held on the forward hook after the
+port map's rewrite, which matches `ct status dnat` rather than a port.
+
 ```toml
 # Per-app egress allowlist.
 [app.api.egress]
@@ -2136,10 +2157,11 @@ The nftables ruleset is kept minimal by design:
 | Perimeter rules (forward filter chain, for connections the port map rewrote) | 4 static rules |
 | Cluster nodes set | 1 set, N entries (N = cluster size) |
 | Admin CIDRs set | 1 set, typically < 10 entries |
+| Published host ports set (`published`, per family) | 1 set, one entry per published port |
 | Per-app egress sets | 1 set per app with egress config |
 | Per-app egress set entries | Typically < 50 IPs per app |
 
-nftables handles thousands of set entries efficiently (O(1) lookup via hash sets). The `reliaburger` table is reconciled every 30 seconds and on cluster membership changes.
+nftables handles thousands of set entries efficiently (O(1) lookup via hash sets). The `reliaburger` table is reconciled every 30 seconds and on cluster membership changes; the perimeter's `reliaburger_fw` table on membership changes and whenever the published ports change, with a single `add element` ahead of each launch in between.
 
 ### 9.4 eBPF Firewall Check Cost
 
@@ -2183,7 +2205,7 @@ Decrypted values are held in memory and injected as env vars. There is no per-re
 
 ### 10.3 Firewall Verification
 
-- **nftables perimeter test:** From outside the cluster, attempt to connect to management ports and app ports. Verify that connections are rejected unless originating from cluster nodes, `bootstrap_peers`, or (API port only) `operator_cidrs`. Implemented for `operator_cidrs` as `operator_cidr_reaches_the_api_port_but_not_cluster_ports` in `tests/owned_network.rs`, which applies the real ruleset in a throwaway network namespace.
+- **nftables perimeter test:** From outside the cluster, attempt to connect to management ports and app ports. Verify that connections are rejected unless originating from cluster nodes, `bootstrap_peers`, or (API port only) `operator_cidrs`. Implemented for `operator_cidrs` as `operator_cidr_reaches_the_api_port_but_not_cluster_ports` in `tests/owned_network.rs`, which applies the real ruleset in a throwaway network namespace, and for published host ports as `an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones` there too, which also rebuilds the set as a restarted Bun would.
 - **eBPF firewall test:** Deploy two apps in different namespaces with `allow_from` restrictions (`allow_from` only opens cross-namespace paths; apps in one namespace always reach each other). Verify that unauthorized apps receive `EPERM`. Verify that authorised apps connect successfully. Verify that apps in different namespaces cannot communicate without explicit cross-namespace rules.
 - **Egress allowlist test:** Deploy an app with an `egress` block. Verify that TCP and UDP connections to allowed IPv4/IPv6 destinations succeed and connections to disallowed destinations are dropped. Verify DNS resolution refresh by changing the DNS record and confirming the eBPF maps update.
 - **`relish firewall test` integration** *(planned: the command doesn't exist; `relish path` answers the question today)*: Verify that the `--from` / `--to` diagnostic command accurately reports whether a connection would be permitted.

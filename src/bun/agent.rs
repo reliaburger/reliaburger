@@ -895,8 +895,12 @@ pub struct BunAgent<G: Grill> {
     retired_discovery_services: std::collections::HashSet<crate::onion::service_id::ServiceId>,
     /// Perimeter firewall config. Disabled in rootless mode.
     perimeter_config: crate::firewall::rules::PerimeterConfig,
-    /// Last applied cluster-node set and join windows for firewall
-    /// reconciliation. `None` until the first apply, so a standalone node
+    /// The perimeter's `published` set, following the port allocator. Every
+    /// launch covers its host port here before the runtime creates it
+    /// (#2537).
+    published_ports: crate::firewall::published::PublishedPorts,
+    /// Last applied cluster-node set, join windows and published ports for
+    /// firewall reconciliation. `None` until the first apply, so a standalone node
     /// (empty set) still gets the firewall; comparing the set (not a count)
     /// catches node swaps (M18).
     last_firewall_inputs: Option<crate::firewall::rules::PerimeterInputs>,
@@ -1135,6 +1139,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // Deploy tasks drive their authoritative steps back through this
         // channel; the loop drains it in `run` (DEP4/codex-M3).
         let (deploy_ops_tx, deploy_ops_rx) = mpsc::channel(256);
+        let published_ports = crate::firewall::published::PublishedPorts::new(
+            port_allocator.clone(),
+            crate::firewall::published::Nft::default(),
+        );
         Self {
             supervisor: WorkloadSupervisor::new(grill, port_allocator),
             command_rx,
@@ -1226,6 +1234,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 enabled: false,
                 ..Default::default()
             },
+            published_ports,
             last_firewall_inputs: None,
             join_windows: Default::default(),
             deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
@@ -1294,10 +1303,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         trust_domain: String,
     ) -> Self {
         let (deploy_ops_tx, deploy_ops_rx) = mpsc::channel(256);
-        // Capture the allocator's port range before it moves into the
-        // supervisor, so the perimeter firewall drops exactly the host ports
-        // Bun actually hands out (not a hardcoded 30000-31000 guess).
-        let host_port_range = port_allocator.range();
+        // The perimeter's set follows the allocator, so it closes exactly
+        // the host ports Bun hands out.
+        let published_ports = crate::firewall::published::PublishedPorts::new(
+            port_allocator.clone(),
+            crate::firewall::published::Nft::default(),
+        );
+        #[cfg(target_os = "linux")]
+        published_ports.set_enabled(!crate::grill::rootless::is_rootless());
         Self {
             supervisor: WorkloadSupervisor::new(grill, port_allocator),
             command_rx,
@@ -1385,21 +1398,17 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             discovery_reopen: None,
             retired_discovery_services: std::collections::HashSet::new(),
             #[cfg(target_os = "linux")]
-            perimeter_config: {
-                let mut cfg = if crate::grill::rootless::is_rootless() {
-                    crate::firewall::rules::PerimeterConfig::for_rootless()
-                } else {
-                    crate::firewall::rules::PerimeterConfig::default()
-                };
-                cfg.host_port_range = host_port_range;
-                cfg
+            perimeter_config: if crate::grill::rootless::is_rootless() {
+                crate::firewall::rules::PerimeterConfig::for_rootless()
+            } else {
+                crate::firewall::rules::PerimeterConfig::default()
             },
             #[cfg(not(target_os = "linux"))]
             perimeter_config: crate::firewall::rules::PerimeterConfig {
                 enabled: false,
-                host_port_range,
                 ..Default::default()
             },
+            published_ports,
             last_firewall_inputs: None,
             join_windows: Default::default(),
             deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
@@ -1652,23 +1661,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Configure the actual protected listener ports, explicit enrolment peers
-    /// and operator networks allowed to the management port, and Bun's own
-    /// service ports, which keep their usual policy inside the host-port
-    /// range. This grants network reachability only; protocol authentication
-    /// still applies.
+    /// and operator networks allowed to the management port. This grants
+    /// network reachability only; protocol authentication still applies.
     pub fn configure_perimeter(
         &mut self,
         cluster_ports: Vec<u16>,
         management_port: u16,
         bootstrap_peers: Vec<String>,
         operator_cidrs: Vec<String>,
-        service_ports: Vec<u16>,
     ) {
         self.perimeter_config.cluster_ports = cluster_ports;
         self.perimeter_config.management_port = management_port;
         self.perimeter_config.bootstrap_peers = bootstrap_peers;
         self.perimeter_config.operator_cidrs = operator_cidrs;
-        self.perimeter_config.service_ports = service_ports;
         self.last_firewall_inputs = None;
     }
 
@@ -1677,6 +1682,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// shared host firewall (`with_cluster` enables it by default on Linux).
     pub fn set_perimeter_enabled(&mut self, enabled: bool) {
         self.perimeter_config.enabled = enabled;
+        self.published_ports.set_enabled(enabled);
     }
 
     /// Construct after startup retirement, sharing the agent's exact runtime.
@@ -2082,7 +2088,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.relaunch_due_sidecars();
         self.drive_pending_restarts().await;
         self.expire_faults().await;
-        self.reconcile_firewall();
+        self.reconcile_firewall().await;
         if self.namespace_firewall_stale || self.delegated_network_changed() {
             self.sync_firewall_ebpf().await;
         }

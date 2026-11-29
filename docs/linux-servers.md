@@ -71,11 +71,12 @@ Ensure the following ports are open:
 | `80`, `443` | TCP | Ingress HTTP/HTTPS proxy (Wrapper) | External |
 
 Bun manages its own nftables perimeter on top of that: once it's running, only
-cluster members can reach the container host ports, and only they and the
-`bootstrap_peers` you list in `node.toml` can reach the API and cluster ports.
-It closes the whole `10000`-`32767` range, not just the ports Bun hands out, so
-move `[network] port_range` if another service on the node listens inside it;
-Bun warns about each one it finds at start-up. A graceful stop that stops
+cluster members can reach the host ports it has published, and only they and
+the `bootstrap_peers` you list in `node.toml` can reach the API and cluster
+ports. It closes only the ports it hands out, not the whole `10000`-`32767`
+range, so another service listening inside the range keeps answering
+(`sudo nft list set ip reliaburger_fw published` lists the closed ones). A
+graceful stop that stops
 every workload removes the perimeter again; otherwise
 `sudo nft delete table ip reliaburger_fw` and
 `sudo nft delete table ip6 reliaburger_fw` remove it by hand. Your laptop gets in to the API port,

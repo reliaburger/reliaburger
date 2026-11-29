@@ -1132,7 +1132,7 @@ The config side is a new `[ingress]` section in node.toml, disabled by default �
 
 ### What we're protecting
 
-A Reliaburger node exposes a lot of ports: container host ports (10000-32767 by default), gossip (9443), Raft (9444), reporting (9445), the management API (9117), plus whatever the operator runs (SSH, monitoring, etc.). Not all of these should be reachable from the outside.
+A Reliaburger node exposes a lot of ports: the host ports it publishes for workloads (drawn from 10000-32767 by default), gossip (9443), Raft (9444), reporting (9445), the management API (9117), plus whatever the operator runs (SSH, monitoring, etc.). Not all of these should be reachable from the outside.
 
 The obvious approach would be a default-deny firewall: block everything, then poke holes for what's needed. We tried that. Turns out, blocking *everything* also blocks SSH, and the first time you apply a default-deny ruleset on a remote server without an out-of-band console, you learn that lesson the hard way.
 
@@ -1140,9 +1140,9 @@ So we took a different approach. We only block *our* ports. SSH, the operator's 
 
 ### What gets blocked
 
-The nftables input chain in the `reliaburger_fw` table has `policy accept` (everything passes by default) and explicit `drop` rules for three port ranges:
+The nftables input chain in the `reliaburger_fw` table has `policy accept` (everything passes by default) and explicit `drop` rules for three groups of ports:
 
-1. **Container host ports (`[network] port_range`, 10000-32767 by default)**: Dynamically allocated by the port allocator. External clients should reach containers through Wrapper (ports 80/443), not by hitting these ports directly.
+1. **Published host ports**: the ports the port allocator has handed out from `[network] port_range` (10000-32767 by default), held in an nftables set called `published`. External clients should reach workloads through Wrapper (ports 80/443), not by hitting these ports directly.
 
 2. **Cluster ports (9443, 9444, 9445)**: Gossip, Raft consensus, and reporting tree communication. Only cluster node IPs should reach these.
 
@@ -1152,7 +1152,65 @@ Cluster nodes get a blanket `accept` rule that comes *before* all the `drop` rul
 
 The order matters in nftables: first match wins. Cluster node accept → operator CIDR accept → drop rules → everything else passes.
 
-"We only block *our* ports" was a little generous to ourselves. The first rule drops the whole range, not the ports Bun allocated in it, so a Zabbix agent on 10050 or a memcached on 11211 that was there before Bun stops answering everything outside the cluster the moment Bun starts. The November 2026 audit caught the module comment and the manual both claiming otherwise ([#2479](https://github.com/reliaburger/reliaburger/issues/2479)). Narrowing the drop to the allocated ports means an nftables set that follows the port map, updated before each port is published, which is a bigger change than it sounds. For now Bun owns up to it instead. On its first firewall pass it reads the kernel's socket tables (`/proc/net/tcp` and `tcp6`) and warns about every listener in the range that isn't Bun's or one of its workloads', naming the port. `foreign_listeners` parses those tables: each line's local address is `HEXADDRESS:HEXPORT`, and state `0A` means LISTEN. The fix on the operator's side is to move `[network] port_range` or the service.
+"We only block *our* ports" was a little generous to ourselves, for a while. The first version dropped the whole range, `tcp dport 10000-32767 drop`, not the ports Bun had allocated in it. A Zabbix agent on 10050 or a memcached on 11211 that was there before Bun stopped answering everything outside the cluster the moment Bun started. The November 2026 audit caught it ([#2479](https://github.com/reliaburger/reliaburger/issues/2479)), and 0.3.4 owned up to it with a start-up warning naming each such listener. 0.4.0 fixes it ([#2537](https://github.com/reliaburger/reliaburger/issues/2537)).
+
+### A set that follows the allocator
+
+The drop now names a set instead of a range:
+
+```
+table ip reliaburger_fw {
+  set published {
+    type inet_service
+    elements = { 21007, 24113 }
+  }
+  chain input {
+    ...
+    tcp dport @published drop
+    ...
+  }
+}
+```
+
+An nftables set is a kernel-side hash of values (`inet_service` is nftables' name for a port number), and `@published` matches any of them in one lookup. Ports outside the set aren't mentioned, so the Zabbix agent answers again, and the warning went away with the problem.
+
+Changing *what* is dropped was the easy part. The hard part is *when*. A set that lags behind the allocator by even a moment opens a published port to the world: the workload starts listening, and only then does its port join the set. So we need a rule, and the rule is that a port joins the set before its workload is created, and leaves it only after the port is released.
+
+Two writes keep that rule, and both live in `PublishedPorts` (`src/firewall/published.rs`):
+
+- `cover(port)` adds one port with `add element ip reliaburger_fw published { 21007 }` (and the same for `ip6`, in the same transaction). `create_with_secrets`, the one function every app launch goes through on its way to `grill.create`, calls it first. If the cover fails, the launch fails with it, and the restart backoff tries again later.
+- `rebuild(render)` re-applies the whole table, with the set's elements rendered in. The agent's tick asks for one whenever membership changes or the allocator's ports do. That's how a released port leaves the set: at the next tick, never before the workload that held it has gone.
+
+Now picture the race. A rebuild reads the allocator, which holds `{21007}`. Before its `nft` finishes, a deploy allocates 24113, covers it, and starts its workload. Then the rebuild lands, carrying the set it rendered a moment ago, and 24113 is gone. The fix is one lock, a `tokio::sync::Mutex`, held across each write, *including* the read of the allocator. A rebuild can't read the allocator, then sit in `nft` while a cover slips past it. The cover waits, then adds its port to a set the rebuild has finished with:
+
+```rust
+pub async fn rebuild<F>(&self, render: F) -> Result<BTreeSet<u16>, FirewallError>
+where
+    F: FnOnce(&BTreeSet<u16>) -> Result<String, FirewallError>,
+{
+    let mut kernel = self.shared.kernel.lock().await;
+    let ports = self.shared.allocator.ports().await;
+    let ruleset = render(&ports)?;
+    self.shared.applier.apply(&ruleset).await?;
+    *kernel = ports.clone();
+    self.shared.rebuilt.send_replace(true);
+    Ok(ports)
+}
+```
+
+The other order is safe for a different reason. If the cover lands first, the port is already allocated by the time the rebuild reads the allocator, so the rebuild renders it too. A port is allocated before it's covered, and released only after its workload has gone, so no rebuild ever renders a set without a port that's still published. `a_rebuild_in_flight_holds_a_cover_back_until_it_lands` holds a rebuild open in its `nft` call, then shows a cover waiting behind it and adding its port afterwards.
+
+`render` is a closure (`FnOnce`: called at most once, so it may move what it captured), and the lock guard is the `kernel` value. A tokio `Mutex` guard, unlike a `std::sync::Mutex` one, may be held across `.await`, which is the whole point here. The set it guards is this process's view of what the kernel holds, so a restart of an already-covered workload checks it and writes nothing.
+
+`PublishedPorts` is generic over the thing that runs `nft`: `pub struct PublishedPorts<A = Nft>`. The `= Nft` is a default type parameter, so the agent writes plain `PublishedPorts` and gets the real binary, while the unit tests write `PublishedPorts<Recording>` and get an applier that records every ruleset and can hold one open. `RulesetApplier` is the trait both implement, and it's the second implementation that earns the trait its place.
+
+### Surviving a crash
+
+A Bun that crashes leaves its workloads running and its tables loaded, set and all. That's the safe direction: every port the old process published is still in the set. The new process starts knowing nothing about the kernel, though, and two things could go wrong. It could publish a new port into a table that isn't there (a fresh boot has no tables until the first rebuild), or keep a stale set forever.
+
+So a cover waits for this process's first rebuild, through a `tokio::sync::watch` channel holding a single `bool`. Adoption runs before the agent's loop starts, and it reserves each surviving workload's port in the allocator. The first tick's rebuild then renders exactly those ports, plus anything allocated since, and drops whatever else the dead process left behind. Nothing is published before that rebuild has landed. `after_a_restart_nothing_is_covered_before_the_set_is_rebuilt` checks the order, and the gated `an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones` (`make test-linux`) checks it against the kernel. Two workloads' ports, covered through real `nft` inside a throwaway network namespace, answer the cluster member and not the outsider. A third listener, on a port nobody allocated, answers both. Then a new `PublishedPorts` adopts one of the two workloads, and its first rebuild closes that port and opens the other.
+
+A cover that waits forever would hang a deploy, so it waits thirty seconds at most and then fails the launch with `the perimeter firewall wasn't in place within 30s to close host port …`. We chose to fail closed. A workload that can't be protected doesn't get published.
 
 The other half of the same issue: nothing ever removed the tables. Stop Bun for good and the drops stayed loaded until a reboot. Bun can't take them down on every stop, because a crashed Bun's workloads keep running and the drops guard their host ports until the next Bun takes over. A graceful shutdown stops every workload first, though, so `remove_perimeter_if_nothing_runs` checks that each one it stopped really is gone and then applies `removal_ruleset`: for each family, `table … reliaburger_fw {}` followed by `delete table … reliaburger_fw`. The empty `table` line is the same trick the apply uses. It creates the table if it's missing, so the delete never fails on a table that isn't there. Only the perimeter goes. The `reliaburger` table (port map and masquerade) and `reliaburger_isolation` belong to containers, and they stay.
 
@@ -1160,7 +1218,7 @@ The other half of the same issue: nothing ever removed the tables. Stop Bun for 
 
 Here's a question worth pausing on. A client outside the cluster connects to `node-ip:21000`, and 21000 is a port Bun published for a container. Which chain sees that packet?
 
-Not the input chain. The `reliaburger` table's prerouting rule rewrites the destination to the container's address before the kernel decides where the packet goes. After the rewrite it isn't addressed to the node any more, so the kernel routes it down the *forward* path, past the input chain and its `tcp dport 10000-32767 drop`, and into the container. The input chain only ever saw the host ports nothing had rewritten.
+Not the input chain. The `reliaburger` table's prerouting rule rewrites the destination to the container's address before the kernel decides where the packet goes. After the rewrite it isn't addressed to the node any more, so the kernel routes it down the *forward* path, past the input chain and its `tcp dport @published drop`, and into the container. The input chain only ever saw the host ports nothing had rewritten.
 
 So the `reliaburger_fw` table has a second chain, a filter chain on the forward hook, where those packets do go:
 
@@ -1180,14 +1238,7 @@ Our first version of this chain sat on the prerouting hook, ahead of the rewrite
 
 The allocator got the matching half of the fix. It probes the host and skips ports something already listens on, but ingress binds late, after the first workloads may have started. So `PortAllocator::excluding` takes the node's own service ports (`NodeConfig::service_ports()` plus the `--listen` port), and those are never handed out, listening or not.
 
-The same list closes one more gap, this time in the input chain. Its `tcp dport 10000-32767 drop` was written for container host ports, but it doesn't know which ports in the range are containers' and which are Bun's. Ingress on 28080 would have answered only cluster members, while on 80 it answers the world. So the perimeter now takes the service ports too, and the input chain accepts them just before the range drop:
-
-```
-tcp dport { 25050, 28080 } accept
-tcp dport 10000-32767 drop
-```
-
-The API and cluster ports are left off that line on purpose. Their own `tcp dport 9117 drop` and friends come later, after the operator and member accepts, and a blanket accept ahead of them would open the API to everyone. Each port keeps the policy it would have anywhere else; being inside the range no longer changes it.
+The same list used to close one more gap, in the input chain. Its old range drop didn't know which ports in the range were containers' and which were Bun's, so ingress on 28080 answered only cluster members, while on 80 it answers the world. The perimeter took the service ports and accepted them just ahead of the range drop. The `published` set made that line redundant: the allocator never hands out a service port, so none is ever in the set, and ingress on 28080 answers everyone because nothing drops it. The API and cluster ports keep their own `tcp dport 9117 drop` and friends, after the operator and member accepts, wherever they sit.
 
 Legitimate traffic still flows. Wrapper on another node reaches a backend at `node-ip:host-port` from that node's address, a cluster member. A container calling a remote backend through Onion leaves its node masqueraded behind the node's address too. Local backends never need the host port at all: Onion and Wrapper send them to the container's own address.
 
@@ -1201,23 +1252,23 @@ Two more hardening notes from the same pass. First, operator CIDRs come from `no
 
 ### Testable without root
 
-The ruleset generation is a pure function: it takes a config and a set of cluster node IPs, and returns a string of nftables rules. No kernel interaction. We test it on macOS just like any other unit test:
+The ruleset generation is a pure function: it takes a config, a set of cluster node IPs and the published ports, and returns a string of nftables rules. No kernel interaction. We test it on macOS just like any other unit test:
 
 ```rust
 #[test]
 fn ssh_not_mentioned() {
     let config = PerimeterConfig::default();
-    let rules = generate_ruleset(&config, &ClusterNodes::new());
+    let rules = generate_ruleset(&config, &ClusterNodes::new(), &BTreeSet::new());
     assert!(!rules.contains("dport 22"));
 }
 
 #[test]
 fn cluster_nodes_bypass_all_blocks() {
     let nodes = cluster_with_nodes(&["10.0.1.1"]);
-    let rules = generate_ruleset(&config, &nodes);
+    let rules = generate_ruleset(&config, &nodes, &BTreeSet::new());
     // Accept comes before drop
     let accept_pos = rules.find("10.0.1.1 } accept").unwrap();
-    let drop_pos = rules.find("10000-32767 drop").unwrap();
+    let drop_pos = rules.find("@published drop").unwrap();
     assert!(accept_pos < drop_pos);
 }
 ```
