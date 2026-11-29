@@ -52,13 +52,13 @@ memory = "16Mi-64Mi"</code></pre></div>
       <section id="run"><h2>Run it <a class="permalink" href="#run" aria-label="Link to running it">#</a></h2>
 <div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish apply queue.toml --wait
 relish exec queue -- redis-cli LPUSH jobs resize-photo-42
-relish logs worker</code></pre></div>
+relish logs worker | grep -v 'Could not'</code></pre></div>
 <p><code>relish exec</code> runs one command in a <code>queue</code> instance, here pushing a job. Redis answers with the list's new length:</p>
 <div class="terminal"><div class="terminal-heading">ON YOUR CLUSTER <span>relish exec queue -- redis-cli LPUSH jobs resize-photo-42</span></div><pre><code class="language-text">1</code></pre></div>
-<p>One worker takes it, and <code>redis-cli</code> prints the list's name and the job:</p>
-<div class="terminal"><div class="terminal-heading">ON YOUR CLUSTER <span>relish logs worker</span></div><pre><code class="language-text">jobs
-resize-photo-42</code></pre></div>
-<p>When the lines come from more than one instance, each starts with the instance's name, such as <code>[default__worker-1]</code>. A worker that started before the queue was up also printed <code>redis-cli</code>'s complaint that it couldn't connect, once a second until it could.</p>
+<p>One of the three workers takes it, and <code>redis-cli</code> prints the list's name and the job. Every line starts with the instance that printed it; which worker takes the job varies:</p>
+<div class="terminal"><div class="terminal-heading">ON YOUR CLUSTER <span>relish logs worker | grep -v 'Could not'</span></div><pre><code class="language-text">[default__worker-0] jobs
+[default__worker-0] resize-photo-42</code></pre></div>
+<p>Without the <code>grep</code>, the log also starts with a few lines like <code>[default__worker-1] Could not connect to Redis at queue:6379: Operation not permitted</code>. They're expected: the workers start alongside the queue and retry once a second, and they stop within a few seconds of the apply.</p>
       </section>
       <section id="next"><h2>Make it yours <a class="permalink" href="#next" aria-label="Link to making it yours">#</a></h2>
 <ul><li>More work, more workers: <code>relish scale worker --replicas 6</code>. It lasts until you apply the file again, which puts back the file's count.</li><li><code>BLPOP</code> takes a job off the list for good, so a worker that dies mid-job loses it. For at-least-once delivery, move it to a processing list with <code>BLMOVE</code> and remove it when done, or run a queue that acknowledges messages (RabbitMQ, NATS) as an app the same way.</li><li>Work that comes in batches rather than as a stream fits <a href="./batch-array">a batch array</a> better: the cluster tracks every task's result and retries.</li></ul>

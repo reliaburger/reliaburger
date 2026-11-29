@@ -132,6 +132,7 @@ feature Ready, Beta, Alpha or Planned.
 ## Where to go next
 
 - [reliaburger.com](https://reliaburger.com): the tour, recorded, plus job throughput and how a release is tested.
+- [Worked examples](https://reliaburger.com/examples/): a web app with Postgres, a worker with a queue, a cron job, a static site, an app from Kubernetes YAML and a batch array, each config tested.
 - [The user manual](docs/manual/00_getting-started.md), also built into `relish manual`. Its [reference](docs/manual/13_reference.md#every-relish-command) lists every `relish` command.
 - [The documentation](docs/README.md): features, limits, and building and running from source.
 - [*Building Reliaburger*](docs/book/00-preface.md), the book of how we built each subsystem, teaching Rust and distributed systems to programmers who know C, Python or Go.

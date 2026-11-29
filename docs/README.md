@@ -29,6 +29,11 @@ the AI-assistance policy. Report a vulnerability privately as
 [SECURITY.md](../SECURITY.md) describes, and point a coding agent at
 [AGENTS.md](../AGENTS.md).
 
+The [worked examples](website/examples/index.html) show six common shapes
+(a web app with Postgres, a worker with a queue, a cron job, a static site,
+an app from Kubernetes YAML and a batch array) with each config, command and
+output tested.
+
 The [platform comparisons](website/compare/index.html) and
 [competitive research writeup](research/2026-10-15-competitor-review.md) compare installation, operations
 and trade-offs against other projects, with dated evidence and explicit release boundaries.

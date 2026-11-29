@@ -63,7 +63,7 @@ RUN sh
 ```sh
 relish apply queue.toml --wait
 relish exec queue -- redis-cli LPUSH jobs resize-photo-42
-relish logs worker
+relish logs worker | grep -v 'Could not'
 ```
 
 `relish exec` runs one command in a `queue` instance, here pushing a job. Redis answers with the list's new length:
@@ -74,16 +74,16 @@ ON YOUR CLUSTER relish exec queue -- redis-cli LPUSH jobs resize-photo-42
 1
 ```
 
-One worker takes it, and `redis-cli` prints the list's name and the job:
+One of the three workers takes it, and `redis-cli` prints the list's name and the job. Every line starts with the instance that printed it; which worker takes the job varies:
 
-ON YOUR CLUSTER relish logs worker
+ON YOUR CLUSTER relish logs worker | grep -v 'Could not'
 
 ```text
-jobs
-resize-photo-42
+[default__worker-0] jobs
+[default__worker-0] resize-photo-42
 ```
 
-When the lines come from more than one instance, each starts with the instance's name, such as `[default__worker-1]`. A worker that started before the queue was up also printed `redis-cli`'s complaint that it couldn't connect, once a second until it could.
+Without the `grep`, the log also starts with a few lines like `[default__worker-1] Could not connect to Redis at queue:6379: Operation not permitted`. They're expected: the workers start alongside the queue and retry once a second, and they stop within a few seconds of the apply.
 
 ## Make it yours
 
