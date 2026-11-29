@@ -1742,6 +1742,7 @@ async fn a_batch_of_retirements_waits_out_the_patience_once() {
         drains: agent.drains.clone(),
         operation: None,
         stop_confirmation_timeout: agent.stop_confirmation_timeout,
+        init_wait: agent.init_wait,
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         perimeter: agent.published_ports.clone(),
@@ -1801,6 +1802,7 @@ async fn a_failed_retirement_in_a_batch_leaves_the_others_retired() {
         drains: agent.drains.clone(),
         operation: None,
         stop_confirmation_timeout: agent.stop_confirmation_timeout,
+        init_wait: agent.init_wait,
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         perimeter: agent.published_ports.clone(),
@@ -3207,6 +3209,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             drains: self.drains.clone(),
             operation: None,
             stop_confirmation_timeout: self.stop_confirmation_timeout,
+            init_wait: self.init_wait,
             egress: self.egress_resolver(),
             secrets: self.secret_providers.clone(),
             perimeter: self.published_ports.clone(),
@@ -9385,6 +9388,98 @@ async fn deploy_with_failing_init_container_fails() {
 
     shutdown.cancel();
     agent_handle.await.unwrap();
+}
+
+/// Deploy `config_with_init_container` on `agent` and return its events.
+async fn deploy_init_on(
+    agent: TestAgent,
+    tx: mpsc::Sender<AgentCommand>,
+    shutdown: CancellationToken,
+) -> Vec<ApplyEvent> {
+    let mut agent = agent;
+    let task = tokio::spawn(async move { agent.run().await });
+    let events = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        send_deploy(&tx, config_with_init_container()),
+    )
+    .await
+    .expect("the deploy never finished");
+    shutdown.cancel();
+    task.await.unwrap();
+    events
+}
+
+/// The message of the deploy's Error event, if it failed.
+fn deploy_error(events: &[ApplyEvent]) -> Option<String> {
+    events.iter().find_map(|event| match event {
+        ApplyEvent::Error { message, .. } => Some(message.clone()),
+        _ => None,
+    })
+}
+
+/// #2293: a state read the runtime doesn't answer (a process owner past
+/// its request timeout under load) isn't the init container failing. The
+/// wait asks again, and the deploy completes once the init exits 0.
+#[tokio::test]
+async fn an_init_state_read_the_runtime_did_not_answer_is_asked_again() {
+    let (agent, tx, shutdown, grill) = test_agent_with_grill();
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state(&init_id, ContainerState::Stopped);
+    grill.set_exit_code(&init_id, Some(0));
+    grill.set_state_unavailable_times(&init_id, 4);
+    let events = deploy_init_on(agent, tx, shutdown).await;
+    assert_eq!(deploy_error(&events), None, "{events:?}");
+    expect_complete(&events);
+}
+
+/// #2293: the exit code read, once the runtime says the init stopped, is
+/// asked again too when the runtime doesn't answer it.
+#[tokio::test]
+async fn an_init_exit_code_read_the_runtime_did_not_answer_is_asked_again() {
+    let (agent, tx, shutdown, grill) = test_agent_with_grill();
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state(&init_id, ContainerState::Stopped);
+    grill.set_exit_code(&init_id, Some(0));
+    grill.set_instance_exit_code_failure(&init_id, true);
+    let answers = grill.clone();
+    let answered = init_id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        answers.set_instance_exit_code_failure(&answered, false);
+    });
+    let events = deploy_init_on(agent, tx, shutdown).await;
+    assert_eq!(deploy_error(&events), None, "{events:?}");
+    expect_complete(&events);
+}
+
+/// #2293: state reads that stay unanswered past the wait's patience mean
+/// the init is lost, not slow. The deploy fails, saying for how long the
+/// runtime didn't answer and why.
+#[tokio::test]
+async fn init_state_reads_unanswered_past_the_patience_fail_the_deploy() {
+    let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
+    agent.init_wait.patience = std::time::Duration::from_millis(300);
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state(&init_id, ContainerState::Stopped);
+    grill.set_exit_code(&init_id, Some(0));
+    grill.set_state_unavailable_times(&init_id, u32::MAX);
+    let events = deploy_init_on(agent, tx, shutdown).await;
+    let message = deploy_error(&events).expect("a lost init container completed the deploy");
+    assert!(message.contains("no state read answered for"), "{message}");
+    assert!(message.contains("process owner is busy"), "{message}");
+}
+
+/// #2293: an init container still running at its deadline fails the
+/// deploy, naming the deadline, whether or not its reads were answered.
+#[tokio::test]
+async fn an_init_container_past_its_deadline_fails_the_deploy() {
+    let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
+    agent.init_wait.timeout = std::time::Duration::from_millis(400);
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state(&init_id, ContainerState::Running);
+    let events = deploy_init_on(agent, tx, shutdown).await;
+    let message = deploy_error(&events).expect("a hung init container completed the deploy");
+    assert!(message.contains("did not finish within 400ms"), "{message}");
 }
 
 #[tokio::test]
