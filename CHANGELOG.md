@@ -11,9 +11,9 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
-## [Unreleased] - 0.3.4
+## [0.3.4] - 2026-11-29
 
-Not released yet: this is what the train carries, and it can change before the tag. 0.3.4 is the audit release: fixes from a section-by-section audit of the code, across the council, jobs, metrics and logs, images and the registry, ingress, DNS, gossip, containers, the appliance and CI.
+The November code audit: fixes from a section-by-section audit of the code, across the council, jobs, metrics and logs, images and the registry, ingress, DNS, gossip, containers, the appliance and CI. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.4), [release log](docs/release-log.md#034-the-november-code-audit).
 
 ### Upgrading
 
@@ -148,6 +148,10 @@ Not released yet: this is what the train carries, and it can change before the t
 - A token-only GitOps repository URL (`https://TOKEN@host/...`) no longer puts the token in git's arguments or the clone's config, and an existing clone's config is cleaned on the next sync ([#2414](https://github.com/reliaburger/reliaburger/issues/2414)).
 - OS update staging gives up on a download that stalls for 60 s, or a `systemd-sysupdate` that runs past 20 minutes, and reports the node `Failed` with the reason, instead of staying in `Staging` until Bun restarts ([#2418](https://github.com/reliaburger/reliaburger/issues/2418)).
 - `relish netboot` gives a machine's install ticket only to the address that machine's DHCP request came from, and one ticket per machine, so another host on the LAN can't mark it installed or fill the ticket table ([#2389](https://github.com/reliaburger/reliaburger/issues/2389)).
+
+### Known issues
+
+- A blocking file close or read on a Tokio worker can hold up the runtime's timer while the disk's journal is busy, so a deadline-bounded agent-loop turn runs past its deadline. One turn in the release gate's 8-hour soak took 1,073 ms against the 1 s budget, on a host disk stall; the same code is in 0.3.3 ([#2565](https://github.com/reliaburger/reliaburger/issues/2565)).
 
 ## [0.3.3] - 2026-11-27
 
