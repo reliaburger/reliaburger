@@ -31,8 +31,10 @@ struct Cli {
     #[arg(long, global = true)]
     ca_cert: Option<PathBuf>,
 
-    /// Bun API base URL. Overrides `RELIABURGER_ENDPOINT` and the default
-    /// local address (`http[s]://127.0.0.1:9117`).
+    /// Bun API base URL. Overrides `RELIABURGER_ENDPOINT`, the saved
+    /// context's endpoints (whose other nodes it falls over to when the
+    /// first doesn't answer) and the default local address
+    /// (`http[s]://127.0.0.1:9117`).
     #[arg(long, global = true, value_parser = parse_endpoint)]
     endpoint: Option<String>,
 
@@ -188,6 +190,12 @@ struct SetupOptions {
     #[arg(long, requires = "quickstart")]
     registry_port: Option<u16>,
     /// Use explicitly supplied Linux binaries for development before a release exists.
+    ///
+    /// Development only: such a run never qualifies a release. With
+    /// --quickstart, also set RELIABURGER_DEV_GUEST_IMAGE=<absolute path> and
+    /// RELIABURGER_DEV_GUEST_IMAGE_SHA256=<hex> to boot a locally built guest
+    /// image, checked against that digest, instead of the stock Ubuntu image.
+    /// A quickstart refuses those variables without this flag.
     #[arg(long, requires = "managed")]
     development_binaries: Option<PathBuf>,
     /// HTTPS directory containing unchanged signed release candidate assets.
@@ -378,10 +386,17 @@ struct JoinOptions {
     /// `identity` in the current directory (matching `relish init`).
     #[arg(long)]
     identity_dir: Option<std::path::PathBuf>,
-    /// Pin the cluster's root CA fingerprint (`sha256:...`). When set,
-    /// a member offering a different root CA is refused.
-    #[arg(long)]
+    /// Pin the cluster's root CA fingerprint (`sha256:...`, printed by
+    /// `relish init`). A member offering a different root CA is refused
+    /// before the token is sent. Required unless
+    /// `--insecure-trust-first-ca` is given.
+    #[arg(long, required_unless_present = "insecure_trust_first_ca")]
     ca_fingerprint: Option<String>,
+    /// Trust whatever root CA the member offers, unverified, and send it the
+    /// join token. Someone on the path can then capture the token. Prefer
+    /// `--ca-fingerprint`.
+    #[arg(long, conflicts_with = "ca_fingerprint")]
+    insecure_trust_first_ca: bool,
 }
 
 // `relish metrics`, boxed to keep the generated `Command` parser
@@ -684,6 +699,15 @@ enum Command {
         /// it, someone else's lease refuses the change, naming them.
         #[arg(long)]
         break_lease: bool,
+        /// Return once every app in the file runs its replicas, passes its
+        /// health checks and has finished rolling out, printing progress.
+        /// Exits 1 when one isn't ready in time, naming it and why; 3, 4 or
+        /// 5 when the apply itself failed.
+        #[arg(long, conflicts_with_all = ["dry_run", "rerun_jobs"])]
+        wait: bool,
+        /// How long --wait waits, as `90s`, `5m` or `1h` (default 5m).
+        #[arg(long, requires = "wait", value_name = "DURATION", value_parser = parse_wait_timeout)]
+        timeout: Option<std::time::Duration>,
     },
     /// Is the cluster all right? One screen: a verdict, then one line per part
     /// of the cluster with the command that lists the detail.
@@ -1166,10 +1190,20 @@ enum Command {
         mode_dhcp_proxy: bool,
         /// Have each install send the machine's kernel and boot logs here
         /// over UDP 6666, from the installer on and on every boot after,
-        /// and print them as `log <mac>:` lines. The lines cross the LAN in
+        /// and print them as `log <mac>:` lines: all of them, or with
+        /// --stream-logs=units only the boot units' lines (installer, boot
+        /// check, bun, seed, clock wait) and kernel panics. Every line goes
+        /// to DIR/logs/<mac>.log either way. The lines cross the LAN in
         /// cleartext.
-        #[arg(long)]
-        stream_logs: bool,
+        #[arg(
+            long,
+            value_name = "WHICH",
+            value_enum,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "all"
+        )]
+        stream_logs: Option<reliaburger::relish::netboot::netlog::StreamLogs>,
         /// Trust only this key (ed25519:BASE64) instead of the release keys.
         /// Debug builds only, for tests.
         #[arg(long, hide = true)]
@@ -1643,10 +1677,37 @@ enum OsAction {
     },
     /// The rollout in progress, or the last one.
     Status,
+    /// The cluster's `[appliance]` settings, such as whether the console
+    /// invaders' kill mode is on, or change them: with --set, replace them
+    /// with a file's `[appliance]` section (admin only; audited; a key left
+    /// out is off).
+    Settings {
+        /// TOML file with an `[appliance]` section, such as
+        /// `console_chaos = true`.
+        #[arg(long, value_name = "FILE")]
+        set: Option<PathBuf>,
+    },
     /// Carry on with a paused rollout, retrying the node that stopped it.
     Resume,
     /// Stop the rollout; nodes keep the version they're on.
     Abort,
+    /// Where each appliance sends its kernel and boot logs over UDP, or
+    /// change it: with --to, to that machine from now on, where `relish
+    /// machines logs` or `relish netboot --stream-logs` shows them; with
+    /// --off, nowhere. The lines cross the LAN in cleartext. Each node keeps
+    /// the setting on its ESP, so it holds across reboots and OS updates.
+    BootLogs {
+        /// Send them to this machine: an IPv4 address, and a UDP port if
+        /// not 6666.
+        #[arg(long, value_name = "ADDRESS[:PORT]", conflicts_with = "off")]
+        to: Option<reliaburger::os::netlog::NetlogTarget>,
+        /// Stop sending them.
+        #[arg(long)]
+        off: bool,
+        /// Only this node (repeatable). Default: every node.
+        #[arg(long = "node", value_name = "NODE")]
+        nodes: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1725,6 +1786,18 @@ fn parse_ipxe(value: &str) -> Result<reliaburger::relish::netboot::IpxeBuild, St
         .map_err(|e: reliaburger::relish::netboot::NetbootError| e.to_string())
 }
 
+/// `relish apply --timeout`: `90s`, `5m`, `1h` or bare seconds, more than
+/// zero.
+fn parse_wait_timeout(value: &str) -> Result<std::time::Duration, String> {
+    match reliaburger::meat::deploy_types::parse_duration(value) {
+        Some(duration) if !duration.is_zero() => Ok(duration),
+        Some(_) => Err("must be longer than zero".to_string()),
+        None => Err(format!(
+            "{value:?} isn't a duration: write it as 90s, 5m or 1h"
+        )),
+    }
+}
+
 fn parse_netboot_duration(value: &str) -> Result<std::time::Duration, String> {
     reliaburger::relish::netboot::parse_duration(value).map_err(|e| e.to_string())
 }
@@ -1743,7 +1816,7 @@ async fn netboot(
     wipe: Vec<reliaburger::relish::netboot::MacAddress>,
     ipxe: reliaburger::relish::netboot::IpxeBuild,
     dhcp: reliaburger::relish::netboot::DhcpSetup,
-    stream_logs: bool,
+    stream_logs: Option<reliaburger::relish::netboot::netlog::StreamLogs>,
     trust_key: Option<String>,
 ) -> Result<(), reliaburger::relish::RelishError> {
     use reliaburger::relish::netboot::{self, InterfaceChoice, NetbootOptions};
@@ -2060,12 +2133,21 @@ enum SecretAction {
         namespace: Option<String>,
     },
     /// Encrypt a plaintext value for use in app config ENC[AGE:...] fields.
+    ///
+    /// The value comes from `--value-file`, or from standard input when
+    /// neither it nor VALUE is given (asked for without echo at a terminal).
+    /// One trailing newline is dropped, so `echo` and `printf` both work.
     Encrypt {
         /// The age public key (from `relish secret pubkey`).
         #[arg(long)]
         pubkey: String,
-        /// The plaintext value to encrypt.
-        value: String,
+        /// The plaintext value to encrypt. An argument shows in the process
+        /// list and shell history: prefer --value-file or standard input
+        /// for a real secret.
+        value: Option<String>,
+        /// Read the value from this file instead.
+        #[arg(long, conflicts_with = "value")]
+        value_file: Option<PathBuf>,
     },
     /// Rotate the secret encryption key (start or finalise).
     ///
@@ -2555,11 +2637,26 @@ async fn main() -> ExitCode {
             dry_run,
             rerun_jobs,
             break_lease,
+            wait,
+            timeout,
         } => match reliaburger::relish::manifest::ManifestSource::parse(
             // The ArgGroup makes exactly one of the two present.
             path.as_deref().or(file.as_deref()).unwrap_or_default(),
         ) {
             Err(error) => Err(error),
+            Ok(source) if wait => {
+                use reliaburger::relish::apply_wait;
+                let timeout = timeout.unwrap_or(apply_wait::DEFAULT_TIMEOUT);
+                // Like `status`: a failure exits 3, 4 or 5, never 1, which
+                // means "applied, not ready in time".
+                return match apply_wait::run(&source, cli.output, break_lease, timeout).await {
+                    Err(error) => {
+                        report(&error);
+                        ExitCode::from(apply_wait::failure_exit_code(&error))
+                    }
+                    outcome => finish_outcome(outcome),
+                };
+            }
             Ok(source) if rerun_jobs => commands::rerun_jobs(&source, cli.output).await,
             Ok(source) => commands::apply(&source, cli.output, dry_run, break_lease).await,
         },
@@ -2784,6 +2881,7 @@ async fn main() -> ExitCode {
                 ref node_id,
                 ref identity_dir,
                 ref ca_fingerprint,
+                insecure_trust_first_ca: _,
             } = *options;
             async {
                 let token = match (token, token_file) {
@@ -3253,9 +3351,16 @@ async fn main() -> ExitCode {
             SecretAction::Pubkey { dir, namespace } => {
                 commands::secret_pubkey(dir.as_deref(), namespace.as_deref(), cli.output).await
             }
-            SecretAction::Encrypt { pubkey, value } => {
-                commands::secret_encrypt(pubkey, value, cli.output)
+            SecretAction::Encrypt {
+                pubkey,
+                value,
+                value_file,
+            } => match (value, value_file) {
+                (Some(value), _) => Ok(value.clone()),
+                (None, Some(path)) => commands::read_secret_value_file(path),
+                (None, None) => commands::read_secret_value_stdin(),
             }
+            .and_then(|value| commands::secret_encrypt(pubkey, &value, cli.output)),
             SecretAction::Rotate {
                 finalize,
                 namespace,
@@ -3670,8 +3775,20 @@ async fn main() -> ExitCode {
                 }
             },
             OsAction::Status => reliaburger::relish::os::status(cli.output).await,
+            OsAction::Settings { set: None } => reliaburger::relish::os::settings(cli.output).await,
+            OsAction::Settings { set: Some(path) } => {
+                reliaburger::relish::os::set_settings(&path, cli.output).await
+            }
             OsAction::Resume => reliaburger::relish::os::resume(cli.output).await,
             OsAction::Abort => reliaburger::relish::os::abort(cli.output).await,
+            OsAction::BootLogs { to, off, nodes } => {
+                reliaburger::relish::os::boot_logs(
+                    reliaburger::relish::os::BootLogsRequest::from_flags(to, off),
+                    &nodes,
+                    cli.output,
+                )
+                .await
+            }
         },
         Command::JoinToken { action } => match &action {
             JoinTokenAction::List => commands::join_token_list(cli.output).await,
@@ -5005,6 +5122,40 @@ mod tests {
     }
 
     #[test]
+    fn os_boot_logs_takes_a_target_or_off_but_not_both() {
+        let boot_logs = |args: &[&str]| match parse(args).unwrap().command {
+            Command::Os {
+                action: OsAction::BootLogs { to, off, nodes },
+            } => (to.map(|t| t.to_string()), off, nodes),
+            _ => panic!("not os boot-logs"),
+        };
+        assert_eq!(
+            boot_logs(&["relish", "os", "boot-logs"]),
+            (None, false, vec![])
+        );
+        assert_eq!(
+            boot_logs(&["relish", "os", "boot-logs", "--to", "10.42.0.1"]),
+            (Some("10.42.0.1:6666".to_string()), false, vec![])
+        );
+        assert_eq!(
+            boot_logs(&[
+                "relish",
+                "os",
+                "boot-logs",
+                "--off",
+                "--node",
+                "home-1",
+                "--node",
+                "home-2"
+            ]),
+            (None, true, vec!["home-1".to_string(), "home-2".to_string()])
+        );
+        assert!(parse(&["relish", "os", "boot-logs", "--to", "10.42.0.1", "--off"]).is_err());
+        assert!(parse(&["relish", "os", "boot-logs", "--to", "laptop.local"]).is_err());
+        assert!(parse(&["relish", "os", "boot-logs", "--to", "10.42.0.1:0"]).is_err());
+    }
+
+    #[test]
     fn os_upgrade_takes_a_lab_key_only_when_it_reads_the_channel() {
         let upgrade = |args: &[&str]| match parse(args).unwrap().command {
             Command::Os {
@@ -5584,7 +5735,7 @@ mod tests {
     fn parse_apply_command() {
         let cli = parse(&["relish", "apply", "config.toml"]).unwrap();
         assert!(
-            matches!(cli.command, Command::Apply { ref path, file: None, dry_run: false, rerun_jobs: false, break_lease: false } if path.as_deref() == Some("config.toml"))
+            matches!(cli.command, Command::Apply { ref path, file: None, dry_run: false, rerun_jobs: false, break_lease: false, wait: false, timeout: None } if path.as_deref() == Some("config.toml"))
         );
     }
 
@@ -5611,6 +5762,35 @@ mod tests {
             parse(&["relish", "apply", "a.toml", "-f", "b.yaml"]).is_err(),
             "one manifest at a time"
         );
+    }
+
+    /// #2240: `--wait` takes no value, so `apply --wait app.toml` reads
+    /// the file as the manifest; `--timeout` bounds it and needs it.
+    #[test]
+    fn parse_apply_wait_and_its_timeout() {
+        let cli = parse(&["relish", "apply", "--wait", "app.toml"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Apply { ref path, wait: true, timeout: None, .. } if path.as_deref() == Some("app.toml"))
+        );
+        let cli = parse(&["relish", "apply", "app.toml", "--wait", "--timeout", "90s"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Apply { wait: true, timeout: Some(timeout), .. } if timeout == std::time::Duration::from_secs(90)
+        ));
+        let cli = parse(&["relish", "apply", "app.toml", "--wait", "--timeout", "10m"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Apply { timeout: Some(timeout), .. } if timeout == std::time::Duration::from_secs(600)
+        ));
+        for refused in [
+            &["relish", "apply", "app.toml", "--timeout", "5m"][..],
+            &["relish", "apply", "app.toml", "--wait", "--timeout", "soon"],
+            &["relish", "apply", "app.toml", "--wait", "--timeout", "0s"],
+            &["relish", "apply", "app.toml", "--wait", "--dry-run"],
+            &["relish", "apply", "app.toml", "--wait", "--rerun-jobs"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]
@@ -6026,6 +6206,59 @@ mod tests {
         assert!(parse(&["relish", "setup", "--ssh", "u@a", "--nodes", "3"]).is_err());
     }
 
+    /// Every `relish ...` command quoted in backticks in `source`'s
+    /// non-test half, cut before its first argument placeholder or flag.
+    fn quoted_relish_commands(source: &str) -> Vec<Vec<String>> {
+        let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+        code.match_indices("`relish ")
+            .map(|(start, opening)| {
+                let rest = &code[start + opening.len()..];
+                let end = rest.find(['`', '\n']).unwrap_or(rest.len());
+                rest[..end]
+                    .split_whitespace()
+                    .take_while(|word| {
+                        !word.starts_with('-') && !word.contains(['<', '[', '{', '"', '\\'])
+                    })
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_command_a_wtf_suggestion_names_exists() {
+        // `relish wtf` advised `relish pickle gc`, which has never existed,
+        // and agents run what `relish agent diagnose` suggests (#2468).
+        let sources = [
+            ("wtf/diagnose.rs", include_str!("../relish/wtf/diagnose.rs")),
+            ("wtf_cmd.rs", include_str!("../relish/wtf_cmd.rs")),
+            (
+                "agent/diagnose.rs",
+                include_str!("../relish/agent/diagnose.rs"),
+            ),
+        ];
+        let root = <Cli as clap::CommandFactory>::command();
+        let mut checked = 0;
+        for (file, source) in sources {
+            for words in quoted_relish_commands(source) {
+                let mut command = &root;
+                for word in &words {
+                    if command.get_subcommands().next().is_none() {
+                        break; // the rest are arguments
+                    }
+                    command = command.find_subcommand(word).unwrap_or_else(|| {
+                        panic!(
+                            "{file} suggests `relish {}`: no subcommand {word:?}",
+                            words.join(" ")
+                        )
+                    });
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "found only {checked} quoted commands");
+    }
+
     #[test]
     fn parse_join_token_file_and_reject_conflicting_credentials() {
         assert!(
@@ -6036,6 +6269,8 @@ mod tests {
                 "/private/join.token",
                 "--node-id",
                 "node-02",
+                "--ca-fingerprint",
+                "sha256:ab",
                 "https://10.0.1.5:9117"
             ])
             .is_ok()
@@ -6066,6 +6301,56 @@ mod tests {
         );
     }
 
+    /// Without a pinned root CA fingerprint, `relish join` would trust
+    /// whatever CA the first member offered and send it the join token
+    /// (#2410). The pin is required, unless the operator opts out by name.
+    #[test]
+    fn join_requires_a_ca_fingerprint_or_an_explicit_opt_out() {
+        let base = [
+            "relish",
+            "join",
+            "--token",
+            "t",
+            "--node-id",
+            "node-02",
+            "https://10.0.1.5:9117",
+        ];
+        assert!(parse(&base).is_err(), "an unpinned join must not parse");
+        let pinned: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain(["--ca-fingerprint", "sha256:ab"])
+            .collect();
+        assert!(parse(&pinned).is_ok());
+        let opted_out: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain(["--insecure-trust-first-ca"])
+            .collect();
+        assert!(parse(&opted_out).is_ok());
+        let both: Vec<&str> = pinned
+            .iter()
+            .copied()
+            .chain(["--insecure-trust-first-ca"])
+            .collect();
+        assert!(parse(&both).is_err(), "a pin and the opt-out conflict");
+    }
+
+    #[test]
+    fn secret_encrypt_accepts_a_value_file_or_stdin_instead_of_an_argument() {
+        // An argument shows in `ps` and shell history (#2407).
+        let base = ["relish", "secret", "encrypt", "--pubkey", "age1x"];
+        let with = |extra: &[&'static str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            parse(&args)
+        };
+        assert!(with(&["--value-file", "/private/secret"]).is_ok());
+        assert!(with(&[]).is_ok(), "no value means standard input");
+        assert!(with(&["plain"]).is_ok(), "the argument still works");
+        assert!(with(&["plain", "--value-file", "/private/secret"]).is_err());
+    }
+
     #[test]
     fn parse_join_command() {
         let cli = parse(&[
@@ -6075,6 +6360,8 @@ mod tests {
             "abc123",
             "--node-id",
             "node-02",
+            "--ca-fingerprint",
+            "sha256:ab",
             "https://10.0.1.5:9117",
         ])
         .unwrap();
@@ -6087,13 +6374,15 @@ mod tests {
                     node_id,
                     identity_dir,
                     ca_fingerprint,
+                    insecure_trust_first_ca,
                 } = *options;
                 assert_eq!(token.as_deref(), Some("abc123"));
                 assert!(token_file.is_none());
                 assert_eq!(addr, "https://10.0.1.5:9117");
                 assert_eq!(node_id, "node-02");
                 assert!(identity_dir.is_none());
-                assert!(ca_fingerprint.is_none());
+                assert_eq!(ca_fingerprint.as_deref(), Some("sha256:ab"));
+                assert!(!insecure_trust_first_ca);
             }
             _ => panic!("expected Join command"),
         }
@@ -6579,7 +6868,10 @@ mod tests {
         else {
             panic!("expected netboot");
         };
-        assert!(!stream_logs, "boot logs cross the LAN in cleartext: opt-in");
+        assert_eq!(
+            stream_logs, None,
+            "boot logs cross the LAN in cleartext: opt-in"
+        );
         assert_eq!(dir, PathBuf::from("os"));
         assert_eq!((interface, address), (None, None));
         assert_eq!(http_port, 8080);
@@ -6596,11 +6888,38 @@ mod tests {
 
     #[test]
     fn netboot_streams_boot_logs_when_asked() {
-        let cli = parse(&["relish", "netboot", "os", "--stream-logs"]).unwrap();
-        let Command::Netboot { stream_logs, .. } = cli.command else {
-            panic!("expected netboot");
+        use reliaburger::relish::netboot::netlog::StreamLogs;
+        let stream_logs = |args: &[&str]| {
+            let cli = parse(args).unwrap();
+            let Command::Netboot {
+                dir, stream_logs, ..
+            } = cli.command
+            else {
+                panic!("expected netboot");
+            };
+            (dir, stream_logs)
         };
-        assert!(stream_logs);
+        let os = PathBuf::from("os");
+        // No value: every line, as before.
+        assert_eq!(
+            stream_logs(&["relish", "netboot", "os", "--stream-logs"]),
+            (os.clone(), Some(StreamLogs::All))
+        );
+        assert_eq!(
+            stream_logs(&["relish", "netboot", "os", "--stream-logs=all"]),
+            (os.clone(), Some(StreamLogs::All))
+        );
+        assert_eq!(
+            stream_logs(&["relish", "netboot", "os", "--stream-logs=units"]),
+            (os.clone(), Some(StreamLogs::Units))
+        );
+        // The value needs `=`, so a directory after the flag stays the
+        // directory.
+        assert_eq!(
+            stream_logs(&["relish", "netboot", "--stream-logs", "lab"]),
+            (PathBuf::from("lab"), Some(StreamLogs::All))
+        );
+        assert!(parse(&["relish", "netboot", "os", "--stream-logs=kernel"]).is_err());
     }
 
     #[test]

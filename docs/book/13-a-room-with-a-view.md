@@ -221,9 +221,20 @@ the borrow. `let ... else` is the Rust way to say "bind this or leave": the
 is known to exist.
 
 `scale_refusal` lives on `AppSpec` and returns `Option<ScaleRefusal>`, a
-three-variant enum. An agent's `relish agent propose scale` (Chapter 19)
+four-variant enum. An agent's `relish agent propose scale` (Chapter 19)
 calls the same method, so a person and an agent are refused for exactly the
 same things, each with its own wording.
+
+The fourth variant, `TooMany`, came from the November 2026 audit (#2368).
+`replicas` is a `u32`, so `relish scale web --replicas 4000000000` used to
+commit. The leader then planned four billion replicas in memory and died,
+and so did each leader elected after it, because they all read the same
+desired state. A count above `MAX_REPLICAS` (ten thousand) is now refused
+in three places that share the one constant: `relish apply` and `relish
+lint` (`validate_app`), the scale handler, and a scale proposal. The
+`Replicas` deserialiser doesn't enforce it. If it did, desired state that
+already held a larger count would fail to load, and you couldn't scale it
+back down.
 
 Two smaller decisions are worth a sentence each. We re-apply the *stored*
 spec, whose images are already bound to digests, so a scale never quietly
@@ -731,3 +742,7 @@ where replacements go, and a replica that's starting now may be ready by the
 time you pull the plug. Still, a red `goes down` line before a reboot beats
 finding out from the pager after it.
 
+
+### The same pattern on a monitor
+
+The appliance's console on tty1 (#2150) is a second ratatui program built the same way: messages, one reducer, views that only read the state, `TestBackend` snapshots. It doesn't reuse this chapter's views. It has six tabs of its own and a hidden seventh, a game whose kill mode chapter 8 describes. It's read-only unless the cluster turns that mode on, and draws for the Linux console's 16 colours and kernel font. Chapter 15a, "A screen with no login", walks through it.

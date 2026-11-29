@@ -17,10 +17,13 @@ Four commands do it all:
 
 CI runs them against QEMU VMs on every change to the image. On x86_64 it
 runs the lot: netboot installs, claimed and seeded clusters, an OS update
-and a broken update falling back. On aarch64 it runs the boot test only. The hardware it's built for is the Dell Wyse 3040,
-netbooted from a Mac, and 0.3.0's exit test takes three of them from
-power-on to a working cluster. Other firmware may still have surprises;
-"What's missing" lists the ones we know of.
+and a broken update falling back. On aarch64 it runs the boot test only.
+The hardware it's built for is the Dell Wyse 3040, netbooted from a Mac.
+The exit test took three of them from power-on to a working three-node
+cluster in about 25 minutes
+([the Wyse lab record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md)).
+Other firmware may still have surprises; "What's missing" lists the ones
+we know of.
 
 ## What you need
 
@@ -149,6 +152,16 @@ A few options for real networks:
   `--interface eth0` (or `--address 192.168.1.20`).
 - `--mac d8:9e:f3:12:34:56`, once per machine, answers only those machines.
   Anything else on the LAN that network-boots is left alone.
+
+Trust the install LAN. The installer checks every byte of the image it
+writes, so nobody on the LAN can make a machine install something else. But
+relish believes a machine's reports (its used disk, and that it installed)
+only from the address that machine's own DHCP request came from or asked
+for, and DHCP itself isn't authenticated: a host on the LAN that forges DHCP
+requests can still stall an install. If the log says `no install ticket` for
+a machine you're installing, its boot script came from another address than
+its DHCP request; it installs, but relish can't record it or ask you about
+its disk.
 - `--http-port 8081` serves HTTP on another port than 8080, for a serving
   machine where 8080 is taken. The machines are told the port, so nothing
   else changes. Open that port instead of 8080 in its firewall.
@@ -238,8 +251,7 @@ a USB-C or Thunderbolt Ethernet adapter, and a few things are different:
 ### The Wyse lab
 
 The lab we built this for is a Mac on a USB-C Ethernet adapter, a gigabit
-switch, and Dell Wyse 3040s (three for the release gate, ten in the full
-lab). It runs either of two ways.
+switch, and three Dell Wyse 3040s. It runs either of two ways.
 
 **On the home network.** The switch plugs into the home router, which hands
 out the addresses, with a reservation for each Wyse and one for the Mac's
@@ -391,14 +403,39 @@ They print among the netboot server's own lines, named by the machine's MAC:
 ```
 log 6c:4b:90:12:34:56: reliaburger-install: target /dev/mmcblk0, 7818 MB
 log 6c:4b:90:12:34:56: [    9.412871] r8169 0000:01:00.0 enp1s0: Link is Up - 1Gbps/Full
-log 6c:4b:90:12:34:56: reliaburger: bun not healthy after 120 s on OS 2026.47.228
+log 6c:4b:90:12:34:56: reliaburger: bun not healthy after 150 s on OS 2026.47.228
 ```
 
-Each line also goes to `os/logs/<mac>.log`. The machine's first line on
+Each line also goes to `os/logs/<mac>.log`. Three machines booting at once
+send hundreds of kernel lines each, so to keep the screen to what's
+happening, print only the boot units' lines:
+
+```sh
+sudo relish netboot os --stream-logs=units
+```
+
+```
+log 6c:4b:90:12:34:56: reliaburger-netlog: streaming from 192.168.1.77 (enp1s0 6c:4b:90:12:34:56) to 192.168.1.20:6666
+log 6c:4b:90:12:34:56: [    9.412871] install[412]: reliaburger-install: target /dev/mmcblk0, 7818 MB
+log 6c:4b:90:12:34:56: [   31.554310] reliaburger-boot-check: reliaburger: bun healthy on OS 2026.47.228
+```
+
+`--stream-logs` on its own, or `--stream-logs=all`, prints every line.
+`--stream-logs=units` prints the lines of the installer, the boot check, bun,
+the seed and the clock wait, and the machine's hello, which names its MAC.
+It leaves the kernel's other lines out, except a panic, an oops or a `BUG:`,
+which always print. Write the value with `=`: a word after a bare
+`--stream-logs` is the netboot directory. Either way, every line goes to
+`os/logs/<mac>.log`, so `tail -f os/logs/<mac>.log` shows one machine's whole
+kernel log.
+
+The machine's first line on
 each boot names its MAC, so it keeps its name when your router gives the
 installed system a different address from the one it network-booted with. A
 line from a machine `relish netboot` didn't answer shows as
-`log <address> (not served):`.
+`log <address> (not served):`, and goes to `os/logs/unserved.log` with the
+address in front, one file for all such senders. Each file stops growing at
+64 MiB, and relish says so once; later lines only print.
 
 - The installer writes your machine's address into `reliaburger/netlog.conf`
   on the installed disk's EFI partition. On each boot, once the network is up,
@@ -409,7 +446,7 @@ line from a machine `relish netboot` didn't answer shows as
 - It's UDP: lines can be lost, and nothing is retried.
 - The lines cross your LAN unencrypted, and anyone on it can send lines to
   the listener. That's why it's off unless you ask for it. To stop a machine
-  sending, delete `reliaburger/netlog.conf` from its EFI partition.
+  sending, run `relish os boot-logs --off` (below).
 
 To listen without serving anything, say while an installed machine reboots,
 run only the listener. It doesn't need root:
@@ -419,8 +456,54 @@ relish machines logs --interface en7 --dir os
 ```
 
 It listens on UDP 6666 until Ctrl-C. Without `--dir` it only prints. It
-answered no machine, so it names each line by its address, marked
-`(not served)`.
+answered no machine, so it names a machine by the MAC in its first line, and
+with `--dir` that machine's lines go to `os/logs/<mac>.log`. It names at most
+64 machines that way, since anyone can send such a line. Lines from any other
+sender print marked `(not served)` and go to `os/logs/unserved.log`.
+
+#### Turn boot logs on or off later
+
+Once the machines are a cluster, `relish os boot-logs` shows where each one
+sends its boot logs, and changes it. Any token can show it. Changing it
+needs a cluster-wide admin token, since the lines carry the node's whole
+kernel log; an admin token scoped to namespaces gets 403. Each change is
+audited as `os.boot_logs_set`, with the target or `off`:
+
+```sh
+relish os boot-logs                          # where each node sends them
+relish os boot-logs --to 192.168.1.20        # to this machine, UDP 6666
+relish os boot-logs --to 192.168.1.20:7000   # another port
+relish os boot-logs --off                    # stop
+relish os boot-logs --off --node home-3      # one node (repeat --node for more)
+```
+
+```
+Boot logs go to 192.168.1.20:6666 over UDP, in cleartext, from now on. `relish machines logs` on that machine shows them.
+
+NODE                 BOOT LOGS
+home-1               to 192.168.1.20:6666
+home-2               to 192.168.1.20:6666
+laptop               not an appliance
+```
+
+Each node's bun rewrites `reliaburger/netlog.conf` on its EFI partition, or
+deletes it for `--off`, so the setting holds across reboots and OS updates.
+It also takes effect now: with `--to` the node starts streaming straight
+away, saying hello to the listener, and with `--off` it switches the
+kernel's netconsole off. With `--to`, the node then checks that the kernel
+really sends to the new target. If it doesn't (no route to the listener,
+say), or `--off` couldn't switch netconsole off, the node gives the reason in
+brackets, and the next boot tries again from the file. A node that isn't an
+appliance shows as `not an appliance` and is left alone. A node whose bun is
+older than 0.3.3 has no boot-logs setting, and shows as failed until you
+upgrade it. With `--to` or `--off`, the command fails if any node didn't
+answer, or if no node is an appliance; showing the setting never fails, and
+a node that didn't answer is a row in the table. A node that didn't answer may still have written the file before
+the connection dropped, so run `relish os boot-logs` to see where it stands. The target must be
+one machine's IPv4 address, as netconsole needs: not a broadcast,
+multicast, loopback or `0.0.0.0` address. With `-o json`, each node has a
+`state` of `on` (with its `target`), `off`, `not_an_appliance` or `failed`
+(with a `reason`).
 
 ### Without network boot
 
@@ -568,7 +651,8 @@ relish wtf
 ```
 
 All of them alive, all three in the council, and nothing to fix. Each
-machine's monitor shows its name, address and whether bun is running.
+machine's monitor shows its dashboard ("The console", below): the Status
+tab names the machine and its address, and says whether bun is running.
 
 relish keeps one current cluster, in `~/.reliaburger/context.json`. The
 claim makes the new cluster that one, unless another cluster's context is
@@ -709,7 +793,7 @@ relish wtf
 ```
 
 All of them alive, in the council, and nothing to fix. Each machine's
-monitor shows its name, address and whether bun is running.
+monitor shows its dashboard ("The console", below).
 
 A machine only looks for a seed until it has one, and waits up to ten
 seconds for the stick. So a stick left in later changes nothing.
@@ -762,6 +846,163 @@ cp -R ~/home-cluster/stick/seeds /Volumes/RBSEED/
 A stick seed can sit in a drawer for up to a week, so nothing opens a
 firewall for it: if its address is outside `--network`, the existing nodes
 drop it until you add it to their `[security] bootstrap_peers`.
+
+## The console
+
+Each machine's monitor shows a small dashboard. There's no login, so it's
+read-only: anyone at the keyboard can look, and nothing they press changes
+the node. The one exception is the invaders game's kill mode, which is off
+until a cluster admin turns it on ("Invaders", below). The console never
+shows secrets, tokens or environment variables.
+
+```
+ Reliaburger OS 2026.47.228 | home-1 | cluster home                 bun running
+ [1 Status]  2 Metrics   3 Workloads   4 Cluster   5 Versions   6 Logs
+┌ 1 Status ────────────────────────────────────────────────────────────────────┐
+│Node       home-1                                                             │
+│Cluster    home                                                               │
+│Address    192.168.1.51                                                       │
+│MAC        d8:9e:f3:12:34:56                                                  │
+│bun        running (0.3.3)                                                    │
+│                                                                              │
+│Cluster HEALTHY, no problems (home-1 answered at 15:06:40)                    │
+│wtf        0 critical, 1 warning                                              │
+│nodes      3 alive, 0 suspect, 0 dead                                         │
+│council    leader home-1 (term 4), 3/3 voters, quorum ok, 0 lagging           │
+```
+
+| Key | Does |
+| --- | --- |
+| `1` to `6` | pick a tab |
+| `←` `→`, `Tab`, `h` `l` | the previous or next tab |
+| `↑` `↓`, `k` `j`, `PgUp` `PgDn` | scroll a list, or back through the logs |
+| `Home`, `End` | back to the top, or the newest log line |
+| `q` | quit, on any terminal but tty1 (an SSH session) |
+
+| Tab | Shows | From |
+| --- | --- | --- |
+| 1 Status | who the machine is, then `relish status`'s lines and `wtf`'s counts, the ones that need attention first | the machine, bun's summary, `wtf` every five minutes |
+| 2 Metrics | CPU, memory, the data partition and the network, with four minutes of history | the machine |
+| 3 Workloads | the instances on this node: state, restarts, CPU and memory | bun (`/v1/top`) |
+| 4 Cluster | gossip's members and Raft's leader, term and quorum, then every node's role, applied and log index and lag | bun's summary and every node's council view |
+| 5 Versions | the OS image, kernel, bun, runc, systemd and Buildah | the machine |
+| 6 Logs | the journal of `reliaburger` and `reliaburger-boot-check` | `journalctl` |
+
+A tab asks only while it's on screen: nothing runs `journalctl` while you
+read the Status tab. A panel that can't refresh keeps what it last showed
+and says when that was.
+
+**When bun doesn't answer**, the Status tab is the screen the appliance
+always had: name, cluster, address, MAC and bun's state. That's the one a
+boot, a fallback or a claim needs. Metrics, Versions and Logs read the
+machine itself, so they still work; Workloads and Cluster say bun isn't
+answering. An unclaimed machine shows its claim key twice, once as text and
+once in large letters you can read from across the room.
+
+The console reads bun as its own principal, `__console`: read-only, with
+a token derived from the cluster's master key, which the console reads as
+root. A monitor on one node shows the whole cluster, as `relish status`
+would. `wtf`'s token-lifetime check needs an admin, so the console leaves
+it out instead of counting it as unknown.
+
+Know what that token is before you rely on it:
+
+- **It's valid on every node for the life of the cluster.** Every node
+  derives the same value, and there's no master-key rotation, so it can't
+  be revoked or rotated on its own. `relish token list` doesn't show it,
+  and `relish token revoke` can't reach it.
+- **Only root on a node can derive it**, from `/etc/reliaburger/master.key`.
+  Root there already holds the master key, which is far more than this
+  read-only token gives.
+- **It only reads the API.** The dashboard's login (`/ui/session`) and the
+  image registry don't accept it.
+
+### Invaders
+
+`7` opens a tab the tab bar doesn't show: a game with one invader for each
+running app instance on this node, labelled `web-0` and so on (with the
+namespace in front only when two would read the same). Jobs get none. The formation marches once a second, five invaders to a row and up to
+three rows; the rest wait off the field.
+
+| Key | Does |
+| --- | --- |
+| `h` `l`, `←` `→` | move the cannon |
+| `space` | fire |
+| `r` | bring every invader back |
+| `Tab`, `1` to `6` | leave the game |
+
+The top line says whether kill mode is on. While it's off, a hit only pops
+the invader, and nothing on the node changes.
+
+**Kill mode** makes a hit kill the instance the invader stands for. It's a
+cluster setting, never a node one, because a switch on the machine would be
+a switch for whoever stands at its keyboard. Only an unscoped cluster admin
+can change it:
+
+```bash
+relish os settings                       # shows [appliance] and whether kill mode is on
+relish os settings --set appliance.toml   # replaces it
+```
+
+where `appliance.toml` says
+
+```toml
+[appliance]
+console_chaos = true
+```
+
+`--set` replaces the whole `[appliance]` section, so a key you leave
+out is off, and a misspelt one is refused. The change is audited as
+`os.settings_set`. Set `console_chaos = false`, or leave it out, to turn kill
+mode off again.
+
+Kill mode covers every namespace on the node: the console's invaders stand
+for every app instance there, whoever's it is. Turn it on only on a cluster
+where anyone at a keyboard may kill any of them.
+
+Each node reads the setting from its own copy of the council's state when
+it's a council member, and asks the leader when it isn't (a node without a
+Raft seat, or one removed from the council). If it can't get an answer,
+kill mode is off there.
+
+A hit in kill mode is the request `relish fault kill web --instance ID
+--node NODE` sends, from the console's principal `__console`, and the node
+treats it as one:
+
+- **The node needs a fault policy.** Its `[testing] allowed_operations` must
+  include `inject_workload_faults` ("Breaking things on purpose" has the
+  section). A cluster made with `relish cluster create --bare-metal --faults`
+  or `relish machines claim --create --faults` has one on every node; without
+  it, each kill is refused and the invader comes back.
+- **Smoker's rails apply.** A kill that would take a service's last running
+  replica is refused, and the invader comes back with the reason underneath.
+  A killed replica counts as gone for ten seconds, so two kills in quick
+  succession, from the console or `relish fault kill`, can't take the last
+  one between them. A kill stays on `relish fault list` for those ten seconds.
+- **An unclear answer isn't a no.** If bun doesn't answer in time, or answers
+  with a server error, the kill may still land, so the game says it doesn't
+  know and holds fire until the workload list shows whether the instance
+  died, for up to 30 seconds.
+- **It's on the record.** `relish fault list` shows the kill, and the events
+  and `relish audit --action 'fault.*'` name `__console` as who did it.
+
+The console may send that one kind of request and nothing else: a kill of
+one named app instance on its own node, with no `--include-leader` and no
+`--override-safety`. Anything else from the console is refused, kill mode
+or not.
+
+### Over SSH
+
+`bun appliance console` runs it on whatever terminal it's started from, so
+on a lab image, whose sshd runs, `ssh -t root@home-1
+/var/lib/reliaburger/bin/bun appliance console` shows the same dashboard in
+your own terminal. There, and on any terminal other than tty1, `q` quits.
+On tty1 nothing quits it: it's the only thing on the screen.
+
+A node that runs a newer bun on an OS image from before the dashboard
+(0.3.0 to 0.3.2) still shows it, but without keys: that image's unit gives
+the console no keyboard, so it stays on the Status tab until the OS is
+updated.
 
 ## Take the tour
 
@@ -823,11 +1064,15 @@ you turned `require_signatures` on.
 
 Each node keeps two copies of the operating system: the one it runs, and a
 spare slot for the next. An update goes into the spare slot. The node reboots
-into it with three tries, and it's only marked good once bun is healthy
-again. If bun doesn't come up, the node goes back to the previous version by
-itself after the third try. Each try waits up to 90 seconds for bun, so on a
-Wyse 3040, which takes about a minute to boot, a broken update is back on the
-old version in about 9 minutes.
+into it with two tries, and it's only marked good once bun is healthy again
+and the node has a network address. If either is missing 150 seconds after
+the kernel starts, the try fails, and after the second the node goes back to
+the previous version by itself. The check doesn't wait for the network to
+come up, so a node whose network never comes up on the new version falls
+back too, rather than staying cut off. On a Wyse 3040, two tries should
+fall back in about 8 minutes 20 seconds. The lab timed the older three-try
+check at 10 min 28 s and 11 min 38 s; the two-try check's run on the
+Wyses is still to come.
 
 bun does this across the cluster, one node at a time. See what each node runs
 and what the newest release is:
@@ -857,16 +1102,20 @@ leader takes the nodes in turn: workers first, then the council (only while
 the others can keep a majority), and itself last. For each node it first
 moves the workloads it can elsewhere, then tells the node to update. The node
 downloads the release from GitHub, checks its signature against the key its
-own image carries and every file against the release's `SHA256SUMS`, writes
-it into the spare slot and reboots. Once it's healthy on the new version, the
+own image carries and every file against the release's `SHA256SUMS`, checks
+that the UKI is built for its own architecture, writes it into the spare slot
+and reboots. Once it's healthy on the new version, the
 leader moves on. Apps with a managed volume or a host-path mount (a volume
 with a `source`) stay with their data and are back when the node is, a minute
 or two later. While a node drains and updates it takes no new work, and
 `relish nodes` and `relish status` say it's cordoned by the OS rollout.
 
 If a node comes back on its old version, because the new one failed its boot
-checks three times, or doesn't come back within 45 minutes, the rollout
-pauses and `relish os status` says which node and why. `relish os resume`
+check on both tries, or doesn't come back within 45 minutes, the rollout
+pauses and `relish os status` says which node and why. A download that
+stops delivering bytes for a minute (`download stalled for 60 s`), or a
+`systemd-sysupdate` that runs past 20 minutes, fails the node's update with
+that reason, so the rollout pauses on it at once rather than after 45 minutes. `relish os resume`
 tries that node again; `relish os abort` stops, leaving each node on the
 version it has. A node that's already on the target is skipped, so after
 adding machines from an older image, run `relish os upgrade` again to bring
@@ -948,7 +1197,7 @@ openssl pkeyutl -verify -pubin -inkey next/lab-signing-key.pub.pem -rawin \
 
 `next/` also holds a broken version, two build numbers on (`2026.41.9`),
 whose bun starts and never gets healthy. The channel doesn't name it. It's there to test the
-fallback: a node updated to it fails its boot checks three times, then comes
+fallback: a node updated to it fails its boot check twice, then comes
 back on the version it ran before, by itself. CI rolls it out on every x86_64
 build and records how long that took. To try it on one machine, stage it
 there with the image's `os-stage` and reboot:
@@ -986,5 +1235,6 @@ across a cluster you care about.
   the council, and taking one down would leave the other without a majority,
   so `relish upgrade start` and `relish os upgrade` refuse. Use three or more.
 
-The design and the test results are in `docs/plans/2026-09-28-plan-appliance-lab.md`.
+The design is in `docs/plans/2026-09-28-plan-appliance-lab.md`, and the
+hardware results in `docs/qualification/2026-11-20-wyse-3040.md`.
 The QEMU lab that exercises all of this without hardware is in `image/lab/`.

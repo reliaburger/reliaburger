@@ -1,13 +1,18 @@
 # A laptop cluster
 
-The command below installs the published, signed 0.3.2 release
-(23 November 2026) and builds a laptop cluster from it. A laptop cluster is a
+The command below installs the published, signed 0.3.3 release
+(27 November 2026) and builds a laptop cluster from it. A laptop cluster is a
 development cluster: until 1.0.0, Reliaburger is for developers and
-enthusiasts trying it out, not for production. The two cold installs of the
-0.1.0 release candidate on Apple silicon took 178 s and 282 s from the first `curl`
-to a ready three-node cluster ([record](qualification/2026-09-27-v0.1.0-release-closure.md#how-it-ended)).
-Linux hosts haven't been measured yet, and your connection and what's already
-cached decide most of the time.
+enthusiasts trying it out, not for production. From the first `curl` to a
+ready three-node cluster, with empty caches, 0.3.3's two staged installs on
+Apple silicon took 87 s
+([record](qualification/2026-11-27-v0.3.3-staged-install-apple-silicon.md))
+and 70 s
+([record](qualification/2026-11-27-v0.3.3-staged-install-apple-silicon-2.md)).
+On clean Linux hosts the published 0.2.8 took a median of 84.8 s on x86_64
+and 83.2 s on arm64, over three installs each
+([record](qualification/2026-11-12-v04-cold-installs-linux.md)). Your
+connection and what's already cached decide most of the time.
 
 It runs on macOS on Apple silicon, or on Linux (x86_64 or arm64) with QEMU and
 KVM. Intel Macs aren't supported from 0.2.2: the installer refuses one and
@@ -27,12 +32,16 @@ relish dashboard             # Ctrl-C stops the browser connection
 
 `--laptop` picks the laptop cluster. Run the installer with no flag and it
 only explains the choices, then exits with status 2 having downloaded nothing:
-`--laptop` for this computer, `--install-only` for the CLI alone when the
-cluster runs on Linux machines you already have (the
+`--laptop` for this computer, `--ssh MACHINES` to put a node on each Linux
+machine you already have over SSH, and `--install-only` for the CLI alone
+when you set those machines up by hand (the
 [Linux servers guide](linux-servers.md) walks through `relish init` and
-`relish join`), and netbooting machines into a cluster, which is planned but
-not built. An unknown option gets the usage and status 2. Options after
-`--laptop` that aren't the installer's own go to `relish setup --quickstart`.
+`relish join`). To install Reliaburger's own OS on spare machines over the
+network, install the CLI with `--install-only`, then follow the
+[appliance chapter](manual/17_appliance.md) (`relish manual appliance`):
+`relish image download --dir os`, then `sudo relish netboot os`. An unknown
+option gets the usage and status 2. Options after `--laptop` that aren't the
+installer's own go to `relish setup --quickstart`.
 
 The installer says what it's fetching before each download (for example
 `Downloading relish v0.2.6 for macos-aarch64 (95.1 MiB)...`), draws curl's
@@ -93,6 +102,18 @@ source: the guest image ships with Ubuntu's time daemon (chrony on 26.04)
 disabled, and provisioning disables chrony or systemd-timesyncd on a stock
 Ubuntu image. With both running, they fought, and the guest clock jumped back
 about 0.1 s every 10 s.
+
+The VMs don't update themselves. The guest image ships with Ubuntu's
+`apt-daily.timer`, `apt-daily-upgrade.timer` and `unattended-upgrades` masked,
+and provisioning masks them on a stock image or an older guest image too.
+Where needrestart is installed, it's set to list the services it would restart
+and restart none. Left on, they upgraded libc in a guest and restarted Bun
+without warning: a short API outage, with every workload restarted
+([#2274](https://github.com/reliaburger/reliaburger/issues/2274)). A laptop
+cluster is disposable, and each release builds its guest image again from a
+pinned Ubuntu image, so the guest's packages change with releases, never under
+a running cluster. Security updates arrive with Reliaburger releases: upgrade
+`relish` and build a fresh cluster to pick them up.
 
 For a smaller single-node cluster:
 
@@ -248,14 +269,37 @@ RELIABURGER_HOME=/absolute/path/to/isolated-state \
 
 This bypasses release downloads for those two operator-supplied binaries. With
 no release to take the built guest image from, it boots the stock Ubuntu cloud
-image that image is built from, checked against its pinned SHA-256, and each VM
-installs the node packages from Ubuntu's mirrors at first boot: expect each
-boot to take 15–40 s longer, or much longer when the mirror is slow. The
-stock Ubuntu 26.04 image also can't name its network interface on its first
-boot, so setup restarts each VM once. If setup stops at its deadline, rerun
-the same command to resume. It still verifies the Lima archive. It prints a
-notice and does not count as qualification of a signed, downloadable release.
-Use the same `RELIABURGER_HOME` for subsequent CLI and lifecycle commands.
+image that image is built from, checked against its pinned SHA-256. That's
+much slower than a release. The stock Ubuntu 26.04 image can't name its
+network interface on its first boot (it renames `eth0` to `enp0s1` and
+stalls), so on a Mac the boot watchdog restarts each VM about 30 s in, with
+the note "restarted a VM whose console went silent". The second boot then
+installs the node packages from Ubuntu's mirrors, which took about 130 s on
+the Mac Studio: roughly 200 s per VM in all, or longer when the mirror is
+slow. A release image boots in about 65 s. If setup stops at its deadline,
+rerun the same command to resume. It still verifies the Lima archive. It
+prints a notice and does not count as qualification of a signed, downloadable
+release. Use the same `RELIABURGER_HOME` for subsequent CLI and lifecycle
+commands.
+
+To test a change to the guest image itself, boot one you built with
+`scripts/release/build_guest_image.sh` instead of the stock image. Name it,
+and the SHA-256 you expect it to have, in two environment variables:
+
+```sh
+RELIABURGER_HOME=/absolute/path/to/isolated-state \
+  RELIABURGER_DEV_GUEST_IMAGE=/absolute/path/to/guest-aarch64.qcow2 \
+  RELIABURGER_DEV_GUEST_IMAGE_SHA256="$(shasum -a 256 /absolute/path/to/guest-aarch64.qcow2 | cut -d' ' -f1)" \
+  target/debug/relish setup --quickstart \
+  --development-binaries /absolute/path/to/linux-binaries
+```
+
+The image must be for the host's architecture, since a laptop's VMs run its
+own. Setup hashes the file and refuses it unless the digest matches, then
+boots it with no package installs and no restart, like a release image. These
+variables are for development only: setup refuses them without
+`--development-binaries`, so a release quickstart always boots the signed
+release image.
 
 The [release runbook](releasing.md) lists the gates a candidate passes before
 it's published, including clean-host timing, interrupted setup, real container

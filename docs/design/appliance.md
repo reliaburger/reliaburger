@@ -2,6 +2,8 @@
 
 **Component:** the appliance OS, `relish netboot`, `relish machines claim`, `relish os`
 **Status:** Shipped in 0.3.0 (#401–#406); the Wyse exit test (#407) runs alongside the release
+**Reconciled against:** not reconciled
+**Sketches:** §5 (what's deferred)
 
 ---
 
@@ -152,7 +154,23 @@ passes the kernel command line, and with Secure Boot on a UKI ignores it.
   is written, its hash checked and its boot entry made. Fetching the
   installer records nothing, so a machine whose install failed gets the
   install script again. A disk report (`POST /disk`) needs the ticket too,
-  once per ticket. At most 256 tickets are outstanding, each for an hour.
+  once per ticket. At most 256 tickets are outstanding, each for an hour,
+  and a machine holds one: a new ticket cancels its older one.
+- A ticket goes only to the address the machine's latest DHCP request (to
+  UDP 67 or 4011, from an address of its own) came from, or asked the LAN's
+  DHCP server for (option 50 in a broadcast DHCPREQUEST, ciaddr still
+  0.0.0.0). iPXE takes its boot file from relish's proxy offer and its
+  address from the LAN's server, and that address needn't be the one the
+  firmware asked from on 4011: in CI's reinstall the firmware asked from
+  `.111` and iPXE fetched `boot.ipxe` from `.110`. A `boot.ipxe` from
+  anywhere else gets the install script without a ticket, and relish logs
+  that it withheld one. So a host that only speaks HTTP can't mark another
+  machine installed, ask a question about its disk, or fill the ticket table.
+  This isn't authentication: DHCP isn't authenticated either, so a host that
+  forges a DHCP request with another machine's MAC, or spoofs its address
+  (which needs ARP spoofing to win the TCP handshake), can still get that
+  machine's ticket. The install LAN is trusted for availability; image
+  integrity doesn't depend on it, since the installer checks signed sums.
 - `--for` doesn't cut an install off: when it's up, relish waits up to 20
   more minutes for installs that were sent the install script and haven't
   reported.
@@ -160,6 +178,14 @@ passes the kernel command line, and with Secure Boot on a UKI ignores it.
   gets the installer once per run.
 - A machine whose wipe was declined this run gets a script that boots its
   disk.
+- With `--stream-logs` (and in `relish machines logs`), boot log lines from
+  a machine relish answered go to `logs/<mac>.log`; lines from any other
+  address, which anyone can forge, share `logs/unserved.log`, each prefixed
+  with its address. `relish machines logs` answers nobody, so there the
+  machine's hello names it instead, for at most 64 machines: a hello can
+  name any MAC, and past that strangers share `unserved.log` again. At most 64 files are open at once (the one written
+  longest ago is closed, and reopened in append mode if needed), and each
+  stops at 64 MiB, after which its lines only print.
 
 ### 2.5 Refusing to start beside another boot server
 
@@ -350,7 +376,10 @@ and open no window. A machine outside the network the cluster admits
 ### 3.5 Seeds and the prepare state machine
 
 A seed is a gzipped tar of at most 1 MiB, with safe relative paths only
-(`src/appliance/seed.rs`). `seed.toml` (schema 1) names the `cluster`, the
+(`src/appliance/seed.rs`). Unpacked, it holds at most 64 entries and 4 MiB
+of files, each at most 1 MiB; the parser adds up the sizes the tar headers
+state and refuses a seed past either limit before reading the entry that
+crosses it, so a body that gzip shrank a thousand to one can't fill memory. `seed.toml` (schema 1) names the `cluster`, the
 `node`, the `role` (`create` or `join`), `advertise`, `peers` and
 `operators`. A create seed may also set `council_size` and `faults =
 "development"`. A join seed has `[join] members, ca_fingerprint, token`.
@@ -438,9 +467,13 @@ ordinary join tokens up to an hour).
 | `relish os status` | the active rollout, and the last one |
 | `relish os resume` | restart a paused rollout |
 | `relish os abort` | stop a rollout |
+| `relish os boot-logs [--to ADDRESS[:PORT] \| --off] [--node NODE]…` | where each node streams its boot logs (#2149), or change it |
 
 The API is `POST /v1/os/stage` and `/v1/os/rollout/{start,resume,abort}`,
-all admin, and `GET /v1/os/rollout`, for any token. relish reads the channel
+all admin, and `GET /v1/os/rollout`, for any token. `GET /v1/os/boot-logs`
+(any token) and `POST /v1/os/boot-logs` (unscoped admin) read and rewrite
+`reliaburger/netlog.conf` on that node's own ESP (`src/os/netlog.rs`); relish
+asks each node in turn, as `relish os list` does. relish reads the channel
 only to pick a version. Each node checks what it downloads against the keys
 its own image carries.
 
@@ -504,11 +537,25 @@ appliance or is already updating to another version. Then, off the request:
 2. Download exactly three files, the UKI, `usr.<uuid>.raw.zst` and
    `usr-verity.<uuid>.raw.zst`, into a private `.incoming` directory,
    checking each one's hash, then move them into staging.
+   The signed sums don't name the architecture (both builds name their files
+   the same), so the node also reads the UKI's PE header and refuses one whose
+   machine type (0x8664 x86_64, 0xAA64 aarch64) isn't its own. Binding the
+   architecture into what is signed, by passing the channel's per-architecture
+   `sums_sha256` in the directive, would change the wire format; it hasn't
+   been done.
 3. Run `systemd-sysupdate` with `/usr/lib/reliaburger/sysupdate.d`. It writes
    `/usr` and its verity into the inactive slot, and the UKI into
-   `/EFI/Linux` with three tries left (`TriesLeft=3`). Its own verification is
+   `/EFI/Linux` with two tries left (`TriesLeft=2`). Its own verification is
    off, because bun has already checked every byte.
 4. Reboot.
+
+Every step is bounded, so staging ends in `Rebooting` or `Failed`, never in a
+`Staging` only a bun restart clears: 30 s to connect, 60 s with no bytes
+arriving on a download (there's no limit on a whole download), 1 MiB for
+`SHA256SUMS` and its signature, 20 minutes for `systemd-sysupdate` and 2 for
+the reboot command, whose child is killed when it runs over. The defaults are
+`StagingTimeouts`; tests shorten them. A `Failed` node pauses the rollout with
+its reason, and `resume` starts a fresh attempt.
 
 The node's progress is in `/var/lib/reliaburger/os-update.json` (Idle,
 Staging, Rebooting, Failed) and in `/v1/version` as `os_version` and
@@ -516,29 +563,48 @@ Staging, Rebooting, Failed) and in `/v1/version` as `os_version` and
 
 **Boot counting.** `reliaburger-boot-check.service` is required by
 `boot-complete.target`, so `systemd-bless-boot` marks the new UKI good only
-once bun answers as healthy. It allows 90 seconds on a counted boot and 300
-seconds otherwise, and the clock doesn't start until prepare is done. The
-clock is seconds since boot (`/proc/uptime`), not the wall clock, which jumps
-when it first syncs: a machine with a flat RTC battery boots behind, and the
-jump would otherwise use the budget up at once. A
-failed check on a counted boot reboots. After three tries systemd-boot falls
-back to the previous UKI, whose `usrhash` pins the old `/usr`. Back on the old
-version, bun turns `Rebooting` into `Failed` ("failed its boot checks, so
-systemd-boot fell back"), which pauses the rollout.
+once the check passes. On a counted boot, the check passes when bun answers
+as healthy *and* the node has a global IPv4 address, and both must happen
+within 150 seconds of the kernel starting. Otherwise it reboots, and after
+two tries systemd-boot falls back to the previous UKI, whose `usrhash` pins
+the old `/usr`. Back on the old version, bun turns `Rebooting` into `Failed`
+("failed its boot checks, so systemd-boot fell back"), which pauses the
+rollout. Any other boot needs only bun, gets 300 seconds from the check's
+start once prepare is done, and never reboots. The clock is seconds since
+boot (`/proc/uptime`), not the wall clock, which jumps when it first syncs: a
+machine with a flat RTC battery boots behind, and the jump would otherwise
+use the budget up at once.
 
-The 90 s is a trade between the two ways the check can be wrong. Too long,
-and a broken update takes three times too long to fall back: a Wyse 3040
-spends about 65 s per try booting, rebooting and in firmware before the
-check starts, so with 120 s its fallback took 10 min 28 s, past the 10
-minutes S5 allows (#2143). 90 s brings that to about 9 minutes. Too short,
-and a slow but healthy first boot of a good update gets rolled back. The
-slowest healthy start is the 30 s clock wait below on a LAN with no NTP,
-plus bun's own start-up, which took 38 s on the 3040, so 90 s still leaves
-about 20 s spare. Three tries stay, so one transient failure doesn't roll a
-good update back. `image/tests/test_fallback_limit.py` models the Wyse's
-fallback from its measured timings and fails if the budget would take it
-past 10 minutes; `test_time_wait.py` fails if the budget no longer covers the
-slowest healthy start.
+The check isn't ordered after the network (#2245). It used to be, behind
+`network-online.target` and `reliaburger-netlog`, and that had two costs. A
+version whose network never came up never started the check, so it never
+failed its tries and never fell back. And every try waited for the network
+before the check's clock started, which made the Wyse 3040's fallback 11 min
+38 s in the 0.3.2 lab. The address is part of passing for the same reason:
+bun answers on the node itself, so without it an update that breaks the
+network would be kept and strand the node.
+
+The 150 s and the two tries are a trade between the two ways the check can
+be wrong, and on the 3040 three tries can't satisfy both. Too long, and a
+broken update falls back too slowly: each try costs the budget plus about
+46 s of reboot and firmware, so two tries come to about 8 min 20 s from the
+reboot into the broken version, inside the 10 minutes S5 allows (#2143).
+Too short, and a slow but healthy first boot of a good update gets rolled
+back. The slowest healthy start on the 3040 is about 134 s from the kernel:
+the network about 66 s in, the 30 s clock wait below on a LAN with no NTP,
+then bun's 38 s. Three tries would need each one under about 118 s to fit
+in 10 minutes, which that boot can't make; the maintainer chose two tries
+(24 November 2026), so a single bad boot still doesn't roll a good update
+back. `image/tests/test_fallback_limit.py` models the Wyse's fallback from
+its measured timings and fails if the budget would take it past 10 minutes;
+`test_time_wait.py` fails if the budget no longer covers the slowest healthy
+start. CI's `os-update.sh --no-link` cuts a VM's link as it reboots into a
+good update, and wants two failed tries and the fallback.
+
+When the node streams its boot logs (#2149), `reliaburger-netlog` gives the
+boot units `StandardOutput=kmsg` through runtime drop-ins. The check is
+already running by then, so it writes its own lines to `/dev/kmsg` once that
+drop-in exists, and they go out with the kernel's.
 
 **Time before bun.** bun and its peers expect a node's wall clock to move
 forward across restarts, so `reliaburger.service` starts after

@@ -32,8 +32,14 @@ pub struct WorkloadInstance {
     pub state: ContainerState,
     /// Health check counters for this instance.
     pub health_counters: HealthCounters,
-    /// Number of times this instance has been restarted.
+    /// Number of times this instance has been restarted, over its life:
+    /// what `relish apps` shows as RESTARTS.
     pub restart_count: u32,
+    /// How far up its backoff the instance is: like `restart_count`, but
+    /// back to 0 once a run lasts [`RESTART_FORGIVEN_AFTER`] (#2373).
+    ///
+    /// [`RESTART_FORGIVEN_AFTER`]: crate::bun::restart::RESTART_FORGIVEN_AFTER
+    pub backoff_step: u32,
     /// When the last restart occurred.
     pub last_restart: Option<Instant>,
     /// Host port allocated for this instance, if any.
@@ -133,6 +139,14 @@ pub struct WorkloadSupervisor<G: Grill> {
     capabilities: PlatformCapabilities,
     budget: std::sync::Arc<super::execution_budget::ExecutionBudget>,
     resource_leases: HashMap<InstanceId, super::execution_budget::ResourceLease>,
+    /// The cgroup hierarchy's app groups, shared with the job runner and the
+    /// executor pools so a namespace cgroup is removed only once none of
+    /// them launches into it (#2324).
+    workload_groups: std::sync::Arc<crate::grill::workload_groups::WorkloadGroups>,
+    /// This node's claim on each app's cgroup group, keyed like
+    /// `app_instances`. Taken before an instance's cgroup is made, dropped
+    /// when the app's last instance retires.
+    cgroup_holds: HashMap<(String, String), crate::grill::workload_groups::WorkloadGroupHold>,
 }
 
 impl<G: Grill> WorkloadSupervisor<G> {
@@ -173,6 +187,37 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 u32::MAX,
             )),
             resource_leases: HashMap::new(),
+            workload_groups: crate::grill::workload_groups::WorkloadGroups::shared(),
+            cgroup_holds: HashMap::new(),
+        }
+    }
+
+    /// Point the app cgroup groups at a stand-in hierarchy.
+    #[cfg(test)]
+    pub(crate) fn set_workload_groups(
+        &mut self,
+        groups: std::sync::Arc<crate::grill::workload_groups::WorkloadGroups>,
+    ) {
+        self.workload_groups = groups;
+    }
+
+    /// Whether this runtime puts workloads in cgroups under the Reliaburger
+    /// hierarchy, the ones [`Self::hold_workload_cgroup`] guards.
+    fn places_workload_cgroups(&self) -> bool {
+        self.grill.honours_cgroup_path() || self.grill.places_host_processes()
+    }
+
+    /// Keep `app_name`'s cgroup group, and its namespace's, while an
+    /// instance of it is launched and runs. Call before the instance's
+    /// cgroup is made; the app's last [`Self::retire_instance`] releases it.
+    pub(crate) fn hold_workload_cgroup(&mut self, app_name: &str, namespace: &str) {
+        if !self.places_workload_cgroups() {
+            return;
+        }
+        let key = (app_name.to_string(), namespace.to_string());
+        if !self.cgroup_holds.contains_key(&key) {
+            let hold = self.workload_groups.hold(namespace, app_name);
+            self.cgroup_holds.insert(key, hold);
         }
     }
 
@@ -182,9 +227,13 @@ impl<G: Grill> WorkloadSupervisor<G> {
     }
 
     /// Reserve an adopted execution before enabling new task admission.
+    ///
+    /// A rolling replacement that can't start rolls back, so a refusal
+    /// here is always a full one: it claims nothing.
     pub(crate) fn reserve_execution(
         &mut self,
         id: InstanceId,
+        app: &crate::meat::AppId,
         resources: crate::meat::Resources,
     ) -> Result<(), BunError> {
         if self.resource_leases.contains_key(&id) {
@@ -192,10 +241,11 @@ impl<G: Grill> WorkloadSupervisor<G> {
         }
         let lease = self
             .budget
-            .try_acquire(resources)
+            .try_acquire_app(app, resources)
             .ok_or(BunError::Capacity {
                 requested: resources,
                 available: self.budget.available(),
+                kind: super::execution_budget::CapacityRefusalKind::Full,
             })?;
         self.resource_leases.insert(id, lease);
         Ok(())
@@ -333,29 +383,42 @@ impl<G: Grill> WorkloadSupervisor<G> {
         app_name: &str,
         spec: &AppSpec,
     ) -> Result<(), BunError> {
-        let refused = |refusal: crate::grill::knobs::KnobRefusal| BunError::DeployFailed {
-            app_name: app_name.to_string(),
-            reason: refusal.to_string(),
-        };
-        let knobs: Vec<_> = spec.runtime_knob_uses().collect();
-        if knobs.is_empty() {
+        self.check_runtime_knobs(spec.runtime.as_ref())
+            .map_err(|refusal| BunError::DeployFailed {
+                app_name: app_name.to_string(),
+                reason: refusal.to_string(),
+            })
+    }
+
+    /// The node gate for a set of runtime knobs, as this node judges it
+    /// now. A restart asks again with the knobs its stored OCI spec
+    /// carries, because `node.toml` may have dropped one since the deploy
+    /// (#1316).
+    pub(crate) fn check_runtime_knobs(
+        &self,
+        knobs: Option<&crate::grill::knobs::RuntimeKnobs>,
+    ) -> Result<(), crate::grill::knobs::KnobRefusal> {
+        let Some(knobs) = knobs.filter(|knobs| !knobs.is_empty()) else {
             return Ok(());
-        }
+        };
         if !self.grill.applies_runtime_knobs() {
             let runtime = match self.grill.runtime_kind_for_host(false) {
                 crate::grill::records::RuntimeKind::Process => "the process runtime",
                 crate::grill::records::RuntimeKind::Apple => "Apple Container",
                 crate::grill::records::RuntimeKind::Runc => "rootless runc",
             };
-            return Err(refused(crate::grill::knobs::KnobRefusal::Unsupported {
-                knobs,
+            return Err(crate::grill::knobs::KnobRefusal::Unsupported {
+                knobs: knobs.uses().collect(),
                 runtime,
-            }));
+            });
         }
-        match &spec.runtime {
-            Some(knobs) => self.runtime_knobs.check(knobs).map_err(refused),
-            None => Ok(()),
-        }
+        self.runtime_knobs.check(knobs)
+    }
+
+    /// The node's host-path policy, for a check that runs off the agent
+    /// loop: a restart approves its app's sources again (#1316).
+    pub(crate) fn host_path_policy(&self) -> super::host_paths::HostPathPolicy {
+        self.host_paths.clone()
     }
 
     /// Full admission check for an app: host-exec/script allowlist (for the
@@ -370,7 +433,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
         self.admit_gpu(app_name, spec.gpu.unwrap_or(0))?;
         self.admit_rootless_limits(
             app_name,
-            spec.memory.is_some() || spec.cpu.is_some(),
+            spec.memory.is_some() || spec.cpu.is_some() || spec.pids.is_some(),
             spec.exec.is_some() || spec.script.is_some(),
         )?;
         self.admit_egress(
@@ -747,13 +810,26 @@ impl<G: Grill> WorkloadSupervisor<G> {
         // couldn't find them and their ports leaked until agent restart.
         // The app's own requests and its sidecars' (#1120).
         let request = crate::meat::admission::app_requests(spec);
+        let app = crate::meat::AppId::new(app_name, namespace);
         let mut leases = HashMap::new();
         for index in indices {
             let id = crate::grill::InstanceIdentity::new(namespace, app_name, *index).instance_id();
-            let lease = self.budget.try_acquire(request).ok_or(BunError::Capacity {
-                requested: request,
-                available: self.budget.available(),
-            })?;
+            let Some(lease) = self.budget.try_acquire_app(&app, request) else {
+                // Every replica is admitted at once, so a refusal claims room
+                // for all of them (#1967). Leases taken so far drop with
+                // `leases`.
+                let share = indices
+                    .iter()
+                    .fold(crate::meat::Resources::default(), |share, _| {
+                        share.saturating_add(&request)
+                    });
+                drop(leases);
+                return Err(BunError::Capacity {
+                    requested: request,
+                    available: self.budget.available(),
+                    kind: self.budget.claim_for_app(&app, share),
+                });
+            };
             leases.insert(id, lease);
         }
         let mut prepared: Vec<WorkloadInstance> = Vec::with_capacity(indices.len());
@@ -801,6 +877,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 state: ContainerState::Pending,
                 health_counters: HealthCounters::new(),
                 restart_count: 0,
+                backoff_step: 0,
                 last_restart: None,
                 host_port,
                 container_ip: None,
@@ -882,8 +959,37 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 let _ = self.port_allocator.release(port).await;
             }
         }
-        self.instances.remove(id);
+        let owner = self
+            .instances
+            .remove(id)
+            .map(|instance| (instance.app_name, instance.namespace));
         self.resource_leases.remove(id);
+        if let Some(key) = owner {
+            self.release_workload_cgroup(key);
+        }
+    }
+
+    /// Remove an app's empty cgroup group, and then its namespace's, once
+    /// no instance of the app is left on this node (#2324). The runtime has
+    /// already removed the instance's own leaf.
+    fn release_workload_cgroup(&mut self, key: (String, String)) {
+        let (app_name, namespace) = &key;
+        if self
+            .instances
+            .values()
+            .any(|instance| &instance.app_name == app_name && &instance.namespace == namespace)
+        {
+            return;
+        }
+        // BLOCKING-OK: a few rmdirs on cgroupfs, an in-memory kernel interface: no disk behind it
+        match self.cgroup_holds.remove(&key) {
+            Some(hold) => hold.release(),
+            // An instance adopted from an earlier run never took a hold.
+            None if self.places_workload_cgroups() => {
+                self.workload_groups.remove_if_idle(namespace, app_name)
+            }
+            None => {}
+        }
     }
 
     /// Get a reference to an instance by ID.
@@ -997,10 +1103,16 @@ impl<G: Grill> WorkloadSupervisor<G> {
             });
         }
 
-        // Check backoff timing
+        // A long run since the last restart forgives the earlier ones, so a
+        // crash after months of uptime waits seconds, not five minutes.
+        if instance.last_restart.is_some_and(|last| {
+            now.saturating_duration_since(last) >= crate::bun::restart::RESTART_FORGIVEN_AFTER
+        }) {
+            instance.backoff_step = 0;
+        }
         let required_backoff = instance
             .restart_policy
-            .compute_backoff(instance.restart_count);
+            .compute_backoff(instance.backoff_step);
         if let Some(last) = instance.last_restart
             && now.duration_since(last) < required_backoff
         {
@@ -1017,6 +1129,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
         instance.state = instance.state.transition_to(ContainerState::Pending)?;
         instance.retry_pending = false;
         instance.restart_count += 1;
+        instance.backoff_step = instance.backoff_step.saturating_add(1);
         instance.last_restart = Some(now);
         instance.health_counters.reset();
 
@@ -1117,6 +1230,7 @@ mod tests {
             health: None,
             memory: None,
             cpu: None,
+            pids: None,
             gpu: None,
             env: Default::default(),
             config_file: Vec::new(),
@@ -1243,9 +1357,16 @@ mod tests {
                 .unwrap_or_default()
                 .is_empty()
         );
+        // The runtime pins its subnet in `.network-leases.json` (and its
+        // lock) when it's built (#2420); no refused app may leave a bundle.
         assert!(
             std::fs::read_dir(root.path().join("bundles"))
-                .map(|mut entries| entries.next().is_none())
+                .map(|entries| entries.filter_map(Result::ok).all(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".network-leases")
+                }))
                 .unwrap_or(true)
         );
     }
@@ -1424,6 +1545,129 @@ mod tests {
             0,
             "removing the app should release its ports"
         );
+    }
+
+    // -- app and namespace cgroups (#2324) -------------------------------------
+
+    /// A supervisor whose runtime places workloads in cgroups, under a
+    /// stand-in hierarchy of plain directories.
+    fn cgroup_supervisor() -> (tempfile::TempDir, WorkloadSupervisor<MockGrill>) {
+        let root = tempfile::tempdir().unwrap();
+        let grill = MockGrill::new();
+        grill.set_honours_cgroup_path(true);
+        let mut sup = WorkloadSupervisor::new(grill, PortAllocator::new(30000, 31000));
+        sup.set_workload_groups(crate::grill::workload_groups::WorkloadGroups::new(
+            root.path(),
+        ));
+        (root, sup)
+    }
+
+    /// Deploy `app` into `namespace` as the agent does: hold its cgroup
+    /// group, then let the "runtime" make each instance's parents. Returns
+    /// the instance IDs.
+    async fn deploy_with_cgroups(
+        sup: &mut WorkloadSupervisor<MockGrill>,
+        root: &std::path::Path,
+        app: &str,
+        namespace: &str,
+    ) -> Vec<InstanceId> {
+        let ids = sup
+            .deploy_app(
+                app,
+                namespace,
+                &app_spec_with_replicas(2, None),
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+        for id in &ids {
+            sup.hold_workload_cgroup(app, namespace);
+            let leaf = crate::grill::cgroup::instance_cgroup_path(namespace, app, id).unwrap();
+            let relative = leaf
+                .strip_prefix(crate::grill::cgroup::CGROUP_ROOT)
+                .unwrap();
+            std::fs::create_dir_all(root.join(relative).parent().unwrap()).unwrap();
+        }
+        ids
+    }
+
+    async fn retire_all(sup: &mut WorkloadSupervisor<MockGrill>, ids: &[InstanceId]) {
+        for id in ids {
+            sup.retire_instance(id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn retiring_the_last_app_removes_its_empty_namespace_cgroup() {
+        let (root, mut sup) = cgroup_supervisor();
+        let ids = deploy_with_cgroups(&mut sup, root.path(), "cfg-app", "rbtest-run-01").await;
+        // One replica retiring leaves the app's group for the other.
+        retire_all(&mut sup, &ids[..1]).await;
+        assert!(root.path().join("rbtest-run-01/cfg-app").exists());
+        retire_all(&mut sup, &ids[1..]).await;
+        assert!(
+            !root.path().join("rbtest-run-01").exists(),
+            "the namespace's last app took its empty cgroups with it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_namespace_with_another_app_keeps_its_cgroup() {
+        let (root, mut sup) = cgroup_supervisor();
+        let web = deploy_with_cgroups(&mut sup, root.path(), "web", "shop").await;
+        let api = deploy_with_cgroups(&mut sup, root.path(), "api", "shop").await;
+        retire_all(&mut sup, &web).await;
+        assert!(!root.path().join("shop/web").exists(), "web's group went");
+        assert!(root.path().join("shop/api").exists(), "api's stays");
+        retire_all(&mut sup, &api).await;
+        assert!(!root.path().join("shop").exists());
+    }
+
+    #[tokio::test]
+    async fn an_app_joining_the_namespace_keeps_its_cgroup() {
+        // A deploy into the namespace has taken its hold, but its runtime
+        // hasn't made the app's cgroup yet, when the last other app retires.
+        let (root, mut sup) = cgroup_supervisor();
+        let web = deploy_with_cgroups(&mut sup, root.path(), "web", "shop").await;
+        sup.hold_workload_cgroup("api", "shop");
+        retire_all(&mut sup, &web).await;
+        assert!(root.path().join("shop").exists());
+    }
+
+    #[tokio::test]
+    async fn an_adopted_app_without_a_hold_still_removes_its_cgroups() {
+        let (root, mut sup) = cgroup_supervisor();
+        let ids = sup
+            .deploy_app(
+                "web",
+                "rbtest-run-02",
+                &app_spec_with_replicas(1, None),
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+        std::fs::create_dir_all(root.path().join("rbtest-run-02/web")).unwrap();
+        retire_all(&mut sup, &ids).await;
+        assert!(!root.path().join("rbtest-run-02").exists());
+    }
+
+    #[tokio::test]
+    async fn a_runtime_without_cgroups_never_touches_the_hierarchy() {
+        let (root, mut sup) = cgroup_supervisor();
+        sup.grill().set_honours_cgroup_path(false);
+        let ids = sup
+            .deploy_app(
+                "web",
+                "shop",
+                &app_spec_with_replicas(1, None),
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+        sup.hold_workload_cgroup("web", "shop");
+        std::fs::create_dir_all(root.path().join("shop/web")).unwrap();
+        retire_all(&mut sup, &ids).await;
+        assert!(root.path().join("shop/web").exists());
     }
 
     // -- deploy_app -----------------------------------------------------------
@@ -1782,6 +2026,7 @@ mod tests {
         let instance = sup.get_instance_mut(&ids[0]).unwrap();
         instance.state = ContainerState::Stopped;
         instance.restart_count = 1;
+        instance.backoff_step = 1;
         instance.last_restart = Some(now);
 
         // Too soon: backoff for restart_count=1 is 2s
@@ -1796,6 +2041,34 @@ mod tests {
             .await
             .unwrap();
         assert!(restarted);
+    }
+
+    #[tokio::test]
+    async fn a_long_healthy_run_forgives_earlier_restarts() {
+        let mut sup = test_supervisor();
+        let now = Instant::now();
+        let spec = basic_app_spec(Some(8080));
+        let ids = sup.deploy_app("web", "default", &spec, now).await.unwrap();
+
+        let instance = sup.get_instance_mut(&ids[0]).unwrap();
+        instance.restart_count = 9;
+        instance.backoff_step = 9;
+        instance.last_restart = Some(now);
+        instance.state = ContainerState::Stopped;
+
+        // An hour of running since the last restart forgives the earlier
+        // ones, so the next crash backs off as a fresh instance's would.
+        let later = now + Duration::from_secs(3600);
+        assert!(sup.maybe_restart(&ids[0], later).await.unwrap());
+        sup.get_instance_mut(&ids[0]).unwrap().state = ContainerState::Stopped;
+        assert!(
+            sup.maybe_restart(&ids[0], later + Duration::from_secs(3))
+                .await
+                .unwrap()
+        );
+
+        // RESTARTS stays a lifetime count.
+        assert_eq!(sup.get_instance(&ids[0]).unwrap().restart_count, 11);
     }
 
     #[tokio::test]

@@ -234,6 +234,10 @@ pub struct ReplicaObservation {
     /// Instances the runtime refused to launch, with why (#881).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launch_failures: Vec<LaunchFailureObservation>,
+    /// Sidecars the node refused to start again beside a running instance,
+    /// with why (#2335). `instance` names the sidecar.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_sidecars: Vec<LaunchFailureObservation>,
 }
 
 /// One instance the runtime refused to launch, such as for a missing binary.
@@ -301,6 +305,20 @@ pub struct ExportHoldObservation {
     pub storage_domain: String,
     /// Unix seconds of the first failed export since one last worked.
     pub failing_since: u64,
+}
+
+/// A node whose image collection pass failed or was refused, so its
+/// unpacked images aren't being removed (#2524).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageCollectionObservation {
+    /// Node identifier.
+    pub node_id: String,
+    /// What went wrong with the last pass.
+    pub problem: crate::grill::image::CollectionProblem,
+    /// Unix seconds of the first pass with this problem since one worked.
+    pub since: u64,
+    /// Bytes the node's unpacked images take.
+    pub unpacked_bytes: u64,
 }
 
 /// Observed cgroup CPU throttling for one application.
@@ -393,6 +411,8 @@ pub struct ClusterEvidence {
     pub disks: Evidence<Vec<DiskObservation>>,
     /// Stores whose export is failing, so their retention is on hold.
     pub export_holds: Evidence<Vec<ExportHoldObservation>>,
+    /// Nodes whose image collection keeps failing or being refused.
+    pub image_collection: Evidence<Vec<ImageCollectionObservation>>,
     /// Safe public certificate metadata.
     pub certificates: Evidence<Vec<CertificateObservation>>,
     /// Per-node Pickle readiness and redundancy evidence.

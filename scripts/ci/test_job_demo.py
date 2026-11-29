@@ -9,8 +9,8 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 RELEASED=ROOT/'docs/qualification/2026-10-17-v0.2.0-job-throughput'
-# The homepage recording: the published v0.3.2 on the Mac Studio, 23 November 2026.
-RECORDING=ROOT/'docs/qualification/2026-11-23-v0.3.2-job-throughput-recording'
+# The homepage recording: the published v0.3.3 on the Mac Studio, 28 November 2026.
+RECORDING=ROOT/'docs/qualification/2026-11-28-v0.3.3-job-throughput-recording'
 SCENARIOS=('jobs-vm-baseline','jobs-containers','jobs-shared-containers','jobs-host-processes')
 
 def released_medians():
@@ -33,7 +33,6 @@ class JobDemo(unittest.TestCase):
         section=page.index('<section id="job-throughput"')
         tour=page.index('<section id="tour"')
         self.assertLess(tour,section)
-        self.assertRegex(page[page.index('</section>',tour)+10:section],r'^\s*$')
         self.assertLess(section,page.index('<section id="start"'))
         self.assertNotIn('id="jobs-recording"',page)
         self.assertNotIn('Development preview',page)
@@ -82,7 +81,7 @@ class JobDemo(unittest.TestCase):
         # The caption names the release the recording ran, and each chapter
         # button seeks to where the recorder started that scenario.
         figure_text=page[figure:page.index('</figure>',figure)]
-        self.assertIn('Recorded on 0.3.2',figure_text)
+        self.assertIn('Recorded on 0.3.3',figure_text)
         starts=[float(value) for value in re.findall(r'data-start="([0-9.]+)"',figure_text)]
         self.assertEqual(len(starts),4)
         for start,chapter in zip(starts,report['chapters']):

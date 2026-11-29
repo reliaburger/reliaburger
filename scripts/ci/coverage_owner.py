@@ -27,19 +27,26 @@ import contracts as c
 import gates
 import coverage_contract as k
 import owner_tools
-MAKE_RECIPE = """COVERAGE_MIN_LINES ?= 78.65
+MAKE_RECIPE = """COVERAGE_MIN_LINES ?= 87.60
 COVERAGE_REPORT = $(CARGO) llvm-cov report --failure-mode all
 coverage: ## Run the portable suite once under line coverage, write the lcov report and enforce the floor
 	$(CARGO) llvm-cov clean --workspace
 	$(CARGO) llvm-cov --no-report test --lib -- --list
 	$(CARGO) llvm-cov clean --profraw-only
-	$(CARGO) llvm-cov --no-report nextest --profile $(NEXTEST_PROFILE) --no-tests=fail
+	$(CARGO) llvm-cov --no-report nextest --profile $(NEXTEST_PROFILE) --no-tests=fail --test-threads=8
 	mkdir -p target/coverage
 	$(COVERAGE_REPORT) --lcov --output-path target/coverage/lcov.info --fail-under-lines $(COVERAGE_MIN_LINES)
 """
 
 # The stage whose cargo-nextest child is the one instrumented run.
 RUN_STAGE = 3
+
+# The instrumented run's nextest threads, twice a hosted runner's four
+# vCPUs. Most of the suite waits on timers, sockets and child processes,
+# not the CPU: at four threads the runner's load stayed at 2 to 5 (#1723).
+# Heavy tests keep their own nextest test groups. A deliberate setting, so a
+# change here and in the Makefile goes through review with flake runs.
+TEST_THREADS = '8'
 
 def recipe_stages(profile, floor):
     """Return the five Makefile coverage operations in their original order.
@@ -50,12 +57,12 @@ def recipe_stages(profile, floor):
     floor (plan 2026-11-06, F3); the HTML is make coverage-html's, outside
     this owner.
     """
-    c.require(profile == 'ci' and floor == '78.65', 'unaudited coverage selection/floor')
+    c.require(profile == 'ci' and floor == '87.60', 'unaudited coverage selection/floor')
     return [
         ['clean', '--workspace'],
         ['--no-report', 'test', '--lib', '--', '--list'],
         ['clean', '--profraw-only'],
-        ['--no-report', 'nextest', '--profile', profile, '--no-tests=fail'],
+        ['--no-report', 'nextest', '--profile', profile, '--no-tests=fail', '--test-threads=' + TEST_THREADS],
         ['report', '--failure-mode', 'all', '--lcov', '--output-path', 'target/coverage/lcov.info',
          '--fail-under-lines', floor],
     ]
@@ -384,7 +391,7 @@ def execute(root, directory, context, source_files, run=subprocess.run, commands
     target = str(Path(data['target_directory']) / 'llvm-cov-target')
     nonce = secrets.token_hex(32)
     profile = 'ci'
-    stages = [[tools['coverage']['path'], 'llvm-cov'] + args for args in recipe_stages(profile, '78.65')]
+    stages = [[tools['coverage']['path'], 'llvm-cov'] + args for args in recipe_stages(profile, '87.60')]
     actual = [
         tools['nextest']['path'],
         'nextest',
@@ -394,6 +401,7 @@ def execute(root, directory, context, source_files, run=subprocess.run, commands
         '--target-dir',
         target,
         '--no-tests=fail',
+        '--test-threads=' + TEST_THREADS,
         '--profile',
         profile,
     ]
@@ -444,7 +452,7 @@ def execute(root, directory, context, source_files, run=subprocess.run, commands
         'make',
         'coverage',
         'NEXTEST_PROFILE=ci',
-        'COVERAGE_MIN_LINES=78.65',
+        'COVERAGE_MIN_LINES=87.60',
         'CARGO=' + shlex.join([sys.executable, str(Path(__file__).resolve()), 'stage', configured['config_path']]),
     ]
     base['RELIABURGER_COVERAGE_OWNER_CONFIG'] = configured['config_path']

@@ -15,10 +15,16 @@
 #                  dependency cache (below)
 #   tested_by    - the merge-queue run that already tested a train push's
 #                  commit, or empty
+#   lint         - run lint and format: with `code`, and on its own for a
+#                  draft or a 0.4.0 branch (below)
 #
-# Pushes (to main and to every train), merge-queue groups, schedules and
-# manual runs get everything; so does build.yml's call. Two exceptions save
-# runners (#1723):
+# Pushes (to main and to every train), schedules and manual runs get
+# everything; so does build.yml's call. A merge-queue group gets everything
+# but portable macOS (maintainer decision of 24 November 2026): it took 50
+# minutes to over 2 hours there and was cancelled or failed three times that
+# day, each time rebuilding the whole queue. macos-nightly.yml runs it on the
+# newest train every night instead, and the release gate PR and the push to
+# main still run it. Two more exceptions save runners (#1723):
 #
 #   - a merge group that changes only documentation runs no code job. Its
 #     code is its base's, which the train's last run or the group ahead of
@@ -29,7 +35,14 @@
 #     still runs when the train's dependency graph differs from main's
 #     (MAIN_REF), because only a train push saves the cache its PRs restore.
 #
-# Pull requests are judged by the files they change against their base:
+# A draft pull request, and one from a `0-4-0/` branch (work for a release
+# whose train isn't open yet), runs only the cheap set: CI policy, select jobs
+# and lint, whatever its labels say (maintainer decision of 24 November
+# 2026). Marking a draft ready for review starts a run with the full set.
+# So does one from a `0-3-4/` batch branch: 0.3.4's batches reach the train
+# through integration PRs and never get a PR of their own.
+#
+# Other pull requests are judged by the files they change against their base:
 #
 #   - into a release's merge train (`release-*`): the light set. Lint, MSRV,
 #     portable Linux, the source bundle build and the optimized contract
@@ -51,7 +64,7 @@
 # the whole train, so only its labels give it macOS. Dependabot never gets
 # it unless labelled; the nightly covers it. The evidence gate names a
 # heavy selection without macOS `train-full` (scripts/ci/workflow_assembly.py)
-# and accepts it, like the light set, on pull requests only.
+# and accepts it on pull requests and merge groups only.
 #
 # Retargeting a PR (GitHub does it when the branch under it merges) reruns
 # this through ci-retarget.yml, so the new base's rules apply at once.
@@ -61,19 +74,20 @@
 # Inputs (environment): EVENT, BASE_REF, HEAD_REF, BASE_SHA (a merge
 # group's base for merge_group), FULL_CI, RELEASE_GATE and MACOS_LABEL (each
 # "true"/"false": whether the PR carries the full-ci, release-gate or macos
-# label), and optionally HEAD_SHA (defaults to HEAD). For a push: GITHUB_REF,
+# label), DRAFT ("true" for a draft pull request), and optionally HEAD_SHA
+# (defaults to HEAD). For a push: GITHUB_REF,
 # QUEUE_RUN and MAIN_REF (defaults to origin/main).
 set -euo pipefail
 
 output="${GITHUB_OUTPUT:-/dev/stdout}"
 
-# emit code gossip heavy task_arrays macos s3 [portable [tested_by]]
+# emit code gossip heavy task_arrays macos s3 [portable [tested_by [lint]]]
 emit() {
-    local portable="${7:-$1}" tested_by="${8:-}"
-    printf 'code=%s\ngossip=%s\nheavy=%s\ntask_arrays=%s\nmacos=%s\ns3=%s\nportable=%s\ntested_by=%s\n' \
-        "$1" "$2" "$3" "$4" "$5" "$6" "$portable" "$tested_by" >>"$output"
-    printf 'code=%s gossip=%s heavy=%s task_arrays=%s macos=%s s3=%s portable=%s tested_by=%s\n' \
-        "$1" "$2" "$3" "$4" "$5" "$6" "$portable" "$tested_by" >&2
+    local portable="${7:-$1}" tested_by="${8:-}" lint="${9:-$1}"
+    printf 'code=%s\ngossip=%s\nheavy=%s\ntask_arrays=%s\nmacos=%s\ns3=%s\nportable=%s\ntested_by=%s\nlint=%s\n' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$portable" "$tested_by" "$lint" >>"$output"
+    printf 'code=%s gossip=%s heavy=%s task_arrays=%s macos=%s s3=%s portable=%s tested_by=%s lint=%s\n' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$portable" "$tested_by" "$lint" >&2
 }
 
 case "${GITHUB_REF:-}" in
@@ -93,7 +107,7 @@ if [ "${EVENT}" = push ] && [ "$train_push" = true ] && [[ "${QUEUE_RUN:-}" =~ ^
 fi
 
 if [ "${EVENT}" = merge_group ] && [ -z "${BASE_SHA:-}" ]; then
-    emit true true true true true true
+    emit true true true true false true
     exit 0
 fi
 if [ "${EVENT}" != pull_request ] && [ "${EVENT}" != merge_group ]; then
@@ -105,27 +119,28 @@ fi
 # only the destination, so moving src/x.rs to docs/x.md looked docs-only.
 changed=$(git diff --no-renames --name-only "${BASE_SHA}...${HEAD_SHA:-HEAD}")
 
-# Documentation that neither the build nor any test reads. The manual is
-# compiled into relish, and documentation_first_run checks snippets in the
-# READMEs, the whitepaper, the relish design doc, the Linux servers guide and
-# book chapters 2 and 4.
-# tests/suite/website.rs parses the homepage tour's commands with relish and
-# checks the site's installer, recordings and release cards against the
-# roadmap, the quickstart and the release runbook. tests/suite/issue_forms.rs
-# checks the contributing guide, SECURITY.md and AGENTS.md, and
-# tests/suite/agent_docs.rs checks the skill under plugins/ against the
-# manual's agent chapter. scripts/ci/test_features_page.py checks
-# docs/features.toml against the website's feature status page.
+# Documentation that neither the build nor any test reads (#2485). Under
+# docs/ that's only the plans, the talks, the research notes and the PDF
+# build's configuration; everything else there is read by something:
+# relish compiles the manual in and packs the book, the design docs, the
+# release log, testing.md and flakes.md into its source bundle (whose size
+# CI checks); tests/suite/website.rs reads the website, the roadmap, the
+# quickstart, the runbook, the release log, the book and the qualification
+# records; relish's concept-budget test reads docs/testing/; and
+# documentation_first_run checks the READMEs' and the Linux servers guide's
+# snippets. Outside docs/, the README, CLAUDE.md (in the source bundle), the
+# policy files (tests/suite/issue_forms.rs), the skill under plugins/
+# (tests/suite/agent_docs.rs) and any Markdown under src/ or tests/ count as
+# code. CHANGELOG.md stays documentation: its test, test_changelog.py, runs
+# in CI policy on every run. In a `case` pattern `*` matches `/` too, so
+# docs/* is every file at any depth.
 is_docs_only() {
     case "$1" in
-        docs/manual/* | README.md | docs/README.md | docs/whitepaper.md | \
-            docs/design/cli-relish.md | docs/linux-servers.md | \
-            CONTRIBUTING.md | SECURITY.md | AGENTS.md | plugins/* | \
-            docs/book/02-* | docs/book/04-* | \
-            docs/website/* | docs/roadmap.md | docs/quickstart.md | docs/releasing.md | \
-            docs/features.toml)
-            return 1 ;;
-        docs/* | website/* | *.md) return 0 ;;
+        docs/plans/* | docs/talks/* | docs/research/* | docs/_quarto/*) return 0 ;;
+        docs/*) return 1 ;;
+        README.md | CLAUDE.md | CONTRIBUTING.md | SECURITY.md | AGENTS.md) return 1 ;;
+        src/* | tests/* | plugins/* | .claude/*) return 1 ;;
+        website/* | *.md) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -158,8 +173,16 @@ while IFS= read -r file; do
     [ -z "$file" ] && continue
     is_docs_only "$file" || code=true
     if [ "$macos_code" = false ] && macos_code_file "$file"; then macos_code=true; fi
+    # `gossip` selects the `benchmarks` job, which runs `make bench`: the
+    # gossip benchmarks and the scheduler's planning pass and policy
+    # evaluation beside them, and the ingress drain tracker's (#2455), so
+    # their benches and what they measure count (#2493).
     case "$file" in
         src/mustard/* | benches/gossip* | benches/support/* | tests/gossip_*) gossip=true ;;
+        benches/scheduler.rs | benches/policy.rs | src/cluster/orchestrate* | \
+            src/meat/scheduler* | src/meat/filter* | src/meat/score* | src/meat/quota* | \
+            src/meat/cluster_state* | src/policy/* | \
+            benches/wrapper_drains.rs | src/wrapper/draining*) gossip=true ;;
     esac
     # What benches/task_arrays.rs measures: range sets, the leader's state
     # machine, the node pool and the process runner; and the script that
@@ -212,8 +235,19 @@ if [ "${EVENT}" = merge_group ]; then
     if [ "$code" = false ]; then
         emit false false false false false false
     else
-        emit true true true true true true
+        emit true true true true false true
     fi
+    exit 0
+fi
+
+# A draft, or a 0.4.0 branch: lint alone, when there's code to lint.
+case "${HEAD_REF:-}" in
+    0-4-0/* | 0-3-4/*) parked=true ;;
+    *) parked=false ;;
+esac
+if [ "${DRAFT:-false}" = true ] || [ "$parked" = true ]; then
+    echo "a draft, 0-4-0/ or 0-3-4/ pull request runs only the cheap set" >&2
+    emit false false false false false false false "" "$code"
     exit 0
 fi
 

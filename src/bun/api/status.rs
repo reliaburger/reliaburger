@@ -90,31 +90,7 @@ pub(super) async fn current_apps_handler(
         let Some((namespace, name)) = key.split_once('/') else {
             continue;
         };
-        let mut spec = definition.definition.template.clone();
-        spec.schedule = definition
-            .definition
-            .cron
-            .as_ref()
-            .map(|policy| policy.expression.clone());
-        if let Some(original) = common
-            .deployments()
-            .filter_map(|(_, deployment)| {
-                deployment
-                    .config
-                    .job
-                    .get(name)
-                    .filter(|original| {
-                        original.namespace.as_deref().unwrap_or("default") == namespace
-                            && crate::meat::job::JobDefinition::from_spec((*original).clone())
-                                == definition.definition
-                    })
-                    .map(|original| (deployment.submitted_at_epoch_secs, original))
-            })
-            .max_by_key(|(submitted, _)| *submitted)
-            .map(|(_, spec)| spec)
-        {
-            spec = original.clone();
-        }
+        let spec = deployed_job_spec(&common, namespace, name, &definition.definition);
         let resource = crate::config::fingerprint::job_resource_key(name, namespace);
         resources.insert(
             resource.clone(),
@@ -131,6 +107,84 @@ pub(super) async fn current_apps_handler(
         .filter(|row| current_resource_visible(&row.resource, auth.as_deref()))
         .collect();
     Json(rows).into_response()
+}
+
+/// The spec a job definition was deployed from, for `relish plan` to
+/// compare with the file: the newest deployment whose job admits to exactly
+/// `definition`, declared image included (#1322). A definition no
+/// deployment matches (one submitted through the job API) is read back from
+/// its template and schedule.
+fn deployed_job_spec(
+    common: &crate::meat::task_array_store::TaskArrays,
+    namespace: &str,
+    name: &str,
+    definition: &crate::meat::job::JobDefinition,
+) -> crate::config::job::JobSpec {
+    let deployed = common
+        .deployments()
+        .filter_map(|(_, deployment)| {
+            let original = deployment.config.job.get(name)?;
+            let mut admitted = crate::meat::job::JobDefinition::from_spec(original.clone());
+            admitted.declared_image = deployment.declared_images.get(name).cloned();
+            (original.namespace.as_deref().unwrap_or("default") == namespace
+                && admitted == *definition)
+                .then_some((deployment.submitted_at_epoch_secs, original))
+        })
+        .max_by_key(|(submitted, _)| *submitted);
+    if let Some((_, original)) = deployed {
+        return original.clone();
+    }
+    let mut spec = definition.template.clone();
+    spec.schedule = definition
+        .cron
+        .as_ref()
+        .map(|policy| policy.expression.clone());
+    spec
+}
+
+#[cfg(test)]
+mod deployed_job_tests {
+    use super::deployed_job_spec;
+    use crate::meat::task_array_store::{TaskArrayWrite, TaskArrays};
+
+    /// #1322: a job deployed with a bound image still reads back as the
+    /// deployment's spec, its declared image kept beside the definition.
+    #[test]
+    fn a_bound_job_reads_back_as_the_spec_it_was_deployed_from() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let mut config = crate::config::Config::parse(&format!(
+            "[job.tick]\nimage = 'test:v1@{digest}'\ncommand = ['true']\nschedule = '* * * * *'\nmax_attempts = 2\n"
+        ))
+        .unwrap();
+        config.job.get_mut("tick").unwrap().namespace = Some("default".into());
+        let mut arrays = TaskArrays::default();
+        let mut next = 0;
+        let mut ids = move || {
+            next += 1;
+            next
+        };
+        let operation_id = "f".repeat(32);
+        for write in [
+            TaskArrayWrite::DeployBegin {
+                operation_id: operation_id.clone(),
+                config: Box::new(config.clone()),
+                declared_images: [("tick".to_string(), "test:v1".to_string())].into(),
+                now_epoch_secs: 60,
+            },
+            TaskArrayWrite::DeployCommitted {
+                operation_id,
+                now_epoch_secs: 61,
+            },
+        ] {
+            arrays.apply(&write, &mut ids).unwrap();
+        }
+        let record = arrays.jobs().definition("default", "tick").unwrap();
+        assert_eq!(record.definition.declared_image.as_deref(), Some("test:v1"));
+        assert_eq!(
+            deployed_job_spec(&arrays, "default", "tick", &record.definition),
+            config.job["tick"]
+        );
+    }
 }
 
 /// The preview endpoint must retain the caller's resource scope as status does.
@@ -287,11 +341,34 @@ pub(super) async fn top_handler(
     Json(crate::bun::top::ClusterTop { rows, warnings }).into_response()
 }
 
+/// The CPU and memory samples since `since` in this node's metrics store,
+/// newest per instance. The store's read guard is held only to copy a
+/// snapshot, in one statement, not through the query (#2530): `relish top`
+/// used to hold it through its query, and the collector's write and every
+/// read queued behind that write waited for it. Missing samples give an
+/// empty map.
+pub(super) async fn latest_local_usage(
+    mayo: &tokio::sync::RwLock<crate::mayo::store::MayoStore>,
+    since: u64,
+) -> std::collections::HashMap<(String, u32), crate::bun::top::Usage> {
+    use crate::bun::top::{CPU_METRIC, MEMORY_METRIC};
+    let Ok(snapshot) = mayo.read().await.snapshot_since(since).await else {
+        return std::collections::HashMap::new();
+    };
+    match snapshot
+        .query_names_since(&[CPU_METRIC, MEMORY_METRIC], since)
+        .await
+    {
+        Ok(samples) => crate::bun::top::latest_usage(&samples),
+        Err(_) => std::collections::HashMap::new(),
+    }
+}
+
 /// This node's workloads joined to their latest samples in its own store.
 pub(super) async fn local_top_rows(
     state: &ApiState,
 ) -> Result<Vec<crate::bun::top::TopRow>, String> {
-    use crate::bun::top::{CPU_METRIC, MEMORY_METRIC, USAGE_WINDOW_SECS};
+    use crate::bun::top::USAGE_WINDOW_SECS;
 
     let statuses = local_statuses(state).await?;
     let usage = match &state.mayo {
@@ -303,15 +380,7 @@ pub(super) async fn local_top_rows(
                 .saturating_sub(USAGE_WINDOW_SECS);
             // Missing samples leave the columns empty; they don't hide the
             // workloads themselves.
-            match mayo
-                .read()
-                .await
-                .query_names_since(&[CPU_METRIC, MEMORY_METRIC], since)
-                .await
-            {
-                Ok(samples) => crate::bun::top::latest_usage(&samples),
-                Err(_) => std::collections::HashMap::new(),
-            }
+            latest_local_usage(mayo, since).await
         }
         None => std::collections::HashMap::new(),
     };
@@ -370,6 +439,7 @@ pub(super) async fn common_local_statuses(state: &ApiState) -> Vec<InstanceStatu
             age_seconds: None,
             image: None,
             data_on_node: false,
+            sidecars: Vec::new(),
             reason: None,
         };
         if let Some((runtime, physical, binding)) = node.singleton_runtime(id) {
@@ -577,6 +647,7 @@ pub(super) fn peer_events_path(query: &EventsQuery, limit: usize) -> String {
 /// them (#1125): that's the stream a controller reads. An event that names
 /// no namespace, a token being created say, is for unscoped tokens only.
 pub(super) async fn events_handler(
+    watch: Option<axum::Extension<crate::sesame::auth::CredentialWatch>>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     Query(query): Query<EventsQuery>,
@@ -611,23 +682,18 @@ pub(super) async fn events_handler(
         // The relays end when the client goes: their sender's receiver is
         // dropped with the response stream.
         drop(relay);
-        return Sse::new(stream)
-            .keep_alive(axum::response::sse::KeepAlive::default())
-            .into_response();
+        // Authenticated once, at the start; the watch ends the stream when
+        // its token is revoked or expires (#2399).
+        return crate::sesame::auth::end_with_credential(
+            Sse::new(stream)
+                .keep_alive(axum::response::sse::KeepAlive::default())
+                .into_response(),
+            watch.map(|extension| extension.0),
+            crate::sesame::auth::credential_ended_warning(),
+        );
     }
     let limit = query.limit.unwrap_or(100);
-    if !is_scoped(auth.as_ref()) {
-        return Json(cluster_recent_events(&state, &query, limit).await).into_response();
-    }
-    // A scoped caller's events are a slice of everyone's, so read as many
-    // as the stores keep and take the newest `limit` of that slice.
-    let mut view =
-        cluster_recent_events(&state, &query, crate::bun::events::EVENT_BUFFER_CAP).await;
-    view.events
-        .retain(|event| event_visible(auth.as_ref(), event));
-    let excess = view.events.len().saturating_sub(limit);
-    view.events.drain(..excess);
-    Json(view).into_response()
+    Json(cluster_recent_events(&state, &query, limit, auth.as_ref()).await).into_response()
 }
 
 /// Whether `auth` is limited to some apps or namespaces. The bootstrap
@@ -664,24 +730,37 @@ pub(super) fn event_visible(
     }
 }
 
-/// The newest `limit` events matching `query`, from this node and, unless
-/// the query is `local`, every live member, oldest first.
+/// The newest `limit` events matching `query` that `auth` may see, from
+/// this node and, unless the query is `local`, every live member, oldest
+/// first.
+///
+/// A scoped caller's events are a slice of everyone's (#1125), so each
+/// store is read whole and each node's answer is trimmed to that slice
+/// before the merge takes the newest `limit` (#1322). Trimming after the
+/// merge would let a busy namespace on one node push another node's older
+/// events for this caller out of the window.
 async fn cluster_recent_events(
     state: &ApiState,
     query: &EventsQuery,
     limit: usize,
+    auth: Option<&crate::sesame::auth::AuthContext>,
 ) -> crate::bun::cluster_view::ClusterEvents {
+    let read = if is_scoped(auth) {
+        crate::bun::events::EVENT_BUFFER_CAP
+    } else {
+        limit
+    };
     let local = match &state.events {
         Some(events) => events
             .read()
             .await
-            .recent(limit, query.app.as_deref(), query.severity),
+            .recent(read, query.app.as_deref(), query.severity),
         None => Vec::new(),
     };
     let mut answers = vec![(local_node_name(state), local)];
     let mut warnings = Vec::new();
     if !query.local {
-        let path = peer_events_path(query, limit);
+        let path = peer_events_path(query, read);
         let (peers, failures) = fan_out_to_peers::<crate::bun::cluster_view::ClusterEvents>(
             state,
             &path,
@@ -690,6 +769,9 @@ async fn cluster_recent_events(
         .await;
         answers.extend(peers.into_iter().map(|(node, view)| (node, view.events)));
         warnings = failures;
+    }
+    for (_, events) in &mut answers {
+        events.retain(|event| event_visible(auth, event));
     }
     crate::bun::cluster_view::ClusterEvents {
         events: crate::bun::cluster_view::merge_events(answers, limit),
@@ -820,6 +902,7 @@ async fn relay_one_peer_feed(
 
 /// Upgrade an authenticated request to the live event stream.
 pub(super) async fn ws_events_handler(
+    watch: Option<axum::Extension<crate::sesame::auth::CredentialWatch>>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     upgrade: WebSocketUpgrade,
@@ -830,7 +913,9 @@ pub(super) async fn ws_events_handler(
         return resp;
     }
     upgrade
-        .on_upgrade(move |socket| ws_events_session(socket, state))
+        .on_upgrade(move |socket| {
+            ws_events_session(socket, state, watch.map(|extension| extension.0))
+        })
         .into_response()
 }
 
@@ -844,7 +929,11 @@ const LIVE_EVENTS_BACKLOG: usize = 50;
 /// lands in between arrives in both; it's dropped from the live half by its
 /// node, sequence and time. A member's events are relayed from its own
 /// `follow=true&local=true` feed, so a peer never fans out again.
-pub(super) async fn ws_events_session(mut socket: WebSocket, state: ApiState) {
+pub(super) async fn ws_events_session(
+    mut socket: WebSocket,
+    state: ApiState,
+    watch: Option<crate::sesame::auth::CredentialWatch>,
+) {
     let (events_tx, mut events_rx) = mpsc::channel::<crate::bun::events::ClusterEvent>(256);
     let Some(local_feed) = spawn_local_event_relay(&state, events_tx.clone()).await else {
         return;
@@ -856,7 +945,9 @@ pub(super) async fn ws_events_session(mut socket: WebSocket, state: ApiState) {
         local: false,
         follow: false,
     };
-    let backlog = cluster_recent_events(&state, &backlog_query, LIVE_EVENTS_BACKLOG)
+    // The socket refuses scoped tokens before the upgrade, so nothing is
+    // trimmed.
+    let backlog = cluster_recent_events(&state, &backlog_query, LIVE_EVENTS_BACKLOG, None)
         .await
         .events;
     // Sequences are per process, so a member that restarts reuses them; the
@@ -871,6 +962,8 @@ pub(super) async fn ws_events_session(mut socket: WebSocket, state: ApiState) {
             .ok()
             .map(|json| Message::Text(json.into()))
     };
+    let credential_ended = crate::sesame::auth::credential_ended(watch);
+    tokio::pin!(credential_ended);
     'session: {
         for event in &backlog {
             if let Some(message) = send(event)
@@ -893,6 +986,10 @@ pub(super) async fn ws_events_session(mut socket: WebSocket, state: ApiState) {
                     }
                 }
                 message = socket.recv() => if message.is_none() { break 'session; },
+                () = &mut credential_ended => {
+                    let _ = socket.send(super::logs::credential_ended_close()).await;
+                    break 'session;
+                }
             }
         }
     }

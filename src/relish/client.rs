@@ -1333,7 +1333,7 @@ impl BunClient {
     /// remember it in the context at `path` so the next command asks it
     /// first (#2241). Remembering is best effort: a busy or unwritable
     /// context only costs the next command the same wait.
-    fn report_fallover(
+    pub(crate) fn report_fallover(
         context: &super::local_context::LocalContext,
         choice: &super::local_context::EndpointChoice,
         path: Option<&std::path::Path>,
@@ -1813,6 +1813,28 @@ impl BunClient {
     /// Fetch the build this agent runs (`GET /v1/version`).
     pub async fn version(&self) -> Result<AgentVersion, RelishError> {
         self.get_typed_json("/v1/version").await
+    }
+
+    /// Whether each app's current spec has finished rolling out, from the
+    /// leader (`GET /v1/diagnostics/rollouts`). A node that predates the
+    /// read answers 404.
+    pub async fn rollouts(
+        &self,
+    ) -> Result<Vec<crate::bun::diagnostics::RolloutEvidence>, RelishError> {
+        self.get_typed_json("/v1/diagnostics/rollouts").await
+    }
+
+    /// Fetch one app's spec as the cluster holds it, with its secrets left
+    /// out (`GET /v1/apps/{app}/{namespace}/spec`, #1322).
+    pub async fn app_spec(
+        &self,
+        app: &str,
+        namespace: &str,
+    ) -> Result<crate::bun::spec_read::AppSpecView, RelishError> {
+        let app = checked_name(NameKind::App, app)?;
+        let namespace = checked_name(NameKind::Namespace, namespace)?;
+        self.get_typed_json(&format!("/v1/apps/{app}/{namespace}/spec"))
+            .await
     }
 
     /// Fetch desired application replicas and current scheduler coverage.
@@ -2926,6 +2948,12 @@ impl BunClient {
         })
     }
 
+    /// The answering node's own workloads with their latest CPU and memory
+    /// samples (`GET /v1/top`), for the appliance console's Workloads tab.
+    pub async fn node_top(&self) -> Result<Vec<crate::bun::top::TopRow>, RelishError> {
+        self.get_typed_json("/v1/top").await
+    }
+
     /// Every node's workloads with their latest CPU and memory samples.
     pub async fn cluster_top(&self) -> Result<crate::bun::top::ClusterTop, RelishError> {
         self.get_typed_json("/v1/top?cluster=true").await
@@ -3221,7 +3249,10 @@ impl BunClient {
         let status = response.status().as_u16();
         if !response.status().is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(RelishError::ApiError { status, body });
+            return Err(RelishError::ApiError {
+                status,
+                body: api_sentence(body),
+            });
         }
 
         response
@@ -3754,6 +3785,45 @@ impl BunClient {
         .await
     }
 
+    /// Where this node sends its boot logs (#2149): `{"target": …}`.
+    pub async fn os_boot_logs(&self) -> Result<serde_json::Value, RelishError> {
+        self.get_json("/v1/os/boot-logs").await
+    }
+
+    /// Send this node's boot logs to `target`, or stop for `None`.
+    pub async fn os_boot_logs_set(
+        &self,
+        target: Option<crate::os::netlog::NetlogTarget>,
+    ) -> Result<serde_json::Value, RelishError> {
+        self.post_json(
+            "/v1/os/boot-logs",
+            serde_json::json!({ "target": target }).to_string(),
+        )
+        .await
+    }
+
+    /// The cluster's `[appliance]` settings (#2151).
+    pub async fn os_settings(
+        &self,
+    ) -> Result<crate::appliance::settings::ApplianceSettings, RelishError> {
+        self.get_typed_json("/v1/os/settings").await
+    }
+
+    /// Replace the cluster's `[appliance]` settings (cluster admin), and
+    /// answer them as they now stand.
+    pub async fn os_settings_set(
+        &self,
+        settings: &crate::appliance::settings::ApplianceSettings,
+    ) -> Result<crate::appliance::settings::ApplianceSettings, RelishError> {
+        let answer = self
+            .post_json("/v1/os/settings", serde_json::json!(settings).to_string())
+            .await?;
+        serde_json::from_value(answer).map_err(|e| RelishError::ApiError {
+            status: 0,
+            body: format!("failed to parse response: {e}"),
+        })
+    }
+
     /// Resume a paused OS rollout.
     pub async fn os_rollout_resume(&self) -> Result<serde_json::Value, RelishError> {
         self.post_json("/v1/os/rollout/resume", "{}".to_string())
@@ -4116,6 +4186,17 @@ fn audit_path(filter: &crate::bun::audit::AuditFilter, cluster: bool) -> String 
     format!("/v1/audit?{}", params.finish())
 }
 
+/// The API's own sentence from an error body (its JSON `error` field), or
+/// the body as it came when it has none.
+fn api_sentence(body: String) -> String {
+    match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(answer) => match answer["error"].as_str() {
+            Some(sentence) => sentence.to_string(),
+            None => body,
+        },
+        Err(_) => body,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4346,6 +4427,58 @@ mod tests {
         for dots in ["", ".", ".."] {
             assert!(path_segment(dots).is_err(), "{dots:?}");
         }
+    }
+
+    /// A refused token request: the error carries the API's own sentence,
+    /// not its JSON, so a person reads what the manual quotes.
+    #[tokio::test]
+    async fn a_refused_token_request_reads_as_the_apis_sentence() {
+        let app = axum::Router::new()
+            .route(
+                "/v1/token/create",
+                axum::routing::post(|| async {
+                    (
+                        axum::http::StatusCode::CONFLICT,
+                        axum::Json(serde_json::json!({
+                            "error": "refusing to create the first API token: no master key"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/token/rotate",
+                axum::routing::post(|| async {
+                    (axum::http::StatusCode::BAD_GATEWAY, "upstream gone")
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            BunClient::new_with_token(&format!("http://{}", listener.local_addr().unwrap()), None);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let request = TokenRequest {
+            name: "ci".into(),
+            role: "deployer".into(),
+            apps: None,
+            namespaces: None,
+            lifetime: TokenLifetime::Default,
+            inherit_permissions: false,
+            agent: false,
+        };
+        let refused = client.token_create(&request).await.unwrap_err();
+        // A body that isn't JSON comes through as it was.
+        let raw = client.token_rotate("ci", None).await.unwrap_err();
+        server.abort();
+        assert!(
+            matches!(&refused, RelishError::ApiError { status: 409, .. }),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            "API error (status 409): refusing to create the first API token: no master key"
+        );
+        assert_eq!(raw.to_string(), "API error (status 502): upstream gone");
     }
 
     /// D34: a command that ran and failed is an answer, not an HTTP error.
@@ -4955,15 +5088,12 @@ mod tests {
         shutdown: tokio_util::sync::CancellationToken,
     ) -> std::net::SocketAddr {
         use axum::{Router, routing::get};
-        use tower::Service as _;
 
-        let acceptor = tokio_rustls::TlsAcceptor::from(
-            crate::sesame::mtls::build_api_server_config(
-                identity,
-                crate::sesame::mtls::CrlHandle::default(),
-            )
-            .unwrap(),
-        );
+        let config = crate::sesame::mtls::build_api_server_config(
+            identity,
+            crate::sesame::mtls::CrlHandle::default(),
+        )
+        .unwrap();
         let router = Router::new().route(
             "/v1/health",
             get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
@@ -4984,6 +5114,19 @@ mod tests {
                 },
             ),
         );
+        spawn_tls_router(config, router, shutdown).await
+    }
+
+    /// Serve `router` over TLS with `config` on an ephemeral port. Returns
+    /// the address; the task ends when `shutdown` fires.
+    async fn spawn_tls_router(
+        config: Arc<rustls::ServerConfig>,
+        router: axum::Router,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> std::net::SocketAddr {
+        use tower::Service as _;
+
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -5436,6 +5579,139 @@ mod tests {
         assert!(right.get(&url).send().await.unwrap().status().is_success());
 
         shutdown.cancel();
+    }
+
+    /// Serve `GET /v1/health` over TLS presenting `chain` (leaf first) with
+    /// `key`, recording any Authorization header that reaches it.
+    async fn spawn_tls_capture(
+        chain: Vec<Vec<u8>>,
+        key: Vec<u8>,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> (std::net::SocketAddr, Arc<Mutex<Option<String>>>) {
+        use axum::{Router, http::HeaderMap, routing::get};
+
+        let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let cap = Arc::clone(&captured);
+        let router = Router::new().route(
+            "/v1/health",
+            get(move |headers: HeaderMap| {
+                let cap = Arc::clone(&cap);
+                async move {
+                    *cap.lock().unwrap() = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
+                    axum::Json(serde_json::json!({"status": "ok"}))
+                }
+            }),
+        );
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            chain.into_iter().map(CertificateDer::from).collect(),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+        )
+        .unwrap();
+        let addr = spawn_tls_router(Arc::new(config), router, shutdown).await;
+        (addr, captured)
+    }
+
+    /// Ask the server at `addr` for its health with the root CA as the only
+    /// anchor and a bearer token.
+    async fn health_with_root_anchor(
+        hierarchy: &crate::sesame::ca::CaHierarchy,
+        addr: std::net::SocketAddr,
+    ) -> Result<(), RelishError> {
+        let root = pem_cert(&hierarchy.root.ca.certificate_der);
+        BunClient::build(&format!("https://{addr}"), Some("rbrg_test"), Some(&root))
+            .health()
+            .await
+    }
+
+    /// Workload identity certificates chain to the cluster root, carry the
+    /// server-auth usage, and their keys live inside the workload (#2396).
+    /// The CLI must not take one for the API server, and must not send the
+    /// operator's token to it. A node certificate under the same root is
+    /// still accepted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_client_refuses_a_workload_certificate_under_the_same_root() {
+        use crate::sesame::identity::{CertUsage, create_workload_csr, validate_and_sign_csr};
+        use crate::sesame::types::{SerialNumber, SpiffeUri, WorkloadType};
+
+        let hierarchy = crate::sesame::ca::generate_ca_hierarchy("c", b"ikm").unwrap();
+        let uri = SpiffeUri {
+            namespace: "default".to_string(),
+            workload_type: WorkloadType::App,
+            name: "web".to_string(),
+            trust_domain: "c".to_string(),
+        };
+        let (csr, workload_key) = create_workload_csr(&uri).unwrap();
+        let workload_leaf = validate_and_sign_csr(
+            &csr,
+            &uri,
+            SerialNumber(9),
+            CertUsage::Mtls,
+            &hierarchy.workload.signing_keypair,
+            &hierarchy.workload.certificate_params,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (addr, captured) = spawn_tls_capture(
+            vec![workload_leaf, hierarchy.workload.ca.certificate_der.clone()],
+            workload_key,
+            shutdown.clone(),
+        )
+        .await;
+        let refused = health_with_root_anchor(&hierarchy, addr).await;
+        assert!(
+            refused.is_err(),
+            "a workload leaf was accepted: {refused:?}"
+        );
+        assert!(captured.lock().unwrap().is_none(), "the token reached it");
+
+        let node = test_identity(&hierarchy, "node-01");
+        let node_addr = spawn_tls_health(&node, shutdown.clone()).await;
+        let accepted = health_with_root_anchor(&hierarchy, node_addr).await;
+        shutdown.cancel();
+        assert!(accepted.is_ok(), "a node leaf was refused: {accepted:?}");
+    }
+
+    /// Ingress certificates chain to the same root with the server-auth
+    /// usage, so the CLI must refuse them as the API server too (#2396).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_client_refuses_an_ingress_certificate_under_the_same_root() {
+        let hierarchy = crate::sesame::ca::generate_ca_hierarchy("c", b"ikm").unwrap();
+        let (chain, key) = crate::wrapper::tls::issue_ingress_cert(
+            &["app.example.com".to_string()],
+            std::time::Duration::from_secs(3600),
+            &hierarchy.ingress.signing_keypair,
+            &hierarchy.ingress.certificate_params,
+            &CertificateDer::from(hierarchy.ingress.ca.certificate_der.clone()),
+        )
+        .unwrap();
+        let key = key.secret_der().to_vec();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (addr, captured) = spawn_tls_capture(
+            chain
+                .into_iter()
+                .map(|certificate| certificate.to_vec())
+                .collect(),
+            key,
+            shutdown.clone(),
+        )
+        .await;
+        let refused = health_with_root_anchor(&hierarchy, addr).await;
+        shutdown.cancel();
+        assert!(
+            refused.is_err(),
+            "an ingress leaf was accepted: {refused:?}"
+        );
+        assert!(captured.lock().unwrap().is_none(), "the token reached it");
     }
 
     /// Start a throwaway server that records the Authorization header it sees on

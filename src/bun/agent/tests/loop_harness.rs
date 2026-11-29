@@ -340,6 +340,44 @@ async fn status_answers_while_logs_reads_a_large_capture() {
     running.assert_responsive("logs read a large capture").await;
 }
 
+/// `?tail=N` on an app with several instances on one node used to cut the
+/// joined captures, so it answered with the last instance's lines alone,
+/// headerless (#2472). Each instance is tailed on its own, under its header.
+#[tokio::test]
+async fn a_logs_tail_takes_the_last_lines_of_each_instance() {
+    let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, replicated("web", 2)).await);
+    grill.set_logs(&InstanceId("default__web-0".into()), "a1\na2\na3\n");
+    grill.set_logs(&InstanceId("default__web-1".into()), "b1\nb2\nb3\n");
+    let _running = RunningAgent::start(agent, tx.clone(), shutdown);
+
+    let (response, logs) = oneshot::channel();
+    tx.send(AgentCommand::Logs {
+        app_name: "web".into(),
+        namespace: "default".into(),
+        tail: Some(1),
+        response,
+    })
+    .await
+    .unwrap();
+    let by_app = logs.await.unwrap().unwrap();
+
+    let (response, logs) = oneshot::channel();
+    tx.send(AgentCommand::LogCaptures {
+        // The HTTP route's path, in the order it might list them.
+        instances: vec!["default__web-1".into(), "default__web-0".into()],
+        tail: Some(1),
+        response,
+    })
+    .await
+    .unwrap();
+    let by_instances = logs.await.unwrap().unwrap();
+
+    let expected = "==> default__web-0 <==\na3\n==> default__web-1 <==\nb3\n";
+    assert_eq!(by_app, expected);
+    assert_eq!(by_instances, expected);
+}
+
 /// A status answer reads every instance's pid under one shared 500 ms
 /// deadline, so even a hung runtime costs a status turn half the budget.
 #[tokio::test]
@@ -1948,6 +1986,18 @@ async fn receipt_turn(
     (end_scenario_turn(agent, turn), reply)
 }
 
+/// The answer a confirmation's reply carries, waited for no longer than
+/// [`LANDING_PATIENCE`]: a reply nothing will send fails here, not at
+/// nextest's kill.
+async fn answered(reply: oneshot::Receiver<Result<(), BunError>>) -> Result<(), BunError> {
+    tokio::time::timeout(LANDING_PATIENCE, reply)
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the confirmation wasn't answered in {LANDING_PATIENCE:?}; is a write still in flight?")
+        })
+        .expect("the confirmation's reply was dropped unanswered")
+}
+
 /// Take the loop's turn for confirmations that waited for the journal.
 async fn waiting_receipts_turn(
     agent: &mut BunAgent<MockGrill>,
@@ -2066,13 +2116,13 @@ async fn a_receipt_confirmation_leaves_its_slow_journal_write_in_flight() {
         .set(LoopStall::Persist, std::time::Duration::ZERO);
     let landed = landing_turn(&mut agent).await;
     assert_eq!(landed.detail, Some("consumer_receipt/landed"), "{landed}");
-    assert!(reply.await.unwrap().is_ok());
+    assert!(answered(reply).await.is_ok());
     assert!(journalled_receipts(&agent).is_empty());
     assert!(agent.consumer_update(true).receipts.is_empty());
 
     // The second acknowledgement finds the receipt already forgotten.
     waiting_receipts_turn(&mut agent).await;
-    assert!(again.await.unwrap().is_ok());
+    assert!(answered(again).await.is_ok());
     assert_eq!(agent.loop_stalls.reached(LoopStall::Persist), reached + 1);
 }
 
@@ -2126,7 +2176,64 @@ async fn a_receipt_confirmation_waits_off_the_loop_for_a_write_already_in_flight
         "{confirmed}"
     );
     assert_eq!(agent.loop_stalls.reached(LoopStall::Persist), reached + 1);
-    assert!(reply.await.unwrap().is_ok());
+    // The confirmation's own write waits only until its turn's deadline. A
+    // loaded disk can keep it past that, and then only its landing turn
+    // answers (#2352).
+    if agent.discovery_write_in_flight() {
+        let landed = landing_turn(&mut agent).await;
+        assert_eq!(landed.detail, Some("consumer_receipt/landed"), "{landed}");
+    }
+    assert!(answered(reply).await.is_ok());
+    assert!(journalled_receipts(&agent).is_empty());
+}
+
+/// The same confirmation, on a disk that keeps its own write past its turn's
+/// deadline: the turn ends with the write in flight, and the turn that lands
+/// it answers (#2352).
+#[tokio::test]
+async fn a_receipt_confirmation_that_waited_is_answered_by_the_turn_landing_its_slow_write() {
+    let (mut agent, _root) = consumer_with_a_ready_receipt().await;
+    agent
+        .loop_stalls
+        .set(LoopStall::Persist, STALLED_JOURNAL_WRITE);
+    let landing = agent
+        .write_discovery_inventory(
+            &crate::onion::service_id::ServiceId::new("system", "discovery"),
+            |_| {},
+            Some(tokio::time::Instant::now()),
+            super::discovery_ownership::WriteOwner::AskAgain {
+                branch: LoopBranch::FollowUp,
+                detail: "another_writer/landed",
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(landing, super::discovery_ownership::Landing::InFlight);
+    let (_, mut reply) = receipt_turn(&mut agent, 1).await;
+    agent
+        .loop_stalls
+        .set(LoopStall::Persist, std::time::Duration::ZERO);
+    landing_turn(&mut agent).await;
+
+    agent
+        .loop_stalls
+        .set(LoopStall::Persist, OUTLASTS_THE_TURN_DEADLINE);
+    let confirmed = waiting_receipts_turn(&mut agent).await;
+    assert!(confirmed.took < TURN_BUDGET, "{confirmed}");
+    assert!(
+        agent.discovery_write_in_flight(),
+        "the confirmation's turn waited for its own journal write: {confirmed}"
+    );
+    assert!(
+        reply.try_recv().is_err(),
+        "answered before its write landed"
+    );
+    agent
+        .loop_stalls
+        .set(LoopStall::Persist, std::time::Duration::ZERO);
+    let landed = landing_turn(&mut agent).await;
+    assert_eq!(landed.detail, Some("consumer_receipt/landed"), "{landed}");
+    assert!(answered(reply).await.is_ok());
     assert!(journalled_receipts(&agent).is_empty());
 }
 
@@ -2176,7 +2283,7 @@ async fn a_receipt_confirmation_whose_write_fails_off_the_turn_keeps_the_receipt
         .set(LoopStall::Persist, std::time::Duration::ZERO);
     landing_turn(&mut agent).await;
     assert!(
-        reply.await.unwrap().is_err(),
+        answered(reply).await.is_err(),
         "a failed write was confirmed"
     );
     assert!(matches!(
@@ -2821,9 +2928,23 @@ async fn probe_turn(
     agent.loop_meter.last_turn().unwrap()
 }
 
+/// How long a scenario waits for a write in flight to land, or for a reply
+/// a landing turn owes: well past any stalled write here, well inside
+/// nextest's 60 s kill, so a missing landing fails with its own message.
+const LANDING_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Wait for the write in flight to land, then take the loop's turn for it.
 async fn landing_turn(agent: &mut BunAgent<MockGrill>) -> crate::bun::loop_meter::TurnRecord {
-    let outcome = BunAgent::<MockGrill>::discovery_write_done(&mut agent.discovery_ownership).await;
+    assert!(
+        agent.discovery_write_in_flight(),
+        "no discovery write is in flight to land"
+    );
+    let outcome = tokio::time::timeout(
+        LANDING_PATIENCE,
+        BunAgent::<MockGrill>::discovery_write_done(&mut agent.discovery_ownership),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the write in flight didn't land in {LANDING_PATIENCE:?}"));
     let turn = agent.begin_landing_turn();
     agent.land_write_in_flight(outcome).await;
     agent.consumer_syncs.end_turn();
@@ -5406,8 +5527,15 @@ async fn a_later_launch_writes_its_own_record(earlier_fails: bool) {
         "{in_flight:?}"
     );
     // The instance leaves `Starting`; nothing collects the write, which
-    // lands on its own.
-    tokio::time::sleep(SLOW_RECORD_WRITE + std::time::Duration::from_millis(300)).await;
+    // lands on its own. A loaded host can take longer than the stall to run
+    // it, so wait for it to land rather than a fixed time (#1723).
+    let landed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while agent.record_write_in_flight(&id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(landed.is_ok(), "the earlier launch's write never landed");
     agent.turn_deadline = None;
     agent.set_records_dir(records.clone());
     agent

@@ -5,8 +5,8 @@ laptop, see the [quickstart guide](quickstart.md). For the architectural vision,
 see the [whitepaper](whitepaper.md); for status and what's next, see the
 [roadmap](roadmap.md).
 
-0.3.2 was released on 23 November 2026. Its signed binaries, guest images and
-installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.2),
+0.3.3 was released on 27 November 2026. Its signed binaries, guest images and
+installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.3),
 and `curl -fsSL https://reliaburger.com/install.sh | sh -s -- --laptop` installs it
 and builds a laptop cluster; without a flag the installer explains the choices.
 Until 1.0.0 Reliaburger is good enough for home labs and dev clusters, not production. Every
@@ -14,7 +14,7 @@ release follows the same [build, staging and promotion procedure](releasing.md#m
 From 0.2.7, every release file also carries a build provenance
 attestation that anyone can check with `gh attestation verify`, and the macOS `relish` can be
 notarised ([checks a stranger can run](releasing.md#checks-a-stranger-can-run)).
-The limits below are the ones 0.3.2 ships with; the [changelog](../CHANGELOG.md)
+The limits below are the ones 0.3.3 ships with; the [changelog](../CHANGELOG.md)
 says what changed in each release, and the [roadmap](roadmap.md) tracks
 what comes after it. The [feature status page](https://reliaburger.com/features)
 rates every feature Ready, Beta, Alpha or Planned, with its restrictions and open
@@ -35,7 +35,7 @@ and trade-offs against other projects, with dated evidence and explicit release 
 
 ## What's in the binary
 
-This is what 0.3.2, the release the installer fetches, does. Each node runs
+This is what 0.3.3, the release the installer fetches, does. Each node runs
 one agent, `bun`; you drive the cluster with one CLI, `relish`. Scheduling,
 clustering, service discovery, ingress, PKI, secrets, an image registry,
 metrics, logs, GitOps, jobs and fault injection are compiled into that agent,
@@ -65,6 +65,9 @@ availability starts at three. Lose a node and the scheduler moves its
 workloads to the survivors. Lose the whole
 council and `relish council recover` rebuilds it from a backup, fencing off the
 old voters if they return; `relish council status` shows every node's view.
+A bare-metal or `setup --ssh` cluster's saved context lists every node, so
+when node 1 is down `relish` falls over to another and says on stderr which
+one it used.
 
 **Service discovery in the kernel.** Every app gets a stable virtual IP and,
 with DNS enabled, a `.internal` name. An eBPF connect hook sends each
@@ -75,7 +78,10 @@ who may connect at all.
 by the cluster's own ingress CA or files you provide. WebSockets and streaming
 pass through, and connections drain before an instance stops. Each app can
 pick its stop signal, its grace and a pre-stop command, and run sidecars
-that share its network and start before it and stop after it.
+that share its network and start before it and stop after it. A Bun restart
+or self-upgrade adopts running sidecars with their app instead of restarting
+them, and `relish apps NAME` lists each instance's sidecars with
+their state and restarts.
 
 **Security on by default.** A generated cluster requires mTLS between nodes.
 Nodes join with single-use tokens and certificate signing requests.
@@ -99,8 +105,9 @@ it.
 Push once and nodes pull layers from each other. It also caches upstream
 registries, and `relish build` builds images from your config straight into it.
 
-**Metrics, logs and alerts, nothing to install.** Each node scrapes its own
-workloads, including anything with `prometheus.io` annotations. Alert rules
+**Metrics, logs and alerts, nothing to install.** Each node scrapes the apps
+that ask for it with `metrics = {}`; an imported Kubernetes manifest gets that
+from its `prometheus.io` annotations. Alert rules
 evaluate in the agent and call webhooks, optionally HMAC-signed. Logs are
 captured on each node, streamed cluster-wide with `relish logs -f`, and
 exported as Parquet to disk or object storage, where SQL can query them.
@@ -120,7 +127,9 @@ ask it to. `scripts/demo/rollout.sh` and `scripts/demo/gitops.sh` show both on
 a one-node cluster from a checkout, with
 [`examples/phase-1/proc-rollout.toml`](../examples/phase-1/proc-rollout.toml) and
 [`examples/gitops/repository`](../examples/gitops/repository), and measure Bun's
-memory and CPU as they go.
+memory and CPU as they go. `relish apply --wait` returns once every app in the
+file runs its replicas, passes its health checks and has finished rolling
+out, and exits 1 naming each app that wasn't ready in time.
 
 **Policies.** `[policy.*]` rules in CEL, such as "apps in `prod` need a memory
 limit", are kept in the council and checked on the leader before an app is
@@ -186,7 +195,9 @@ place ([record](qualification/2026-10-29-rolling-walk-0.2.2-to-0.2.3.md));
 0.2.4, 0.2.5 and 0.2.6 each change them again, 0.2.7 kept 0.2.6's, and 0.2.8
 and 0.3.0 each change them again, so a 0.2.8 cluster starts afresh on 0.3.0;
 0.3.1 keeps 0.3.0's, so a 0.3.0 cluster rolls onto it in place, and 0.3.2
-moves the protocol to 61, so a 0.3.1 cluster starts afresh on 0.3.2
+moves the protocol to 61, so a 0.3.1 cluster starts afresh on 0.3.2;
+0.3.3 keeps 0.3.2's (61/76), so a 0.3.2 cluster rolls onto it in place,
+and 0.3.4 moves both to 62/77, so a 0.3.3 cluster starts afresh on 0.3.4
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)). A release with other cluster formats, or a
 rollback to a version some node doesn't hold, is refused before anything is
 recorded.
@@ -243,7 +254,12 @@ Neither needs a network.
 | Grafana (for the basics) | TUI and web dashboard |
 
 Config is TOML. The [whitepaper](whitepaper.md) explains the architecture
-and its trade-offs; the [design docs](design/) cover each subsystem.
+and its trade-offs; the [design docs](design/) cover each subsystem. Each
+design doc opens with three lines: `Status` (shipped, partly shipped or
+design only), `Reconciled against` (the release someone last checked the
+whole doc at, or "not reconciled") and `Sketches` (the sections that describe
+design nobody has built yet). A test keeps the header on every doc, and a
+Rust listing whose types aren't in the tree carries a sketch label.
 
 ## Scope and limits
 
@@ -276,8 +292,8 @@ and its trade-offs; the [design docs](design/) cover each subsystem.
   [compatibility policy](releasing.md#cluster-compatibility).
 - **Three nodes are what's qualified.** Every release is soaked on three
   nodes. The [hollow-node record](qualification/2026-10-28-hollow-nodes.md)
-  found the leader refusing report connections from 500 nodes up
-  ([#1411](https://github.com/reliaburger/reliaburger/issues/1411)), its API
+  found the leader refusing report connections from 500 nodes up, fixed in
+  0.3.4 ([#1411](https://github.com/reliaburger/reliaburger/issues/1411)), its API
   slowing sharply between 500 and 1,000
   ([#1412](https://github.com/reliaburger/reliaburger/issues/1412)), and gossip
   at 1,000 not settling within six minutes
@@ -299,7 +315,8 @@ and its trade-offs; the [design docs](design/) cover each subsystem.
 - **Kubernetes import covers the kinds listed [above](#whats-in-the-binary).**
   Anything else is reported, not applied.
 - **Cron doesn't catch up.** It skips firings missed during a crash, and a job
-  whose outcome is unknown waits for `relish apply <file> --rerun-jobs`.
+  whose outcome is unknown skips its later firings until you settle it with
+  `relish batch replay` ([Jobs and cron](#jobs-and-cron)).
 
 ## Operating notes
 
@@ -567,7 +584,7 @@ xcode-select --install
 
 ## Container runtimes (optional)
 
-For 0.3.2, Bun selects Linux runc or the built-in process runtime. macOS containers run through managed Linux VMs. **ProcessGrill** (plain OS processes) is the built-in fallback that works everywhere without extra software — you don't need to install anything else to get started.
+For 0.3.3, Bun selects Linux runc or the built-in process runtime. macOS containers run through managed Linux VMs. **ProcessGrill** (plain OS processes) is the built-in fallback that works everywhere without extra software — you don't need to install anything else to get started.
 
 ### runc (Linux)
 
@@ -606,7 +623,7 @@ or operator firewall rules when diagnosing direct-host connectivity.
 
 ### macOS containers: managed Linux VMs
 
-For 0.3.2, run containers through the [managed laptop quickstart](quickstart.md):
+For 0.3.3, run containers through the [managed laptop quickstart](quickstart.md):
 
 ```sh
 relish setup --quickstart --nodes 3
@@ -617,7 +634,7 @@ foreground process workloads. Direct Apple Container selection is disabled,
 even when its CLI is installed: interrupted CLI requests can outlive Bun and
 mutate the Apple daemon, and their recovery guarantees are not yet complete.
 The adapter and its manual development tests remain in the repository for future
-work; they are outside the 0.3.2 runtime profile.
+work; they are outside the 0.3.3 runtime profile.
 
 ### ProcessGrill (built-in fallback)
 
@@ -637,7 +654,7 @@ sixteen concurrent exec requests, with a five-minute deadline, 64 KiB request
 limit and 1 MiB combined stdout/stderr response limit. Commands inherit the host
 environment and run without container isolation.
 
-**0.3.2 contract: foreground workloads only.** The main process stays under Bun's
+**0.3.3 contract: foreground workloads only.** The main process stays under Bun's
 supervision and children must remain in its supervised process group. A service
 can run unattended and spawn workers; foreground does not mean an open terminal.
 Use the application's foreground/no-daemon option. A shell wrapper should `exec`
@@ -961,7 +978,16 @@ instead, with no distro to install, see
 [Bare metal: the appliance and netboot](manual/17_appliance.md). `relish
 netboot --stream-logs` prints each machine's kernel and boot logs as it
 installs and boots, so a machine with no serial port needn't be watched on its
-monitor.
+monitor, and `relish os boot-logs --to <address>|--off` turns that on or off
+later on a claimed cluster. Once it's a node, its monitor shows a
+read-only dashboard: status, metrics, workloads, the cluster, versions and
+logs, plus a hidden invaders game on `7`. The game's
+kill mode, where a hit kills that instance as an audited Smoker fault, stays
+off until a cluster admin sets `[appliance] console_chaos = true` with
+`relish os settings --set FILE`; `relish os settings` shows it. Three Dell Wyse 3040s went from power-on to a
+working cluster in about 25 minutes in the exit test; its
+[record](qualification/2026-11-20-wyse-3040.md) has the go/no-go, which
+waits on a 0.3.3 rerun of the broken-update fallback.
 
 Keep `[cluster].name` identical on every node. `relish init`, `relish setup`
 and `relish dev create` write it for you; Bun validates it as a DNS-style SPIFFE trust domain.
@@ -1689,6 +1715,8 @@ The bun agent exposes a local HTTP API on port 9117:
 | `GET` | `/v1/capabilities/cluster` | Bounded authenticated capability evidence from every expected node |
 | `GET` | `/v1/diagnostics` | Bounded local disk, cgroup throttling and public certificate evidence |
 | `GET` | `/v1/diagnostics/apps` | Desired replicas, scheduled replicas, service exposure and any `RolloutFailed` mark used by diagnostics. A node that isn't the leader forwards the read to the leader, and answers `503` when no leader answers |
+| `GET` | `/v1/apps/{app}/{namespace}/spec` | One app's spec as the cluster runs it, and as declared where the two differ, with env values, config file contents and recognisable secrets redacted (each redacted field is named). Scoped to the token; forwarded to the leader like `/v1/diagnostics/apps`; `404` for an app the cluster doesn't have |
+| `GET` | `/v1/diagnostics/rollouts` | Whether each app's current spec has finished rolling out (`rolled_out`, with its `fingerprint`), for `relish apply --wait`. Forwarded to the leader like `/v1/diagnostics/apps`; a node without a council answers an empty list |
 | `POST` | `/v1/path` | Run fixed DNS and TCP probes from a local source workload and return live service/firewall evidence |
 | `POST` | `/v1/test/leases` | Create a policy-authorised, server-owned Phase 15 app lease |
 | `GET` | `/v1/test/leases/{id}` | Inspect an owned lease (or inspect any lease as unscoped Admin) |
@@ -1961,7 +1989,7 @@ different name or namespace for the other kind.
 
 Release maintainers: see [the build, signing and publication procedure](releasing.md).
 
-Direct Apple Container is disabled for 0.3.2 while interrupted daemon-command
+Direct Apple Container is disabled for 0.3.3 while interrupted daemon-command
 recovery remains unfinished. Use the managed Linux/runc quickstart on macOS.
 
 Node chaos (kill, drain, pressure and council partitions) reserves one cluster-wide
@@ -1981,8 +2009,11 @@ fetch it; deployments still require their normal permissions.
 configured endpoint, token and CA:
 
 ```sh
-relish secret encrypt --pubkey "$(relish secret pubkey)" 'value'
+relish secret encrypt --pubkey "$(relish secret pubkey)" --value-file db-password.txt
 ```
+
+`secret encrypt` reads the value from `--value-file`, or from standard input,
+so it stays out of your shell history and the process list.
 
 Use the resulting `ENC[AGE:...]` string in an app environment variable. A
 follower may briefly report the previous generation during rotation; fetch

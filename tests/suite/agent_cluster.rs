@@ -128,7 +128,7 @@ async fn scheduler_repairs_a_catalogue_replaced_after_its_last_publication() {
         let response = council
             .write(RaftRequest::PublishEndpoints {
                 expected_generation,
-                catalog: Box::default(),
+                changes: Box::new(original.changes_to(&Default::default())),
             })
             .await
             .unwrap();
@@ -136,7 +136,9 @@ async fn scheduler_repairs_a_catalogue_replaced_after_its_last_publication() {
         let stale = council
             .write(RaftRequest::PublishEndpoints {
                 expected_generation,
-                catalog: Box::new(original.clone()),
+                changes: Box::new(
+                    reliaburger::onion::catalog::EndpointCatalog::default().changes_to(&original),
+                ),
             })
             .await
             .unwrap();
@@ -322,8 +324,10 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
 
     // #1682: a proposal's forecast asks the same live loop for a dry run.
     // The idle node holds four 1000m replicas and web already has one
-    // there, so a scale to 3 places both new ones on it, and a scale to 6
-    // can't place 2 of its 5 new ones. Nothing is committed.
+    // there, so a scale to 3 places both new ones on it. A scale to 10
+    // fills idle's free room with three, then (#1967) four more on the
+    // room the full node's job work would yield, and can't place 2 of its
+    // 9 new ones. Nothing is committed.
     let scaled = |replicas: u32| reliaburger::cluster::capacity::ForecastApp {
         app_id: app.clone(),
         spec: Some(
@@ -337,10 +341,19 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
     let three = admission.forecast(vec![scaled(3)]).await.unwrap();
     assert_eq!(three[0].1.nodes, [NodeId::new("idle"), NodeId::new("idle")]);
     assert_eq!(three[0].1.unplaced, 0);
-    let six = admission.forecast(vec![scaled(6)]).await.unwrap();
-    assert_eq!(six[0].1.nodes.len(), 3);
-    assert_eq!(six[0].1.unplaced, 2);
-    assert!(six[0].1.reason.is_some());
+    let ten = admission.forecast(vec![scaled(10)]).await.unwrap();
+    assert_eq!(
+        ten[0]
+            .1
+            .nodes
+            .iter()
+            .filter(|node| node.0 == "full")
+            .count(),
+        4
+    );
+    assert_eq!(ten[0].1.nodes.len(), 7);
+    assert_eq!(ten[0].1.unplaced, 2);
+    assert!(ten[0].1.reason.is_some());
     assert_eq!(
         council.desired_state().await.scheduling[&app].len(),
         1,
@@ -350,6 +363,184 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
     shutdown.cancel();
     council.shutdown().await.unwrap();
     assert_eq!(placed.expect("the app was never placed"), ["idle"]);
+}
+
+/// The leader's tick publishes the endpoint catalogue before it plans. The
+/// pass must be planned from state read after that write: planned from the
+/// state read before it, the council refuses it ("admission revision
+/// changed") and every placement waits a tick (#2369).
+#[tokio::test]
+async fn a_pass_is_admitted_in_the_tick_that_also_publishes_the_catalogue() {
+    use reliaburger::cluster::orchestrate::spawn_leader_scheduler;
+    use reliaburger::meat::types::{Placement, Resources, SchedulingDecision};
+    use reliaburger::reporting::types::{AppResourceUsage, ReportHealthStatus, RunningApp};
+
+    let router = InMemoryRaftRouter::new();
+    let council = std::sync::Arc::new(
+        CouncilNode::new(
+            1,
+            fast_council_config(),
+            InMemoryRaftNetworkFactory::new(1, router.clone()),
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    router.register(1, &council).await;
+    council
+        .initialize(BTreeMap::from([(1, node_info(1, 9446))]))
+        .await
+        .unwrap();
+    let mut metrics = council.metrics();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while metrics.borrow().current_leader != Some(1) {
+            metrics.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // `api` runs healthy on `idle`, so the first tick has a backend the
+    // committed (empty) catalogue lacks. `web` has no placement yet.
+    let api = reliaburger::meat::AppId::new("api", "default");
+    let web = reliaburger::meat::AppId::new("web", "default");
+    council
+        .write(RaftRequest::AppSpec {
+            app_id: api.clone(),
+            spec: Box::new(toml::from_str("image = 'example:v1'\nport = 8080").unwrap()),
+        })
+        .await
+        .unwrap();
+    let placed = crate::admission_fixture::write_admission_fixture(
+        &council,
+        RaftRequest::SchedulingDecision(SchedulingDecision {
+            app_id: api.clone(),
+            placements: vec![Placement {
+                node_id: NodeId::new("idle"),
+                resources: Resources::default(),
+                ordinal: 0,
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            placed,
+            reliaburger::council::types::CouncilResponse::Applied { .. }
+        ),
+        "{placed:?}"
+    );
+    council
+        .write(RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: Box::new(toml::from_str("image = 'example:v1'").unwrap()),
+        })
+        .await
+        .unwrap();
+
+    let members = vec![MembershipSnapshot {
+        node_id: NodeId::new("idle"),
+        address: addr(7003),
+        state: NodeState::Alive,
+        incarnation: 1,
+        is_council: false,
+        is_leader: false,
+        labels: BTreeMap::new(),
+        first_seen: std::time::Instant::now(),
+        resources: None,
+    }];
+    let mut reports = reliaburger::reporting::aggregator::AggregatedState {
+        leadership_epoch: Some(council.current_term()),
+        ..Default::default()
+    };
+    let node = NodeId::new("idle");
+    let mut report = job_filled_report("idle", 0);
+    report.running_apps.push(RunningApp {
+        execution: None,
+        app_name: "api".to_string(),
+        namespace: "default".to_string(),
+        instance_id: 0,
+        image: "example:v1".to_string(),
+        port: Some(31080),
+        health_status: ReportHealthStatus::Healthy,
+        uptime: Duration::from_secs(5),
+        resource_usage: AppResourceUsage::default(),
+    });
+    reports.reports.insert(node.clone(), report);
+    reports.receive_deadlines.insert(
+        node.clone(),
+        tokio::time::Instant::now() + Duration::from_secs(300),
+    );
+    reports.capabilities.insert(
+        node.clone(),
+        reliaburger::reporting::types::NodeCapabilityReport {
+            node_id: node.clone(),
+            capabilities: reliaburger::meat::cluster_state::NodeCapabilities {
+                containers: true,
+                ..Default::default()
+            },
+            egress_enforcement: Vec::new(),
+            egress_degraded: false,
+            egress_affected_workloads: Vec::new(),
+        },
+    );
+    reports.readiness.insert(
+        node.clone(),
+        reliaburger::reporting::types::NodeReadinessReport {
+            node_id: node,
+            evidence: reliaburger::bun::readiness::NodeReadinessEvidence {
+                ready: true,
+                observed_at_unix_ms: 1,
+                subsystems: Vec::new(),
+            },
+        },
+    );
+    let (_members, membership_rx) = watch::channel(members);
+    let (_reports, reports_rx) = watch::channel(reports);
+    let shutdown = CancellationToken::new();
+    let started = std::time::Instant::now();
+    let _admission = spawn_leader_scheduler(
+        council.clone(),
+        membership_rx,
+        reports_rx,
+        reliaburger::cluster::orchestrate::LeaderSchedulerSettings {
+            dns_required: false,
+            reconstruction: Default::default(),
+            stale_node_grace: Duration::from_secs(300),
+        },
+        None,
+        None,
+        shutdown.clone(),
+    );
+
+    // The first tick fires at once; the second only after 2 s.
+    let placed = tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            let desired = council.desired_state().await;
+            if desired.scheduling.get(&web).is_some_and(|p| !p.is_empty()) {
+                return desired;
+            }
+            metrics.changed().await.unwrap();
+        }
+    })
+    .await;
+    let elapsed = started.elapsed();
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+    let desired = placed.unwrap_or_else(|_| {
+        panic!("web was not placed by the first tick ({elapsed:?} after the scheduler started)")
+    });
+    assert!(
+        desired
+            .endpoint_catalog
+            .services
+            .contains_key("default__api"),
+        "the same tick published the catalogue: {:?}",
+        desired.endpoint_catalog.services.keys().collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test]

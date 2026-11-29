@@ -7,12 +7,13 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -237,8 +238,41 @@ pub(crate) fn from_previous_boot(record: &OwnerRecord) -> io::Result<bool> {
     Ok(current_boot_id()?.is_some_and(|current| record.boot_id != current))
 }
 
+impl OwnerRecord {
+    /// Whether the launch has stopped for good: no gate can exec from this
+    /// record and no exec can copy its environment any more.
+    fn finished(&self) -> bool {
+        match self.phase {
+            OwnerPhase::Prepared | OwnerPhase::Running { .. } => false,
+            OwnerPhase::Retiring { .. } | OwnerPhase::Retired { .. } | OwnerPhase::Cancelled => {
+                true
+            }
+        }
+    }
+
+    /// The same record with no environment value left, as a retired runc
+    /// intent keeps it: the spec's entries cut to their names, and no copy
+    /// of the environment the gate would have exported. Recovery still
+    /// compares the spec through [`OciSpec::matches_journal`].
+    ///
+    /// [`OciSpec::matches_journal`]: super::oci::OciSpec::matches_journal
+    fn without_environment_values(&self) -> OwnerRecord {
+        let mut reduced = self.clone();
+        reduced.environment.clear();
+        reduced.launch.spec = reduced.launch.spec.without_environment_values();
+        reduced
+    }
+}
+
+/// Write `record` atomically with mode 0600. A finished launch is written
+/// without its environment values, which have no reader once it can no
+/// longer run, decrypted and provider secrets included.
 pub(crate) fn persist(directory: &Path, record: &OwnerRecord) -> io::Result<()> {
-    let bytes = serde_json::to_vec(record)?;
+    let bytes = if record.finished() {
+        serde_json::to_vec(&record.without_environment_values())?
+    } else {
+        serde_json::to_vec(record)?
+    };
     if bytes.len() as u64 > RECORD_LIMIT {
         return Err(io::Error::other("process owner record exceeds size limit"));
     }
@@ -320,6 +354,7 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         ));
     }
     become_subreaper()?;
+    let wakeup = Wakeup::install()?;
     exec::install_cancellation_handler()?;
     let socket_path = socket_path(record);
     let parent = socket_path
@@ -345,6 +380,18 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(directory.join(format!("output.{suffix}")))
     };
+    // A workload writes straight into its capture files, which Ketchup
+    // follows and reclaims. An exec helper's command writes into pipes this
+    // owner drains, so its files stay under the exec output limit (#2392).
+    let mut drains = Vec::new();
+    let (stdout, stderr) = if exec::is_helper_directory(directory) {
+        let (stdout, stdout_sink) = exec::OutputDrain::new(log("stdout")?)?;
+        let (stderr, stderr_sink) = exec::OutputDrain::new(log("stderr")?)?;
+        drains = vec![stdout, stderr];
+        (Stdio::from(stdout_sink), Stdio::from(stderr_sink))
+    } else {
+        (Stdio::from(log("stdout")?), Stdio::from(log("stderr")?))
+    };
     // The gate's stdin is one end of a socket pair, not a pipe, so the gate
     // can answer on it: activation goes one way, its report the other.
     let (mut channel, gate_end) = UnixStream::pair()?;
@@ -353,8 +400,8 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         .arg(directory)
         .process_group(0)
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(gate_end)))
-        .stdout(log("stdout")?)
-        .stderr(log("stderr")?)
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()?;
     let mut owned = OwnedChild {
         child,
@@ -373,6 +420,9 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
     let mut exit_code = None;
     let mut executions = Vec::new();
     loop {
+        // Clear the wake-ups before looking, so one that lands while the
+        // loop looks stays pending and ends the next wait at once.
+        wakeup.clear();
         if exec::cancelled() {
             owned.signal(Signal::SIGKILL)?;
         }
@@ -384,11 +434,18 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         if exit_code.is_none() {
             exit_code = observe_exit(owned.child.id())?;
         }
+        for drain in &mut drains {
+            drain.drain();
+        }
         let executions_retired = exec::poll(&mut executions, exit_code.is_some())?;
         if let Some(code) = exit_code
             && executions_retired
             && retire_children(&mut owned)?
         {
+            // Every writer the group held has gone: keep its last words.
+            for drain in &mut drains {
+                drain.drain();
+            }
             record.phase = OwnerPhase::Retiring { exit_code: code };
             persist(directory, record)?;
             drop(listener);
@@ -402,8 +459,116 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
             complete_retirement(directory, record)?;
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // Exec helpers and retirement are written as polling state
+        // machines, so they keep the short tick. An owner with nothing in
+        // flight sleeps until a client connects, a child exits, the command
+        // writes or the owner is cancelled (#2447).
+        let busy = exit_code.is_some() || !executions.is_empty() || exec::cancelled();
+        let mut sources = vec![listener.as_fd(), wakeup.receiver.as_fd()];
+        sources.extend(drains.iter().filter_map(exec::OutputDrain::source));
+        wait_for_any(&sources, if busy { BUSY_TICK } else { IDLE_WAIT })?;
     }
+}
+
+/// How often the owner's loop turns while an exec or a retirement is in
+/// flight.
+const BUSY_TICK: Duration = Duration::from_millis(10);
+
+/// Longest an idle owner sleeps without an event. Every event it waits for
+/// wakes it, so this is a safety net: a missed wake-up delays work, but
+/// never loses it.
+const IDLE_WAIT: Duration = Duration::from_secs(5);
+
+/// Where the owner's signal handlers write to wake its loop: the write end
+/// of [`Wakeup`]'s channel, or -1 before one is installed.
+static WAKE_SENDER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Wake the owner's loop from a signal handler: the self-pipe trick. Only
+/// async-signal-safe calls: an atomic load and `write(2)`, with `errno`
+/// saved around them so the interrupted code sees its own.
+pub(super) extern "C" fn wake(_: nix::libc::c_int) {
+    let saved = nix::errno::Errno::last_raw();
+    let sender = WAKE_SENDER.load(std::sync::atomic::Ordering::Relaxed);
+    if sender >= 0 {
+        // SAFETY: `sender` is the open, non-blocking write end that
+        // `Wakeup` keeps for the owner's whole life, and the buffer is a
+        // one-byte static. A full channel already holds a wake-up, so a
+        // failed write loses nothing.
+        unsafe { nix::libc::write(sender, b"!".as_ptr().cast(), 1) };
+    }
+    nix::errno::Errno::set_raw(saved);
+}
+
+/// The owner's wake-up channel. SIGCHLD, for the workload, an exec helper
+/// or an adopted orphan exiting, and SIGTERM, for cancellation, each write
+/// a byte to it, so a loop sleeping in [`wait_for_any`] wakes at once.
+struct Wakeup {
+    receiver: UnixStream,
+    /// Kept open for the handlers, which write to its descriptor.
+    _sender: UnixStream,
+}
+
+impl Wakeup {
+    /// Open the channel and route SIGCHLD to it.
+    fn install() -> io::Result<Self> {
+        use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
+        use std::os::fd::AsRawFd;
+        let (receiver, sender) = UnixStream::pair()?;
+        receiver.set_nonblocking(true)?;
+        sender.set_nonblocking(true)?;
+        WAKE_SENDER.store(sender.as_raw_fd(), std::sync::atomic::Ordering::Relaxed);
+        // A stopped or continued child changes nothing the loop acts on.
+        let action = SigAction::new(
+            SigHandler::Handler(wake),
+            SaFlags::SA_RESTART | SaFlags::SA_NOCLDSTOP,
+            SigSet::empty(),
+        );
+        // SAFETY: this pre-Tokio helper is single-threaded, and `wake` only
+        // makes async-signal-safe calls.
+        unsafe { sigaction(Signal::SIGCHLD, &action) }.map_err(io::Error::from)?;
+        Ok(Self {
+            receiver,
+            _sender: sender,
+        })
+    }
+
+    /// Read every pending wake-up byte.
+    fn clear(&self) {
+        let mut bytes = [0u8; 64];
+        while matches!((&self.receiver).read(&mut bytes), Ok(read) if read > 0) {}
+    }
+}
+
+/// Sleep until one of `sources` is readable (or hung up), or `timeout`
+/// passes. A signal that interrupts the wait counts as a wake-up.
+fn wait_for_any(sources: &[std::os::fd::BorrowedFd<'_>], timeout: Duration) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut polled: Vec<nix::libc::pollfd> = sources
+        .iter()
+        .map(|source| nix::libc::pollfd {
+            fd: source.as_raw_fd(),
+            events: nix::libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let milliseconds =
+        nix::libc::c_int::try_from(timeout.as_millis()).unwrap_or(nix::libc::c_int::MAX);
+    // SAFETY: `polled` is a live array of `polled.len()` initialised
+    // `pollfd`s, each naming a descriptor its borrow keeps open for the call.
+    let result = unsafe {
+        nix::libc::poll(
+            polled.as_mut_ptr(),
+            polled.len() as nix::libc::nfds_t,
+            milliseconds,
+        )
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Wait for the execution gate to say whether its `exec` worked: silence
@@ -542,7 +707,6 @@ fn raise_oom_score(spec: &super::oci::OciSpec) -> io::Result<()> {
 /// EOF, malformed activation or a mismatched durable child identity refuses
 /// before user code. The gate PID remains the workload PID across `exec`.
 pub fn run_execution_gate(directory: &Path) -> io::Result<()> {
-    use std::os::fd::AsFd;
     // A close-on-exec copy of the owner's channel. A successful `exec`
     // closes it silently; a failure is written on it below (#905).
     let report = io::stdin()
@@ -725,14 +889,23 @@ enum Action {
 /// to watching its workload and exec helpers.
 const CLIENTS_PER_TURN: usize = 32;
 
-/// Answer the clients waiting on `listener`, up to [`CLIENTS_PER_TURN`],
-/// and return how many there were.
+/// Longest one turn of the owner's loop spends answering clients before it
+/// goes back to its workload (#2304). Each client may take 100 ms to read
+/// and 100 ms to write, so 32 slow ones would hold a turn for over 6 s, and
+/// a SIGKILL, an orphan or the workload's exit would wait behind them. A
+/// client already being answered finishes, so a turn ends within this plus
+/// one client's 200 ms.
+const TURN_BUDGET: Duration = Duration::from_millis(250);
+
+/// Answer the clients waiting on `listener`, up to [`CLIENTS_PER_TURN`] and
+/// for no longer than [`TURN_BUDGET`], and return how many there were.
 fn serve_waiting_clients(
     listener: &UnixListener,
     mut serve: impl FnMut(UnixStream),
 ) -> io::Result<usize> {
+    let started = Instant::now();
     let mut served = 0;
-    while served < CLIENTS_PER_TURN {
+    while served < CLIENTS_PER_TURN && started.elapsed() < TURN_BUDGET {
         match listener.accept() {
             Ok((connection, _)) => {
                 serve(connection);
@@ -752,6 +925,10 @@ fn respond(
     child: &OwnedChild,
     executions: &mut Vec<exec::Execution>,
 ) -> io::Result<()> {
+    // macOS hands out accepted sockets non-blocking, like the listener.
+    // The owner now accepts the moment a client connects, often before its
+    // request has arrived, so the read must wait for it, up to its timeout.
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
     socket.set_write_timeout(Some(Duration::from_millis(100)))?;
     let mut bytes = Vec::new();
@@ -999,6 +1176,51 @@ mod tests {
         drop(clients);
     }
 
+    /// #2304: a backlog of slow clients gives the turn back within its
+    /// budget, so a SIGKILL or the workload's exit isn't left waiting
+    /// seconds behind them.
+    #[test]
+    fn a_backlog_of_slow_clients_ends_the_turn_within_its_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let clients: Vec<_> = (0..CLIENTS_PER_TURN)
+            .map(|_| UnixStream::connect(&path).unwrap())
+            .collect();
+        // As slow as a client that sends nothing: one read timeout.
+        let slow = Duration::from_millis(100);
+        let started = Instant::now();
+        let served = serve_waiting_clients(&listener, |_| std::thread::sleep(slow)).unwrap();
+        let took = started.elapsed();
+        assert!(served < CLIENTS_PER_TURN, "served {served}");
+        // The budget, the client that started inside it, and slack for a
+        // loaded host: far short of 32 clients' 3.2 s.
+        assert!(took < TURN_BUDGET + slow * 3, "the turn took {took:?}");
+        // The rest wait for the next turn rather than being dropped.
+        let rest = serve_waiting_clients(&listener, |_| {}).unwrap();
+        assert_eq!(served + rest, CLIENTS_PER_TURN);
+        drop(clients);
+    }
+
+    /// The budget doesn't undo #2236: a backlog of quick clients still
+    /// drains in one turn.
+    #[test]
+    fn a_backlog_of_fast_clients_is_answered_in_one_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let clients: Vec<_> = (0..CLIENTS_PER_TURN)
+            .map(|_| UnixStream::connect(&path).unwrap())
+            .collect();
+        let served =
+            serve_waiting_clients(&listener, |_| std::thread::sleep(Duration::from_millis(1)))
+                .unwrap();
+        assert_eq!(served, CLIENTS_PER_TURN);
+        drop(clients);
+    }
+
     pub(super) fn record(boot_id: String) -> OwnerRecord {
         use super::super::oci::{OciLinux, OciProcess, OciRoot, OciSpec, OciUser};
         OwnerRecord {
@@ -1013,6 +1235,7 @@ mod tests {
                 instance_id: super::super::InstanceId("default__web-0".into()),
                 spec: OciSpec {
                     managed_volumes: Vec::new(),
+                    host_path_sources: Vec::new(),
                     reusable_executor: false,
                     host_process: false,
                     initialiser: false,
@@ -1021,6 +1244,7 @@ mod tests {
                         readonly: false,
                     },
                     process: OciProcess {
+                        no_new_privileges: false,
                         rlimits: Vec::new(),
                         args: vec!["true".into()],
                         env: vec![],
@@ -1033,6 +1257,9 @@ mod tests {
                     },
                     mounts: vec![],
                     linux: OciLinux {
+                        seccomp: None,
+                        masked_paths: Vec::new(),
+                        readonly_paths: Vec::new(),
                         namespaces: vec![],
                         resources: None,
                         cgroups_path: None,
@@ -1211,6 +1438,77 @@ mod tests {
         let status = owned.child.wait().unwrap();
         owned.reaped = true;
         assert_eq!(status.code(), Some(3), "the handler didn't run: {status:?}");
+    }
+
+    /// A record carrying resolved values: a provider's and a decrypted
+    /// `ENC[...]` one, plus a variable inherited from Bun.
+    fn record_with_secrets() -> OwnerRecord {
+        let mut record = record(current_boot_id().unwrap().unwrap());
+        record.launch.spec.process.env = vec![
+            "DB_PASSWORD=provider-value-1".into(),
+            "API_KEY=decrypted-value-2".into(),
+        ];
+        record.environment = BTreeMap::from([
+            ("DB_PASSWORD".into(), "provider-value-1".into()),
+            ("API_KEY".into(), "decrypted-value-2".into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ]);
+        record
+    }
+
+    /// Persist `record`, then return what landed on disk, what loads back
+    /// and the file's mode.
+    fn persisted(record: &OwnerRecord) -> (String, OwnerRecord, u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        persist(directory.path(), record).unwrap();
+        let path = directory.path().join("owner.json");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        (raw, load(directory.path()).unwrap(), mode)
+    }
+
+    /// The gate execs from a Prepared record and an exec copies a Running
+    /// one, so both keep every value.
+    #[test]
+    fn a_launch_that_can_still_run_keeps_its_environment_values() {
+        for phase in [OwnerPhase::Prepared, OwnerPhase::Running { pid: 1 }] {
+            let mut record = record_with_secrets();
+            record.phase = phase;
+            let (raw, loaded, mode) = persisted(&record);
+            assert!(raw.contains("provider-value-1"), "{raw}");
+            assert!(raw.contains("decrypted-value-2"), "{raw}");
+            assert_eq!(loaded.environment, record.environment);
+            assert_eq!(loaded.launch.spec, record.launch.spec);
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    /// Once a launch has stopped for good, nothing reads its values, so the
+    /// record keeps only the variable names, as runc's retired intent does.
+    #[test]
+    fn a_retired_or_cancelled_launch_keeps_only_variable_names() {
+        for phase in [
+            OwnerPhase::Retiring { exit_code: Some(0) },
+            OwnerPhase::Retired { exit_code: Some(0) },
+            OwnerPhase::Cancelled,
+        ] {
+            let mut record = record_with_secrets();
+            record.phase = phase;
+            let (raw, loaded, mode) = persisted(&record);
+            for value in ["provider-value-1", "decrypted-value-2", "/usr/bin:/bin"] {
+                assert!(!raw.contains(value), "{value} kept: {raw}");
+            }
+            assert!(loaded.environment.is_empty());
+            assert_eq!(
+                loaded.launch.spec,
+                record.launch.spec.without_environment_values()
+            );
+            assert_eq!(loaded.launch.spec.process.env, ["DB_PASSWORD", "API_KEY"]);
+            assert_eq!(mode, 0o600);
+            // Writing the reduced record again changes nothing.
+            assert_eq!(persisted(&loaded).0, raw);
+        }
     }
 
     #[test]

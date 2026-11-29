@@ -585,6 +585,7 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
         }
     }
@@ -633,6 +634,7 @@ mod tests {
                     reason: "node node-3: disks: timed out".to_string(),
                 },
                 export_holds: available(Vec::new()),
+                image_collection: available(Vec::new()),
                 certificates: available(Vec::new()),
                 registry: available(Vec::new()),
                 tokens: available(Vec::new()),

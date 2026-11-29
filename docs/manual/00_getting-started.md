@@ -26,6 +26,13 @@ installer only explains the choices and installs nothing. A laptop cluster is
 for development: until 1.0.0, Reliaburger is good enough for home labs and dev
 clusters, not production.
 
+The guest VMs don't update themselves. Ubuntu's automatic upgrades are
+switched off in them, and needrestart, where it's installed, only lists what it
+would restart. Left on, an automatic libc upgrade restarted Bun without
+warning. The cluster is disposable and each release builds its guest image
+again from a pinned Ubuntu image, so security updates arrive with Reliaburger
+releases: upgrade `relish` and build a fresh cluster to pick them up.
+
 On Linux, QEMU 10.2 and later abort as soon as the VMs talk to each other
 over Lima's `user-v2` network, with `net_fill_rstate: Assertion 'size == 0'
 failed`, while io_uring is open to ordinary users
@@ -95,7 +102,8 @@ It verifies `bun` against the release signatures, asks a few questions and
 writes a starter `reliaburger.toml`. Pass `--yes` to accept every default.
 Real containers need runc on Linux, and a cluster needs rootful runc with eBPF
 (see `cluster-basics`). On macOS, use the quickstart above: it runs the same
-runc path inside Linux VMs. Apple Container isn't supported in 0.3.2.
+runc path inside Linux VMs. Bun doesn't run Apple Container directly:
+`--runtime apple` is refused.
 
 ## From source, without containers
 

@@ -182,6 +182,9 @@ For an image in the cluster's registry:
 relish run --batch render --count 10000 --image renderer:v1 --cpu 250m-500m --memory 256Mi-512Mi -- /renderer --frame {index}
 ```
 
+A host command, with `--exec` and no image, also needs each Linux node's
+mount isolation turned off first; see "Host commands" below.
+
 CPU and memory use the same request–limit syntax as apps. Requests govern local
 packing; rootful Linux container and native process jobs enforce limits. Omitted values mean 1 CPU and
 64 MiB, including the limits. A fresh `runc` job or template needs a memory
@@ -233,6 +236,9 @@ Each profile is one active run, so a manifest counts against the active-run
 limits under [Execution and capacity limits](#execution-and-capacity-limits). Reduce chunk
 size for expensive tasks and straggler tails; larger chunks amortise dispatch
 and consensus overhead. Chunk size defaults to 1,024 and is capped at 65,536.
+An array also has at most 65,536 chunks, so `count` divided by `chunk_size`
+(rounded up) can't exceed it: a million tasks need a chunk size of at least
+16, and a smaller one is refused.
 
 ## Observe summaries and inspect selected tasks
 
@@ -271,7 +277,7 @@ contact at most eight workers. A page can end earlier when tiny chunks span
 more workers. An
 empty failure page can still contain `next_after`: continue with that cursor.
 Only the worker and grant whose completion was accepted can supply an outcome
-or retained task output. Unreachable workers are explicit. Singletons keep bounded successful output as
+or retained task output. Unreachable workers are explicit: `unreachable` lists every worker whose call failed and every recorded owner that no longer holds its results. Once a run has passed 4,096 accepted ranges the cluster stops recording which worker ran each chunk and asks every worker; one that never ran the array isn't listed, so a lost worker's tasks can then be missing without a name beside them. Singletons keep bounded successful output as
 well as failure output; larger arrays discard successful output. Control reports keep exact failure counts and at most 256 index
 ranges per chunk; indexed detail remains available beyond that preview.
 Retained output keeps a bounded head and tail. Each chunk keeps the output
@@ -286,7 +292,9 @@ Detail remains on the worker disk for one hour **after completion**. Each
 namespace keeps its newest 20 finished submissions, and the cluster keeps 24
 in all: when more finish, the namespace keeping the most loses its oldest
 first, so a per-minute cron in one namespace can't push out another
-namespace's runs. The leader checks every second and prunes expired runs with
+namespace's runs. A finite batch (`relish batch FILE`) counts against the
+namespace its jobs share; one whose jobs span several namespaces counts
+against `default`. The leader checks every second and prunes expired runs with
 one replicated write, whether or not anyone submits new work; workers then
 delete the run's ledger, index and kept output on their next sync. For a mixed manifest,
 the clock starts when its last profile finishes; profiles are pruned together.
@@ -387,10 +395,14 @@ Every namespace shares the cluster, so no namespace may take all of it:
 | Job definitions per namespace | 64 | Refused; one-off definitions expire with their last run |
 | Job definitions, whole cluster | 1,024 | Refused |
 | Retained run receipts, whole cluster | 2,048 | Retention keeps it below this backstop |
+| Runs and batch profiles held, running or finished, whole cluster | 2,048 | Refused until retention prunes finished ones; a batch keeps its finished jobs while any of them runs |
+| Batches (`relish batch` and `relish batch submit`) held, whole cluster | 120 | Refused |
+| Completed `relish apply` receipts kept | 20 | The oldest receipt is dropped |
 | Finished submissions kept per namespace | 20 | The namespace's oldest detail is pruned |
 | Finished submissions kept, whole cluster | 24 | The namespace keeping the most loses its oldest |
 | Outcomes remembered per definition | 10 | The oldest outcome is dropped |
 | Named jobs in one finite batch | 64 | Refused |
+| Chunks in one array (`count` / `chunk_size`, rounded up) | 65,536 | Refused; raise the chunk size |
 
 Cron fires and deployment hooks never compete with bulk work for their
 headroom, so a tenant filling its arrays can't stop another tenant's nightly
@@ -409,13 +421,17 @@ costs up to one node's slots at once, so set `--concurrency` (per-node
 concurrency) low enough for one node's share to fit the quota.
 
 The leader syncs every node once a second and writes one Raft entry per tick
-for all running arrays together, however many there are. It waits for the
+for all running arrays together, however many there are. A run's template goes
+to each node once; later syncs carry only the node's chunks of it. It waits for the
 nodes' answers for half a second at most. A node that's slow or hung (still in
 gossip, but its API doesn't answer) delays only its own grants: the others are
 planned from the answers that arrived, and the slow node's call carries over
 into later ticks rather than being repeated. Its chunks stay with it until it
 has been silent for 30 seconds, then go to other nodes at the next attempt, as
-for a node that left.
+for a node that left. The same happens, after three ticks, to a node that keeps
+reporting a finished chunk the leader can't accept (its counts don't add up);
+the leader's log names the run, chunk, attempt, node and reason once, in a
+line starting `bun: task array N: refused chunk`.
 
 Small chunks spread across many nodes are safe for the replicated state. The
 leader records which node and grant finished each chunk, and once that record
@@ -466,7 +482,10 @@ bench-task-arrays` fails above either bound). `relish batch results` and
 at most 16 tasks' head and tail per chunk. All of it goes when the run retires. Task data,
 together with the node's audit log, counts toward disk pressure: past a quarter of the filesystem, or with less
 than 1 GiB free, a worker finishes the chunks it holds but advertises no
-free slots, so it takes no new grants until retention frees space.
+free slots, so it takes no new grants until retention frees space. The free
+space is checked on every sync; the size of the task data and audit log is
+measured every 30 seconds, so a worker can take up to that long to notice its
+data passing a quarter of the disk.
 
 After council disaster recovery advances the recovery epoch, workers with old
 array directories stop their attempts and persist a refusal. Old results and
@@ -483,6 +502,27 @@ identities; every attempt gets a fresh launch. Singleton container roots are
 writable. Larger arrays use a read-only root, temporary scratch and a 1 MiB limit
 per regular output or scratch file (`RLIMIT_FSIZE`).
 
+### Host commands
+
+**Before you run host commands on Linux, turn mount isolation off.** Linux
+turns `[process_workloads] mount_isolation` on by default, including on nodes
+`relish setup --ssh` installs, and no host workload runs under it yet: not an
+array, not a single `[job]`, not an `exec` or `script` app (#714). A node with
+it on refuses every host command it's given. Each node that should run host
+jobs needs mount isolation off and the job's binary on its allowlist:
+
+```toml
+[process_workloads]
+allowed_binaries = ["/usr/bin/printf"]
+mount_isolation = false
+```
+
+Restart Bun after the change. With isolation off, host commands run
+unisolated: they see the node's whole filesystem as Bun's user. If that's
+more than you want to give them, leave mount isolation on and give the job
+an image instead; image tasks run in containers and don't need either
+setting.
+
 On Linux, Bun's `auto` and `mixed` modes select the backend per workload.
 Jobs select `runtime = "runc"` (the default), `runtime = "process"`, or
 `runtime = "shared-runc"`. Process jobs use `exec` or `script` and refuse
@@ -492,23 +532,14 @@ Jobs select `runtime = "runc"` (the default), `runtime = "process"`, or
 On Linux, `bun --runtime mixed` enables both owned backends. `--runtime auto`
 can detect both when runc is available. Explicit `--runtime runc` is
 container-only and refuses host jobs; `--runtime process` is host-only.
-Host commands still need the executable allowlist and
-`mount_isolation = false`. On rootful Linux, process batches (`relish run
+Host commands need the allowlist and `mount_isolation = false` shown
+above. On rootful Linux, process batches (`relish run
 --batch`) use native executors and enforce CPU/memory limits before execution.
 Ordinary `[job]` host commands, and every host command on other platforms, use
 the original owned process backend and refuse explicit limits. Containers and native jobs
 keep separate execution capabilities.
 
-Linux turns `[process_workloads] mount_isolation` on by default, and host jobs
-don't run under it yet (#714). Until they do, every node that should run host
-jobs needs this in its config:
-
-```toml
-[process_workloads]
-mount_isolation = false
-```
-
-Forget it and the cluster says so straight away. A standalone node refuses the
+Forget mount isolation and the cluster says so straight away. A standalone node refuses the
 submission (`relish run`, `relish apply`, `POST /v1/jobs/runs`) with HTTP 422
 and the reason. So does a cluster: every node advertises over gossip what
 kinds of job it runs (host commands, containers, limits it can enforce,
@@ -526,7 +557,9 @@ node's `allowed_binaries` from that node's capability report; until a node
 has reported, it only knows whether the allowlist names anything. If a node
 hasn't advertised yet, or might allow the binary, the run is admitted, and
 the leader fails it
-within a sync or two once every node it can reach has refused it. The same
+within a sync or two once every node it can reach has refused it. A node that
+stops answering (restarting, say) still holds the run open for the silence
+timeout, 30 seconds by default, in case it's the one node that could run it. The same
 happens when a node leaves or changes its configuration after admission.
 `relish batch-status` and `relish jobs` then show `Failed`, every task not
 run, and a `refused:` line quoting the nodes' reason; the JSON summary
@@ -562,11 +595,20 @@ task attempts and executors hold, separately from its app requests, and the
 leader counts both when it places an app replica. A node full of job work
 looks full, so the replica goes to a node with room.
 
-Placement and attempts can still race: jobs may take a node's room between the
-leader placing a replica and the node starting it. The agent doesn't wait or
-preempt running attempts. It reports the refusal, and the leader moves that
-replica to another node. Capacity a job held returns to the budget only once
-its attempt has positively retired.
+When no node has free room, apps come first. The leader places the replica on
+the node with the most room after apps, and `relish agent explain` names the
+decision `placement.jobs_yield_to_apps`. That node refuses the replica once and
+holds a claim on the room for up to a minute: idle executors retire, busy ones
+retire when their command ends, and no new attempt or executor starts into the
+claimed room. Its placement reconciler retries every five seconds, and the
+replica starts as soon as the room is free. Running attempts are never stopped.
+
+If job work can't free enough (other apps hold the room, or the claim lapses
+after a minute), the agent reports the refusal and the leader moves the
+replica to another node; that node won't claim for the same app again for five
+minutes. The same report covers a replica that loses the race: jobs taking a
+node's room between the leader placing it and the node starting it. Capacity a
+job held returns to the budget only once its attempt has positively retired.
 
 
 ## Reusable containers
@@ -747,8 +789,10 @@ after old executors retire at startup. Losing the source binding stops its
 original runtime owner.
 
 Local packing is non-preemptive. Existing applications have reserved requests;
-new deployments and rolling replacements also need free capacity. There is no
-DRF tenant fairness or automatic app pre-emption of running jobs. Batch admission uses FIFO waiting so smaller tasks cannot repeatedly overtake
+rolling replacements also need free capacity. A refused new replica makes job
+work yield its room at the next task boundary (see "Apps and jobs share each
+node"), but nothing running is stopped for it, and there's no DRF tenant
+fairness. Batch admission uses FIFO waiting so smaller tasks cannot repeatedly overtake
 a larger waiting request. This can leave capacity idle behind a large request. Reserve service capacity and allow
 rollout headroom when planning a mixed cluster.
 

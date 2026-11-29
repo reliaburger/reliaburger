@@ -707,6 +707,7 @@ mod inventory_tests {
         use super::super::oci::{OciLinux, OciProcess, OciRoot, OciUser};
         OciSpec {
             managed_volumes: Vec::new(),
+            host_path_sources: Vec::new(),
             reusable_executor: false,
             host_process: false,
             initialiser: false,
@@ -715,6 +716,7 @@ mod inventory_tests {
                 readonly: false,
             },
             process: OciProcess {
+                no_new_privileges: false,
                 rlimits: Vec::new(),
                 args: vec!["sleep".into(), "60".into()],
                 env: vec![],
@@ -727,6 +729,9 @@ mod inventory_tests {
             },
             mounts: vec![],
             linux: OciLinux {
+                seccomp: None,
+                masked_paths: Vec::new(),
+                readonly_paths: Vec::new(),
                 namespaces: vec![],
                 resources: None,
                 cgroups_path: None,

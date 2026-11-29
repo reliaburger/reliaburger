@@ -312,6 +312,18 @@ task owns a UDP socket. A report worker owns the receiving end of a channel. Sta
 second copy may fail to bind, steal messages or leave two authorities alive. Those owners
 never auto-restart. Bun records their death and fences scheduling.
 
+One of them is too important to merely record. The agent loop is what probes, restarts,
+retires and deploys every workload on the node. When it panicked, `spawn_owned` caught it
+and marked `agent` degraded, and Bun carried on: the API answered from its last snapshot,
+nothing supervised the apps any more, and `systemctl status bun` said active, so nothing
+restarted it either (#2379). A fresh Bun, though, adopts the running workloads in seconds.
+So the loop is spawned with `spawn_fatal_owned`, which records the degradation the same way,
+then writes the reason into an `OwnerFailure` and cancels the shutdown token. `main` winds
+down as for a signal and returns that reason as an error, so Bun exits non-zero and the
+service manager starts it again, the way the council's Raft core watchdog already did.
+`OwnerFailure` is an `Arc<std::sync::OnceLock<String>>`: a cell that can be written once and
+read by anyone, so the first owner to fail names the cause and a second can't overwrite it.
+
 The security-state refresher is different. Its factory owns only cloneable handles and can
 recreate its timer from scratch, so Bun may reconstruct it. Even then the policy names a
 maximum retry count, a delay, a recovery window and a shutdown deadline. The factory takes
@@ -675,7 +687,7 @@ real world it touched.
 `cargo-llvm-cov` instruments the compiled programme and records which source regions execute.
 Our `make coverage` runs the portable suite once under instrumentation and writes an LCOV
 report; `make coverage-html` turns the same counters into HTML when someone wants to read them. On Linux CI that same run is the test gate, so we don't pay for the suite twice. The first combined Linux CI measurement covered
-79.65% of lines, so CI starts at 78.65%, one percentage point lower, and can ratchet upwards.
+79.65% of lines, so CI started at 78.65%, one percentage point lower, and can ratchet upwards. It took until November for anyone to turn the ratchet. By then the suite covered 88.60% of lines, so the floor sat ten points under it, and a new subsystem with a fifth of its lines tested would have passed. The floor is now 87.60%, and every minor release reads its last `portable Linux` run and raises the floor again if coverage has risen (#2487). A floor that only goes up is only useful if somebody pushes it.
 
 Instrumented programmes write their counters to a `.profraw` file as they exit. Our
 crash-recovery tests SIGKILL instrumented Bun processes on purpose, and one day a kill landed
@@ -1084,6 +1096,14 @@ links a successor. Re-running those loops for the register paid for itself strai
 one test whose old cause was fixed failed twice in a hundred runs for a new one, a stop that
 races the child's own exit on macOS.
 
+The check had a blind spot of its own: it only read rows marked "Open". By November the
+register had 281 rows and not one of them said "Open", so the nightly job checked nothing
+and passed in seconds. A row saying "Not reproduced; recheck if it recurs" needed no issue,
+and so had no owner. Now four words close a row out: Fixed, Not a defect, Infrastructure
+and Superseded. Any other status leaves the flake unresolved, and the row needs an issue
+(#2491). The first run found nine rows that didn't fit, and every one of them was done; they
+had just said so in their own words.
+
 Some flakes are tests that quietly share the machine. The port allocator skips any port
 something on the host already listens on, so a published port never shadows a host daemon.
 Its bookkeeping tests built the allocator the same way, over the fixed range 10000 to 10003,
@@ -1191,6 +1211,19 @@ either side of the change, so deleting macOS code counts too. `select-jobs.sh` r
 with `git show` into a variable and matches it with `case`, not `git show | grep -q`: under
 `set -o pipefail`, `grep -q` exits at its first match, `git show` can die of `SIGPIPE`
 writing the rest, and the pipeline then reports failure for a file that matched.
+
+"The maintainer labels it at code freeze" is a habit, though, and a habit is what the audit
+of November 2026 found doing the work of a lock
+([#2483](https://github.com/reliaburger/reliaburger/issues/2483)). `main`'s ruleset forbade
+deleting the branch and rewriting its history, and nothing else: no required check, no required
+pull request. An unlabelled gate PR ran the light set, went green, and its merge button worked.
+There are two halves to fixing that. The code half is ours: the evidence gate now refuses a
+`release-*` pull request into `main` that's out of draft and has no `release-gate` label, with
+a message saying to add it, and `open_train.py` opens the gate PR as a draft. The other half is
+a repository setting, a ruleset that makes `ignored-test evidence` a required check on `main`,
+and changing who may merge what is the maintainer's call, not an agent's. So the runbook now
+says which ruleset enforces each sentence, and gives the one `gh api` command that shows whether
+it does.
 
 Three weeks later we undid the split. By November the macOS queue was worse, not better:
 over three days, 147 macOS jobs queued a median of 6.9 minutes, but 90 at p90. The job logs
@@ -1376,11 +1409,85 @@ queue group for 18 instead of 20. A queue group that changes only documentation 
 code jobs as a pull request does, since its code is the code of the group in front of it.
 Two of the window's 32 groups would have.
 
+"Only documentation" turned out to be the risky phrase. `is_docs_only` named a few files
+under `docs/` that tests read, then called the rest documentation. But the suite reads the
+release log, the book chapters and the qualification records, relish's concept-budget test
+reads `docs/testing/concept-budget.json`, and relish packs the book, the design docs and
+`testing.md` into its source bundle. A pull request that edited one of those ran no Rust test,
+nor did its queue group, and the first run to notice was the push after it landed, with the
+train already red for every group behind it
+([#2485](https://github.com/reliaburger/reliaburger/issues/2485)). So the rule is inverted:
+under `docs/`, only the plans, talks, research notes and the PDF configuration are
+documentation, and everything else is code until shown otherwise. A list of exceptions
+rots the day a new test reads a new file; a list of things nothing reads rots much more
+slowly. A test also greps `src/` and `tests/` for `"docs/...` literals and asserts that none
+of them names a file the selector would skip.
+
+The benchmark output had a smaller version of the same mistake. Its name is `gossip`, because
+`make bench` once ran only the gossip benchmarks, and it was set by gossip paths alone. Then
+the scheduler's planning pass and policy evaluation joined the same target, and a pull request
+that changed either, or broke their benchmark's build, didn't run them until the merge queue
+([#2493](https://github.com/reliaburger/reliaburger/issues/2493)). The output keeps its name,
+since renaming it touches the workflow and two test files for no change in behaviour, and now also
+fires for `benches/scheduler.rs`, `benches/policy.rs` and the modules they import.
+
 Together that's about a quarter of the window's runner-minutes, 5,700 of 22,120, that no
 longer compete with the PRs an author is waiting for. What we didn't do matters as much.
 Portable macOS, 52 to 57 minutes with a warm cache, still sets the length of every queue
 group. And the queue builds up to eight groups at once, 160 jobs, a setting in the
 repository ruleset that only the maintainer can change.
+
+Should it be one? We'd meant to find out by queueing a compatible pair of PRs and a
+conflicting pair on purpose. The 0.3.3 train did it for us on 24 November, 27 times, so we
+read the answer back from the API instead of spending runners on a staged one. The first
+surprise was that a "group" is never a group. Every one of the 53 merge-group commits on
+the last two trains has, as its first parent, the head of the entry ahead of it: each PR is
+built alone, stacked on the one in front. The ruleset's `max_entries_to_merge` of 8 only
+lets several entries that have all passed land in one push. Builds don't combine.
+
+That makes concurrency a question of waiting, not of cost. Each entry is built once
+whatever the setting, so the queue's runner-minutes stay the same; only a failure makes it
+rebuild the entries behind. At eight groups, a group's jobs waited a median 633
+job-minutes for a runner and ran for 276, and the slowest took the whole 240-minute
+timeout. At one, an uncontended group takes 70 to 80 minutes, so the queue would land under
+one PR an hour against the 2.25 an hour that arrived. Little's law, the number in flight
+equals the arrival rate times the time each one spends, puts the answer near three.
+
+The second surprise was the conflicts. Four PRs that day edited the same rows of
+`docs/flakes.md` or `CHANGELOG.md` as a PR queued ahead of them. The queue spotted each one
+at once and marked it `UNMERGEABLE`, built the entries behind it past it, and said nothing
+until the PR reached the head, between one and a half and two and a half hours later, when
+it dropped it. All four merged cleanly onto the train, so checking against the train would
+have missed every one. `queue_conflicts.py` checks against the queue's tip instead, with
+`git merge-tree`, and walks back to the entry that brought the conflict in:
+
+```python
+def find_blocker(head, train_tip, ahead, conflicts):
+    bases = [(None, train_tip)]
+    bases += [(entry["pullRequest"]["number"], entry["headCommit"]["oid"])
+              for entry in ahead if entry.get("headCommit")]
+    tip_paths = conflicts(bases[-1][1], head)
+    if not tip_paths:
+        return None
+    for number, base in bases[:-1]:
+        paths = conflicts(base, head)
+        if paths:
+            return number, paths
+    return bases[-1][0], tip_paths
+```
+
+`bases[-1]` is Python's last element, and the list comprehension skips the entries the
+queue never built, which have no head commit. One merge decides the common case, a clean
+PR; only a conflict pays for the walk. Replayed on the day's four, it names #2249, #2234,
+#2234 and #2253, the PRs each one had collided with.
+
+Why not make the conflicts go away with `merge=union` in `.gitattributes`, which keeps both
+sides' lines? We tried it on the same pairs with `git merge-file --union`. One of them,
+#2234 against #2249, carried the same flake row on both sides, "Open" on one and "Fixed" on
+the other, and union kept both. On the changelog, a bullet appended to one subsection while
+another PR added a new subsection after it landed under the wrong heading. A conflict a
+person resolves in a minute beats a register that lies quietly. The settings went to the
+maintainer as a recommendation: three groups at once and a 360-minute timeout.
 
 That left portable Linux, which builds the crate for 13 of its 25 to 31 minutes, one
 compile at a time. Every train PR waits for it. Did the build really have to be that slow?
@@ -1446,6 +1553,308 @@ from 85 minutes back to 62. What should the first runs be watched for? The watch
 runner. The lib still compiles alone, since everything after it links it, so any of those
 would mean the targets built after it, four at a time with the suite among them, hold more
 than we think.
+
+The runners answered within a day. Over 80 train runs from 21 to 24 November, portable Linux
+took a median of 23.7 minutes, 20.4 to 30.2, with no memory stop and no lost runner. That's
+two minutes over the estimate's median, and the job's own resource log says where they went:
+about 2 minutes of setup, 7.5 of build (3.5 of them the lib tests alone, at a load of about
+1.3, because a single rustc type-checking one crate is mostly one thread), 8.5 running the
+suite and 3 writing the coverage report. The suite is the next lever for the light path, and
+[Eight threads on four cores](#eight-threads-on-four-cores) below pulls it.
+
+Portable macOS was the bigger target. It sets the length of every merge-queue group, and
+over 83 runs on the 0.3.2 and 0.3.3 trains it took a median of 58.4 minutes, anywhere from
+32 to 103. Its tests take under two minutes of that. The lint before them, which
+type-checks the same crate, takes about two. The rest was one line of `make test-macos`:
+
+```make
+$(CARGO) test --no-run --lib --bin relish --test suite --test runtime_selection
+```
+
+That one compile took 21 minutes in one run and 93 in another, for the same build from the
+same full cache hit. A build whose time swings by a factor of four with nothing changed
+isn't short of CPU. It's short of memory. The `macos-15` runner has three cores and 7 GB,
+and the line above compiles the lib tests (10 to 12 GB of rustc on Linux) beside the lib
+(about 7 GB): #1943's mechanism, on a host with less than half the memory. The fix was
+already in the Makefile twice, so `test-macos` got it too:
+
+```make
+test-macos:
+	$(CARGO) test --no-run --lib
+	$(CARGO) test --no-run --lib --bin relish --test suite --test runtime_selection
+```
+
+The second line rebuilds nothing the first built: same flags, same profile, so Cargo finds
+the lib tests' binary fresh and compiles the lib, the binaries and the two integration
+tests. `test_make_prebuilds.py` pins the order, as it does for the other two recipes.
+
+The job had no way to say whether a slow build paged, so it got a watcher too:
+`scripts/ci/watch-macos-memory` writes one line every 15 seconds with the load, free memory,
+swap in use, swap-outs so far and the biggest process. Linux's watcher reads `/proc`, which
+macOS doesn't have, so this one asks `sysctl`, `memory_pressure`, `vm_stat` and `ps`, each
+looked up on `PATH` so the tests can stand in fakes for them. It never stops anything. Its
+job is to leave evidence, and its tests check that a missing tool leaves a field empty
+rather than ending the log.
+
+The first two runs after the split took 34.8 and 46.5 minutes, against the 58.4 median: 24:55
+and 33:35 for the lib tests, 4:43 and 6:43 for the rest, under two for the tests. Better, and
+still a wide spread. The first run's log shows why the lib tests are slow on their own. Free
+memory fell from 78% to 35% in the first six minutes, swap started two minutes later and grew
+for sixteen more, and by the time the binary linked about 4.6 GB had gone out to swap. One rustc of the lib
+tests is more than this runner holds. Splitting `relish` into its own crate, so macOS
+compiles only what it tests, is still the real fix.
+
+#### Eight threads on four cores
+
+Once the build was quick, the suite was the biggest piece of portable Linux left: about 8.5
+of its 24 minutes. nextest runs one test per CPU by default, four on a hosted runner, and
+keeps all four slots busy. Yet the runner's load sat between 2 and 5. Why would a full
+queue leave cores idle? Because a lot of the suite isn't computing. It's a test waiting out a
+stop grace, a health check's interval or a proxy's 30-second timeout, holding a slot while
+the CPU does nothing. More slots than cores fills those gaps.
+
+The risk is the other way round. Every test that does burn CPU now shares a core with more
+neighbours, and a suite this full of deadlines is exactly where a busier host turns into
+flakes. So the number had to be measured, not guessed. We ran the whole portable suite under
+coverage, with CI's toolchain and flags, in a Lima VM cut to a runner's size: 4 vCPUs and
+16 GB, with swap. Ten full runs at four threads and ten at eight, alternating, so that
+whatever else the Mac Studio was doing landed on both. Every failure counted, and nothing
+was re-run.
+
+Eight threads took the suite from a median of 469 seconds to 294, 37% less, and even then
+the VM's CPUs were idle 44 to 58% of the time. Two of the ten runs at four threads failed
+one test each; four of the ten at eight failed, five failures in all. Four distinct tests,
+and none was a bug in Reliaburger. Every one was a test that asked too early or measured too
+tightly:
+
+- A rollout reports complete once its replacements run, but an old instance whose cleanup
+  outlasts the agent loop's turn stays listed, stopped, until a later turn retires it. The
+  test read the list once.
+- A test left a record write in flight with a 1.5-second stall, slept 1.8 seconds and
+  expected it to have landed. On a busy host the write's blocking task starts late.
+- Status answers from a snapshot the loop publishes at the end of each turn, so right after
+  a failed apply it can still say `preparing`.
+- Two stubborn stops that overlap should cost one 2-second grace, not two. The test allowed
+  1.8 graces and saw 3.65 and 3.86 seconds. But serial stops can't take less than two graces,
+  since each waits out its whole grace before the kill, so two graces is the bound that
+  proves the overlap, and it leaves the slack a loaded host needs.
+
+The first three now wait for the state they check, with a deadline, instead of reading it
+once or sleeping a fixed time. The fourth asserts what it means. The second reproduced on
+the Mac Studio too, 3 failures in 120 runs at a load of 22, and passed 240 of 240 after.
+With all four fixed, ten more runs at eight threads passed, every one, at a median of 238
+seconds; the host was quieter by then, so that number flatters eight a little. Two runs at
+twelve took 191 and 212 seconds. That's tempting, but two runs prove nothing about flakes,
+so twelve waits for its own ten.
+
+What does that buy on a runner? At four threads the suite was about 8.5 of portable Linux's
+24 minutes. If CI scales the way the VM did, eight threads make that about 5.4, and the job
+about 20.5 minutes. Closer to the 19, still not there; the pull request's own runs are the
+real measurement.
+
+Where does the number live? Not in the environment. The evidence owners strip every
+`NEXTEST_*` variable before they run anything, deliberately, so that nobody can change what a
+gate ran by setting one. A `NEXTEST_TEST_THREADS` in the workflow would be thrown away, and
+it should be. The setting goes in the recipe the owner already pins:
+
+```make
+	$(CARGO) llvm-cov --no-report nextest --profile $(NEXTEST_PROFILE) --no-tests=fail --test-threads=8
+```
+
+`coverage_owner.py` holds that line, the stage list and the exact command line
+cargo-llvm-cov generates for nextest, which puts `--test-threads=8` straight after
+`--no-tests=fail`. The adapter compares the child's arguments with that list before it lets
+the run start, so a run at sixteen threads, or at the default, is refused as a different
+selection. Changing the number is a reviewed change to the recipe and the owner together,
+and it should come with flake runs like these.
+
+Why only here? The thread count is a property of this job's runner and this suite. The
+`ci` profile in `.config/nextest.toml` is shared by the privileged Linux and cluster jobs,
+whose tests start real clusters, and they keep the default. So does portable macOS, whose
+tests take under two minutes on three cores. The heavy groups (`process-heavy`,
+`cluster-heavy` and the rest) still cap their members inside the eight.
+
+### macOS leaves the queue
+
+Splitting its build didn't get portable macOS out of the queue's way. On 24 November, with the 0.3.3
+train filling up, portable macOS took 50 minutes in a good merge-group run and over two hours
+in a bad one, much of it waiting for one of the five macOS runners the plan allows. It was
+cancelled or failed three times that day. Each time the queue dropped the group, re-formed
+everything behind it and started every job again. One PR's CI waited more than three hours
+for a runner at all.
+
+The fix is to ask the queue a smaller question. What must every commit on a train prove before
+it lands? That it builds, lints, and passes every Linux suite, portable and privileged, cluster
+and acceptance, because that's where Bun runs and where almost every change lives. What must a
+*release* prove? Everything, macOS included. Those don't have to be answered at the same
+moment.
+
+So `select-jobs.sh` now answers `macos=false` for every merge group:
+
+```bash
+if [ "${EVENT}" = merge_group ]; then
+    if [ "$code" = false ]; then
+        emit false false false false false false
+    else
+        emit true true true true false true
+    fi
+    exit 0
+fi
+```
+
+The fifth argument is `macos`. That one `false` isn't enough on its own, because three other
+places assumed the queue ran everything, and each had to learn the new rule without getting
+weaker anywhere else:
+
+- The evidence aggregator calls a heavy selection without macOS `train-full`. It used to
+  accept that only from a `pull_request` event. Now a `merge_group` may qualify with
+  `train-full` too, but never with the light set, and a push or a manual run still has to show
+  every owner.
+- `every_job.py` needed nothing: a job that select jobs skipped already counts as skipped, not
+  failed.
+- `ci_reuse.py` has two callers with different needs. The train push asks, with `--event
+  merge_group`, whether the queue already tested its commit. There a skipped `portable macOS`
+  is fine, or every train push would run all twenty jobs again. The candidate build asks
+  whether it can skip running `ci.yml` itself. There it isn't fine, so a merge-queue run no
+  longer counts for a candidate at all.
+
+Where does macOS run now? A new workflow, `macos-nightly.yml`, runs the same three commands as
+the CI job (`make lint-macos`, `make test-macos` and relish's doctests) every night on the
+newest `release-*` train with work `main` doesn't have. It picks the branch the way the nightly
+mutation run does:
+
+```bash
+train=$(git branch -r --list 'origin/release-*' | sed 's/^ *//' | sort -V | tail -n 1)
+if [ -n "$train" ] && [ -n "$(git rev-list -1 origin/main.."$train")" ]; then
+  ref=$train
+fi
+```
+
+`sort -V` sorts version numbers numerically, so `release-1-3-10` comes after `release-1-3-9`.
+Why a separate workflow and not a second `schedule` in `ci.yml`? GitHub runs every scheduled
+workflow from the default branch, at `main`'s commit, so `ci.yml`'s nightly tests `main`. A
+nightly that tests a train has to check the train out itself, and doing that inside `ci.yml`
+would have put a "which commit am I testing?" question into every job's evidence binding. A
+test in `tests/suite/toolchain_pins.rs` holds the two workflows to the same Rust, nextest,
+runner and commands, so the nightly can't drift from what the CI job would have run.
+
+The release keeps all of it. The gate PR, once labelled `release-gate`, runs portable macOS,
+and its evidence gate refuses it without. Merging it pushes to `main`, which runs everything.
+The candidate build rests only on a push or nightly run in which `portable macOS` passed, or
+runs `ci.yml` itself. What we gave up is a day: a macOS break can now sit on a train until the
+nightly finds it, instead of being refused at the door.
+
+Except the nightly didn't run. Not once. We'd reasoned our way to a separate workflow precisely
+because GitHub schedules from the default branch, and then merged that workflow into the train,
+not `main`. A scheduled workflow GitHub can't see on `main` doesn't exist as far as GitHub is
+concerned: `gh run list --workflow macos-nightly.yml` answered "workflow not found on the
+default branch", and it couldn't be started by hand either. The train got macOS runs only by
+accident, on the two pushes that followed a docs-only merge group
+([#2481](https://github.com/reliaburger/reliaburger/issues/2481)). The fix is a rule and a check.
+The rule: a schedule-only workflow (one that only `schedule` or `workflow_dispatch` starts) goes
+to `main` in its own small PR. The check: `open_train.py` lists `main`'s workflows before it
+writes anything, and refuses to open a train while the local tree has a schedule-only one that
+`main` lacks.
+
+What didn't we do? We didn't make the macOS job `continue-on-error` in the queue: it would
+still take a runner for an hour and still set each group's length, only without counting. We
+didn't shard it again: three shards each compiled the whole crate, which is why it became one
+job. And we kept the macOS-code rule for pull requests. A PR that changes the Apple runtime, a
+file with a `target_os = "macos"` cfg or the installers still runs portable macOS itself, where
+its author is watching.
+
+Two smaller changes went in the same day. A draft pull request, or one from a `0-4-0/` branch
+(work for a release whose train isn't open yet), now runs only select jobs, CI policy and lint,
+whatever its labels say. A new `lint` output carries "there's code to lint" on its own, since
+`code=true` would start every Linux suite. `ready_for_review` starts the full run, and
+`converted_to_draft` starts a cheap one which, being in the PR's concurrency group, cancels
+the expensive run still going. `appliance.yml` and `build.yml` follow the same rule. And the
+cargo-fuzz job no longer runs on pull requests. Its 14 to 33 minutes now run only nightly and
+by hand, while the portable suite still feeds every target its checked-in corpus on each PR.
+
+That nightly had the macOS nightly's blind spot twice over
+([#2482](https://github.com/reliaburger/reliaburger/issues/2482)). A scheduled run checks out
+`main`, and `fuzz.yml` had no step to move it anywhere else, so a decoder changed on a train got
+no fuzzing until the gate PR merged, which is the day the release is built. It now has the same
+"newest train, else `main`" step as the other two nightlies, with `fetch-depth: 0` so the train's
+branch is there to pick. `mutants.yml` already had the step, but only the train's copy did: the
+copy on `main`, the one GitHub schedules, was still the old weekly run of `main`. All three files
+go to `main` in their own pull request, and a test holds each of them to the same rule: nightly,
+never on pull requests, and on the newest train.
+
+### What the queue waits for
+
+By the 0.3.4 train, the question had moved. Batches reach the train through integration
+pull requests, which run only the cheap checks, so the run an author really waits for is the
+merge queue's: every job but portable macOS, on the merged result. Over the 29 green code
+groups from 25 to 27 November it took a median of 36.9 minutes, with no queueing at all. The
+fast-train settings had fixed the wait for a runner. What was left was the run itself.
+
+Which job sets it? Not the one you'd guess. `benchmarks` finished last in 18 of the 29
+groups, at a median of 33.2 minutes, and its numbers gate nothing: Criterion's output is
+uploaded and nobody compares it. Its log says where the time went. `cargo bench --bench
+gossip` printed `Finished` after 20 minutes 2 seconds, with every dependency restored from
+the cache; the benchmarks themselves then ran for about six minutes, and `bench-large` for
+seven. Twenty minutes to compile one crate is the release profile doing what we asked. Back
+in [The Full Package](09-the-full-package.md) we set `codegen-units = 1` to halve the
+binaries. A Cargo *profile* is a named set of compiler settings (`dev`, `release`, `test`
+and `bench` are built in), and `bench` inherits `release`'s, so every benchmark build hands
+LLVM the whole crate as one unit, on one of the runner's four cores.
+
+Smaller binaries don't matter to a merge group. Code that builds and runs does. So on pull
+requests and merge groups the job runs
+
+```sh
+make bench CARGO="cargo --config profile.bench.package.reliaburger.codegen-units=16"
+```
+
+`--config` overrides one setting for one invocation, as if it were in `.cargo/config.toml`,
+and `profile.bench.package.reliaburger` narrows it to our own crate. That narrowing matters
+more than it looks. Cargo fingerprints every crate with its profile settings, so the obvious
+`CARGO_PROFILE_BENCH_CODEGEN_UNITS=16` would have rebuilt every dependency,
+which the cache had restored with one unit, and set for the whole job the variable would
+also have changed `rust-cache`'s key, since the action hashes every `CARGO_` variable it
+can see. The package override changes neither. On the Mac Studio, with four build jobs to
+stand in for the runner's four cores, rebuilding the crate for `cargo bench --bench gossip`
+took 10 minutes 25 seconds at one unit and 4 minutes 22 at sixteen, and Cargo recompiled
+nothing but `reliaburger`. Scaled to the runner's 20 minutes, that's about 8, which takes
+the job from a median of 33.2 minutes to about 21.5, well inside the others. The nightly and pushes still build the release
+profile, so the numbers kept from them stay comparable with the old ones, and the task-array
+job, whose gate compares against `main`'s baseline, doesn't change at all.
+
+With the benchmarks out of the way, the two privileged Linux jobs set the pace, and one of
+them had a bug of its own. The Ubuntu 26.04 job's cache step said "No cache found" in every
+run, the nightly on `main` included, and the nightly's last lines said why:
+
+```text
+/usr/bin/tar: ../../../.cargo/registry/src/.../fnv-1.0.7/lib.rs: Cannot open: Permission denied
+##[warning]Failed to save: "/usr/bin/tar" failed with error: The process '/usr/bin/tar' failed with exit code 2
+```
+
+That job runs `make test-linux` as root, so the crates Cargo unpacked under `$CARGO_HOME`
+were root's, and `rust-cache` saves as the runner, from a post step after the job's last
+one. A warning, not a failure, so nothing went red; the job just built every dependency
+cold, about four minutes of each run, for as long as it had existed. The fix is a last step
+that runs whatever happened and hands `$CARGO_HOME` and `target/` back to the runner, and
+the 24.04 job, which builds as root too, got the same step before it could hit the same
+thing. A test checks that every job using `scripts/ci/as-root` and `rust-cache` ends with
+it. Only `main` saves that cache, so the four minutes come back once this reaches `main`.
+
+Replaying the 29 groups with those two changes moves the median from 36.6 minutes to 33.4,
+and to 32.0 once `main` saves the 26.04 cache. The next floor is plain to see: the 24.04
+privileged job at 30.4 minutes and the cluster suites, which end at 29.7. Both are real work,
+the rootless proof, the OCI interruptions and the provisioned tests in one, and twenty
+minutes of multi-node clusters in the other, and splitting either costs another runner and a
+second cold build for a minute or two. That's where we stopped.
+
+The light path didn't move. Portable Linux sets every light pull request, a median of 22.4
+minutes over the 13 green ones since 24 November, and its resource log splits that into
+about 1.5 of setup, 4 building the instrumented lib tests, 3.5 building the rest, 6.4
+running the suite at eight threads, and 4.4 writing the coverage report. The suite ran at
+a load of 5 to 10 on four cores, so more threads won't help. The report merges about 70 GB
+of `.profraw` files, one per test process. Fewer, bigger profiles would shrink that, but the
+coverage owner pins the recipe, and changing it is a change to the evidence contract, not a
+CI tweak.
 
 ### A release gate that fits in a week
 
@@ -1591,9 +2000,37 @@ itself with the same `candidate.py` and the operator's own login, and says so in
 whether a release works, so they no longer stand between it and its users. A regression they
 find is a bug for the next patch release.
 
+**Run the binary you ship, not just its version.** The gate's staged installs and soaks
+all run on Apple silicon. They exercise the macOS `relish` and, inside the quickstart's VMs,
+the aarch64 `bun`. Nothing ran the x86-64 pair before it was published except `bun
+--version`, which never starts a cluster. CI's tests don't count either: they build debug
+binaries on a newer Ubuntu, and the release is a `--release` build with eBPF on 22.04. A
+glibc symbol 22.04 lacks, or a panic on the start-up path, would have reached the first
+person to run `bun` on an x86-64 server. So the build job now starts each Linux release `bun`
+it has just built, with its own `relish`, on the process runtime, applies one app that
+sleeps, waits for it to run, and deletes it, all before it uploads the artefacts
+([#2486](https://github.com/reliaburger/reliaburger/issues/2486)). It reuses the feature
+demos' one-node cluster, so it's a real `relish init`, mTLS and an admin token, in a few
+seconds. It doesn't load the eBPF object or start runc; those need root,
+and the privileged Linux job tests them from source. The Linux cold installs still run after
+promotion, once per minor release, and the closure record says so.
+
 What we didn't do is move release builds onto the new quiet host. It's tempting, since it's
 fast and it's ours, but a release build is the one place where "who could have touched this
 machine?" must have a boring answer. Hosted runners give that.
+
+The runner isn't the only thing in that answer, though. The build job runs two
+third-party actions, the Rust toolchain installer and the build cache, before
+it runs `cargo build`, and both were referenced by tags like `@v2`. A tag is a
+pointer its owner can move. Someone who moved `rust-cache`'s `v2` to a commit
+that tampers with the restored `target/` directory would get a release that is
+signed with our key and attested as "built by `build.yml` on `main`", and
+both statements would be true. So every third-party action is now pinned to a
+commit, with its tag in a comment for Dependabot to update
+([#2405](https://github.com/reliaburger/reliaburger/issues/2405)), and a test
+refuses a `uses:` line that isn't. The toolchain action used to carry the
+compiler version in its tag (`@1.98.0`); pinned to a commit, it takes the
+version as a `toolchain:` input instead.
 
 ### A key nobody else trusts
 
@@ -2710,6 +3147,8 @@ honest answers, `Structured` and `Interactive`, and only six commands give the
 second: `tui`, `dashboard`, `manual`'s reader, `source`, `setup` and `dev
 shell`. 0.3.0 added two more, `machines claim`, which waits for a person to
 compare claim keys, and `netboot`, which serves installs until it's stopped.
+0.3.2 added a ninth, `machines logs`, which listens for a machine's boot logs
+until you stop it.
 
 Every other command follows the pattern `status` and `events` already used: a
 small struct that derives `Serialize` for the data and implements `Display`
@@ -3945,6 +4384,49 @@ fault, then drops the controller and proves a restarted owner removes the
 stale cgroup. On macOS, rootless Linux or a cgroup hierarchy without both
 controllers, capability evidence says `Unavailable`. Honest again.
 
+Honest, but for a while not *current*. The Wyse lab in 0.3.2 refused the
+chaos suite on all three nodes with `node_pressure (unavailable)`, although
+every node ran rootful with both ceilings at 80% (#2242). A cgroup only offers
+the controllers its parent switched on in the parent's
+`cgroup.subtree_control`, and systemd switches cpu and memory on at the root
+lazily, when a unit or container first asks. Bun started first, found an empty
+`cgroup.controllers` in `reliaburger-chaos`, and recorded `false` once, at
+startup. Nothing asked again, and nothing said why. Restarting Bun after the
+containers were up "fixed" it, which is the kind of fix you don't want an
+operator to need.
+
+So preparation stopped being a startup event. `ensure_controllers` makes the
+cgroup ready and is cheap to repeat: two reads when it's already right, and
+it writes only the controllers that are missing, so it never touches a control
+a live helper relies on. If the parent offers cpu and memory but hasn't
+delegated them, it enables them there itself, which is what runc does for every
+container's ancestors anyway. `NodePressureController::apply` calls it (on the
+blocking pool, through the public `prepare`) before each fault.
+`/v1/capabilities` asks too, before it reports `node_pressure`, but through
+`probe`, which only reads. The first version had the capability report call
+the preparing function, and the review of the 0.3.3 train noticed what that
+meant: any token, even a read-only one, could make Bun create
+`reliaburger-chaos` and write `+cpu +memory` into the host's root
+`cgroup.subtree_control`, just by asking what the node could do. A GET should
+never change the host. So `check_controllers` reads the same two
+`cgroup.controllers` files and gives the same answer `ensure_controllers`
+would, and the writes stay in `apply`, which only an authorised fault request
+reaches. Its test snapshots every file in the fake hierarchy before and after the
+probe and wants them equal, with the pressure cgroup still absent. The startup
+result is now only a fallback for a report built without a fresh probe. Startup keeps the
+one job that must happen once: sweeping `fault-*` cgroups a crashed Bun left
+behind. A probe can't sweep, because a sweep would kill a running helper.
+
+The failure now says what's missing, in the capability's details and in the
+refusal: `cgroup v2 cpu controller is unavailable: /sys/fs/cgroup doesn't offer
+it`. The tests drive `ensure_controllers` against a fake hierarchy in a
+temporary directory: one starts with nothing delegated, fails, gains the
+controllers and then succeeds with `+cpu +memory` written; another checks that
+the parent's `cgroup.subtree_control` gets the delegation; a third proves a
+ready cgroup isn't rewritten. Because the function is plain `std::fs`, it's
+compiled for tests on macOS too (`#[cfg(any(target_os = "linux", test))]`), so
+the logic is checked on every laptop and not only under `make test-linux`.
+
 ## Chaos with a safety catch
 
 We had five recovery scenarios on paper. Running them wasn't the difficult
@@ -4294,6 +4776,23 @@ explain` reads (see "Built for Humans and Their Agents"), and the explanation of
 check sits right beside that catalogue's thresholds. `--explain` doesn't
 repeat the numbers in prose. It prints them from the constants the checks
 compare against, so the words can't say 15 minutes while the code says 10.
+
+The `next:` steps needed the same treatment, and the November 2026 audit
+showed why (#2468). Three of them named commands that couldn't run. The
+disk-pressure finding said `relish pickle gc`, which has never existed. The
+unreachable-node finding said `relish dev shell <node>`, which only works on a
+developer Lima cluster, and `journalctl -u bun`, though the systemd unit is
+`reliaburger`. The dead-node finding said "drain it", and there's no drain
+command yet. `relish agent diagnose` hands the same strings to AI agents,
+which will try to run them. The text is fixed, and a test now keeps it fixed:
+`every_command_a_wtf_suggestion_names_exists`, in `src/bin/relish.rs` because
+that's where the real clap tree is, reads the source of the wtf and diagnose
+modules with `include_str!`, takes every backtick-quoted span that starts
+with `relish `, and walks the words through `Command::find_subcommand` until
+the first placeholder or flag. A suggestion naming a subcommand clap doesn't
+know fails the build's tests. `include_str!` embeds a file's text into the
+binary at compile time, so the test reads exactly the source it was built
+from, with no path to get wrong at run time.
 
 The renderer groups the report's four lists into rows, and the row type
 borrows from the report rather than copying it:
@@ -4977,8 +5476,8 @@ as unfair then, and the case passes whenever the coin tosses go its way.
 
 A 0.3.0 soak pulse failed `deploy_from_cluster_registry` with nothing but
 "case exceeded its deadline" after 300 s ([#2128](https://github.com/reliaburger/reliaburger/issues/2128)).
-The app had been committed, the status polls were bounded at 5 s each, and
-the reason carried no note from a wait that was still polling. What was left
+The app had been committed, Bun answered status reads within 5 s, and the
+reason carried no note from a wait that was still polling. What was left
 was the step after them: a `busybox wget` run inside the container through
 `exec_in_workload`. Forty attempts to reproduce it passed, so we still don't
 know that the exec hung. We do know that if it had, nobody could have said
@@ -5145,7 +5644,78 @@ records the way `Execution::launch` does, around a real `sleep`, and checks
 the line names the phase, the command and, on Linux, `(sleep) S`; a second
 Linux test checks it follows a shell's child as well, since `runc exec` runs
 its command as a grandchild. We still can't make an exec wedge on purpose,
-so #2128 stays open until the next one tells us where.
+so the exec reading stays a reading until the next one tells us where.
+
+### The first round of a wait
+
+For 0.3.4 we went over #2128 once more, this time asking whether the image
+work had fixed it by accident. That release streams layers to disk, locks
+each image generation on its own instead of the whole node, and queues
+registry writers. A slow-fsync fault is exactly what makes a node-wide unpack
+lock and its `syncfs` hurt, so it was worth asking. The answer is no, and
+the reason is the same note we leaned on above. An instance stuck pulling or
+unpacking shows up in `/v1/status` as `pending` or `preparing`, and Bun
+answers that read within 5 s however busy its agent is. The wait would have
+polled again and again and left a note saying so. There was no note, so the
+case was past the pull, or stuck before the first poll came back.
+
+That second half is where the earlier write-up was too generous. "The status
+polls were bounded at 5 s each" was true of the server's own reads, not of
+the test kit's requests. `nodes()` and `status()` used the `relish` client's
+300 s request timeout, the same length as the case. A wait writes its note
+after a round of reads finishes, so a first round that never finished left no
+note either. The forwarder's one held request fits that reading as well as
+it fits the exec. It's still a bug either way: one request that never answers,
+on one pooled connection, could spend the whole case on a question that the
+next request would have answered in milliseconds.
+
+So each round of a wait's reads now gets a bound of its own:
+
+```rust
+async fn poll_round<T, F>(&self, round: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let bound = POLL_ROUND_BOUND.min(self.deadline.remaining() / 4);
+    tokio::time::timeout(bound, round)
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "a status read did not answer within {} ms",
+                bound.as_millis()
+            ))
+        })
+}
+```
+
+`POLL_ROUND_BOUND` is 10 s, or a quarter of what the case has left, so a
+round that hangs always leaves time for more. `Duration` divides by an
+integer with plain `/`. `tokio::time::timeout` gives back `Err(Elapsed)` when
+the bound runs out, and `unwrap_or_else` turns that into the same kind of
+error a failed read returns, so the wait's loop treats a hung round like any
+other failed one: it records the note and asks again. Running out drops the
+request's future, and with it the request's connection, so the next round
+asks on a fresh one. A hang that was the connection's ends there. A hang that
+was Bun's doesn't, but now the case's error reads "waiting for registry-web to
+reach 1 running replica(s) cluster-wide; … a status read did not answer within
+10000 ms" instead of "case exceeded its deadline". The wait also stops once
+its sleep has used up what's left, instead of starting one more round: a
+round with no time at all can only report the deadline, and that would
+replace the note saying what the last real round saw. `wait_for`, the
+single-node wait, takes the same bound.
+
+`a_status_read_that_never_answers_is_retried_within_the_case` serves a node
+whose first `/v1/status` never answers and whose second says `running`, and
+checks the wait passes inside the case's 8 s. Before the change it ran into
+the case deadline. `a_wait_whose_reads_never_answer_says_so` serves a node
+list that never answers and checks the wait's own error, with the hung read
+in it, comes back before the deadline does.
+
+That leaves no step in `deploy_from_cluster_registry` that can stall without
+naming itself: staging, the apply, every round of the wait and the exec each
+have a bound shorter than the case and a message of their own. We still
+haven't seen why the 0.3.0 pulse stalled, and we've stopped pretending a
+fourth reading of the same logs will tell us. A repeat will.
 
 ### Busy isn't dead
 
@@ -5573,6 +6143,19 @@ end: two requests for one instance share one signing, and both get answered
 when it fails. The last test hands the loop two finished signatures, one for
 a live instance and one for a retired one, and checks that only the live one
 gets files.
+
+The rotation tick had a hole of its own ([#2533](https://github.com/reliaburger/reliaburger/issues/2533)).
+It renewed an identity past its rotation time, and every failed signing was
+tried again on the next tick, until the certificate's hour ran out. From then
+on the tick saw `Expired`, logged a warning and asked for nothing. A council
+outage longer than the certificate's remaining life left the workload's mTLS
+broken until the instance restarted, even after the council came back. The
+`match` on the rotation state now has one arm that skips, `Valid`; every other
+state, expired included, falls through to the same renewal request, and the
+expired one still logs its warning. The test lets a certificate expire while
+the "leader" hangs up on every CSR, checks that each tick tries again, then
+hands the loop a signature and checks the identity is valid again, with no
+restart.
 
 The third was status itself. Every `Status` command asks the runtime for each
 instance's pid and exit code, and runc answers both under the instance's
@@ -6218,6 +6801,40 @@ asked once. The flaky test also polls at 250 ms instead of 50, and it treats
 says it can't answer yet) as "look again" rather than a failure, which was
 the other way it failed.
 
+That left the limit of eight leaking at the deadline (#2457). `buffered(8)`
+caps how many of the mapped futures are pending, not how many tasks they
+spawned. Once the deadline had passed, each new future spawned its read,
+timed out on its first poll and finished, and `buffered` started the next
+one at once: on a slow node with 200 instances, about 176 `runc state`
+processes began together, just when the node could least afford them. A
+future now checks the clock before it spawns anything:
+
+```rust
+let mut task = match earlier {
+    Some(task) => task,
+    None if tokio::time::Instant::now() >= deadline => {
+        return (read, Observed::Unknown, Pending::NotStarted);
+    }
+    None => {
+        let id = read.id.clone();
+        tokio::spawn(async move { observe(&grill, &id).await })
+    }
+};
+```
+
+A `match` arm can carry a guard (`if ...`) like the ones we saw in Chapter 5;
+the arm with the guard is tried first, and an unguarded `None` catches the
+rest. The third value of the tuple, which used to be an `Option` of the
+leftover task, is now a small enum, `Pending`, with a variant for each way a
+read can end: `Done`, `Running(task)` for the next sweep to wait on, and
+`NotStarted`. Those not started would always be the plan's tail, so the next
+sweep sorts them to the front, after the reads still running.
+`UnfinishedReads` carries both sets, and `sort_by_key` is stable, so within
+each group the plan's order stays. `a_state_sweep_starts_no_more_than_its_limit_after_the_deadline`
+gives the mock runtime forty instances and 30-second reads: it saw 40 reads
+start before the change and 8 after. `every_instance_is_read_within_a_few_slow_sweeps`
+checks that no instance is left out for good.
+
 #### A restart, one step at a time
 
 The restart was the longest turn of them all. It killed whatever was left of
@@ -6370,6 +6987,19 @@ what a Go programmer finds out from a data race.
 reading held every caller on the node the moment the channel filled. Now the
 task sends the tail and then starts the per-instance follows, in that order,
 so the tail still comes first.
+
+The plain read had a quieter bug that moving it into a task kept (#2472). It
+joined every instance's capture into one string, each under a `==> id <==`
+header, and only then took the last `N` lines. With three replicas on a node,
+`GET /v1/logs/web/default?tail=20` answered with the last twenty lines of
+whichever replica came last, without its header, and nothing from the other
+two, while the follow path and the manual both meant "the last 20 of each".
+`read_captures` now takes the tail and cuts each capture before it writes the
+header, and it sorts the ids first, because they come out of a `HashMap` and
+the sections used to change order between calls. A single instance still
+gets no header, so its answer is unchanged. `a_logs_tail_takes_the_last_lines_of_each_instance`
+sends both commands the route uses with `tail: Some(1)` and expects `a3` and
+`b3`, each under its own header.
 
 A join and an image signature are the same shape with a council write in the
 middle. Without quorum, openraft's `client_write` waits until the leader steps
@@ -8175,6 +8805,22 @@ That's why this needed no protocol change and no bump to `CURRENT`.
 pins down the crash case: a write that fails off the turn fences discovery,
 the caller hears the error, and the receipt is still on disk for the next
 acknowledgement.
+
+One of those tests later caught us out, not the product (#2352).
+`a_receipt_confirmation_waits_off_the_loop_for_a_write_already_in_flight`
+sends the confirmation behind another writer's write, lands that write,
+takes the confirmation's own turn and then awaits the reply. Its own write
+gets the usual 500 ms. On a quiet disk it lands well inside that, the
+turn answers, and the test passes. On a Studio at load 14 it sometimes
+didn't: the write went in flight, the reply now belonged to a landing turn
+the test never took, and `reply.await` waited until nextest killed it at
+60 s. Hold the write for 600 ms and it fails every time. The loop itself
+was fine, because its `select!` always lands a write in flight. So the
+test now takes the landing turn whenever the write is still going, and
+checks it's `consumer_receipt/landed`. A sibling test makes that slow
+path happen on purpose. Every wait for a landing or a reply has a 30 s
+deadline too, so the next missing landing fails with a sentence instead
+of a kill.
 
 #### And the stragglers
 
@@ -10232,6 +10878,119 @@ refusal (the VM never booted then), and leaves a slow Bun to I6. The lesson isn'
 repeating every time you write an invariant: make it fail on purpose at least
 once, or you don't know what it checks.
 
+### And a check that fails when nothing's wrong
+
+Then the opposite happened. Nineteen runs and 968 cuts later, a handful of
+runs had stopped on a violation, and we went through every one. None had
+lost an acknowledged write. Every one was the checker or the environment:
+
+- **A start that hadn't happened yet.** "Settled" means every instance is
+  running. The Redis client still has to reach Redis before it can push its
+  start onto `soak:starts`, and the harness read the list a few seconds after
+  settling. Usually the client was a few `INCR`s ahead; three times it
+  wasn't, and the cut was "no new start". Now the harness polls both records
+  for up to 60 s before it says so.
+- **A start in the wrong window.** In one run, unattended-upgrades upgraded
+  libc in the guest during the work period and needrestart restarted Bun. The
+  writer started again between two cuts and resumed past the *previous* cut's
+  `ACK`, but the checker held it to this cut's, which came later. Now the
+  harness counts each record's starts just before the power-off: a start
+  before that is held to the previous `ACK`, a start after it to this one.
+  And the guest's automatic updates are masked, because cutting power
+  mid-dpkg can break the guest in ways that aren't ours to answer for.
+- **Somebody else's port.** Lima couldn't forward the API port because a
+  cargo test binary on the same host held it: the harness's ports sat in the
+  test suites' range. They now live in 31000–32767, above every port a test
+  takes and below the first ephemeral port Linux hands out. Why not 50000?
+  On a Mac that's inside the ephemeral range, where any outgoing connection
+  can grab it.
+
+- **Lima's own bad boot.** About one boot in 1,500, Lima 2.2.1's host agent
+  came up with its vsock SSH forwarder spinning on `accept: bad file
+  descriptor`. The guest and Bun were fine, but SSH was refused, the port
+  forwards never went in, and the agent wrote 9 GB of logs in five minutes.
+  The harness now spots that line in the start log within seconds, forces
+  the VM off and starts it again. It also records that forced stop as an
+  extra power cut, because the guest had booted, and caps both logs. At
+  first it kept timing I6 from the first power-on, so the spin, the forced
+  stop and the second boot all counted against Bun, and two runs stopped on
+  a 314 s "slow recovery". The clock now starts again with the start that
+  booted ([#2542](https://github.com/reliaburger/reliaburger/issues/2542)).
+- **A writer nobody could read.** Twice Bun never answered after a cut, so
+  the harness couldn't read `/data/seq` at all. I6 failed, rightly, but I1
+  failed too, as if acknowledged writes had gone. Nothing had been read, so
+  nothing was known. I1 now says "undecided" (`"pass": null`), the cut lists
+  it apart from its violations, and the summary leaves an undecided cut out
+  of the bound: it proved nothing either way.
+
+One more: `--resume` carried a run on past a violation, powering the kept VM
+on and overwriting what we'd have diagnosed. It refuses now. And because
+the evidence of every old run was still on disk, `--rejudge` runs today's
+checker over it offline. Where the old evidence can't settle a cut, such as
+the last cut of a run whose late start nobody ever recorded, it says
+"undecided" rather than "pass". A checker that cries wolf is less dangerous
+than one that can't fail, but only just: after the third false alarm you
+stop reading the alarms.
+
+### And then a real one
+
+With the checker trusted, the runs started finding Reliaburger's own bugs.
+In run 37, cut 108, Bun came back after the power-on, began re-adopting the
+containers that had survived, and exited: `cannot restore workload
+ownership: runtime adoption timed out for default__hello-0`. systemd started
+it again two seconds later and it recovered, with no data lost, which is why
+I1, I2 and I7 passed and only I4 ("Bun started once") caught it. The journal
+showed a loaded box: the report worker's snapshots had been timing out for
+fifteen seconds before it. Adoption gives each instance 10 s to prove it's
+still the launch its record names, and the timeout was written with `??`, so
+a slow answer became an error and the error ended startup
+([#2541](https://github.com/reliaburger/reliaburger/issues/2541)).
+
+Startup refuses on uncertainty for a reason: an instance Bun can't account
+for might still be running, and starting a second copy beside it is worse
+than not starting. But a slow adoption is a different kind of uncertainty
+from a corrupt record, because Bun can settle it: kill the instance and wait
+for the runtime to confirm it has exited. Then the instance is known to be
+stopped, and it can be retired like one the runtime refused, to start again
+through ordinary reconciliation. So the timeout now gets a `match` of its
+own instead of the `??`:
+
+```rust
+let adopted = match tokio::time::timeout(
+    ADOPTION_TIMEOUT,
+    self.supervisor.grill().adopt(&runtime_id, &record),
+)
+.await
+{
+    Ok(answer) => answer?,
+    Err(_) => {
+        self.fence_unanswered_adoption(&runtime_id).await?;
+        false
+    }
+};
+```
+
+`tokio::time::timeout` wraps the future's own `Result` in a second one: the
+outer `Err` means time ran out, the inner one is the runtime's own error.
+`??` unwraps both and returns either error, which treats "slow" and "wrong"
+the same. The `match` keeps the runtime's errors as fatal as they were, and
+gives the timeout its own answer. If the kill isn't confirmed, startup still
+refuses, as it always did.
+
+What about the half-finished adoption? The run left a runc helper process
+behind when Bun exited, so it mattered. When a timeout fires, Rust drops the
+future it was waiting on, and dropping an async future cancels it at its
+last `.await`. That would be a problem if the adoption's runc commands lived
+inside that future. They don't: runc's Grill runs every operation on an
+instance in a `tokio::spawn`ed task holding that instance's lifecycle lock,
+and dropping a task's `JoinHandle` only stops waiting for it. The task runs
+on and reaps the commands it started. The fence's kill takes the same lock,
+so it queues behind the adoption, which is why the kill gets the adoption's
+10 s on top of its usual bound. The test is a mock runtime whose adoption of
+one instance takes a minute, under Tokio's paused clock so it doesn't: Bun
+must adopt the other instance, kill the slow one after its adoption began,
+and remove its record (`an_adoption_past_its_timeout_is_fenced_and_retired_and_bun_starts`).
+
 ## A thousand nodes that aren't there
 
 How big a cluster have we actually run? Three VMs. The whitepaper's 10,000-node
@@ -10340,7 +11099,16 @@ with someone else's build measures that build.
 
 ### What we found
 
-Twenty nodes is a check (`make test-hollow`). The measured runs went through
+Twenty nodes is a check (`make test-hollow`), and so, later, was a hundred nodes holding a
+thousand apps, against the cluster summary's 1 s budget. For a while nobody ran either. The
+ignored-test owner check was satisfied, because the reason names a `make` target that exists,
+and the design doc said "Manual", but no document said whose hand and when
+([#2489](https://github.com/reliaburger/reliaburger/issues/2489)). "Manual" without a name is
+"never". The target now has a row in `testing.md`'s table of manual gates, with the maintainer
+as owner and the changes that call for a run, and a test fails when a `make` target that runs
+ignored tests is in neither a workflow nor that table. Putting it in CI is the better answer,
+but the hundred-node budget has never been timed on a hosted runner, and a 1 s budget measured
+on a Mac Studio is a guess about a two-core VM. The measured runs went through
 `scripts/release/qualify-hollow-nodes.sh` on an M1 Max with 64 GB, one size at
 a time ([record](../qualification/2026-10-28-hollow-nodes.md)):
 
@@ -10364,6 +11132,7 @@ grew was everything that meets the fleet one node at a time:
   about 600 a second, against the 200 a second a thousand nodes send on a
   five-second interval (a refused worker tries again). The planned reporting tree ([#364](https://github.com/reliaburger/reliaburger/issues/364))
   is meant for exactly this; now we know it's needed well before 10,000.
+  The refusals themselves are fixed; the next section shows how.
 - **The API.** Twenty small applies took 32 ms each at the median at 100
   nodes and 2.6 s at 1,000, while the Raft commits underneath stayed at 25 ms.
   A thousand placement reconcilers polling the leader every two seconds is
@@ -10379,6 +11148,151 @@ record treats the gossip and failure times as upper bounds for real hardware,
 not predictions. But a fixed limit of 16 report connections doesn't come from
 a slow laptop, and it would have stayed hidden
 behind "10,000 (target)" until somebody built that fleet.
+
+### Sixteen connections
+
+The report refusals turned out to be three limits stacked on top of each
+other, and only the first was the one the record named
+([#1411](https://github.com/reliaburger/reliaburger/issues/1411)).
+
+A worker opens a fresh TCP connection for every message, and every tick sends
+two or three: the state report, the capability report and, when the agent has
+evidence, readiness. Five hundred nodes on a five-second interval is about 250
+connections a second, and nodes that started together tick together, so they
+arrive in bursts. The listener read 16 of them at a time and closed the rest
+on the spot. That was the first limit.
+
+A connection it did read put its report on a queue for the aggregator, also 16
+deep, with `try_send`: a full queue meant no acknowledgement, which the worker
+counts as refused. That was the second.
+
+The third was why the queue was full. After every message the aggregator
+published its whole view on a `watch` channel, and building the view clones
+every node's latest report. That's O(N) work per message and O(N) messages per
+interval, so the leader's reporting work grew with the square of the fleet.
+Worse, each report also refreshed the freshness table against gossip's member
+list with `members.iter().any(...)` inside a `retain`: another N × N, twice per
+message. At 500 nodes that's a quarter of a million string comparisons per
+report.
+
+A test reproduces it without the rest of the harness.
+`five_hundred_workers_report_to_one_leader_without_a_refusal`, in
+`tests/reporting_tcp.rs`, starts one aggregator on a real socket, fed a
+500-member gossip list, and 500 real `ReportWorker`s with fake agents, all at
+once, so their ticks line up the way they do after a leader change, when
+every worker re-points and reports at the same moment. Each worker's
+transport is wrapped in a `CountingSender` that counts the sends the leader
+didn't admit. Wrapping works because `ReportWorker` is generic over the
+`ReportingTransport` trait: the test supplies its own implementation and the
+worker can't tell. Before the fix, 4,684 of 6,000 sends in 32 seconds were
+refused, and 49 nodes never made it into the leader's view at all.
+
+We had four candidate fixes: a cap sized from the membership, backpressure
+instead of refusal, long-lived multiplexed connections, or jittered report
+ticks. Multiplexing would also save a TLS handshake per message, but it's a
+new protocol, and the reporting tree
+([#364](https://github.com/reliaburger/reliaburger/issues/364)) will change
+who connects to whom anyway. Jitter spreads the steady state but does nothing
+for the burst after a leader change. A bigger cap only moves the cliff. So:
+backpressure, and stop doing quadratic work.
+
+**Wait, don't refuse.** The accept loop now takes a slot from a
+`tokio::sync::Semaphore` *before* it calls `accept()`:
+
+```rust
+let permit = tokio::select! {
+    _ = shutdown.cancelled() => break,
+    permit = Arc::clone(&capacity).acquire_owned() => match permit {
+        Ok(permit) => permit,
+        Err(_) => break,
+    },
+};
+```
+
+The permit moves into the connection's task and goes back to the semaphore
+when the task ends, because dropping an `OwnedSemaphorePermit` releases it
+(chapter 5 has the details). With every slot taken, the loop simply stops
+accepting. New connections wait in the kernel's listen backlog, and their
+senders wait with them, inside the deadlines they already had: five seconds
+to connect, ten for the whole send. The limit went from 16 to 64 because
+there's no longer anything to gain from keeping it tiny; it bounds memory
+(each slot may hold a frame of up to 1 MiB), not admissions. A stalled peer
+still can't make the listener spawn a task, which is what the old cap was
+for: the unit test that used to check a refusal now holds every slot with
+half-written frames, checks that one more report isn't read, frees a slot,
+and checks the waiting report goes through.
+
+There was a hole in that. The November 2026 audit
+([#2364](https://github.com/reliaburger/reliaburger/issues/2364)) found it in
+the 16-slot listener, and the change above kept it: the slot is taken at
+accept, before the TLS handshake, so 64 sockets that never send a byte still
+hold every slot, and an honest node's report waits behind them
+until it times out. Waiting instead of refusing doesn't help when the thing
+you wait for never comes. Chapter 11 splits the budget in two: connections
+that haven't delivered a whole frame get slots of their own, and the oldest of
+them makes room for a newcomer once it has stalled for a second
+([#2380](https://github.com/reliaburger/reliaburger/issues/2380)).
+
+The queue works the same way: `tx.send(...).await` instead of `try_send`, so
+a report that finds the queue full waits for room. That wait sits inside the
+connection's ten-second accept deadline, and only a report that made it onto
+the queue is acknowledged. A queue that never drains still can't produce a
+false acknowledgement, and
+`a_report_that_never_finds_room_is_not_acknowledged` checks exactly that, on
+a paused clock so the ten seconds cost nothing.
+
+**Publish once per burst.** The aggregator's `select!` now starts with
+`biased;` (chapter 17 explains it: arms are polled in order rather than at
+random). The timers and watches come first so a busy queue can't starve
+them, then the report queue, then one last arm:
+
+```rust
+_ = std::future::ready(()), if unpublished > 0 => {
+    self.publish();
+    unpublished = 0;
+}
+```
+
+`std::future::ready(())` is a future that's finished the moment it's polled,
+and the `if` guard switches the arm off when there's nothing to publish.
+Because it's polled last, it only wins when the report queue had nothing
+ready: the aggregator stores everything that's queued, then publishes once. A
+long burst still publishes every 256 reports, so nobody waits for the end of
+it. Consumers lose nothing, because a `watch` channel only ever holds the
+latest value anyway. The membership check builds a `HashSet` once per call
+instead of scanning the list once per entry.
+
+That still left the membership check running once per report, a walk over
+the whole member list each time: O(N) per message, O(N²) per interval again,
+just with a smaller constant. The audit caught it too
+([#2440](https://github.com/reliaburger/reliaburger/issues/2440)). The
+freshness table only depends on the member list and the leadership epoch, so
+now it's reconciled when one of them changes: at construction, in the
+membership watch's arm of the `select!`, and when the epoch moves (a cheap
+integer comparison on every report notices that). The test that pins it,
+`a_report_does_not_rebuild_the_state_once_per_message`, counts work instead
+of timing it. A `#[cfg(test)]` field on the aggregator counts publishes and
+reconciliations (the attribute compiles the field, and every line touching
+it, only into test builds, so production carries none of it). With 200
+members and a queued burst of 200 reports it sees no reconciliation at all
+and at most two publishes. Two, not one, because tokio makes a task yield
+after about 128 channel operations, its *cooperative budget*, so one burst
+reaches the last `select!` arm twice.
+
+After the fix the same test admits all 6,000 sends with every node in the
+view, and 1,000 workers admit all 12,000. The full harness agrees: on the Mac
+Studio, 500 hollow nodes went from 17,223 refused admissions to none
+([record](../qualification/2026-11-24-hollow-nodes-report-admission.md)).
+
+A thousand hollow nodes still logged resets, and they taught us where the
+next limit is. The leader's process sat at 8% CPU with its listen backlog
+full. The slots weren't waiting on the leader; they were waiting on the
+clients. A fleet process too starved to keep its own agent loops on time
+connects, then writes its frame late, and the slot waits for it. Real nodes
+aren't a thousand tasks sharing ten threads, so that's mostly the harness
+measuring itself, and splitting the fleet across machines
+([#1413](https://github.com/reliaburger/reliaburger/issues/1413)) is how
+we'll find out how much.
 
 ## Files nobody could read
 
@@ -10789,6 +11703,25 @@ derives `PartialEq`, and `DesiredState` holds `HashMap`s that re-encode in a dif
 each time. So each round trip compares `serde_json::Value`s, whose maps are ordered, rather
 than the structs.
 
+The task-array target was only half the story, though. It decodes the JSON that
+`POST /v1/batch/manifest` reads, but `relish batch submit` starts from a TOML file, and a
+TOML parse is a different decoder with its own corner cases: dotted keys, inline tables,
+integers too big for the field. Three more targets close the gap. `task_manifest_file`
+parses the TOML as relish does, encodes it as the JSON relish sends, and checks the API
+decodes the same manifest. It then runs the trial registration `--dry-run` runs and, when
+that succeeds, registers the manifest a second time under the same request id from the
+re-decoded copy. A retry is a fresh HTTP request, decoded afresh, and it must land on the
+batch the first attempt created, not a new one or a refusal. `task_array_submit` and
+`batch_submit` cover the other two batch bodies, `POST /v1/batch/array` from `relish run
+--batch` and `POST /v1/batch` from `relish batch`. Both check what their handlers promise
+once they've settled the namespace: the request and the job it carries name the same one.
+
+`task_manifest_file` passes its allocator as `&mut allocate` rather than `allocate`.
+`TaskArrays::apply` takes `impl FnMut() -> u64` by value, which would move the closure into
+the first call and leave nothing for the retry. The standard library implements `FnMut` for
+`&mut F` whenever `F` is `FnMut`, so lending the closure works, and both calls draw ids from
+the one counter.
+
 ### Ranking what's left
 
 Twelve targets is a list, not a policy. Which decoder gets the next one? We
@@ -10864,6 +11797,31 @@ and the backup seed is sealed by hand with a fixed salt and nonce, under the
 key the target unseals with, so the target now gets past the GCM tag too.
 With nothing random left, the corpus test compares each checked-in seed's
 bytes, not just its name.
+
+### Keeping what the fuzzer found
+
+A run's new inputs land in `fuzz/target/corpus/`, which git ignores, so the
+next run on another machine starts from the seeds again. A Sunday run of all
+seventeen targets (95.6 million inputs, no crashes) left 100,811 of them,
+394 MB. Nobody wants that in a repository. So how much of it is worth keeping?
+
+libFuzzer answers part of that with a *merge*: hand it the checked-in corpus
+and the new one, and it copies over only the new files that reach something
+the old ones don't. Merged, the run still came to thousands of files, because
+libFuzzer counts more than edges. It also counts how often an edge ran,
+bucketed (once, twice, three times, four to seven...), so a config with one
+more list entry than the last one is "new". Merging with `-use_counters=0`
+counts edges alone, and `-set_cover_merge=1` picks a near-smallest set of
+files that covers them, rather than adding every small file that brings one
+edge.
+
+That still left 5,099 files and a long tail. `council_backup_state` needed
+1,250 files for every edge it found, and 438 for the first 80%. The last few
+edges each come from one odd input, and a fuzzer finds those again in
+minutes. So the harvest keeps the 50 files a target that add the most edges:
+839 files and 238 KB for all seventeen, reaching 73% of what the run found.
+They sit next to the named seeds under their SHA-1 names, and `make ci` runs
+every one.
 
 ## Did it happen in some order?
 

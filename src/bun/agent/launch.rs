@@ -534,6 +534,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
         let cgroup_path =
             crate::grill::cgroup::instance_cgroup_path(namespace, app_name, instance_id)?;
+        // Before anything makes the cgroup, so the namespace's last app
+        // retiring can't remove its directory mid-launch (#2324).
+        self.supervisor.hold_workload_cgroup(app_name, namespace);
         let cgroup_str = cgroup_path.to_string_lossy().into_owned();
         let netns_path = self
             .netns_paths
@@ -697,10 +700,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         } else {
             None
         };
-        if let Err(error) = self
-            .supervisor
-            .reserve_execution(id.clone(), crate::meat::admission::app_requests(spec))
-        {
+        if let Err(error) = self.supervisor.reserve_execution(
+            id.clone(),
+            &crate::meat::AppId::new(app_name, namespace),
+            crate::meat::admission::app_requests(spec),
+        ) {
             if let Some(port) = host_port {
                 // LOOP-INLINE: in-memory lock, no I/O
                 self.supervisor.port_allocator.release(port).await?;
@@ -716,6 +720,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 state: ContainerState::Preparing,
                 health_counters: Default::default(),
                 restart_count: 0,
+                backoff_step: 0,
                 last_restart: None,
                 host_port,
                 container_ip: None,
@@ -769,6 +774,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         let cgroup_path =
             crate::grill::cgroup::instance_cgroup_path(namespace, app_name, instance_id)?;
+        self.supervisor.hold_workload_cgroup(app_name, namespace);
         // A replacement never went through `admit_app`, so this is its host
         // path check as well as the resolution of what to mount (#797).
         // LOOP-INLINE: the container is built from the approved paths; symlinks resolve on a blocking thread, and an app with none does no I/O
@@ -939,6 +945,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     state: crate::grill::state::ContainerState::Running,
                     health_counters: crate::bun::health::HealthCounters::new(),
                     restart_count: 0,
+                    backoff_step: 0,
                     last_restart: None,
                     host_port,
                     container_ip: new_ips.get(new_id).copied().flatten(),
@@ -991,7 +998,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             new_ids.len(),
             new_ids.len(),
         );
-        super::deploy_ops::record_deploy_history(&mut *self.deploy_history.write().await, entry);
+        self.deploy_history.write().await.record(entry);
         Ok(())
     }
 

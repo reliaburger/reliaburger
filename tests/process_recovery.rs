@@ -26,6 +26,7 @@ fn runtime(directory: &Path) -> ProcessGrill {
 fn spec(script: &str) -> OciSpec {
     OciSpec {
         managed_volumes: Vec::new(),
+        host_path_sources: Vec::new(),
         reusable_executor: false,
         host_process: true,
         initialiser: false,
@@ -34,6 +35,7 @@ fn spec(script: &str) -> OciSpec {
             readonly: false,
         },
         process: OciProcess {
+            no_new_privileges: false,
             rlimits: Vec::new(),
             args: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: vec!["OWNER_TEST=preserved".into()],
@@ -46,6 +48,9 @@ fn spec(script: &str) -> OciSpec {
         },
         mounts: vec![],
         linux: OciLinux {
+            seccomp: None,
+            masked_paths: Vec::new(),
+            readonly_paths: Vec::new(),
             namespaces: vec![],
             resources: None,
             cgroups_path: None,
@@ -1079,7 +1084,7 @@ async fn exec_returns_output_only_after_retiring_surviving_children() {
 }
 
 #[tokio::test]
-async fn exec_rejects_empty_commands_and_excessive_output() {
+async fn exec_rejects_empty_commands_and_cuts_excessive_output() {
     let directory = tempfile::tempdir().unwrap();
     let grill = runtime(directory.path());
     let id = InstanceId("default__exec-limits-0".into());
@@ -1118,8 +1123,172 @@ async fn exec_rejects_empty_commands_and_excessive_output() {
         long_request.unwrap().output,
         format!("{}\n", "x".repeat(2048))
     );
-    assert!(oversized.unwrap_err().to_string().contains("1 MiB"));
+    // Past 1 MiB the output is cut, not refused (#2392).
+    let oversized = oversized.unwrap();
+    assert_eq!(oversized.exit_code, 0);
+    assert!(oversized.output.ends_with(CUT_MARKER), "not cut");
     assert_eq!(following.unwrap().output, "still-running\n");
+}
+
+/// What an exec's output ends with once it's been cut at 1 MiB.
+const CUT_MARKER: &str = "[output cut at 1 MiB]\n";
+const MEBIBYTE: usize = 1024 * 1024;
+
+/// #2392: a command that prints 4 MiB gets its first mebibyte back, and a
+/// marker saying the rest was cut, instead of an error and nothing.
+#[tokio::test]
+async fn exec_output_past_the_limit_is_cut_and_the_first_mebibyte_returned() {
+    let directory = tempfile::tempdir().unwrap();
+    let grill = runtime(directory.path());
+    let id = InstanceId("default__exec-cut-0".into());
+    grill.create(&id, &spec("sleep 60")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let result = grill
+        .exec(
+            &id,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "head -c 4194304 /dev/zero | tr '\\0' 'a'".into(),
+            ],
+        )
+        .await;
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+    let result = result.unwrap();
+    assert_eq!(result.exit_code, 0);
+    let output = result.output;
+    assert!(output.len() > MEBIBYTE, "{} bytes", output.len());
+    assert!(
+        output.len() <= MEBIBYTE + 1 + CUT_MARKER.len(),
+        "{} bytes",
+        output.len()
+    );
+    assert!(output.ends_with(CUT_MARKER), "{:?}", &output[MEBIBYTE..]);
+    assert!(output[..MEBIBYTE].bytes().all(|byte| byte == b'a'));
+}
+
+/// The largest `output.stdout` of any exec helper under `owners`.
+fn largest_exec_output(owners: &Path) -> u64 {
+    let Ok(instances) = std::fs::read_dir(owners) else {
+        return 0;
+    };
+    let mut largest = 0;
+    for instance in instances.filter_map(Result::ok) {
+        let Ok(helpers) = std::fs::read_dir(instance.path()) else {
+            continue;
+        };
+        for helper in helpers.filter_map(Result::ok) {
+            if let Ok(metadata) = std::fs::metadata(helper.path().join("output.stdout")) {
+                largest = largest.max(metadata.len());
+            }
+        }
+    }
+    largest
+}
+
+/// #2392: the cap holds while the command runs, not only when its output
+/// is read back, so a chatty command can't fill the node's disk.
+#[tokio::test]
+async fn exec_output_file_never_grows_past_its_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let grill = std::sync::Arc::new(runtime(directory.path()));
+    let id = InstanceId("default__exec-disk-0".into());
+    grill.create(&id, &spec("sleep 60")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let task = {
+        let grill = grill.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            let command = "yes & writer=$!; sleep 2; kill $writer".to_string();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                grill.exec(&id, &["/bin/sh".into(), "-c".into(), command]),
+            )
+            .await
+        })
+    };
+    let owners = directory.path().join("process-owners");
+    let mut largest = 0;
+    while !task.is_finished() {
+        largest = largest.max(largest_exec_output(&owners));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let result = task.await.unwrap();
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+    assert!(
+        largest <= 2 * MEBIBYTE as u64,
+        "output.stdout reached {largest} bytes"
+    );
+    let output = result.expect("exec timed out").unwrap().output;
+    assert!(output.ends_with(CUT_MARKER), "not cut");
+}
+
+/// `voluntary_ctxt_switches` of `pid`: how many times it has gone to sleep.
+#[cfg(target_os = "linux")]
+fn voluntary_switches(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// #2447: an owner whose workload is idle sleeps until something happens,
+/// rather than waking a hundred times a second to look.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_idle_owner_does_not_wake_on_a_timer() {
+    let directory = tempfile::tempdir().unwrap();
+    let grill = runtime(directory.path());
+    let id = InstanceId("default__idle-owner-0".into());
+    grill.create(&id, &spec("sleep 60")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let (record, _) = owner_file(directory.path(), &id);
+    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    let workload = record["phase"]["pid"].as_u64().unwrap();
+    // The workload is the owner's child: field 4 of its stat, after the
+    // parenthesised name.
+    let stat = std::fs::read_to_string(format!("/proc/{workload}/stat")).unwrap();
+    let owner: u32 = stat[stat.rfind(')').unwrap() + 1..]
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Let the start's own traffic settle first.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = voluntary_switches(owner);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let woken = voluntary_switches(owner) - before;
+    // What one owner costs in memory, for the design doc's per-app figure.
+    let memory = std::fs::read_to_string(format!("/proc/{owner}/smaps_rollup")).unwrap_or_default();
+    let proportional = memory.lines().find(|line| line.starts_with("Pss:"));
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+    eprintln!("the idle owner woke {woken} times in 2 s; {proportional:?}");
+    assert!(woken < 40, "the idle owner woke {woken} times in 2 s");
+}
+
+/// #2447: an owner that sleeps until something happens still sees its
+/// workload exit at once.
+#[tokio::test]
+async fn an_owner_sees_its_workload_exit_promptly() {
+    let directory = tempfile::tempdir().unwrap();
+    let grill = runtime(directory.path());
+    let id = InstanceId("default__prompt-exit-0".into());
+    grill.create(&id, &spec("sleep 1")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let started = std::time::Instant::now();
+    stopped(&grill, &id).await;
+    let took = started.elapsed();
+    // One second of sleep, then the exit: well inside the owner's long
+    // safety-net wait, so only a prompt wake-up gets here in time.
+    assert!(took < Duration::from_secs(3), "exit seen after {took:?}");
 }
 
 #[tokio::test]
@@ -1725,4 +1894,163 @@ async fn concurrent_forgets_of_retired_generations_all_succeed() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// The values a launch gets that must not outlive it: one a secret provider
+/// resolved and one decrypted from `ENC[...]`.
+const PROVIDER_VALUE: &str = "provider-value-7f3a";
+const DECRYPTED_VALUE: &str = "decrypted-value-91c2";
+
+/// The spec the runtime gets: `spec(script)` with the resolved values.
+fn resolved_spec(script: &str) -> OciSpec {
+    let mut spec = spec(script);
+    spec.process.env = vec![
+        format!("DB_PASSWORD={PROVIDER_VALUE}"),
+        format!("API_KEY={DECRYPTED_VALUE}"),
+    ];
+    spec
+}
+
+/// The adoption record Bun keeps for that launch: the provider's variable
+/// as its reference, the decrypted value as it was launched (#2334).
+fn adoption_record(id: &InstanceId, script: &str) -> reliaburger::grill::records::InstanceRecord {
+    use reliaburger::grill::records;
+    let mut oci_spec = spec(script);
+    oci_spec.process.env = vec![
+        "DB_PASSWORD=PROVIDER[script:db#password]".into(),
+        format!("API_KEY={DECRYPTED_VALUE}"),
+    ];
+    oci_spec.process.provider_env = vec!["DB_PASSWORD".into()];
+    records::InstanceRecord {
+        schema: records::RECORD_SCHEMA,
+        instance_id: id.0.clone(),
+        namespace: "default".into(),
+        app_name: "secrets".into(),
+        replica_index: 0,
+        image: String::new(),
+        runtime: records::RuntimeKind::Process,
+        pid: 1,
+        pid_started_at: 0,
+        boot_id: records::current_boot(),
+        runc_container_id: None,
+        log_stem: None,
+        host_port: None,
+        app_spec: None,
+        oci_spec,
+        rootless_network: None,
+        sidecar_restarts: None,
+    }
+}
+
+/// The owner record on disk, as text, and its mode.
+fn owner_file(directory: &Path, id: &InstanceId) -> (String, u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = directory
+        .join("process-owners")
+        .join(&id.0)
+        .join("owner.json");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    (std::fs::read_to_string(path).unwrap(), mode)
+}
+
+fn assert_values_gone(raw: &str) {
+    for value in [PROVIDER_VALUE, DECRYPTED_VALUE] {
+        assert!(
+            !raw.contains(value),
+            "retired owner record kept {value}: {raw}"
+        );
+    }
+    for name in ["DB_PASSWORD", "API_KEY"] {
+        assert!(
+            raw.contains(name),
+            "retired owner record lost {name}: {raw}"
+        );
+    }
+}
+
+/// A launch that exited keeps only its variable names, and a restarted Bun
+/// still reads its outcome and adopts nothing from it, as before.
+#[tokio::test]
+async fn a_retired_launch_keeps_only_the_names_of_its_environment() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = InstanceId("default__secrets-0".into());
+    // The values reach the workload by its environment, never its command.
+    let script = "echo \"$DB_PASSWORD $API_KEY\"; exit 23".to_string();
+    let first = runtime(directory.path());
+    first.create(&id, &resolved_spec(&script)).await.unwrap();
+    first.start(&id).await.unwrap();
+    stopped(&first, &id).await;
+    assert_eq!(first.exit_code(&id).await.unwrap(), Some(23));
+    let (raw, mode) = owner_file(directory.path(), &id);
+    assert_values_gone(&raw);
+    assert_eq!(mode, 0o600);
+    drop(first);
+
+    let recovered = runtime(directory.path());
+    assert_eq!(recovered.state(&id).await.unwrap(), ContainerState::Stopped);
+    assert_eq!(recovered.exit_code(&id).await.unwrap(), Some(23));
+    assert_eq!(
+        recovered.logs(&id).await.unwrap().trim(),
+        format!("{PROVIDER_VALUE} {DECRYPTED_VALUE}")
+    );
+    let inventory = recovered.launch_inventory().await.unwrap().unwrap();
+    assert_eq!(
+        inventory[0].spec,
+        resolved_spec(&script).without_environment_values()
+    );
+    assert!(
+        !recovered
+            .adopt(&id, &adoption_record(&id, &script))
+            .await
+            .unwrap()
+    );
+    // Another request is still refused, retired or not.
+    assert!(
+        recovered
+            .adopt(&id, &adoption_record(&id, "exit 0"))
+            .await
+            .is_err()
+    );
+}
+
+/// A running launch keeps its values, since an exec inherits them, and
+/// adopts as before; once it is killed, its record keeps only the names.
+#[tokio::test]
+async fn a_live_launch_keeps_its_environment_until_it_retires() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = InstanceId("default__secrets-0".into());
+    let first = runtime(directory.path());
+    first.create(&id, &resolved_spec("sleep 30")).await.unwrap();
+    first.start(&id).await.unwrap();
+    let (raw, _) = owner_file(directory.path(), &id);
+    assert!(raw.contains(PROVIDER_VALUE) && raw.contains(DECRYPTED_VALUE));
+    drop(first);
+
+    let recovered = runtime(directory.path());
+    let adopted = recovered
+        .adopt(&id, &adoption_record(&id, "sleep 30"))
+        .await;
+    let exec = recovered
+        .exec(
+            &id,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo \"$DB_PASSWORD\"".into(),
+            ],
+        )
+        .await;
+    recovered.kill(&id).await.unwrap();
+    stopped(&recovered, &id).await;
+    assert!(adopted.unwrap());
+    assert_eq!(exec.unwrap().output.trim(), PROVIDER_VALUE);
+    let (raw, mode) = owner_file(directory.path(), &id);
+    assert_values_gone(&raw);
+    assert_eq!(mode, 0o600);
+    assert!(
+        !runtime(directory.path())
+            .adopt(&id, &adoption_record(&id, "sleep 30"))
+            .await
+            .unwrap()
+    );
 }

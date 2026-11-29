@@ -136,6 +136,28 @@ impl Config {
         warnings
     }
 
+    /// Refuse an app whose env value, inline config file, or command,
+    /// argument, script or pre-stop word is exactly the placeholder
+    /// `GET /v1/apps/{app}/{namespace}/spec` writes in place of a secret
+    /// (#2296). A controller that applies that answer back would otherwise
+    /// replace the real values with the text `[redacted]`.
+    ///
+    /// Only the apply entry points call this (`relish apply`, `relish lint`,
+    /// `POST /v1/apply` and GitOps), not [`Config::validate_against`]: the
+    /// council's state machine runs that one on every node, and a rule it
+    /// gained mid-release would let nodes of two versions disagree.
+    pub fn refuse_redaction_placeholders(&self) -> Result<(), ConfigError> {
+        for (name, app) in &self.app {
+            if let Some(field) = redaction_placeholder_field(app) {
+                return Err(ConfigError::RedactionPlaceholder {
+                    app: name.clone(),
+                    field,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn validate_with_namespace_context(
         &self,
         namespaces: Option<&[String]>,
@@ -176,6 +198,53 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// The first field of `app` that is exactly [`crate::redact::REDACTED`],
+/// named for the error: `env DB_PASSWORD`, `command word 2`,
+/// `init container 0 env PGPASSWORD`, `sidecar proxy args word 0`.
+fn redaction_placeholder_field(app: &super::app::AppSpec) -> Option<String> {
+    use crate::redact::REDACTED;
+    let in_env = |env: &std::collections::BTreeMap<String, super::types::EnvValue>| {
+        env.iter().find_map(|(key, value)| {
+            matches!(value, super::types::EnvValue::Plain(text) if text == REDACTED)
+                .then(|| format!("env {key}"))
+        })
+    };
+    let in_words = |field: &str, words: &[String]| {
+        words
+            .iter()
+            .position(|word| word == REDACTED)
+            .map(|index| format!("{field} word {index}"))
+    };
+    let script = app
+        .script
+        .as_deref()
+        .and_then(|script| script.split_whitespace().position(|word| word == REDACTED))
+        .map(|index| format!("script word {index}"));
+    let config_file = app.config_file.iter().find_map(|file| {
+        (file.content.as_deref() == Some(REDACTED))
+            .then(|| format!("config_file {}", file.path.display()))
+    });
+    let init = app.init.iter().enumerate().find_map(|(index, init)| {
+        in_env(&init.env)
+            .or_else(|| in_words("command", &init.command))
+            .map(|field| format!("init container {index} {field}"))
+    });
+    let sidecar = app.sidecar.iter().find_map(|sidecar| {
+        in_env(&sidecar.env)
+            .or_else(|| in_words("command", &sidecar.command))
+            .or_else(|| in_words("args", &sidecar.args))
+            .map(|field| format!("sidecar {} {field}", sidecar.name))
+    });
+    in_env(&app.env)
+        .or_else(|| in_words("command", &app.command))
+        .or_else(|| in_words("args", &app.args))
+        .or(script)
+        .or_else(|| in_words("pre_stop", &app.pre_stop))
+        .or(config_file)
+        .or(init)
+        .or(sidecar)
 }
 
 /// Actions a `[[permission]]` may grant. Mirrors `permission.rs`'s doc.
@@ -361,6 +430,7 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
             name: name.to_string(),
         });
     }
+    validate_app_replicas(name, app)?;
     validate_network_policy(
         &format!("app {name:?}"),
         app.firewall.as_ref(),
@@ -428,6 +498,16 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
             reason: "args and working_dir apply to image workloads, not exec or script".to_string(),
         });
     }
+    // A host app runs on the node, outside any container cgroup (#2386).
+    if (app.exec.is_some() || app.script.is_some()) && app.pids.is_some() {
+        return Err(ConfigError::Validation {
+            field: "pids".to_string(),
+            context: format!("app {name:?}"),
+            reason: "pids limits an image container's processes; an exec or script app runs \
+                     on the node, where there's no container cgroup to hold it"
+                .to_string(),
+        });
+    }
     if let Some(dir) = &app.working_dir
         && !dir.is_absolute()
     {
@@ -464,11 +544,8 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
             Some(0) => return Err(metrics_error("port must not be 0".to_string())),
             Some(_) => {}
         }
-        if !metrics.path.starts_with('/') || metrics.path.contains(char::is_whitespace) {
-            return Err(metrics_error(format!(
-                "path {:?} must start with '/' and contain no whitespace",
-                metrics.path
-            )));
+        if let Err(reason) = check_http_path(&metrics.path) {
+            return Err(metrics_error(reason));
         }
     }
 
@@ -573,6 +650,30 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
         });
     }
 
+    Ok(())
+}
+
+/// Refuse a replica count, fixed or autoscaled, above
+/// [`MAX_REPLICAS`](super::MAX_REPLICAS) (#2368). The leader plans every
+/// replica of a pass in memory, so one absurd count committed to desired
+/// state would take down each leader in turn.
+fn validate_app_replicas(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError> {
+    let max = super::MAX_REPLICAS;
+    let refuse = |field: &str, what: &str, count: u32| ConfigError::Validation {
+        field: field.to_string(),
+        context: format!("app {name:?}"),
+        reason: format!("{what} ({count}) must be at most {max}"),
+    };
+    if let super::Replicas::Fixed(count) = app.replicas
+        && count > max
+    {
+        return Err(refuse("replicas", "replicas", count));
+    }
+    if let Some(autoscale) = &app.autoscale
+        && autoscale.max > max
+    {
+        return Err(refuse("autoscale", "max", autoscale.max));
+    }
     Ok(())
 }
 
@@ -749,6 +850,12 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
             "no port to probe: set health.port or the app's port".to_string(),
         ));
     }
+    // The probe URL is the instance's address followed by this path, so a
+    // path starting with `@` or `//` would move the probe to another host
+    // (#2401).
+    if let Err(reason) = check_http_path(&health.path) {
+        return Err(refuse("health.path", reason));
+    }
     let zero = [
         ("health.interval", health.interval == Some(0)),
         ("health.timeout", health.timeout == Some(0)),
@@ -788,6 +895,23 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
         return Err(refuse(
             "health.timeout",
             format!("timeout ({timeout}s) must not be longer than interval ({interval}s)"),
+        ));
+    }
+    Ok(())
+}
+
+/// Check a path Bun appends to an instance's `host:port` to build a probe
+/// or scrape URL: it starts with one `/` and holds no whitespace or control
+/// character, so it can't end the URL's authority early or name another
+/// host. A query string after it is fine.
+pub(crate) fn check_http_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains(|c: char| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "path {path:?} must start with '/' (not '//') and contain no whitespace or \
+             control characters"
         ));
     }
     Ok(())
@@ -1001,6 +1125,7 @@ impl NodeConfig {
                 reason: "0.1.0 supports a fixed 100-event admission limit; custom limits are not supported".into(),
             });
         }
+        self.node.validate()?;
         self.images.trust_policy.validate()?;
         // Storage paths must be absolute
         let paths = [
@@ -1370,6 +1495,13 @@ mod tests {
             "{}",
             warnings[0]
         );
+    }
+
+    #[test]
+    fn a_host_app_cannot_set_a_pids_limit() {
+        let app: AppSpec = toml::from_str("exec = \"/usr/bin/true\"\npids = 64").unwrap();
+        let error = config_with_app("worker", app).validate().unwrap_err();
+        assert!(error.to_string().contains("pids"), "{error}");
     }
 
     #[test]
@@ -1876,6 +2008,34 @@ mod tests {
             .unwrap();
             config_with_app("web", app).validate().unwrap();
         }
+    }
+
+    #[test]
+    fn an_over_long_deploy_timeout_is_refused() {
+        // The deploy worker adds these to `Instant::now()`, which panics
+        // on overflow (#2378). A day and an hour are the caps.
+        for (field, value) in [
+            ("health_timeout", "9223372036854775807s"),
+            ("health_timeout", "86401s"),
+            ("drain_timeout", "86401s"),
+            ("drain_timeout", "3601s"),
+        ] {
+            let app: AppSpec = toml::from_str(&format!(
+                "image = \"web:v1\"\n[deploy]\n{field} = \"{value}\"\n"
+            ))
+            .unwrap();
+            let err = config_with_app("web", app).validate().unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Validation { field: f, reason, .. }
+                    if f == "deploy" && reason.contains(field) && reason.contains("at most")),
+                "{field} = {value}: {err:?}"
+            );
+        }
+        let app: AppSpec = toml::from_str(
+            "image = \"web:v1\"\n[deploy]\nhealth_timeout = \"24h\"\ndrain_timeout = \"1h\"\n",
+        )
+        .unwrap();
+        config_with_app("web", app).validate().unwrap();
     }
 
     #[test]
@@ -3119,6 +3279,34 @@ exec = "/usr/bin/python3""#,
     }
 
     #[test]
+    fn replicas_above_the_limit_are_refused() {
+        // A count in the billions would make the leader plan billions of
+        // replicas in memory (#2368).
+        assert_app_refused("image = \"web:v1\"\nreplicas = 4294967295", "replicas");
+        assert_app_refused(
+            &format!(
+                "image = \"web:v1\"\nreplicas = {}",
+                crate::config::types::MAX_REPLICAS + 1
+            ),
+            "replicas",
+        );
+        validate_app_toml(&format!(
+            "image = \"web:v1\"\nreplicas = {}",
+            crate::config::types::MAX_REPLICAS
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn an_autoscale_max_above_the_replica_limit_is_refused() {
+        assert_app_refused(
+            "image = \"web:v1\"\ncpu = \"100m\"\n[app.web.autoscale]\nmetric = \"cpu\"\n\
+             target = \"70%\"\nmin = 1\nmax = 4294967295",
+            "autoscale",
+        );
+    }
+
+    #[test]
     fn zero_health_timeout_is_refused() {
         let health = "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/healthz\"";
         for field in [
@@ -3128,6 +3316,32 @@ exec = "/usr/bin/python3""#,
             "threshold_healthy",
         ] {
             assert_app_refused(&format!("{health}\n{field} = 0"), field);
+        }
+    }
+
+    #[test]
+    fn health_path_must_be_absolute_without_whitespace() {
+        // A path that starts with `@` turns the probe URL's host into one
+        // the app's author chose (#2401).
+        for path in [
+            "@169.254.169.254/latest/",
+            "healthz",
+            "/health z",
+            "/a\nb",
+            "//169.254.169.254/latest/",
+            "/a\u{7f}b",
+        ] {
+            let quoted = toml::Value::String(path.to_string()).to_string();
+            assert_app_refused(
+                &format!("image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = {quoted}"),
+                "health.path",
+            );
+        }
+        for path in ["/", "/healthz", "/healthz?full=1", "/a@b"] {
+            validate_app_toml(&format!(
+                "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = {path:?}"
+            ))
+            .unwrap();
         }
     }
 
@@ -3181,5 +3395,109 @@ exec = "/usr/bin/python3""#,
             "image = \"web:v1\"\n[app.web.egress]\nallow_franchise = [\"redis.prod-west\"]",
             "allow_franchise",
         );
+    }
+
+    // #2296: the spec read writes `[redacted]` in place of a secret. Applied
+    // back, the cluster would take it as the literal value, so apply refuses
+    // any env value, inline config file or command word that is exactly it.
+
+    fn placeholder_refusal(toml: &str) -> String {
+        let config = Config::parse(toml).unwrap();
+        config
+            .refuse_redaction_placeholders()
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn apply_refuses_an_env_value_that_is_the_redaction_placeholder() {
+        let error = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\n[app.web.env]\nDB_PASSWORD = \"[redacted]\"\n",
+        );
+        assert_eq!(
+            error,
+            "app web: env DB_PASSWORD is the redaction placeholder \"[redacted]\"; \
+             supply the real value"
+        );
+    }
+
+    #[test]
+    fn apply_refuses_a_config_file_that_is_the_redaction_placeholder() {
+        let error = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\n[[app.web.config_file]]\n\
+             path = \"/etc/web.conf\"\ncontent = \"[redacted]\"\n",
+        );
+        assert!(error.contains("config_file /etc/web.conf"), "{error}");
+        assert!(error.contains("redaction placeholder"), "{error}");
+    }
+
+    #[test]
+    fn apply_refuses_a_command_word_that_is_the_redaction_placeholder() {
+        let error = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\ncommand = [\"web\", \"--password\", \"[redacted]\"]\n",
+        );
+        assert!(error.contains("app web: command word 2"), "{error}");
+    }
+
+    #[test]
+    fn apply_refuses_placeholders_in_args_pre_stop_and_script() {
+        let args = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\nargs = [\"--token\", \"[redacted]\"]\n",
+        );
+        assert!(args.contains("args word 1"), "{args}");
+        let pre_stop = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\npre_stop = [\"/bin/drain\", \"[redacted]\"]\n",
+        );
+        assert!(pre_stop.contains("pre_stop word 1"), "{pre_stop}");
+        let script =
+            placeholder_refusal("[app.web]\nscript = \"serve --key [redacted] --port 80\"\n");
+        assert!(script.contains("script word 2"), "{script}");
+    }
+
+    #[test]
+    fn apply_refuses_placeholders_in_init_containers_and_sidecars() {
+        let init_env = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\n[[app.web.init]]\nimage = \"migrate:v1\"\n\
+             command = [\"migrate\"]\n[app.web.init.env]\nPGPASSWORD = \"[redacted]\"\n",
+        );
+        assert!(
+            init_env.contains("init container 0 env PGPASSWORD"),
+            "{init_env}"
+        );
+        let init_command = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\n[[app.web.init]]\nimage = \"migrate:v1\"\n\
+             command = [\"migrate\", \"[redacted]\"]\n",
+        );
+        assert!(
+            init_command.contains("init container 0 command word 1"),
+            "{init_command}"
+        );
+        let sidecar = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\n[[app.web.sidecar]]\nname = \"proxy\"\n\
+             image = \"proxy:v1\"\nargs = [\"[redacted]\"]\n",
+        );
+        assert!(sidecar.contains("sidecar proxy args word 0"), "{sidecar}");
+    }
+
+    #[test]
+    fn apply_accepts_a_value_that_only_contains_the_placeholder_text() {
+        let config = Config::parse(
+            "[app.web]\nimage = \"web:v1\"\ncommand = [\"x[redacted]y\"]\n\
+             [app.web.env]\nNOTE = \"x[redacted]y\"\n\
+             [[app.web.config_file]]\npath = \"/etc/web.conf\"\ncontent = \"[redacted]\\n\"\n",
+        )
+        .unwrap();
+        config.refuse_redaction_placeholders().unwrap();
+    }
+
+    #[test]
+    fn apply_accepts_an_ordinary_spec() {
+        let config = Config::parse(
+            "[app.web]\nimage = \"web:v1\"\ncommand = [\"web\", \"--password\", \"hunter2\"]\n\
+             [app.web.env]\nDB_PASSWORD = \"hunter2\"\n",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        config.refuse_redaction_placeholders().unwrap();
     }
 }

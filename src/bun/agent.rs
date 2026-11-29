@@ -86,6 +86,7 @@ mod commands;
 mod consumer;
 mod council_requests;
 mod deploy_ops;
+pub use deploy_ops::DeployHistory;
 mod deploy_worker;
 mod discovery_ownership;
 mod discovery_recovery;
@@ -135,7 +136,8 @@ use restarts::RestartRotation;
 use runtime_inventory::{LOOP_RUNTIME_INVENTORY_TIMEOUT, RUNTIME_INVENTORY_TIMEOUT};
 pub use status::{
     ApplyResult, ClusterInstanceStatus, CouncilMemberInfo, CouncilRole, CouncilStatus,
-    CurrentResourceStatus, InstanceStatus, JobStatus, NodeStatus, council_role, council_status,
+    CurrentResourceStatus, InstanceStatus, JobStatus, NodeStatus, SidecarState, SidecarStatus,
+    council_role, council_status,
 };
 pub use status_snapshot::{StatusReader, StatusUnavailable};
 use trace::MAX_CONCURRENT_TRACES;
@@ -334,11 +336,15 @@ async fn drain_instance(
 /// Stop one instance, requiring observed exit even after force-kill.
 ///
 /// Four explicit steps, each with its own bound: the pre-stop command
-/// (`stop.pre_stop`, within its timeout), the stop signal (accepted within
-/// `confirmation_timeout`), the grace (`stop.grace`) and, if the workload is
-/// still running, the force-kill and its confirmation. A pre-stop command
-/// that fails, can't run or overruns costs at most its bound: the signal and
-/// the kill still follow.
+/// (`stop.pre_stop`, within its timeout), the stop signal, the grace
+/// (`stop.grace`) and, if the workload is still running, the force-kill and
+/// its confirmation. The grace runs from the first ask for the stop signal.
+/// A runtime that doesn't answer is asked again until the grace ends, each
+/// ask waiting at most `confirmation_timeout`, and the exit is awaited only
+/// for what's left of the grace (#1902). So the signal and the grace
+/// together take at most the grace plus one `confirmation_timeout`. A
+/// pre-stop command that fails, can't run or overruns costs at most its
+/// bound: the signal and the kill still follow.
 ///
 /// `confirmation_timeout` (`[runtime] stop_confirmation_timeout_secs`) bounds
 /// the runtime's own work: accepting the stop request, accepting a kill, and
@@ -379,16 +385,68 @@ async fn stop_instance_alone<G: Grill>(
     if let Some(pre_stop) = &stop.pre_stop {
         run_pre_stop(grill, id, pre_stop).await;
     }
-    tokio::time::timeout(confirmation_timeout, grill.stop(id))
-        .await
-        .map_err(|_| BunError::StopUnconfirmed {
-            instance_id: id.clone(),
-            reason: "graceful stop request timed out",
-        })??;
-    if observe_runtime_exit(grill, id, stop.grace).await? {
+    // `Instant + Duration` panics when the sum doesn't fit the clock
+    // (#2378), so a grace too large to add gets the longest stop step.
+    let now = tokio::time::Instant::now();
+    let grace_ends = now
+        .checked_add(stop.grace)
+        .or_else(|| now.checked_add(crate::grill::stop::MAX_STOP_DURATION))
+        .unwrap_or(now);
+    let signalled = ask_until_answered(grace_ends, |_left| async {
+        tokio::time::timeout(confirmation_timeout, grill.stop(id))
+            .await
+            .map_err(|_| BunError::StopUnconfirmed {
+                instance_id: id.clone(),
+                reason: "graceful stop request timed out",
+            })?
+            .map_err(BunError::from)
+    })
+    .await?;
+    // The grace started at the first ask, so a late answer leaves only
+    // what's left of it, and a grace spent asking goes straight to the kill.
+    let grace_left = grace_ends.saturating_duration_since(tokio::time::Instant::now());
+    if signalled && observe_runtime_exit(grill, id, grace_left).await? {
         return Ok(());
     }
     kill_runtime_instance(grill, id, confirmation_timeout).await
+}
+
+/// Send a stop or kill request, asking again while the runtime answers
+/// that it didn't get to it (`StopUnanswered`: a process owner stalled
+/// past its request timeout, #1902), until `deadline`.
+///
+/// `send` gets the time left before `deadline`, so an ask can be capped to
+/// it. No ask starts at or after `deadline`. `Ok(true)` once the runtime
+/// answers, `Ok(false)` when `deadline` passed with no answer. Any other
+/// error ends it at once. The runtime may have sent the signal before it
+/// stalled, so a workload can see it twice; that beats failing a stop
+/// while the workload is fine.
+async fn ask_until_answered<F, Fut>(
+    deadline: tokio::time::Instant,
+    mut send: F,
+) -> Result<bool, BunError>
+where
+    F: FnMut(std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<(), BunError>>,
+{
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match send(left).await {
+            Ok(()) => return Ok(true),
+            Err(BunError::Grill(crate::grill::GrillError::StopUnanswered { instance, reason })) => {
+                eprintln!("bun: {instance}: stop request got no answer ({reason}); asking again");
+            }
+            Err(error) => return Err(error),
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        tokio::time::sleep(left.min(std::time::Duration::from_millis(100))).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+    }
 }
 
 /// Run an instance's pre-stop command inside it, within its bound.
@@ -421,12 +479,27 @@ async fn kill_runtime_instance<G: Grill>(
     id: &InstanceId,
     confirmation_timeout: std::time::Duration,
 ) -> Result<(), BunError> {
-    tokio::time::timeout(confirmation_timeout, grill.kill(id))
-        .await
-        .map_err(|_| BunError::StopUnconfirmed {
+    // Every ask shares one `confirmation_timeout`, so retries can't stretch
+    // the kill past the bound callers size their deadlines from.
+    let killed = ask_until_answered(
+        tokio::time::Instant::now() + confirmation_timeout,
+        |left| async move {
+            tokio::time::timeout(left, grill.kill(id))
+                .await
+                .map_err(|_| BunError::StopUnconfirmed {
+                    instance_id: id.clone(),
+                    reason: "force-kill request timed out",
+                })?
+                .map_err(BunError::from)
+        },
+    )
+    .await?;
+    if !killed {
+        return Err(BunError::StopUnconfirmed {
             instance_id: id.clone(),
-            reason: "force-kill request timed out",
-        })??;
+            reason: "the runtime never answered the force-kill request",
+        });
+    }
     if observe_runtime_exit(grill, id, confirmation_timeout).await? {
         return Ok(());
     }
@@ -830,8 +903,7 @@ pub struct BunAgent<G: Grill> {
     /// Addresses let through the perimeter for a while to enrol (G2).
     join_windows: crate::firewall::rules::JoinWindows,
     /// Deploy history (shared with API for query access).
-    pub(crate) deploy_history:
-        Arc<tokio::sync::RwLock<Vec<crate::meat::deploy_types::DeployHistoryEntry>>>,
+    pub(crate) deploy_history: Arc<tokio::sync::RwLock<DeployHistory>>,
     /// Real apply-worker activity and bounded terminal outcomes for the API.
     deploy_operations: crate::bun::deploy_operations::DeployOperationTracker,
     /// Initialisers whose runtime must retire before parent policy and records.
@@ -839,6 +911,9 @@ pub struct BunAgent<G: Grill> {
     /// Each instance's sidecars, which stop after it and retire with it,
     /// and their restarts (#1120).
     sidecars: sidecars::Sidecars,
+    /// The one writer of the sidecars' adoption records, so they land in
+    /// the order the loop asked for them (#2336).
+    sidecar_records: sidecars::SidecarRecordWriter,
     /// The runtime generation each parent's initialisers last launched, so
     /// the parent's retirement can forget exactly those journals and never
     /// a successor's under the same identity (#850).
@@ -1153,10 +1228,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             },
             last_firewall_inputs: None,
             join_windows: Default::default(),
-            deploy_history: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
             initialisers: std::collections::HashMap::new(),
             sidecars: sidecars::Sidecars::default(),
+            sidecar_records: sidecars::SidecarRecordWriter::default(),
             initialiser_generations: std::collections::HashMap::new(),
             startup_retirements: Default::default(),
             startup_cleanup_pending: false,
@@ -1326,10 +1402,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             },
             last_firewall_inputs: None,
             join_windows: Default::default(),
-            deploy_history: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
             initialisers: std::collections::HashMap::new(),
             sidecars: sidecars::Sidecars::default(),
+            sidecar_records: sidecars::SidecarRecordWriter::default(),
             initialiser_generations: std::collections::HashMap::new(),
             startup_retirements: Default::default(),
             startup_cleanup_pending: false,
@@ -1395,9 +1472,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Get a shared handle to the deploy history for the API.
-    pub fn deploy_history_handle(
-        &self,
-    ) -> Arc<tokio::sync::RwLock<Vec<crate::meat::deploy_types::DeployHistoryEntry>>> {
+    pub fn deploy_history_handle(&self) -> Arc<tokio::sync::RwLock<DeployHistory>> {
         Arc::clone(&self.deploy_history)
     }
 

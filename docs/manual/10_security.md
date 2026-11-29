@@ -20,6 +20,15 @@ and CA, but an explicit endpoint doesn't borrow them. Plain `http://` is
 allowed only to a loopback address, so a bearer token never crosses the network
 in the clear.
 
+Over `https://`, `relish` accepts the server only if its certificate chains to
+that CA *and* is a cluster node's: it carries a node identity
+(`spiffe://reliaburger/node/<id>`), which only the Node CA issues. Workload and
+ingress certificates chain to the same root, so a workload that answers on
+the API port is refused before your token is sent. `relish` doesn't check the
+node's name against the address you gave it, and it has no revocation list: a
+removed node's certificate passes until it expires
+([#362](https://github.com/reliaburger/reliaburger/issues/362)).
+
 ### Reaching a node from another machine
 
 A clustered Linux node runs its own nftables perimeter firewall. Out of the box
@@ -49,6 +58,22 @@ Container host ports (`[network] port_range`, 10000-32767 by default) answer
 only cluster members and the node itself. That holds for ports published to
 containers too, which the node's own containers can also reach. Clients
 outside the cluster reach apps through Wrapper's ingress ports instead.
+
+The perimeter closes the whole range, including ports Bun never allocated.
+If another service on the node listens inside it (a monitoring agent on
+10050, memcached on 11211), clients outside the cluster can't reach it while
+Bun runs. Bun names each such listener in a warning when it starts. Move
+`[network] port_range` away from it, or move the service.
+
+A graceful stop (`systemctl stop`) that stops every workload also removes the
+perimeter's nftables tables. After a crash, or a stop that left something
+running, they stay, guarding the workloads' ports. To remove them by hand
+once nothing of Reliaburger's runs:
+
+```sh
+sudo nft delete table ip reliaburger_fw
+sudo nft delete table ip6 reliaburger_fw
+```
 
 Bun never publishes a workload on one of its own ports, and its own ports keep
 their usual policy inside the range. Put the API port there
@@ -91,6 +116,14 @@ relish token revoke ci-deploy
 | `deployer` | apply, deploy, stop and roll back workloads, inject workload faults |
 | `read-only` | status, logs, metrics and diagnostics (the default role) |
 
+No token reads an app's secrets back. The app's spec
+(`/v1/apps/{app}/{namespace}/spec`), the specs in its deploy history
+(`relish history`, `/v1/deploys/history/{app}`) and the dashboard's env page
+all show `[redacted]` for every env value, plain or encrypted, and for each
+inline config file's content, whatever the role. A `PROVIDER[...]` reference
+stays, because it names where the secret lives, not the secret. Only the
+nodes themselves read history whole, for a rollback.
+
 `--apps` and `--namespaces` narrow a token to those apps and namespaces. In the
 image registry that means repositories named `<namespace>/<app>` inside the
 scope; a scoped token can't push or pull a bare name like `api` at all (see
@@ -120,6 +153,16 @@ five seconds, so point a script at one node until then.
 you asked and on the leader, and on the others within about five seconds. If
 the node you asked is more than two seconds behind the leader, the message says
 so, and that node may accept the token until it catches up.
+
+A stream that is already open ends too. A followed log (`relish logs -f`), the
+event stream (`/v1/events?follow=true`), their WebSocket versions, the
+dashboard's live panes and the progress of `relish apply`, `relish rollback` or
+`relish scale` re-check the token that opened them every 15 seconds. Once it's revoked or
+expired, the stream ends with a warning, `the token that opened this stream was
+revoked or has expired`, and a WebSocket closes with code 1008 (policy). A
+deploy whose progress stream ended this way carries on; follow it with
+`relish status`. A token rotated with a grace period keeps its streams open
+until the grace ends.
 
 If the leader doesn't answer within 20 seconds you get a `504`, and the write
 may have happened anyway. Repeating a `revoke` is safe, and a lost join token
@@ -232,11 +275,13 @@ namespaces = ["shop"]   # omit for every namespace
 A permission can only take away: the token still needs the role and scope for
 anything it does. A token with no block is governed by its role and scope
 alone, so permissions are opt-in per token. Once a token has a block, it may
-do only what the block lists:
+do only what the block lists, on every node. A node with no Raft seat gets the
+blocks from the council leader along with the tokens, so a new or changed
+block reaches it within one security refresh (five seconds):
 
 | Action | What it covers |
 |--------|----------------|
-| `deploy` | apply, delete and roll back the listed apps, cancel their deploys, create, restore and delete their volume snapshots, and `relish build` images that push to them |
+| `deploy` | apply, delete and roll back the listed apps, cancel their deploys, create, restore and delete their volume snapshots, and push images to their repositories, with `relish build` or any registry client (see `images-and-volumes`) |
 | `scale` | stop the listed apps |
 | `exec` | `relish exec` into the listed apps |
 | `host-exec` | jobs and process workloads that run host commands, apps with a host-path `source` on a volume or `config_file` (each node also needs an allowlist entry, and mounts the resolved path it checked; see `images-and-volumes`), and apps with `[runtime]` knobs (each node also lists each knob; see "Runtime knobs" below) |
@@ -333,6 +378,17 @@ a node's poll for its placements and its report that a rollout failed (see
 which is less than an anonymous caller can already do in that window. The
 moment the cluster has a master key or a first token, both need the service
 token again.
+
+That same cluster refuses its first token. Once a token exists the API
+answers every call without a credential with 401, so the nodes, which have
+no service token, would be shut out. `relish token create` answers 409:
+
+```text
+error: API error (status 409): refusing to create the first API token: this plaintext cluster has no master key, so its nodes have no service token, and once a token exists the API answers their calls (placement polls, rollout reports) with 401. Set [security] master_key_path to the same key on every node, restart them, then create the token
+```
+
+Give every node the same master key first, as the message says, then make
+the token.
 
 ## Agent tokens and proposals
 
@@ -543,7 +599,7 @@ An expression sees three things and nothing else:
 |------|---------------|
 | `app` | The app's spec as you wrote it, every `[app.*]` field, plus `app.name` and `app.namespace` (`default` when the app names none). A field you didn't set is absent: test it with `has(app.memory)` |
 | `job` | The same for a job, every `[job.*]` field plus `job.name` and `job.namespace`, in a policy that applies to jobs |
-| `workload` | The app or job, with only the fields both have: `name`, `namespace`, `image`, `command`, `exec`, `script`, `memory`, `cpu`, `env`, `firewall` and `egress` |
+| `workload` | The app or job, with only the fields both have: `name`, `namespace`, `image`, `command`, `exec`, `script`, `memory`, `cpu`, `pids`, `env`, `firewall` and `egress` |
 | `caller` | `caller.name`, the token's name, and `caller.role`: `admin`, `deployer`, `read-only`, or `system` for a GitOps sync |
 | `source` | `apply` or `gitops` |
 
@@ -577,6 +633,7 @@ The cluster checks a policy when you apply it, and refuses one that:
 - has an empty `deny` or `match`, or one over 1024 bytes, or a `message` over
   512 bytes;
 - isn't valid CEL;
+- nests brackets and `? :` conditionals more than 32 deep;
 - nests `all`, `exists`, `exists_one`, `map` or `filter` more than two deep
   (`app.args.all(a, app.args.exists_one(b, a == b))` is as deep as it goes),
   because each level multiplies what the policy costs to run;
@@ -668,9 +725,15 @@ token's role, from `apply`, since only that token writes it (see
 `writing-a-controller`). An app GitOps owns is judged as a GitOps sync, and
 everything else as the cluster's own caller `audit`, role `system`, from
 `apply`; so is a controller-owned app whose token is gone. Jobs are judged from
-the definitions the cluster keeps, which are scheduled jobs and deployment
-hooks; a one-off job's definition goes once its runs are pruned. `relish wtf` shows the same
-denials and audit findings as warnings.
+the definitions the cluster keeps, with their schedules put back: scheduled
+jobs, deployment hooks, and one-off jobs while a run refers to them. Once a
+one-off job's last run is pruned its definition goes, and so does the job
+from the audit: it won't run again, and the next submission is judged when
+it arrives. A job is judged by the image it declared, as an app is: the
+cluster keeps that beside the digest it bound the tag to. So `report:latest`
+is judged as `report:latest` though it runs a digest, and a job pinned by tag
+and digest (`report:v1@sha256:…`) is judged by both, the way you wrote it.
+`relish wtf` shows the same denials and audit findings as warnings.
 
 Any token can run it, but a token limited to some apps or namespaces sees
 only those: the counts and findings leave out everything else, so a
@@ -731,6 +794,49 @@ repository with the declared spec, so a filled-in field never looks like a
 change and a sync doesn't re-apply the app. A new or changed default
 reaches an app the next time the app itself is applied.
 
+## What a container can reach
+
+On a rootful runc node every container (an app, its init containers and
+sidecars, a fresh job container and a shared-runc executor) gets these,
+with no configuration:
+
+- **Its own user namespace.** Container ids 0 to 65,535 map onto host ids
+  from 2,000,000,000, so root in the container is an unprivileged user on
+  the node (see `images-and-volumes`). Every container on a node shares
+  that range, so its files, set-uid binaries included, are what a local
+  user must not reach: the unpacked image store, the bundle directory and
+  the volumes directory are `0710`, root's with group 2,000,000,000, so
+  only root and container root pass through, and sized volumes are mounted
+  `nosuid,nodev`. That only matters on a node with unprivileged local
+  accounts; the appliance has none.
+- **Docker's default capability set**, which acts only on what the
+  container's own namespaces own. The next section has the details.
+- **Docker's default seccomp filter.** About 370 system calls are allowed
+  and the rest fail with "operation not permitted": `keyctl`, `bpf`,
+  `userfaultfd`, `kexec_load`, module loading and, without
+  `CAP_SYS_ADMIN`, `mount`, `unshare` and `setns`. It's Moby's
+  `seccomp/v0.3.0` profile, unchanged, so an image that runs under Docker
+  runs here. A capability added with a runtime knob brings the calls it
+  guards, as `docker run --cap-add` does.
+- **No new privileges.** A set-uid binary or file capability can't raise
+  a process's privileges. An image that starts as root and drops to a
+  service user (Redis, nginx) doesn't notice; one that starts as
+  a non-root user and runs `sudo` or `su` fails, and needs to start as
+  root instead.
+- **Masked and read-only `/proc` and `/sys`.** `/proc/kcore`,
+  `/proc/keys`, `/proc/timer_list`, `/sys/firmware`,
+  `/sys/kernel/security`, `/sys/fs/bpf` and the rest of Docker's list read
+  as empty, and `/proc/sys`, `/proc/sysrq-trigger`, `/proc/bus`,
+  `/proc/fs` and `/proc/irq` are read-only.
+- **Its own cgroup.** `/sys/fs/cgroup` shows the container's own cgroup
+  as its root, never the node's tree or another app's statistics. A
+  shared-runc executor's `/sys/fs/cgroup` is empty.
+- **A process limit** (`pids.max`) of 4,096 processes and threads unless
+  the app sets `pids` (see `reference`).
+
+A host workload (`exec` or `script`) gets none of this. It runs on the
+node as an ordinary process, which is why it needs the node's allowlist.
+
 ## Runtime knobs
 
 Some apps need a little more from the kernel than a container gets by
@@ -781,6 +887,33 @@ runtime.devices /dev/fuse refused by the node gate: this node's [runtime] allowe
 The refusal names every knob the node doesn't allow, each with its key, so
 you can fix them all in one go.
 
+The node asks again each time an instance restarts, because a restart builds
+the container from what was approved at deploy. So if you take a knob out of
+`node.toml` and restart Bun, a container that's still running keeps the knob
+until it next exits. Then its restart is refused, the instance is `Failed`,
+and `relish apps` and `relish wtf` show the refusal. The node doesn't retry
+it, so redeploy once the app and the node agree. A volume or config-file
+`source` that `[storage] allowed_host_paths` no longer covers is refused the
+same way, and the reason says the restart was refused because the path
+isn't allowed on this node any more. Each restart asks about the paths that instance mounts, so during a
+rollout an old instance is judged by the old version's paths. A sidecar that
+crashes on its own mounts its app's paths and is asked too. If it's refused,
+the sidecar isn't started again, and `relish apps` lists it as `refused`
+with the reason, which the events and `relish wtf` show too. The app keeps
+running, with its mount, until it next restarts, and that restart is
+refused the same way.
+
+The check resolves symlinks, which can hang on an NFS or autofs source that
+isn't answering. It waits at most `[runtime] stop_confirmation_timeout_secs`
+(10 seconds by default). Running out of time isn't a refusal: the restart
+counts as a failed attempt and is tried again after its backoff. While an
+earlier check of a path is still stuck, a retry doesn't start another; it
+fails the same way until the path answers.
+
+An instance adopted after an in-place upgrade from 0.3.2 has no record of
+the host paths it mounts, so its restarts aren't checked until it's next
+deployed.
+
 Only rootful runc applies knobs. A node on the process runtime, Apple
 Container or rootless runc advertises none, whatever its `[runtime]` says,
 and refuses an app that has them rather than running it without them. An
@@ -798,7 +931,9 @@ What each kind accepts:
   `CAP_SYS_PTRACE` and `CAP_SYS_BOOT`) are allowed only when listed by name.
   Bun warns at startup for each one it finds. A container's root is still
   an unprivileged user on the host (see `images-and-volumes`), so these act
-  on the container's own namespaces. As in Docker and Kubernetes, a
+  on the container's own namespaces. An added capability also lets through
+  the system calls the seccomp filter keeps for it: `CAP_SYS_ADMIN` brings
+  `mount` and `unshare`, `CAP_SYS_PTRACE` brings `process_vm_readv`. As in Docker and Kubernetes, a
   capability reaches a process that runs as root in the container; a
   non-root user needs file capabilities on its binary.
 
@@ -902,7 +1037,7 @@ What's recorded:
 |------|---------|
 | Workloads | `app.applied`, `app.stopped`, `app.deleted`, `app.exec`, `deploy.rolled_back`, `deploy.cancelled`, `snapshot.created`, `snapshot.restored`, `snapshot.deleted` |
 | Jobs and builds | `job.submitted`, `job.replayed`, `job.schedule_disabled`, `batch.submitted`, `array.submitted`, `batch.cancelled`, `build.submitted` |
-| The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
+| The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
 | Policies | `policy.denied`, `policy.deleted`; an apply that writes a policy is `app.applied` with the policy names under `policies` |
 | Trust | `token.created`, `token.revoked`, `token.rotated`, `token.expired_swept`, `join_token.created`, `join_token.revoked`, `secret.rotated`, `secret.rotation_finalised`, `secret.namespace_key_created`, `ca.rotation_prepared`, `ca.rotation_begun`, `ca.rotation_finalised`, `identity.signed` |
 | Chaos | `fault.injected`, `fault.cleared`, `fault.cleared-by-service`, `fault.cleared-all-workload`, `fault.expired` |
@@ -1015,8 +1150,17 @@ cluster running:
 ```sh
 relish secret pubkey                  # ask the cluster
 relish secret pubkey cluster          # offline, from `relish init` output
-relish secret encrypt --pubkey "$(relish secret pubkey)" 'the plaintext'
+relish secret encrypt --pubkey "$(relish secret pubkey)" --value-file db-password.txt
+printf %s "$DB_PASSWORD" | relish secret encrypt --pubkey "$(relish secret pubkey)"
 ```
+
+`secret encrypt` reads the value from `--value-file`, or from standard input
+when you give it neither a file nor a value. At a terminal it asks for the
+value without echoing it. One trailing newline is dropped, so a file written
+by an editor or `echo` works. A value can also go on the command line
+(`relish secret encrypt --pubkey KEY VALUE`), but other users on the
+machine can see it in the process list while the command runs, and your shell
+history keeps it, so keep that form for values that aren't secret.
 
 `examples/phase-1/container-secrets.toml` is a job that reads an encrypted
 value and prints its length, never the value; its header has the commands.
@@ -1075,7 +1219,7 @@ starting:
 
 ```sh
 relish secret pubkey --namespace team-a
-relish secret encrypt --pubkey "$(relish secret pubkey --namespace team-a)" 'the plaintext'
+relish secret encrypt --pubkey "$(relish secret pubkey --namespace team-a)" --value-file db-password.txt
 ```
 
 The re-seal covers apps only. Encrypt a job's values in an opted-in
@@ -1206,6 +1350,11 @@ environment, the same way a decrypted `ENC[AGE:...]` value does, and every
 restart asks the provider again, so a secret you rotate at the source reaches
 the next restart without a redeploy.
 
+A Bun restart or self-upgrade isn't an instance restart. Bun adopts an app
+that uses a provider, and its sidecars, like any other running workload: they
+keep running with the values they started with, and the provider isn't asked.
+(Up to 0.3.2, Bun killed and restarted them instead, #2334.)
+
 ## The root CA backup
 
 The root CA is offline. Its private key exists in one place: a backup that
@@ -1326,11 +1475,12 @@ Rotating the root itself isn't supported yet.
 
 ## Workload identity
 
-Every container gets a SPIFFE identity, `spiffe://CLUSTER/ns/NAMESPACE/app/NAME`
-(or `/job/NAME`), and its credentials appear read-only in
+Every app instance on a cluster gets a SPIFFE identity,
+`spiffe://CLUSTER/ns/NAMESPACE/app/NAME`, and its credentials appear read-only in
 `/run/reliaburger/identity/`: `cert.pem`, `key.pem`, `ca.pem`, `bundle.pem`,
 `token`, an OIDC JWT, and `api-token`, a second JWT for the Reliaburger API
-alone. Use the certificate for mTLS between your services.
+alone. Use the certificate for mTLS between your services. Job tasks don't
+get an identity yet, and a standalone node issues none.
 `ca.pem` is a bundle: every Workload CA the cluster trusts, then the root.
 Usually that's one of each, but while a Workload CA rotation is in progress it
 holds the old CA and the new one, so verify peers against the whole file, not

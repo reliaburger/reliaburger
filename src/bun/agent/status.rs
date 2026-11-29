@@ -85,6 +85,61 @@ pub struct InstanceStatus {
     /// that doesn't report it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub data_on_node: bool,
+    /// The sidecars running beside this instance, in the order the app
+    /// declares them (#1315). Empty for an app with none, and in an answer
+    /// from a node that doesn't report them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidecars: Vec<SidecarStatus>,
+}
+
+/// One sidecar beside an instance, as `relish apps` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarStatus {
+    /// Its name in the app's `[[sidecar]]`.
+    pub name: String,
+    /// Its runtime identity, `{instance}__sidecar-{name}`.
+    pub id: String,
+    /// Where it is in its life.
+    pub state: SidecarState,
+    /// How many times it has restarted on its own since it last started
+    /// with its instance.
+    pub restart_count: u32,
+    /// Why the node refused to start it again, when it did (#2335): a host
+    /// path it shares with its app isn't allowed on this node any more. It
+    /// stays `stopped` beside its running app until the app next restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// Where a sidecar is in its life, as the node's agent last saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarState {
+    /// Started with its instance, which is still being prepared or started
+    /// (#2336): sidecars start before their app.
+    Starting,
+    /// Running beside its instance.
+    Running,
+    /// It exited and is waiting out its backoff before it starts again.
+    Backoff,
+    /// It's being started again.
+    Restarting,
+    /// It isn't running: its instance isn't, or the node refused to start
+    /// it again ([`SidecarStatus::refused`] says why).
+    Stopped,
+}
+
+impl std::fmt::Display for SidecarState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `pad`, not `write_str`, so a table's `{:<10}` widths apply.
+        f.pad(match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Backoff => "backoff",
+            Self::Restarting => "restarting",
+            Self::Stopped => "stopped",
+        })
+    }
 }
 
 /// A workload status with the node that supplied it.
@@ -241,6 +296,10 @@ pub struct CouncilStatus {
     /// with a size (`DesiredState::council_size`).
     #[serde(default)]
     pub council_size: Option<crate::council::CouncilSize>,
+    /// How many permanent identity tombstones the replicated CRL holds,
+    /// against their limit (#2375).
+    #[serde(default)]
+    pub retired_identities: Option<crate::cluster::retirement::RetiredIdentities>,
 }
 
 /// Work out a node's council role from its Raft metrics and recovery fence.
@@ -275,7 +334,15 @@ pub async fn council_status(
     council: &crate::council::node::CouncilNode,
     metrics: &openraft::RaftMetrics<u64, crate::council::types::CouncilNodeInfo>,
 ) -> CouncilStatus {
-    let desired = council.desired_state().await;
+    let (app_count, council_size, retired) = council
+        .read_desired(|desired| {
+            (
+                desired.apps.len(),
+                desired.council_size,
+                desired.security_state.crl.retired_nodes.len(),
+            )
+        })
+        .await;
     let membership = metrics.membership_config.membership();
     let leader_name = metrics
         .current_leader
@@ -300,7 +367,7 @@ pub async fn council_status(
         leader: leader_name,
         term: metrics.current_term,
         last_applied_log: metrics.last_applied.map(|l| l.index),
-        app_count: desired.apps.len(),
+        app_count,
         role: council_role(metrics, fence),
         recovery_epoch: fence.and_then(|fence| fence.claimed_epoch()),
         fenced_by: fence.and_then(|fence| fence.fenced_by()),
@@ -310,7 +377,8 @@ pub async fn council_status(
         split_with: fence.and_then(|fence| fence.split_with()),
         fence_persist_error,
         last_log_index: metrics.last_log_index,
-        council_size: desired.council_size,
+        council_size,
+        retired_identities: Some(crate::cluster::retirement::RetiredIdentities::of(retired)),
     }
 }
 
@@ -697,6 +765,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             .deployed_specs
                             .get(&(instance.app_name.clone(), instance.namespace.clone()))
                             .is_some_and(crate::cluster::orchestrate::stays_through_os_rollout),
+                        sidecars: self.sidecars.statuses(
+                            &instance.id,
+                            super::sidecars::SidecarPhase::of(instance.state),
+                        ),
                     },
                     evidence,
                 }
