@@ -262,8 +262,8 @@ async fn old_catalogue_without_manifest_holders_is_healed_not_collected() {
     let old_format = {
         let catalog = node1.state.catalog.read().await;
         let mut value = serde_json::to_value(&*catalog).unwrap();
-        let locations = value["layer_locations"].as_array_mut().unwrap();
-        locations.retain(|entry| entry[0] != manifest_digest.as_str());
+        let locations = value["layer_locations"].as_object_mut().unwrap();
+        locations.remove(manifest_digest.as_str());
         value
     };
     let fixture_path = node1.dir.path().join("old-catalog.json");

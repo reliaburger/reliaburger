@@ -432,35 +432,63 @@ pub fn write_blob(&self, data: &[u8], expected_digest: &Digest) -> Result<(), Pi
 
 Validate the digest *before* writing. The data hits disk only after verification passes. If we wrote first and checked after, a crash between write and check would leave a corrupt blob. Failure-first validation is a pattern worth internalising.
 
-### Upsert with Vec, not HashMap
+### From a Vec of pairs to a BTreeMap
 
-The `ManifestCatalog` stores manifests as `Vec<(String, ImageManifest)>` instead of `HashMap`. Why? Raft state must serialise deterministically. `HashMap` iterates in an undefined order — serialise it twice and you might get different bytes, which breaks Raft's log comparison. `Vec` preserves insertion order and serialises identically every time.
+The first `ManifestCatalog` stored its tables as `Vec<(String, ImageManifest)>`, `Vec<(String, String)>` and so on, not as `HashMap`s. Why? Raft state must serialise deterministically. `HashMap` iterates in an undefined order: serialise it twice and you might get different bytes, which breaks Raft's log comparison. A `Vec` keeps insertion order and serialises the same every time. Every lookup was a linear scan, and at the dozens of images a small cluster holds, that's fine.
 
-The trade-off is O(n) lookups instead of O(1). With thousands of images, you'd want a `BTreeMap` (deterministic order). With dozens — which is the realistic case for a single cluster's registry — a linear scan is faster because it avoids the overhead of tree rebalancing and hashing.
+"Dozens of images" is an assumption, and a CI pipeline that tags every build `app:<git sha>` breaks it: tagged images never expired, so the catalogue only grew (#2427). Two costs grew with it and didn't need to. GC asked `layer_holders` about every local blob, and each answer was a linear scan of `layer_locations`, so a sweep cost blobs times entries. And each push cloned the catalogue twice and wrote it to disk pretty-printed. 0.3.4 took the fixes that didn't change the stored format: one holder lookup per sweep, one clone per push, compact JSON.
+
+0.4.0 changes the format anyway, so the tables themselves changed (#2539):
 
 ```rust
-pub fn apply_manifest_commit(&mut self, commit: &ManifestCommit) {
-    let digest_str = commit.manifest.digest.0.clone();
-    let tag_key = format!("{}:{}", commit.manifest.repository, commit.tag);
+pub struct ManifestCatalog {
+    pub repository_owners: BTreeMap<String, String>,
+    /// Per-repository manifest rows, keyed `repository@digest`.
+    pub manifests: BTreeMap<String, ImageManifest>,
+    /// Keyed `repository:tag`, valued by digest.
+    pub tags: BTreeMap<String, String>,
+    /// Keyed by blob digest.
+    pub layer_locations: BTreeMap<String, BTreeSet<u64>>,
+    pub untagged_at: BTreeMap<String, u64>,
+}
+```
 
-    // Remove old tag pointing to a different digest
-    self.tags.retain(|(k, _)| k != &tag_key);
-    self.tags.push((tag_key, digest_str.clone()));
+A `BTreeMap` is a sorted map: a B-tree, the structure databases use for indexes. Lookups cost O(log n), and iteration always walks the keys in order, so two replicas that applied the same entries serialise the same bytes whatever order the pushes arrived in. That's the guarantee the `Vec` gave us, without the scans. If you know Go, it's the map you wish `map` was when you range over it. Python's `dict` keeps insertion order, which is the `Vec`'s guarantee, not this one: two dicts with the same keys inserted in a different order iterate differently. `a_catalogue_serialises_the_same_whatever_the_push_order` commits three pushes in three orders and compares the JSON.
 
-    // Upsert: add tag to existing manifest, or insert new
-    if let Some((_, existing)) = self.manifests.iter_mut().find(|(d, _)| d == &digest_str) {
-        existing.tags.insert(commit.tag.clone());
-    } else {
-        let mut manifest = commit.manifest.clone();
-        manifest.tags.insert(commit.tag.clone());
-        self.manifests.push((digest_str, manifest));
+Sorted keys buy a second thing: prefix scans. A manifest's key is `repository@digest`, and `@` can't appear in a repository name, so every row of `web` sits between `web@` and the first key that doesn't start with it. `range` finds the start in O(log n), and `take_while` stops at the end:
+
+```rust
+fn with_prefix<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    prefix: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a V)> + 'a {
+    map.range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .take_while(move |(key, _)| key.starts_with(prefix))
+}
+```
+
+Two bits of syntax there. `'a` is a lifetime: it says the iterator borrows from the map and the prefix, so it can't outlive either, and the compiler checks every caller against that. `range::<str, _>` is a "turbofish", explicit type arguments on a call. The map's keys are `String`, but we search with a `&str`: `String` implements `Borrow<str>`, so a `BTreeMap<String, V>` can be searched with a borrowed `str` without allocating a `String` for it. We have to name `str` because the compiler can't work out which borrowed form we mean.
+
+Applying a push now reads like what it does:
+
+```rust
+let previous = self
+    .tags
+    .insert(tag_key(repository, &commit.tag), digest_str.clone());
+if let Some(previous) = previous {
+    let key = manifest_key(repository, &previous);
+    if let Some(manifest) = self.manifests.get_mut(&key)
+        && manifest.tags.remove(&commit.tag)
+        && !has_real_tag(manifest)
+    {
+        self.untagged_at.entry(key).or_insert(committed_at);
     }
 }
 ```
 
-The `retain` + `push` pattern for updating the tag list is idiomatic Rust for "replace if exists, insert if not" on a `Vec`. It's not the most efficient approach, but it's clear and correct. At registry scale (hundreds of tags, not millions), clarity wins.
+`insert` returns the value it replaced, so moving a tag tells us which manifest lost it, with no scan of the repository's manifests. `if let ... && ...` is a let chain (Rust 2024): the pattern must match *and* the conditions hold, and the bindings from the pattern are in scope for the conditions after it. The old manifest only loses the tag. A pull may already have verified and pinned its digest, so it stays in the catalogue until expiry.
 
-"Hundreds of tags" is an assumption, and a CI pipeline that tags every build `app:<git sha>` breaks it: tagged images never expire, so the catalogue only grows (#2427). Two costs grew with it and didn't need to. GC asked `layer_holders` about every local blob, and each answer was a linear scan of `layer_locations`, so a sweep cost blobs times entries. It now builds a lookup once with `holder_index`, a `HashMap<&str, &BTreeSet<u64>>` whose keys and values borrow from the catalogue instead of copying it. In Go terms it's a map of pointers into a slice that the compiler promises won't change while the map exists. And each push cloned the catalogue twice and wrote it to disk pretty-printed. It now keeps one clone for rollback, changes the guarded catalogue in place, and writes compact JSON. Re-typing the tables themselves as `BTreeMap`s, which keep the deterministic order Raft needs, changes the stored format, so it waits for a release that changes the format anyway. So does tag retention, which would let old build tags expire.
+The catalogue is part of every Raft snapshot and of `catalog.json`, so this is a durable-state change, and Bun refuses state from the release before. Before 1.0 we don't migrate: start a fresh cluster. The alternative was to keep the vectors on disk and convert with `#[serde(with = ...)]` adapters on the way in and out. That's code to maintain for a format nobody would need once 1.0 sets one.
 
 That joined key, `repository:tag`, only works while it splits one way. For a long time the registry took the repository as whatever came before `/manifests/` in the URL and the tag as whatever came after, so a hand-made push of tag `x:y` to `team/app` and of tag `y` to `team/app:x` produced the same key, and the second quietly replaced the first (#2413). Stock clients never send such names, because the OCI distribution spec has a grammar for them: lowercase path components joined by single `.`, `_`, `__` or runs of `-`, and tags of letters, digits, `_`, `.` and `-` that can't start with `.` or `-`. `dispatch_v2` now checks both before anything else reads the name, answering 400 `NAME_INVALID` or `TAG_INVALID`. `apply_manifest_commit` checks again and drops a commit that fails, the same way on every replica, so a name that reaches Raft by some other path can't collide either. Two kinds of name the cluster makes for itself pass by rule rather than by grammar: the `_buildcontext` scratch repository, and pull-through cache copies under `cache/`, whose upstream host may carry a port.
 
@@ -1750,10 +1778,8 @@ The fix is a definition. An image's **effective holders** are the recorded holde
 
 ```rust
 pub fn effective_holders(&self, digest: &str, live: &BTreeSet<u64>) -> BTreeSet<u64> {
-    self.layer_locations
-        .iter()
-        .find(|(d, _)| d == digest)
-        .map(|(_, holders)| holders.intersection(live).copied().collect())
+    self.holders(digest)
+        .map(|holders| holders.intersection(live).copied().collect())
         .unwrap_or_default()
 }
 ```
