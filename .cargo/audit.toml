@@ -65,7 +65,7 @@
 # Only x25519-dalek 2 (through age 0.11.5) locks it, and the advisory says
 # x25519's x-only multiplication is unaffected. No age release takes
 # x25519-dalek 3 (curve25519-dalek 5), so there's nothing to upgrade to yet:
-# #TBD removes it by upgrading.
+# #2568 removes it by upgrading.
 # Next review: 10 December 2026.
 [advisories]
 ignore = [

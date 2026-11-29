@@ -18,7 +18,7 @@ enforces.
 
 | Advisory and locked package | Where it comes from | Verdict |
 | --- | --- | --- |
-| [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620), [curve25519-dalek 4.1.3](https://crates.io/crates/curve25519-dalek/4.1.3) | Only [x25519-dalek 2.0.1](https://crates.io/crates/x25519-dalek/2.0.1), which [age 0.11.5](https://crates.io/crates/age/0.11.5) requires (`x25519-dalek ^2`) for its X25519 recipients. `cargo tree -i curve25519-dalek -e normal,build` shows that one path. No ed25519-dalek is locked. | Not affected: the AVX-512 backend isn't compiled. Kept until 10 December 2026 (#TBD). |
+| [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620), [curve25519-dalek 4.1.3](https://crates.io/crates/curve25519-dalek/4.1.3) | Only [x25519-dalek 2.0.1](https://crates.io/crates/x25519-dalek/2.0.1), which [age 0.11.5](https://crates.io/crates/age/0.11.5) requires (`x25519-dalek ^2`) for its X25519 recipients. `cargo tree -i curve25519-dalek -e normal,build` shows that one path. No ed25519-dalek is locked. | Not affected: the AVX-512 backend isn't compiled. Kept until 10 December 2026 (#2568). |
 
 ### The vulnerable backend isn't in our build
 
@@ -100,7 +100,7 @@ before 5.1.0 is locked.
 
 ## What happens next
 
-#TBD removes the exception by upgrading, when age takes x25519-dalek 3.
+#2568 removes the exception by upgrading, when age takes x25519-dalek 3.
 Each review checks for that release.
 
 `make audit` passes with the six exceptions against RustSec database commit
