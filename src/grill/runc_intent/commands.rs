@@ -558,6 +558,15 @@ impl IntentCommands {
         Ok(self)
     }
 
+    /// Persist the image's stop signal beside the intent (#1309).
+    pub async fn record_image_stop_signal(
+        mut self,
+        signal: crate::grill::stop::StopSignal,
+    ) -> io::Result<Self> {
+        self.claim = self.claim.record_image_stop_signal(signal).await?;
+        Ok(self)
+    }
+
     /// Persist the original publisher's release before address retirement.
     pub async fn release_network(mut self, reference: super::NetworkReference) -> io::Result<Self> {
         self.claim = self.claim.release_network(reference).await?;

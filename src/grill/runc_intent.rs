@@ -127,9 +127,20 @@ pub struct RuntimeIntent {
     pub roles: RuntimeRoles,
     /// Discovery ownership survives runtime exit independently of its launcher.
     pub network_reference: Option<NetworkReferenceState>,
+    /// The signal the image's `STOPSIGNAL` asks for (#1309), recorded once
+    /// the image is pulled, when the app names no signal of its own. The
+    /// original spec can't carry it: it's published before the pull.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_stop_signal: Option<super::stop::StopSignal>,
 }
 
 impl RuntimeIntent {
+    /// The signal a graceful stop sends this generation: the app's own,
+    /// else its image's, else SIGTERM.
+    pub fn stop_signal(&self) -> super::stop::StopSignal {
+        super::stop::StopPolicy::signal_with_image(self.spec.stop.as_ref(), self.image_stop_signal)
+    }
+
     /// Prove that this execution belongs to an earlier Linux kernel.
     pub async fn from_previous_boot(&self) -> io::Result<bool> {
         let original = self.boot_id.clone();
@@ -417,6 +428,7 @@ impl IntentClaim {
                 configuration: self.journal.configuration.clone(),
                 phase: IntentPhase::Owned,
                 network_reference: None,
+                image_stop_signal: None,
                 roles: RuntimeRoles {
                     launcher: None,
                     rootless_network: None,
@@ -487,6 +499,41 @@ impl IntentClaim {
                 None => {}
             }
             record.network_reference = Some(NetworkReferenceState::Held(reference));
+            persist(
+                &self
+                    .journal
+                    .directory
+                    .join("records")
+                    .join(&self.instance.0),
+                record,
+            )?;
+            Ok(self)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// Record the stop signal the image asks for (#1309), once it's pulled,
+    /// so every later stop sends it, after a Bun restart too. Only a live
+    /// generation can take one; recording the same signal twice is a no-op.
+    pub async fn record_image_stop_signal(
+        mut self,
+        signal: super::stop::StopSignal,
+    ) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let record = self
+                .record
+                .as_mut()
+                .ok_or_else(|| io::Error::other("no runtime intent"))?;
+            if record.phase != IntentPhase::Owned {
+                return Err(io::Error::other(
+                    "a retired runtime intent takes no stop signal",
+                ));
+            }
+            if record.image_stop_signal == Some(signal) {
+                return Ok(self);
+            }
+            record.image_stop_signal = Some(signal);
             persist(
                 &self
                     .journal

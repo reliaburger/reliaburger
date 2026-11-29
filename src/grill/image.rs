@@ -281,8 +281,8 @@ pub struct LocalMetadataBlob {
 pub struct PulledImage {
     /// The shared, read-only rootfs generation.
     pub rootfs: PathBuf,
-    /// The image's `Entrypoint`, `Cmd`, `Env`, `WorkingDir` and `User`,
-    /// parsed from the digest-verified config blob.
+    /// The image's `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User` and
+    /// `StopSignal`, parsed from the digest-verified config blob.
     pub config: super::image_config::ImageConfig,
 }
 

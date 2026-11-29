@@ -991,6 +991,16 @@ A stop then runs four steps, each with its own limit:
 3. `stop_grace`, while Bun waits for the instance to exit.
 4. SIGKILL, if it's still running.
 
+An image can ask for its own signal too, with `STOPSIGNAL` in its
+Dockerfile; the official nginx image asks for SIGQUIT. When the app sets no
+`stop_signal`, a container gets its image's, as under Docker and Kubernetes,
+and SIGTERM only when the image doesn't say. The image's signal may be a name
+or a Linux number (`3` is SIGQUIT). One Reliaburger can't send, such as
+systemd's `SIGRTMIN+3`, doesn't stop the app from starting: Bun logs it and
+the stop sends SIGTERM, so set `stop_signal` if that's wrong for your app.
+Host (`exec` or `script`) workloads have no image, so theirs is always
+`stop_signal` or SIGTERM.
+
 The grace counts from when Bun first asks for the signal. On the process
 runtime, a process owner stalled by a long disk flush can miss its 2 s
 request timeout; Bun then asks again until the grace runs out. The owner may
@@ -1009,10 +1019,12 @@ can't move it off its node first, so make sure it can stop cleanly in well
 under 20 s.
 
 The longest a stop can now take is `pre_stop_timeout` plus `stop_grace` plus
-a few seconds for the runtime. That can outlast the placement loop's deadline
-for one retirement, which is sized for the default grace. The loop then logs
-that the retirement ran over and asks again on its next pass, and that
-request joins the stop already running, so a long grace is still honoured.
+a few seconds for the runtime, and then each sidecar's own stop. When the
+leader moves a replica off a node, the placement loop waits that long for the
+retirement: its deadline grows by the whole `pre_stop_timeout`, by however
+much `stop_grace` exceeds the node's 10 s, and by a stop for each sidecar.
+Two limits still cap the hooks: Bun's own shutdown, which shares 20 s across
+the node as above, and an hour for any one step.
 
 `relish lint` and `apply` refuse a signal outside that list (`SIGKILL`
 included, since that's what the grace ends in, and numbers, which differ

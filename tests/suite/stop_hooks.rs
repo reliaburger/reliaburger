@@ -109,7 +109,7 @@ async fn an_owned_workload_gets_its_own_signal_after_its_pre_stop() {
     let id = InstanceId("default__owned-hooks-0".into());
     let bound = PRE_STOP_BOUND;
     let policy = StopPolicy {
-        signal: StopSignal::Int,
+        signal: Some(StopSignal::Int),
         grace: Some(Duration::from_secs(10)),
         pre_stop: Some(PreStop {
             command: vec![
@@ -164,7 +164,7 @@ async fn an_owned_workload_that_ignores_its_signal_is_killed_after_its_grace() {
     let id = InstanceId("default__owned-stubborn-0".into());
     let grace = Duration::from_secs(1);
     let policy = StopPolicy {
-        signal: StopSignal::Usr1,
+        signal: Some(StopSignal::Usr1),
         grace: Some(grace),
         pre_stop: None,
     };
