@@ -525,6 +525,12 @@ pub enum RaftRequest {
     /// it is still untagged since the same moment and that no app or job
     /// pins it, and answers `Refused` otherwise.
     ExpireManifest(crate::pickle::types::ExpireManifest),
+    /// Untag one tag that `[images] keep_tags` retention found beyond its
+    /// repository's newest N (#2539). The leader proposes it; apply
+    /// rechecks that the tag wasn't pushed again, isn't now among the
+    /// newest N, and that no app, job or active upgrade pins it, and
+    /// answers `Refused` otherwise.
+    PruneTag(crate::pickle::types::PruneTag),
     /// A node aborted its rollout of an app's current spec (#692, D11-B).
     /// The leader stops handing that spec to nodes until a different one is
     /// applied. Refused when the fingerprint isn't the app's current spec:
@@ -1040,6 +1046,32 @@ impl DesiredState {
     /// rollback targets in each app's rollout record (#692), job definitions
     /// and task-array templates. Registry expiry never removes these.
     pub fn pinned_image_digests(&self) -> std::collections::HashSet<String> {
+        self.image_references()
+            .filter_map(|image| crate::pickle::types::image_pin_digest(image))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// What registry tag retention must leave alone (#2539): every tag an
+    /// app, rollback target, job or task array names, every digest they
+    /// pin, and the binaries of an active upgrade (paused included).
+    pub fn tag_pins(&self) -> crate::pickle::types::TagPins {
+        let mut pins = crate::pickle::types::TagPins::default();
+        for image in self.image_references() {
+            pins.pin_image(image);
+        }
+        if let Some(upgrade) = &self.active_upgrade {
+            for digest in upgrade.binary_digests() {
+                pins.pin_digest(&digest);
+            }
+        }
+        pins
+    }
+
+    /// Every image reference in desired state: app, init-container and
+    /// sidecar images, rollback targets, job definitions and task-array
+    /// templates.
+    fn image_references(&self) -> impl Iterator<Item = &str> {
         let rollback_targets = self
             .rollouts
             .values()
@@ -1058,11 +1090,7 @@ impl DesiredState {
             .task_arrays
             .iter()
             .filter_map(|(_, record)| record.template.image.as_deref());
-        apps.chain(jobs)
-            .chain(arrays)
-            .filter_map(|image| crate::pickle::types::image_pin_digest(image))
-            .map(str::to_string)
-            .collect()
+        apps.chain(jobs).chain(arrays)
     }
 
     /// Turn a restored state into the first state of a new recovery epoch
@@ -1361,6 +1389,13 @@ mod tests {
                     "0000000000000000000000000000000000000000000000000000000000000001",
                 ),
                 untagged_at_unix_ms: 1,
+            }),
+            RaftRequest::PruneTag(crate::pickle::types::PruneTag {
+                repository: "myapp".to_string(),
+                tag: "build-1".to_string(),
+                tagged_at_unix_ms: 1,
+                keep: std::num::NonZeroU32::MIN,
+                pruned_at_unix_ms: 2,
             }),
             RaftRequest::AttachSignature(AttachSignature {
                 manifest_digest: crate::pickle::types::Digest::from_sha256_hex(

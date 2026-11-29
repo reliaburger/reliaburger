@@ -258,6 +258,101 @@ pub struct ExpireManifest {
     pub untagged_at_unix_ms: u64,
 }
 
+/// Untag one tag that tag retention (`[images] keep_tags`) found beyond the
+/// newest N of its repository (#2539).
+///
+/// The leader plans it; the state machine rechecks at apply time, so a tag
+/// pushed again, pinned since, or back among the newest N survives. Like a
+/// [`DeleteTag`], it only untags: the image stays pullable by digest until
+/// [`ExpireManifest`] removes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneTag {
+    /// Repository holding the tag.
+    pub repository: String,
+    /// The tag to remove.
+    pub tag: String,
+    /// When the tag was pushed, as the leader saw it. Apply refuses if the
+    /// tag has been pushed again since.
+    pub tagged_at_unix_ms: u64,
+    /// How many of the repository's newest tags retention keeps. Apply
+    /// refuses if this tag is now among them.
+    pub keep: std::num::NonZeroU32,
+    /// When the leader planned it, in Unix milliseconds: the image's
+    /// untagging time if this was its last tag.
+    pub pruned_at_unix_ms: u64,
+}
+
+/// What tag retention must leave alone: the tags apps, jobs and rollback
+/// targets name, and the digests they, or an active upgrade, pin.
+#[derive(Debug, Clone, Default)]
+pub struct TagPins {
+    /// `repository:tag`, for every repository suffix of every image name, so
+    /// `node1:5050/team/web:v1` pins `team/web:v1` and `web:v1`.
+    tags: std::collections::HashSet<String>,
+    /// Digests no tag whose image references one may lose.
+    digests: std::collections::HashSet<String>,
+}
+
+impl TagPins {
+    /// Pin what an image reference names: its tag (`latest` when it names
+    /// none) and, for `name@sha256:…`, its digest.
+    ///
+    /// A registry host isn't told apart from a repository component, so
+    /// every suffix of the name is pinned. That keeps a tag or two more
+    /// than it must, never fewer.
+    pub fn pin_image(&mut self, image: &str) {
+        let (name, digest) = image.rsplit_once('@').unwrap_or((image, ""));
+        if is_digest_tag(digest) {
+            self.digests.insert(digest.to_string());
+        }
+        let last_slash = name.rfind('/').map_or(0, |index| index + 1);
+        let (path, tag) = match name[last_slash..].rsplit_once(':') {
+            Some((_, tag)) => (&name[..name.len() - tag.len() - 1], tag),
+            None => (name, "latest"),
+        };
+        let mut suffix = path;
+        loop {
+            self.tags.insert(tag_key(suffix, tag));
+            let Some((_, rest)) = suffix.split_once('/') else {
+                break;
+            };
+            suffix = rest;
+        }
+    }
+
+    /// Pin a blob digest: an image that references it keeps its tags.
+    pub fn pin_digest(&mut self, digest: &str) {
+        self.digests.insert(digest.to_string());
+    }
+
+    /// Whether some image reference names this tag.
+    pub fn pins_tag(&self, repository: &str, tag: &str) -> bool {
+        self.tags.contains(&tag_key(repository, tag))
+    }
+
+    /// Whether this tag must stay: it's named, or its image (or anything
+    /// the image references) is pinned by digest.
+    fn pins(&self, repository: &str, tag: &str, image: Option<&ImageManifest>) -> bool {
+        self.pins_tag(repository, tag)
+            || image.is_some_and(|image| {
+                image
+                    .referenced_digests()
+                    .into_iter()
+                    .any(|digest| self.digests.contains(digest.as_str()))
+            })
+    }
+}
+
+/// One tag: the image it names and when it was last pushed (#2539).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagRecord {
+    /// The manifest digest the tag points at.
+    pub digest: String,
+    /// When this tag was last pushed, in Unix milliseconds. Tag retention
+    /// keeps the newest by this, not by when the image itself arrived.
+    pub tagged_at_unix_ms: u64,
+}
+
 /// Longest repository name the OCI distribution spec allows.
 const MAX_REPOSITORY_NAME: usize = 255;
 /// Longest tag the OCI distribution spec allows.
@@ -449,8 +544,9 @@ pub struct ManifestCatalog {
     /// Per-repository manifest rows, keyed `repository@digest`. Identical
     /// content may have independent tags in several repositories.
     pub manifests: BTreeMap<String, ImageManifest>,
-    /// Tag→digest mappings. Key is `"repository:tag"`, value is digest string.
-    pub tags: BTreeMap<String, String>,
+    /// Tags, keyed `"repository:tag"`. A push by digest records the digest
+    /// as its tag.
+    pub tags: BTreeMap<String, TagRecord>,
     /// Layer→holders mappings. Key is digest string, value is set of node IDs.
     pub layer_locations: BTreeMap<String, BTreeSet<u64>>,
     /// When each untagged manifest lost its last real tag, in Unix
@@ -603,7 +699,7 @@ impl ManifestCatalog {
                 .map(|(key, manifest)| (key.clone(), manifest.clone()))
                 .collect(),
             tags: with_prefix(&self.tags, &tag_prefix)
-                .map(|(key, digest)| (key.clone(), digest.clone()))
+                .map(|(key, record)| (key.clone(), record.clone()))
                 .collect(),
             layer_locations: BTreeMap::new(),
             untagged_at: with_prefix(&self.untagged_at, &manifest_prefix)
@@ -653,8 +749,8 @@ impl ManifestCatalog {
 
     /// Look up a manifest by repository and tag.
     pub fn get_manifest_by_tag(&self, repository: &str, tag: &str) -> Option<&ImageManifest> {
-        let digest = self.tags.get(&tag_key(repository, tag))?;
-        self.get_repository_manifest(repository, digest)
+        let record = self.tags.get(&tag_key(repository, tag))?;
+        self.get_repository_manifest(repository, &record.digest)
     }
 
     /// Get all tags for a repository.
@@ -701,11 +797,13 @@ impl ManifestCatalog {
         // A pull may already have verified and pinned the old digest. Moving
         // its tag must not discard the metadata needed to finish that pull:
         // the old manifest only loses the tag.
-        let previous = self
-            .tags
-            .insert(tag_key(repository, &commit.tag), digest_str.clone());
+        let record = TagRecord {
+            digest: digest_str.clone(),
+            tagged_at_unix_ms: committed_at,
+        };
+        let previous = self.tags.insert(tag_key(repository, &commit.tag), record);
         if let Some(previous) = previous {
-            let key = manifest_key(repository, &previous);
+            let key = manifest_key(repository, &previous.digest);
             if let Some(manifest) = self.manifests.get_mut(&key)
                 && manifest.tags.remove(&commit.tag)
                 && !has_real_tag(manifest)
@@ -927,10 +1025,10 @@ impl ManifestCatalog {
     ///
     /// Returns whether the tag existed.
     pub fn apply_delete_tag(&mut self, delete: &DeleteTag) -> bool {
-        let Some(digest) = self.tags.remove(&tag_key(&delete.repository, &delete.tag)) else {
+        let Some(record) = self.tags.remove(&tag_key(&delete.repository, &delete.tag)) else {
             return false;
         };
-        let key = manifest_key(&delete.repository, &digest);
+        let key = manifest_key(&delete.repository, &record.digest);
         if let Some(manifest) = self.manifests.get_mut(&key)
             && manifest.tags.remove(&delete.tag)
             && !has_real_tag(manifest)
@@ -940,6 +1038,105 @@ impl ManifestCatalog {
                 .or_insert(delete.deleted_at_unix_ms);
         }
         true
+    }
+
+    /// Every real tag, grouped by repository: `(tagged_at, tag)` pairs in
+    /// ascending order, so the oldest comes first. Digest pushes aren't
+    /// tags and are left out.
+    fn real_tags_by_repository(&self) -> BTreeMap<&str, Vec<(u64, &str)>> {
+        let mut repositories: BTreeMap<&str, Vec<(u64, &str)>> = BTreeMap::new();
+        for (key, record) in &self.tags {
+            // A tag can't contain `:`, so the last one splits the key. A
+            // push by digest records `repository:sha256:<hex>`: that splits
+            // into a "repository" ending `:sha256`, and isn't a tag.
+            let Some((repository, tag)) = key.rsplit_once(':') else {
+                continue;
+            };
+            if repository.ends_with(":sha256") || !valid_tag(tag) {
+                continue;
+            }
+            repositories
+                .entry(repository)
+                .or_default()
+                .push((record.tagged_at_unix_ms, tag));
+        }
+        for tags in repositories.values_mut() {
+            tags.sort_unstable();
+        }
+        repositories
+    }
+
+    /// The tags retention should untag at `now_unix_ms`: in each
+    /// repository, every real tag older than its newest `keep`, oldest
+    /// first, except the ones `pins` protects. A pinned tag stays on top of
+    /// the newest `keep`; it doesn't take one of their places.
+    pub fn tags_beyond_keep(
+        &self,
+        keep: std::num::NonZeroU32,
+        now_unix_ms: u64,
+        pins: &TagPins,
+    ) -> Vec<PruneTag> {
+        let keep_count = usize::try_from(keep.get()).unwrap_or(usize::MAX);
+        let mut plan = Vec::new();
+        for (repository, tags) in self.real_tags_by_repository() {
+            let beyond = tags.len().saturating_sub(keep_count);
+            for &(tagged_at, tag) in &tags[..beyond] {
+                let prune = PruneTag {
+                    repository: repository.to_string(),
+                    tag: tag.to_string(),
+                    tagged_at_unix_ms: tagged_at,
+                    keep,
+                    pruned_at_unix_ms: now_unix_ms,
+                };
+                if self.prune_refusal(&prune, pins).is_none() {
+                    plan.push(prune);
+                }
+            }
+        }
+        plan
+    }
+
+    /// Why this tag must not be untagged now, or `None` when it may.
+    fn prune_refusal(&self, prune: &PruneTag, pins: &TagPins) -> Option<&'static str> {
+        let key = tag_key(&prune.repository, &prune.tag);
+        let Some(record) = self.tags.get(&key) else {
+            return Some("tag no longer exists");
+        };
+        if record.tagged_at_unix_ms != prune.tagged_at_unix_ms {
+            return Some("tag was pushed again since retention was planned");
+        }
+        let image = self.get_repository_manifest(&prune.repository, &record.digest);
+        if pins.pins(&prune.repository, &prune.tag, image) {
+            return Some("an app, job or upgrade pins this tag");
+        }
+        // Count the repository's tags newer than this one, ties broken by
+        // name the way planning sorts them.
+        let this = (record.tagged_at_unix_ms, prune.tag.as_str());
+        let prefix = tag_key(&prune.repository, "");
+        let newer = with_prefix(&self.tags, &prefix)
+            .filter(|(key, other)| {
+                let tag = &key[prefix.len()..];
+                valid_tag(tag) && (other.tagged_at_unix_ms, tag) > this
+            })
+            .count();
+        if newer < usize::try_from(prune.keep.get()).unwrap_or(usize::MAX) {
+            return Some("tag is among its repository's newest");
+        }
+        None
+    }
+
+    /// Apply a PruneTag: recheck the plan against `pins` (what desired state
+    /// pins now), then untag the way [`Self::apply_delete_tag`] does.
+    pub fn apply_prune_tag(&mut self, prune: &PruneTag, pins: &TagPins) -> Result<(), String> {
+        if let Some(reason) = self.prune_refusal(prune, pins) {
+            return Err(reason.to_string());
+        }
+        self.apply_delete_tag(&DeleteTag {
+            repository: prune.repository.clone(),
+            tag: prune.tag.clone(),
+            deleted_at_unix_ms: prune.pruned_at_unix_ms,
+        });
+        Ok(())
     }
 
     /// When a manifest lost its last real tag, if it has none now.
@@ -2518,6 +2715,149 @@ mod tests {
             tag: tag.to_string(),
             holder_nodes: BTreeSet::from([1]),
         });
+    }
+
+    /// Commit `web:v1` … `web:v<count>`, each its own image, pushed at
+    /// `1000 * n` ms, so v1 is the oldest.
+    fn catalogue_with_web_tags(count: usize) -> (ManifestCatalog, Vec<ImageManifest>) {
+        let mut catalog = ManifestCatalog::default();
+        let images: Vec<ImageManifest> = (1..=count)
+            .map(|n| {
+                let mut image = test_manifest("web", &format!("w{n}"));
+                image.config = test_layer(&format!("cfg-w{n}"), 1024);
+                image
+            })
+            .collect();
+        for (index, image) in images.iter().enumerate() {
+            let n = index + 1;
+            commit_at(&mut catalog, image, &format!("v{n}"), 1000 * n as u64);
+        }
+        (catalog, images)
+    }
+
+    fn planned_tags(plan: &[PruneTag]) -> Vec<&str> {
+        plan.iter().map(|prune| prune.tag.as_str()).collect()
+    }
+
+    fn keep(count: u32) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(count).unwrap()
+    }
+
+    /// #2539 (#2427): a repository keeps its newest `keep_tags` tags, and
+    /// retention plans the rest for untagging, oldest first. Untagging is
+    /// all it does: expiry removes the image `gc_retain_days` later.
+    #[test]
+    fn tags_beyond_the_keep_count_are_planned_for_untagging_oldest_first() {
+        let (catalog, _) = catalogue_with_web_tags(5);
+        let plan = catalog.tags_beyond_keep(keep(3), 9_000, &TagPins::default());
+        assert_eq!(planned_tags(&plan), vec!["v1", "v2"]);
+        assert_eq!(plan[0].repository, "web");
+        assert_eq!(plan[0].tagged_at_unix_ms, 1_000);
+        assert_eq!(plan[0].keep, keep(3));
+        assert_eq!(plan[0].pruned_at_unix_ms, 9_000);
+        assert!(
+            catalog
+                .tags_beyond_keep(keep(5), 9_000, &TagPins::default())
+                .is_empty()
+        );
+    }
+
+    /// A tag's age is when it was last pushed, not when its image was:
+    /// `latest` moved back onto an old image this morning is new.
+    #[test]
+    fn a_tag_counts_from_its_own_push_not_its_images() {
+        let (mut catalog, images) = catalogue_with_web_tags(3);
+        commit_at(&mut catalog, &images[0], "latest", 10_000);
+        let plan = catalog.tags_beyond_keep(keep(2), 11_000, &TagPins::default());
+        assert_eq!(planned_tags(&plan), vec!["v1", "v2"]);
+    }
+
+    /// Each repository counts its own tags, and digest "tags" (a push by
+    /// digest) aren't tags: retention never plans them.
+    #[test]
+    fn retention_counts_per_repository_and_skips_digest_pushes() {
+        let (mut catalog, _) = catalogue_with_web_tags(2);
+        let api = test_manifest("api", "a1");
+        commit_at(&mut catalog, &api, "v1", 500);
+        let by_digest = test_manifest("web", "bydigest");
+        commit_at(&mut catalog, &by_digest, by_digest.digest.as_str(), 100);
+        let plan = catalog.tags_beyond_keep(keep(1), 9_000, &TagPins::default());
+        assert_eq!(planned_tags(&plan), vec!["v1"]);
+        assert_eq!(plan[0].repository, "web");
+    }
+
+    /// An app, a job or a rolling upgrade that names a tag, or pins its
+    /// image by digest, keeps the tag, however old. Those tags don't count
+    /// against the newest N either.
+    #[test]
+    fn retention_never_plans_a_tag_an_app_or_upgrade_pins() {
+        let (catalog, images) = catalogue_with_web_tags(5);
+        let mut pins = TagPins::default();
+        // By name, through the registry's address, as a deploy may write it.
+        pins.pin_image("node1:5050/web:v1");
+        // By digest, as an apply stores it.
+        pins.pin_image(&format!("web:v9@{}", images[1].digest.as_str()));
+        // An upgrade pins blobs; a manifest that references one is kept.
+        pins.pin_digest(images[2].config.digest.as_str());
+        let plan = catalog.tags_beyond_keep(keep(1), 9_000, &pins);
+        assert_eq!(planned_tags(&plan), vec!["v4"]);
+
+        let mut pins = TagPins::default();
+        pins.pin_image("web:v1");
+        let plan = catalog.tags_beyond_keep(keep(2), 9_000, &pins);
+        assert_eq!(planned_tags(&plan), vec!["v2", "v3"]);
+    }
+
+    /// A bare name means `:latest`, and only that repository's tag.
+    #[test]
+    fn an_image_without_a_tag_pins_latest() {
+        let mut pins = TagPins::default();
+        pins.pin_image("registry.example.com:5000/team/web");
+        assert!(pins.pins_tag("team/web", "latest"));
+        assert!(pins.pins_tag("web", "latest"));
+        assert!(!pins.pins_tag("team/web", "v1"));
+        assert!(!pins.pins_tag("team/api", "latest"));
+    }
+
+    /// Apply rechecks the plan: a tag pushed again, deleted, pinned since,
+    /// or back among the newest N because others went, stays.
+    #[test]
+    fn a_planned_untagging_is_refused_when_the_tag_changed_since() {
+        let (catalog, images) = catalogue_with_web_tags(4);
+        let plan = catalog.tags_beyond_keep(keep(2), 9_000, &TagPins::default());
+        assert_eq!(planned_tags(&plan), vec!["v1", "v2"]);
+        let none = TagPins::default();
+
+        let mut moved = catalog.clone();
+        commit_at(&mut moved, &images[3], "v1", 10_000);
+        assert!(moved.apply_prune_tag(&plan[0], &none).is_err());
+
+        let mut pinned = catalog.clone();
+        let mut pins = TagPins::default();
+        pins.pin_image("web:v1");
+        assert!(pinned.apply_prune_tag(&plan[0], &pins).is_err());
+
+        let mut newest = catalog.clone();
+        for tag in ["v3", "v4"] {
+            newest.apply_delete_tag(&DeleteTag {
+                repository: "web".into(),
+                tag: tag.into(),
+                deleted_at_unix_ms: 9_500,
+            });
+        }
+        assert!(newest.apply_prune_tag(&plan[0], &none).is_err());
+
+        let mut applied = catalog.clone();
+        for prune in &plan {
+            applied.apply_prune_tag(prune, &none).unwrap();
+        }
+        assert_eq!(applied.tags_for_repository("web"), vec!["v3", "v4"]);
+        // Untagged, not gone: expiry takes it after `gc_retain_days`.
+        assert_eq!(
+            applied.untagged_since("web", &images[0].digest),
+            Some(9_000)
+        );
+        assert!(applied.apply_prune_tag(&plan[0], &none).is_err());
     }
 
     fn expire(repository: &str, digest: &Digest, untagged_at_unix_ms: u64) -> ExpireManifest {

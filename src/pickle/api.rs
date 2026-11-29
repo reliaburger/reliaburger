@@ -2282,6 +2282,84 @@ impl PickleState {
         .await
         .map_err(|error| PickleError::CatalogPersist(error.to_string()))?
     }
+
+    /// Tag retention (#2539): untag every tag beyond its repository's newest
+    /// `keep`, oldest first, unless something pins it. `active` holds the
+    /// image references running on this node; desired state's apps, jobs
+    /// and active upgrade are added here (and rechecked at apply).
+    ///
+    /// Only the leader plans, through Raft; a standalone registry applies to
+    /// its own catalogue; a follower or forwarder does nothing. Returns the
+    /// tags untagged. Their images expire `gc_retain_days` later.
+    pub async fn prune_tags(
+        &self,
+        now_unix_ms: u64,
+        keep: std::num::NonZeroU32,
+        active: &std::collections::HashSet<String>,
+    ) -> Result<Vec<super::types::PruneTag>, super::types::PickleError> {
+        use super::types::PickleError;
+        if let Some(council) = &self.council {
+            if !council.is_leader().await {
+                return Ok(Vec::new());
+            }
+            let plan = council
+                .read_desired(|desired| {
+                    let mut pins = desired.tag_pins();
+                    for image in active {
+                        pins.pin_image(image);
+                    }
+                    desired
+                        .manifest_catalog
+                        .tags_beyond_keep(keep, now_unix_ms, &pins)
+                })
+                .await;
+            let mut pruned = Vec::new();
+            for prune in plan {
+                match council
+                    .write(crate::council::RaftRequest::PruneTag(prune.clone()))
+                    .await
+                    .map_err(|error| PickleError::ReplicationFailed(error.to_string()))?
+                {
+                    crate::council::CouncilResponse::Refused { reason } => {
+                        eprintln!(
+                            "pickle: untagging {}:{} refused: {reason}",
+                            prune.repository, prune.tag
+                        );
+                    }
+                    _ => pruned.push(prune),
+                }
+            }
+            return Ok(pruned);
+        }
+        if self.forwarder.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut pins = super::types::TagPins::default();
+        for image in active {
+            pins.pin_image(image);
+        }
+        let mut catalog = Arc::clone(&self.catalog).write_owned().await;
+        let persist = self.persist_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut next = catalog.clone();
+            let mut pruned = Vec::new();
+            for prune in next.tags_beyond_keep(keep, now_unix_ms, &pins) {
+                if next.apply_prune_tag(&prune, &pins).is_ok() {
+                    pruned.push(prune);
+                }
+            }
+            if pruned.is_empty() {
+                return Ok(pruned);
+            }
+            if let Some(path) = persist {
+                next.persist_to(&path)?;
+            }
+            *catalog = next;
+            Ok(pruned)
+        })
+        .await
+        .map_err(|error| PickleError::CatalogPersist(error.to_string()))?
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2311,7 +2389,7 @@ mod tests {
             StatusCode::CREATED
         );
         // Model committed metadata from another storage node.
-        for (_, holders) in &mut state.catalog.write().await.layer_locations {
+        for holders in state.catalog.write().await.layer_locations.values_mut() {
             *holders = std::collections::BTreeSet::from([99]);
         }
         let tags = state.catalog.read().await.tags.clone();
@@ -3499,6 +3577,56 @@ mod tests {
         drop(busy);
         state.reap_registry_leases_once().await.unwrap();
         state.test_leases.finish_cleanup("run1").await.unwrap();
+    }
+
+    /// #2539: a standalone registry runs tag retention against its own
+    /// catalogue, persists the result, and keeps a tag an image running on
+    /// this node names.
+    #[tokio::test]
+    async fn standalone_tag_retention_keeps_the_newest_and_what_runs_here() {
+        let (mut state, dir) = test_state();
+        let catalogue_path = dir.path().join("catalog.json");
+        state.persist_path = Some(catalogue_path.clone());
+        {
+            let mut catalog = state.catalog.write().await;
+            for n in 1..=3u64 {
+                let digest = compute_sha256(format!("image {n}").as_bytes());
+                catalog.apply_manifest_commit(&ManifestCommit {
+                    observed_gc_generation: 0,
+                    manifest: ImageManifest {
+                        digest: digest.clone(),
+                        config: LayerDescriptor {
+                            digest,
+                            size: 7,
+                            media_type: "config".into(),
+                            platform: None,
+                        },
+                        layers: vec![],
+                        repository: "web".into(),
+                        tags: Default::default(),
+                        total_size: 7,
+                        pushed_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(n),
+                        pushed_by: 1,
+                        signature: None,
+                    },
+                    tag: format!("v{n}"),
+                    holder_nodes: std::collections::BTreeSet::from([1]),
+                });
+            }
+        }
+        let active = std::collections::HashSet::from(["web:v1".to_string()]);
+        let pruned = state
+            .prune_tags(10_000, std::num::NonZeroU32::MIN, &active)
+            .await
+            .unwrap();
+        let pruned: Vec<&str> = pruned.iter().map(|prune| prune.tag.as_str()).collect();
+        assert_eq!(pruned, vec!["v2"]);
+        assert_eq!(
+            state.catalog.read().await.tags_for_repository("web"),
+            vec!["v1", "v3"]
+        );
+        let persisted = ManifestCatalog::load_from(&catalogue_path).unwrap();
+        assert_eq!(persisted.tags_for_repository("web"), vec!["v1", "v3"]);
     }
 
     #[tokio::test]

@@ -122,7 +122,7 @@ The state machine applies it: stores the manifest, creates the tag→digest mapp
 
 ## Garbage collection
 
-Disk space isn't infinite. Cleanup comes in two steps, and keeping them apart is the point. **Expiry** decides an *image* is gone: a manifest that has had no tag for `gc_retain_days` (default 7) leaves the Raft catalogue, unless an app or job pins it. **GC** then deletes *blobs* nothing references any more, with three safety rails:
+Disk space isn't infinite. Cleanup comes in two steps, and keeping them apart is the point. **Expiry** decides an *image* is gone: a manifest that has had no tag for `gc_retain_days` (default 7) leaves the Raft catalogue, unless an app or job pins it. Tags themselves don't last for ever either: each repository keeps its newest `keep_tags` (default 50), and older ones lose their tag and expire the same way. **GC** then deletes *blobs* nothing references any more, with three safety rails:
 
 1. **Reference protection.** A blob any catalogued manifest references is never deleted. The Raft state machine checks this when it approves a deletion, not just the node that asked.
 2. **Sole-copy protection.** A blob is deleted from a node only while some other node also holds it. You can't accidentally destroy the last copy.
@@ -445,8 +445,8 @@ pub struct ManifestCatalog {
     pub repository_owners: BTreeMap<String, String>,
     /// Per-repository manifest rows, keyed `repository@digest`.
     pub manifests: BTreeMap<String, ImageManifest>,
-    /// Keyed `repository:tag`, valued by digest.
-    pub tags: BTreeMap<String, String>,
+    /// Keyed `repository:tag`: the digest, and when the tag was pushed.
+    pub tags: BTreeMap<String, TagRecord>,
     /// Keyed by blob digest.
     pub layer_locations: BTreeMap<String, BTreeSet<u64>>,
     pub untagged_at: BTreeMap<String, u64>,
@@ -474,9 +474,9 @@ Applying a push now reads like what it does:
 ```rust
 let previous = self
     .tags
-    .insert(tag_key(repository, &commit.tag), digest_str.clone());
+    .insert(tag_key(repository, &commit.tag), record);
 if let Some(previous) = previous {
-    let key = manifest_key(repository, &previous);
+    let key = manifest_key(repository, &previous.digest);
     if let Some(manifest) = self.manifests.get_mut(&key)
         && manifest.tags.remove(&commit.tag)
         && !has_real_tag(manifest)
@@ -1822,6 +1822,44 @@ pub fn image_pin_digest(image: &str) -> Option<&str> {
 `rsplit_once` splits at the *last* `@` and gives back `Option<(&str, &str)>`, both halves borrowed from `image`: no allocation, and the lifetime in the signature says the result lives as long as the input does. `map` keeps the right half, and `filter` turns an `Option` into `None` when the predicate fails, so a reference with a stray `@` but no digest pins nothing.
 
 Deleting by digest answers `405 UNSUPPORTED`. The OCI spec allows a registry to refuse, and refusing keeps one rule: an image leaves by losing its tags, and only after the retention window. That window is your undo. An untagged image stays pullable by digest for a week by default, and `relish rollback` can still reach it.
+
+### Old tags have to go too
+
+Expiry has a blind spot, and #2427 found it. An image leaves by losing its tags, but a CI pipeline that tags every build `web:<git sha>` never moves a tag and never deletes one. Fifty builds a day is eighteen thousand tagged images a year, none of them untagged, none of them expiring. The catalogue grew, and so did the disk.
+
+So each repository now keeps its newest N tags, `[images] keep_tags`, 50 by default. On every GC tick, before expiry, the leader plans to untag the rest, oldest first, and expiry takes their images `gc_retain_days` later. Retention doesn't delete anything itself. It only feeds the path that already knew how to delete safely.
+
+"Newest" needed a clock per tag. Until now the catalogue only knew when an *image* arrived, and that's the wrong age for a tag: push `latest` back onto last month's image and the tag is minutes old, however old its image. So a tag's value grew from a digest string into a record:
+
+```rust
+pub struct TagRecord {
+    pub digest: String,
+    pub tagged_at_unix_ms: u64,
+}
+```
+
+The time is the pushing entry's `pushed_at`, so every replica stores the same number. `apply_manifest_commit` already had it as `committed_at`, for the untagging clock; the tag gets it too.
+
+Planning is a sort. `real_tags_by_repository` walks the tag table once, groups by repository, and sorts each group's `(tagged_at, tag)` tuples. Rust compares tuples element by element, like Python, so ties on time break by name and two leaders would plan the same list. Everything before the newest `keep` is a candidate:
+
+```rust
+let beyond = tags.len().saturating_sub(keep_count);
+for &(tagged_at, tag) in &tags[..beyond] {
+```
+
+`saturating_sub` stops at zero instead of wrapping around: a repository with fewer tags than `keep` has none beyond it, not four billion. And `&tags[..beyond]` is a slice, a borrowed view of the first `beyond` elements, with no copy. `for &(tagged_at, tag) in` destructures each borrowed tuple in the loop header, copying out the `u64` and the `&str`.
+
+The candidates then go through the same refusal check apply will run. A tag stays when:
+
+- an app, init container, sidecar, rollback target, job or task array names it. `TagPins::pin_image` records every repository suffix of every image name, so `node1:5050/team/web:v1` pins `team/web:v1` and `web:v1`, and a name with no tag pins `latest`. It can't tell a registry host from a repository component, so it keeps a tag or two more than it strictly must, never fewer;
+- its image, or any blob the image references, is pinned by digest: an apply stores `web:v1@sha256:…`, and an active upgrade pins its binaries;
+- it was pushed again since the plan, or is now among its repository's newest `keep` because others went.
+
+A pinned tag doesn't take one of the newest N places either. If the oldest tag of a repository runs in production, the 50 newest builds still stay, and the repository holds 51.
+
+The planned untagging travels as its own Raft request, `PruneTag`, not as the `DeleteTag` an operator sends. A `DeleteTag` is an instruction: delete this tag. A `PruneTag` is a proposal with its evidence attached (the tag's push time, the keep count), and the state machine rechecks it against desired state at the moment it applies, the way `ExpireManifest` does. Between the leader's plan and the commit, someone can push the tag again or deploy an app that uses it. With a bare `DeleteTag` we'd untag it anyway. The tests are `tags_beyond_the_keep_count_are_planned_for_untagging_oldest_first`, `retention_never_plans_a_tag_an_app_or_upgrade_pins`, `a_planned_untagging_is_refused_when_the_tag_changed_since` and, through the state machine, `prune_tag_refuses_a_tag_an_app_or_an_upgrade_pins`.
+
+`keep_tags = 0` turns retention off. In the config that's a plain `u32`, because TOML has no way to spell "none". The code never sees the zero: `ImagesSection::tag_retention` turns it into `Option<NonZeroU32>`, and the planner takes a `NonZeroU32`. That type can't hold zero, so "keep none of them" can't be asked for by accident, and `Option<NonZeroU32>` is the same four bytes as a `u32`: the compiler uses the impossible zero to mean `None`.
 
 ### A plaintext cluster has no registry
 

@@ -4010,6 +4010,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         let gc_retain =
             std::time::Duration::from_secs(u64::from(config.images.gc_retain_days) * 86_400);
         let gc_shutdown = shutdown.clone();
+        let gc_keep_tags = config.images.tag_retention();
         let gc_config = GcConfig {
             retain_days: config.images.gc_retain_days,
             node_id: node_raft_id,
@@ -4052,7 +4053,27 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     }
                 };
 
-                // Expiry first (#697): untagged manifests older than
+                // Tag retention first (#2539): tags beyond each
+                // repository's newest `keep_tags` lose their tag, so the
+                // expiry below picks their images up `gc_retain_days` later.
+                if let Some(keep) = gc_keep_tags {
+                    match gc_registry
+                        .prune_tags(
+                            reliaburger::pickle::types::unix_millis(std::time::SystemTime::now()),
+                            keep,
+                            &active,
+                        )
+                        .await
+                    {
+                        Ok(pruned) if !pruned.is_empty() => {
+                            println!("bun: untagged {} old tag(s)", pruned.len());
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!("bun: tag retention will retry: {error}"),
+                    }
+                }
+
+                // Expiry next (#697): untagged manifests older than
                 // `gc_retain_days` leave the catalogue (through Raft on the
                 // leader, locally standalone), so this sweep can reclaim
                 // their layers. Images running here count as pinned.

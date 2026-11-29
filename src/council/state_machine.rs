@@ -947,6 +947,14 @@ impl StateMachineInner {
                     return Some(CouncilResponse::Refused { reason });
                 }
             }
+            RaftRequest::PruneTag(prune) => {
+                // Recheck at apply time: a push, deploy or upgrade may have
+                // landed between the leader's plan and this entry.
+                let pins = self.state.tag_pins();
+                if let Err(reason) = self.state.manifest_catalog.apply_prune_tag(prune, &pins) {
+                    return Some(CouncilResponse::Refused { reason });
+                }
+            }
             RaftRequest::AutoscaleOverride {
                 app_id,
                 replicas,
@@ -7405,6 +7413,77 @@ mod tests {
                 .manifest_catalog
                 .get_repository_manifest("myapp", digest.as_str())
                 .is_none()
+        );
+    }
+
+    /// #2539: tag retention untags through Raft, and apply rechecks what
+    /// pins the tag. An app that names it, or an active upgrade whose
+    /// binary its image references, keeps it; with both gone, it goes.
+    #[test]
+    fn prune_tag_refuses_a_tag_an_app_or_an_upgrade_pins() {
+        use crate::pickle::types::TagPins;
+        let mut inner = StateMachineInner::default();
+        let old = test_manifest_commit();
+        let digest = old.manifest.digest.clone();
+        inner.apply_request(&RaftRequest::ManifestCommit(old.clone()));
+        let mut newer = old;
+        newer.manifest.digest = test_digest("m2");
+        newer.manifest.pushed_at =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60);
+        newer.tag = "v2".into();
+        inner.apply_request(&RaftRequest::ManifestCommit(newer));
+        let plan = inner.state.manifest_catalog.tags_beyond_keep(
+            std::num::NonZeroU32::MIN,
+            120_000,
+            &TagPins::default(),
+        );
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].tag, "latest");
+        let prune = || RaftRequest::PruneTag(plan[0].clone());
+
+        inner.state.apps.insert(
+            AppId::new("web", "prod"),
+            AppSpec {
+                image: Some("myapp".into()),
+                ..default_spec()
+            },
+        );
+        let response = inner.apply_request(&prune());
+        assert!(
+            matches!(response, Some(CouncilResponse::Refused { .. })),
+            "{response:?}"
+        );
+        inner.state.apps.clear();
+
+        let mut upgrade = upgrade_state("up-1");
+        upgrade.binaries = vec![crate::upgrade::types::PlatformBinary {
+            platform: "linux-x86_64".into(),
+            sha256: test_digest("cfg").hex().into(),
+            embedded_signature: String::new(),
+            external_signature: None,
+        }];
+        inner.state.active_upgrade = Some(upgrade);
+        let response = inner.apply_request(&prune());
+        assert!(
+            matches!(response, Some(CouncilResponse::Refused { .. })),
+            "{response:?}"
+        );
+        inner.state.active_upgrade = None;
+
+        assert_eq!(inner.apply_request(&prune()), None);
+        assert!(
+            inner
+                .state
+                .manifest_catalog
+                .get_manifest_by_tag("myapp", "latest")
+                .is_none()
+        );
+        assert_eq!(
+            inner
+                .state
+                .manifest_catalog
+                .untagged_since("myapp", &digest),
+            Some(120_000)
         );
     }
 

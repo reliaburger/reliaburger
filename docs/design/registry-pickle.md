@@ -885,6 +885,8 @@ Pickle splits cleanup in two. **Expiry** decides that an *image* is gone and rem
 
 **Untagging.** Pushing a tag that already points somewhere moves it, and the manifest it left loses that tag. `DELETE /v2/<name>/manifests/<tag>` (or `relish images delete repo:tag`) removes a tag outright; it needs the same repository write scope as a push. Either way, when a manifest loses its last real tag the catalogue records `untagged_at` for it, keyed `repository@digest`. The time comes from the Raft entry: the new push's `pushed_at` for a tag move, the leader's clock (stamped when the deletion becomes a Raft request) for a deletion. No replica ever reads its own clock while applying. A manifest pushed by digest only (a multi-platform image's platform manifests are) counts as untagged from the moment it arrives. An untagged manifest stays in the catalogue and stays pullable by digest. Deleting by digest answers `405 UNSUPPORTED`.
 
+**Tag retention.** Untagged images expire, but a CI system that tags every build `app:<git sha>` never untags anything, so without retention the catalogue only grows (#2427). On every GC tick, before expiry, the council leader lists each repository's real tags (not digest pushes) by when each was last pushed (`TagRecord::tagged_at_unix_ms`, the pushing entry's time, not the image's), keeps the newest `[images] keep_tags` (50 by default; 0 turns retention off) and proposes `PruneTag { repository, tag, tagged_at_unix_ms, keep, pruned_at_unix_ms }` for each older one, oldest first. A tag something pins is never planned, and doesn't take one of the newest N places: one an app, init container, sidecar, rollback target, job or task array names (with or without a registry host, `latest` when the reference has no tag), one whose image or any blob it references an app or job pins by digest, or an active upgrade (paused included) distributes as a binary, and on the leader one an instance on the leader runs. The state machine rechecks at apply time and refuses when the tag is gone or was pushed again (its `tagged_at` differs), something pins it now, or fewer than `keep` of its repository's tags are newer than it. An accepted `PruneTag` untags exactly as a deletion does, with `pruned_at_unix_ms` as the untagging time, so the image stays pullable by digest and expires `gc_retain_days` later. A standalone node applies the same rule to its own catalogue (#2539).
+
 **Expiry.** On every GC tick the council leader lists manifests untagged for at least `gc_retain_days` and proposes `ExpireManifest { repository, digest, untagged_at_unix_ms }` for each. The state machine rechecks at apply time and refuses (`Refused`) when:
 
 - the manifest is gone, or tagged again;
@@ -1161,7 +1163,12 @@ redundancy = 2
 # pins never expire. Default: 7
 gc_retain_days = 7
 
-# Hours between expiry and GC passes. Default: 1
+# Tags each repository keeps. Every GC pass untags the ones older than the
+# newest N (§5.5), unless an app, job or upgrade pins them; their images then
+# expire after gc_retain_days. 0 keeps every tag. Default: 50
+keep_tags = 50
+
+# Hours between retention, expiry and GC passes. Default: 1
 gc_interval_hours = 1
 
 # External registries for pull-through caching (see the pull_through flag).
@@ -1184,9 +1191,9 @@ require_signatures = false
 ```
 
 > **Not shipped as config keys:** the `push_sync` toggle does not exist — there
-> is no synchronous-push mode to switch off (§3.2). `gc_retain_tags`
-> (retain-N-tags-per-repo) and `pre_pull` (§5.7 proactive distribution) are
-> **planned — not yet implemented**, and are not parsed today.
+> is no synchronous-push mode to switch off (§3.2). `pre_pull` (§5.7
+> proactive distribution) is **planned — not yet implemented**, and is not
+> parsed today. Retaining N tags per repository shipped as `keep_tags` (§5.5).
 
 **Corresponding Rust config struct (original sketch):** the shipped struct is `ImagesSection` in `src/config/node.rs`, which keeps `max_storage` as a string (`"0"` by default) and adds `max_files`, the registry and build settings, mirrors and the trust policy. `PickleConfig` below was never written.
 
