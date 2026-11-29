@@ -1,0 +1,460 @@
+//! The perimeter's `published` set: the host ports Bun has published to
+//! workloads, which only cluster members may reach (#2537).
+//!
+//! The set follows the port allocator. Two writes keep it there:
+//!
+//! - [`PublishedPorts::cover`] adds one port to the kernel's set before its
+//!   workload is created, so the port is closed to outsiders before anything
+//!   can listen on it.
+//! - [`PublishedPorts::rebuild`] re-applies the whole perimeter, with the set
+//!   holding exactly the allocator's ports. That's how a released port leaves
+//!   the set, and how a restarted Bun replaces whatever its previous process
+//!   left in the kernel.
+//!
+//! Both take one lock and read the allocator under it, so they land in the
+//! order they were decided. A rebuild never drops a port a cover has added:
+//! the port was allocated before the cover, and stays allocated until its
+//! workload has gone. A cover waits for this process's first rebuild, so
+//! after a crash nothing is published before the set holds the adopted
+//! workloads' ports and the input chain's drop is loaded.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tokio::sync::{Mutex, watch};
+
+use super::rules::{self, FirewallError};
+use crate::grill::port::PortAllocator;
+
+/// How long a cover waits for the first rebuild. The agent's first health
+/// tick applies it, within a second or two of start-up.
+pub const DEFAULT_REBUILD_WAIT: Duration = Duration::from_secs(30);
+
+/// Something that applies an nftables ruleset, as `nft -f -` does.
+///
+/// Two implementations exist: [`Nft`], which runs the binary, and a
+/// recording one in the tests, which can hold an apply open to show what
+/// waits behind it.
+pub trait RulesetApplier: Send + Sync + 'static {
+    /// Apply `ruleset` as one transaction.
+    fn apply(
+        &self,
+        ruleset: &str,
+    ) -> impl std::future::Future<Output = Result<(), FirewallError>> + Send;
+}
+
+/// Applies rulesets with the `nft` binary.
+#[derive(Debug, Clone)]
+pub struct Nft {
+    command: Vec<String>,
+}
+
+impl Default for Nft {
+    fn default() -> Self {
+        Self {
+            command: vec!["nft".to_string()],
+        }
+    }
+}
+
+impl Nft {
+    /// Run `command` in place of `nft`: a program and its leading arguments,
+    /// such as `ip netns exec NAME nft` to apply inside a network namespace.
+    pub fn with_command(command: Vec<String>) -> Self {
+        Self { command }
+    }
+}
+
+impl RulesetApplier for Nft {
+    async fn apply(&self, ruleset: &str) -> Result<(), FirewallError> {
+        rules::apply_ruleset_with(&self.command, ruleset).await
+    }
+}
+
+/// The node's published host ports, as the perimeter's `published` set.
+///
+/// Cheap to clone: every clone shares the one set. A disabled one (rootless,
+/// macOS, single-node tests) covers every port at once and writes nothing.
+pub struct PublishedPorts<A = Nft> {
+    shared: Arc<Shared<A>>,
+    rebuild_wait: Duration,
+}
+
+impl<A> Clone for PublishedPorts<A> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            rebuild_wait: self.rebuild_wait,
+        }
+    }
+}
+
+struct Shared<A> {
+    applier: A,
+    allocator: PortAllocator,
+    enabled: AtomicBool,
+    /// The ports the kernel's set holds, as this process last wrote them.
+    /// Held across every write, so the writes land in order.
+    kernel: Mutex<BTreeSet<u16>>,
+    /// Whether this process's perimeter is loaded: false until the first
+    /// rebuild, and again after a write failed or the perimeter was removed.
+    rebuilt: watch::Sender<bool>,
+}
+
+impl<A: RulesetApplier> PublishedPorts<A> {
+    /// A disabled set following `allocator`, written with `applier`.
+    pub fn new(allocator: PortAllocator, applier: A) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                applier,
+                allocator,
+                enabled: AtomicBool::new(false),
+                kernel: Mutex::new(BTreeSet::new()),
+                rebuilt: watch::Sender::new(false),
+            }),
+            rebuild_wait: DEFAULT_REBUILD_WAIT,
+        }
+    }
+
+    /// Wait at most `wait` for the first rebuild in [`Self::cover`].
+    pub fn with_rebuild_wait(mut self, wait: Duration) -> Self {
+        self.rebuild_wait = wait;
+        self
+    }
+
+    /// Turn the set on or off. Every clone sees the change.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.shared.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether the perimeter needs a rebuild before a port can be covered:
+    /// it never was in this process, or a write since failed.
+    pub fn needs_rebuild(&self) -> bool {
+        !*self.shared.rebuilt.borrow()
+    }
+
+    /// Make sure the kernel's set holds `port` before its workload is
+    /// created. The port must already be allocated.
+    ///
+    /// Waits for this process's first rebuild, at most the rebuild wait.
+    /// Returns at once when the set already holds the port, which it does
+    /// for every restart of a workload whose port was covered before.
+    pub async fn cover(&self, port: u16) -> Result<(), FirewallError> {
+        if !self.shared.enabled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + self.rebuild_wait;
+        loop {
+            let mut rebuilt = self.shared.rebuilt.subscribe();
+            // Copy the answer out at once: the `Ref` `wait_for` returns holds
+            // the channel's read lock.
+            let in_place = matches!(
+                tokio::time::timeout_at(deadline, rebuilt.wait_for(|done| *done)).await,
+                Ok(Ok(_))
+            );
+            if !in_place {
+                return Err(FirewallError::NotInPlace {
+                    port,
+                    waited_secs: self.rebuild_wait.as_secs(),
+                });
+            }
+            let mut kernel = self.shared.kernel.lock().await;
+            // A write failed, or the perimeter was removed, while this
+            // waited for the lock: wait for the next rebuild.
+            if self.needs_rebuild() {
+                continue;
+            }
+            if kernel.contains(&port) {
+                return Ok(());
+            }
+            if !self.shared.allocator.is_allocated(port).await {
+                return Err(FirewallError::NotAllocated { port });
+            }
+            return match self
+                .shared
+                .applier
+                .apply(&rules::published_port_addition(port))
+                .await
+            {
+                Ok(()) => {
+                    kernel.insert(port);
+                    Ok(())
+                }
+                Err(error) => {
+                    // The table may be gone (a host firewall reload): the
+                    // agent's next tick rebuilds it.
+                    self.shared.rebuilt.send_replace(false);
+                    Err(error)
+                }
+            };
+        }
+    }
+
+    /// Re-apply the whole perimeter, `render`ed with the allocator's ports
+    /// as the set's elements. Returns the ports it rendered.
+    ///
+    /// The allocator is read under the write lock, so no cover can add a
+    /// port between the read and the apply and then be undone by it.
+    pub async fn rebuild<F>(&self, render: F) -> Result<BTreeSet<u16>, FirewallError>
+    where
+        F: FnOnce(&BTreeSet<u16>) -> Result<String, FirewallError>,
+    {
+        let mut kernel = self.shared.kernel.lock().await;
+        let ports = self.shared.allocator.ports().await;
+        let ruleset = render(&ports)?;
+        self.shared.applier.apply(&ruleset).await?;
+        *kernel = ports.clone();
+        self.shared.rebuilt.send_replace(true);
+        Ok(ports)
+    }
+
+    /// Remove the perimeter's tables (#2479). Covers wait for a rebuild
+    /// afterwards.
+    pub async fn remove(&self) -> Result<(), FirewallError> {
+        let mut kernel = self.shared.kernel.lock().await;
+        self.shared.rebuilt.send_replace(false);
+        self.shared.applier.apply(&rules::removal_ruleset()).await?;
+        kernel.clear();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records every ruleset applied, in order. An apply can be held open
+    /// until the test lets it go, or made to fail.
+    #[derive(Clone, Default)]
+    struct Recording {
+        applied: Arc<std::sync::Mutex<Vec<String>>>,
+        gate: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        fail: Arc<AtomicBool>,
+        /// Applies started, including any still held.
+        entered: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Recording {
+        fn applied(&self) -> Vec<String> {
+            self.applied.lock().unwrap().clone()
+        }
+
+        /// Hold every apply until the returned semaphore gets a permit.
+        fn hold(&self) -> Arc<tokio::sync::Semaphore> {
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+            gate
+        }
+
+        fn fail_next(&self, fail: bool) {
+            self.fail.store(fail, Ordering::Relaxed);
+        }
+    }
+
+    impl RulesetApplier for Recording {
+        async fn apply(&self, ruleset: &str) -> Result<(), FirewallError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            if self.fail.swap(false, Ordering::Relaxed) {
+                return Err(FirewallError::ApplyFailed {
+                    reason: "no such table".to_string(),
+                });
+            }
+            self.applied.lock().unwrap().push(ruleset.to_string());
+            Ok(())
+        }
+    }
+
+    fn allocator() -> PortAllocator {
+        PortAllocator::new(20000, 20100).without_host_probe()
+    }
+
+    fn enabled(allocator: &PortAllocator) -> (PublishedPorts<Recording>, Recording) {
+        let recording = Recording::default();
+        let published = PublishedPorts::new(allocator.clone(), recording.clone());
+        published.set_enabled(true);
+        (published, recording)
+    }
+
+    /// Renders the set's elements and nothing else, so a test can read
+    /// what a rebuild put in it.
+    fn render(ports: &BTreeSet<u16>) -> Result<String, FirewallError> {
+        Ok(format!("rebuild {ports:?}"))
+    }
+
+    #[tokio::test]
+    async fn a_disabled_set_covers_at_once_and_writes_nothing() {
+        let allocator = allocator();
+        let recording = Recording::default();
+        let published = PublishedPorts::new(allocator.clone(), recording.clone());
+        let port = allocator.allocate().await.unwrap();
+        published.cover(port).await.unwrap();
+        assert!(recording.applied().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cover_adds_the_port_to_the_kernel_set_before_returning() {
+        let allocator = allocator();
+        let (published, recording) = enabled(&allocator);
+        published.rebuild(render).await.unwrap();
+        let port = allocator.allocate().await.unwrap();
+        published.cover(port).await.unwrap();
+        assert_eq!(
+            recording.applied(),
+            [
+                "rebuild {}".to_string(),
+                rules::published_port_addition(port)
+            ]
+        );
+        // Covering it again (a restart) writes nothing.
+        published.cover(port).await.unwrap();
+        assert_eq!(recording.applied().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_renders_the_allocated_ports_and_drops_released_ones() {
+        let allocator = allocator();
+        let (published, recording) = enabled(&allocator);
+        let first = allocator.allocate().await.unwrap();
+        let second = allocator.allocate().await.unwrap();
+        assert_eq!(
+            published.rebuild(render).await.unwrap(),
+            [first, second].into()
+        );
+        allocator.release(first).await.unwrap();
+        assert_eq!(published.rebuild(render).await.unwrap(), [second].into());
+        assert_eq!(
+            recording.applied().last().unwrap(),
+            &format!("rebuild {{{second}}}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_port_that_was_never_allocated_is_refused() {
+        let allocator = allocator();
+        let (published, _) = enabled(&allocator);
+        published.rebuild(render).await.unwrap();
+        assert!(matches!(
+            published.cover(20050).await,
+            Err(FirewallError::NotAllocated { port: 20050 })
+        ));
+    }
+
+    /// The order a rebuild and a cover were decided in is the order they
+    /// land in. A rebuild that read the allocator before the port was
+    /// allocated holds the cover back until it has applied, so it can't
+    /// remove the port the cover added.
+    #[tokio::test]
+    async fn a_rebuild_in_flight_holds_a_cover_back_until_it_lands() {
+        let allocator = allocator();
+        let (published, recording) = enabled(&allocator);
+        published.rebuild(render).await.unwrap();
+
+        let gate = recording.hold();
+        let rebuilding = tokio::spawn({
+            let published = published.clone();
+            async move { published.rebuild(render).await }
+        });
+        // The rebuild has read the allocator and waits in its apply.
+        while recording.entered.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        let port = allocator.allocate().await.unwrap();
+        let covering = tokio::spawn({
+            let published = published.clone();
+            async move { published.cover(port).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!covering.is_finished(), "the cover ran past the rebuild");
+
+        gate.add_permits(2);
+        rebuilding.await.unwrap().unwrap();
+        covering.await.unwrap().unwrap();
+        assert_eq!(
+            recording.applied()[1..],
+            [
+                "rebuild {}".to_string(),
+                rules::published_port_addition(port)
+            ]
+        );
+    }
+
+    /// After a crash, a new Bun starts with an empty view of the kernel. A
+    /// cover waits for its first rebuild, which holds the adopted workloads'
+    /// ports (reserved during adoption) and the new one alike, so nothing is
+    /// published before the set is rebuilt.
+    #[tokio::test]
+    async fn after_a_restart_nothing_is_covered_before_the_set_is_rebuilt() {
+        let allocator = allocator();
+        allocator.reserve(20007).await.unwrap();
+        let (published, recording) = enabled(&allocator);
+        let port = allocator.allocate().await.unwrap();
+        let covering = tokio::spawn({
+            let published = published.clone();
+            async move { published.cover(port).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!covering.is_finished(), "covered before the first rebuild");
+        assert!(recording.applied().is_empty());
+
+        let rendered = published.rebuild(render).await.unwrap();
+        covering.await.unwrap().unwrap();
+        assert_eq!(rendered, [20007, port].into());
+        // The rebuild already holds the port, so the cover wrote nothing.
+        assert_eq!(recording.applied(), [format!("rebuild {rendered:?}")]);
+    }
+
+    #[tokio::test]
+    async fn a_cover_with_no_rebuild_in_time_fails_closed() {
+        let allocator = allocator();
+        let (published, recording) = enabled(&allocator);
+        let published = published.with_rebuild_wait(Duration::from_millis(20));
+        let port = allocator.allocate().await.unwrap();
+        assert!(matches!(
+            published.cover(port).await,
+            Err(FirewallError::NotInPlace { .. })
+        ));
+        assert!(recording.applied().is_empty());
+    }
+
+    /// A failed add (the table was flushed by a host firewall reload)
+    /// fails the launch and asks for a rebuild; covers wait for it.
+    #[tokio::test]
+    async fn a_failed_add_asks_for_a_rebuild_before_the_next_cover() {
+        let allocator = allocator();
+        let (published, recording) = enabled(&allocator);
+        let published = published.with_rebuild_wait(Duration::from_millis(20));
+        published.rebuild(render).await.unwrap();
+        let port = allocator.allocate().await.unwrap();
+        recording.fail_next(true);
+        assert!(published.cover(port).await.is_err());
+        assert!(published.needs_rebuild());
+        assert!(matches!(
+            published.cover(port).await,
+            Err(FirewallError::NotInPlace { .. })
+        ));
+        assert_eq!(published.rebuild(render).await.unwrap(), [port].into());
+        published.cover(port).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn removal_forgets_the_set_and_covers_wait_for_a_rebuild() {
+        let allocator = allocator();
+        let (published, recording) = enabled(&allocator);
+        let published = published.with_rebuild_wait(Duration::from_millis(20));
+        let port = allocator.allocate().await.unwrap();
+        published.rebuild(render).await.unwrap();
+        published.remove().await.unwrap();
+        assert_eq!(
+            recording.applied().last().unwrap(),
+            &rules::removal_ruleset()
+        );
+        assert!(published.needs_rebuild());
+        assert!(published.cover(port).await.is_err());
+    }
+}

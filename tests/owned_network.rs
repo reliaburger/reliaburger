@@ -557,7 +557,7 @@ fn operator_cidr_reaches_the_api_port_but_not_cluster_ports() {
         operator_cidrs: vec!["198.18.77.2/32".to_string()],
         ..PerimeterConfig::default()
     };
-    let ruleset = generate_ruleset(&config, &ClusterNodes::new()).unwrap();
+    let ruleset = generate_ruleset(&config, &ClusterNodes::new(), &Default::default()).unwrap();
     let mut nft = std::process::Command::new("ip")
         .args(["netns", "exec", &server_ns, "nft", "-f", "-"])
         .stdin(std::process::Stdio::piped())
@@ -829,11 +829,11 @@ fn published_ports_answer_members_only_and_rewrite_only_local_destinations() {
     let config = PerimeterConfig {
         management_port: 29117,
         operator_cidrs: vec![format!("{outsider}/32")],
-        // Ingress, also inside the range, answers everyone.
-        service_ports: vec![29117, 28080],
         ..PerimeterConfig::default()
     };
-    let ruleset = generate_ruleset(&config, &nodes).unwrap();
+    // Only the published port is in the set: ingress, also inside the
+    // range, answers everyone.
+    let ruleset = generate_ruleset(&config, &nodes, &[21000].into()).unwrap();
     let mut nft = std::process::Command::new("ip")
         .args(["netns", "exec", &node_ns, "nft", "-f", "-"])
         .stdin(std::process::Stdio::piped())
@@ -899,5 +899,133 @@ fn published_ports_answer_members_only_and_rewrite_only_local_destinations() {
         "(member→published port, outsider→published port, container→member's port, \
          operator→API port inside the range, \
          stranger→(ingress inside the range, API, published port))"
+    );
+}
+
+/// #2537: the perimeter closes the ports Bun has published and leaves the
+/// rest of `[network] port_range` to whoever listens there. Two workloads'
+/// ports, covered through the real `PublishedPorts` with `nft` inside a
+/// throwaway namespace, answer the cluster member and not the outsider; a
+/// host listener on a port nobody allocated answers both.
+///
+/// Then Bun "crashes": a new `PublishedPorts` starts from nothing, its
+/// allocator holding only the adopted workload's port. Its first rebuild
+/// keeps that port closed and lets the gone workload's port go.
+#[tokio::test]
+#[ignore = "requires root, ip and nft; applies the perimeter ruleset inside isolated namespaces; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones() {
+    use reliaburger::firewall::published::{Nft, PublishedPorts};
+    use reliaburger::firewall::rules::{ClusterNodes, PerimeterConfig, generate_ruleset};
+    use reliaburger::grill::port::PortAllocator;
+    use std::net::Ipv4Addr;
+
+    assert!(nix::unistd::geteuid().is_root());
+    let pid = std::process::id();
+    let node_ns = format!("rbpub-node-{pid}");
+    let network_ns = format!("rbpub-net-{pid}");
+    let _cleanup = NamespaceCleanup(vec![node_ns.clone(), network_ns.clone()]);
+    let node_link = format!("rbpubn{pid}");
+    let network_link = format!("rbpubc{pid}");
+    for namespace in [&node_ns, &network_ns] {
+        ip(&["netns", "add", namespace]);
+        ip(&["-n", namespace, "link", "set", "lo", "up"]);
+    }
+    ip(&[
+        "link",
+        "add",
+        &node_link,
+        "netns",
+        &node_ns,
+        "type",
+        "veth",
+        "peer",
+        "name",
+        &network_link,
+        "netns",
+        &network_ns,
+    ]);
+    let node = Ipv4Addr::new(198, 18, 79, 1);
+    let member = Ipv4Addr::new(198, 18, 79, 2);
+    let outsider = Ipv4Addr::new(198, 18, 79, 3);
+    ip(&[
+        "-n",
+        &node_ns,
+        "addr",
+        "add",
+        "198.18.79.1/24",
+        "dev",
+        &node_link,
+    ]);
+    for address in ["198.18.79.2/24", "198.18.79.3/24"] {
+        ip(&[
+            "-n",
+            &network_ns,
+            "addr",
+            "add",
+            address,
+            "dev",
+            &network_link,
+        ]);
+    }
+    ip(&["-n", &node_ns, "link", "set", &node_link, "up"]);
+    ip(&["-n", &network_ns, "link", "set", &network_link, "up"]);
+
+    let nft = || {
+        Nft::with_command(
+            ["ip", "netns", "exec", &node_ns, "nft"]
+                .map(String::from)
+                .to_vec(),
+        )
+    };
+    let config = PerimeterConfig::default();
+    let nodes: ClusterNodes = [std::net::IpAddr::V4(member)].into();
+    let render = |ports: &std::collections::BTreeSet<u16>| generate_ruleset(&config, &nodes, ports);
+
+    let allocator = PortAllocator::new(21000, 21003).without_host_probe();
+    let published = PublishedPorts::new(allocator.clone(), nft());
+    published.set_enabled(true);
+    published.rebuild(render).await.unwrap();
+
+    // Two workloads publish their ports: each is covered before its
+    // listener exists, as a launch does.
+    let first = allocator.allocate().await.unwrap();
+    let second = allocator.allocate().await.unwrap();
+    published.cover(first).await.unwrap();
+    published.cover(second).await.unwrap();
+    let unused = (21000..21003)
+        .find(|port| ![first, second].contains(port))
+        .unwrap();
+    greeter(&node_ns, node, first, b'1');
+    greeter(&node_ns, node, second, b'2');
+    // Someone else's service, inside the range, on a port Bun never gave out.
+    greeter(&node_ns, node, unused, b'H');
+
+    let reach = |from: Ipv4Addr| {
+        in_namespace(&network_ns, move || {
+            [first, second, unused].map(|port| greeting_from(from, node, port))
+        })
+    };
+    assert_eq!(
+        (reach(outsider), reach(member)),
+        (
+            [None, None, Some(b'H')],
+            [Some(b'1'), Some(b'2'), Some(b'H')]
+        ),
+        "(outsider, member) → (first published, second published, unused)"
+    );
+
+    // A new Bun after a crash: only the first workload was adopted, so only
+    // its port is reserved. Covering a new port waits for the rebuild, which
+    // renders the adopted port and lets the gone workload's go.
+    let allocator = PortAllocator::new(21000, 21003).without_host_probe();
+    allocator.reserve(first).await.unwrap();
+    let restarted = PublishedPorts::new(allocator.clone(), nft());
+    restarted.set_enabled(true);
+    assert!(restarted.needs_rebuild());
+    assert_eq!(restarted.rebuild(render).await.unwrap(), [first].into());
+    assert_eq!(
+        reach(outsider),
+        [None, Some(b'2'), Some(b'H')],
+        "after the restart's rebuild: (adopted, released, unused)"
     );
 }

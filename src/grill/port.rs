@@ -149,6 +149,13 @@ impl PortAllocator {
         allocated.contains(&port)
     }
 
+    /// Every port currently allocated or reserved, in order. The perimeter
+    /// firewall closes exactly these to non-members (#2537).
+    pub async fn ports(&self) -> std::collections::BTreeSet<u16> {
+        let allocated = self.allocated.lock().await;
+        allocated.iter().copied().collect()
+    }
+
     /// Number of currently allocated ports.
     pub async fn allocated_count(&self) -> usize {
         let allocated = self.allocated.lock().await;
@@ -291,6 +298,16 @@ mod tests {
 
         alloc.release(port).await.unwrap();
         assert!(!alloc.is_allocated(port).await);
+    }
+
+    #[tokio::test]
+    async fn ports_lists_allocations_and_reservations_until_released() {
+        let alloc = PortAllocator::new(10000, 10010).without_host_probe();
+        let allocated = alloc.allocate().await.unwrap();
+        alloc.reserve(40000).await.unwrap();
+        assert_eq!(alloc.ports().await, [allocated, 40000].into());
+        alloc.release(allocated).await.unwrap();
+        assert_eq!(alloc.ports().await, [40000].into());
     }
 
     #[tokio::test]

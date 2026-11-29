@@ -152,6 +152,7 @@ pub(super) struct SidecarLaunchFailure {
 pub(super) async fn launch_sidecars<G: Grill>(
     grill: &G,
     secrets: &crate::sesame::secret_provider::SecretProviders,
+    perimeter: &crate::firewall::published::PublishedPorts,
     app_name: &str,
     namespace: &str,
     launches: &[SidecarLaunch],
@@ -166,7 +167,7 @@ pub(super) async fn launch_sidecars<G: Grill>(
             sidecar: launch.id.clone(),
             error: Box::new(error),
         };
-        super::launch::create_with_secrets(grill, secrets, target, &launch.spec)
+        super::launch::create_with_secrets(grill, secrets, perimeter, target, &launch.spec)
             .await
             .map_err(failed)?;
         grill.start(&launch.id).await.map_err(failed)?;
@@ -260,6 +261,7 @@ impl std::fmt::Display for RelaunchFailure {
 /// What a sidecar's restart alone needs besides the runtime and the launch.
 struct RelaunchContext {
     secrets: crate::sesame::secret_provider::SecretProviders,
+    perimeter: crate::firewall::published::PublishedPorts,
     app_name: String,
     namespace: String,
     /// The node's host-path policy, to approve the launch's host paths again
@@ -281,6 +283,7 @@ async fn relaunch<G: Grill>(
 ) -> Result<(), RelaunchFailure> {
     let RelaunchContext {
         secrets,
+        perimeter,
         app_name,
         namespace,
         host_paths,
@@ -314,6 +317,7 @@ async fn relaunch<G: Grill>(
     let started = launch_sidecars(
         &grill,
         &secrets,
+        &perimeter,
         &app_name,
         &namespace,
         std::slice::from_ref(&launch),
@@ -1055,6 +1059,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             let grill = self.supervisor.grill().clone();
             let context = RelaunchContext {
                 secrets: self.secret_providers.clone(),
+                perimeter: self.published_ports.clone(),
                 app_name,
                 namespace,
                 host_paths: self.supervisor.host_path_policy(),

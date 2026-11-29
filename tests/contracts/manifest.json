@@ -8326,6 +8326,33 @@
       ]
     },
     {
+      "id": "issue-2537-legacy-oci-owned_network-an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones",
+      "issue": 2537,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_network-an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones",
+          "binary": "reliaburger::owned_network",
+          "test": "an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_network.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-734-rootless-test-cleanup",
       "issue": 734,
       "promise": "A failed rootless OCI test leaves none of its network helpers running.",

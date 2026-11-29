@@ -220,7 +220,8 @@ UDP 67 (ProxyDHCP; not with `--mode-dhcp-proxy`), UDP 4011 (ProxyDHCP), UDP 69
 (TFTP) and TCP 8080 (HTTP, `--http-port`).
 
 On a clustered Linux node, Bun's perimeter firewall drops 9117, 9443–9445 and
-the host port range for anyone but cluster members, `[security]
+the host ports it has published (not the rest of the range) for anyone but
+cluster members, `[security]
 bootstrap_peers` (API and cluster ports) and `[security] operator_cidrs` (API
 port only). Loopback is always allowed.
 

@@ -165,6 +165,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             stop_confirmation_timeout: self.stop_confirmation_timeout,
             egress: self.egress_resolver(),
             secrets: self.secret_providers.clone(),
+            perimeter: self.published_ports.clone(),
         };
         let worker_task = tokio::spawn(async move {
             worker.run_deploy(config, forward_tx).await;
@@ -1069,8 +1070,9 @@ pub(super) struct LaunchTarget<'a> {
     pub(super) namespace: &'a str,
 }
 
-/// Resolve `spec`'s `PROVIDER[...]` env values, then create the instance
-/// from the resolved spec (#1123). Returns the spec it was created from, so
+/// Resolve `spec`'s `PROVIDER[...]` env values, close its host port to
+/// non-members, then create the instance from the resolved spec (#1123,
+/// #2537). Returns the spec it was created from, so
 /// its init containers get the same environment.
 ///
 /// This runs on a deploy or restart task, never on the agent loop: a
@@ -1085,6 +1087,7 @@ pub(super) struct LaunchTarget<'a> {
 pub(super) async fn create_with_secrets<'s, G: Grill>(
     grill: &G,
     providers: &crate::sesame::secret_provider::SecretProviders,
+    perimeter: &crate::firewall::published::PublishedPorts,
     target: LaunchTarget<'_>,
     spec: &'s crate::grill::oci::OciSpec,
 ) -> Result<std::borrow::Cow<'s, crate::grill::oci::OciSpec>, crate::grill::GrillError> {
@@ -1109,6 +1112,16 @@ pub(super) async fn create_with_secrets<'s, G: Grill>(
     } else {
         std::borrow::Cow::Borrowed(spec)
     };
+    // The port joins the perimeter's set before anything can listen on it,
+    // so it's never open to outsiders, not even for a moment (#2537).
+    if let Some(mapping) = &launch.port_mapping {
+        perimeter.cover(mapping.host_port).await.map_err(|error| {
+            crate::grill::GrillError::StartFailed {
+                instance: target.instance_id.clone(),
+                reason: error.to_string(),
+            }
+        })?;
+    }
     grill.create(target.instance_id, &launch).await?;
     Ok(launch)
 }
