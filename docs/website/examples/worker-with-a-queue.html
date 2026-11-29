@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A worked Reliaburger example: Redis as a queue on a managed volume and three workers taking jobs off it, with the config, commands and output.">
+  <meta name="theme-color" content="#181b19">
+  <title>A worker with a queue · Reliaburger examples</title>
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="../comparisons.css">
+  <link rel="alternate" type="text/markdown" href="worker-with-a-queue.md">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="page">
+    <header class="masthead">
+      <a class="wordmark" href="../" aria-label="Reliaburger home"><span class="mark" aria-hidden="true">r/</span>reliaburger</a>
+      <nav aria-label="Main navigation"><a href="../#install">Install</a><a href="./">Examples</a><a href="../compare/">Compare</a><a href="https://github.com/reliaburger/reliaburger">GitHub ↗</a></nav>
+    </header>
+    <main id="main" class="comparison-page">
+      <div class="comparison-intro"><div class="eyebrow">WORKED EXAMPLE · BACKGROUND WORK</div><h1>A worker with a queue.</h1><p class="lede">Redis holds a list of jobs, and three workers take them off one at a time. The workers are ordinary apps without a port: nothing calls them, they just run.</p></div>
+      <section id="shape"><h2>What you'll run <a class="permalink" href="#shape" aria-label="Link to what you'll run">#</a></h2>
+<aside class="comparison-note"><p><strong>Before you start:</strong> the checks need only <code>relish</code>; running it needs a cluster. The laptop quickstart is enough: see <a href="../#install">Install</a>.</p></aside>
+<ul><li><code>queue</code>: the official <code>redis:7-alpine</code> image with its append-only file on a managed volume, so queued jobs survive a restart.</li><li><code>worker</code>: three replicas. Here each one is a shell loop around <code>redis-cli BLPOP</code>, which waits for a job and prints it. Yours is your own image.</li></ul>
+      </section>
+      <section id="config"><h2>The config <a class="permalink" href="#config" aria-label="Link to the config">#</a></h2>
+<div class="terminal"><div class="terminal-heading">FILE <span>queue.toml</span></div><pre><code class="language-toml"># The queue: Redis, its append-only file on a managed volume.
+[app.queue]
+image = "redis:7-alpine"
+command = ["redis-server", "--appendonly", "yes", "--dir", "/data"]
+port = 6379
+memory = "64Mi-256Mi"
+
+[[app.queue.volumes]]
+path = "/data"
+
+# The workers: no port, so no address and no route in. Each takes the
+# next job off the list, waits while it's empty, and exits on SIGTERM.
+[app.worker]
+image = "redis:7-alpine"
+command = ["/bin/sh", "-c", "trap 'exit 0' TERM; while true; do redis-cli -h queue BLPOP jobs 0 &amp; wait $! || sleep 1; done"]
+replicas = 3
+cpu = "50m-200m"
+memory = "16Mi-64Mi"</code></pre></div>
+<p><code>command</code> replaces the image's entrypoint, as Kubernetes' <code>command</code> does. The workers reach Redis as <code>queue</code>, its app name, through the cluster's DNS. An app without a <code>port</code> gets no address, no service name and no route in, which is what a worker wants.</p>
+<p>When an instance stops (a deploy, a scale down, a drained node), Bun sends it SIGTERM and waits before it kills it. With the <code>trap</code>, and <code>redis-cli</code> run in the background for the shell to <code>wait</code> on, this one exits at once, even mid-<code>BLPOP</code>: it has no job in hand to lose. A worker in the middle of a job should finish it first; set <code>stop_grace = "2m"</code> on the app to give it two minutes.</p>
+      </section>
+      <section id="check"><h2>Check it <a class="permalink" href="#check" aria-label="Link to checking it">#</a></h2>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish lint queue.toml</code></pre></div>
+<div class="terminal"><div class="terminal-heading">OUTPUT <span>relish lint queue.toml</span></div><pre><code class="language-text">config valid: 2 app(s), 0 job(s)</code></pre></div>
+      </section>
+      <section id="run"><h2>Run it <a class="permalink" href="#run" aria-label="Link to running it">#</a></h2>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish apply queue.toml --wait
+relish exec queue -- redis-cli LPUSH jobs resize-photo-42
+relish logs worker</code></pre></div>
+<p><code>relish exec</code> runs one command in a <code>queue</code> instance, here pushing a job. Redis answers with the list's new length:</p>
+<div class="terminal"><div class="terminal-heading">ON YOUR CLUSTER <span>relish exec queue -- redis-cli LPUSH jobs resize-photo-42</span></div><pre><code class="language-text">1</code></pre></div>
+<p>One worker takes it, and <code>redis-cli</code> prints the list's name and the job:</p>
+<div class="terminal"><div class="terminal-heading">ON YOUR CLUSTER <span>relish logs worker</span></div><pre><code class="language-text">jobs
+resize-photo-42</code></pre></div>
+<p>When the lines come from more than one instance, each starts with the instance's name, such as <code>[default__worker-1]</code>. A worker that started before the queue was up also printed <code>redis-cli</code>'s complaint that it couldn't connect, once a second until it could.</p>
+      </section>
+      <section id="next"><h2>Make it yours <a class="permalink" href="#next" aria-label="Link to making it yours">#</a></h2>
+<ul><li>More work, more workers: <code>relish scale worker --replicas 6</code>. It lasts until you apply the file again, which puts back the file's count.</li><li><code>BLPOP</code> takes a job off the list for good, so a worker that dies mid-job loses it. For at-least-once delivery, move it to a processing list with <code>BLMOVE</code> and remove it when done, or run a queue that acknowledges messages (RabbitMQ, NATS) as an app the same way.</li><li>Work that comes in batches rather than as a stream fits <a href="./batch-array">a batch array</a> better: the cluster tracks every task's result and retries.</li></ul>
+      </section>
+    </main>
+    <footer><span>Reliaburger · by Miko Pawlikowski</span><a href="./">All examples</a><span class="footer-note">Every config and command on this page is checked by the test suite (tests/suite/gallery.rs). Static HTML and CSS. No tracking or third-party requests.</span></footer>
+  </div>
+  <script src="../assets/copy.js" defer></script>
+</body>
+</html>
