@@ -84,7 +84,12 @@ tasks or memory (8) stay off. Physical access is still root. The drop-ins and
 the sysctl live in `/usr`, so an update brings them; the masks are in `/etc`,
 where etc-sync adds them on existing nodes. `image/tests/local_keyboard.py`
 checks the config in its unit test and each built image's `/usr` partition
-(with its factory `/etc`) in CI, settling every value as systemd would.
+(with its factory `/etc`) in CI, settling every value as systemd would. It
+also holds the two things the hardening mustn't take away: the console unit
+is present, unmasked and still owns tty1 (`StandardInput=tty`,
+`TTYPath=/dev/tty1`), and the SysRq mask keeps all three of S, U and B. A
+value of 0 fails as surely as one that adds signalling, because it leaves a
+hung node with no login nothing but the plug.
 
 ## 2. `relish netboot`
 

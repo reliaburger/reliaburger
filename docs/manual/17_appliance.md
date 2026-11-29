@@ -800,9 +800,10 @@ seconds for the stick. So a stick left in later changes nothing.
 
 ## The keyboard and the screen
 
-An appliance has no login. Its monitor, on tty1, shows the status screen:
-the node's name, cluster, address and MAC, whether bun is up and, until
-it's claimed, its claim key. A keyboard plugged into it can do very little:
+An appliance has no login. Its monitor, on tty1, shows the console
+dashboard ("The console", below), and its keys (the tab numbers, the arrows,
+scrolling) work as usual. Beyond that, a keyboard plugged into it can do
+very little:
 
 - **Other consoles are blank.** Alt-F2 to Alt-F6 still switch, but there's
   no login prompt on any of them. Root's password is locked, so there was
@@ -811,9 +812,9 @@ it's claimed, its claim key. A keyboard plugged into it can do very little:
 - **Magic SysRq** does three things: Alt-SysRq-S syncs the disks, -U
   remounts them read-only and -B reboots at once (SysRq is Print Screen on
   most keyboards). On a node that's hung, with no login to restart it from,
-  S, U, then B is gentler on its data than pulling the plug. Everything
-  else SysRq can do (killing processes, dumping memory or tasks onto the
-  screen) is off.
+  S, U, then B is gentler on its data than pulling the plug, so it's the
+  one recovery the keyboard keeps on purpose. Everything else SysRq can do
+  (killing processes, dumping memory or tasks onto the screen) is off.
 - **The power button** shuts the node down cleanly.
 
 None of this is a security boundary. Anyone who can touch the machine can

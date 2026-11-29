@@ -50,7 +50,9 @@ class BuiltUsr(unittest.TestCase):
         self.usr = Path(self.tmp.name)
         self.etc = self.usr / "share" / "factory" / "etc"
         units = self.usr / "lib" / "systemd" / "system"
-        write(units / "reliaburger-console.service", "[Service]\n")
+        write(units / "reliaburger-console.service",
+              "[Unit]\nConflicts=getty@tty1.service\n\n"
+              "[Service]\nStandardInput=tty\nTTYPath=/dev/tty1\n")
         link(self.etc / "systemd" / "system" / "multi-user.target.wants" / "reliaburger-console.service",
              "/usr/lib/systemd/system/reliaburger-console.service")
         link(self.etc / "systemd" / "system" / "getty.target.wants" / "getty@tty1.service",
@@ -161,6 +163,33 @@ class BuiltUsr(unittest.TestCase):
     def test_the_console_not_enabled_fails(self):
         (self.etc / "systemd" / "system" / "multi-user.target.wants" / "reliaburger-console.service").unlink()
         self.assert_fails_with("reliaburger-console.service isn't enabled")
+
+    def test_the_console_moved_off_tty1_fails(self):
+        (self.usr / "lib" / "systemd" / "system" / "reliaburger-console.service").write_text(
+            "[Unit]\nConflicts=getty@tty1.service\n\n[Service]\nStandardInput=tty\nTTYPath=/dev/tty2\n")
+        self.assert_fails_with("TTYPath", "/dev/tty2")
+
+    def test_the_console_without_the_keyboard_fails(self):
+        # StandardInput=tty is what makes tty1 the console's controlling
+        # terminal, so its tab keys work.
+        (self.usr / "lib" / "systemd" / "system" / "reliaburger-console.service").write_text(
+            "[Unit]\nConflicts=getty@tty1.service\n\n[Service]\nTTYPath=/dev/tty1\n")
+        self.assert_fails_with("StandardInput")
+
+    def test_the_console_masked_fails(self):
+        link(self.etc / "systemd" / "system" / "reliaburger-console.service", "/dev/null")
+        self.assert_fails_with("reliaburger-console.service", "masked")
+
+    def test_sysrq_turned_off_entirely_loses_the_recovery_reboot(self):
+        # 0 shuts the keyboard tighter, but then a hung node with no login
+        # can only be restarted by pulling the plug.
+        write(self.etc / "sysctl.d" / "99-off.conf", "kernel.sysrq = 0\n")
+        self.assert_fails_with("kernel.sysrq is 0", "Alt-SysRq-S, U, B")
+
+    def test_sysrq_with_signalling_added_fails(self):
+        # 176 + 64: Alt-SysRq-E/I could kill bun from the keyboard.
+        write(self.etc / "sysctl.d" / "99-more.conf", "kernel.sysrq = 240\n")
+        self.assert_fails_with("kernel.sysrq is 240", "64")
 
     def test_usage_without_a_mode(self):
         self.assertEqual(run().returncode, 2)

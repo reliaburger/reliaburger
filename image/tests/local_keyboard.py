@@ -13,7 +13,13 @@ else the keyboard could do is off, or deliberately limited:
 - Ctrl-Alt-Del does nothing: ctrl-alt-del.target masked or absent (a
   preset disables reboot.target, whose alias it is), and PID 1's
   CtrlAltDelBurstAction=none, so seven quick presses don't force a reboot;
-- magic SysRq is 176: sync, remount read-only and reboot only.
+- magic SysRq is 176: sync, remount read-only and reboot only. That keeps
+  the operator's one recovery path on a node with no login, Alt-SysRq-S, U,
+  B to restart a hung node, and nothing that could signal bun.
+
+The console itself has to survive this: reliaburger-console.service is
+there, not masked, and owns tty1's keyboard (StandardInput=tty,
+TTYPath=/dev/tty1).
 
 `config` reads <image dir>/mkosi.extra, the files the image adds. `usr`
 reads a built image's /usr partition, extracted (fsck.erofs --extract), with
@@ -29,6 +35,9 @@ from pathlib import Path
 
 # 16 sync, 32 remount read-only, 128 reboot and power off.
 SYSRQ = "176"
+SYSRQ_BITS = {2: "console log level", 4: "keyboard control", 8: "dumps onto the screen",
+              16: "sync", 32: "remount read-only", 64: "signalling processes",
+              128: "reboot", 256: "real-time nice"}
 MASKED = ("getty-static.service",)
 CTRL_ALT_DEL = "ctrl-alt-del.target"
 # systemd's 90-systemd.preset enables reboot.target, whose Alias= is
@@ -163,6 +172,45 @@ def ctrl_alt_del(tree):
     return problems
 
 
+def sysrq_problem(value, where):
+    """Why a kernel.sysrq value isn't 176, in the operator's terms."""
+    at = f" ({where})" if where else ""
+    if value is None:
+        return f"kernel.sysrq is the kernel default{at}, not {SYSRQ}"
+    try:
+        bits = int(value, 0)
+    except ValueError:
+        return f"kernel.sysrq is {value}{at}, not {SYSRQ}"
+    if bits == 1:
+        return f"kernel.sysrq is 1{at}, not {SYSRQ}: every SysRq function is on"
+    wanted = int(SYSRQ)
+    missing = [f"{b} {n}" for b, n in SYSRQ_BITS.items() if wanted & b and not bits & b]
+    extra = [f"{b} {n}" for b, n in SYSRQ_BITS.items() if bits & b and not wanted & b]
+    why = []
+    if missing:
+        why.append(f"without {', '.join(missing)}, Alt-SysRq-S, U, B can't restart a hung node")
+    if extra:
+        why.append(f"{', '.join(extra)} shouldn't be on the keyboard")
+    return f"kernel.sysrq is {value}{at}, not {SYSRQ}: {'; '.join(why)}"
+
+
+def console(tree):
+    """The status screen still owns tty1 and its keyboard."""
+    unit = tree.usr / "lib" / "systemd" / "system" / CONSOLE
+    if not unit.is_file():
+        return [f"no {CONSOLE}: tty1 would have no status screen"]
+    problems = []
+    for base in (tree.etc / "systemd" / "system", tree.usr / "lib" / "systemd" / "system"):
+        if masked(base / CONSOLE):
+            problems.append(f"{base / CONSOLE}: {CONSOLE} is masked: tty1 would have no status screen")
+    for key, want in (("TTYPath", "/dev/tty1"), ("StandardInput", "tty")):
+        value, _ = setting(tree, [unit], "Service", key)
+        if value != want:
+            problems.append(f"{CONSOLE}'s {key} is {value or 'unset'}, not {want}: "
+                            "the console must own tty1's screen and keyboard")
+    return problems
+
+
 def check(tree, built):
     problems = []
     logind = conf_d(tree, "systemd/logind.conf", "systemd/logind.conf.d")
@@ -182,13 +230,11 @@ def check(tree, built):
     problems += ctrl_alt_del(tree)
     value, where = sysctl(tree, "kernel.sysrq")
     if value != SYSRQ:
-        problems.append(f"kernel.sysrq is {value or 'the kernel default'}"
-                        f"{f' ({where})' if where else ''}, not {SYSRQ}")
+        problems.append(sysrq_problem(value, where))
     for path in vt_units_wanted(tree):
         if VT_UNIT.match(path.name).group(1) != "1":
             problems.append(f"{path}: enables a login on a VT other than tty1")
-    if not (tree.usr / "lib" / "systemd" / "system" / CONSOLE).is_file():
-        problems.append(f"no {CONSOLE}: tty1 would have no status screen")
+    problems += console(tree)
     if built and not (tree.etc / "systemd" / "system" / "multi-user.target.wants" / CONSOLE).is_symlink():
         problems.append(f"{CONSOLE} isn't enabled")
     return problems
