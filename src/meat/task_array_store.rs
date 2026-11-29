@@ -3646,51 +3646,110 @@ mod tests {
         assert_reopens(&arrays);
     }
 
+    /// Register a finite batch of `size` jobs at `at`: `j63` in namespace
+    /// `keep` and the rest in `default`. Cancel every job but `j63`, so the
+    /// running `j63` keeps the whole batch retained.
+    fn register_running_batch(
+        arrays: &mut TaskArrays,
+        ids: &mut impl FnMut() -> u64,
+        request_id: &str,
+        size: usize,
+        at: u64,
+    ) -> Result<u64, TaskArrayStoreError> {
+        let jobs = (0..size - 1)
+            .map(|n| (format!("j{n}"), "default"))
+            .chain([("j63".to_string(), "keep")])
+            .map(|(name, namespace)| {
+                let mut spec = *template();
+                spec.namespace = Some(namespace.into());
+                (name, spec)
+            })
+            .collect();
+        let write = TaskArrayWrite::RegisterJobs {
+            declared_images: Default::default(),
+            request_id: request_id.into(),
+            jobs,
+            submitted_at_epoch_secs: at,
+        };
+        let TaskArrayApplied::Registered { batch_id } = arrays.apply(&write, &mut *ids)? else {
+            panic!("a finite batch registers");
+        };
+        let children: Vec<_> = arrays.manifest(batch_id).unwrap().cohorts.clone();
+        for (name, child) in children {
+            if name == "j63" {
+                continue;
+            }
+            arrays
+                .apply(
+                    &TaskArrayWrite::Cancel {
+                        batch_id: child,
+                        now_epoch_secs: at + 1,
+                    },
+                    || 0,
+                )
+                .unwrap();
+        }
+        Ok(batch_id)
+    }
+
     #[test]
     fn arrays_retained_by_running_batches_stay_within_decoder_bound() {
+        use sha2::{Digest, Sha256};
+        const LAST: usize = 2;
         let mut arrays = TaskArrays::default();
         let mut ids = counter();
-        let mut refused = 0;
-        for k in 0..32 {
-            let jobs = (0..64)
-                .map(|n| {
-                    let mut spec = *template();
-                    spec.namespace = Some(if n < 63 { "default" } else { "keep" }.into());
-                    (format!("j{n}"), spec)
-                })
+        // One real batch of the largest size, then copies of it written
+        // straight into the store under fresh IDs and request identities,
+        // until only `LAST` arrays fit. Registering every batch through
+        // `apply` reaches the same state, but takes seconds in a debug build
+        // and ran past nextest's limit under coverage (#2563).
+        let first = register_running_batch(&mut arrays, &mut ids, "r-0", MAX_FINITE_BATCH_JOBS, 10)
+            .unwrap();
+        let manifest = arrays.manifests[&first].clone();
+        for k in 1.. {
+            let room = MAX_ARRAYS - LAST - arrays.arrays.len();
+            if room == 0 {
+                break;
+            }
+            let request_id = format!("r-{k}");
+            let mut copy = manifest.clone();
+            copy.name = format!(
+                "jobs-{}",
+                &hex::encode(Sha256::digest(request_id.as_bytes()))[..32]
+            );
+            // A partial copy still holds the running `j63`.
+            let (running, cancelled): (Vec<_>, Vec<_>) = copy
+                .cohorts
+                .into_iter()
+                .partition(|(name, _)| name == "j63");
+            copy.cohorts = running
+                .into_iter()
+                .chain(cancelled.into_iter().take(room - 1))
                 .collect();
-            let write = TaskArrayWrite::RegisterJobs {
-                declared_images: Default::default(),
-                request_id: format!("r-{k}"),
-                jobs,
-                submitted_at_epoch_secs: 10,
-            };
-            let Ok(TaskArrayApplied::Registered { batch_id }) = arrays.apply(&write, &mut ids)
-            else {
-                refused += 1;
-                continue;
-            };
-            let children: Vec<_> = arrays.manifest(batch_id).unwrap().cohorts.clone();
-            for (name, child) in children {
-                if name == "j63" {
-                    continue;
-                }
-                arrays
-                    .apply(
-                        &TaskArrayWrite::Cancel {
-                            batch_id: child,
-                            now_epoch_secs: 11,
-                        },
-                        || 0,
-                    )
-                    .unwrap();
+            for (_, child) in &mut copy.cohorts {
+                let id = ids();
+                let record = arrays.arrays[child].clone();
+                let mut run = arrays.jobs.run(*child).unwrap().clone();
+                run.trigger = crate::meat::job::RunTrigger::Manual {
+                    request_id: request_id.clone(),
+                };
+                arrays.arrays.insert(id, record);
+                arrays.jobs.record_run(id, run);
+                *child = id;
             }
-            // Reopening a store this size is slow in a debug build: check
-            // every eighth batch, and the final state below.
-            if k % 8 == 7 {
-                assert_reopens(&arrays);
-            }
+            copy.request = Some((request_id, manifest.request.clone().unwrap().1));
+            arrays.manifests.insert(ids(), copy);
         }
+
+        // The last batch that fits goes through `apply`, leaving the store
+        // exactly at the bound with every array retained by a running batch.
+        register_running_batch(&mut arrays, &mut ids, "last", LAST, 10).unwrap();
+        assert_eq!(arrays.arrays.len(), MAX_ARRAYS);
+
+        // Nothing more fits. Another finite batch meets the job-run cap,
+        // which equals `MAX_ARRAYS`; a manifest, which adds no job runs,
+        // meets the array cap #2365 added.
+        assert!(register_running_batch(&mut arrays, &mut ids, "over", LAST, 12).is_err());
         let mut extra = manifest_write("extra", 4);
         if let TaskArrayWrite::RegisterManifest {
             submitted_at_epoch_secs,
@@ -3699,12 +3758,12 @@ mod tests {
         {
             *submitted_at_epoch_secs = 12;
         }
-        if arrays.apply(&extra, &mut ids).is_err() {
-            refused += 1;
-        }
+        assert!(matches!(
+            arrays.apply(&extra, &mut ids),
+            Err(TaskArrayStoreError::TooManyArrays { .. })
+        ));
+        assert_eq!(arrays.arrays.len(), MAX_ARRAYS);
         assert_reopens(&arrays);
-        assert!(arrays.arrays.len() <= MAX_ARRAYS);
-        assert!(refused > 0, "something must have been refused at the cap");
     }
 
     /// Generated lifecycles through the store's own transitions (#1060): the
