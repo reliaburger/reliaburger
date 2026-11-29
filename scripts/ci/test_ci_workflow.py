@@ -1893,6 +1893,23 @@ class ApplianceTests(unittest.TestCase):
         self.assertIn("if: env.NEXT_VERSION != ''", upload)
         self.assertIn("lab-release.sh", self.step("Lay out the next version as a release"))
 
+    def test_every_build_lists_its_buns_cluster_formats_before_signing(self):
+        # bun and relish refuse an OS update whose image's bun speaks other
+        # cluster formats, or doesn't say (#2566), so every build, the lab's
+        # next and broken ones too, lists what its bun answers.
+        names = [s.split("- name: ", 1)[1].split("\n", 1)[0] for s in self.image if "- name: " in s]
+        read = names.index("Read bun's cluster formats")
+        self.assertEqual(names[read - 1], "Fetch bun and relish")
+        self.assertLess(read, names.index("Break bun on purpose (spike S4)"))
+        self.assertIn("bin/bun --compatibility", self.step("Read bun's cluster formats"))
+        listed = self.step("List the netboot files and bun's formats in SHA256SUMS")
+        self.assertIn("os_release.py\" compatibility", listed)
+        for version in ("IMAGE_VERSION", "NEXT_VERSION", "BROKEN_VERSION"):
+            self.assertIn(f'--version "${version}', listed)
+        self.assertLess(names.index("List the netboot files and bun's formats in SHA256SUMS"),
+                        names.index("Sign (throwaway key)"))
+        self.assertIn("image/mkosi.output/*.compatibility.json", self.step("Upload the image"))
+
     def test_dispatched_lab_builds_keep_their_artefacts_a_week(self):
         for name in ["Upload the image", "Upload the next version"]:
             with self.subTest(step=name):

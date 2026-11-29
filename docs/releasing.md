@@ -926,7 +926,16 @@ it records a run.
 The move is a fresh cluster, as [from 0.2.0](#upgrading-from-020), with the
 same steps and the same losses.
 
-Six things to check before you start the fresh cluster:
+Seven things to check before you start the fresh cluster:
+
+- **Appliance clusters.** Each OS image carries its own bun, so an image
+  built with 0.3.4's bun crosses the same format change. Don't move a
+  0.3.3 appliance cluster to it with `relish os upgrade`: the first node
+  updated would refuse its own state and its peers. Reinstall the machines
+  with `relish netboot` and `relish machines claim` instead. 0.3.4's relish
+  and bun don't check this; from 0.3.5 both refuse such a rollout, and
+  any OS release that doesn't list its bun's formats
+  ([#2566](https://github.com/reliaburger/reliaburger/issues/2566)).
 
 - **Node names.** `[node] name` must be one DNS label: 1 to 63 lowercase
   letters, digits and `-`. Bun refuses to start otherwise, and

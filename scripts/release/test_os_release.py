@@ -1,5 +1,6 @@
 """Tests for os_release.py: signing, the channel document and a CI lab
-build's channel, versions, the quiet-week check and pruning."""
+build's channel, the image bun's cluster formats, versions, the quiet-week
+check and pruning."""
 import contextlib
 import io
 import json
@@ -133,6 +134,66 @@ class LabChannel(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             os_release.main(["lab-channel", "--key", str(self.dir / "missing.der"), "--version", "2026.41.8",
                              "--out", str(self.dir / "out"), f"x86_64={self.next}"])
+
+
+class Compatibility(unittest.TestCase):
+    """The image bun's cluster formats, listed in SHA256SUMS before it's
+    signed, so a node and relish can refuse an OS update that would cross a
+    format change (#2566)."""
+
+    VERSION = "2026.48.0"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.sums = self.dir / f"reliaburger-os_{self.VERSION}.SHA256SUMS"
+        self.sums.write_text(f"{'a' * 64}  reliaburger-os_{self.VERSION}.efi\n")
+        self.answer = self.dir / "answer.json"
+        # What `bun --compatibility` prints.
+        self.answer.write_text('{"protocol":62,"state":77,"version":"0.3.5"}\n')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_main(self, answer=None, directory=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return os_release.main(["compatibility", "--answer", str(answer or self.answer),
+                                    "--version", self.VERSION, str(directory or self.dir)])
+
+    def test_the_formats_file_is_written_and_listed_with_its_digest(self):
+        self.assertEqual(self.run_main(), 0)
+        formats = self.dir / f"reliaburger-os_{self.VERSION}.compatibility.json"
+        self.assertEqual(formats.read_bytes(), b'{"protocol":62,"state":77,"version":"0.3.5"}\n')
+        lines = self.sums.read_text().splitlines()
+        self.assertEqual(lines[0], f"{'a' * 64}  reliaburger-os_{self.VERSION}.efi")
+        self.assertEqual(lines[1], f"{os_release.sha256_file(formats)}  {formats.name}")
+
+    def test_an_answer_without_both_formats_is_refused(self):
+        for bad in ["", "{}", '{"protocol":62}', '{"protocol":62,"state":-1}',
+                    '{"protocol":true,"state":77}', '{"protocol":"62","state":77}', "[62,77]"]:
+            self.answer.write_text(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.run_main()
+        self.assertNotIn("compatibility", self.sums.read_text())
+
+    def test_a_signed_sums_file_is_never_changed(self):
+        # Listing it after signing would break the signature.
+        Path(str(self.sums) + ".sig").write_bytes(b"x" * 64)
+        with self.assertRaises(ValueError):
+            self.run_main()
+        self.assertNotIn("compatibility", self.sums.read_text())
+
+    def test_it_is_listed_once(self):
+        self.assertEqual(self.run_main(), 0)
+        with self.assertRaises(ValueError):
+            self.run_main()
+        self.assertEqual(self.sums.read_text().count("compatibility.json"), 1)
+
+    def test_it_needs_the_versions_sums(self):
+        empty = self.dir / "empty"
+        empty.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            self.run_main(directory=empty)
 
 
 class ShippedKey(unittest.TestCase):
