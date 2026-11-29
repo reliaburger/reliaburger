@@ -143,6 +143,9 @@ command = ["migrate", "up"]
 
 Init containers run one after another before the app starts, each to
 completion; a failure (or 300 seconds without finishing) fails the instance.
+A runtime that's slow to say how an init container is doing doesn't: Bun asks
+again, and fails the instance only when the runtime hasn't answered for 60
+seconds in a row, with "no state read answered for ..." in the reason.
 Each runs its own `image` (pulled, trust-checked and pinned to a digest like
 the app's), or the app's when it has none. It gets the app's environment,
 with secrets decrypted, and the app's volume and config-file mounts, so a

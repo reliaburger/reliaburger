@@ -145,8 +145,33 @@ use trace::MAX_CONCURRENT_TRACES;
 use trace::backend_addresses;
 
 /// Maximum time an init container may run before the deploy fails. Bounds the
-/// init wait so a hung init can't wedge the agent event loop indefinitely.
-const INIT_TIMEOUT_SECS: u64 = 300;
+/// init wait so a hung init can't hold its deploy indefinitely.
+const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long an init container's state reads may go unanswered in a row
+/// (`StateUnavailable`) before it counts as lost and the deploy fails
+/// (#2293). A disk stall has held a process owner for 27 s (#1902); this is
+/// twice that, with room to spare, as for a batch attempt's exit polls.
+const INIT_READ_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a deploy waits on each of its init containers.
+#[derive(Debug, Clone, Copy)]
+pub struct InitWait {
+    /// The most an init container may run before the deploy fails.
+    pub timeout: std::time::Duration,
+    /// How long its state reads may go unanswered in a row before it
+    /// counts as lost, within `timeout`.
+    pub patience: std::time::Duration,
+}
+
+impl Default for InitWait {
+    fn default() -> Self {
+        Self {
+            timeout: INIT_TIMEOUT,
+            patience: INIT_READ_PATIENCE,
+        }
+    }
+}
 
 /// Most bytes of an init container's captured stderr carried into its failure.
 /// Runc prints why it refused to start (an occupied cgroup, a missing binary)
@@ -1025,6 +1050,9 @@ pub struct BunAgent<G: Grill> {
     /// How long an ordinary stop waits after SIGTERM before SIGKILL.
     /// `STOP_GRACE_SECS` unless a test shortens it with `set_stop_grace`.
     stop_grace: std::time::Duration,
+    /// How long a deploy waits on each init container, and on its runtime
+    /// to answer about one. [`InitWait::default`] unless a test shortens it.
+    init_wait: InitWait,
     /// How long node shutdown may spend stopping instances gracefully:
     /// `SHUTDOWN_STOP_BUDGET` unless a test shortens it.
     shutdown_budget: std::time::Duration,
@@ -1261,6 +1289,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             health_inflight: std::collections::HashSet::new(),
             drains: new_shared_drains(),
             stop_grace: std::time::Duration::from_secs(STOP_GRACE_SECS),
+            init_wait: InitWait::default(),
             shutdown_budget: SHUTDOWN_STOP_BUDGET,
             pending_stops: PendingStops::new(),
             stop_waits: tokio::task::JoinSet::new(),
@@ -1435,6 +1464,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             health_inflight: std::collections::HashSet::new(),
             drains: new_shared_drains(),
             stop_grace: std::time::Duration::from_secs(STOP_GRACE_SECS),
+            init_wait: InitWait::default(),
             shutdown_budget: SHUTDOWN_STOP_BUDGET,
             pending_stops: PendingStops::new(),
             stop_waits: tokio::task::JoinSet::new(),
@@ -1778,6 +1808,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// of waiting the full ten seconds.
     pub fn set_stop_grace(&mut self, grace: std::time::Duration) {
         self.stop_grace = grace;
+    }
+
+    /// Override how long a deploy waits on each init container and on the
+    /// runtime to answer about one. Production keeps [`InitWait::default`];
+    /// tests whose runtime never answers on purpose use a short patience.
+    pub fn set_init_wait(&mut self, wait: InitWait) {
+        self.init_wait = wait;
     }
 
     /// Override how long node shutdown may spend stopping instances

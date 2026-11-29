@@ -2723,6 +2723,45 @@ The field is a `BTreeMap<String, EnvValue>`, so a value can be a `PROVIDER[name:
 
 The state transition path for apps with init containers is: Pending → Preparing → Initialising → Starting → HealthWait → Running. Without init containers, it's: Pending → Preparing → Starting → HealthWait → Running. The state machine validates both paths because we added Preparing → Initialising and Initialising → Starting as valid transitions.
 
+#### Slow to answer, or lost?
+
+The wait loop in that first listing has a `?` on its state read, and so did its successor in `DeployWorker::drive_initialisers` until 0.4.0. On runc, a state read goes through the instance's process owner, which has 2 s to answer. On a busy host it sometimes doesn't, and the read comes back `GrillError::StateUnavailable`: the runtime can't say yet. `?` turned that one late answer into a failed deploy ([#2293](https://github.com/reliaburger/reliaburger/issues/2293)), while the init container ran on, perfectly healthy.
+
+The batch runner had the same cliff on its exit polls, and chapter 17 tells how we fixed it there (#2288). The fix moved to `src/bun/unanswered.rs` so the init wait could share it. `UnansweredReads` counts the reads the runtime didn't answer in a row and remembers when the first one came back. Any answer resets both. `missed` returns an `Err` with the reason only once the misses have lasted the patience and there have been at least three of them. The init wait, now `DeployWorker::wait_for_initialiser`, matches on each answer instead of using `?`:
+
+```rust
+let read = match self.grill.state(init_id).await {
+    Ok(ContainerState::Stopped) => self.grill.exit_code(init_id).await.map(Some),
+    Ok(_) => Ok(None),
+    Err(error) => Err(error),
+};
+match read {
+    Ok(Some(Some(0))) => return Ok(None),
+    Ok(Some(Some(code))) => return Ok(Some(format!("exited with code {code}"))),
+    Ok(Some(None)) => return Ok(Some("stopped without an exit code".to_string())),
+    Ok(None) => unanswered.answered(),
+    Err(error @ crate::grill::GrillError::StateUnavailable { .. }) => {
+        if let Err(reason) = unanswered.missed(&error) {
+            break reason;
+        }
+    }
+    Err(error) => return Err(error.into()),
+}
+```
+
+`Ok(Some(Some(0)))` is a nested pattern: the read succeeded, the init had stopped, and its exit code was 0. Rust checks the arms top to bottom and refuses to compile a `match` that misses a case, so every shape of `Result<Option<Option<i32>>, _>` has to be handled here. Any error other than `StateUnavailable`, `NotFound` say, is an answer, and a bad one: it still fails the deploy at once.
+
+The hard part was the number. How long should a lost init hold a deploy? An init may run for 300 s (`InitWait::timeout`), and a test in `tests/ebpf.rs` injects an init the runtime never answers about. When we first just asked again, that test waited the whole 300 s, because "not answering" looked the same as "still running". So the wait has a second, shorter bound, `InitWait::patience`: 60 s of unanswered reads in a row, the same as a batch attempt's. The longest owner stall we've seen is 27 s (#1902), so 60 s is a slow runtime with room to spare, and anything longer is lost. Whichever bound comes first fails the init, with a reason that names it:
+
+```text
+init container 0 failed for instance default__web-0: no state read answered for 60.1s (29 in a row); last: ...: process owner is busy
+init container 0 failed for instance default__web-0: did not finish within 300s
+```
+
+Both bounds live in `InitWait`, a small `Copy` struct the agent hands each deploy worker. `BunAgent::set_init_wait` replaces it, which is how the eBPF test keeps its never-answering init to a 1 s patience instead of a minute.
+
+Four tests in `src/bun/agent/tests/mod.rs` pin the behaviour down with `MockGrill`. `an_init_state_read_the_runtime_did_not_answer_is_asked_again` leaves four state reads unanswered, then lets the init exit 0: the deploy must complete. Before the fix it failed on the first. `an_init_exit_code_read_the_runtime_did_not_answer_is_asked_again` does the same to the exit code read. `init_state_reads_unanswered_past_the_patience_fail_the_deploy` cuts the patience to 300 ms and never answers: the deploy must fail, saying for how long and why. `an_init_container_past_its_deadline_fails_the_deploy` keeps the init running past a 400 ms deadline. An init that exits non-zero still fails at once, as `deploy_with_failing_init_container_fails` has always checked.
+
 ### Restart re-drive
 
 When a health check fails or a job exits with a non-zero code, the agent calls `maybe_restart()`. If the restart policy allows it, `maybe_restart` transitions the instance back to Pending, increments the restart counter, and applies exponential backoff. But that leaves the instance sitting in Pending. Something needs to drive it through startup again.
