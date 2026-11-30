@@ -284,6 +284,21 @@ expression: "schema_of::<Envelope<Value>>()"
           "const": "local status",
           "description": "`relish local status -o json`, when there's no such cluster: the\nfailure is an envelope, so an agent can match `not_found` (#2577).",
           "type": "string"
+        },
+        {
+          "const": "local start",
+          "description": "`relish local start -o json`, when there's no such cluster.",
+          "type": "string"
+        },
+        {
+          "const": "local stop",
+          "description": "`relish local stop -o json`, when there's no such cluster.",
+          "type": "string"
+        },
+        {
+          "const": "local destroy",
+          "description": "`relish local destroy -o json`, when there's no such cluster.",
+          "type": "string"
         }
       ]
     },

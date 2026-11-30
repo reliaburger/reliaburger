@@ -2288,7 +2288,12 @@ and exits 5, the code `not_found` has in the agent envelope. With `-o json`
 it prints that envelope on stdout, `ok: false` with `error.code` set to
 `not_found` and the create command in `hint`, because an agent matches codes,
 not sentences. The successful `-o json` answer stays the plain status object
-the qualification scripts already read; only the failure is an envelope. A
+the qualification scripts already read; only the failure is an envelope, so
+an agent tells the two apart by whether `ok` is there. The review noticed
+that `start`, `stop` and `destroy` also exited 5 for a missing cluster, but
+printed only the human line on stderr, so an agent that saw exit 5 found
+nothing on stdout. They now print the same envelope, with `command` set to
+`local start`, `local stop` or `local destroy`. A
 cluster that exists but isn't ready still exits 1, so a script can tell "no
 such cluster" from "not healthy yet". The tests run the real `relish` binary
 against an empty `RELIABURGER_HOME` and against a destroyed cluster's
