@@ -717,13 +717,18 @@ impl<T: MustardTransport> MustardNode<T> {
     /// Send one datagram. A failure is counted and logged at a bounded
     /// rate, never dropped silently: a node whose ACKs can't leave looks
     /// dead to its peers, and the log is how an operator finds out why.
+    ///
+    /// Only a datagram the transport took counts its updates as sent: a
+    /// local error such as no route means it never left the node.
     async fn send(&mut self, target: SocketAddr, message: &GossipMessage) {
         self.note_sent(message);
-        self.stats.record_sent(message.payload.updates().len());
-        if let Err(error) = self.transport.send(target, message).await
-            && let Some(line) = self.send_failures.record(Instant::now(), target, &error)
-        {
-            eprintln!("{line}");
+        match self.transport.send(target, message).await {
+            Ok(()) => self.stats.record_sent(message.payload.updates().len()),
+            Err(error) => {
+                if let Some(line) = self.send_failures.record(Instant::now(), target, &error) {
+                    eprintln!("{line}");
+                }
+            }
         }
     }
 
@@ -2693,6 +2698,27 @@ mod tests {
         let carried = u64::try_from(reply.payload.updates().len()).unwrap();
         assert!(carried > 0, "the answer piggybacks the news about n3");
         assert_eq!(stats.updates_sent(), carried);
+    }
+
+    #[tokio::test]
+    async fn an_update_whose_send_fails_is_not_counted_as_sent() {
+        let net = InMemoryNetwork::new();
+        let t1 = net.register(addr(1)).await;
+        let mut node = MustardNode::new(NodeId::new("n1"), addr(1), fast_config(), t1);
+        let stats = node.stats();
+        let updates = vec![MembershipUpdate {
+            node_id: NodeId::new("n3"),
+            address: addr(3),
+            state: NodeState::Alive,
+            incarnation: 1,
+        }];
+        let ping = GossipMessage::new(NodeId::new("n1"), 1, GossipPayload::Ping { updates });
+
+        // Nobody is registered at addr(9): the update never leaves, so a
+        // node whose sends all fail shows "out" standing still.
+        node.send(addr(9), &ping).await;
+        assert_eq!(node.send_failures.total, 1);
+        assert_eq!(stats.updates_sent(), 0);
     }
 
     #[tokio::test(start_paused = true)]

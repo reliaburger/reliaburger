@@ -2,8 +2,8 @@
 
 `seeded-pair.sh` presses every tab's key on node 1 through QEMU's monitor
 and reads tty1 after each. These tests run the helper against a stand-in
-monitor (a Unix socket that answers like QEMU's and redraws a fake screen
-file for each key) and `cat` of that file as the screen command, so they
+monitor (a Unix socket that answers like QEMU's HMP monitor, banner,
+echo and prompt included, and redraws a fake screen file for each key) and `cat` of that file as the screen command, so they
 need neither QEMU nor a VM.
 
     python3 -m unittest discover -s image/tests -p 'test_console_tabs.py'
@@ -35,17 +35,29 @@ def tab_bar(selected):
     )
 
 
+# What QEMU 11's HMP monitor sends when a client connects, and the prompt
+# it prints again after each command's output (checked against a real
+# `qemu-system-aarch64 -monitor unix:...`).
+BANNER = b"QEMU 11.1.3 monitor - type 'help' for more information\r\n(qemu) "
+PROMPT = b"(qemu) "
+
+
 class FakeMonitor:
     """A QEMU monitor socket whose `sendkey` redraws a screen file: number
     keys pick their tab, `right` steps, and a key in `dead` does nothing,
-    as on a console that reads no keys."""
+    as on a console that reads no keys. Like QEMU it greets each client
+    with its banner and prompt, echoes the command, prints an error for a
+    key in `refused`, then prompts again; `mute` stops it answering any
+    command, so only the banner arrives."""
 
-    def __init__(self, directory, dead=()):
+    def __init__(self, directory, dead=(), refused=(), mute=False):
         self.path = os.path.join(directory, "monitor")
         self.screen = Path(directory) / "screen"
         self.keys = []
         self.tab = 1
         self.dead = set(dead)
+        self.refused = set(refused)
+        self.mute = mute
         self.extra = {}
         self.draw()
         self.server = socket.socket(socket.AF_UNIX)
@@ -64,16 +76,30 @@ class FakeMonitor:
             except OSError:
                 return
             with connection:
-                line = connection.recv(4096).decode().strip()
-                key = line.removeprefix("sendkey ")
+                connection.sendall(BANNER)
+                line = b""
+                while not line.endswith(b"\n"):
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        break
+                    line += chunk
+                command = line.decode().strip()
+                key = command.removeprefix("sendkey ")
                 self.keys.append(key)
-                if key not in self.dead:
+                if self.mute:
+                    # Hold the connection until the client gives up.
+                    connection.recv(4096)
+                    continue
+                reply = command.encode() + b"\x1b[K\r\n"
+                if key in self.refused:
+                    reply += f"invalid parameter: {key}\r\n".encode()
+                elif key not in self.dead:
                     if key.isdigit():
                         self.tab = int(key)
                     elif key == "right":
                         self.tab = self.tab % len(TITLES) + 1
                     self.draw()
-                connection.sendall(b"(qemu) ")
+                connection.sendall(reply + PROMPT)
 
     def close(self):
         self.server.close()
@@ -109,6 +135,27 @@ class ConsoleTabsTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("key 4 didn't bring up [4 Cluster]", out)
         self.assertIn("[3 Workloads]", out)
+
+    def test_a_key_qemu_refuses_fails_with_its_message(self):
+        monitor = FakeMonitor(self.directory, refused={"3"})
+        self.addCleanup(monitor.close)
+        code, out = self.run_helper(monitor)
+        self.assertEqual(code, 1)
+        self.assertIn("QEMU refused sendkey 3: invalid parameter: 3", out)
+
+    def test_the_banner_alone_is_not_an_answer(self):
+        # QEMU's banner arrives before it has read the command, so taking
+        # it as the reply would let the helper close the socket too early.
+        monitor = FakeMonitor(self.directory, mute=True)
+        self.addCleanup(monitor.close)
+        with self.assertRaises(socket.timeout):
+            console_tabs.sendkey(monitor.path, "2", timeout_s=0.5)
+
+    def test_sendkey_returns_once_qemu_prompts_after_the_command(self):
+        monitor = FakeMonitor(self.directory)
+        self.addCleanup(monitor.close)
+        self.assertEqual(console_tabs.sendkey(monitor.path, "4"), "")
+        self.assertEqual(monitor.tab, 4)
 
     def test_expected_text_must_be_on_its_tab(self):
         monitor = FakeMonitor(self.directory)

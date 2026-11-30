@@ -56,8 +56,9 @@ impl GossipStats {
         self.inner.updates_received.load(Ordering::Relaxed)
     }
 
-    /// Membership updates sent since the node started, counting each
-    /// datagram that carried one, whether or not it arrived.
+    /// Membership updates sent since the node started: those in every
+    /// datagram that left the node. A datagram the network lost still
+    /// counts; one the node couldn't send at all doesn't.
     pub fn updates_sent(&self) -> u64 {
         self.inner.updates_sent.load(Ordering::Relaxed)
     }

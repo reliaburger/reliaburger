@@ -50,18 +50,38 @@ def parse_expect(values):
     return expect
 
 
-def sendkey(monitor, key):
-    """Type `key` on the VM's keyboard through its QEMU monitor socket."""
+# The HMP monitor's prompt. QEMU prints it after its banner when a client
+# connects, and again once it has run each command.
+PROMPT = b"(qemu) "
+
+
+def read_to_prompt(connection):
+    """Everything the monitor sends up to and including its next prompt."""
+    data = b""
+    while not data.endswith(PROMPT):
+        chunk = connection.recv(4096)
+        if not chunk:
+            raise ConnectionError(f"QEMU's monitor closed before its prompt, after {data!r}")
+        data += chunk
+    return data
+
+
+def sendkey(monitor, key, timeout_s=5):
+    """Type `key` on the VM's keyboard through its QEMU monitor socket.
+    Returns what QEMU printed for the command, empty when it took it.
+
+    QEMU greets a new client with a banner and a prompt before it reads
+    anything, so the banner says nothing about the command. The command's
+    own answer is QEMU's echo of it, a line break, any error, then the
+    prompt again, and only that prompt means the key was typed."""
     with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(timeout_s)
         connection.connect(monitor)
+        read_to_prompt(connection)
         connection.sendall(f"sendkey {key}\n".encode())
-        # The monitor answers with its prompt; reading it means the command
-        # was taken before the socket closes.
-        connection.settimeout(5)
-        try:
-            connection.recv(4096)
-        except socket.timeout:
-            pass
+        answer = read_to_prompt(connection)[: -len(PROMPT)]
+    _echo, _, output = answer.partition(b"\r\n")
+    return output.decode(errors="replace").strip()
 
 
 def read_screen(command):
@@ -108,7 +128,10 @@ def main(argv):
     except ValueError as error:
         parser.error(str(error))
     for key, tab in PRESSES:
-        sendkey(args.monitor, key)
+        refused = sendkey(args.monitor, key)
+        if refused:
+            print(f"console_tabs: QEMU refused sendkey {key}: {refused}")
+            return 1
         ok, screen = wait_for(tab, expect, command, args.wait)
         if not ok:
             wanted = [marker(tab)] + expect.get(tab, [])
