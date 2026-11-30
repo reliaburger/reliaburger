@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Worked Reliaburger examples for common shapes: a web app with Postgres, a worker with a queue, a cron job, a static site, an app from Kubernetes YAML and a batch array. Every config is tested.">
+  <meta name="theme-color" content="#181b19">
+  <title>Worked examples · Reliaburger</title>
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="../comparisons.css">
+  <link rel="alternate" type="text/markdown" href="index.md">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="page">
+    <header class="masthead">
+      <a class="wordmark" href="../" aria-label="Reliaburger home"><span class="mark" aria-hidden="true">r/</span>reliaburger</a>
+      <nav aria-label="Main navigation"><a href="../#install">Install</a><a href="./">Examples</a><a href="../compare/">Compare</a><a href="https://github.com/reliaburger/reliaburger">GitHub ↗</a></nav>
+    </header>
+    <main id="main" class="comparison-page">
+      <div class="comparison-intro"><div class="eyebrow">WORKED EXAMPLES</div><h1>Real apps, whole configs.</h1><p class="lede">Each example is a common shape with its full config, the commands to check and run it, and what they print. Copy one, change the image, and you're most of the way there.</p></div>
+      <section id="examples"><h2>The examples <a class="permalink" href="#examples" aria-label="Link to the examples">#</a></h2>
+<div class="reading-list"><article class="reading-item"><span class="filetype">APP AND DATABASE</span><h3><a href="./web-app-with-postgres">A web app with Postgres</a></h3><p>Two replicas behind the ingress, a migration hook, Postgres on a managed volume and an encrypted password.</p></article>
+<article class="reading-item"><span class="filetype">BACKGROUND WORK</span><h3><a href="./worker-with-a-queue">A worker with a queue</a></h3><p>Redis as a queue on a volume and three workers taking jobs off it, with a clean stop.</p></article>
+<article class="reading-item"><span class="filetype">SCHEDULED WORK</span><h3><a href="./cron-job">A cron job</a></h3><p>A job on a cron schedule, with retries, a deadline and what happens to a run that overlaps the next.</p></article>
+<article class="reading-item"><span class="filetype">INGRESS</span><h3><a href="./static-site">A static site behind ingress</a></h3><p>nginx serving a page by host name through the ingress built into every node.</p></article>
+<article class="reading-item"><span class="filetype">COMING FROM KUBERNETES</span><h3><a href="./from-kubernetes">An app from Kubernetes YAML</a></h3><p>A Deployment, Service, Ingress and ConfigMap imported into one app, and what the import approximates.</p></article>
+<article class="reading-item"><span class="filetype">BATCH WORK</span><h3><a href="./batch-array">A batch array</a></h3><p>A thousand indexed tasks from one template, with per-task results and retries.</p></article></div>
+      </section>
+      <section id="tested"><h2>How they're checked <a class="permalink" href="#tested" aria-label="Link to how the examples are checked">#</a></h2>
+<p>Every example is part of Reliaburger's test suite (<code>tests/suite/gallery.rs</code>), so an example can't quietly drift from the code. Each config passes <code>relish lint</code>; each <code>relish</code> command parses with the real CLI and exists in the release the installer installs; and every block headed <strong>OUTPUT</strong> is what the command prints, because the test runs it and compares. Output headed <strong>ON YOUR CLUSTER</strong> needs a running cluster, so the test can't run it.</p>
+<p>Every page has a Markdown copy beside it (add <code>.md</code> to the address), and <a href="../llms.txt">llms.txt</a> lists them, so your agent can read the same examples you do.</p>
+      </section>
+      <section id="start"><h2>Before you start <a class="permalink" href="#start" aria-label="Link to before you start">#</a></h2>
+<p>You need a cluster for everything but the checks. The laptop quickstart builds one in Linux VMs on a Mac with Apple silicon or a Linux machine: see <a href="../#install">Install</a>. On it, the ingress answers on port 18080 of your computer. The <a href="https://github.com/reliaburger/reliaburger/tree/main/docs/manual">manual</a> covers every field the examples use, and <code>relish manual</code> prints it.</p>
+      </section>
+    </main>
+    <footer><span>Reliaburger · by Miko Pawlikowski</span><a href="./">Worked examples</a><span class="footer-note">Every example is checked by the test suite (tests/suite/gallery.rs). Static HTML and CSS. No tracking or third-party requests.</span></footer>
+  </div>
+  <script src="../assets/copy.js" defer></script>
+</body>
+</html>

@@ -60,6 +60,7 @@ mod doc_snippets;
 mod documented_manifests;
 mod endpoint_withdrawal;
 mod fixture_scripts;
+mod gallery;
 mod gitops;
 mod hollow_grill;
 mod ingress;
