@@ -1432,7 +1432,7 @@ pub(super) async fn logs_archive_file_handler(
         if !metadata.is_file() {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         }
-        Ok((tokio::fs::File::open(&path).await?, metadata.len()))
+        Ok((crate::off_runtime_drop::open(&path).await?, metadata.len()))
     };
     match opened.await {
         Ok((file, size)) => (

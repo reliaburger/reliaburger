@@ -42,6 +42,7 @@ pub mod mustard;
 pub(crate) mod object_storage;
 #[cfg(test)]
 pub(crate) mod off_runtime;
+pub mod off_runtime_drop;
 pub mod onion;
 pub mod os;
 pub mod pickle;

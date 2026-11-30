@@ -1238,7 +1238,9 @@ impl<G: Grill + Clone + 'static> TaskRunner for OwnedRunner<G> {
             && let Some(stem) = self.runtime.log_stem(&id).await
         {
             for suffix in ["stdout", "stderr"] {
-                if let Ok(mut file) = tokio::fs::File::open(stem.with_extension(suffix)).await {
+                if let Ok(mut file) =
+                    crate::off_runtime_drop::open(stem.with_extension(suffix)).await
+                {
                     let mut head = vec![0; OUTPUT_KEEP_BYTES];
                     if let Ok(n) = file.read(&mut head).await {
                         output.push(&head[..n]);

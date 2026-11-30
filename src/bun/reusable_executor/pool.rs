@@ -755,6 +755,7 @@ impl<G: Grill + Clone + 'static> ReusablePool<G> {
         tokio::fs::remove_file(&socket).await?;
         context.socket_path = None;
         let native = connection.into_std()?;
+        // BLOCKING-OK: a directory's descriptor, made std at once; closing it never frees an inode
         let task = tokio::fs::File::open(context.base.join("task"))
             .await?
             .into_std()
@@ -984,6 +985,7 @@ impl<G: Grill + Clone + 'static> ReusablePool<G> {
         }
         tokio::fs::remove_file(context.directory.join("control")).await?;
         let native = connection.into_std()?;
+        // BLOCKING-OK: a directory's descriptor, made std at once; closing it never frees an inode
         let task = tokio::fs::File::open(context.base.join("task"))
             .await?
             .into_std()

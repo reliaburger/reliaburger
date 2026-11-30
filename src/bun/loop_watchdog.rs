@@ -15,11 +15,16 @@
 //! `[node] loop_stall_snapshot_ms`), it reads every thread of the process
 //! from `/proc/self/task/<tid>/` (name, state, wait channel, the syscall in
 //! flight and, for threads that aren't sleeping, the kernel stack) and
-//! writes one marked block to stderr, which the journal keeps:
+//! writes one marked block to stderr, which the journal keeps. For a thread
+//! in `D` whose syscall takes a file descriptor (`read`, `close`, `fsync`
+//! and so on), it also reads the link `fd/<fd>`, so the line names the file
+//! (#2565):
 //!
 //! ```text
-//! bun: agent loop stalled 812 ms in follow_up (consumer_sync/journal), 312 ms past its turn deadline; thread snapshot (pid 4242, 3 threads):
+//! bun: agent loop stalled 812 ms in follow_up (consumer_sync/journal), 312 ms past its turn deadline; thread snapshot (pid 4242, 4 threads):
 //! bun:   tid 4250 tokio-runtime-w D wchan=jbd2_log_wait_commit syscall=openat(0xffffff9c, 0xffff8000, 0x80241) [ran the agent loop]
+//! bun:     jbd2_log_wait_commit+0xc4/0x120
+//! bun:   tid 4252 tokio-runtime-w D wchan=jbd2_log_wait_commit syscall=read(0x90, 0xffff8000, 0x2000) fd 144 -> /var/lib/reliaburger/logs/web/0.log
 //! bun:     jbd2_log_wait_commit+0xc4/0x120
 //! bun:   tid 4251 tokio-runtime-w S wchan=futex_wait_queue syscall=futex(0xaaaa0000, 0x189, 0x0)
 //! bun:   tid 4260 loop-watchdog R [this watchdog]
@@ -384,8 +389,74 @@ pub struct ThreadSnapshot {
     pub wait_channel: Option<String>,
     /// The syscall in flight, described.
     pub syscall: Option<String>,
+    /// For a thread in uninterruptible sleep (`D`) in a syscall that takes
+    /// a file descriptor, that descriptor and the file it names (#2565).
+    pub file: Option<BlockedFile>,
     /// The kernel stack's frames, or why it couldn't be read.
     pub stack: Result<Vec<String>, String>,
+}
+
+/// The file a blocked thread's syscall is working on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedFile {
+    /// The descriptor, the syscall's first argument.
+    pub fd: u64,
+    /// What `readlink` on `fd/<fd>` gives (a path, which the kernel marks
+    /// ` (deleted)` once it's unlinked), or why it couldn't be read.
+    pub target: Result<String, String>,
+}
+
+/// Syscalls whose first argument is a file descriptor, by the names
+/// [`syscall_name`] gives them. `openat`, `statx` and the other `*at`
+/// calls are left out: their first argument is a directory, usually
+/// `AT_FDCWD`, and the file they work on is a path in user memory.
+const FD_SYSCALLS: &[&str] = &[
+    "read",
+    "write",
+    "pread64",
+    "pwrite64",
+    "readv",
+    "writev",
+    "lseek",
+    "fstat",
+    "close",
+    "fsync",
+    "fdatasync",
+    "syncfs",
+    "sync_file_range",
+    "fallocate",
+    "ftruncate",
+    "getdents64",
+    "flock",
+    "fcntl",
+    "ioctl",
+];
+
+/// The fd argument of a raw `syscall` entry, if its call takes one first.
+/// The kernel writes arguments in hex: `63 0x90 0xffff8000 0x2000 ...`.
+fn syscall_fd(raw: &str) -> Option<u64> {
+    let mut fields = raw.split_whitespace();
+    let number: libc::c_long = fields.next()?.parse().ok()?;
+    if !syscall_name(number).is_some_and(|name| FD_SYSCALLS.contains(&name)) {
+        return None;
+    }
+    let argument = fields.next()?;
+    u64::from_str_radix(argument.strip_prefix("0x").unwrap_or(argument), 16).ok()
+}
+
+/// What `fd` names, read from the thread's `fd/` directory. A thread
+/// shares its process's fd table, so this is `/proc/<pid>/fd/<fd>`.
+fn resolve_fd(directory: &Path, fd: u64) -> BlockedFile {
+    let target = std::fs::read_link(directory.join("fd").join(fd.to_string()))
+        .map(|target| target.display().to_string())
+        .map_err(|error| match error.kind() {
+            // close() takes the fd out of the table first and only then
+            // drops the file, so a thread blocked inside it (evicting an
+            // unlinked inode, say) has nothing left to resolve.
+            std::io::ErrorKind::NotFound => "not open: a close has already released it".to_string(),
+            _ => describe_error(&error),
+        });
+    BlockedFile { fd, target }
 }
 
 /// Every thread under `task_directory` (normally `/proc/self/task`), in tid
@@ -404,14 +475,23 @@ pub fn read_threads(task_directory: &Path) -> Result<Vec<ThreadSnapshot>, String
 
 fn read_thread(directory: &Path, tid: u32) -> ThreadSnapshot {
     let read = |name: &str| std::fs::read_to_string(directory.join(name));
+    let state = read("stat").ok().as_deref().and_then(parse_state);
+    let raw_syscall = read("syscall").ok();
+    // Only a thread in D: one sleeping in read() is waiting on a pipe or a
+    // socket, not on the disk.
+    let file = match (state, raw_syscall.as_deref().and_then(syscall_fd)) {
+        (Some('D'), Some(fd)) => Some(resolve_fd(directory, fd)),
+        _ => None,
+    };
     ThreadSnapshot {
         tid,
         name: read("comm")
             .map(|name| name.trim_end().to_string())
             .unwrap_or_else(|_| "?".to_string()),
-        state: read("stat").ok().as_deref().and_then(parse_state),
+        state,
         wait_channel: read("wchan").ok().as_deref().and_then(parse_wait_channel),
-        syscall: read("syscall").ok().as_deref().map(describe_syscall),
+        syscall: raw_syscall.as_deref().map(describe_syscall),
+        file,
         stack: read("stack")
             .map(|stack| parse_stack(&stack))
             .map_err(|error| describe_error(&error)),
@@ -562,6 +642,12 @@ fn thread_line(thread: &ThreadSnapshot, loop_thread: u32, own_thread: u32) -> St
     if let Some(syscall) = &thread.syscall {
         line.push_str(&format!(" syscall={syscall}"));
     }
+    if let Some(file) = &thread.file {
+        let target = match &file.target {
+            Ok(target) | Err(target) => target,
+        };
+        line.push_str(&format!(" fd {} -> {target}", file.fd));
+    }
     if thread.tid == loop_thread {
         line.push_str(" [ran the agent loop]");
     }
@@ -577,6 +663,10 @@ fn syscall_name(number: libc::c_long) -> Option<&'static str> {
         (libc::SYS_write, "write"),
         (libc::SYS_pread64, "pread64"),
         (libc::SYS_pwrite64, "pwrite64"),
+        (libc::SYS_readv, "readv"),
+        (libc::SYS_writev, "writev"),
+        (libc::SYS_lseek, "lseek"),
+        (libc::SYS_fstat, "fstat"),
         (libc::SYS_close, "close"),
         (libc::SYS_openat, "openat"),
         (libc::SYS_fsync, "fsync"),
@@ -945,6 +1035,7 @@ mod tests {
                 state: Some('D'),
                 wait_channel: Some("io_schedule".to_string()),
                 syscall: Some("fsync(0x5, 0x0, 0x0)".to_string()),
+                file: None,
                 stack: Ok((0..MAX_STACK_FRAMES)
                     .map(|frame| format!("frame_{frame}+0x10/0x20"))
                     .collect()),
@@ -981,6 +1072,159 @@ mod tests {
             None
         );
         assert_eq!(report(Verdict::Healthy, Some(turn), &settings), None);
+    }
+
+    /// A raw `syscall` entry for `number` with `fd` as its first argument,
+    /// in the kernel's hex.
+    #[cfg(target_os = "linux")]
+    fn raw_syscall(number: libc::c_long, fd: u64) -> String {
+        format!("{number} {fd:#x} 0xffff8000 0x2000 0x0 0x0 0x0 0xffffc000 0xaaaa0000\n")
+    }
+
+    /// A blocked thread in `/proc/self/task`, with its own view of the
+    /// process's fd table, as the kernel lays it out.
+    #[cfg(target_os = "linux")]
+    fn fixture_blocked_in(
+        root: &Path,
+        tid: u32,
+        state: char,
+        number: libc::c_long,
+        fd: u64,
+        target: Option<&str>,
+    ) {
+        fixture_task(
+            root,
+            tid,
+            &[
+                ("comm", "tokio-runtime-w\n"),
+                ("stat", &format!("{tid} (tokio-runtime-w) {state} 1 4242\n")),
+                ("wchan", "jbd2_log_wait_commit"),
+                ("syscall", &raw_syscall(number, fd)),
+            ],
+        );
+        let fds = root.join(tid.to_string()).join("fd");
+        std::fs::create_dir_all(&fds).unwrap();
+        if let Some(target) = target {
+            std::os::unix::fs::symlink(target, fds.join(fd.to_string())).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_blocked_threads_fd_is_resolved_to_the_file_it_names() {
+        let root = tempfile::tempdir().unwrap();
+        fixture_blocked_in(
+            root.path(),
+            1127,
+            'D',
+            libc::SYS_read,
+            0x90,
+            Some("/var/lib/reliaburger/logs/web/segment-17.log"),
+        );
+        let threads = read_threads(root.path()).unwrap();
+        assert_eq!(
+            threads[0].file,
+            Some(BlockedFile {
+                fd: 0x90,
+                target: Ok("/var/lib/reliaburger/logs/web/segment-17.log".to_string()),
+            })
+        );
+        let block = render("bun: stalled", 1, Ok(threads), 0, 0);
+        let line = block.lines().nth(1).unwrap();
+        assert!(
+            line.ends_with(
+                "syscall=read(0x90, 0xffff8000, 0x2000) fd 144 -> /var/lib/reliaburger/logs/web/segment-17.log"
+            ),
+            "{line}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_deleted_file_keeps_the_kernels_deleted_mark() {
+        let root = tempfile::tempdir().unwrap();
+        fixture_blocked_in(
+            root.path(),
+            1128,
+            'D',
+            libc::SYS_fsync,
+            7,
+            Some("/var/lib/reliaburger/metrics/chunk-3 (deleted)"),
+        );
+        let block = render("bun: stalled", 1, read_threads(root.path()), 0, 0);
+        assert!(
+            block.contains("fd 7 -> /var/lib/reliaburger/metrics/chunk-3 (deleted)"),
+            "{block}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_close_in_flight_has_already_let_go_of_its_fd() {
+        // close() takes the fd out of the table before the last reference
+        // to the file goes, so a thread blocked evicting the inode has
+        // nothing left to resolve.
+        let root = tempfile::tempdir().unwrap();
+        fixture_blocked_in(root.path(), 1087, 'D', libc::SYS_close, 0x4f, None);
+        let threads = read_threads(root.path()).unwrap();
+        assert_eq!(
+            threads[0].file,
+            Some(BlockedFile {
+                fd: 0x4f,
+                target: Err("not open: a close has already released it".to_string()),
+            })
+        );
+        let block = render("bun: stalled", 1, Ok(threads), 0, 0);
+        assert!(
+            block.contains("fd 79 -> not open: a close has already released it"),
+            "{block}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_blocked_threads_in_fd_calls_are_resolved() {
+        let root = tempfile::tempdir().unwrap();
+        // Sleeping in read(): waiting on a pipe or socket, not the disk.
+        fixture_blocked_in(root.path(), 10, 'S', libc::SYS_read, 3, Some("pipe:[42]"));
+        // In D, but openat's first argument is a directory fd (AT_FDCWD).
+        fixture_blocked_in(root.path(), 11, 'D', libc::SYS_openat, 3, Some("/"));
+        // In D in fdatasync: resolved.
+        fixture_blocked_in(
+            root.path(),
+            12,
+            'D',
+            libc::SYS_fdatasync,
+            3,
+            Some("/data/x"),
+        );
+        let threads = read_threads(root.path()).unwrap();
+        let files: Vec<Option<u64>> = threads
+            .iter()
+            .map(|thread| thread.file.as_ref().map(|file| file.fd))
+            .collect();
+        assert_eq!(files, vec![None, None, Some(3)]);
+    }
+
+    #[test]
+    fn a_thread_line_names_the_file_after_the_syscall() {
+        let thread = ThreadSnapshot {
+            tid: 9,
+            name: "tokio-runtime-w".to_string(),
+            state: Some('D'),
+            wait_channel: Some("jbd2_log_wait_commit".to_string()),
+            syscall: Some("read(0x90, 0x1, 0x2000)".to_string()),
+            file: Some(BlockedFile {
+                fd: 144,
+                target: Err("permission denied (needs root)".to_string()),
+            }),
+            stack: Ok(Vec::new()),
+        };
+        assert_eq!(
+            thread_line(&thread, 0, 0),
+            "tid 9 tokio-runtime-w D wchan=jbd2_log_wait_commit syscall=read(0x90, 0x1, 0x2000) \
+             fd 144 -> permission denied (needs root)"
+        );
     }
 
     #[cfg(target_os = "linux")]

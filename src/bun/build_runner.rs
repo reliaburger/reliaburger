@@ -765,7 +765,7 @@ async fn download_to_file_capped(
     use futures_util::StreamExt as _;
     use tokio::io::AsyncWriteExt as _;
 
-    let mut file = tokio::fs::File::create(path)
+    let mut file = crate::off_runtime_drop::create(path)
         .await
         .map_err(|e| DownloadError::Io(e.to_string()))?;
     let mut stream = response.bytes_stream();
