@@ -237,6 +237,37 @@ impl ChannelTrust {
         }
     }
 
+    /// Only `keys`, as if `--key` had named one.
+    #[cfg(test)]
+    pub(crate) fn from_keys(keys: Vec<PublicKey>) -> Self {
+        Self {
+            keys,
+            operator_key: Some(PathBuf::from("test-key.pem")),
+        }
+    }
+
+    /// Parse a release's `SHA256SUMS` (`name`) only if `signature` is one
+    /// of these keys' over exactly `bytes`.
+    pub fn verify_sums(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        signature: &[u8],
+    ) -> Result<Vec<SumsEntry>, RelishError> {
+        crate::os::signed_sums(name, bytes, signature, &self.keys).map_err(|error| {
+            match (&error, &self.operator_key) {
+                (OsError::SumsSignature { .. }, Some(path)) => failed(&format!(
+                    "{name}'s signature doesn't match the key in {}",
+                    path.display()
+                )),
+                (OsError::SumsSignature { .. }, None) => failed(&format!(
+                    "{error} (a CI lab build? pass --key with that build's signing key)"
+                )),
+                _ => failed(&error.to_string()),
+            }
+        })
+    }
+
     /// Parse `bytes` only if `signature` is one of these keys' over them.
     pub fn verify(&self, bytes: &[u8], signature: &[u8]) -> Result<OsChannel, RelishError> {
         OsChannel::verified(bytes, signature, &self.keys).map_err(|error| {

@@ -28,7 +28,8 @@ class LabRelease(unittest.TestCase):
         self.tree = root / "tree"
         self.next.mkdir()
         for name in [f"reliaburger-os_{NEXT}.efi", USR, VERITY, f"reliaburger-os_{NEXT}.SHA256SUMS",
-                     f"reliaburger-os_{NEXT}.SHA256SUMS.sig", "os-channel.json", "os-channel.json.sig",
+                     f"reliaburger-os_{NEXT}.SHA256SUMS.sig", f"reliaburger-os_{NEXT}.compatibility.json",
+                     "os-channel.json", "os-channel.json.sig",
                      "spike-signing-key.pub.pem",
                      # The full disk image and the manifest aren't part of an update.
                      f"reliaburger-os_{NEXT}.raw.zst", f"reliaburger-os_{NEXT}.manifest"]:
@@ -39,7 +40,7 @@ class LabRelease(unittest.TestCase):
         self.broken.mkdir()
         for name in [f"reliaburger-os_{BROKEN}.efi", BROKEN_USR, BROKEN_VERITY,
                      f"reliaburger-os_{BROKEN}.SHA256SUMS", f"reliaburger-os_{BROKEN}.SHA256SUMS.sig",
-                     f"reliaburger-os_{BROKEN}.raw.zst"]:
+                     f"reliaburger-os_{BROKEN}.compatibility.json", f"reliaburger-os_{BROKEN}.raw.zst"]:
             (self.broken / name).write_text(name)
 
     def tearDown(self):
@@ -66,6 +67,7 @@ class LabRelease(unittest.TestCase):
             f"{release}/{VERITY}",
             f"{release}/reliaburger-os_{NEXT}.SHA256SUMS",
             f"{release}/reliaburger-os_{NEXT}.SHA256SUMS.sig",
+            f"{release}/reliaburger-os_{NEXT}.compatibility.json",
         ]))
         self.assertEqual((self.tree / release / USR).read_text(), USR)
         self.assertEqual((self.tree / "lab-signing-key.pub.pem").read_text(), "spike-signing-key.pub.pem")
@@ -76,7 +78,8 @@ class LabRelease(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         broken = f"releases/download/os-{BROKEN}-x86_64"
         for name in [f"reliaburger-os_{BROKEN}.efi", BROKEN_USR, BROKEN_VERITY,
-                     f"reliaburger-os_{BROKEN}.SHA256SUMS", f"reliaburger-os_{BROKEN}.SHA256SUMS.sig"]:
+                     f"reliaburger-os_{BROKEN}.SHA256SUMS", f"reliaburger-os_{BROKEN}.SHA256SUMS.sig",
+                     f"reliaburger-os_{BROKEN}.compatibility.json"]:
             self.assertIn(f"{broken}/{name}", self.files())
         self.assertNotIn(f"{broken}/reliaburger-os_{BROKEN}.raw.zst", self.files())
         self.assertIn(f"releases/download/os-{NEXT}-x86_64/{USR}", self.files())
@@ -99,6 +102,14 @@ class LabRelease(unittest.TestCase):
         done = self.lay_out()
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("os-channel.json.sig is missing", done.stderr)
+
+    def test_a_release_without_its_bun_formats_fails(self):
+        # bun refuses to stage a release that doesn't say which cluster
+        # formats its bun speaks (#2566), so the lab must never serve one.
+        (self.next / f"reliaburger-os_{NEXT}.compatibility.json").unlink()
+        done = self.lay_out()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"reliaburger-os_{NEXT}.compatibility.json is missing", done.stderr)
 
     def test_a_missing_usr_image_fails(self):
         (self.next / VERITY).unlink()

@@ -6,7 +6,8 @@
 #
 #   <tree>/releases/download/os-channel/os-channel.json{,.sig}
 #   <tree>/releases/download/os-<next version>-x86_64/reliaburger-os_<v>.efi,
-#       .usr.*.raw.zst, .usr-verity.*.raw.zst, .SHA256SUMS{,.sig}
+#       .usr.*.raw.zst, .usr-verity.*.raw.zst, .SHA256SUMS{,.sig},
+#       .compatibility.json (the image bun's cluster formats, #2566)
 #   <tree>/releases/download/os-<broken version>-x86_64/…, the same files,
 #       when a broken version is given
 #   <tree>/lab-signing-key.pub.pem
@@ -50,7 +51,7 @@ release() {
         exit 1
     }
     mkdir -p "$target"
-    for f in "$dir"/reliaburger-os_"$version".{efi,SHA256SUMS,SHA256SUMS.sig} "${images[@]}"; do
+    for f in "$dir"/reliaburger-os_"$version".{efi,SHA256SUMS,SHA256SUMS.sig,compatibility.json} "${images[@]}"; do
         place "$f" "$target/"
     done
 }

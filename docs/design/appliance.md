@@ -437,6 +437,15 @@ ordinary join tokens up to an hour).
 - **Verification** (`src/os/channel.rs`). The parser denies unknown fields.
   Each tag and sums name must match the version, and `sums_sha256` must be the
   digest of the `SHA256SUMS` it names.
+- **The image bun's formats** (#2566). Each build's `SHA256SUMS` also lists
+  `reliaburger-os_<version>.compatibility.json`: what the image's bun
+  printed for `bun --compatibility` (`{"protocol":62,"state":77,"version":"0.3.5"}`),
+  read on the build's own architecture before a broken lab build replaces
+  it, and written by `os_release.py compatibility` before the sums are
+  signed. So the one signature vouches for it, and the channel's format
+  doesn't change: a 0.3.4 bun, whose channel parser denies unknown fields,
+  still reads a new channel, and ignores a sums entry it doesn't want.
+  Releases built before 0.3.5 have no such entry.
 - **Retention.** The last 8 versions are kept. A build whose packages haven't
   changed publishes nothing.
 
@@ -445,7 +454,7 @@ ordinary join tokens up to an hour).
 | Command | Does |
 |---|---|
 | `relish os list [--channel URL] [--key PEM]` | the newest version on the channel, and each node's |
-| `relish os upgrade [VERSION] [--allow-downgrade]` | start a rollout, to the newest version by default |
+| `relish os upgrade [VERSION] [--channel URL] [--key PEM] [--allow-downgrade]` | start a rollout, to the newest version by default, once the image's bun formats match the cluster's |
 | `relish os status` | the active rollout, and the last one |
 | `relish os resume` | restart a paused rollout |
 | `relish os abort` | stop a rollout |
@@ -458,6 +467,22 @@ all admin, and `GET /v1/os/rollout`, for any token. `GET /v1/os/boot-logs`
 asks each node in turn, as `relish os list` does. relish reads the channel
 only to pick a version. Each node checks what it downloads against the keys
 its own image carries.
+
+**The format check** (#2566). Before 1.0 a node refuses peers and state of
+another format generation, so an OS image whose bun speaks other formats
+than the cluster can't roll node by node: the first node back would refuse
+its own state. `relish os upgrade` reads the release's signed `SHA256SUMS`
+for every architecture its nodes report (checked against the release keys,
+or `--key`), fetches the formats file it lists, and compares it with the
+formats `/v1/version` reports, through `crate::upgrade::compatibility::format_jump`,
+the comparison `relish upgrade`'s `format_change` uses. A different pair,
+or a release that lists no formats file, is refused before the leader is
+asked (`crate::os::format_refusal`), naming both pairs and the fresh-cluster
+path (`relish netboot`, `relish machines claim`). There's no `--force`: the
+nodes run the same check and can't be told to skip it. Nothing about the
+check is in Raft or on the wire: `DesiredState::os_rollout` and the stage
+directive are unchanged, so it needed no format bump of its own.
+`relish agent upgrade-check` covers bun upgrades only, not OS images.
 
 ### 4.3 The rollout
 
@@ -516,7 +541,12 @@ appliance or is already updating to another version. Then, off the request:
 
 1. Fetch `reliaburger-os_<version>.SHA256SUMS` and its signature, and verify
    them against the release keys and the image's own OS signing key.
-2. Download exactly three files, the UKI, `usr.<uuid>.raw.zst` and
+2. Fetch the formats file the sums list, check its hash, and refuse the
+   release unless its bun speaks this bun's formats (`CURRENT`). A release
+   that lists none is refused too. Nothing has been downloaded into staging
+   yet, so a refusal leaves the slots as they were; the node reports
+   `Failed` with the reason, and the rollout pauses on it.
+3. Download exactly three files, the UKI, `usr.<uuid>.raw.zst` and
    `usr-verity.<uuid>.raw.zst`, into a private `.incoming` directory,
    checking each one's hash, then move them into staging.
    The signed sums don't name the architecture (both builds name their files
@@ -525,11 +555,11 @@ appliance or is already updating to another version. Then, off the request:
    architecture into what is signed, by passing the channel's per-architecture
    `sums_sha256` in the directive, would change the wire format; it hasn't
    been done.
-3. Run `systemd-sysupdate` with `/usr/lib/reliaburger/sysupdate.d`. It writes
+4. Run `systemd-sysupdate` with `/usr/lib/reliaburger/sysupdate.d`. It writes
    `/usr` and its verity into the inactive slot, and the UKI into
    `/EFI/Linux` with two tries left (`TriesLeft=2`). Its own verification is
    off, because bun has already checked every byte.
-4. Reboot.
+5. Reboot.
 
 Every step is bounded, so staging ends in `Rebooting` or `Failed`, never in a
 `Staging` only a bun restart clears: 30 s to connect, 60 s with no bytes

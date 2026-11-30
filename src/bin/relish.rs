@@ -1666,10 +1666,11 @@ enum OsAction {
         /// Channel the nodes read the release from.
         #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL)]
         channel: String,
-        /// Read the newest version from a channel signed with this Ed25519
-        /// public key (PEM) instead of the release keys. Nodes still check
-        /// the release against the key their own image carries.
-        #[arg(long, value_name = "PEM", conflicts_with = "version")]
+        /// Check the channel and the release's SHA256SUMS against this
+        /// Ed25519 public key (PEM) instead of the release keys, such as a
+        /// CI lab build's lab-signing-key.pub.pem. Nodes still check the
+        /// release against the key their own image carries.
+        #[arg(long, value_name = "PEM")]
         key: Option<PathBuf>,
         /// Allow a version older than what nodes run.
         #[arg(long)]
@@ -5156,7 +5157,7 @@ mod tests {
     }
 
     #[test]
-    fn os_upgrade_takes_a_lab_key_only_when_it_reads_the_channel() {
+    fn os_upgrade_takes_a_lab_key_with_or_without_a_version() {
         let upgrade = |args: &[&str]| match parse(args).unwrap().command {
             Command::Os {
                 action: OsAction::Upgrade { version, key, .. },
@@ -5171,8 +5172,16 @@ mod tests {
             upgrade(&["relish", "os", "upgrade", "2026.41.8"]),
             (Some("2026.41.8".to_string()), None)
         );
-        // A named version never reads the channel, so a key would do nothing.
-        assert!(parse(&["relish", "os", "upgrade", "2026.41.8", "--key", "lab.pem"]).is_err());
+        // A named version reads no channel, but relish still checks that
+        // release's signed SHA256SUMS for its bun's formats (#2566), and a
+        // lab build signs them with its own key.
+        assert_eq!(
+            upgrade(&["relish", "os", "upgrade", "2026.41.8", "--key", "lab.pem"]),
+            (
+                Some("2026.41.8".to_string()),
+                Some(PathBuf::from("lab.pem"))
+            )
+        );
     }
 
     #[test]
