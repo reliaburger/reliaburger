@@ -617,7 +617,7 @@ Reliaburger’s answer, and where each part stands on 20 November 2026
 
 Green unit tests don't ship a release. Every candidate is built and signed once, installed the way you'd install it, then left running for hours while a harness kills agents, cuts power, partitions the network and walks upgrades. One lost write, one job that runs twice or one unexplained restart fails it. Only the maintainer promotes it, and only the exact files that passed.
 
-**The latest: 0.3.4, 30 November 2026.** Two candidates in about a day, on the full gate because it changes the cluster formats and the agent loop, on the Mac Studio. The first never reached the gate: its build failed on a test too slow under coverage. The second passed everything at the first attempt but one agent-loop turn: in the 8-hour soak a single turn on one node took 1,073 ms against its one-second budget, waiting on a disk write while the host’s disk stalled, on code unchanged since 0.3.3. The maintainer accepted it as a host stall, and the bug behind it is a [known issue](https://github.com/reliaburger/reliaburger/issues/2565). The Wyse lab tests on real machines in 0.3.5. [The release log](https://github.com/reliaburger/reliaburger/blob/main/docs/release-log.md) has every release’s story.
+**The latest: 0.3.4, 30 November 2026.** Two candidates in about a day, on the full gate because it changes the cluster formats and the agent loop, on the Mac Studio. The first never reached the gate: its build failed on a test too slow under coverage. The second passed everything at the first attempt but one agent-loop turn: in the 8-hour soak a single turn on one node took 1,073 ms against its one-second budget, waiting on a disk write while the host’s disk stalled, on code unchanged since the previous release. The maintainer accepted it as a host stall, and the bug behind it is a [known issue](https://github.com/reliaburger/reliaburger/issues/2565). The Wyse lab tests on real machines in 0.3.5. [The release log](https://github.com/reliaburger/reliaburger/blob/main/docs/release-log.md) has every release’s story.
 
 Show the gate every step, every fault, and what fails a release
 
@@ -699,7 +699,7 @@ A million in one go? 0.3.4’s 8-hour release soak ran 64 arrays of 1,048,576 ta
 
 What does each kind of isolation cost? Here’s the same command, run four ways on the same VM with the same concurrency.
 
-Recorded on 0.3.3, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio (28 November 2026). Four real 60-second windows: 946,471 VM baseline exits, then 624 fresh containers, 443,000 shared containers and 739,000 host jobs accepted. Chapter jumps and playback speed change only your view; preparation and cleanup stay visible. 
+Recorded on 0.3.4, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio (30 November 2026). Four real 60-second windows: 953,233 VM baseline exits, then 623 fresh containers, 454,000 shared containers and 767,000 host jobs accepted. Chapter jumps and playback speed change only your view; preparation and cleanup stay visible. 
 
 Show the commands run the four scenarios on your own setup
 
