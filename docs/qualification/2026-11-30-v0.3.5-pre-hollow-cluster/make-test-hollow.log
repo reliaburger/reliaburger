@@ -1,0 +1,13 @@
+Mon 30 Nov 2026 13:54:49 UTC
+cargo nextest run --profile default --no-tests=fail --run-ignored=only -E '(binary(hollow_nodes) & (test(twenty_hollow_nodes) | test(a_hundred_hollow_nodes))) | (binary(reporting_tcp) & test(five_hundred_workers))'
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4m 17s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+────────────
+ Nextest run ID c30461e4-6380-4fd5-85b7-91007d0c2b67 with nextest profile: default
+    Starting 3 tests across 2 binaries (8 tests and 42 binaries skipped)
+────────────
+     Summary [ 147.826s] 3 tests run: 3 passed, 8 skipped
+exit=0
+Mon 30 Nov 2026 14:01:38 UTC
