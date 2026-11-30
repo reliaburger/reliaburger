@@ -287,6 +287,10 @@ class MakefileBuildScope(unittest.TestCase):
         "test-upgrade-node": {"self_upgrade"},
         "test-upgrade-cluster": {"self_upgrade_cluster"},
         "test-standard-clients": {"suite"},
+        "test-cluster": {"cluster_failover", "cluster_gossip", "council_self_healing",
+                         "council_disaster_recovery", "placement", "cluster_task_arrays",
+                         "registry_durability", "demos"},
+        "test-hollow": {"hollow_nodes", "reporting_tcp"},
     }
     # Targets whose filter selects library tests only.
     LIBRARY_ONLY = ("test-apple", "test-gpu", "test-s3")

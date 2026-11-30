@@ -95,19 +95,21 @@ nothing before nextest: in CI the cluster and acceptance suites run from the
 build with `cargo test --no-run`.
 
 Since nextest builds every test target unless it's told which, a gated target
-whose filter selects one binary names it, so a local run builds only that
-binary: `make test-slow` builds `integration`, `make test-upgrade-node` and
-`make test-upgrade-cluster` their own, `make test-upgrade` both, and `make
-test-standard-clients` only `suite` (building all of them for its six tests
-ran a 12 GiB, 60 GiB VM out of memory and disk). `make test-apple` and `make
-test-gpu` build only the library's tests (`--lib`). The recipes write this as
+whose filter selects binaries by name names them too, so a local run builds
+only those: `make test-slow` builds `integration`, `make test-upgrade-node`
+and `make test-upgrade-cluster` their own, `make test-upgrade` both, `make
+test-cluster` its eight cluster and demo binaries, `make test-hollow`
+`hollow_nodes` and `reporting_tcp`, and `make test-standard-clients` only
+`suite` (building all of them for its six tests ran a 12 GiB, 60 GiB VM out
+of memory and disk). `make test-apple` and `make test-gpu` build only the
+library's tests (`--lib`). The recipes write this as
 `$(call only_test,NAME)`. nextest refuses `--test` beside `--archive-file` or
 `--binaries-metadata`, so a run that reuses a built archive passes
 `NEXTEST_REUSES_BUILD=1`, and Make leaves the flag out: CI's archived owners
 (`make_owner.py`) and the V02 upgrade loops do. `test_make_prebuilds.py`
 checks each scoped target builds exactly the binaries its filter names, and
-that the flag drops out on reuse. `make test-cluster` and `make test-hollow`
-still build every binary.
+that the flag drops out on reuse, and `test_workflow_assembly.py` that each
+archived CI owner, run locally, builds exactly the binaries it runs.
 
 ### The development container
 
