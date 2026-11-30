@@ -1,6 +1,20 @@
 #!/usr/bin/env python3
 """Publish a promoted release's MCP Registry entry, after checking it (#1695).
 
+promote.yml's `mcp-registry-publish` job runs it after every promotion:
+
+    mcp_registry_publish.py --tag v0.3.5 --entry registry/server.json --login github-oidc
+
+checks the entry its `mcp-registry-entry` job just wrote, logs in with the
+job's GitHub OIDC token and publishes. That is the only login that can
+publish to the `io.github.reliaburger` namespace: the registry grants an
+organisation namespace only to an owner, and the device login of
+`mcp-publisher login github` can't read organisation roles
+(https://modelcontextprotocol.io/registry/authentication, "Personal vs.
+organization namespaces"). By hand, for a promoted tag, a maintainer who
+is an owner first runs `mcp-publisher login github --token <PAT>` with an
+organisation-reading token, then
+
     make mcp-registry-publish TAG=v0.2.8
 
 which runs
@@ -13,9 +27,11 @@ a temporary directory and checks the entry: it names `relish mcp`, its version
 is the tag's, and it has exactly one `mcpb` package per relish platform, each
 pointing at the tag's bundle with the SHA-256 GitHub stores for the published
 asset. Only then does it run `mcp-publisher publish` in that directory, after
-`mcp-publisher login github` when there is no unexpired registry token.
+`mcp-publisher login github` when there is no unexpired registry token. With
+`--entry`, it checks that file instead of finding the run; with `--login
+github-oidc` it always logs in with the Actions job's OIDC token.
 
-It needs `gh`, signed in, and `mcp-publisher`. Only the maintainer runs it.
+It needs `gh`, signed in, and `mcp-publisher`.
 """
 import argparse
 import base64
@@ -137,12 +153,17 @@ def logged_in(home, now=None):
         return False
 
 
-def publish(directory, home):
-    """Log in when needed, then publish the entry in `directory`."""
+def publish(directory, home, login="github"):
+    """Log in when needed, then publish the entry in `directory`.
+
+    `github` reuses an unexpired saved token. `github-oidc` always logs in:
+    in GitHub Actions the job's own OIDC identity is the one that counts
+    (https://modelcontextprotocol.io/registry/github-actions).
+    """
     if shutil.which("mcp-publisher") is None:
         raise ValueError("mcp-publisher isn't on PATH: brew install mcp-publisher")
-    if not logged_in(home):
-        subprocess.run(["mcp-publisher", "login", "github"], check=True)
+    if login == "github-oidc" or not logged_in(home):
+        subprocess.run(["mcp-publisher", "login", login], check=True)
     subprocess.run(["mcp-publisher", "publish"], cwd=directory, check=True)
 
 
@@ -151,17 +172,28 @@ def main(argv=None):
     parser.add_argument("--tag", required=True, help="the promoted release, such as v0.2.8")
     parser.add_argument("--repository", default=REPOSITORY)
     parser.add_argument("--run", type=int, help="the Promote run's ID, when its name doesn't carry the tag")
+    parser.add_argument("--entry", type=Path,
+                        help="a server.json to check and publish, instead of the Promote run's artefact")
+    parser.add_argument("--login", choices=["github", "github-oidc"], default="github",
+                        help="how mcp-publisher logs in: github (a saved or interactive login) "
+                             "or github-oidc (a GitHub Actions job with id-token: write)")
     args = parser.parse_args(argv)
     try:
         check_tag(args.tag)
-        run_id = args.run or promote_run(args.repository, args.tag)
         with tempfile.TemporaryDirectory(prefix="mcp-registry-") as temporary:
             directory = Path(temporary)
-            text = download_entry(args.repository, run_id, directory)
+            if args.entry is not None:
+                text = args.entry.read_text()
+                (directory / "server.json").write_text(text)
+                source = str(args.entry)
+            else:
+                run_id = args.run or promote_run(args.repository, args.tag)
+                text = download_entry(args.repository, run_id, directory)
+                source = f"run {run_id}'s entry"
             check_entry(text, args.tag, args.repository, published_digests(args.repository, args.tag))
-            print(f"run {run_id}'s entry matches the {args.tag} release; publishing", file=sys.stderr)
-            publish(directory, Path.home())
-    except (ValueError, subprocess.CalledProcessError) as error:
+            print(f"{source} matches the {args.tag} release; publishing", file=sys.stderr)
+            publish(directory, Path.home(), args.login)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(f"published {NAME} {args.tag[1:]}", file=sys.stderr)

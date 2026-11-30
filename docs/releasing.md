@@ -1236,8 +1236,8 @@ publication. It reads the tag's `server.json` and the published
 `candidate.json` (refused unless its SHA-256 is the qualified digest), adds one
 `mcpb` package per platform with
 [`mcp_registry.py`](../scripts/release/mcp_registry.py), prints the entry in
-the run summary and keeps it as the `mcp-registry-server-json` artefact. It
-publishes nothing. A dry run needs no secrets:
+the run summary and keeps it as the `mcp-registry-server-json` artefact.
+That job publishes nothing and needs no secrets, so a dry run is the same:
 
 ```sh
 gh release download v0.2.8 --repo reliaburger/reliaburger --pattern candidate.json
@@ -1245,38 +1245,47 @@ git show v0.2.8:server.json > tagged-server.json
 python3 scripts/release/mcp_registry.py --record candidate.json --server tagged-server.json
 ```
 
-Publishing it is the maintainer's one release-time step, after each
-promotion:
+Publishing is automatic: `promote.yml`'s `mcp-registry-publish` job runs
+after it, and there's no release-time step for the maintainer
+([#1695](https://github.com/reliaburger/reliaburger/issues/1695)). The
+registry gives the `io.github.reliaburger/` namespace only to an owner of
+the organisation, and `mcp-publisher login github`'s device sign-in can't
+read organisation roles, so it gets 403. A GitHub Actions OIDC token, which
+names the repository's owner, can
+([authentication](https://modelcontextprotocol.io/registry/authentication),
+[publishing from GitHub Actions](https://modelcontextprotocol.io/registry/github-actions)).
+The job has `id-token: write` and no other write permission or secret. It
+downloads the entry, installs a pinned `mcp-publisher` release whose
+SHA-256 it checks, and runs
+[`mcp_registry_publish.py`](../scripts/release/mcp_registry_publish.py)
+`--entry registry/server.json --login github-oidc`. The script checks the
+entry before anything is sent: its name is `io.github.reliaburger/relish`,
+its version is the tag's, and it has exactly one `mcpb` package per relish
+platform, each pointing at the tag's `relish-<platform>.mcpb` with the
+SHA-256 GitHub stores for that published asset. The release must be public,
+not a draft or pre-release. Then it runs `mcp-publisher login github-oidc`
+and `mcp-publisher publish`. Any failed check publishes nothing. Its tests
+fake `gh` and `mcp-publisher` on `PATH`. To move to a newer
+`mcp-publisher`, change `MCP_PUBLISHER_VERSION` and `MCP_PUBLISHER_SHA256`
+together, taking the digest from that release's
+`registry_<version>_checksums.txt`.
+
+If the job fails, re-run it. To publish a promoted tag by hand instead (as
+the maintainer did for v0.3.4), an owner of the organisation logs in with a
+token that can read organisation roles (a classic token with `read:org`, or
+a fine-grained one with Members read-only), then runs the same checks
+against the tag's Promote run:
 
 ```sh
-make mcp-registry-publish TAG=v0.2.8
+mcp-publisher login github --token "$TOKEN"
+make mcp-registry-publish TAG=v0.3.4
 ```
 
-[`mcp_registry_publish.py`](../scripts/release/mcp_registry_publish.py) finds
-the successful `promote.yml` run for the tag (runs are named
-`Promote <tag>`; pass `--run <id>` to the script for one that isn't),
-downloads its `mcp-registry-server-json` artefact into a temporary directory
-and checks the entry before anything is sent: its name is
-`io.github.reliaburger/relish`, its version is the tag's, and it has exactly
-one `mcpb` package per relish platform, each pointing at the tag's
-`relish-<platform>.mcpb` with the SHA-256 GitHub stores for that published
-asset. The release must be public, not a draft or pre-release. Then it runs
-`mcp-publisher login github`, only when there's no unexpired registry token in
-`~/.config/mcp-publisher/token.json`, and `mcp-publisher publish` in that
-directory. Any failed check publishes nothing. Its tests fake `gh` and
-`mcp-publisher` on `PATH`.
-
-Once, before the first publish:
-
-1. `brew install mcp-publisher`.
-2. Use a GitHub account that belongs to the `reliaburger` organisation:
-   the registry's `io.github.reliaburger/` namespace is proved by a GitHub
-   login. `mcp-publisher login github` opens GitHub's device sign-in. If
-   the publish is refused for the namespace, check that the registry can
-   see your membership of the organisation (a public membership, or the
-   registry's GitHub app allowed in the organisation).
-3. `gh auth login`, if `gh` isn't signed in already; the command uses it to
-   find the run and the release.
+The command finds the successful `promote.yml` run for the tag (runs are
+named `Promote <tag>`; pass `--run <id>` to the script for one that isn't),
+downloads its artefact into a temporary directory, checks it as above and
+publishes it with the saved login. It needs `gh` signed in and
+`mcp-publisher` on `PATH` (`brew install mcp-publisher`).
 
 After publishing, check it:
 `curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.reliaburger/relish"`.
