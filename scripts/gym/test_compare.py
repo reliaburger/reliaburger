@@ -10,6 +10,7 @@ import compare
 GYM_DIR = Path(__file__).resolve().parent
 REPOSITORY = GYM_DIR.parent.parent
 PAGE = REPOSITORY / "docs" / "website" / "compare" / "ai-agents.html"
+BENCHMARK_PAGE = REPOSITORY / "docs" / "website" / "compare" / "benchmark.html"
 
 
 def run(scenario, index, verdict, seconds, solver, model="claude-test", cost=0.5, calls=3):
@@ -119,6 +120,36 @@ class Page(unittest.TestCase):
     def test_only_main_is_checked(self):
         # The footer's date is outside <main>.
         self.assertEqual(compare.check_page(self.write(self.page())), [])
+
+
+class BenchmarkPage(unittest.TestCase):
+    """The benchmark's page (#2558): the method now, the results only from a record."""
+
+    def test_the_page_claims_nothing_the_record_doesnt_hold(self):
+        self.assertEqual(compare.check_page(BENCHMARK_PAGE), [])
+
+    def test_until_the_reference_run_every_result_is_pending(self):
+        page = BENCHMARK_PAGE.read_text()
+        if compare.RECORD_META.search(page).group(1):
+            return
+        results = compare.page_text(page).split("Correct runs per scenario")[1].split("Sources")[0]
+        self.assertGreaterEqual(results.count("pending the reference run"), 10)
+
+    def test_the_page_shows_the_commands_the_gym_has(self):
+        text = compare.page_text(BENCHMARK_PAGE.read_text())
+        for command in ("gym.py bench", "gym.py validate", "gym.py contract", "--dry-run",
+                        "lab.sh tools", "lab.sh create", "LIMA_HOME"):
+            self.assertIn(command, text)
+
+    def test_the_page_names_the_schema_and_the_example_agent_that_exist(self):
+        page = BENCHMARK_PAGE.read_text()
+        for path in ("scripts/gym/schema/benchmark-result.v1.json",
+                     "scripts/gym/fixtures/scripted_agent.py", "scripts/gym/benchmark.py"):
+            self.assertIn(path, page)
+            self.assertTrue((REPOSITORY / path).is_file(), path)
+
+    def test_the_page_says_we_wrote_the_scenarios(self):
+        self.assertIn("We wrote the scenarios", compare.page_text(BENCHMARK_PAGE.read_text()))
 
 
 class Wiring(unittest.TestCase):

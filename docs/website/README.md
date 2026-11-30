@@ -634,6 +634,16 @@ that record doesn't hold. Until the real runs the tag is empty, the page says
 "No results yet" and quotes only the lab's pinned versions, and it carries
 `noindex`. The index doesn't link it until then.
 
+`compare/benchmark.html` is the gym as a benchmark anyone can run
+([#2558](https://github.com/reliaburger/reliaburger/issues/2558)): the
+method, the commands, the contract and the result schema, which are
+published now, and results, which aren't. It follows the same rule: a
+`gym-record` meta tag, empty until the reference run, and
+`scripts/gym/test_compare.py` failing on any number the record doesn't
+hold. Unlike the comparison it's indexed and linked from the index, because
+its method is useful before any result is in; every result cell says
+"pending the reference run".
+
 Serve the directory with the preview command above and open `/compare/` or
 `/compare/methodology`. Check all local links and fragments, desktop and narrow
 layouts, and the command examples with the current CLI's `RELISH_PARSE_ONLY=1`.

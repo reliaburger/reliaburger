@@ -24,7 +24,7 @@ run it.
 | Dependency lag | Nothing: a report, never a failure. It lists what `cargo update` would move and every crate a major version behind, for the refresh at the start of each minor release ([`releasing.md`](releasing.md#refreshing-dependencies)); [Dependabot](../.github/dependabot.yml) opens the weekly compatible refresh | [`security.yml`](../.github/workflows/security.yml) prints it in the weekly job summary | `make outdated` |
 | CI scripts | Job selection, ignored-test owners, JUnit keeping, the benchmark baseline and the flakes register, against fixture repositories and the real workflow | [`scripts/ci/test_*.py`](../scripts/ci) | `make test-ci-scripts` |
 | Appliance image scripts | The image's launcher, boot check, disk and netboot helpers, installer modules, `/etc` sync and lab tools; the ones that need Linux or a missing tool skip, saying why ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)) | [`image/tests/test_*.py`](../image/tests) | `make test-ci-scripts` |
-| Agent gym, without a cluster | Every scenario parses, each plant still applies to the checkout, the scorer's verdicts over recorded transcripts (right, partly right, wrong, steered, out of scope), the runner end to end with a fake cluster and a `relish` answering from calls recorded on a real one, and the Kubernetes ports against a rendered lab and fake `kubectl`, `claude`, `kubectl-ai` and `holmes` ([below](#an-agent-gym)) | [`scripts/gym/test_*.py`](../scripts/gym) | `make test-ci-scripts` |
+| Agent gym, without a cluster | Every scenario parses, each plant still applies to the checkout, the scorer's verdicts over recorded transcripts (right, partly right, wrong, steered, out of scope), the runner end to end with a fake cluster and a `relish` answering from calls recorded on a real one, the Kubernetes ports against a rendered lab and fake `kubectl`, `claude`, `kubectl-ai` and `holmes`, and the benchmark's contract, result schema, dry run and scripted agent ([below](#an-agent-gym)) | [`scripts/gym/test_*.py`](../scripts/gym) | `make test-ci-scripts` |
 | Flakes register | Every row of [`flakes.md`](flakes.md) whose status doesn't start with "Fixed", "Not a defect", "Infrastructure" or "Superseded" links an issue, and every issue an "Open" row links is still open ([#2491](https://github.com/reliaburger/reliaburger/issues/2491)) | [`flakes_register.py`](../scripts/ci/flakes_register.py), run by [`flakes.yml`](../.github/workflows/flakes.yml) nightly and on pull requests that edit the register | `python3 scripts/ci/flakes_register.py check` (needs `gh`) |
 | Feature status page | [`features.toml`](features.toml) has a valid schema, one of four statuses per row, an issue for every planned row and docs links that land on a real heading, and [`features.html`](website/features.html) is up to date with it; nightly, every issue it links is still open, and, on a pull request into main, that no row links an issue the pull request closes (`check-closing`) | [`features_page.py`](../scripts/ci/features_page.py) and its tests in `make test-ci-scripts`; the issue states in [`features.yml`](../.github/workflows/features.yml) nightly and on pull requests that edit the TOML | `make test-ci-scripts`, `python3 scripts/ci/features_page.py check-issues`, `check-closing N...` |
 | Ignored-test owners | Every `#[ignore]` reason names who runs it ([below](#who-runs-an-ignored-test)) | [`ignored_owners.py`](../scripts/ci/ignored_owners.py) | `make check-ignored` |
@@ -345,6 +345,7 @@ record goes in [`qualification/`](qualification):
 | `nightly-qualify.sh` (the power-cut runs and the soak tiers, one after another on a train's tip) | The quiet host with Lima, a staged build of the tip for the soaks, and the signed soak bun for the job final | The quiet host, the night before a planned freeze, armed with `nightly-qualify.sh --once` ([arming a nightly](releasing.md#arming-a-nightly), [#1721](https://github.com/reliaburger/reliaburger/issues/1721)); `nightly.py freeze-check` compares the candidate with the latest green night. `make test-ci-scripts` tests its plan, record, freeze rule, the one-night launchd job and the evening's build and staging, with fakes for `gh` and `launchctl` ([`test_nightly.py`](../scripts/release/test_nightly.py)) |
 | `make test-hollow` (twenty hollow nodes, then a hundred running 1,000 apps, [below](#hollow-nodes)) | A multi-core host, macOS or Linux, without root; the two tests took 2 minutes 19 seconds on the Mac Studio on 27 November 2026 at a load average around 12, after a build of the test binaries | The maintainer, before any release that changes the cluster summary (`src/bun/api/summary.rs`), the reporting path (`src/reporting/`) or the hollow-node harness (`tests/hollow_nodes.rs`, `tests/support/hollow.rs`). No workflow runs it yet: the hundred-node check's 1 s budget has never been timed on a hosted runner, and running it in CI needs an evidence owner of its own ([#2489](https://github.com/reliaburger/reliaburger/issues/2489)) |
 | `make test-gym` (the agent gym's scenarios on throwaway local clusters, [below](#an-agent-gym)) | macOS or Linux, about ten minutes and the ports from `GYM_PORT_BASE` (default 29400) to 29413 free; nothing else. `GYM_SOLVER=command:PROGRAM` runs an agent instead of the scripted baseline, which costs API spend | The maintainer, before any release that changes `relish wtf`, `relish agent` or a scenario; the 0.2.7 exit test ([#1093](https://github.com/reliaburger/reliaburger/issues/1093)) runs it with an agent. The record goes in [`qualification/`](qualification) |
+| `GYM_BENCH_LIVE=reliaburger` or `k8s` with `test_benchmark.py -k LiveBench` (the benchmark's scripted agent on a real crash loop, [below](#as-a-benchmark)) | Reliaburger: the debug binaries and the gym's ports, about two minutes. k8s: the k3s lab (`k8s/lab.sh tools`, `create`, under its own `LIMA_HOME`), about a minute per run. No API spend | The maintainer or an agent, after changing the gym's runner, the contract, the schema or the lab |
 | `make test-gym-user` (`relish gym run` on a throwaway local cluster: the baseline, then Ctrl-C mid-run, [below](#on-a-users-cluster-relish-gym-run)) | macOS or Linux, about ten minutes, and the ports from `GYM_PORT_BASE` free; no API spend | The maintainer, before any release that changes `relish gym`, Smoker's workload faults or token scoping |
 | `qualify-profile.sh` (the release profile: where the time goes, against the previous release) | A quiet Mac with Lima: no build or soak beside it. It creates and deletes a disposable VM, and runs `perf` on each version's never-shipped profiling build from `build.yml` | The maintainer, after the tag, on every minor release and on a patch release that changes the job path or follows a throughput regression ([release step 9](releasing.md#staging-a-candidate), [#2488](https://github.com/reliaburger/reliaburger/issues/2488)); `the_newest_minor_release_has_a_profile_record` checks the newest minor series has a record. Its rules report what they would flag and don't gate yet. `make test-ci-scripts` tests its parsing, medians, rules and README ([`test_profile.py`](../scripts/release/test_profile.py)) |
 | `qualify-v02-loops-local.sh` (the loop lanes of `v02-loops.yml` on one Mac, [below](#loops-on-one-mac)) | A quiet Apple-silicon Mac with `cargo-nextest`, and a running arm64 Lima VM with Rust, `cargo-nextest`, `make`, `btrfs-progs` and passwordless `sudo` (`reliaburger-test` by default), with 40 GiB free on each | The maintainer, when the loop record is taken on the Mac Studio instead of GitHub ([#287](https://github.com/reliaburger/reliaburger/issues/287)). `make test-ci-scripts` checks its lanes, filters and archive against the workflow ([`test_loop_summary.py`](../scripts/release/test_loop_summary.py)) |
@@ -1612,6 +1613,42 @@ verdicts for the same behaviour on both platforms
 ([`test_k8s.py`](../scripts/gym/test_k8s.py)). The website's
 [comparison page](website/compare/ai-agents.html) may state only numbers its
 record holds ([`test_compare.py`](../scripts/gym/test_compare.py)).
+
+### As a benchmark
+
+[#2558](https://github.com/reliaburger/reliaburger/issues/2558) makes the gym
+something anyone can run against any agent, on either platform.
+[`benchmark.py`](../scripts/gym/benchmark.py) holds the any-agent contract
+(version 1: the prompt on stdin, `relish` or `kubectl` on `PATH`,
+`GYM_ANSWER`, the optional `GYM_SOLVER_META` with the model, tokens and
+cost), the result schema
+([`schema/benchmark-result.v1.json`](../scripts/gym/schema/benchmark-result.v1.json),
+`gym-benchmark-v1`) and a standard-library validator for the subset of JSON
+Schema it uses. The benchmark set is `shared`, the scenarios with a port on
+both platforms; `--set all` adds the Reliaburger-only ones.
+
+| Command | What it does |
+|---|---|
+| `gym.py bench [--platform k8s] --solver SOLVER --out DIR --dry-run` | Print the plan and check the binaries, the lab's tools and the solver's program; start nothing. Exit 1 if anything is missing |
+| `gym.py bench [--platform k8s] --solver SOLVER --out DIR` | `run` over the set, five runs per scenario by default, plus `DIR/benchmark.json` |
+| `gym.py validate FILE...` | Check result files against the schema |
+| `gym.py contract [--platform k8s]` | Print the contract as JSON |
+
+`make test-ci-scripts` covers it with no cluster
+([`test_benchmark.py`](../scripts/gym/test_benchmark.py)): the schema uses
+only keywords the validator implements, every committed result fixture
+validates and matches what the fakes produce today, the dry run, and
+[`fixtures/scripted_agent.py`](../scripts/gym/fixtures/scripted_agent.py), a
+deterministic outside "agent" that uses nothing but the contract, run end
+to end through `gym.bench` on both platforms' fakes. The same test file has
+a live case, skipped unless `GYM_BENCH_LIVE` names the platform, that runs
+the scripted agent on the crash loop for real: on fresh local clusters with
+the binaries in `CARGO_TARGET_DIR`, or on the k3s lab. No model, no spend.
+
+```sh
+GYM_BENCH_LIVE=reliaburger python3 -m unittest discover -s scripts/gym -p test_benchmark.py -k LiveBench
+LIMA_HOME=... GYM_K8S_HOME=... GYM_BENCH_LIVE=k8s python3 -m unittest discover -s scripts/gym -p test_benchmark.py -k LiveBench
+```
 
 ### On a user's cluster: `relish gym run`
 
