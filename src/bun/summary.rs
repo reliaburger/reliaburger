@@ -281,6 +281,10 @@ pub struct GossipSection {
     pub members: u32,
     /// Membership updates the answering node has received since it started.
     pub updates_received: u64,
+    /// Membership updates the answering node has sent since it started.
+    /// A 0.3.4 node doesn't report it, and then it reads as 0.
+    #[serde(default)]
+    pub updates_sent: u64,
     /// When the answering node last saw a member join, change state or
     /// leave, Unix milliseconds. `None` before the first change.
     pub last_change_unix_ms: Option<u64>,
@@ -880,6 +884,8 @@ pub struct Visibility {
 pub struct GossipCounters {
     /// Updates received since the node started.
     pub updates_received: u64,
+    /// Updates sent since the node started.
+    pub updates_sent: u64,
     /// The last membership change, Unix milliseconds.
     pub last_change_unix_ms: Option<u64>,
 }
@@ -923,6 +929,7 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
             (Ok(members), Some(counters)) => Section::complete(GossipSection {
                 members: count(members.len()),
                 updates_received: counters.updates_received,
+                updates_sent: counters.updates_sent,
                 last_change_unix_ms: counters.last_change_unix_ms,
             }),
             (Err(error), _) => Section::missing(format!("gossip membership: {error}")),
@@ -1571,6 +1578,18 @@ mod tests {
     }
 
     #[test]
+    fn a_0_3_4_summary_without_updates_sent_still_parses() {
+        // relish is usually upgraded before the cluster, so 0.3.5 relish
+        // reads a 0.3.4 node's summary, which has no `updates_sent`.
+        let mut json = serde_json::to_value(assemble(&healthy())).unwrap();
+        let gossip = json["gossip"]["value"].as_object_mut().unwrap();
+        assert!(gossip.remove("updates_sent").is_some());
+        let back: ClusterSummary = serde_json::from_value(json).unwrap();
+        let gossip = back.gossip.value.unwrap();
+        assert_eq!((gossip.updates_received, gossip.updates_sent), (42, 0));
+    }
+
+    #[test]
     fn capacity_adds_up_every_reporting_node_gpus_included() {
         let node = |name: &str, gpu_allocated: u32, gpu_total: u32| NodeCapacity {
             node: name.to_string(),
@@ -1763,6 +1782,7 @@ mod tests {
             ]),
             gossip: Some(GossipCounters {
                 updates_received: 42,
+                updates_sent: 57,
                 last_change_unix_ms: Some(NOW_MS - 240_000),
             }),
             shares: ["node-1", "node-2", "node-3"]
@@ -1810,7 +1830,10 @@ mod tests {
         assert_eq!((council.voters, council.voters_answering), (3, 3));
         assert!(council.quorum_ok);
         let gossip = summary.gossip.value.unwrap();
-        assert_eq!((gossip.members, gossip.updates_received), (3, 42));
+        assert_eq!(
+            (gossip.members, gossip.updates_received, gossip.updates_sent),
+            (3, 42, 57)
+        );
         let versions = summary.versions.value.unwrap();
         assert_eq!(
             versions.versions,

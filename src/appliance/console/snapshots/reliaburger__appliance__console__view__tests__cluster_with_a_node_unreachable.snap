@@ -6,7 +6,7 @@ expression: console(&state)
   1 Status   2 Metrics   3 Workloads  [4 Cluster]  5 Versions   6 Logs
 ┌ 4 Cluster ───────────────────────────────────────────────────────────────────┐
 │Gossip     3 members: 2 alive, 0 suspect, 1 dead                              │
-│           1,204 updates received, last change 10 m ago                       │
+│           updates in 1,204, out 1,388, last change 10 m ago                  │
 │Raft       leader node-1, term 4, quorum ok (2 of 3 voters answer)            │
 │                                                                              │
 │NODE                ROLE          TERM   APPLIED       LOG     LAG            │

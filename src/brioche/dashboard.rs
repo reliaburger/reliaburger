@@ -441,6 +441,7 @@ mod tests {
             gossip: Section::complete(GossipSection {
                 members: 3,
                 updates_received: 10,
+                updates_sent: 12,
                 last_change_unix_ms: None,
             }),
             versions: Section::complete(VersionsSection {
