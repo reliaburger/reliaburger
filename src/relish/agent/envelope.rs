@@ -135,6 +135,11 @@ pub enum CommandName {
     /// `relish apply --wait -o json`: like `status`, outside `relish agent`
     /// but in the same envelope (#2240).
     Apply,
+    /// `relish setup --ssh MACHINES --remove -o json`: outside `relish
+    /// agent`, in the same envelope (#2574).
+    #[serde(rename = "setup remove")]
+    #[value(name = "setup-remove")]
+    SetupRemove,
     /// `relish local status -o json`, when there's no such cluster: the
     /// failure is an envelope, so an agent can match `not_found` (#2577).
     #[serde(rename = "local status")]
@@ -195,6 +200,7 @@ impl CommandName {
             CommandName::Undo => "undo",
             CommandName::Status => "status",
             CommandName::Apply => "apply",
+            CommandName::SetupRemove => "setup remove",
             CommandName::LocalStatus => "local status",
             CommandName::LocalStart => "local start",
             CommandName::LocalStop => "local stop",
@@ -240,6 +246,7 @@ impl CommandName {
         CommandName::Undo,
         CommandName::Status,
         CommandName::Apply,
+        CommandName::SetupRemove,
     ];
 }
 

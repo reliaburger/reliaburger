@@ -25,11 +25,13 @@
 #   0. cloud-init finishes, and the user logs in by key with BatchMode and
 #      runs sudo without a password;
 #   1. stdout is one JSON document with the fields the playbook quotes, and
-#      its teardown points to the getting-started chapter;
+#      its teardown is the `setup --ssh ... --remove --yes` command;
 #   5. each `next` command succeeds and the `app` address answers;
-#   6. the getting-started removal steps, run on node 1, leave no unit, no
-#      /etc/reliaburger, no /var/lib/reliaburger and no reliaburger_fw
-#      tables once it has rebooted.
+#   6. the teardown command removes the cluster from every machine (#2574):
+#      none has the unit, /etc/reliaburger, /var/lib/reliaburger, the
+#      binaries, a reliaburger nftables table, an eBPF pin or Bun running,
+#      before a reboot or after one, and this machine's state for the
+#      cluster is gone; run again, it finds every machine already clean.
 #
 # The VMs then live in their own LIMA_HOME, never the default one.
 #
@@ -114,7 +116,6 @@ if [[ $agent == yes ]]; then
     ssh-keygen -q -t ed25519 -N "" -C "qualify-ssh-setup throwaway $run" -f "$identity"
     python3 "$here/agent_setup.py" cloud-init "$here/../../docs/manual/16_working-with-an-ai-agent.md" \
         "$identity.pub" >"$work/user-data"
-    python3 "$here/agent_setup.py" removal "$here/../../docs/manual/00_getting-started.md" >"$work/removal.sh"
 fi
 
 # The wrapper: the operator's key, and no host-key prompts for VMs made a
@@ -279,7 +280,7 @@ elif [[ $agent == yes ]]; then
     if RELIABURGER_HOME=$home "${setup[@]}" >"$work/setup.json" 2>"$work/setup.log"; then
         pass "setup --ssh -o json" "exit 0, in $(python3 "$here/agent_setup.py" get "$work/setup.json" seconds 2>/dev/null || echo '?') s"
         if problems=$(python3 "$here/agent_setup.py" check "$work/setup.json" --kind servers 2>&1); then
-            pass "the JSON report" "one document on stdout, with nodes (each with ssh), api, app, context, back_up, root_backup, next, teardown {kind: manual, chapter: getting-started} and warnings"
+            pass "the JSON report" "one document on stdout, with nodes (each with ssh), api, app, context, back_up, root_backup, next, teardown {kind: command, run: setup --ssh ... --remove --yes} and warnings"
         else
             fail "the JSON report" "$(tr '\n' ';' <<<"$problems")"
         fi
@@ -388,34 +389,81 @@ if [[ $agent == yes && $failed == no ]]; then
     fi
 fi
 
-# 6. The report's teardown: the getting-started steps on node 1, which end
-# in a reboot. Only then are the firewall tables gone from the kernel.
-if [[ $agent == yes && $failed == no ]]; then
-    port=${targets[0]##*:}
-    remote() { ssh -p "$port" "$login@127.0.0.1" "$@"; }
-    boot_before=$(remote cat /proc/sys/kernel/random/boot_id)
-    tables_before=$(remote 'sudo nft list tables' | grep -c reliaburger_fw || true)
-    remote bash -s <"$work/removal.sh" >"$work/removal.log" 2>&1 || true
-    rebooted=no
-    for _ in $(seq 1 100); do
-        sleep 3
-        now=$(remote cat /proc/sys/kernel/random/boot_id 2>/dev/null) || continue
-        if [[ $now != "$boot_before" ]]; then rebooted=yes; break; fi
+# 6. The report's teardown: one command, run as the agent would have its
+# human run it. Then nothing of the cluster may be left on any machine, at
+# once and after a reboot, and a second run must find nothing to do.
+what_is_left() {
+    local port=$1
+    ssh -p "$port" "$login@127.0.0.1" 'left=
+        [ -z "$(systemctl list-unit-files --no-legend reliaburger.service)" ] || left="$left unit"
+        systemctl is-active -q reliaburger.service && left="$left bun-running"
+        for path in /etc/reliaburger /var/lib/reliaburger /usr/local/bin/bun /usr/local/bin/relish; do
+            sudo test -e "$path" -o -L "$path" && left="$left $path"
+        done
+        sudo nft list tables 2>/dev/null | grep -q reliaburger && left="$left nft-tables"
+        sudo sh -c "ls -d /sys/fs/bpf/reliaburger-*" >/dev/null 2>&1 && left="$left ebpf-pins"
+        [ -d /sys/fs/cgroup/reliaburger ] && left="$left cgroup"
+        echo $left'
+}
+check_clean() {
+    local when=$1 dirty=()
+    for target in "${targets[@]}"; do
+        left=$(what_is_left "${target##*:}" 2>&1) || left="ssh failed: $left"
+        [[ -z $left ]] || dirty+=("$target: $left")
     done
-    if [[ $rebooted == no ]]; then
-        fail "removal steps" "node 1 didn't come back from the reboot"
+    if [[ ${#dirty[@]} -eq 0 ]]; then
+        pass "nothing left $when" "no unit, Bun, /etc/reliaburger, /var/lib/reliaburger, binaries, reliaburger nftables table, eBPF pin or cgroup on any of the $machines machines"
     else
-        left=()
-        [[ -z $(remote 'systemctl list-unit-files --no-legend reliaburger.service') ]] || left+=("reliaburger.service")
-        remote 'test ! -e /etc/reliaburger' || left+=("/etc/reliaburger")
-        remote 'test ! -e /var/lib/reliaburger' || left+=("/var/lib/reliaburger")
-        tables_after=$(remote 'sudo nft list tables' | grep -c reliaburger_fw || true)
-        [[ $tables_after == 0 ]] || left+=("$tables_after reliaburger_fw tables")
-        if [[ ${#left[@]} -eq 0 ]]; then
-            pass "removal steps" "node 1 rebooted with no unit, no /etc/reliaburger, no /var/lib/reliaburger and no reliaburger_fw tables ($tables_before before)"
-        else
-            fail "removal steps" "after the reboot node 1 still has ${left[*]}"
-        fi
+        fail "nothing left $when" "${dirty[*]}"
+    fi
+}
+if [[ $agent == yes && $failed == no ]]; then
+    teardown=$(python3 "$here/agent_setup.py" get "$work/setup.json" teardown.run)
+    : >"$work/removal.log"
+    printf '$ %s -o json\n' "$teardown" >>"$work/removal.log"
+    status=0
+    PATH=$(dirname "$relish"):$PATH RELIABURGER_HOME=$home bash -c "$teardown -o json" \
+        >"$work/remove.json" 2>>"$work/removal.log" </dev/null || status=$?
+    cat "$work/remove.json" >>"$work/removal.log"
+    if [[ $status == 0 ]] &&
+        problems=$(python3 "$here/agent_setup.py" removed "$work/remove.json" --machines "$machines" --expect removed 2>&1) &&
+        [[ ! -e $home/clusters/servers/state.json && ! -e $home/context.json ]]; then
+        pass "teardown: \`$teardown\`" "exit 0; every machine removed, and this machine's state and context for the cluster deleted"
+    else
+        fail "teardown: \`$teardown\`" "exit $status; $(tr '\n' ';' <<<"${problems:-state or context left in $home}")"
+    fi
+    check_clean "after the teardown"
+
+    boots=()
+    for target in "${targets[@]}"; do
+        boots+=("$(ssh -p "${target##*:}" "$login@127.0.0.1" cat /proc/sys/kernel/random/boot_id)")
+        ssh -p "${target##*:}" "$login@127.0.0.1" 'sudo systemd-run --on-active=1 systemctl reboot' >/dev/null 2>&1 || true
+    done
+    rebooted=0
+    for index in "${!targets[@]}"; do
+        port=${targets[$index]##*:}
+        for _ in $(seq 1 100); do
+            sleep 3
+            now=$(ssh -o ConnectTimeout=5 -p "$port" "$login@127.0.0.1" cat /proc/sys/kernel/random/boot_id 2>/dev/null) || continue
+            if [[ $now != "${boots[$index]}" ]]; then rebooted=$((rebooted + 1)); break; fi
+        done
+    done
+    if [[ $rebooted == "$machines" ]]; then
+        check_clean "after a reboot"
+    else
+        fail "nothing left after a reboot" "only $rebooted of $machines machines came back from the reboot"
+    fi
+
+    status=0
+    printf '\n$ %s -o json\n' "$teardown" >>"$work/removal.log"
+    PATH=$(dirname "$relish"):$PATH RELIABURGER_HOME=$home bash -c "$teardown -o json" \
+        >"$work/remove-again.json" 2>>"$work/removal.log" </dev/null || status=$?
+    cat "$work/remove-again.json" >>"$work/removal.log"
+    if [[ $status == 0 ]] &&
+        problems=$(python3 "$here/agent_setup.py" removed "$work/remove-again.json" --machines "$machines" --expect clean 2>&1); then
+        pass "teardown again" "exit 0; every machine already clean, and no state for the cluster here"
+    else
+        fail "teardown again" "exit $status; $(tr '\n' ';' <<<"${problems:-}")"
     fi
 fi
 
@@ -460,10 +508,8 @@ verdict=PASS
         sed 's/[[:cntrl:]]\[[0-9;]*m//g' "$work/next.log"
         printf '```\n'
     fi
-    if [[ -s $work/removal.log || $agent == yes && -n ${tables_before:-} ]]; then
-        printf '\n## Removal on node 1\n\n```sh\n'
-        cat "$work/removal.sh"
-        printf '```\n\n```\n'
+    if [[ -s ${work}/removal.log ]]; then
+        printf '\n## The teardown\n\n```\n'
         cat "$work/removal.log"
         printf '```\n'
     fi

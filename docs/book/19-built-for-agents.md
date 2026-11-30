@@ -5488,31 +5488,130 @@ first arm and every other `setup` falls through to `Interactive`. The guard
 doesn't weaken the exhaustiveness check: `Command::Setup(_)` still has to be
 covered by an arm without one.
 
-Teardown differs by kind of cluster. A laptop cluster has a command, `relish
-local destroy`; one built over SSH doesn't yet, and the honest thing is to say
-so rather than print `null`. That's an internally tagged enum:
+Teardown is a command for both kinds of cluster: `relish local destroy` for
+a laptop, and `relish setup --ssh MACHINES --remove` for one built over SSH,
+which "Taking it back off" below builds. It started as an internally tagged
+enum with a second variant, `Manual { chapter, reason }`, because when the
+report first shipped there was no command for an SSH cluster, and saying so
+beat printing `null`. With that variant gone it has one:
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Teardown {
     Command { run: String },
-    Manual { chapter: String, reason: String },
 }
 ```
 
 which serialises as `{"kind": "command", "run": "relish local destroy --name
-laptop --yes"}` or `{"kind": "manual", "chapter": "getting-started",
-"reason": "..."}`. An agent reads `kind` and knows whether it has a command to
-quote or steps to walk through. The playbook's last step says which: quote
-`run` for a laptop cluster, and for one over SSH read the chapter and give
-your human its steps for each machine, since there's no command to quote. Here, unlike the envelope earlier in this
-chapter, internal tagging is exactly right: the tag is a real field with a
-fixed set of values, not a `bool` serde can't use as one.
+laptop --yes"}`. A one-variant enum looks odd, but it keeps `kind` in the
+JSON, so an agent that matches on it today still matches tomorrow, and a
+new kind would be a deliberate change with a snapshot to show it. Rust lets
+you destructure a one-variant enum without a `match`, because the pattern
+can't fail (it's *irrefutable*):
+
+```rust
+let Teardown::Command { run } = &self.teardown;
+writeln!(f, "  remove it: {run}")?;
+```
+
+Add a second variant and that line stops compiling, which is the reminder
+you'd want. Here, unlike the envelope earlier in this chapter, internal
+tagging is exactly right: the tag is a real field with a fixed set of values,
+not a `bool` serde can't use as one.
 
 The human lines come from the same struct, through its `Display`, which
 `print_output` uses for `-o human`. One type, two renderings, so they can't
 disagree about what was built.
+
+### Taking it back off
+
+Until 0.3.5 (#2574) the playbook's last step, for a cluster over SSH, was
+"read the getting-started chapter and give your human its steps for each
+machine": stop the unit, unmount, `rm -rf` four paths, reboot. An agent can
+paraphrase four steps wrongly, and a human has to type them on every
+machine. Now setup takes the cluster back off with the same flag `relish
+agent setup` uses to undo itself:
+
+```sh
+relish setup --ssh ubuntu@10.0.0.1,ubuntu@10.0.0.2 --remove --yes
+```
+
+We didn't put it under `relish local`. That command manages VMs on this
+computer, and it refuses an SSH cluster on purpose: `relish local destroy`
+reaching out to someone's servers would be a much bigger thing than its name
+says. And we made the machines an argument rather than reading them from
+this computer's state, for two reasons. The person sees exactly which hosts
+lose their data before they say yes, and the command still works when the
+state is already gone, which is what makes it safe to run twice.
+
+It follows setup's own order of care. Every machine is checked first, over
+the same `BatchMode` SSH and passwordless `sudo`, and a machine that fails
+its check stops everything before anything changes. Without `--yes` a person
+at a terminal sees what was found on each machine and is asked; anyone else
+gets that plan and nothing changes. Then each machine runs one script as
+root, and prints one line as it finishes:
+
+```text
+removed ubuntu@10.0.0.1 (unit, config, data, binaries, workloads, firewall, forwarding, ebpf)
+ubuntu@10.0.0.2 is already clean
+deleted this machine's state for the cluster (/home/me/.reliaburger/clusters/servers) and its saved context
+```
+
+The script, `MACHINE_SCRIPT` in `src/relish/quickstart/server_removal.rs`,
+first prints `found=` and what it saw, then follows the manual's steps and
+does the reboot's work itself. The reboot had been doing three jobs. Bun's
+unit has `KillMode=process`, so stopping Bun leaves its workloads running
+(that's what lets a restart keep them); the script kills whatever is left in
+the `reliaburger` cgroup. The perimeter firewall lives in the kernel, not in
+a file; the script deletes every nftables table whose name starts with
+`reliaburger`, and the two iptables `FORWARD` rules for container `veth`s.
+And the eBPF programs stay attached while their links are pinned in
+`/sys/fs/bpf`; removing the pins detaches them.
+
+One rule is stricter than the manual was. A workload's volume can be a bind
+mount of a host directory, so `rm -rf` through a mount that didn't come off
+deletes the host's files. The script unmounts everything under
+`/var/lib/reliaburger` and `/run/reliaburger`, deepest first, looks again,
+and if anything is still mounted it stops before `rm` and says what.
+
+The script takes two arguments, the mode (`check` or `remove`) and a root
+that prefixes every path. On a machine the root is empty. In the unit tests
+it's a placeholder that a stand-in `ssh` replaces with a temporary directory
+per destination, with stand-ins for `systemctl`, `nft`, `iptables`,
+`findmnt` and `umount` first on `PATH`. So the tests run the real script,
+quoting and all, against a fake machine: it removes what setup left and
+nothing beside it, finds nothing the second time, and refuses to delete
+past a busy mount.
+
+Only when every machine is clean does it forget the cluster here: the state
+directory but its lock, the identity that opens the root backup, and the
+saved context, the same steps as `relish local destroy`. If a machine
+failed, it keeps them and says so, so the same command can run again. That
+condition is a *let chain*, new in Rust 2024: `if` with a boolean and a
+pattern match joined by `&&`, where the body runs only when both hold:
+
+```rust
+if data.complete()
+    && let Some(operation) = operation
+{
+    forget(root, operation).await?;
+    data.local.result = LocalResult::Deleted;
+}
+```
+
+Before 2024 that took a nested `if let` inside an `if`.
+
+With `-o json` it answers in the agent envelope, as `relish status` and
+`relish apply --wait` do, under the command name `setup remove`: whether it
+was `confirmed`, each machine's `result` and what it `found`, and whether
+the state here was `deleted`, `kept` or never there. An unconfirmed answer's
+`next` is the same command with `--yes`, marked `read_only: false`, which
+the playbook already tells an agent to ask about first. The question itself
+is a parameter, `&mut dyn FnMut() -> Result<bool>`: a *trait object*, any
+closure that can be called repeatedly and may change what it captured, so
+the command passes one that reads the terminal and a test passes one that
+answers no, or panics if it's asked at all.
 
 ### Cloud-init with nothing secret in it
 
@@ -5567,9 +5666,12 @@ checked.
   run (`seconds`, `stages` and the rest) that nobody needs telling. That half
   caught `root_backup` on its first run. The report had carried the only copy
   of the root CA's key since #709, and the playbook never told the agent to
-  mention it. A third follows an SSH cluster's `Teardown::Manual` to the
-  chapter it names, and checks that the removal steps are there and that the
-  playbook sends the agent to read them.
+  mention it. A third checks that both kinds of cluster report a teardown
+  command ending in `--yes`, and that step 6 tells the agent to quote its
+  `run`. Until #2574 it followed an SSH cluster's manual teardown to the
+  chapter holding the steps.
+- `src/relish/quickstart/server_removal/tests.rs` runs the removal script
+  against fake machines (see "Taking it back off").
 - `src/bin/relish.rs`'s refusal test now has the guided `setup` refusing JSON
   and `setup --quickstart` and `setup --ssh` taking it.
 - `tests/suite/cloud_init.rs` holds the snippet to the code it serves, since
@@ -5584,8 +5686,8 @@ checked.
 Those tests read the playbook. None of them follows it, and for 0.3.5
 (#2557) the release gate does, in two lanes. Both lean on
 `scripts/release/agent_setup.py`, which pulls the pieces out of the manual
-as it's written: the `agent-cloud-init` block between its markers, the
-getting-started removal steps, and the report fields step 4 names. Its unit
+as it's written: the `agent-cloud-init` block between its markers and the
+report fields step 4 names, and checks the removal command's envelope. Its unit
 tests run against the real chapters, so a reworded manual breaks there
 first, not halfway through a gate.
 
@@ -5596,9 +5698,10 @@ instance: a NoCloud seed with a new instance-id, and a real reboot. From
 then on the harness logs in only as the `reliaburger` user the block made.
 It runs `setup --ssh -o json`, checks that stdout is one document with every
 field the playbook quotes, runs each `next` command, and fetches the `app`.
-Then it does what the report's `teardown` says: it runs the getting-started
-removal steps on one node, waits for the reboot, and looks for anything
-left. `qualify-staged-install.sh --agent` does the laptop half:
+Then it does what the report's `teardown` says: it runs `teardown.run`,
+checks every machine is clean before a reboot and again after one, and runs
+it a second time, which must find every machine already clean and no state
+left here. `qualify-staged-install.sh --agent` does the laptop half:
 `--install-only`, which must build nothing, then `setup --quickstart -o
 json`, its `next` commands, and the report's own `teardown.run`. After the
 teardown it runs `relish local status -o json` and wants exit 5 and a

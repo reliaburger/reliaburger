@@ -204,6 +204,14 @@ struct SetupOptions {
     /// Also print every setup step's timing (always saved as timings.json).
     #[arg(long, requires = "quickstart")]
     timings: bool,
+    /// Remove the cluster from the --ssh machines instead, and this
+    /// machine's state for it. Asks first, unless --yes.
+    #[arg(
+        long,
+        requires = "ssh",
+        conflicts_with_all = ["quickstart", "advertise", "api_port", "ingress_port", "development_binaries", "release_mirror"]
+    )]
+    remove: bool,
 
     /// Accept the default answer to every question (non-interactive).
     #[arg(long)]
@@ -3999,11 +4007,32 @@ async fn main() -> ExitCode {
                 development_binaries,
                 release_mirror,
                 timings,
+                remove,
                 yes,
                 ref dir,
                 ref release_url,
                 ref binary_dir,
             } = *options;
+            if remove && let Some(machines) = &ssh {
+                use reliaburger::relish::quickstart::{server_removal, ssh::parse_targets};
+                let targets = match parse_targets(machines) {
+                    Ok(targets) => targets,
+                    Err(error) => {
+                        return finish(Err(reliaburger::relish::RelishError::SetupRemove(
+                            format!("{error:#}"),
+                        )));
+                    }
+                };
+                return finish_outcome(
+                    server_removal::run(server_removal::Options {
+                        name: name.unwrap_or_else(|| "servers".into()),
+                        targets,
+                        confirmed: yes,
+                        output: cli.output,
+                    })
+                    .await,
+                );
+            }
             if let Some(machines) = ssh {
                 let run = async {
                     let targets = reliaburger::relish::quickstart::ssh::parse_targets(&machines)?;
@@ -6221,6 +6250,24 @@ mod tests {
         assert!(parse(&["relish", "setup", "--advertise", "10.0.0.1"]).is_err());
         assert!(parse(&["relish", "setup", "--ssh", "u@a", "--quickstart"]).is_err());
         assert!(parse(&["relish", "setup", "--ssh", "u@a", "--nodes", "3"]).is_err());
+        // #2574: --remove names the machines setup used, and nothing that
+        // only building a cluster needs.
+        let cli = parse(&["relish", "setup", "--ssh", "u@a", "--remove", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Setup(ref options) if options.remove && options.yes
+        ));
+        assert!(parse(&["relish", "setup", "--remove"]).is_err());
+        assert!(parse(&["relish", "setup", "--quickstart", "--remove"]).is_err());
+        for flag in [
+            ["--advertise", "10.0.0.1"],
+            ["--api-port", "9000"],
+            ["--release-mirror", "https://example.com"],
+        ] {
+            let mut args = vec!["relish", "setup", "--ssh", "u@a", "--remove"];
+            args.extend(flag);
+            assert!(parse(&args).is_err(), "{flag:?}");
+        }
     }
 
     /// Every `relish ...` command quoted in backticks in `source`'s
@@ -6526,6 +6573,15 @@ mod tests {
                 "1",
             ],
             &["relish", "-o", "json", "setup", "--ssh", "ubuntu@10.0.0.1"],
+            &[
+                "relish",
+                "-o",
+                "json",
+                "setup",
+                "--ssh",
+                "ubuntu@10.0.0.1",
+                "--remove",
+            ],
             &["relish", "inspect", "web"],
         ] {
             let cli = parse(args).unwrap();

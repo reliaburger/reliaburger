@@ -260,9 +260,10 @@ The rest of `relish` keeps the same rule under `-o json` and `-o yaml`:
 `relish exec` and `relish batch logs` the `output` in an `untrusted` object,
 with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.
 
-Two commands outside `relish agent` answer in the envelope itself, and
+Three commands outside `relish agent` answer in the envelope itself, and
 `relish agent schema` describes their `data` too: `relish status -o json`,
-and `relish apply --wait -o json`. The second applies a file and returns
+`relish setup --ssh ... --remove -o json` and `relish apply --wait -o
+json`. The last applies a file and returns
 once its apps run and pass their health checks. `ok` is `true` whenever the
 apply went through; `data.ready` says whether every app got there before
 `--timeout` (5 minutes by default), and `data.apps` gives each one's
@@ -1483,9 +1484,8 @@ over SSH, use the `app` address from the report.
 Finish with a short summary: where the cluster runs, its nodes, the API and
 the app, where the admin credential lives, what to back up and move offline,
 what it costs per month, and how to remove it: the report's `teardown` (quote
-its `run`; over SSH it's `"kind": "manual"`, so give the steps in
-`relish agent manual show getting-started` for each machine), plus the
-provider's delete command for every machine you made. Then suggest a
+its `run`, and ask before you run it), plus the provider's delete command for
+every machine you made. Then suggest a
 read-only token for your next session (see "A read-only token"), and
 `relish agent setup` to wire Reliaburger into your human's agent clients
 (see "Wiring up your agent"); it only shows the change until they add `--yes`:

@@ -381,6 +381,10 @@ pub enum RelishError {
     #[error("{0}")]
     Local(String),
 
+    /// `relish setup --ssh MACHINES --remove` failed or wasn't confirmed.
+    #[error("{0}")]
+    SetupRemove(String),
+
     /// Cluster init (PKI generation) failed.
     #[error("cluster initialisation failed: {0}")]
     InitFailed(String),

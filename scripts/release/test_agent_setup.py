@@ -1,8 +1,8 @@
 """Tests for agent_setup.py: the agent playbook's pieces the gate runs (#2557).
 
 The qualification lanes boot VMs with the manual's `agent-cloud-init` block,
-follow the getting-started removal steps, and hold `relish setup -o json` to
-the fields the playbook tells an agent to quote. These tests pin each piece
+hold `relish setup -o json` to the fields the playbook tells an agent to
+quote, and run the report's `teardown` command. These tests pin each piece
 against the manual as it is, so a reworded chapter breaks here rather than
 halfway through a gate.
 """
@@ -19,7 +19,6 @@ import agent_setup  # noqa: E402
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 AGENT_CHAPTER = REPOSITORY / "docs/manual/16_working-with-an-ai-agent.md"
-GETTING_STARTED = REPOSITORY / "docs/manual/00_getting-started.md"
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIThrowawayTestKeyOnly qualify@test"
 
 
@@ -46,9 +45,9 @@ def servers_report(**changes):
             {"run": "relish wtf", "why": "anything that needs attention"},
         ],
         "teardown": {
-            "kind": "manual",
-            "chapter": "getting-started",
-            "reason": "no command removes a cluster built over SSH yet",
+            "kind": "command",
+            "run": "relish setup --ssh reliaburger@127.0.0.1:50001,reliaburger@127.0.0.1:50002"
+            " --name servers --remove --yes",
         },
         "warnings": [],
     }
@@ -104,18 +103,6 @@ class CloudInitTests(unittest.TestCase):
             agent_setup.cloud_init(AGENT_CHAPTER.read_text(), KEY + "\nruncmd: [reboot]")
 
 
-class RemovalTests(unittest.TestCase):
-    def test_the_steps_are_the_getting_started_block_ending_in_a_reboot(self):
-        steps = agent_setup.removal_steps(GETTING_STARTED.read_text())
-        self.assertTrue(steps.startswith("sudo systemctl disable --now reliaburger.service\n"), steps)
-        self.assertIn("sudo rm -rf /etc/reliaburger /var/lib/reliaburger", steps)
-        self.assertEqual(steps.strip().splitlines()[-1], "sudo reboot")
-
-    def test_a_chapter_without_the_steps_is_refused(self):
-        with self.assertRaisesRegex(agent_setup.PlaybookError, "removal"):
-            agent_setup.removal_steps("# Getting started\n")
-
-
 class ReportTests(unittest.TestCase):
     def test_a_complete_servers_report_passes(self):
         self.assertEqual(problems(json.dumps(servers_report(), indent=2) + "\n", "servers"), [])
@@ -159,11 +146,15 @@ class ReportTests(unittest.TestCase):
             problems(json.dumps(servers_report(nodes=nodes)), "servers"),
         )
 
-    def test_a_servers_teardown_must_point_to_getting_started(self):
-        teardown = {"kind": "manual", "chapter": "operations", "reason": "x"}
-        found = problems(json.dumps(servers_report(teardown=teardown)), "servers")
-        self.assertEqual(len(found), 1)
-        self.assertIn("getting-started", found[0])
+    def test_a_servers_teardown_must_be_the_remove_command(self):
+        for teardown in [
+            {"kind": "manual", "chapter": "getting-started", "reason": "x"},
+            {"kind": "command", "run": "relish setup --ssh a,b --name servers --remove"},
+            {"kind": "command", "run": "relish local destroy --name servers --yes"},
+            {"kind": "command", "run": "relish setup --ssh a,b --name other --remove --yes"},
+        ]:
+            found = problems(json.dumps(servers_report(teardown=teardown)), "servers")
+            self.assertEqual(len(found), 1, teardown)
 
     def test_a_laptop_teardown_must_be_the_destroy_command(self):
         teardown = {"kind": "command", "run": "relish local stop --name quickstart"}
@@ -217,6 +208,35 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn(KEY, stdout)
 
+
+    def test_removed_passes_only_an_answer_that_removed_everything(self):
+        def envelope(results, local="deleted", **changes):
+            answer = {
+                "ok": True,
+                "command": "setup remove",
+                "data": {
+                    "cluster": "servers",
+                    "confirmed": True,
+                    "machines": [{"ssh": f"u@{n}", "result": r} for n, r in enumerate(results)],
+                    "local": {"state_directory": "/tmp/s", "result": local},
+                },
+            }
+            answer.update(changes)
+            return answer
+
+        cases = [
+            (envelope(["removed", "removed"]), "removed", 0),
+            (envelope(["clean", "clean"], local="none"), "clean", 0),
+            (envelope(["removed", "failed"], local="kept"), "removed", 1),
+            (envelope(["removed"]), "removed", 1),
+            (envelope(["removed", "removed"], ok=False), "removed", 1),
+            (envelope(["removed", "removed"], command="status"), "removed", 1),
+            (envelope(["clean", "clean"], local="kept"), "clean", 1),
+        ]
+        for answer, expect, expected in cases:
+            path = self.write("remove.json", json.dumps(answer))
+            status = self.run_main("removed", str(path), "--machines", "2", "--expect", expect)[0]
+            self.assertEqual(status, expected, answer)
 
     def test_not_found_passes_only_a_not_found_failure_envelope(self):
         gone = {"ok": False, "command": "local status", "error": {"code": "not_found"}}
