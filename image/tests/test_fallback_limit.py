@@ -32,6 +32,26 @@ WYSE_MEASURED_CHECK = 90
 # The fallback boot, first journal line to `bun healthy`.
 WYSE_LAST_BOOT = 58
 
+# The 0.3.0 lab's run (#2143, 20 Nov 2026, image 2026.47.226 to the broken
+# 2026.47.228): 628 s, three tries of a 120 s check that started before the
+# network. Each try was about 3 min 5 s start to start, so with the same
+# firmware it booted about 19 s before its check started.
+WYSE_NOV20_FALLBACK = 628
+WYSE_NOV20_REBOOT = 41
+WYSE_NOV20_CHECK = 120
+WYSE_NOV20_KERNEL_TO_CHECK = 185 - 120 - WYSE_FIRMWARE
+WYSE_NOV20_LAST_BOOT = 38
+
+# The check's last look can end past its budget: two `curl --max-time 2`
+# and a `sleep 2`.
+CHECK_LAST_LOOK = 6
+# What the model must leave inside the 10 minutes on a broken update. The
+# budget bounds the tries, so only the boots outside it can come in slower
+# than modelled: the reboot, the firmware between tries and the fallback
+# boot, 199 s on the model. The two lab runs differed by 8 s on the reboot
+# and 20 s on the fallback boot; 60 s is about 30 % of those 199 s.
+WYSE_MARGIN = 60
+
 
 def counted_boot_budget():
     """Seconds after the kernel starts by which a counted boot must be
@@ -51,12 +71,18 @@ def tries():
     return int(match.group(1))
 
 
-def wyse_fallback(budget_since_boot, tries_left):
+def wyse_fallback(budget_since_boot, tries_left, reboot=WYSE_REBOOT, last_boot=WYSE_LAST_BOOT):
     """Seconds from the reboot into a broken version to bun healthy on the
     old one, on a Wyse 3040 whose broken version never gets healthy. Each
     try runs from its kernel start to the budget, then the firmware."""
-    return (WYSE_REBOOT + tries_left * budget_since_boot
-            + (tries_left - 1) * WYSE_FIRMWARE + WYSE_FIRMWARE + WYSE_LAST_BOOT)
+    return (reboot + tries_left * budget_since_boot
+            + (tries_left - 1) * WYSE_FIRMWARE + WYSE_FIRMWARE + last_boot)
+
+
+def wyse_broken_update(budget_since_boot, tries_left):
+    """A broken update on the check's path: each try ends when the check's
+    last look does, and the check reboots it at once."""
+    return wyse_fallback(budget_since_boot + CHECK_LAST_LOOK, tries_left)
 
 
 def run(script):
@@ -99,6 +125,19 @@ class WyseFallback(unittest.TestCase):
         self.assertAlmostEqual(wyse_fallback(old_budget, WYSE_MEASURED_TRIES),
                                WYSE_MEASURED_FALLBACK, delta=15)
 
+    def test_the_model_matches_the_wyse_run_before_it(self):
+        # The 20 Nov run, on its own reboot and fallback boot: the firmware
+        # between tries fits both runs.
+        old_budget = WYSE_NOV20_KERNEL_TO_CHECK + WYSE_NOV20_CHECK
+        self.assertAlmostEqual(
+            wyse_fallback(old_budget, WYSE_MEASURED_TRIES, reboot=WYSE_NOV20_REBOOT,
+                          last_boot=WYSE_NOV20_LAST_BOOT),
+            WYSE_NOV20_FALLBACK, delta=15)
+
+    def test_the_model_takes_each_boot_at_its_slowest_measured_time(self):
+        self.assertEqual(WYSE_REBOOT, max(WYSE_REBOOT, WYSE_NOV20_REBOOT))
+        self.assertEqual(WYSE_LAST_BOOT, max(WYSE_LAST_BOOT, WYSE_NOV20_LAST_BOOT))
+
     def test_two_tries_so_one_transient_failure_does_not_roll_back(self):
         # Three tries couldn't fit in 10 minutes on a Wyse and still leave a
         # slow healthy boot its time; the maintainer chose two (#2245,
@@ -107,8 +146,17 @@ class WyseFallback(unittest.TestCase):
 
     def test_a_wyse_falls_back_within_the_limit(self):
         limit = int(run('echo "$FALLBACK_LIMIT_S"').stdout)
-        seconds = wyse_fallback(counted_boot_budget(), tries())
+        seconds = wyse_broken_update(counted_boot_budget(), tries())
         self.assertLessEqual(seconds, limit, f"a Wyse would take {seconds} s to fall back")
+
+    def test_a_wyse_falls_back_with_a_minute_to_spare(self):
+        # About 8 min 31 s: 49 s reboot, two tries of 156 s, 46 s of
+        # firmware after each, and the 58 s fallback boot.
+        limit = int(run('echo "$FALLBACK_LIMIT_S"').stdout)
+        seconds = wyse_broken_update(counted_boot_budget(), tries())
+        self.assertLessEqual(seconds, limit - WYSE_MARGIN,
+                             f"a Wyse would take {seconds} s to fall back, "
+                             f"less than {WYSE_MARGIN} s inside {limit}")
 
 
 if __name__ == "__main__":

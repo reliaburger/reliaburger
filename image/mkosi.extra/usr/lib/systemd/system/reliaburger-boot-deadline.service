@@ -8,11 +8,11 @@
 # again, every three minutes. The check has marked that boot failed, and
 # the node stays up.
 #
-# --force: every process is killed and the disks are synced and remounted
-# read-only, but units aren't stopped one by one. By now the boot has
-# failed, and an orderly stop may be what's stuck (the check itself, in a
-# call it can't be killed out of until it returns). --force --force, if
-# that's refused, reboots at once.
+# The reboot is immediate: the disks are synced, then systemctl reboots
+# the kernel itself (--force --force), as the check does after a failed
+# try (#2143). By now the boot has failed, and a shutdown may be what's
+# stuck: an orderly one stops each unit in turn, and even --force gives
+# every process 90 s after SIGTERM, with this timer already stopped.
 #
 # The boot check's script, so the two read a boot's count the same way
 # (image/tests/test_boot_deadline.py).

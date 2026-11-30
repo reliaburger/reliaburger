@@ -659,6 +659,16 @@ jobs:
           sudo apt-get install -y -qq mtools
           image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION"
 
+      - name: Failed boot check with no network link (x86-64, KVM)
+        # A seeded node's counted boots fail their check: the check itself,
+        # not the deadline, must reboot each try within 10 s of saying so,
+        # so a try ends at its budget as the Wyse model assumes (#2143).
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --failing
+
       - name: Boot with no tries left and no network link (x86-64, KVM)
         # The only entry on the ESP is out of tries, so systemd-boot boots
         # it anyway: the boot check marks it failed, and neither it nor the

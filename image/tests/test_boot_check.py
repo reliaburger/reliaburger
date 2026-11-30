@@ -57,6 +57,11 @@ def boot_count_path(entry):
     return b"\x06\x00\x00\x00" + (path + "\0").encode("utf-16-le")
 
 
+def rebooted(calls):
+    """Whether the check asked systemctl for a reboot of any kind."""
+    return any(call.split()[:1] == ["reboot"] for call in calls)
+
+
 # An update's second boot: systemd-boot renamed +2-0 to +1-1 before it.
 SECOND_TRY = "reliaburger-os_2026.49.0+1-1.efi"
 
@@ -75,7 +80,9 @@ STUBS = {
     # One global IPv4 address, unless NO_ADDRESS is set.
     "ip": '[ -n "${NO_ADDRESS:-}" ] && exit 0\n'
           'echo "2: enp1s0    inet 10.77.0.11/24 brd 10.77.0.255 scope global dynamic enp1s0"\n',
+    # Both log to the same file, so the tests see their order.
     "systemctl": 'echo "$*" >> "$STUB_DIR/systemctl.log"\n',
+    "sync": 'echo sync >> "$STUB_DIR/systemctl.log"\n',
     "journalctl": 'case "$*" in\n'
                   '  *reliaburger.service*) echo "bun: timed out waiting for replicated API credentials" ;;\n'
                   "esac\n",
@@ -138,7 +145,7 @@ class BootCheckTests(unittest.TestCase):
     def test_an_uncounted_boot_waits_five_minutes_and_does_not_reboot(self):
         result, calls = self.run_boot_check()
         self.assertIn("reliaburger: bun not healthy after 300 s", result.stdout)
-        self.assertNotIn("reboot", calls)
+        self.assertFalse(rebooted(calls), calls)
         self.assertNotIn("counted boot failed", result.stdout)
 
     def test_a_counted_boot_gives_up_150_seconds_after_boot_then_reboots(self):
@@ -146,7 +153,19 @@ class BootCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("reliaburger: bun not healthy after 150 s", result.stdout)
         self.assertIn("reliaburger: counted boot failed, rebooting", result.stdout)
-        self.assertIn("reboot", calls)
+        self.assertTrue(rebooted(calls), calls)
+
+    def test_a_failed_try_syncs_and_reboots_at_once(self):
+        # The try has failed, and any shutdown could hold it up: once one
+        # starts, the deadline's timer is stopped, an orderly one waits for
+        # each unit in turn (bun 30 s, the rest 90 s), and even
+        # `--force` waits 90 s for a process that ignores SIGTERM
+        # (hung-check.sh --failing). So the check syncs the disks itself
+        # and has systemctl reboot the kernel directly (#2143).
+        result, calls = self.run_boot_check(counted=True)
+        self.assertEqual(calls[-2:], ["sync", "reboot --force --force"], result.stdout)
+        self.assertEqual([call for call in calls if call.startswith("reboot")],
+                         ["reboot --force --force"])
 
     def test_a_clock_jumping_forward_leaves_a_counted_boot_its_budget(self):
         # bun answers on the third try, 20 s in, while the wall clock leaps
@@ -155,7 +174,7 @@ class BootCheckTests(unittest.TestCase):
         result, calls = self.run_boot_check(counted=True, healthy_after=5)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("reliaburger: bun healthy", result.stdout)
-        self.assertNotIn("reboot", calls)
+        self.assertFalse(rebooted(calls), calls)
 
     def test_a_slow_but_healthy_wyse_keeps_its_update(self):
         # The slowest healthy start we know, counted from the kernel: a Wyse
@@ -167,14 +186,14 @@ class BootCheckTests(unittest.TestCase):
         result, calls = self.run_boot_check(counted=True, healthy_after=21)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("reliaburger: bun healthy", result.stdout)
-        self.assertNotIn("reboot", calls)
+        self.assertFalse(rebooted(calls), calls)
 
     def test_a_bun_still_silent_150_seconds_after_boot_fails_the_try(self):
         # Answering at 152 s of uptime is too late for a counted boot.
         result, calls = self.run_boot_check(counted=True, healthy_after=23)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("reliaburger: bun not healthy after 150 s", result.stdout)
-        self.assertIn("reboot", calls)
+        self.assertTrue(rebooted(calls), calls)
 
     def test_a_counted_boot_with_no_network_address_fails_the_try(self):
         # bun answers on the node itself, but a version that breaks the
@@ -184,7 +203,7 @@ class BootCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("reliaburger: no IPv4 address after 150 s", result.stdout)
         self.assertNotIn("reliaburger: bun healthy", result.stdout)
-        self.assertIn("reboot", calls)
+        self.assertTrue(rebooted(calls), calls)
 
     def test_an_uncounted_boot_with_no_address_still_reports_bun_healthy(self):
         # Nothing falls back from an ordinary boot, and an unplugged cable
@@ -192,7 +211,7 @@ class BootCheckTests(unittest.TestCase):
         result, calls = self.run_boot_check(healthy_after=1, no_address=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("reliaburger: bun healthy", result.stdout)
-        self.assertNotIn("reboot", calls)
+        self.assertFalse(rebooted(calls), calls)
 
     def test_a_streaming_boot_sends_the_check_s_lines_through_the_kernel_log(self):
         # The check starts before reliaburger-netlog, so the drop-in netlog
@@ -207,7 +226,7 @@ class BootCheckTests(unittest.TestCase):
                       "\n".join(kmsg))
         self.assertIn("<6>reliaburger-boot-check: reliaburger: counted boot failed, rebooting",
                       "\n".join(kmsg))
-        self.assertIn("reboot", calls)
+        self.assertTrue(rebooted(calls), calls)
 
     def test_a_boot_that_isn_t_streaming_keeps_the_check_on_the_console(self):
         kmsg = []
@@ -223,7 +242,7 @@ class BootCheckTests(unittest.TestCase):
         self.assertIn("reliaburger: bun healthy", result.stdout)
         result, calls = self.run_boot_check(counted=True, uptime_at_start=160)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("reboot", calls)
+        self.assertTrue(rebooted(calls), calls)
 
     def test_a_boot_with_no_tries_left_is_marked_failed_and_does_not_reboot(self):
         # Both versions bad, or the only one there: systemd-boot booted the
@@ -250,7 +269,7 @@ class BootCheckTests(unittest.TestCase):
         # it, and the previous version is there to fall back to.
         result, calls = self.run_boot_check(counted=True, entry="reliaburger-os_2026.49.0+0-2.efi")
         self.assertIn("reliaburger: counted boot failed, rebooting", result.stdout)
-        self.assertIn("reboot", calls)
+        self.assertTrue(rebooted(calls), calls)
 
     def test_a_count_it_can_t_read_is_still_a_counted_boot(self):
         # Falling back is the safe side: a failed try reboots.
@@ -258,7 +277,7 @@ class BootCheckTests(unittest.TestCase):
             with self.subTest(count_bytes=count_bytes):
                 result, calls = self.run_boot_check(counted=True, count_bytes=count_bytes)
                 self.assertIn("reliaburger: bun not healthy after 150 s", result.stdout)
-                self.assertIn("reboot", calls)
+                self.assertTrue(rebooted(calls), calls)
 
 
 class BootCheckUnitTests(unittest.TestCase):

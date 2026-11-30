@@ -4,7 +4,7 @@
 # KVM) and by hand on an Apple silicon Mac (aarch64, HVF).
 #
 #   hung-check.sh <image .raw or .raw.zst> <version> [--from-checkout]
-#                 [--exhausted | --journal]
+#                 [--exhausted | --journal | --failing]
 #
 # The image's one UKI is renamed rb+2-0.efi on its ESP, so systemd-boot
 # counts its boots as it does a staged update's (systemd-sysupdate names
@@ -41,6 +41,17 @@
 # within 15 s of the last one the console showed: a boot that hangs early
 # leaves a record on the disk.
 #
+# --failing doesn't hang the check: it fails both tries by itself, as on a
+# seeded node whose bun never answers (an empty /etc/reliaburger/node.toml,
+# so the check skips prepare and waits for bun). A unit that ignores
+# SIGTERM runs too, as a broken release's process might: it holds an
+# orderly shutdown up for its 90 s stop timeout, and `reboot --force` for
+# the 90 s systemd-shutdown gives every process, while the deadline's timer
+# is already stopped. It passes when the check, not the deadline, reboots
+# each try within 10 s of saying the try failed, and the third boot starts
+# with the entry out of tries (#2143): a failed try ends at its budget, so
+# the Wyse model in test_fallback_limit.py holds.
+#
 # --from-checkout passes this checkout's boot check, deadline units and
 # journald settings as system credentials, for an image built before them:
 # the units as systemd.extra-unit.*, the script and the settings as
@@ -48,7 +59,7 @@
 # Needs qemu, mtools, zstd and python3; on Linux, /dev/kvm and OVMF.
 set -euo pipefail
 export MTOOLS_SKIP_CHECK=1
-usage="usage: hung-check.sh <image .raw or .raw.zst> <version> [--from-checkout] [--exhausted | --journal]"
+usage="usage: hung-check.sh <image .raw or .raw.zst> <version> [--from-checkout] [--exhausted | --journal | --failing]"
 image=${1:?$usage}
 version=${2:?$usage}
 shift 2
@@ -58,6 +69,7 @@ for option in "$@"; do
         --from-checkout) from_checkout=yes ;;
         --exhausted) mode=exhausted ;;
         --journal) mode=journal ;;
+        --failing) mode=failing ;;
         *) echo "$usage" >&2; exit 2 ;;
     esac
 done
@@ -136,6 +148,20 @@ fi
 
 if [ "$mode" = exhausted ]; then
     printf '[Service]\n%s\nExecStart=\nExecStart=/bin/sh %s\n' "$import" "$check" >"$work/check.conf"
+elif [ "$mode" = failing ]; then
+    cat >"$work/stuck.service" <<'EOF'
+[Unit]
+Description=hung-check process that ignores SIGTERM
+[Service]
+ExecStart=/bin/sh -c 'trap "" TERM; while :; do sleep 1; done'
+EOF
+    printf '[Unit]\nWants=hung-check-stuck.service\n' >"$work/multi-user.conf"
+    add systemd.extra-unit.hung-check-stuck.service "$work/stuck.service"
+    add "systemd.unit-dropin.multi-user.target~hung-check" "$work/multi-user.conf"
+    # A seeded node's config, so the check waits for a bun that never
+    # answers. The disk is this run's copy.
+    printf '[Service]\n%s\nExecStart=\nExecStart=/bin/sh -c '"'"'mkdir -p /etc/reliaburger && touch /etc/reliaburger/node.toml && exec /bin/sh %s'"'"'\n' \
+        "$import" "$check" >"$work/check.conf"
 else
     # The fault: on a counted boot, the check never returns.
     cat >"$work/check.conf" <<EOF
@@ -267,6 +293,31 @@ case "$mode" in
         [ -n "$t_second" ] && detail="$detail; second boot $t_second s in"
         [ -n "$t_third" ] && detail="$detail, third $t_third s in"
         title="Hung boot check with no link"
+        ;;
+    failing)
+        if wait_seen "Linux version" 300 2 && wait_seen "Linux version" 600 3; then
+            result=pass
+        fi
+        stop
+        boots=$(seen "Linux version")
+        failed=$(seen "reliaburger: counted boot failed, rebooting")
+        forced=$(seen "reliaburger: counted boot not complete .* forcing a reboot")
+        left=$(entries)
+        # Kernel seconds from each try's "counted boot failed" to its
+        # "reboot: Restarting system".
+        gaps=$(grep -a -e 'reliaburger: counted boot failed, rebooting' -e 'reboot: Restarting system' "$log" \
+            | awk -F'[][]' '{ t = $2 + 0 }
+                /reboot: Restarting system/ && failed != "" { printf "%s%d", sep, t - failed; sep = " "; failed = "" }
+                /counted boot failed/ { failed = t }')
+        slow=$(for gap in $gaps; do [ "$gap" -le 10 ] || echo "$gap"; done)
+        detail="$boots boots, $failed failed tries rebooted by the check (after ${gaps:-no} s), $forced by the deadline, ESP entry $left"
+        case "$left" in "rb+0-"[0-9]".efi ") out_of_tries=yes ;; *) out_of_tries= ;; esac
+        if [ "$result" = pass ] && { [ "$failed" -ne 2 ] || [ "$forced" -ne 0 ] \
+            || [ "$(echo $gaps | wc -w)" -ne 2 ] || [ -n "$slow" ] || [ -z "$out_of_tries" ]; }; then
+            result=fail
+            detail="$detail, not two tries the check rebooted within 10 s and an entry out of tries"
+        fi
+        title="Failed boot check with no link"
         ;;
     exhausted)
         # Past the deadline's 180 s, with time to spare.

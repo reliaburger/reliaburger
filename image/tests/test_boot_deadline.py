@@ -125,7 +125,7 @@ class DeadlineCommand(unittest.TestCase):
         check_unit = settings(SYSTEM / "reliaburger-boot-check.service")
         self.assertEqual(settings(SERVICE)["UnsetEnvironment"], check_unit["UnsetEnvironment"])
 
-    def run_deadline(self, complete=False, force_fails=False, entry=test_boot_check.SECOND_TRY):
+    def run_deadline(self, complete=False, entry=test_boot_check.SECOND_TRY):
         with tempfile.TemporaryDirectory() as stub_dir:
             stub = Path(stub_dir) / "systemctl"
             stub.write_text(
@@ -133,9 +133,11 @@ class DeadlineCommand(unittest.TestCase):
                 'echo "$*" >> "$STUB_DIR/systemctl.log"\n'
                 'case "$*" in\n'
                 '  "is-active -q boot-complete.target") [ -n "${COMPLETE:-}" ] ;;\n'
-                '  "reboot --force") [ -z "${FORCE_FAILS:-}" ] ;;\n'
                 "esac\n")
             stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+            sync = Path(stub_dir) / "sync"
+            sync.write_text('#!/bin/sh\necho sync >> "$STUB_DIR/systemctl.log"\n')
+            sync.chmod(sync.stat().st_mode | stat.S_IXUSR)
             efivars = Path(stub_dir) / "efivars"
             efivars.mkdir()
             (efivars / test_boot_check.COUNTED_VARIABLE).write_bytes(
@@ -147,8 +149,6 @@ class DeadlineCommand(unittest.TestCase):
                        BOOT_CHECK_EFIVARS=str(efivars), BOOT_CHECK_UPTIME=str(uptime))
             if complete:
                 env["COMPLETE"] = "1"
-            if force_fails:
-                env["FORCE_FAILS"] = "1"
             result = subprocess.run(["sh", str(BOOT_CHECK), "deadline"], env=env,
                                     capture_output=True, text=True, timeout=30)
             log = Path(stub_dir) / "systemctl.log"
@@ -160,19 +160,16 @@ class DeadlineCommand(unittest.TestCase):
         self.assertEqual(calls, ["is-active -q boot-complete.target"])
         self.assertEqual(result.stdout, "")
 
-    def test_a_boot_still_not_complete_is_forced_to_reboot(self):
-        # Forced: the orderly stop may be what's stuck, and the boot has
-        # already failed. Every process is still killed and the disks
-        # synced and remounted read-only first.
+    def test_a_boot_still_not_complete_syncs_and_reboots_at_once(self):
+        # At once, as the check's own failed try does (#2143): the boot has
+        # failed, an orderly stop may be what's stuck, and even `--force`
+        # waits 90 s for a process that ignores SIGTERM. The disks are
+        # synced first.
         result, calls = self.run_deadline()
-        self.assertEqual(calls, ["is-active -q boot-complete.target", "reboot --force"])
+        self.assertEqual(calls, ["is-active -q boot-complete.target", "sync",
+                                 "reboot --force --force"])
         self.assertIn(f"reliaburger: counted boot not complete {deadline_seconds()} s after "
                       "the kernel started, forcing a reboot", result.stdout)
-
-    def test_a_refused_forced_reboot_reboots_at_once(self):
-        result, calls = self.run_deadline(force_fails=True)
-        self.assertEqual(calls, ["is-active -q boot-complete.target", "reboot --force",
-                                 "reboot --force --force"])
 
     def test_a_boot_with_no_tries_left_is_not_rebooted(self):
         # The check has already marked it failed; with nothing to fall back
@@ -186,7 +183,8 @@ class DeadlineCommand(unittest.TestCase):
 
     def test_the_last_try_is_still_forced_to_reboot(self):
         result, calls = self.run_deadline(entry="reliaburger-os_2026.49.0+0-2.efi")
-        self.assertEqual(calls, ["is-active -q boot-complete.target", "reboot --force"])
+        self.assertEqual(calls, ["is-active -q boot-complete.target", "sync",
+                                 "reboot --force --force"])
 
 
 class DeadlineFallbackTime(unittest.TestCase):
