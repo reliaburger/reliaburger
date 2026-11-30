@@ -11630,6 +11630,21 @@ freshness is a hash lookup, and `report_is_fresh_at(node, now)` takes the
 caller's clock reading. Two other places that built a temporary `HashSet`
 from the old `Vec` on every pass now use the field as it is.
 
+The same run on the same Mac Studio, a few hours apart, before and after:
+
+| | 500, before | 500, after | 1,000, before | 1,000, after |
+|---|---|---|---|---|
+| Small applies, p50 / p99 | 23 / 45 ms | 19 / 28 ms | 1,465 / 2,145 ms | 30 / 143 ms |
+| Council CPU, steady (one core = 100%) | 24% | 20% | 77% | 57% |
+| Fleet's 50 ms sleeps, latest wake-up during the applies | not measured | 0.6 s | not measured | 1.7 s |
+
+The applies fell by fifty times at 1,000 nodes, and most of that is the
+client leaving the fleet's process: in the same phase the fleet's sleeps woke
+up to 1.7 s late, 52 s late in all over 244 sleeps. The council's 20 points of
+CPU are the index. The fleet is still a thousand agents on eighteen cores,
+which is #1413's problem, and the report listener's connection resets at
+1,000 nodes are still there too.
+
 ## Files nobody could read
 
 By 0.1.2, `src/bun/api.rs` had grown to 18,351 lines. About 10,500 of them were
