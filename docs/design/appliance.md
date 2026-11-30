@@ -596,6 +596,17 @@ before the check's clock started, which made the Wyse 3040's fallback 11 min
 bun answers on the node itself, so without it an update that breaks the
 network would be kept and strand the node.
 
+A deadline backs the check up (#2245). The check is `Type=oneshot`, which
+systemd never times out, so a check stuck in a call that doesn't return, a
+check that's killed, or a reboot it asks for and doesn't get would leave a
+counted boot up on the trial version for good: a try is only used up when
+the machine resets. `reliaburger-boot-deadline.timer` (`OnBootSec=180s`,
+only when `LoaderBootCountPath` is set, enabled from `/usr`) starts a service
+that runs `systemctl reboot --force` unless `boot-complete.target` is active,
+and `--force --force` if that's refused. 180 s leaves the check 30 s past its
+budget to reboot by itself. A hardware watchdog (`RuntimeWatchdogSec=`) would
+also cover a kernel or PID 1 that hangs; it isn't armed.
+
 The 150 s and the two tries are a trade between the two ways the check can
 be wrong, and on the 3040 three tries can't satisfy both. Too long, and a
 broken update falls back too slowly: each try costs the budget plus about

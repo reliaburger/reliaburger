@@ -1046,8 +1046,12 @@ and the node has a network address. If either is missing 150 seconds after
 the kernel starts, the try fails, and after the second the node goes back to
 the previous version by itself. The check doesn't wait for the network to
 come up, so a node whose network never comes up on the new version falls
-back too, rather than staying cut off. On a Wyse 3040, two tries should
-fall back in about 8 minutes 20 seconds. The lab timed the older three-try
+back too, rather than staying cut off. And if a try hasn't passed its check
+180 seconds after the kernel started, because the check itself is stuck,
+the node forces a reboot, which uses the try up all the same; the console
+says `counted boot not complete 180 s after the kernel started`. On a Wyse
+3040, two tries should fall back in about 8 minutes 20 seconds, and two
+stuck ones in about 9 minutes 20. The lab timed the older three-try
 check at 10 min 28 s and 11 min 38 s; the two-try check's run on the
 Wyses is still to come.
 
