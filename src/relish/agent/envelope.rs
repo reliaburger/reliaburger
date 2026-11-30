@@ -135,6 +135,11 @@ pub enum CommandName {
     /// `relish apply --wait -o json`: like `status`, outside `relish agent`
     /// but in the same envelope (#2240).
     Apply,
+    /// `relish local status -o json`, when there's no such cluster: the
+    /// failure is an envelope, so an agent can match `not_found` (#2577).
+    #[serde(rename = "local status")]
+    #[value(skip)]
+    LocalStatus,
 }
 
 impl CommandName {
@@ -178,6 +183,7 @@ impl CommandName {
             CommandName::Undo => "undo",
             CommandName::Status => "status",
             CommandName::Apply => "apply",
+            CommandName::LocalStatus => "local status",
         }
     }
 
@@ -484,6 +490,12 @@ impl From<&RelishError> for AgentError {
             | RelishError::ImageNotInRegistry { .. } => {
                 AgentError::new(ErrorCode::NotFound, message)
             }
+            RelishError::LocalClusterNotFound { name, .. } => {
+                AgentError::new(ErrorCode::NotFound, message).with_hint(format!(
+                    "create it with `{}`",
+                    crate::relish::local_cluster_create_command(name)
+                ))
+            }
             RelishError::FileExists { .. } | RelishError::DevClusterAlreadyExists { .. } => {
                 AgentError::new(ErrorCode::Conflict, message)
             }
@@ -625,6 +637,20 @@ mod tests {
             dirty: None,
             source_digest: None,
         }
+    }
+
+    #[test]
+    fn a_local_cluster_that_does_not_exist_is_not_found() {
+        let error = AgentError::from(&RelishError::LocalClusterNotFound {
+            name: "laptop".into(),
+            others: Vec::new(),
+        });
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(error.code.exit_status().code(), 5);
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("create it with `relish setup --quickstart`")
+        );
     }
 
     #[test]

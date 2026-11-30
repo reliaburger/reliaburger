@@ -10,6 +10,73 @@ in the [changelog](../CHANGELOG.md). A new
 paragraph goes at the top when a release is promoted
 ([release gate, step 9](releasing.md#staging-a-candidate)).
 
+## 0.3.4: the November code audit
+
+Promoted on 30 November 2026 as tag `v0.3.4` at `91c86c87`
+([promote run](https://github.com/reliaburger/reliaburger/actions/runs/46342175125)),
+three days after 0.3.3.
+A patch release with the findings of the
+[November 2026 code audit](https://github.com/reliaburger/reliaburger/issues/2364)
+of the 0.3.3 train, across the council, jobs, metrics and logs, images and
+the registry, ingress, DNS, gossip, containers, the appliance and CI. It
+moves the wire protocol from 61 to 62 and the state format from 76 to 77
+([#2367](https://github.com/reliaburger/reliaburger/issues/2367)) and
+changes the agent loop, so `release_tier.py` asked for the full gate.
+Before the freeze, the quiet Studio ran the V02 loops on the train, 6,197
+runs of 79 tests in 13 lanes, which passed after a clean rerun of the two
+macOS lanes that had lost runs to the Lima VM's port forwards
+([record](qualification/2026-11-28-v02-loops-local.md)); with that every
+lane has a bound, and the V02 leftovers
+([#287](https://github.com/reliaburger/reliaburger/issues/287)) closed.
+It took two candidates in about a day
+([closure record](qualification/2026-11-29-v0.3.4-release-closure.md)).
+Candidate 1, `6b06dbcb`, failed its build's `validate-release` at 00:30 GMT
+on 29 November: one test ran past nextest's limit under coverage
+([#2563](https://github.com/reliaburger/reliaburger/issues/2563)), and its
+fix changed only that test
+([#2564](https://github.com/reliaburger/reliaburger/pull/2564)). Candidate
+2, `8e592387`, ran the gate on the Mac Studio from 04:03 to 17:38 GMT. It
+passed the power-cut and reboot lanes, 25 of 25 in every lane
+([record](qualification/2026-11-29-power-cut-reboot.md)), both staged
+installs, in 85 s and 69 s
+([first](qualification/2026-11-29-v0.3.4-staged-install-apple-silicon.md),
+[second](qualification/2026-11-29-v0.3.4-staged-install-apple-silicon-2.md)),
+the V02 fast tier
+([record](qualification/2026-11-29-v0.3.4-sustained-v02-fast.md)) and the
+jobs fast tier at 9,177.9 accepted jobs a second
+([record](qualification/2026-11-29-v0.3.4-jobs-fast.md)), all at the first
+attempt. The 8-hour jobs final ran its whole schedule, 10 h 15 min
+([record](qualification/2026-11-29-v0.3.4-jobs-final.md)): 9,701.6
+accepted jobs a second against the 1,390 target, job-start p99 64 ms over
+241 million starts, a median 1,048,576-task array in 114 s (the slowest of
+64 took 932 s), a council history linearizable over 210,553 operations,
+Bun's worst steady-state RSS 248.07 MiB against 384 MiB, every fault class
+settled every time, and no data lost. It reported one failure: a single
+`follow_up` agent-loop turn on node 2 took 1,073 ms against the 1 s budget,
+waiting on a discovery-journal fsync during a host disk stall that node 1
+felt in the same second. The code it waited on is byte-for-byte 0.3.3's.
+The maintainer accepted it as a host stall, as 0.2.2 and 0.2.5 accepted
+theirs, rather than run the final again; the latent bug, a blocking file
+close or read on a Tokio worker that holds up the timer, is
+[#2565](https://github.com/reliaburger/reliaburger/issues/2565), a known
+issue in the changelog. The Wyse lab didn't run before the release: the
+maintainer chose to release without it, and its exit test moves to 0.3.5
+([#407](https://github.com/reliaburger/reliaburger/issues/407)). The tag
+is the merge of the train into `main`: candidate 2's shipped code, with
+only documentation, the gate's records and one dependency-audit exception
+([#2571](https://github.com/reliaburger/reliaburger/pull/2571)) added, so
+only the staged installs ran again on the release build, in 89 s and 70 s
+([first](qualification/2026-11-29-v0.3.4-release-staged-install-apple-silicon.md),
+[second](qualification/2026-11-29-v0.3.4-release-staged-install-apple-silicon-2.md)).
+Because of the format bump, a 0.3.3 cluster can't roll onto 0.3.4: it
+starts afresh
+([upgrading from 0.3.3](releasing.md#upgrading-from-033)), and appliances
+reinstall from the 0.3.4 OS image rather than run `relish os upgrade`
+([#2566](https://github.com/reliaburger/reliaburger/issues/2566)).
+The appliance OS with 0.3.4's Bun went out 14 minutes after the
+release as `os-2026.49.0`
+([run](https://github.com/reliaburger/reliaburger/actions/runs/46342749752)).
+
 ## 0.3.3: loose ends before outside testers
 
 Promoted on 27 November 2026 as tag `v0.3.3` at `dd0337ad`

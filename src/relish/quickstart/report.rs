@@ -297,7 +297,7 @@ mod tests {
         progress::{Outcome, Stage, StepTiming},
         state::{ClusterSpec, NodePhase},
     };
-    use std::path::Path;
+    use std::{collections::BTreeSet, path::Path};
 
     fn timings() -> Timings {
         let timing = |label: &str, stage, start_seconds, seconds, bytes| StepTiming {
@@ -472,6 +472,137 @@ mod tests {
         assert!(
             text.contains("remove it: relish local destroy --name laptop --yes"),
             "{text}"
+        );
+    }
+
+    /// The agent chapter's "Setting up a cluster for your human" playbook,
+    /// as `relish` ships it.
+    fn playbook() -> String {
+        let chapters = crate::relish::manual::assets::chapters();
+        let chapter = chapters
+            .iter()
+            .find(|chapter| chapter.file == "16_working-with-an-ai-agent.md")
+            .expect("the agent chapter is in the manual");
+        let start = chapter
+            .markdown
+            .find("## Setting up a cluster for your human")
+            .expect("the agent chapter has the setup playbook");
+        let section = &chapter.markdown[start..];
+        let end = section[3..]
+            .find("\n## ")
+            .map_or(section.len(), |end| end + 3);
+        section[..end].to_string()
+    }
+
+    /// Every word in backticks in `text`.
+    fn quoted(text: &str) -> Vec<String> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The report fields the playbook names: the list after "one JSON
+    /// document to stdout:" in step 4, up to the end of that sentence, and
+    /// every "the report's `field`" elsewhere.
+    fn fields_the_playbook_names() -> BTreeSet<String> {
+        let playbook = playbook();
+        let anchor = "one JSON document to stdout:";
+        let list = playbook.split_once(anchor).map(|(_, rest)| rest).expect(
+            "step 4 still lists the report's fields after \"one JSON document to stdout:\"",
+        );
+        let sentence = list.split_once(". ").map_or(list, |(sentence, _)| sentence);
+        let mut fields: BTreeSet<String> = quoted(sentence).into_iter().collect();
+        for (at, _) in playbook.match_indices("the report's `") {
+            fields.extend(quoted(&playbook[at..]).into_iter().take(1));
+        }
+        assert!(!fields.is_empty(), "the playbook names no report fields");
+        fields
+    }
+
+    /// The top-level fields of a report's JSON.
+    fn json_fields(report: &SetupReport) -> BTreeSet<String> {
+        match serde_json::to_value(report).unwrap() {
+            serde_json::Value::Object(map) => map.keys().cloned().collect(),
+            other => panic!("a report is a JSON object, not {other}"),
+        }
+    }
+
+    /// Fields the playbook leaves out on purpose: facts about the run, not
+    /// things an agent tells its human.
+    const UNNAMED_BY_THE_PLAYBOOK: [&str; 7] = [
+        "cluster",
+        "kind",
+        "version",
+        "seconds",
+        "stages",
+        "state_directory",
+        "timings_file",
+    ];
+
+    /// #2557: an agent quotes the fields the manual's playbook names, so a
+    /// field renamed on either side would leave it quoting nothing.
+    #[test]
+    fn the_playbook_names_only_fields_both_setups_report() {
+        let named = fields_the_playbook_names();
+        for (shape, report) in [("laptop", laptop_report()), ("ssh", servers_report(None))] {
+            let reported = json_fields(&report);
+            let missing: Vec<_> = named.difference(&reported).collect();
+            assert!(
+                missing.is_empty(),
+                "the playbook names {missing:?}, which a {shape} report lacks"
+            );
+        }
+    }
+
+    /// #2557: a field added to the report is either named by the playbook or
+    /// left out on purpose here, so nobody adds one an agent never hears of.
+    #[test]
+    fn every_report_field_is_named_by_the_playbook_or_left_out_on_purpose() {
+        let named = fields_the_playbook_names();
+        let unnamed: BTreeSet<String> = UNNAMED_BY_THE_PLAYBOOK
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(named.is_disjoint(&unnamed), "{named:?} {unnamed:?}");
+        for (shape, report) in [("laptop", laptop_report()), ("ssh", servers_report(None))] {
+            let unaccounted: Vec<_> = json_fields(&report)
+                .into_iter()
+                .filter(|field| !named.contains(field) && !unnamed.contains(field))
+                .collect();
+            assert!(
+                unaccounted.is_empty(),
+                "a {shape} report has {unaccounted:?}, which the playbook doesn't name"
+            );
+        }
+    }
+
+    /// #2557: a cluster over SSH has no removal command, so its teardown
+    /// names a manual chapter. That chapter must exist and hold the steps,
+    /// and the playbook must send the agent there.
+    #[test]
+    fn a_cluster_over_ssh_is_removed_by_steps_the_playbook_points_to() {
+        let Teardown::Manual { chapter, .. } = servers_report(None).teardown else {
+            panic!("a cluster over SSH has a removal command now: update the playbook's step 6");
+        };
+        let chapters = crate::relish::manual::assets::chapters();
+        let index = crate::relish::manual::find_chapter(&chapters, &chapter)
+            .expect("the teardown names one manual chapter");
+        assert!(
+            chapters[index]
+                .markdown
+                .contains("sudo systemctl disable --now reliaburger.service"),
+            "`relish manual {chapter}` no longer has the removal steps"
+        );
+        let playbook = playbook();
+        assert!(
+            playbook.contains(&format!("relish agent manual show {chapter}")),
+            "the playbook doesn't send the agent to `relish agent manual show {chapter}`"
+        );
+        assert!(
+            playbook.contains("\"kind\": \"manual\""),
+            "the playbook doesn't say what a manual teardown looks like"
         );
     }
 

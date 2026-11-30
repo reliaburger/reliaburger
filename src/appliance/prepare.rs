@@ -123,9 +123,9 @@ pub fn next_step(seed: Option<&Seed>, disk: Disk) -> Step {
 /// Why prepare stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum PrepareError {
-    #[error("{0}")]
+    #[error(transparent)]
     Seed(#[from] SeedError),
-    #[error("{0}")]
+    #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("enrolling as {node} failed for good: {reason}")]
     Enrol { node: String, reason: String },

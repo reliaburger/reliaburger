@@ -279,6 +279,11 @@ expression: "schema_of::<Envelope<Value>>()"
           "const": "apply",
           "description": "`relish apply --wait -o json`: like `status`, outside `relish agent`\nbut in the same envelope (#2240).",
           "type": "string"
+        },
+        {
+          "const": "local status",
+          "description": "`relish local status -o json`, when there's no such cluster: the\nfailure is an envelope, so an agent can match `not_found` (#2577).",
+          "type": "string"
         }
       ]
     },

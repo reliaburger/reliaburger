@@ -23,6 +23,12 @@
 #                           built on the cluster with `relish build`, then applied
 #   --record FILE           where to write the record (default: in the evidence directory)
 #   --keep                  leave the cluster and the installation for debugging
+#   --agent                 the agent playbook's path instead of the tour (#2557):
+#                           install.sh --install-only, which must build nothing,
+#                           then `relish setup --quickstart -o json`, held to the
+#                           fields the playbook quotes; each `next` command, the
+#                           `app`, and the report's own teardown command, after
+#                           which `relish local status` finds no cluster
 #   SETUP_ARGS              extra `relish setup --quickstart` options, such as
 #                           --api-port when another cluster holds the defaults
 set -euo pipefail
@@ -38,6 +44,7 @@ manifest=$repository/examples/kubernetes/podinfo.yaml
 demo_app=$repository/examples/demo/burger/burger.toml
 record=
 keep=false
+agent=false
 setup_args=()
 while [ "$#" -gt 0 ]; do
     case $1 in
@@ -48,6 +55,7 @@ while [ "$#" -gt 0 ]; do
         --demo-app) demo_app=${2:-}; shift 2 ;;
         --record) record=${2:-}; shift 2 ;;
         --keep) keep=true; shift ;;
+        --agent) agent=true; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; setup_args=("$@"); break ;;
         *) usage >&2; fail "unknown argument: $1" ;;
@@ -172,20 +180,33 @@ write_record() {
     {
         printf '# Staged install qualification: %s\n\n' "$result"
         printf '%s. `curl | sh` against a staged candidate, from empty caches in an\n' "$(date '+%-d %B %Y')"
-        printf 'isolated `RELIABURGER_HOME`, then a short tour and teardown.\n\n'
+        if [ "$agent" = true ]; then
+            printf 'isolated `RELIABURGER_HOME`, then the agent playbook'"'"'s checks and the\nreport'"'"'s own teardown.\n\n'
+        else
+            printf 'isolated `RELIABURGER_HOME`, then a short tour and teardown.\n\n'
+        fi
         printf '## Setup\n\n'
         host_details
         printf -- '- Staged base URL: <%s>\n' "$base_url"
         printf -- '- Bootstrap: `%s` (SHA-256 `%s`)\n' "$bootstrap" "${bootstrap_digest:-not fetched}"
         printf -- '- `candidate.json` SHA-256: `%s`%s\n' "${candidate_digest:-not fetched}" \
             "${qualified_digest:+ (required: \`$qualified_digest\`)}"
-        printf -- '- Command: `curl -fsSL %s | RELIABURGER_RELEASE_BASE_URL=%s sh -s -- --laptop --timings%s`\n' \
-            "$bootstrap" "$base_url" "${setup_args[*]+ ${setup_args[*]}}"
+        if [ "$agent" = true ]; then
+            printf -- '- Commands: `curl -fsSL %s | RELIABURGER_RELEASE_BASE_URL=%s sh -s -- --install-only`, then `relish %s%s`\n' \
+                "$bootstrap" "$base_url" "${agent_setup_command[*]:-setup --quickstart -o json}" "${setup_args[*]+ ${setup_args[*]}}"
+        else
+            printf -- '- Command: `curl -fsSL %s | RELIABURGER_RELEASE_BASE_URL=%s sh -s -- --laptop --timings%s`\n' \
+                "$bootstrap" "$base_url" "${setup_args[*]+ ${setup_args[*]}}"
+        fi
         printf -- '- Relish: `%s`\n' "${relish_version:-not installed}"
         if [ "$result" = PASS ]; then printf -- '- Finished every step\n\n'; else printf -- '- Failed during: %s\n\n' "$stage"; fi
         printf '## Install\n\n'
         printf 'Wall time from the first `curl` to a ready cluster: %s s.\n\n' "${install_seconds:-n/a}"
-        if [ -f "$evidence/install.log" ]; then
+        if [ "$agent" = true ] && [ -f "$evidence/setup.log" ]; then
+            printf '```\n'
+            sed -n '/^where the time went/,$p' "$evidence/setup.log"
+            printf '```\n\n'
+        elif [ -f "$evidence/install.log" ]; then
             printf '```\n'
             sed -n '/^where the time went/,$p' "$evidence/install.log"
             printf '```\n\n'
@@ -197,22 +218,39 @@ write_record() {
         fi
         printf '## Downloaded bytes\n\n'
         cat "$evidence/digests.md" 2>/dev/null || printf 'Not collected.\n'
-        printf '\n## Tour\n\n| Command | Time | Exit |\n|---|---|---|\n%s\n' "$tour_rows"
+        if [ "$agent" = true ]; then
+            printf '## Agent playbook\n\n| Check | Result | Detail |\n|---|---|---|\n%s\n' "$agent_rows"
+            if [ -s "$evidence/setup.json" ]; then
+                printf '### setup --quickstart -o json (stdout)\n\n```json\n'
+                cat "$evidence/setup.json"
+                printf '```\n\n'
+            fi
+            if [ -s "$evidence/next.log" ]; then
+                printf '<details><summary>The next commands</summary>\n\n```\n'
+                sed 's/[[:cntrl:]]\[[0-9;]*m//g' "$evidence/next.log"
+                printf '```\n\n</details>\n\n'
+            fi
+            if [ -s "$evidence/agent-teardown.log" ]; then
+                printf '### The report'"'"'s teardown\n\n```\n'
+                cat "$evidence/agent-teardown.log"
+                printf '```\n\n'
+            fi
+        else
+            printf '\n## Tour\n\n| Command | Time | Exit |\n|---|---|---|\n%s\n' "$tour_rows"
+        fi
         printf '## Teardown\n\n%s\n\n' "$teardown"
         printf 'Evidence (logs, timings, candidate record): `%s`\n' "$evidence"
     } > "$record"
 }
 
 teardown_cluster() {
-    local cluster name leftover
+    local name leftover
     if [ ! -x "$relish" ]; then
         teardown='nothing was installed'
         rm -rf "$home"
         return 0
     fi
-    for cluster in "$home"/clusters/*/; do
-        [ -d "$cluster" ] || continue
-        name=$(basename "$cluster")
+    for name in $(clusters_on_disk); do
         "$relish" local destroy --name "$name" --yes >>"$evidence/teardown.log" 2>&1 \
             || { teardown="\`relish local destroy --name $name --yes\` failed; $home is left in place"; return 1; }
     done
@@ -262,6 +300,142 @@ sums_expected=$(grep -A1 '"SHA256SUMS": {' "$evidence/candidate.json" | sed -n '
 [ "$(sha256 "$evidence/SHA256SUMS")" = "$sums_expected" ] || fail 'SHA256SUMS differs from candidate.json'
 curl -fsSL "$bootstrap" -o "$evidence/bootstrap.sh"
 bootstrap_digest=$(sha256 "$evidence/bootstrap.sh")
+
+# One row of the agent playbook's table; a FAIL stops the run.
+agent_rows=
+agent_check() {
+    agent_rows+="| $1 | $2 | $3 |"$'\n'
+    printf '%s: %s: %s\n' "$2" "$1" "$3"
+    [ "$2" = PASS ] || fail "$1: $3"
+}
+
+# The managed Lima's VMs under this home, one name a line.
+lima_vms() {
+    local limactl
+    limactl=$(find "$home/tools" -path '*/bin/limactl' -type f 2>/dev/null | head -n 1)
+    [ -n "$limactl" ] && [ -d "$home/lima" ] || return 0
+    LIMA_HOME=$home/lima "$limactl" list --format '{{.Name}}' 2>/dev/null || true
+}
+
+# Run a command line in a pseudo-terminal, typing q. util-linux's script
+# takes the command with -c; BSD's, on macOS, after the log file.
+in_terminal() {
+    if script --version >/dev/null 2>&1; then
+        printf q | PATH=$home/bin:$PATH script -qec "$1" /dev/null
+    else
+        printf q | PATH=$home/bin:$PATH script -q /dev/null bash -c "$1"
+    fi
+}
+
+# Clusters with files on disk. `relish local destroy` keeps a destroyed
+# cluster's operation.lock, so a concurrent setup can't lock another file.
+clusters_on_disk() {
+    local cluster
+    for cluster in "$home"/clusters/*/; do
+        [ -d "$cluster" ] || continue
+        [ -z "$(find "$cluster" -mindepth 1 -maxdepth 1 ! -name operation.lock 2>/dev/null)" ] ||
+            basename "$cluster"
+    done
+}
+
+if [ "$agent" = true ]; then
+    agent_setup=$repository/scripts/release/agent_setup.py
+    stage='install only (curl | sh -s -- --install-only)'
+    started=$(date +%s)
+    curl -fsSL "$bootstrap" | RELIABURGER_RELEASE_BASE_URL=$base_url \
+        sh -s -- --install-only 2>&1 | tee "$evidence/install.log"
+    relish_version=$("$relish" --version)
+    built="$(clusters_on_disk)$(lima_vms)"
+    if [ -z "$built" ]; then
+        agent_check '`install.sh --install-only` builds no cluster' PASS "$relish_version installed; no cluster directory and no Lima VM"
+    else
+        agent_check '`install.sh --install-only` builds no cluster' FAIL "found $(printf '%s' "$built" | tr '\n' ' ')"
+    fi
+
+    stage='setup --quickstart -o json'
+    # The playbook's command, as an agent types it. A staged candidate also
+    # needs --release-mirror, which the installer adds only to a setup it
+    # runs itself; the published release is where setup looks anyway.
+    agent_setup_command=(setup --quickstart -o json)
+    published=https://github.com/reliaburger/reliaburger/releases/download/v${relish_version#relish }
+    published=${published%% *}
+    [ "$base_url" = "$published" ] || agent_setup_command+=(--release-mirror "$base_url")
+    setup_status=0
+    "$relish" "${agent_setup_command[@]}" ${setup_args[@]+"${setup_args[@]}"} \
+        > "$evidence/setup.json" 2> >(tee "$evidence/setup.log" >&2) || setup_status=$?
+    install_seconds=$(( $(date +%s) - started ))
+    for timings in "$home"/clusters/*/timings.json; do
+        if [ -f "$timings" ]; then cp "$timings" "$evidence/timings.json"; fi
+    done
+    [ "$setup_status" -eq 0 ] || agent_check '`relish setup --quickstart -o json`' FAIL "exit $setup_status"
+    agent_check '`relish setup --quickstart -o json`' PASS "exit 0, in $(python3 "$agent_setup" get "$evidence/setup.json" seconds) s"
+    if [ "$base_url" != "$published" ]; then
+        grep -q 'using an explicit release mirror' "$evidence/setup.log" \
+            || fail 'setup did not use the staged mirror'
+    fi
+    if problems=$(python3 "$agent_setup" check "$evidence/setup.json" --kind laptop 2>&1); then
+        agent_check 'the JSON report' PASS 'one document on stdout, with nodes (each with ssh), api, app, context, back_up, root_backup, next, teardown {kind: command} and warnings'
+    else
+        agent_check 'the JSON report' FAIL "$(printf '%s' "$problems" | tr '\n' ';')"
+    fi
+    stage='checking downloaded bytes'
+    cache_digests > "$evidence/digests.md" \
+        || fail 'a downloaded CLI, agent or guest image is not a candidate asset'
+
+    stage='the next commands'
+    : > "$evidence/next.log"
+    while IFS= read -r command; do
+        printf '$ %s\n' "$command" >> "$evidence/next.log"
+        status=0
+        PATH=$home/bin:$PATH bash -c "$command" > "$evidence/next-one.log" 2>&1 < /dev/null || status=$?
+        cat "$evidence/next-one.log" >> "$evidence/next.log"
+        if [ "$status" -eq 0 ]; then
+            agent_check "next: \`$command\`" PASS 'exit 0'
+        elif grep -q 'needs a terminal' "$evidence/next-one.log"; then
+            # `relish manual tour` is for the human: the playbook has the
+            # agent read the tour as Markdown. Run it as they would, in a
+            # terminal, and quit with q.
+            printf '(in a terminal, then q)\n' >> "$evidence/next.log"
+            status=0
+            in_terminal "$command" > "$evidence/next-one.log" 2>&1 || status=$?
+            if [ "$status" -eq 0 ]; then
+                agent_check "next: \`$command\`" PASS 'exit 0 in a terminal; without one it refuses, as the playbook says, so an agent hands it to its human'
+            else
+                agent_check "next: \`$command\`" FAIL "exit $status in a terminal"
+            fi
+        else
+            agent_check "next: \`$command\`" FAIL "exit $status"
+        fi
+    done < <(python3 "$agent_setup" next "$evidence/setup.json")
+
+    stage='the app answers'
+    app=$(python3 "$agent_setup" get "$evidence/setup.json" app)
+    deadline=$(( $(date +%s) + 60 ))
+    until curl -fsS --max-time 10 "$app" > "$evidence/app.txt" 2>&1; do
+        [ "$(date +%s)" -lt "$deadline" ] || agent_check 'the app answers' FAIL "\`curl $app\`: $(tail -n 1 "$evidence/app.txt")"
+        sleep 3
+    done
+    agent_check 'the app answers' PASS "\`curl $app\`: $(head -c 120 "$evidence/app.txt" | tr '\n' ' ')"
+
+    stage="the report's teardown"
+    cluster=$(python3 "$agent_setup" get "$evidence/setup.json" cluster)
+    teardown_command=$(python3 "$agent_setup" get "$evidence/setup.json" teardown.run)
+    status=0
+    PATH=$home/bin:$PATH bash -c "$teardown_command" > "$evidence/agent-teardown.log" 2>&1 < /dev/null || status=$?
+    [ "$status" -eq 0 ] || agent_check "teardown: \`$teardown_command\`" FAIL "exit $status"
+    agent_check "teardown: \`$teardown_command\`" PASS 'exit 0'
+    printf '\n$ relish local status --name %s\n' "$cluster" >> "$evidence/agent-teardown.log"
+    status=0
+    "$relish" local status --name "$cluster" >> "$evidence/agent-teardown.log" 2>&1 || status=$?
+    left="$(clusters_on_disk)$(lima_vms)"
+    if [ "$status" -ne 0 ] && [ -z "$left" ]; then
+        agent_check '`relish local status` afterwards' PASS "exit $status: no cluster $cluster, no cluster directory and no Lima VM"
+    else
+        agent_check '`relish local status` afterwards' FAIL "exit $status; left: $(printf '%s' "$left" | tr '\n' ' ')"
+    fi
+    result=PASS
+    exit 0
+fi
 
 stage='install (curl | sh)'
 started=$(date +%s)

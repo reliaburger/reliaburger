@@ -15,7 +15,20 @@ This file is the short version. The longer records are:
 
 Not released yet: this is what the train carries.
 
-## [0.3.4] - 2026-11-29
+### Added
+
+- The release gate follows the agent setup playbook as written: `qualify-ssh-setup.sh --agent-cloud-init` boots VMs from the manual's `agent-cloud-init` block and checks `relish setup --ssh -o json`, its `next` commands and the removal steps, and `qualify-staged-install.sh --agent` installs with `install.sh --install-only`, runs `relish setup --quickstart -o json` and then the report's own `teardown` ([#2557](https://github.com/reliaburger/reliaburger/issues/2557)).
+
+### Changed
+
+- The agent setup playbook says what a setup report's `teardown` holds for each kind of cluster: the `run` command on a laptop, and over SSH the removal steps in the getting-started chapter. A portable test holds the playbook to both reports' JSON fields ([#2557](https://github.com/reliaburger/reliaburger/issues/2557)).
+
+### Fixed
+
+- `relish images` counts a hard-linked file once, and a sparse file by its allocated blocks, in UNPACKED: busybox showed 457.6 MB for a 1.9 MB image. An image with no size now says `unknown` (unpacked before 0.3.5, until it's unpacked again) or `none` (the answering node hasn't unpacked it) instead of `-` ([#2576](https://github.com/reliaburger/reliaburger/issues/2576)).
+- `relish local status` for a cluster that doesn't exist, or was destroyed, says `no local cluster named "NAME"` with the command to create one, and exits 5 with a `not_found` envelope under `-o json`, instead of printing `cluster initialisation failed` and an io error twice. No `relish` error prints its cause twice any more ([#2577](https://github.com/reliaburger/reliaburger/issues/2577)).
+
+## [0.3.4] - 2026-11-30
 
 The November code audit: fixes from a section-by-section audit of the code, across the council, jobs, metrics and logs, images and the registry, ingress, DNS, gossip, containers, the appliance and CI. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.4), [release log](docs/release-log.md#034-the-november-code-audit).
 

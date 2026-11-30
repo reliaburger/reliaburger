@@ -25,7 +25,7 @@ pub enum BaselineError {
     #[error("{0} isn't set; `relish gym baseline` runs inside `relish gym run`")]
     MissingEnv(&'static str),
     /// It couldn't read the prompt, run `relish` or write the answer.
-    #[error("{0}")]
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
