@@ -20,7 +20,10 @@ else, and counts that boot too (#2581): `+0-2` becomes `+0-3`, and
 `LoaderBootCountPath` names it. That version has used up its tries, and
 there's nothing to fall back to, so a reboot would only boot it again. The
 check marks the boot failed and stays up, so the node can be looked at
-instead of rebooting in a loop.
+instead of rebooting in a loop. What's out of tries is decided by the ESP,
+which `BOOT_CHECK_ESP` stands in for: no other entry that's blessed or has
+tries left. Not by this image's tries, since the version that staged the
+entry chose them (0.3.0 to 0.3.2 gave three).
 
 The budget is counted in seconds since boot, not by the wall clock: a
 machine with a flat RTC battery boots behind, and its first NTP sync jumps
@@ -31,7 +34,7 @@ The test runs the script with stub `curl` (bun never answers, or answers
 after `HEALTHY_AFTER` calls), `ip` (one global address, or none with
 `NO_ADDRESS`), `sleep` (each call moves the stand-in uptime 10 s on), `date`
 (each call jumps a day, like a clock syncing),
-`systemctl` (which logs its arguments) and `journalctl`.
+`systemctl` (which logs its arguments), `sync` and `journalctl`.
 
     python3 -m unittest discover -s image/tests -p 'test_boot_check.py'
 """
@@ -40,6 +43,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -62,8 +66,51 @@ def rebooted(calls):
     return any(call.split()[:1] == ["reboot"] for call in calls)
 
 
+def esp_with(stub_dir, entries):
+    """A stand-in ESP whose EFI/Linux holds these entries."""
+    esp = Path(stub_dir) / "esp"
+    (esp / "EFI" / "Linux").mkdir(parents=True, exist_ok=True)
+    for name in entries:
+        (esp / "EFI" / "Linux" / name).write_bytes(b"")
+    return esp
+
+
+def run_script(argv, env, stub_dir):
+    """Run the check with its output in files, not pipes: a command left
+    running in the background would hold a pipe open, and the run would
+    wait for it. The check must never reboot the machine running it."""
+    assert env.get("BOOT_CHECK_SYSRQ", "").startswith(str(stub_dir)), "no stand-in for sysrq"
+    out, err = Path(stub_dir) / "stdout", Path(stub_dir) / "stderr"
+    with out.open("w") as stdout, err.open("w") as stderr:
+        completed = subprocess.run(argv, env=env, stdout=stdout, stderr=stderr, timeout=30)
+    return subprocess.CompletedProcess(argv, completed.returncode, out.read_text(),
+                                       err.read_text())
+
+
+def end_hung(stub_dir):
+    """End the stand-ins for commands that never return, and wait for the
+    check's background steps to mark each returned, so the stub directory
+    can go."""
+    pids = Path(stub_dir) / "hung.pids"
+    if not pids.exists():
+        return
+    returned = lambda: len(list((Path(stub_dir) / "run").glob("*-returned")))
+    expected = returned()
+    for pid in pids.read_text().split():
+        try:
+            os.kill(int(pid), 15)
+            expected += 1
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + 5
+    while returned() < expected and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
 # An update's second boot: systemd-boot renamed +2-0 to +1-1 before it.
 SECOND_TRY = "reliaburger-os_2026.49.0+1-1.efi"
+# The version the update came from, blessed, beside it on the ESP.
+PREVIOUS = "reliaburger-os_2026.48.0.efi"
 
 STUBS = {
     # Refused, until the HEALTHY_AFTER-th call if that's set.
@@ -91,47 +138,65 @@ STUBS = {
 
 @unittest.skipUnless(Path("/usr/lib/os-release").exists(), "boot-check reads /usr/lib/os-release")
 class BootCheckTests(unittest.TestCase):
-    def run_boot_check(self, counted=False, healthy_after=None, uptime_at_start=42,
-                       no_address=False, streaming=False, kmsg_out=None, entry=SECOND_TRY,
-                       count_bytes=None):
-        """Run the check; return its result and what it asked systemctl.
-
-        A counted boot's `LoaderBootCountPath` names `entry`, or holds
-        `count_bytes` if they're given."""
+    def run_boot_check(self, **options):
+        """Run the check; return its result and what it asked systemctl."""
         with tempfile.TemporaryDirectory() as stub_dir:
-            for name, body in STUBS.items():
-                path = Path(stub_dir) / name
-                path.write_text("#!/bin/sh\n" + body)
-                path.chmod(path.stat().st_mode | stat.S_IXUSR)
-            efivars = Path(stub_dir) / "efivars"
-            efivars.mkdir()
-            if counted:
-                if count_bytes is None:
-                    count_bytes = boot_count_path(entry)
-                (efivars / COUNTED_VARIABLE).write_bytes(count_bytes)
-            uptime = Path(stub_dir) / "uptime"
-            uptime.write_text(f"{uptime_at_start}.17 80.03\n")
-            run_dir = Path(stub_dir) / "run"
-            if streaming:
-                dropin = run_dir / "systemd" / "system" / "reliaburger-boot-check.service.d"
-                dropin.mkdir(parents=True)
-                (dropin / "50-netlog.conf").write_text("[Service]\nStandardOutput=kmsg\n")
-            kmsg = Path(stub_dir) / "kmsg"
-            kmsg.write_text("")
-            env = dict(os.environ, PATH=f"{stub_dir}:{os.environ['PATH']}", STUB_DIR=stub_dir,
-                       BOOT_CHECK_EFIVARS=str(efivars), BOOT_CHECK_UPTIME=str(uptime),
-                       BOOT_CHECK_RUN=str(run_dir), BOOT_CHECK_KMSG=str(kmsg))
-            if healthy_after is not None:
-                env["HEALTHY_AFTER"] = str(healthy_after)
-            if no_address:
-                env["NO_ADDRESS"] = "1"
-            result = subprocess.run(["sh", str(BOOT_CHECK)], env=env, capture_output=True,
-                                    text=True, timeout=30)
-            log = Path(stub_dir) / "systemctl.log"
-            calls = log.read_text().splitlines() if log.exists() else []
-            if kmsg_out is not None:
-                kmsg_out.extend(kmsg.read_text().splitlines())
-            return result, calls
+            try:
+                return self.run_in(stub_dir, **options)
+            finally:
+                end_hung(stub_dir)
+
+    def run_in(self, stub_dir, counted=False, healthy_after=None, uptime_at_start=42,
+               no_address=False, streaming=False, kmsg_out=None, entry=SECOND_TRY,
+               count_bytes=None, others=(PREVIOUS,), sync_hangs=False, reboot_hangs=False,
+               sysrq_out=None, esp_missing=False):
+        """A counted boot's `LoaderBootCountPath` names `entry`, or holds
+        `count_bytes` if they're given. The ESP holds `entry` and `others`.
+        What the check wrote to sysrq goes in `sysrq_out`."""
+        for name, body in STUBS.items():
+            path = Path(stub_dir) / name
+            path.write_text("#!/bin/sh\n" + body)
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        efivars = Path(stub_dir) / "efivars"
+        efivars.mkdir()
+        if counted:
+            if count_bytes is None:
+                count_bytes = boot_count_path(entry)
+            (efivars / COUNTED_VARIABLE).write_bytes(count_bytes)
+        uptime = Path(stub_dir) / "uptime"
+        uptime.write_text(f"{uptime_at_start}.17 80.03\n")
+        run_dir = Path(stub_dir) / "run"
+        if streaming:
+            dropin = run_dir / "systemd" / "system" / "reliaburger-boot-check.service.d"
+            dropin.mkdir(parents=True)
+            (dropin / "50-netlog.conf").write_text("[Service]\nStandardOutput=kmsg\n")
+        run_dir.mkdir(exist_ok=True)
+        kmsg = Path(stub_dir) / "kmsg"
+        kmsg.write_text("")
+        esp = esp_with(stub_dir, [entry, *others])
+        if esp_missing:
+            esp = Path(stub_dir) / "no-esp"
+        sysrq = Path(stub_dir) / "sysrq-trigger"
+        env = dict(os.environ, PATH=f"{stub_dir}:{os.environ['PATH']}", STUB_DIR=stub_dir,
+                   BOOT_CHECK_EFIVARS=str(efivars), BOOT_CHECK_UPTIME=str(uptime),
+                   BOOT_CHECK_RUN=str(run_dir), BOOT_CHECK_KMSG=str(kmsg),
+                   BOOT_CHECK_ESP=str(esp), BOOT_CHECK_SYSRQ=str(sysrq))
+        if healthy_after is not None:
+            env["HEALTHY_AFTER"] = str(healthy_after)
+        if no_address:
+            env["NO_ADDRESS"] = "1"
+        if sync_hangs:
+            env["SYNC_HANGS"] = "1"
+        if reboot_hangs:
+            env["REBOOT_HANGS"] = "1"
+        result = run_script(["sh", str(BOOT_CHECK)], env, stub_dir)
+        log = Path(stub_dir) / "systemctl.log"
+        calls = log.read_text().splitlines() if log.exists() else []
+        if kmsg_out is not None:
+            kmsg_out.extend(kmsg.read_text().splitlines())
+        if sysrq_out is not None and sysrq.exists():
+            sysrq_out.append(sysrq.read_text())
+        return result, calls
 
     def test_an_unhealthy_bun_fails_the_check_and_shows_buns_journal(self):
         result, _ = self.run_boot_check()
@@ -247,7 +312,8 @@ class BootCheckTests(unittest.TestCase):
     def test_a_boot_with_no_tries_left_is_marked_failed_and_does_not_reboot(self):
         # Both versions bad, or the only one there: systemd-boot booted the
         # entry anyway and counted it (+0-3). Rebooting would boot it again.
-        result, calls = self.run_boot_check(counted=True, entry="reliaburger-os_2026.49.0+0-3.efi")
+        result, calls = self.run_boot_check(counted=True, entry="reliaburger-os_2026.49.0+0-3.efi",
+                                            others=())
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("reliaburger: OS ", result.stdout)
         self.assertIn(" is out of tries (reliaburger-os_2026.49.0+0-3.efi), and systemd-boot had "
@@ -259,7 +325,7 @@ class BootCheckTests(unittest.TestCase):
         # It has failed whatever bun does: blessing it would make a version
         # that failed both its tries the good one.
         result, calls = self.run_boot_check(counted=True, healthy_after=1,
-                                            entry="reliaburger-os_2026.49.0+0-5.efi")
+                                            entry="reliaburger-os_2026.49.0+0-5.efi", others=())
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertNotIn("bun healthy", result.stdout)
         self.assertEqual(calls, [])
@@ -269,6 +335,45 @@ class BootCheckTests(unittest.TestCase):
         # it, and the previous version is there to fall back to.
         result, calls = self.run_boot_check(counted=True, entry="reliaburger-os_2026.49.0+0-2.efi")
         self.assertIn("reliaburger: counted boot failed, rebooting", result.stdout)
+        self.assertTrue(rebooted(calls), calls)
+
+    def test_an_update_staged_with_three_tries_gets_its_third(self):
+        # 0.3.0 to 0.3.2 staged an update with three tries (+3-0), so its
+        # third reads +0-3: a real try, with the old version beside it to
+        # fall back to. It must reboot if it fails, whatever this image
+        # gives an update, or the node stays up on a broken version.
+        result, calls = self.run_boot_check(counted=True, entry="reliaburger-os_2026.50.0+0-3.efi",
+                                            others=("reliaburger-os_2026.47.0.efi",))
+        self.assertNotIn("is out of tries", result.stdout)
+        self.assertIn("reliaburger: bun not healthy after 150 s", result.stdout)
+        self.assertIn("reliaburger: counted boot failed, rebooting", result.stdout)
+        self.assertTrue(rebooted(calls), calls)
+
+    def test_an_entry_with_none_left_and_nothing_else_is_out_of_tries_however_many_it_had(self):
+        # An entry staged with more tries than this image gives (+5-0) ends
+        # at +0-5, then +0-6. With nothing else on the ESP, rebooting would
+        # boot it again: the #2581 loop.
+        for entry in ("reliaburger-os_2026.50.0+0-5.efi", "reliaburger-os_2026.50.0+0-2.efi"):
+            with self.subTest(entry=entry):
+                result, calls = self.run_boot_check(counted=True, entry=entry, others=())
+                self.assertIn(f" is out of tries ({entry})", result.stdout)
+                self.assertEqual(calls, [])
+
+    def test_another_entry_with_no_tries_left_is_nothing_to_fall_back_to(self):
+        # Both versions bad: systemd-boot sorts both last and boots the
+        # newer, so a reboot would boot it again.
+        for other in ("reliaburger-os_2026.48.0+0-2.efi", "reliaburger-os_2026.48.0+0.efi"):
+            with self.subTest(other=other):
+                result, calls = self.run_boot_check(
+                    counted=True, entry="reliaburger-os_2026.49.0+0-3.efi", others=(other,))
+                self.assertIn(" is out of tries", result.stdout)
+                self.assertEqual(calls, [])
+
+    def test_an_esp_it_can_t_list_is_a_try(self):
+        # Rebooting is the side that falls back if it can.
+        result, calls = self.run_boot_check(counted=True, entry="reliaburger-os_2026.49.0+0-3.efi",
+                                            others=(), esp_missing=True)
+        self.assertNotIn("is out of tries", result.stdout)
         self.assertTrue(rebooted(calls), calls)
 
     def test_a_count_it_can_t_read_is_still_a_counted_boot(self):
@@ -294,7 +399,7 @@ class BootCheckUnitTests(unittest.TestCase):
                 / "reliaburger-boot-check.service").read_text()
         service = unit.split("[Service]", 1)[1].split("\n[", 1)[0]
         self.assertIn("\nUnsetEnvironment=BOOT_CHECK_EFIVARS BOOT_CHECK_UPTIME BOOT_CHECK_RUN "
-                      "BOOT_CHECK_KMSG\n", service)
+                      "BOOT_CHECK_KMSG BOOT_CHECK_ESP\n", service)
 
     def test_the_check_never_waits_for_the_network(self):
         # Ordered after the network, a version whose network never came up
@@ -313,13 +418,11 @@ class BootCheckUnitTests(unittest.TestCase):
                         "reliaburger-time-wait.service"):
             self.assertNotIn(network, ordered_after)
 
-    def test_the_check_knows_how_many_tries_an_update_gets(self):
-        # A boot is out of tries when systemd-boot counted more of them
-        # than an update gets; the last try reads +0-2 too.
-        import test_fallback_limit as limit
-
-        self.assertIn(f"\ntries={limit.tries()}\n", BOOT_CHECK.read_text())
-
+    def test_the_check_doesn_t_judge_tries_by_its_own_transfer(self):
+        # The entry's tries came from the version that staged it, which
+        # may have given more or fewer than this image does: out of tries
+        # is what the ESP says (#2581).
+        self.assertNotRegex(BOOT_CHECK.read_text(), r"\ntries=\d+\n")
 
 if __name__ == "__main__":
     unittest.main()

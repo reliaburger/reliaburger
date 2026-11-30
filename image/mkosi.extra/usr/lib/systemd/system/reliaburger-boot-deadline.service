@@ -25,5 +25,5 @@ Type=oneshot
 StandardOutput=journal+console
 # As reliaburger-boot-check.service: the script's test overrides never come
 # from the manager's environment.
-UnsetEnvironment=BOOT_CHECK_EFIVARS BOOT_CHECK_UPTIME BOOT_CHECK_RUN BOOT_CHECK_KMSG
+UnsetEnvironment=BOOT_CHECK_EFIVARS BOOT_CHECK_UPTIME BOOT_CHECK_RUN BOOT_CHECK_KMSG BOOT_CHECK_ESP
 ExecStart=/usr/lib/reliaburger/boot-check deadline

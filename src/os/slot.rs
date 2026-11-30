@@ -134,36 +134,39 @@ pub fn pe_architecture(head: &[u8]) -> Result<&'static str, String> {
     }
 }
 
-/// The tries systemd-sysupdate gives an update's UKI (`TriesLeft=` in
-/// `10-uki.transfer`); the boot check has the same number.
-pub const UPDATE_TRIES: u64 = 2;
-
 /// How systemd-boot counted this boot, from its `LoaderBootCountPath` EFI
-/// variable.
+/// variable and the entries beside it on the ESP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootCount {
     /// Not counted: the entry has been blessed, or never had a counter.
     Uncounted,
-    /// A try of an entry with tries left: an update on trial.
+    /// A try of an entry with tries left, or the last try with another
+    /// entry to fall back to: an update on trial.
     Trial,
-    /// An entry with no tries left. systemd-boot boots one when the ESP
-    /// has no other entry, and counts it too (#2581). The boot check marks
-    /// such a boot failed and doesn't reboot, since a reboot would only
-    /// boot it again.
+    /// An entry with no tries left, and no other entry systemd-boot could
+    /// have booted instead. It boots one then, and counts it too (#2581).
+    /// The boot check marks such a boot failed and doesn't reboot, since a
+    /// reboot would only boot it again.
     OutOfTries,
 }
 
 impl BootCount {
     /// Reads the variable's contents as efivarfs shows them (four bytes of
     /// attributes, then the renamed entry's path in UTF-16), or `None` when
-    /// it isn't set.
+    /// it isn't set, with the names in the ESP's `EFI/Linux`, or `None`
+    /// when they can't be listed.
     ///
-    /// systemd-boot renames `…+1-1.efi` to `…+0-2.efi` before the last
-    /// try, so `+0-` alone doesn't mean out of tries: the tries done must
-    /// be more than an update gets. A count that can't be read is a
-    /// [`BootCount::Trial`], as the boot check takes it: a failed try then
-    /// reboots, and systemd-boot falls back if it can.
-    pub fn from_variable(contents: Option<&[u8]>) -> Self {
+    /// A boot is out of tries when its entry has none left (`+0-N`) and no
+    /// other entry is blessed or has tries left: systemd-boot sorts
+    /// entries with none left last, so it boots this one only then. It
+    /// doesn't depend on how many tries this image gives an update, since
+    /// the version that staged the entry chose them (0.3.0 to 0.3.2 gave
+    /// three, so their third try reads `+0-3`), and the last try reads
+    /// `+0-2` like an entry with none left. A count that can't be read, or
+    /// an ESP that can't be listed, is a [`BootCount::Trial`], as the boot
+    /// check takes it: a failed try then reboots, and systemd-boot falls
+    /// back if it can.
+    pub fn from_variable(contents: Option<&[u8]>, esp_entries: Option<&[String]>) -> Self {
         let Some(contents) = contents else {
             return Self::Uncounted;
         };
@@ -176,16 +179,51 @@ impl BootCount {
             .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         let path = String::from_utf16_lossy(&units);
-        let tries_done = path
-            .trim_end_matches('\0')
-            .strip_suffix(".efi")
-            .and_then(|stem| stem.rsplit_once("+0-"))
-            .and_then(|(_, done)| done.parse::<u64>().ok());
-        match tries_done {
-            Some(done) if done > UPDATE_TRIES => Self::OutOfTries,
-            _ => Self::Trial,
+        let path = path.trim_end_matches('\0');
+        let booted = path.rsplit('\\').next().unwrap_or(path);
+        if !has_no_tries_left(booted) {
+            return Self::Trial;
+        }
+        let Some(entries) = esp_entries else {
+            return Self::Trial;
+        };
+        let another = entries
+            .iter()
+            .any(|name| name != booted && name.ends_with(".efi") && !has_no_tries_left(name));
+        if another {
+            Self::Trial
+        } else {
+            Self::OutOfTries
         }
     }
+}
+
+/// Whether an entry's file name says it has no tries left: `+0` or
+/// `+0-<done>` before `.efi`, read from the last `+` as systemd-boot reads
+/// its counter.
+fn has_no_tries_left(name: &str) -> bool {
+    let Some((_, counter)) = name
+        .strip_suffix(".efi")
+        .and_then(|stem| stem.rsplit_once('+'))
+    else {
+        return false;
+    };
+    let (left, done) = match counter.split_once('-') {
+        Some((left, done)) => (left, Some(done)),
+        None => (counter, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(left) && done.is_none_or(digits) && left.bytes().all(|b| b == b'0')
+}
+
+/// The entries in the ESP's `EFI/Linux` directory, or `None` if it can't
+/// be listed.
+fn esp_entries(directory: &Path) -> Option<Vec<String>> {
+    let names = std::fs::read_dir(directory)
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    Some(names)
 }
 
 /// What the saved state means once the node is up again on `running`: a
@@ -223,6 +261,14 @@ pub fn after_boot(saved: OsUpdateState, running: Option<&str>, count: BootCount)
             target,
             reason: "bun restarted while staging the update".to_string(),
         },
+        // Saved when the reboot command failed or bun restarted, after
+        // sysupdate had put the target on the ESP: a later reboot booted
+        // it after all. That boot is judged as any boot of a staged
+        // target, so a stale failure doesn't outlive a blessed boot and
+        // pause every resumed rollout.
+        OsUpdateState::Failed { target, .. } if running == Some(target.as_str()) => {
+            after_boot(OsUpdateState::Rebooting { target }, running, count)
+        }
         other => other,
     }
 }
@@ -253,6 +299,9 @@ pub struct SlotPaths {
     /// whole of a boot that started counted, even once it's blessed, and
     /// on one with no tries left too ([`BootCount`]).
     pub boot_count: PathBuf,
+    /// The ESP's `EFI/Linux`, where systemd-boot found the entries it
+    /// could boot.
+    pub esp_entries: PathBuf,
     /// Succeeds once this boot is blessed (`boot-complete.target` reached),
     /// as argv.
     pub boot_complete: Vec<String>,
@@ -301,6 +350,8 @@ impl Default for SlotPaths {
             boot_count: PathBuf::from(
                 "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f",
             ),
+            // systemd-gpt-auto-generator mounts the ESP at /boot.
+            esp_entries: PathBuf::from("/boot/EFI/Linux"),
             boot_complete: vec![
                 "systemctl".into(),
                 "is-active".into(),
@@ -364,7 +415,10 @@ impl OsSlot {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let count = BootCount::from_variable(std::fs::read(&paths.boot_count).ok().as_deref());
+        let count = BootCount::from_variable(
+            std::fs::read(&paths.boot_count).ok().as_deref(),
+            esp_entries(&paths.esp_entries).as_deref(),
+        );
         let saved = after_boot(saved, running.as_deref(), count);
         let _ = save(&paths.state_file, &saved);
         // On a trial boot of the target, `Rebooting` stays on disk for the
@@ -918,31 +972,117 @@ mod tests {
         bytes
     }
 
-    /// The last of an update's two tries reads `+0-2`, like a boot with
-    /// none left would before systemd-boot counted it; the tries done tell
-    /// them apart (#2581).
+    /// What systemd-boot found on the ESP's `EFI/Linux` at this boot.
+    fn entries(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// A boot is out of tries when its entry has none left and the ESP
+    /// has no other entry systemd-boot could have booted instead: a
+    /// blessed one, or one with tries left. The last try reads `+0-2`, and
+    /// with the previous version still there it's a real try (#2581).
     #[test]
-    fn a_boot_is_out_of_tries_only_past_the_tries_an_update_gets() {
-        for (entry, expected) in [
-            ("reliaburger-os_2026.49.0+1-1.efi", BootCount::Trial),
-            ("reliaburger-os_2026.49.0+0-2.efi", BootCount::Trial),
-            ("reliaburger-os_2026.49.0+0-3.efi", BootCount::OutOfTries),
-            ("reliaburger-os_2026.49.0+0-11.efi", BootCount::OutOfTries),
-            ("rb+0-3.efi", BootCount::OutOfTries),
+    fn a_boot_is_out_of_tries_only_when_systemd_boot_had_nothing_else() {
+        let previous = "reliaburger-os_2026.48.0.efi";
+        for (entry, others, expected) in [
+            ("reliaburger-os_2026.49.0+1-1.efi", vec![], BootCount::Trial),
+            (
+                "reliaburger-os_2026.49.0+0-2.efi",
+                vec![previous],
+                BootCount::Trial,
+            ),
+            (
+                "reliaburger-os_2026.49.0+0-2.efi",
+                vec![],
+                BootCount::OutOfTries,
+            ),
+            (
+                "reliaburger-os_2026.49.0+0-3.efi",
+                vec![],
+                BootCount::OutOfTries,
+            ),
+            (
+                "reliaburger-os_2026.49.0+0-11.efi",
+                vec![],
+                BootCount::OutOfTries,
+            ),
+            ("rb+0-3.efi", vec![], BootCount::OutOfTries),
+            // The other entry has used up its tries too: both versions bad.
+            (
+                "reliaburger-os_2026.49.0+0-3.efi",
+                vec!["reliaburger-os_2026.48.0+0-2.efi"],
+                BootCount::OutOfTries,
+            ),
+            (
+                "reliaburger-os_2026.49.0+0-3.efi",
+                vec!["reliaburger-os_2026.48.0+0.efi"],
+                BootCount::OutOfTries,
+            ),
+            // Another with tries left, or blessed, is what systemd-boot
+            // picks next.
+            (
+                "reliaburger-os_2026.49.0+0-3.efi",
+                vec!["reliaburger-os_2026.50.0+1-1.efi"],
+                BootCount::Trial,
+            ),
+            (
+                "reliaburger-os_2026.49.0+0-3.efi",
+                vec![previous],
+                BootCount::Trial,
+            ),
+        ] {
+            let mut on_esp = entries(&others);
+            on_esp.push(entry.to_string());
+            assert_eq!(
+                BootCount::from_variable(Some(&boot_count_variable(entry)), Some(&on_esp)),
+                expected,
+                "{entry} beside {others:?}"
+            );
+        }
+        assert_eq!(
+            BootCount::from_variable(None, Some(&[])),
+            BootCount::Uncounted
+        );
+    }
+
+    /// A node that updates from 0.3.0–0.3.2 gets the tries that version's
+    /// `10-uki.transfer` gave (`TriesLeft=3`), not this image's: its third
+    /// try reads `+0-3`. With the old version still on the ESP that's a
+    /// real try, which falls back if it fails. And an entry staged with
+    /// more tries than this image gives, with nothing beside it, is out of
+    /// tries once it has none left, however many it had.
+    #[test]
+    fn the_count_doesnt_depend_on_the_tries_this_image_gives() {
+        let old = "reliaburger-os_2026.47.0.efi";
+        let third_try = "reliaburger-os_2026.50.0+0-3.efi";
+        assert_eq!(
+            BootCount::from_variable(
+                Some(&boot_count_variable(third_try)),
+                Some(&entries(&[old, third_try]))
+            ),
+            BootCount::Trial
+        );
+        for entry in [
+            "reliaburger-os_2026.50.0+0-5.efi",
+            "reliaburger-os_2026.50.0+0-6.efi",
         ] {
             assert_eq!(
-                BootCount::from_variable(Some(&boot_count_variable(entry))),
-                expected,
+                BootCount::from_variable(
+                    Some(&boot_count_variable(entry)),
+                    Some(&entries(&[entry]))
+                ),
+                BootCount::OutOfTries,
                 "{entry}"
             );
         }
-        assert_eq!(BootCount::from_variable(None), BootCount::Uncounted);
     }
 
     /// Falling back is the safe side: a count bun can't read is a trial,
-    /// as the boot check takes it.
+    /// as the boot check takes it, and so is a boot with no tries left
+    /// when bun can't list the ESP to see what else systemd-boot had.
     #[test]
     fn a_count_that_can_t_be_read_is_a_trial() {
+        let lone = entries(&["rb+0-3.efi"]);
         for bytes in [
             Vec::new(),
             vec![6, 0, 0, 0],
@@ -951,26 +1091,14 @@ mod tests {
             boot_count_variable("rb+0-x.efi"),
         ] {
             assert_eq!(
-                BootCount::from_variable(Some(&bytes)),
+                BootCount::from_variable(Some(&bytes), Some(&lone)),
                 BootCount::Trial,
                 "{bytes:?}"
             );
         }
-    }
-
-    /// bun and the boot check agree on how many tries an update gets.
-    #[test]
-    fn bun_knows_the_tries_the_transfer_gives_an_update() {
-        let transfer = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/image/mkosi.extra/usr/lib/reliaburger/sysupdate.d/10-uki.transfer"
-        ))
-        .unwrap();
-        assert!(
-            transfer
-                .lines()
-                .any(|line| line == format!("TriesLeft={UPDATE_TRIES}")),
-            "10-uki.transfer doesn't give an update {UPDATE_TRIES} tries"
+        assert_eq!(
+            BootCount::from_variable(Some(&boot_count_variable("rb+0-3.efi")), None),
+            BootCount::Trial
         );
     }
 
@@ -1013,9 +1141,14 @@ mod tests {
             boot_count_variable("reliaburger-os_2026.42.0+0-3.efi"),
         )
         .unwrap();
+        // The ESP has nothing else for systemd-boot to boot.
+        let esp_entries = dir.path().join("EFI-Linux");
+        std::fs::create_dir(&esp_entries).unwrap();
+        std::fs::write(esp_entries.join("reliaburger-os_2026.42.0+0-3.efi"), b"").unwrap();
         let paths = SlotPaths {
             state_file: state_file.clone(),
             boot_count,
+            esp_entries,
             boot_complete: vec!["false".into()],
             ..SlotPaths::default()
         };
@@ -1028,6 +1161,73 @@ mod tests {
         let saved: OsUpdateState =
             serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
         assert!(matches!(saved, OsUpdateState::Failed { .. }), "{saved:?}");
+    }
+
+    /// A node can save `Failed` for a target it then runs: the reboot
+    /// command errored or ran past its timeout after sysupdate had put the
+    /// target on the ESP, or bun restarted once sysupdate had installed it.
+    /// The next boot of the target is a trial like any other. Once a boot
+    /// of it is blessed (the next one isn't counted), the stale failure
+    /// goes, or every `relish os resume` would pause on it again.
+    #[test]
+    fn a_target_running_blessed_clears_a_stale_failure() {
+        let failed = OsUpdateState::Failed {
+            target: "2026.42.0".into(),
+            reason: "rebooting: timed out".into(),
+        };
+        assert_eq!(
+            after_boot(failed.clone(), Some("2026.42.0"), BootCount::Uncounted),
+            OsUpdateState::Idle
+        );
+        // On its trial boot it's on trial, as after any staged reboot.
+        assert_eq!(
+            after_boot(failed.clone(), Some("2026.42.0"), BootCount::Trial),
+            OsUpdateState::Rebooting {
+                target: "2026.42.0".into()
+            }
+        );
+        // With no tries left it has failed, for its own reason.
+        assert!(matches!(
+            after_boot(failed.clone(), Some("2026.42.0"), BootCount::OutOfTries),
+            OsUpdateState::Failed { reason, .. } if reason.contains("out of tries")
+        ));
+        // On another version, the failure stands.
+        assert_eq!(
+            after_boot(failed.clone(), Some("2026.41.0"), BootCount::Uncounted),
+            failed
+        );
+    }
+
+    /// The same through [`OsSlot::new`] and [`OsSlot::begin`]: a resumed
+    /// rollout directs the node to the version it runs, and the node
+    /// reports nothing failed.
+    #[tokio::test]
+    async fn a_slot_running_its_failed_target_blessed_reports_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("os-update.json");
+        let failed = OsUpdateState::Failed {
+            target: "2026.42.0".into(),
+            reason: "bun restarted while staging the update".into(),
+        };
+        std::fs::write(&state_file, serde_json::to_vec(&failed).unwrap()).unwrap();
+        let paths = SlotPaths {
+            state_file: state_file.clone(),
+            boot_count: dir.path().join("LoaderBootCountPath"),
+            boot_complete: vec!["true".into()],
+            ..SlotPaths::default()
+        };
+        let slot = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.42.0".into()));
+        let directive = OsDirective {
+            rollout_id: "r1-retry".into(),
+            version: "2026.42.0".into(),
+            channel_url: "https://example/os-channel/os-channel.json".into(),
+        };
+        assert_eq!(slot.begin(&directive).await.unwrap(), Begun::Running);
+        assert_eq!(slot.state().await, OsUpdateState::Idle);
+        assert!(!slot.on_trial().await);
+        let saved: OsUpdateState =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(saved, OsUpdateState::Idle);
     }
 
     /// The same through [`OsSlot::new`]: on the trial boot the node reports
@@ -1506,6 +1706,7 @@ mod tests {
             sysupdate: vec!["false".into()],
             reboot: vec!["false".into()],
             boot_count: dir.path().join("LoaderBootCountPath"),
+            esp_entries: dir.path().join("EFI-Linux"),
             boot_complete: vec!["true".into()],
             timeouts: StagingTimeouts::default(),
         };

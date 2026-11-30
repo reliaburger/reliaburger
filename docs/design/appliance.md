@@ -622,15 +622,48 @@ agree on what a counted boot is. `LoaderBootCountPath` means systemd-boot
 counted the boot, not that the entry had tries left: with no other entry on
 the ESP it boots one that has none, renames it (`+0-2` to `+0-3`) and sets
 the variable anyway (#2581). Both versions bad would then reboot in a loop.
-A boot is out of tries when the variable names a `+0-N` entry with N above
-the two tries an update gets (the last try reads `+0-2`). On such a boot
-the check says so on the console and in the journal and exits non-zero, so
-`boot-complete.target` fails and the entry is never blessed, and neither the
-check nor the deadline reboots: the node stays up to be looked at. bun reads
-the variable the same way (`BootCount` in `src/os/slot.rs`), and a
-`Rebooting` update whose target boots out of tries becomes `Failed`. A
-count that can't be read is a try with tries left, the side that falls
-back.
+A boot is out of tries when the variable names an entry with no tries left
+(`+0-N`) and the ESP's `EFI/Linux` (gpt-auto mounts the ESP at `/boot`)
+holds no other entry that's blessed or still has tries: systemd-boot sorts
+entries with none left last, so that's the only time it boots one. It isn't
+decided by how many tries this image gives an update. The tries come from
+the `10-uki.transfer` of the version that staged the entry, and 0.3.0 to
+0.3.2 gave three: a node updating from 0.3.2 reads `+0-3` on its third
+try, a real try with the old version beside it. The last try of any update
+reads `+0-2` too. `LoaderEntries` can't answer the question, since
+systemd-boot strips the counters from the IDs it lists there.
+
+On an out-of-tries boot the check says so on the console and in the
+journal and exits non-zero, so `boot-complete.target` fails and the entry
+is never blessed, and neither the check nor the deadline reboots: the node
+stays up to be looked at. bun reads the variable and the ESP the same way
+(`BootCount` in `src/os/slot.rs`), and a `Rebooting` update whose target
+boots out of tries becomes `Failed`. A count that can't be read, or an ESP
+that can't be listed, is a try with tries left, the side that falls back.
+One case gets less than it could: a fixed version staged over a node stuck
+out of tries, whose first try fails, is out of tries on its second, since
+the stuck entry is no fallback. It's never blessed and stays up as
+`Failed`, rather than having its health checked a second time.
+
+bun can also save `Failed` for a target the node then runs: the reboot
+command errored or ran past its 2 minutes after sysupdate had put the
+target on the ESP, or bun restarted once sysupdate had installed it. A
+later reboot boots the target anyway. On that boot bun treats the saved
+`Failed` like `Rebooting`: a counted boot of the target is on trial, and a
+blessed one (not counted) clears it to `Idle`. Otherwise the stale reason
+would pause every resumed rollout again, since the leader checks a
+reported failure before it counts a node done. Clearing it in `begin`
+instead, when the leader directs the node to the version it runs, would be
+simpler but blind: `begin` can't tell a blessed boot from one that's out of
+tries, which must stay `Failed`.
+
+That check, failure before done, starts with rollouts a 0.3.5 leader
+drives. The leader updates last, so during the 0.3.4 to 0.3.5 rollout a
+0.3.4 leader watches 0.3.5 nodes, and it counts a node done when it runs
+the target, healthy and off trial. A 0.3.5 node that boots the target out
+of tries reports exactly that, with `Failed` beside it, so a 0.3.4 leader
+doesn't notice and sends the next node the same version. It needs a node
+with no fallback entry, which a normal update keeps.
 
 journald syncs its files 10 s after a write (`SyncIntervalSec=10s`, #2583),
 not its default 5 minutes. Until a sync, what reaches the disk is up to the

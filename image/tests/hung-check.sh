@@ -4,13 +4,17 @@
 # KVM) and by hand on an Apple silicon Mac (aarch64, HVF).
 #
 #   hung-check.sh <image .raw or .raw.zst> <version> [--from-checkout]
-#                 [--exhausted | --journal | --failing]
+#                 [--exhausted | --journal | --failing | --third-try]
 #
 # The image's one UKI is renamed rb+2-0.efi on its ESP, so systemd-boot
 # counts its boots as it does a staged update's (systemd-sysupdate names
 # that one reliaburger-os_<version>+2-0.efi): two tries. A name that fits
 # 8.3, because mtools turns the `+` of a longer one into `_`, and a copy,
-# because its rename does the same. The VM's link is down from the start
+# because its rename does the same. With no mode, --failing and
+# --third-try, a second copy, old.efi, stands for the version the update
+# came from: blessed, so systemd-boot boots it once rb's tries are gone,
+# and the boot check counts a try as out of tries only when there's no
+# such entry (#2581). The VM's link is down from the start
 # (QEMU's set_link before the CPU runs), as a Wyse's was in the 0.3.2 lab.
 # A drop-in, passed as a system credential (systemd.unit-dropin.*, read by
 # systemd-debug-generator), makes the boot check sleep for good on a
@@ -19,13 +23,11 @@
 # until it was power-cycled. No cluster and no seed are needed.
 #
 # With no mode, it passes when the image's reliaburger-boot-deadline.timer
-# forces each of the two tries to reboot, and the third boot starts with
-# the entry out of tries (+0-N): that's when systemd-boot boots the
-# previous version instead (os-update.sh --fallback and --no-link show that
-# half, with two versions). Here there's no previous version, so
-# systemd-boot boots the one entry it has anyway; the test stops the VM once
-# the third boot has started. It fails when the second boot hasn't started
-# 300 s in, past the 180 s deadline with time to spare.
+# forces each of the two tries to reboot, and the third boot is old.efi's,
+# uncounted, with rb's entry out of tries (+0-2): systemd-boot fell back.
+# The test stops the VM once the third boot has started. It fails when the
+# second boot hasn't started 300 s in, past the 180 s deadline with time to
+# spare.
 #
 # --exhausted starts with the entry already out of tries (rb+0-2.efi) and
 # no hang: that third boot, on its own (#2581). systemd-boot boots it,
@@ -52,6 +54,12 @@
 # with the entry out of tries (#2143): a failed try ends at its budget, so
 # the Wyse model in test_fallback_limit.py holds.
 #
+# --third-try is --failing's check on the third try of an update that 0.3.0
+# to 0.3.2 staged with three tries (rb+1-2.efi, which systemd-boot renames
+# +0-3), with old.efi beside it. It's a real try, whatever this image gives
+# an update: it passes when the check reboots it, and the next boot is
+# old.efi's, uncounted.
+#
 # --from-checkout passes this checkout's boot check, deadline units and
 # journald settings as system credentials, for an image built before them:
 # the units as systemd.extra-unit.*, the script and the settings as
@@ -59,7 +67,7 @@
 # Needs qemu, mtools, zstd and python3; on Linux, /dev/kvm and OVMF.
 set -euo pipefail
 export MTOOLS_SKIP_CHECK=1
-usage="usage: hung-check.sh <image .raw or .raw.zst> <version> [--from-checkout] [--exhausted | --journal | --failing]"
+usage="usage: hung-check.sh <image .raw or .raw.zst> <version> [--from-checkout] [--exhausted | --journal | --failing | --third-try]"
 image=${1:?$usage}
 version=${2:?$usage}
 shift 2
@@ -70,6 +78,7 @@ for option in "$@"; do
         --exhausted) mode=exhausted ;;
         --journal) mode=journal ;;
         --failing) mode=failing ;;
+        --third-try) mode=third-try ;;
         *) echo "$usage" >&2; exit 2 ;;
     esac
 done
@@ -105,15 +114,23 @@ EOF
 )
 esp="$work/disk.raw@@$esp_offset"
 uki="reliaburger-os_$version.efi"
-entry="rb+2-0.efi"
-[ "$mode" = exhausted ] && entry="rb+0-2.efi"
-entries() { mdir -b -i "$esp" ::EFI/Linux 2>/dev/null | sed -n 's|.*/\([^/]*\.efi\)$|\1|p' | tr '\n' ' '; }
+entry="rb+2-0.efi" old=old.efi
+case "$mode" in
+    exhausted) entry="rb+0-2.efi" old= ;;
+    journal) old= ;;
+    third-try) entry="rb+1-2.efi" ;;
+esac
+entries() { mdir -b -i "$esp" ::EFI/Linux 2>/dev/null | sed -n 's|.*/\([^/]*\.efi\)$|\1|p' | sort | tr '\n' ' '; }
 [ "$(entries)" = "$uki " ] || { echo "hung-check.sh: the ESP has $(entries), not just $uki" >&2; exit 1; }
 mcopy -i "$esp" "::EFI/Linux/$uki" "$work/uki.efi"
 mdel -i "$esp" "::EFI/Linux/$uki"
 mcopy -i "$esp" "$work/uki.efi" "::EFI/Linux/$entry"
+[ -n "$old" ] && mcopy -i "$esp" "$work/uki.efi" "::EFI/Linux/$old"
 rm -f "$work/uki.efi"
-[ "$(entries)" = "$entry " ] || { echo "hung-check.sh: the ESP has $(entries), not $entry" >&2; exit 1; }
+expected=$(printf '%s\n' "$entry" $old | sort | tr '\n' ' ')
+[ "$(entries)" = "$expected" ] || { echo "hung-check.sh: the ESP has $(entries), not $expected" >&2; exit 1; }
+# rb's entry as the ESP has it now.
+rb_entry() { entries | tr ' ' '\n' | grep '^rb' || true; }
 
 credential() { printf 'type=11,value=io.systemd.credential.binary:%s=%s' "$1" "$(base64 <"$2" | tr -d '\n')"; }
 creds=()
@@ -148,7 +165,7 @@ fi
 
 if [ "$mode" = exhausted ]; then
     printf '[Service]\n%s\nExecStart=\nExecStart=/bin/sh %s\n' "$import" "$check" >"$work/check.conf"
-elif [ "$mode" = failing ]; then
+elif [ "$mode" = failing ] || [ "$mode" = third-try ]; then
     cat >"$work/stuck.service" <<'EOF'
 [Unit]
 Description=hung-check process that ignores SIGTERM
@@ -283,12 +300,13 @@ case "$mode" in
         hangs=$(seen "hung-check: the boot check hangs")
         forced=$(seen "reliaburger: counted boot not complete .* forcing a reboot")
         boots=$(seen "Linux version")
-        left=$(entries)
-        detail="$boots boots, $hangs hung checks, $forced forced reboots, ESP entry $left"
-        case "$left" in "rb+0-"[0-9]".efi ") out_of_tries=yes ;; *) out_of_tries= ;; esac
-        if [ "$result" = pass ] && { [ "$forced" -ne 2 ] || [ -z "$out_of_tries" ]; }; then
+        left=$(rb_entry)
+        detail="$boots boots, $hangs hung checks, $forced forced reboots, ESP entries $(entries)"
+        # Two hangs: the third boot, old.efi's, wasn't counted.
+        if [ "$result" = pass ] && { [ "$forced" -ne 2 ] || [ "$hangs" -ne 2 ] \
+            || [ "$left" != "rb+0-2.efi" ]; }; then
             result=fail
-            detail="$detail, not two forced reboots and an entry out of tries"
+            detail="$detail, not two forced reboots, then old.efi with rb+0-2.efi"
         fi
         [ -n "$t_second" ] && detail="$detail; second boot $t_second s in"
         [ -n "$t_third" ] && detail="$detail, third $t_third s in"
@@ -310,14 +328,33 @@ case "$mode" in
                 /reboot: Restarting system/ && failed != "" { printf "%s%d", sep, t - failed; sep = " "; failed = "" }
                 /counted boot failed/ { failed = t }')
         slow=$(for gap in $gaps; do [ "$gap" -le 10 ] || echo "$gap"; done)
-        detail="$boots boots, $failed failed tries rebooted by the check (after ${gaps:-no} s), $forced by the deadline, ESP entry $left"
-        case "$left" in "rb+0-"[0-9]".efi ") out_of_tries=yes ;; *) out_of_tries= ;; esac
+        detail="$boots boots, $failed failed tries rebooted by the check (after ${gaps:-no} s), $forced by the deadline, ESP entries $(entries)"
         if [ "$result" = pass ] && { [ "$failed" -ne 2 ] || [ "$forced" -ne 0 ] \
-            || [ "$(echo $gaps | wc -w)" -ne 2 ] || [ -n "$slow" ] || [ -z "$out_of_tries" ]; }; then
+            || [ "$(echo $gaps | wc -w)" -ne 2 ] || [ -n "$slow" ] || [ "$(rb_entry)" != "rb+0-2.efi" ]; }; then
             result=fail
-            detail="$detail, not two tries the check rebooted within 10 s and an entry out of tries"
+            detail="$detail, not two tries the check rebooted within 10 s, then old.efi with rb+0-2.efi"
         fi
         title="Failed boot check with no link"
+        ;;
+    third-try)
+        # The try fails at 150 s; the next boot starts a few seconds later.
+        if wait_seen "Linux version" 300 2; then
+            result=pass
+        fi
+        # Long enough to see the second boot isn't counted: its check
+        # starts in seconds, and a counted one would say it failed.
+        wait_until $(($(date +%s) - start + 60)) || true
+        stop
+        boots=$(seen "Linux version")
+        failed=$(seen "reliaburger: counted boot failed, rebooting")
+        said=$(seen "reliaburger: .* is out of tries")
+        detail="$boots boots, $failed failed tries rebooted, $said out-of-tries reports, ESP entries $(entries)"
+        if [ "$result" = pass ] && { [ "$failed" -ne 1 ] || [ "$said" -ne 0 ] || [ "$boots" -ne 2 ] \
+            || [ "$(rb_entry)" != "rb+0-3.efi" ]; }; then
+            result=fail
+            detail="$detail, not one try rebooted by the check, then old.efi with rb+0-3.efi"
+        fi
+        title="Third try of an update staged with three tries"
         ;;
     exhausted)
         # Past the deadline's 180 s, with time to spare.
@@ -327,7 +364,7 @@ case "$mode" in
         said=$(seen "reliaburger: .* is out of tries")
         rebooted=$(seen "reboot: Restarting\|forcing a reboot\|counted boot failed, rebooting")
         left=$(entries)
-        detail="$boots boots, $said out-of-tries reports, $rebooted reboots, ESP entry $left"
+        detail="$boots boots, $said out-of-tries reports, $rebooted reboots, ESP entries $left"
         if [ "$result" = pass ] && { [ "$said" -lt 1 ] || [ "$boots" -ne 1 ] || [ "$rebooted" -ne 0 ] \
             || [ "$left" != "rb+0-3.efi " ]; }; then
             result=fail

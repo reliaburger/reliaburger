@@ -58,25 +58,49 @@ boot_count="$efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 counted() {
     [ -e "$boot_count" ]
 }
-# The tries an update gets (10-uki.transfer's TriesLeft=, which
-# test_boot_check.py checks this against).
-tries=2
+# The ESP, where systemd-boot found its entries (gpt-auto mounts it at
+# /boot). BOOT_CHECK_ESP is for the tests; the unit unsets it.
+esp=${BOOT_CHECK_ESP:-/boot}
 # The entry this boot came from, as systemd-boot renamed it before the
 # kernel started (reliaburger-os_<version>+<left>-<done>.efi): efivarfs
 # shows four bytes of attributes, then the path in UTF-16.
 booted_entry() {
     tail -c +5 "$boot_count" 2>/dev/null | tr -d '\000' | sed 's|.*\\||'
 }
-# Whether systemd-boot booted an entry with no tries left. With no other
-# entry on the ESP it does, counts that boot too (+0-2 becomes +0-3) and
-# still sets LoaderBootCountPath (#2581). The last try reads +0-2 as well,
-# so it's the count of tries done that tells them apart. A count it can't
-# read is a counted boot with tries left: a failed try then reboots, and
-# systemd-boot falls back if it can.
+# Whether an entry's name (on stdin) says it has no tries left: +0 or
+# +0-<done> before .efi, as systemd-boot reads its counter.
+no_tries_left() {
+    grep -q '+00*\(-[0-9][0-9]*\)\{0,1\}\.efi$'
+}
+# Whether systemd-boot had another entry to boot instead of this one: one
+# on the ESP that's blessed or still has tries left. It sorts entries with
+# none left last, so it boots this one only when there's no such entry. An
+# ESP it can't list counts as having one, the side that reboots and falls
+# back if it can.
+another_entry() {
+    [ -d "$esp/EFI/Linux" ] || return 0
+    current=$(booted_entry)
+    for path in "$esp"/EFI/Linux/*.efi; do
+        [ -e "$path" ] || continue
+        name=${path##*/}
+        [ "$name" = "$current" ] && continue
+        printf '%s\n' "$name" | no_tries_left || return 0
+    done
+    return 1
+}
+# Whether this boot is out of tries: systemd-boot booted an entry with none
+# left, because there was no other (#2581). It counts that boot too (+0-2
+# becomes +0-3) and still sets LoaderBootCountPath, so a reboot would only
+# boot it again. That's decided by what else is on the ESP, not by how many
+# tries this image gives an update: the entry's tries came from the
+# version that staged it (0.3.0 to 0.3.2 gave three, so their third try
+# reads +0-3), and the last try reads +0-2 like an entry that has none
+# left. A count it can't read is a counted boot with tries left: a failed
+# try then reboots, and systemd-boot falls back if it can.
 out_of_tries() {
     counted || return 1
-    tries_done=$(booted_entry | sed -n 's/.*+0-\([0-9][0-9]*\)\.efi$/\1/p')
-    [ -n "$tries_done" ] && [ "$tries_done" -gt "$tries" ]
+    booted_entry | no_tries_left || return 1
+    ! another_entry
 }
 # Said on the console and in the journal (the units' journal+console). The
 # version has failed every try it had, and there's nothing to fall back to:

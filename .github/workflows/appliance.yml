@@ -669,6 +669,16 @@ jobs:
           set -euo pipefail
           image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --failing
 
+      - name: Third try of an update staged with three tries (x86-64, KVM)
+        # 0.3.0 to 0.3.2 staged updates with three tries, so the third reads
+        # +0-3. With the old version beside it, that's a real try: the check
+        # must reboot it, and systemd-boot fall back (#2581).
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --third-try
+
       - name: Boot with no tries left and no network link (x86-64, KVM)
         # The only entry on the ESP is out of tries, so systemd-boot boots
         # it anyway: the boot check marks it failed, and neither it nor the
