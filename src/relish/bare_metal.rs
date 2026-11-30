@@ -1130,7 +1130,7 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), RelishError> {
 }
 
 fn failed(message: &str) -> RelishError {
-    RelishError::InitFailed(message.to_string())
+    RelishError::BareMetal(message.to_string())
 }
 
 #[cfg(test)]
@@ -1152,6 +1152,17 @@ mod tests {
             council_size: crate::council::CouncilSize::APPLIANCE,
             root_backup_keys: dir.join("operator-keys"),
         }
+    }
+
+    /// The errors here used to be `RelishError::InitFailed`, the variant
+    /// for `relish init`, so every one started "cluster initialisation
+    /// failed" (#2577's follow-up).
+    #[test]
+    fn a_refusal_says_only_what_went_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = create(&options(dir.path(), &[])).unwrap_err();
+        assert!(matches!(error, RelishError::BareMetal(_)), "{error:?}");
+        assert_eq!(error.to_string(), "list at least one machine, node 1 first");
     }
 
     #[test]

@@ -659,6 +659,45 @@ jobs:
           sudo apt-get install -y -qq mtools
           image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION"
 
+      - name: Failed boot check with no network link (x86-64, KVM)
+        # A seeded node's counted boots fail their check: the check itself,
+        # not the deadline, must reboot each try within 10 s of saying so,
+        # so a try ends at its budget as the Wyse model assumes (#2143).
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --failing
+
+      - name: Third try of an update staged with three tries (x86-64, KVM)
+        # 0.3.0 to 0.3.2 staged updates with three tries, so the third reads
+        # +0-3. With the old version beside it, that's a real try: the check
+        # must reboot it, and systemd-boot fall back (#2581).
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --third-try
+
+      - name: Boot with no tries left and no network link (x86-64, KVM)
+        # The only entry on the ESP is out of tries, so systemd-boot boots
+        # it anyway: the boot check marks it failed, and neither it nor the
+        # deadline reboots, rather than looping (#2581).
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --exhausted
+
+      - name: Journal of a hung boot after a reset (x86-64, KVM)
+        # A counted boot hangs and is reset 90 s in: its journal must still
+        # be on the disk, short of its last few seconds (#2583).
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --journal
+
       - name: Upload the image
         uses: actions/upload-artifact@v4
         with:

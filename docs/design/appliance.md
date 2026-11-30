@@ -602,16 +602,119 @@ check that's killed, or a reboot it asks for and doesn't get would leave a
 counted boot up on the trial version for good: a try is only used up when
 the machine resets. `reliaburger-boot-deadline.timer` (`OnBootSec=180s`,
 only when `LoaderBootCountPath` is set, enabled from `/usr`) starts a service
-that runs `systemctl reboot --force` unless `boot-complete.target` is active,
-and `--force --force` if that's refused. 180 s leaves the check 30 s past its
-budget to reboot by itself. A hardware watchdog (`RuntimeWatchdogSec=`) would
-also cover a kernel or PID 1 that hangs; it isn't armed.
+that reboots unless `boot-complete.target` is active. 180 s leaves the check
+30 s past its budget to reboot by itself.
+
+Both end a failed try the same way (#2143): `sync`, then
+`systemctl reboot --force --force`, which reboots the kernel straight from
+systemctl with no shutdown. Any shutdown could hold the try up with nothing
+to cut it short. Once one starts, the deadline's timer is stopped. An
+orderly one stops each unit in turn with its own timeout (bun 30 s, the
+rest 90 s), and even `--force`, which skips the units, gives every process
+90 s to go after SIGTERM: in QEMU, one process that ignored it held each
+try 90 s past its check either way (`hung-check.sh --failing`). Neither
+step may wait for good either. A broken version's stuck disk (an mmc
+driver regression, a wedged Btrfs) leaves `sync` waiting in the kernel,
+where no signal ends it, and systemctl syncs again before it calls
+`reboot(2)`. So each runs in the background with 10 s to return, and then
+the check writes `b` to `/proc/sysrq-trigger`, which reboots the kernel at
+once without syncing (root can always write it, whatever `kernel.sysrq`
+says; the image leaves it at Ubuntu's 176, which allows reboot from the
+keyboard too). The try is used up either way.
+
+After the sync, the reboot is a reset on a version that has already
+failed. bun's Raft log is fsynced on every append
+(`src/council/durable_log.rs`), so we know of nothing a reset there loses,
+but our power-cut evidence doesn't cover that case yet: the storage lanes
+of `qualify-power-cut-reboot.sh` don't include Raft, and
+`qualify-power-cut-endurance.sh` cuts a one-node quickstart in a Lima VM,
+not an appliance's Btrfs data partition on eMMC, or a council losing a
+voter mid-commit. The three-Wyse smart-plug run (#2067) is what would. A
+hardware watchdog (`RuntimeWatchdogSec=`) would also cover a kernel or PID
+1 that hangs; it isn't armed.
+
+The deadline runs the check's own script (`boot-check deadline`), so the two
+agree on what a counted boot is. `LoaderBootCountPath` means systemd-boot
+counted the boot, not that the entry had tries left: with no other entry on
+the ESP it boots one that has none, renames it (`+0-2` to `+0-3`) and sets
+the variable anyway (#2581). Both versions bad would then reboot in a loop.
+A boot is out of tries when the variable names an entry with no tries left
+(`+0-N`) and the ESP's `EFI/Linux` (gpt-auto mounts the ESP at `/boot`)
+holds no other entry that's blessed or still has tries: systemd-boot sorts
+entries with none left last, so that's the only time it boots one. It isn't
+decided by how many tries this image gives an update. The tries come from
+the `10-uki.transfer` of the version that staged the entry, and 0.3.0 to
+0.3.2 gave three: a node updating from 0.3.2 reads `+0-3` on its third
+try, a real try with the old version beside it. The last try of any update
+reads `+0-2` too. `LoaderEntries` can't answer the question, since
+systemd-boot strips the counters from the IDs it lists there.
+
+On an out-of-tries boot the check says so on the console and in the
+journal and exits non-zero, so `boot-complete.target` fails and the entry
+is never blessed, and neither the check nor the deadline reboots: the node
+stays up to be looked at. bun reads the variable and the ESP the same way
+(`BootCount` in `src/os/slot.rs`), and a `Rebooting` update whose target
+boots out of tries becomes `Failed`. A count that can't be read, or an ESP
+that can't be listed, is a try with tries left, the side that falls back.
+One case gets less than it could: a fixed version staged over a node stuck
+out of tries, whose first try fails, is out of tries on its second, since
+the stuck entry is no fallback. It's never blessed and stays up as
+`Failed`, rather than having its health checked a second time.
+
+bun can also save `Failed` for a target the node then runs: the reboot
+command errored or ran past its 2 minutes after sysupdate had put the
+target on the ESP, or bun restarted once sysupdate had installed it. A
+later reboot boots the target anyway. On that boot bun treats the saved
+`Failed` like `Rebooting`: a counted boot of the target is on trial, and a
+blessed one (not counted) clears it to `Idle`. Otherwise the stale reason
+would pause every resumed rollout again, since the leader checks a
+reported failure before it counts a node done. Clearing it in `begin`
+instead, when the leader directs the node to the version it runs, would be
+simpler but blind: `begin` can't tell a blessed boot from one that's out of
+tries, which must stay `Failed`.
+
+That check, failure before done, starts with rollouts a 0.3.5 leader
+drives. The leader updates last, so during the 0.3.4 to 0.3.5 rollout a
+0.3.4 leader watches 0.3.5 nodes, and it counts a node done when it runs
+the target, healthy and off trial. A 0.3.5 node that boots the target out
+of tries reports exactly that, with `Failed` beside it, so a 0.3.4 leader
+doesn't notice and sends the next node the same version. It needs a node
+with no fallback entry, which a normal update keeps.
+
+journald syncs its files 10 s after a write (`SyncIntervalSec=10s`, #2583),
+not its default 5 minutes. Until a sync, what reaches the disk is up to the
+kernel's writeback and Btrfs's commits: a reset 90 s into a hung QEMU boot
+kept only its first 35 s, and wyse-1's 20-minute boot its first 12. A sync
+only follows a write, so what it costs depends on how much the node logs.
+We measured an idle claimed node, a one-node cluster from a create seed, in
+QEMU on the 0.3.4 image, over 10 minutes after a 2-minute settle. Its
+journal took one line in that time (the measuring script's own), so
+journald synced once with either setting, and the disk took 1,044 writes
+(13.4 MB) with the default and 1,078 (13.9 MB) with 10 s, the same within
+noise: nearly all of a node's writes come from elsewhere. So the setting
+stays for the whole boot rather than only until `boot-complete.target`. A
+node that logs steadily pays at most one sync (an `fsync` and a header
+update of the journal file) every 10 s, about 8,640 a day; a busy
+multi-node cluster may log more than this one did, and the three-Wyse lab
+should measure it on eMMC.
 
 The 150 s and the two tries are a trade between the two ways the check can
 be wrong, and on the 3040 three tries can't satisfy both. Too long, and a
 broken update falls back too slowly: each try costs the budget plus about
-46 s of reboot and firmware, so two tries come to about 8 min 20 s from the
-reboot into the broken version, inside the 10 minutes S5 allows (#2143).
+46 s of reboot and firmware, so two tries come to about 8 min 31 s from the
+reboot into the broken version, 89 s inside the 10 minutes S5 allows
+(#2143), and two hung ones to about 9 min 19 s:
+
+| Phase on a 3040 (slowest of the two lab runs) | Seconds |
+|---|---|
+| The reboot into the broken version, to its kernel | 49 |
+| Each try: the budget, plus the check's last look (up to 6 s) | 2 × 156 |
+| Each try's reboot and firmware, to the next kernel | 2 × 46 |
+| The fallback boot, kernel to `bun healthy` | 58 |
+| **Total** | **511** |
+
+Only the boots outside the budget (199 s) can come in slower than
+modelled; the two lab runs differed by up to 20 s on one of them.
 Too short, and a slow but healthy first boot of a good update gets rolled
 back. The slowest healthy start on the 3040 is about 134 s from the kernel:
 the network about 66 s in, the 30 s clock wait below on a LAN with no NTP,
@@ -619,7 +722,8 @@ then bun's 38 s. Three tries would need each one under about 118 s to fit
 in 10 minutes, which that boot can't make; the maintainer chose two tries
 (24 November 2026), so a single bad boot still doesn't roll a good update
 back. `image/tests/test_fallback_limit.py` models the Wyse's fallback from
-its measured timings and fails if the budget would take it past 10 minutes;
+its measured timings, reproduces both lab runs (628 s and 698 s with three
+tries), and fails if the budget would leave less than a minute of the 10;
 `test_time_wait.py` fails if the budget no longer covers the slowest healthy
 start. CI's `os-update.sh --no-link` cuts a VM's link as it reboots into a
 good update, and wants two failed tries and the fallback.

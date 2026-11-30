@@ -1049,11 +1049,34 @@ come up, so a node whose network never comes up on the new version falls
 back too, rather than staying cut off. And if a try hasn't passed its check
 180 seconds after the kernel started, because the check itself is stuck,
 the node forces a reboot, which uses the try up all the same; the console
-says `counted boot not complete 180 s after the kernel started`. On a Wyse
-3040, two tries should fall back in about 8 minutes 20 seconds, and two
-stuck ones in about 9 minutes 20. The lab timed the older three-try
-check at 10 min 28 s and 11 min 38 s; the two-try check's run on the
-Wyses is still to come.
+says `counted boot not complete 180 s after the kernel started`. A failed
+try reboots at once, without stopping its services one by one: the version
+has already failed. It waits at most 10 seconds for its disks to sync, so a
+disk that has stopped answering can't hold it up either. On a Wyse 3040, two tries should fall back in about 8
+and a half minutes, and two stuck ones in about 9 minutes 20. The lab
+timed the older three-try check at 10 min 28 s and 11 min 38 s; the
+two-try check's run on the Wyses is still to come.
+
+If there's no other version to go back to, because both are bad, the node
+doesn't reboot in a loop. It boots the version with no tries left, the
+console and the journal say `is out of tries`, and the node stays up so you
+can look at it; `relish os status` shows the update as failed and the
+rollout pauses. Roll out a fixed version to move it on. While the old
+version is still on the disk, the node uses every try the update was given,
+so a node updating from an image that gave three tries (0.3.0 to 0.3.2) gets
+all three. During the rollout from 0.3.4 itself, the leader still runs 0.3.4
+until last, and a 0.3.4 leader counts a node that is out of tries as done:
+if a node says `is out of tries` on its console, run `relish os abort`
+before the next node takes the update.
+
+If a node's reboot failed after the update was already installed, `relish
+os status` shows the update as failed. When the node later reboots into the
+new version and that boot passes its checks, the failure clears, and
+`relish os resume` counts the node as done.
+
+A try that hangs and is reset, by the deadline or by the power button,
+still leaves its journal on the disk, short of its last 10 seconds or so.
+On a lab image, read it over SSH on the next boot with `journalctl -b -1`.
 
 bun does this across the cluster, one node at a time. See what each node runs
 and what the newest release is:

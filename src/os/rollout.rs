@@ -279,13 +279,8 @@ async fn watch<C: OsControl>(
         return timed_out
             .then(|| format!("not back after {} minutes", UPDATE_TIMEOUT.as_secs() / 60));
     };
-    // Done only once the boot is blessed: a trial boot can still fail its
-    // boot check and fall back, and the leader polls only nodes that are
-    // updating.
-    if probe.os_version.as_deref() == Some(target) && probe.healthy && !probe.trial {
-        enter(node, OsNodePhase::Done, now);
-        return None;
-    }
+    // A failure first: a target booted with no tries left runs, answers
+    // and isn't on trial, and has still failed (#2581).
     if let OsUpdateState::Failed {
         target: failed,
         reason,
@@ -293,6 +288,13 @@ async fn watch<C: OsControl>(
         && failed == target
     {
         return Some(reason.clone());
+    }
+    // Done only once the boot is blessed: a trial boot can still fail its
+    // boot check and fall back, and the leader polls only nodes that are
+    // updating.
+    if probe.os_version.as_deref() == Some(target) && probe.healthy && !probe.trial {
+        enter(node, OsNodePhase::Done, now);
+        return None;
     }
     timed_out.then(|| {
         format!(
@@ -788,6 +790,114 @@ mod tests {
         assert_eq!(resumed.rollout_id, "r1-retry");
         assert_eq!(resumed.phase, OsRolloutPhase::Running);
         assert_eq!(resumed.nodes[0].phase, OsNodePhase::Pending);
+    }
+
+    /// Both versions bad: systemd-boot boots the target with no tries
+    /// left, so the node runs it, bun answers and nothing's on trial, but
+    /// the node reports the update failed (#2581). That pauses the rollout
+    /// rather than counting the node done and sending the next one a version
+    /// that failed every try.
+    #[tokio::test]
+    async fn a_target_running_out_of_tries_pauses_the_rollout() {
+        let fleet = Fleet::default();
+        let mut rollout = three_nodes();
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        fleet.answers(
+            "10.0.0.3:9117",
+            Some(OsProbe {
+                os_version: Some("2026.42.0".into()),
+                healthy: true,
+                update: OsUpdateState::Failed {
+                    target: "2026.42.0".into(),
+                    reason: "2026.42.0 failed its boot checks and is out of tries".into(),
+                },
+                trial: false,
+            }),
+        );
+        rollout = step(rollout, &fleet, &context(100)).await;
+        assert!(
+            matches!(&rollout.nodes[0].phase, OsNodePhase::Failed { reason } if reason.contains("out of tries")),
+            "{:?}",
+            rollout.nodes[0].phase
+        );
+        assert!(
+            matches!(&rollout.phase, OsRolloutPhase::Paused { .. }),
+            "{:?}",
+            rollout.phase
+        );
+    }
+
+    /// A node saved `Failed` for the target, then booted it anyway: its
+    /// reboot command timed out after sysupdate had put the target on the
+    /// ESP, and a later reboot booted it, blessed. The rollout paused on
+    /// the failure. Resumed, the node runs the target blessed and reports
+    /// nothing failed, so the leader counts it done rather than pausing
+    /// again on the stale reason.
+    #[tokio::test]
+    async fn a_resumed_node_running_its_failed_target_blessed_is_done() {
+        use crate::os::slot::{OsSlot, SlotPaths};
+
+        let fleet = Fleet::default();
+        let mut rollout = three_nodes();
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        let stale = OsUpdateState::Failed {
+            target: "2026.42.0".into(),
+            reason: "rebooting: timed out after 120 s".into(),
+        };
+        fleet.answers(
+            "10.0.0.3:9117",
+            Some(OsProbe {
+                os_version: Some("2026.41.0".into()),
+                healthy: true,
+                update: stale.clone(),
+                trial: false,
+            }),
+        );
+        rollout = step(rollout, &fleet, &context(100)).await;
+        assert!(matches!(&rollout.phase, OsRolloutPhase::Paused { .. }));
+
+        // The node boots the target, blessed (an uncounted boot), with the
+        // stale failure saved.
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("os-update.json");
+        std::fs::write(&state_file, serde_json::to_vec(&stale).unwrap()).unwrap();
+        let slot = OsSlot::new(
+            SlotPaths {
+                state_file,
+                boot_count: dir.path().join("LoaderBootCountPath"),
+                boot_complete: vec!["true".into()],
+                ..SlotPaths::default()
+            },
+            "x86_64",
+            Vec::new(),
+            Some("2026.42.0".into()),
+        );
+
+        rollout = resume(rollout, 200);
+        rollout = step(rollout, &fleet, &context(210)).await;
+        rollout = step(rollout, &fleet, &context(220)).await;
+        assert_eq!(rollout.nodes[0].phase, OsNodePhase::Updating);
+        let directive = OsDirective {
+            rollout_id: rollout.rollout_id.clone(),
+            version: rollout.target.clone(),
+            channel_url: rollout.channel_url.clone(),
+        };
+        assert_eq!(
+            slot.begin(&directive).await.unwrap(),
+            crate::os::slot::Begun::Running
+        );
+        fleet.answers(
+            "10.0.0.3:9117",
+            Some(OsProbe {
+                os_version: slot.running().map(str::to_string),
+                healthy: true,
+                update: slot.state().await,
+                trial: slot.on_trial().await,
+            }),
+        );
+        rollout = step(rollout, &fleet, &context(230)).await;
+        assert_eq!(rollout.nodes[0].phase, OsNodePhase::Done);
+        assert_eq!(rollout.phase, OsRolloutPhase::Running);
     }
 
     /// A node refuses to stage an image whose bun speaks other cluster

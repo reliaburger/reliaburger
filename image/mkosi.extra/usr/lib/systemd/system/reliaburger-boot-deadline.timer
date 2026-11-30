@@ -10,12 +10,13 @@
 # OnBootSec= counts from the kernel's start, as the check does. 180 s
 # leaves the check 30 s after its budget to report and reboot itself, and a
 # Wyse 3040 whose two tries both hang still falls back in about 9 min 20 s,
-# inside S5's 10 (image/tests/test_boot_deadline.py). If the number changes,
-# change it in reliaburger-boot-deadline.service's line too.
+# inside S5's 10 (image/tests/test_boot_deadline.py).
 #
 # Only on a counted boot: systemd-boot sets LoaderBootCountPath only when
-# the entry has tries left. Nothing falls back from any other boot, and a
-# machine enrolling or waiting for its claim takes as long as it takes.
+# it counts the boot. Nothing falls back from any other boot, and a machine
+# enrolling or waiting for its claim takes as long as it takes. It counts
+# one with no tries left too, when the ESP has no other entry; the service
+# leaves that one up (#2581).
 #
 # Enabled from /usr (timers.target.wants/ next to this file), not through a
 # preset: preset symlinks live in /etc, which an OS update doesn't change,

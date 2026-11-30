@@ -12,27 +12,30 @@ until someone power-cycled it.
 
 `reliaburger-boot-deadline.timer` fires 180 s after the kernel starts, only
 on a counted boot, and its service forces a reboot unless
-`boot-complete.target` is active by then. These tests check the units (they
-run anywhere), then run the service's command with a stub `systemctl`.
+`boot-complete.target` is active by then, or the boot is out of tries (#2581).
+These tests check the units (they run anywhere), then run the service's
+command, `boot-check deadline`, with a stub `systemctl`.
 
     python3 -m unittest discover -s image/tests -p 'test_boot_deadline.py'
 """
 
 import os
 import re
-import shlex
 import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
+import test_boot_check
+
 ROOT = Path(__file__).resolve().parents[2]
 SYSTEM = ROOT / "image" / "mkosi.extra" / "usr" / "lib" / "systemd" / "system"
 TIMER = SYSTEM / "reliaburger-boot-deadline.timer"
 SERVICE = SYSTEM / "reliaburger-boot-deadline.service"
 BOOT_CHECK = ROOT / "image" / "mkosi.extra" / "usr" / "lib" / "reliaburger" / "boot-check"
-# systemd-boot sets this EFI variable only on a boot whose entry has tries left.
+# systemd-boot sets this EFI variable on every counted boot, even of an
+# entry with no tries left (#2581).
 COUNTED = ("/sys/firmware/efi/efivars/"
            "LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
 
@@ -111,35 +114,66 @@ class DeadlineUnits(unittest.TestCase):
 
 
 class DeadlineCommand(unittest.TestCase):
-    """The service's ExecStart=, run with a stub systemctl."""
+    """The service runs `boot-check deadline`, here with a stub `systemctl`.
 
-    def run_deadline(self, complete=False, force_fails=False):
-        (command,) = settings(SERVICE)["ExecStart"]
-        # No `$` or `%`: systemd would expand them before the shell sees
-        # the command.
-        self.assertNotIn("$", command)
-        self.assertNotIn("%", command)
-        argv = shlex.split(command)
-        self.assertEqual(argv[:2], ["/bin/sh", "-c"])
+    It's the check's script, so the two read a counted boot, and one with
+    no tries left, the same way (#2581)."""
+
+    def test_the_service_runs_the_check_s_deadline(self):
+        self.assertEqual(settings(SERVICE)["ExecStart"], [f"/usr/lib/reliaburger/{BOOT_CHECK.name} deadline"])
+        # The test overrides below, never from the manager's environment.
+        check_unit = settings(SYSTEM / "reliaburger-boot-check.service")
+        self.assertEqual(settings(SERVICE)["UnsetEnvironment"], check_unit["UnsetEnvironment"])
+
+    def run_deadline(self, complete=False, entry=test_boot_check.SECOND_TRY,
+                     others=(test_boot_check.PREVIOUS,), sync_hangs=False):
         with tempfile.TemporaryDirectory() as stub_dir:
-            stub = Path(stub_dir) / "systemctl"
-            stub.write_text(
-                "#!/bin/sh\n"
-                'echo "$*" >> "$STUB_DIR/systemctl.log"\n'
-                'case "$*" in\n'
-                '  "is-active -q boot-complete.target") [ -n "${COMPLETE:-}" ] ;;\n'
-                '  "reboot --force") [ -z "${FORCE_FAILS:-}" ] ;;\n'
-                "esac\n")
-            stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
-            env = dict(os.environ, PATH=f"{stub_dir}:{os.environ['PATH']}", STUB_DIR=stub_dir)
-            if complete:
-                env["COMPLETE"] = "1"
-            if force_fails:
-                env["FORCE_FAILS"] = "1"
-            result = subprocess.run(["sh", "-c", argv[2]], env=env, capture_output=True,
-                                    text=True, timeout=30)
-            log = Path(stub_dir) / "systemctl.log"
-            return result, log.read_text().splitlines() if log.exists() else []
+            try:
+                return self.run_in(stub_dir, complete, entry, others, sync_hangs)
+            finally:
+                test_boot_check.end_hung(stub_dir)
+
+    def run_in(self, stub_dir, complete, entry, others, sync_hangs):
+        stub = Path(stub_dir) / "systemctl"
+        stub.write_text(
+            "#!/bin/sh\n"
+            'echo "$*" >> "$STUB_DIR/systemctl.log"\n'
+            'case "$*" in\n'
+            '  "is-active -q boot-complete.target") [ -n "${COMPLETE:-}" ] ;;\n'
+            "esac\n")
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        # The check's stand-ins for sync and sleep (each sleep moves the
+        # uptime on 10 s), so a wait for a hung sync takes no time here.
+        for name in ("sync", "sleep"):
+            path = Path(stub_dir) / name
+            path.write_text("#!/bin/sh\n" + test_boot_check.STUBS[name])
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        efivars = Path(stub_dir) / "efivars"
+        efivars.mkdir()
+        (efivars / test_boot_check.COUNTED_VARIABLE).write_bytes(
+            test_boot_check.boot_count_path(entry))
+        # The timer fires at OnBootSec=, give or take its AccuracySec=.
+        uptime = Path(stub_dir) / "uptime"
+        uptime.write_text(f"{deadline_seconds()}.21 300.05\n")
+        run_dir = Path(stub_dir) / "run"
+        run_dir.mkdir()
+        esp = test_boot_check.esp_with(stub_dir, [entry, *others])
+        sysrq = Path(stub_dir) / "sysrq-trigger"
+        env = dict(os.environ, PATH=f"{stub_dir}:{os.environ['PATH']}", STUB_DIR=stub_dir,
+                   BOOT_CHECK_EFIVARS=str(efivars), BOOT_CHECK_UPTIME=str(uptime),
+                   BOOT_CHECK_RUN=str(run_dir), BOOT_CHECK_ESP=str(esp),
+                   BOOT_CHECK_SYSRQ=str(sysrq))
+        if complete:
+            env["COMPLETE"] = "1"
+        if sync_hangs:
+            env["SYNC_HANGS"] = "1"
+        result = test_boot_check.run_script(["sh", str(BOOT_CHECK), "deadline"], env,
+                                            stub_dir)
+        log = Path(stub_dir) / "systemctl.log"
+        calls = log.read_text().splitlines() if log.exists() else []
+        if sysrq.exists():
+            calls.append(f"sysrq {sysrq.read_text().strip()}")
+        return result, calls
 
     def test_a_completed_boot_is_left_alone(self):
         result, calls = self.run_deadline(complete=True)
@@ -147,19 +181,47 @@ class DeadlineCommand(unittest.TestCase):
         self.assertEqual(calls, ["is-active -q boot-complete.target"])
         self.assertEqual(result.stdout, "")
 
-    def test_a_boot_still_not_complete_is_forced_to_reboot(self):
-        # Forced: the orderly stop may be what's stuck, and the boot has
-        # already failed. Every process is still killed and the disks
-        # synced and remounted read-only first.
+    def test_a_boot_still_not_complete_syncs_and_reboots_at_once(self):
+        # At once, as the check's own failed try does (#2143): the boot has
+        # failed, an orderly stop may be what's stuck, and even `--force`
+        # waits 90 s for a process that ignores SIGTERM. The disks are
+        # synced first.
         result, calls = self.run_deadline()
-        self.assertEqual(calls, ["is-active -q boot-complete.target", "reboot --force"])
+        # The stub systemctl returns, as a reboot that failed would.
+        self.assertEqual(calls, ["is-active -q boot-complete.target", "sync",
+                                 "reboot --force --force", "sysrq b"])
         self.assertIn(f"reliaburger: counted boot not complete {deadline_seconds()} s after "
                       "the kernel started, forcing a reboot", result.stdout)
 
-    def test_a_refused_forced_reboot_reboots_at_once(self):
-        result, calls = self.run_deadline(force_fails=True)
-        self.assertEqual(calls, ["is-active -q boot-complete.target", "reboot --force",
-                                 "reboot --force --force"])
+    def test_a_boot_with_no_tries_left_is_not_rebooted(self):
+        # The check has already marked it failed; with nothing to fall back
+        # to, a reboot would only boot the same entry again, every three
+        # minutes, for good (#2581).
+        result, calls = self.run_deadline(entry="reliaburger-os_2026.49.0+0-3.efi", others=())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [])
+        self.assertIn("is out of tries (reliaburger-os_2026.49.0+0-3.efi)", result.stdout)
+        self.assertIn("not rebooting", result.stdout)
+
+    def test_the_last_try_is_still_forced_to_reboot(self):
+        result, calls = self.run_deadline(entry="reliaburger-os_2026.49.0+0-2.efi")
+        self.assertEqual(calls, ["is-active -q boot-complete.target", "sync",
+                                 "reboot --force --force", "sysrq b"])
+
+    def test_a_third_try_staged_by_0_3_2_is_forced_to_reboot(self):
+        # 0.3.0 to 0.3.2 gave an update three tries, so its third reads
+        # +0-3, with the old version still on the ESP to fall back to.
+        result, calls = self.run_deadline(entry="reliaburger-os_2026.50.0+0-3.efi")
+        self.assertNotIn("out of tries", result.stdout)
+        self.assertEqual(calls[-2:], ["reboot --force --force", "sysrq b"])
+
+    def test_a_hung_sync_doesn_t_hold_the_deadline_up(self):
+        # The deadline is for a boot stuck in a call that doesn't return,
+        # and a stuck disk is one: sync gets 10 s, then the reboot goes on.
+        result, calls = self.run_deadline(sync_hangs=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("sync hasn't returned after 10 s", result.stdout)
+        self.assertEqual(calls[-2:], ["reboot --force --force", "sysrq b"])
 
 
 class DeadlineFallbackTime(unittest.TestCase):

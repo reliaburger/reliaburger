@@ -396,6 +396,18 @@ pub enum RelishError {
     #[error("{0}")]
     Os(String),
 
+    /// `relish machines` couldn't find, compare or claim a machine, or send
+    /// it its seed.
+    #[error("{0}")]
+    Machines(String),
+
+    /// A bare-metal cluster couldn't be created or grown from the laptop
+    /// (`relish cluster create --bare-metal`, `relish image seed`): a bad
+    /// machine list, a fleet directory that already holds a cluster, a seed
+    /// relish didn't write.
+    #[error("{0}")]
+    BareMetal(String),
+
     /// A new bare-metal cluster's master-key backup can't be confirmed:
     /// no `--yes` and no terminal to ask at.
     #[error(
