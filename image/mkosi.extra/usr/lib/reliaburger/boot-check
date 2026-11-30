@@ -84,6 +84,19 @@ out_of_tries() {
 say_out_of_tries() {
     say "reliaburger: OS ${IMAGE_VERSION:-unknown} is out of tries ($(booted_entry)), and systemd-boot had no other version to boot: this boot failed, and the node stays up without rebooting$1"
 }
+# Ends a counted boot that has failed: the disks synced, then the kernel
+# rebooted by systemctl itself, with no shutdown (#2143). Any shutdown could
+# hold the try up with nothing to cut it short: once one starts, the
+# deadline's timer is stopped; an orderly one stops each unit in turn with
+# its own timeout (bun 30 s, the rest 90 s); and even `--force`, which
+# skips the units, gives every process 90 s to go after SIGTERM, so one
+# process on the broken version that ignores it costs every try 90 s
+# (image/tests/hung-check.sh --failing). After the sync this is a power cut
+# the node already survives, on a version that has failed.
+reboot_now() {
+    sync
+    systemctl reboot --force --force
+}
 if [ "${1:-}" = deadline ]; then
     if out_of_tries; then
         say_out_of_tries " (the boot deadline is not rebooting it either)"
@@ -91,7 +104,7 @@ if [ "${1:-}" = deadline ]; then
     fi
     systemctl is-active -q boot-complete.target && exit 0
     say "reliaburger: counted boot not complete $(uptime_seconds) s after the kernel started, forcing a reboot (systemd-boot falls back after the last try)"
-    systemctl reboot --force || systemctl reboot --force --force
+    reboot_now
     exit 0
 fi
 # Failed, so boot-complete.target isn't reached and systemd-bless-boot
@@ -141,7 +154,7 @@ done
 # means one that breaks the network falls back rather than stranding the
 # node (#2245). On a Wyse 3040 the slowest healthy boot is about 134 s (the
 # network about 66 s in, the 30 s clock wait, bun's 38 s), and two tries
-# fall back in about 8 min 20 s, inside S5's 10 (#2143). Other boots get 300
+# fall back in about 8 min 31 s, inside S5's 10 (#2143). Other boots get 300
 # s from here and need no address, since nothing falls back from them, and
 # their clock starts only once prepare has finished. test_fallback_limit.py
 # and test_time_wait.py read this line, so keep it one line.
@@ -179,6 +192,6 @@ if [ "$missing" = "no IPv4 address" ]; then
 fi
 if counted; then
     say "reliaburger: counted boot failed, rebooting (systemd-boot falls back after the last try)"
-    systemctl reboot
+    reboot_now
 fi
 exit 1

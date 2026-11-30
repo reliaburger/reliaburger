@@ -602,10 +602,20 @@ check that's killed, or a reboot it asks for and doesn't get would leave a
 counted boot up on the trial version for good: a try is only used up when
 the machine resets. `reliaburger-boot-deadline.timer` (`OnBootSec=180s`,
 only when `LoaderBootCountPath` is set, enabled from `/usr`) starts a service
-that runs `systemctl reboot --force` unless `boot-complete.target` is active,
-and `--force --force` if that's refused. 180 s leaves the check 30 s past its
-budget to reboot by itself. A hardware watchdog (`RuntimeWatchdogSec=`) would
-also cover a kernel or PID 1 that hangs; it isn't armed.
+that reboots unless `boot-complete.target` is active. 180 s leaves the check
+30 s past its budget to reboot by itself.
+
+Both end a failed try the same way (#2143): `sync`, then
+`systemctl reboot --force --force`, which reboots the kernel straight from
+systemctl with no shutdown. Any shutdown could hold the try up with nothing
+to cut it short. Once one starts, the deadline's timer is stopped. An
+orderly one stops each unit in turn with its own timeout (bun 30 s, the
+rest 90 s), and even `--force`, which skips the units, gives every process
+90 s to go after SIGTERM: in QEMU, one process that ignored it held each
+try 90 s past its check either way (`hung-check.sh --failing`). After the
+sync, it's a power cut on a version that has already failed. A hardware
+watchdog (`RuntimeWatchdogSec=`) would also cover a kernel or PID 1 that
+hangs; it isn't armed.
 
 The deadline runs the check's own script (`boot-check deadline`), so the two
 agree on what a counted boot is. `LoaderBootCountPath` means systemd-boot
@@ -631,8 +641,20 @@ only follows a write, so an idle node doesn't pay for it.
 The 150 s and the two tries are a trade between the two ways the check can
 be wrong, and on the 3040 three tries can't satisfy both. Too long, and a
 broken update falls back too slowly: each try costs the budget plus about
-46 s of reboot and firmware, so two tries come to about 8 min 20 s from the
-reboot into the broken version, inside the 10 minutes S5 allows (#2143).
+46 s of reboot and firmware, so two tries come to about 8 min 31 s from the
+reboot into the broken version, 89 s inside the 10 minutes S5 allows
+(#2143), and two hung ones to about 9 min 19 s:
+
+| Phase on a 3040 (slowest of the two lab runs) | Seconds |
+|---|---|
+| The reboot into the broken version, to its kernel | 49 |
+| Each try: the budget, plus the check's last look (up to 6 s) | 2 × 156 |
+| Each try's reboot and firmware, to the next kernel | 2 × 46 |
+| The fallback boot, kernel to `bun healthy` | 58 |
+| **Total** | **511** |
+
+Only the boots outside the budget (199 s) can come in slower than
+modelled; the two lab runs differed by up to 20 s on one of them.
 Too short, and a slow but healthy first boot of a good update gets rolled
 back. The slowest healthy start on the 3040 is about 134 s from the kernel:
 the network about 66 s in, the 30 s clock wait below on a LAN with no NTP,
@@ -640,7 +662,8 @@ then bun's 38 s. Three tries would need each one under about 118 s to fit
 in 10 minutes, which that boot can't make; the maintainer chose two tries
 (24 November 2026), so a single bad boot still doesn't roll a good update
 back. `image/tests/test_fallback_limit.py` models the Wyse's fallback from
-its measured timings and fails if the budget would take it past 10 minutes;
+its measured timings, reproduces both lab runs (628 s and 698 s with three
+tries), and fails if the budget would leave less than a minute of the 10;
 `test_time_wait.py` fails if the budget no longer covers the slowest healthy
 start. CI's `os-update.sh --no-link` cuts a VM's link as it reboots into a
 good update, and wants two failed tries and the fallback.
