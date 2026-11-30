@@ -149,6 +149,12 @@ impl Ssh {
         }
     }
 
+    /// The prefix for the paths a script touches: empty on a real machine,
+    /// a directory standing in for one in tests.
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
     fn command(&self, target: &SshTarget, options: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.executable);
         if let Some(script) = &self.script {

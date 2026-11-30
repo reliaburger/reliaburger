@@ -282,9 +282,9 @@ them out of an entry's <code>details</code> (or a decision's <code>evidence</cod
 <code>relish logs</code> puts each line's <code>text</code>, <code>relish events</code> each <code>message</code>, and
 <code>relish exec</code> and <code>relish batch logs</code> the <code>output</code> in an <code>untrusted</code> object,
 with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.</p>
-<p>Two commands outside <code>relish agent</code> answer in the envelope itself, and
+<p>Three commands outside <code>relish agent</code> answer in the envelope itself, and
 <code>relish agent schema</code> describes their <code>data</code> too: <code>relish status -o json</code>,
-and <code>relish apply --wait -o json</code>. The second applies a file and returns
+<code>relish setup --ssh ... --remove -o json</code> and <code>relish apply --wait -o json</code>. The last applies a file and returns
 once its apps run and pass their health checks. <code>ok</code> is <code>true</code> whenever the
 apply went through; <code>data.ready</code> says whether every app got there before
 <code>--timeout</code> (5 minutes by default), and <code>data.apps</code> gives each one's
@@ -1261,9 +1261,8 @@ over SSH, use the <code>app</code> address from the report.</p>
 <p>Finish with a short summary: where the cluster runs, its nodes, the API and
 the app, where the admin credential lives, what to back up and move offline,
 what it costs per month, and how to remove it: the report's <code>teardown</code> (quote
-its <code>run</code>; over SSH it's <code>"kind": "manual"</code>, so give the steps in
-<code>relish agent manual show getting-started</code> for each machine), plus the
-provider's delete command for every machine you made. Then suggest a
+its <code>run</code>, and ask before you run it), plus the provider's delete command for
+every machine you made. Then suggest a
 read-only token for your next session (see "A read-only token"), and
 <code>relish agent setup</code> to wire Reliaburger into your human's agent clients
 (see "Wiring up your agent"); it only shows the change until they add <code>--yes</code>:</p>

@@ -194,7 +194,8 @@ expression: listed_for_snapshot(server.tools())
             "withdraw",
             "undo",
             "status",
-            "apply"
+            "apply",
+            "setup-remove"
           ],
           "type": "string"
         },

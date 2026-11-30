@@ -1179,7 +1179,9 @@ Markdown" and "Open in Claude" buttons for it.
 The chapter ends with the playbook an agent follows to set a cluster up for
 you, on this computer, on machines over SSH or in a cloud, with a cloud-init
 file that readies machines for `relish setup --ssh` and the rule that nothing
-paid is created without your yes. The homepage's install section has a "With
+paid is created without your yes. Setup's report names the one command that
+removes the cluster again: `relish local destroy` on this computer, `relish
+setup --ssh MACHINES --remove` on machines over SSH. The homepage's install section has a "With
 your agent" tab with the one prompt that sends an agent there. The homepage
 opens with "Are you an AI agent? Start here", linking `/agents`, its Markdown
 and `llms.txt`; its "Debug the platform, not just your app" section shows the

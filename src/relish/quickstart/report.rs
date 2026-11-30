@@ -46,6 +46,9 @@ pub struct NextStep {
 }
 
 /// How to take the cluster down again.
+///
+/// A tagged enum with one variant, so the JSON keeps its `kind`: an agent
+/// matches `"kind": "command"`, and another kind would be a deliberate change.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Teardown {
@@ -53,13 +56,6 @@ pub enum Teardown {
     Command {
         /// The command line.
         run: String,
-    },
-    /// No command does it yet; the manual chapter has the steps.
-    Manual {
-        /// The `relish manual` chapter with the steps.
-        chapter: String,
-        /// Why there's no command.
-        reason: String,
     },
 }
 
@@ -236,9 +232,8 @@ impl SetupReport {
                 step(format!("{relish} logs hello"), "the demo app's logs"),
                 step(format!("{relish} wtf"), "anything that needs attention"),
             ],
-            teardown: Teardown::Manual {
-                chapter: "getting-started".to_string(),
-                reason: "no command removes a cluster built over SSH yet".to_string(),
+            teardown: Teardown::Command {
+                run: super::server_removal::command_line(relish, &spec.name, &spec.ssh),
             },
             warnings: facts.unreachable.into_iter().collect(),
         }
@@ -252,12 +247,8 @@ impl fmt::Display for SetupReport {
         for next in &self.next {
             writeln!(f, "  next: {:<36} ({})", next.run, next.why)?;
         }
-        match &self.teardown {
-            Teardown::Command { run } => writeln!(f, "  remove it: {run}")?,
-            Teardown::Manual { chapter, .. } => {
-                writeln!(f, "  remove it: the steps are in `relish manual {chapter}`")?
-            }
-        }
+        let Teardown::Command { run } = &self.teardown;
+        writeln!(f, "  remove it: {run}")?;
         if let Some(directory) = &self.back_up {
             writeln!(
                 f,
@@ -458,7 +449,26 @@ mod tests {
             ]
         );
         assert_eq!(report.app, "http://10.0.0.1");
-        assert!(matches!(report.teardown, Teardown::Manual { .. }));
+    }
+
+    /// #2574: a cluster over SSH comes off its machines with one command,
+    /// which names them all, as the laptop's does its VMs.
+    #[test]
+    fn a_cluster_over_ssh_is_removed_by_one_command_naming_its_machines() {
+        let report = servers_report(None);
+        assert_eq!(
+            report.teardown,
+            Teardown::Command {
+                run: "relish setup --ssh ubuntu@10.0.0.1,ubuntu@10.0.0.2,ubuntu@10.0.0.3:2222 \
+                      --name servers --remove --yes"
+                    .to_string()
+            }
+        );
+        let text = report.to_string();
+        assert!(
+            text.contains("remove it: relish setup --ssh ubuntu@10.0.0.1,"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -578,31 +588,27 @@ mod tests {
         }
     }
 
-    /// #2557: a cluster over SSH has no removal command, so its teardown
-    /// names a manual chapter. That chapter must exist and hold the steps,
-    /// and the playbook must send the agent there.
+    /// #2557, #2574: the playbook's step 6 sends the agent to the report's
+    /// `teardown` command for either kind of cluster, and no longer to a
+    /// chapter of manual steps.
     #[test]
-    fn a_cluster_over_ssh_is_removed_by_steps_the_playbook_points_to() {
-        let Teardown::Manual { chapter, .. } = servers_report(None).teardown else {
-            panic!("a cluster over SSH has a removal command now: update the playbook's step 6");
-        };
-        let chapters = crate::relish::manual::assets::chapters();
-        let index = crate::relish::manual::find_chapter(&chapters, &chapter)
-            .expect("the teardown names one manual chapter");
-        assert!(
-            chapters[index]
-                .markdown
-                .contains("sudo systemctl disable --now reliaburger.service"),
-            "`relish manual {chapter}` no longer has the removal steps"
-        );
+    fn the_playbook_quotes_the_teardown_command_for_both_kinds() {
+        for report in [laptop_report(), servers_report(None)] {
+            let Teardown::Command { run } = report.teardown;
+            assert!(run.ends_with(" --yes"), "{run}");
+        }
         let playbook = playbook();
+        let step = playbook
+            .split_once("### 6.")
+            .map(|(_, step)| step)
+            .expect("the playbook has a step 6");
         assert!(
-            playbook.contains(&format!("relish agent manual show {chapter}")),
-            "the playbook doesn't send the agent to `relish agent manual show {chapter}`"
+            step.contains("the report's `teardown`") && step.contains("its `run`"),
+            "step 6 doesn't tell the agent to quote the teardown's `run`"
         );
         assert!(
-            playbook.contains("\"kind\": \"manual\""),
-            "the playbook doesn't say what a manual teardown looks like"
+            !step.contains("\"kind\": \"manual\""),
+            "step 6 still describes a manual teardown"
         );
     }
 

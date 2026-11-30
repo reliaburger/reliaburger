@@ -382,7 +382,7 @@ impl std::fmt::Display for LocalChanges {
 /// Remove a destroyed cluster's files: everything in its directory but the
 /// operation lock, and the identity that opened its root backup, which
 /// lives in another directory (#709). The cluster and its root go together.
-fn forget_cluster_files(
+pub(super) fn forget_cluster_files(
     directory: &std::path::Path,
     identity: Option<&std::path::Path>,
 ) -> Result<()> {
