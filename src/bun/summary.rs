@@ -282,6 +282,8 @@ pub struct GossipSection {
     /// Membership updates the answering node has received since it started.
     pub updates_received: u64,
     /// Membership updates the answering node has sent since it started.
+    /// A 0.3.4 node doesn't report it, and then it reads as 0.
+    #[serde(default)]
     pub updates_sent: u64,
     /// When the answering node last saw a member join, change state or
     /// leave, Unix milliseconds. `None` before the first change.
@@ -1573,6 +1575,18 @@ mod tests {
         let json = serde_json::to_string(&section).unwrap();
         let back: Section<LogsSection> = serde_json::from_str(&json).unwrap();
         assert_eq!(back, section);
+    }
+
+    #[test]
+    fn a_0_3_4_summary_without_updates_sent_still_parses() {
+        // relish is usually upgraded before the cluster, so 0.3.5 relish
+        // reads a 0.3.4 node's summary, which has no `updates_sent`.
+        let mut json = serde_json::to_value(assemble(&healthy())).unwrap();
+        let gossip = json["gossip"]["value"].as_object_mut().unwrap();
+        assert!(gossip.remove("updates_sent").is_some());
+        let back: ClusterSummary = serde_json::from_value(json).unwrap();
+        let gossip = back.gossip.value.unwrap();
+        assert_eq!((gossip.updates_received, gossip.updates_sent), (42, 0));
     }
 
     #[test]
