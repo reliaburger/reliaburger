@@ -317,7 +317,7 @@ impl IngestCheckpoint {
         let path = data_dir.join(CHECKPOINT_FILE);
         let mut checkpoint = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                eprintln!(
+                crate::diag!(
                     "ketchup: ignoring unreadable ingest checkpoint {}: {error}",
                     path.display()
                 );
@@ -434,7 +434,7 @@ fn reclaim_captures(reclaimable: &[(PathBuf, FileIdentity, u64)]) {
         match crate::grill::capture::reclaim_ingested(file, *identity, *ingested) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
-            Err(error) => eprintln!(
+            Err(error) => crate::diag!(
                 "ketchup: cannot reclaim ingested capture {}: {error}",
                 file.display()
             ),
@@ -1099,7 +1099,7 @@ impl LogStore {
         let filename = format!("logs_{:06}.parquet", self.flush_counter);
         let path = self.data_dir.join(filename);
         if self.dropped_unreported > 0 {
-            eprintln!(
+            crate::diag!(
                 "ketchup: the log buffer was full and dropped {} line(s); each log that lost lines has a marker line where they were",
                 self.dropped_unreported
             );

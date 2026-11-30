@@ -670,13 +670,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.restart_after_cleanup(&id).await;
             }
             (RestartStep::Cleanup, StepResult::Failed(error), _) => {
-                eprintln!("bun: failed restart of {id} awaits runtime cleanup: {error}");
+                crate::diag!("bun: failed restart of {id} awaits runtime cleanup: {error}");
             }
             (RestartStep::Clear, StepResult::Done, Some(launch)) => {
                 self.restart_after_clear(id, launch, gate).await;
             }
             (RestartStep::Clear, StepResult::Failed(error), _) => {
-                eprintln!("bun: restart of {id} awaits runtime cleanup: {error}");
+                crate::diag!("bun: restart of {id} awaits runtime cleanup: {error}");
             }
             (RestartStep::Create, StepResult::Created { retained, egress }, Some(launch)) => {
                 self.restart_after_create(id, launch, gate, retained, *egress)
@@ -699,11 +699,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 }
             }
             (RestartStep::Create, StepResult::Refused(reason), _) => {
-                eprintln!("bun: restart of {id} refused by the node gate: {reason}");
+                crate::diag!("bun: restart of {id} refused by the node gate: {reason}");
                 self.record_launch_failure(&id, reason).await;
             }
             (step, StepResult::Refused(reason), _) => {
-                eprintln!("bun: restart of {id} got a refusal after {step:?}: {reason}");
+                crate::diag!("bun: restart of {id} got a refusal after {step:?}: {reason}");
             }
             (RestartStep::Refuse, StepResult::Done, _) => {
                 if let Some(instance) = self.supervisor.get_instance_mut(&id)
@@ -713,7 +713,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 }
             }
             (RestartStep::Publish, StepResult::Failed(error), _) => {
-                eprintln!("bun: restart of {id} got an unexpected failure looking again: {error}");
+                crate::diag!(
+                    "bun: restart of {id} got an unexpected failure looking again: {error}"
+                );
             }
             (RestartStep::Refuse, StepResult::Failed(error), _) => {
                 // The replacement is created but not stopped. Keep the
@@ -725,7 +727,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .await;
             }
             (step, StepResult::Done | StepResult::Created { .. } | StepResult::Started(_), _) => {
-                eprintln!("bun: restart of {id} got an unexpected result after {step:?}");
+                crate::diag!("bun: restart of {id} got an unexpected result after {step:?}");
             }
             (_, StepResult::Cancelled, _) => {}
         }
@@ -762,7 +764,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return;
         }
         if let Err(error) = self.retire_restart_artifacts(&id).await {
-            eprintln!("bun: application restart retains predecessor artifacts for {id}: {error}");
+            crate::diag!(
+                "bun: application restart retains predecessor artifacts for {id}: {error}"
+            );
             return;
         }
 
@@ -864,7 +868,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return;
         }
         if let Err(error) = restart_egress {
-            eprintln!("bun: restart of {} refused: {error}", id.0);
+            crate::diag!("bun: restart of {} refused: {error}", id.0);
             self.spawn_restart_step(id, RestartStep::Refuse, Some(launch), gate);
             return;
         }
@@ -1086,7 +1090,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
-                    eprintln!("bun: failed restart of {id} awaits discovery withdrawal: {error}");
+                    crate::diag!(
+                        "bun: failed restart of {id} awaits discovery withdrawal: {error}"
+                    );
                     continue;
                 }
             }
@@ -1145,7 +1151,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
-                    eprintln!("bun: restart of {id} awaits discovery withdrawal: {error}");
+                    crate::diag!("bun: restart of {id} awaits discovery withdrawal: {error}");
                     continue;
                 }
             }
@@ -1227,7 +1233,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     .await;
                 }
             }
-            Err(error) => eprintln!("bun: cannot retry {id}: {error}"),
+            Err(error) => crate::diag!("bun: cannot retry {id}: {error}"),
         }
     }
 

@@ -157,7 +157,7 @@ pub(super) fn send(
         };
         match sent {
             Ok(()) => paused.push(pid),
-            Err(error) => eprintln!("smoker: {verb} {pid} failed: {error}"),
+            Err(error) => crate::diag!("smoker: {verb} {pid} failed: {error}"),
         }
     }
     Ok((signal == Signal::Pause).then_some(paused))
@@ -241,7 +241,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             (Ok(paused), None) => {
                 for pid in paused.unwrap_or_default() {
                     if let Err(error) = crate::smoker::process::resume_process(pid) {
-                        eprintln!("smoker: resume {pid} failed: {error}");
+                        crate::diag!("smoker: resume {pid} failed: {error}");
                     }
                 }
                 Err(BunError::FaultRejected {

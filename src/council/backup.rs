@@ -380,7 +380,7 @@ impl BackupStore {
             }
             match BackupKey::parse(name) {
                 Some(key) => keys.push(key),
-                None => eprintln!(
+                None => crate::diag!(
                     "council: ignoring backup object {} whose name is not an epoch-ordered \
                      backup key (written by an older release?)",
                     meta.location
@@ -616,7 +616,7 @@ pub async fn run_backup_loop(
         let now = SystemTime::now();
         let outcome = backup_tick(&council, &master_key, &store, &config, now).await;
         if let Err(e) = &outcome {
-            eprintln!("council: backup export failed: {e}");
+            crate::diag!("council: backup export failed: {e}");
         }
         let at = now
             .duration_since(SystemTime::UNIX_EPOCH)

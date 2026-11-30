@@ -393,7 +393,7 @@ impl OsSlot {
         {
             Ok(key) if !keys.contains(&key) => keys.push(key),
             Ok(_) => {}
-            Err(error) => eprintln!("bun: OS updates: {IMAGE_KEY}: {error}"),
+            Err(error) => crate::diag!("bun: OS updates: {IMAGE_KEY}: {error}"),
         }
         let running = image_version(&std::fs::read_to_string("/usr/lib/os-release").ok()?);
         Some(Self::new(
@@ -460,7 +460,7 @@ impl OsSlot {
         }
         *trial = false;
         if let Err(error) = save_off_runtime(&self.paths.state_file, &OsUpdateState::Idle).await {
-            eprintln!("bun: os update: saving its state: {error}");
+            crate::diag!("bun: os update: saving its state: {error}");
         }
         false
     }
@@ -528,10 +528,10 @@ impl OsSlot {
         let rebooting = matches!(next, OsUpdateState::Rebooting { .. });
         *self.state.lock().await = next.clone();
         if let Err(error) = save_off_runtime(&self.paths.state_file, &next).await {
-            eprintln!("bun: os update: saving its state: {error}");
+            crate::diag!("bun: os update: saving its state: {error}");
         }
         if rebooting {
-            eprintln!("bun: os update: {target} staged; rebooting into it");
+            crate::diag!("bun: os update: {target} staged; rebooting into it");
             if let Err(error) = run(&self.paths.reboot, &[], self.paths.timeouts.reboot).await {
                 let failed = OsUpdateState::Failed {
                     target,
@@ -576,7 +576,7 @@ impl OsSlot {
             .await
             .map_err(|e| e.to_string())??;
         for file in &files {
-            eprintln!("bun: os update: fetching {file}");
+            crate::diag!("bun: os update: fetching {file}");
             let digest =
                 download(&client, &url(file)?, &incoming.join(file), timeouts.idle).await?;
             check_asset(&entries, &sums_name, file, &digest).map_err(|e| e.to_string())?;
@@ -592,7 +592,7 @@ impl OsSlot {
         tokio::task::spawn_blocking(move || promote_incoming(&staging, &incoming, &files))
             .await
             .map_err(|e| e.to_string())??;
-        eprintln!("bun: os update: {version} checked; running systemd-sysupdate");
+        crate::diag!("bun: os update: {version} checked; running systemd-sysupdate");
         run(
             &self.paths.sysupdate,
             &[version.as_str()],

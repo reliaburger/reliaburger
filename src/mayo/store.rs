@@ -198,7 +198,7 @@ pub(crate) fn write_batch_parquet(
             Err(error) if directory_sync_unsupported(&error) => {}
             Err(error) => {
                 if let Err(removal) = std::fs::remove_file(path) {
-                    eprintln!(
+                    crate::diag!(
                         "mayo: cannot remove unconfirmed {}: {removal}",
                         path.display()
                     );
@@ -248,7 +248,7 @@ fn remove_interrupted_flushes(data_dir: &Path) {
             continue;
         }
         if let Err(error) = std::fs::remove_file(entry.path()) {
-            eprintln!(
+            crate::diag!(
                 "mayo: cannot remove interrupted flush {}: {error}",
                 entry.path().display()
             );

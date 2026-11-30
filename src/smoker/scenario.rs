@@ -215,15 +215,15 @@ fn format_duration(d: Duration) -> String {
 
 /// Print a dry-run summary of a scenario.
 pub fn print_dry_run(scenario: &ScriptedScenario, timeline: &[TimelineEntry]) {
-    println!("Scenario: {}", scenario.name);
-    println!("Steps ({}):", timeline.len());
+    crate::diag_stdout!("Scenario: {}", scenario.name);
+    crate::diag_stdout!("Steps ({}):", timeline.len());
     for entry in timeline {
         let duration = entry
             .step
             .duration
             .as_deref()
             .unwrap_or("until scenario ends");
-        println!(
+        crate::diag_stdout!(
             "  T+{:>6}: {} {} {} ({}) -- {}",
             format_duration(entry.activation),
             entry.step.fault,

@@ -21,6 +21,7 @@ pub mod cluster;
 pub mod compatibility;
 pub mod config;
 pub mod council;
+pub mod diag;
 pub(crate) mod durable;
 pub mod error_chain;
 pub mod file_lock;

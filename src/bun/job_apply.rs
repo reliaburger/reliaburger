@@ -403,7 +403,7 @@ pub(crate) async fn settle(state: &ApiState) {
             )
             .await;
             if let Ok(Ok(CouncilResponse::Refused { reason })) = result {
-                eprintln!("bun: deployment {id}: publication refused: {reason}");
+                crate::diag!("bun: deployment {id}: publication refused: {reason}");
             }
         } else {
             // Admission, cancellation and local app mutation share this gate. It is

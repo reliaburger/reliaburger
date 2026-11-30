@@ -238,12 +238,12 @@ pub fn delete_approved(
     let mut deleted = Vec::new();
     for digest in approved {
         if referenced.contains(digest.as_str()) {
-            eprintln!("gc: keeping blob {digest}: re-referenced since GC approval");
+            crate::diag!("gc: keeping blob {digest}: re-referenced since GC approval");
             continue;
         }
         match store.delete_blob(digest) {
             Ok(()) => deleted.push(digest.clone()),
-            Err(e) => eprintln!("gc: failed to delete blob {digest}: {e}"),
+            Err(e) => crate::diag!("gc: failed to delete blob {digest}: {e}"),
         }
     }
     deleted

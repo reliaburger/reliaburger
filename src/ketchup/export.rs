@@ -368,7 +368,7 @@ pub async fn export_logs(
         )))),
         (Err(error), saved) => {
             if let Err(save_error) = saved {
-                eprintln!(
+                crate::diag!(
                     "ketchup: log export failed and its checkpoint could not be saved: \
                      {save_error}; the next export uploads these files again"
                 );

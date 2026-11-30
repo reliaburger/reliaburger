@@ -456,7 +456,7 @@ impl AuditLog {
             Ok(()) => AuditReceipt(Some(receiver)),
             Err(error) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
-                eprintln!("bun: audit record dropped: {error}");
+                crate::diag!("bun: audit record dropped: {error}");
                 AuditReceipt::none()
             }
         }
@@ -492,7 +492,7 @@ fn run_writer(
             Ok(()) => true,
             Err(error) => {
                 failures.fetch_add(1, Ordering::Relaxed);
-                eprintln!("bun: audit record not written: {error}");
+                crate::diag!("bun: audit record not written: {error}");
                 false
             }
         };
@@ -633,7 +633,7 @@ impl SegmentWriter {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    eprintln!(
+                    crate::diag!(
                         "bun: could not drop old audit segment {}: {error}",
                         path.display()
                     );

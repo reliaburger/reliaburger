@@ -93,13 +93,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     continue;
                 }
                 if let Err(e) = crate::sesame::identity::cleanup_identity_dir(&entry.path()) {
-                    eprintln!("bun: warning: failed to sweep stale identity dir {name}: {e}");
+                    crate::diag!("bun: warning: failed to sweep stale identity dir {name}: {e}");
                 }
             }
         })
         .await;
         if let Err(error) = swept {
-            eprintln!("bun: warning: identity sweep worker failed: {error}");
+            crate::diag!("bun: warning: identity sweep worker failed: {error}");
         }
     }
 
@@ -136,15 +136,17 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 crate::sesame::identity::RotationState::Valid => continue,
                 crate::sesame::identity::RotationState::NeedsRotation => {}
                 crate::sesame::identity::RotationState::Expired => {
-                    eprintln!(
+                    crate::diag!(
                         "warning: identity expired for {} ({}); renewing",
-                        inst.id.0, inst.app_name
+                        inst.id.0,
+                        inst.app_name
                     );
                 }
                 crate::sesame::identity::RotationState::GracePeriod => {
-                    eprintln!(
+                    crate::diag!(
                         "warning: identity in grace period for {} ({}); renewing",
-                        inst.id.0, inst.app_name
+                        inst.id.0,
+                        inst.app_name
                     );
                 }
             }

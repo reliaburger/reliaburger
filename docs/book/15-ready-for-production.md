@@ -9956,6 +9956,154 @@ through `DropOffRuntime`, every turn ended at its deadline. We kept only
 the passing version: the failing one pins which worker tokio picks, and
 that's tokio's to change.
 
+#### The line that stopped the clock
+
+The next blocking call on a worker came from the one place every
+subsystem shares: its diagnostics (#2592). Profiling #1412's hollow
+fleet on a busy Mac Studio, with Bun's stderr redirected to a file on a
+loaded disk, `sample` found 900 to 1,800 samples in `Stderr::write_all`
+on tokio workers. Each `eprintln!` waited tens of milliseconds in
+`write(2)`, every apply phase grew by 10 to 100 ms, and the whole process
+stalled for up to 5 s at a time. It looked like lock contention. It was
+the logs.
+
+There's nothing wrong with `eprintln!` itself. It formats the line and
+writes it to file descriptor 2 on the thread that called it, and Rust's
+stderr is unbuffered, so a line with three arguments is several writes.
+Usually each one costs a microsecond. But stderr is whatever the
+supervisor connected: a pipe to the journal, a file, a terminal. When it
+can't keep up, the write waits, and so does the worker, the tasks queued
+behind it and, if it was the one driving tokio's timers, every deadline
+in the process. That's the close from the last section with a write in
+its place.
+
+The loop harness reproduced it the same way. A sibling task wakes on a
+timer while a consumer step's journal write is stalled and prints two
+lines to a stream whose every write takes 1.5 s. Printed on the worker,
+the worst turn took 9.2 s in five runs out of five: two lines, a few
+pieces each, 1.5 s a piece. And with a pipe nobody reads, it never ends.
+`src/diag.rs` keeps that one as a test, because it's deterministic: a
+runtime with one worker, a pipe as stderr that the test holds but never
+reads, and a task printing 2 MB of lines. Once the pipe's buffer fills,
+`write` waits for good, so the only thread that could fire the timer is
+stuck, and a 100 ms sleep never ends.
+
+The project's rule is that diagnostics are lines on stderr, with no
+logging crate, and we kept it. `tracing` or `log` would bring levels,
+targets and subscribers we don't need, and a non-blocking appender is
+something we'd still have to configure. What we needed was smaller: the
+same lines, written by a thread that isn't a worker. So Bun's code now
+prints with `crate::diag!`, which takes exactly what `eprintln!` takes:
+
+```rust
+#[macro_export]
+macro_rules! diag {
+    () => {
+        $crate::diag::emit($crate::diag::Stream::Stderr, format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::diag::emit($crate::diag::Stream::Stderr, format_args!($($arg)*))
+    };
+}
+```
+
+We met `macro_rules!` in chapter 9. `$($arg:tt)*` matches any sequence
+of tokens, and the body passes them on unchanged, so
+`diag!("bun: {error}")` captures `error` just as `eprintln!` would.
+`#[macro_export]` puts the macro at the crate's root whatever module
+defines it, which is why it's `crate::diag!` inside the library and
+`reliaburger::diag!` in `bun.rs`. `$crate` is how a macro names its own
+crate wherever it's expanded. `format_args!` is the compiler's own
+formatting macro: it doesn't build a `String`, it builds a
+`fmt::Arguments`, a value that knows how to write itself, which `emit`
+turns into a `String` only when it needs one. `diag_stdout!` does the
+same for the handful of lines Bun prints on stdout.
+
+`emit` formats the line where it's printed, which is only memory, and
+hands it to one writer thread over a bounded channel:
+
+```rust
+pub fn emit(&self, stream: Stream, args: fmt::Arguments<'_>) -> bool {
+    let mut text = fmt::format(args);
+    text.push('\n');
+    let dropped_before = self.dropped.swap(0, Ordering::Relaxed);
+    let line = Message::Line { stream, text, dropped_before };
+    match self.sender.try_send(line) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+            self.dropped.fetch_add(dropped_before + 1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+```
+
+The channel is the standard library's `std::sync::mpsc::sync_channel`,
+not tokio's: the callers are tokio tasks and plain threads alike, and
+the receiver is a plain thread. `sync_channel(8192)` makes a queue that
+holds 8,192 messages. Its `send` would wait when the queue is full, which
+is the very thing we're avoiding, so `emit` uses `try_send`, which hands
+the message back at once instead. A full queue means the writer is stuck
+behind a slow stream, and then the line is dropped and counted. A
+missing diagnostic is better than a node stalled by its own logs. In Go
+you'd write the same with a buffered channel and a `select` with a
+`default` case.
+
+The count travels with the next line that does get in. `dropped` is an
+`AtomicU64`, and `swap(0, ..)` reads it and zeroes it in one step, so the
+writer can print `bun: 7 diagnostic line(s) dropped here: the output
+stream was too slow` exactly where the gap is, not wherever it happens to
+notice. If that line doesn't get in either, the count goes back.
+`Ordering::Relaxed` is enough: the number only has to add up, and nothing
+else is published through it.
+
+Then there's what a thread of its own costs. A line still in the queue
+when the process ends is lost, so Bun waits for the writer, at most 2 s,
+before `main` returns, before it `execv`s into an upgrade and in
+`diag::exit`, which replaces the two `std::process::exit` calls on the
+upgrade-revert path. A panic flushes too, from a hook that runs before
+the default one:
+
+```rust
+let report = std::panic::take_hook();
+std::panic::set_hook(Box::new(move |info| {
+    if std::thread::current().name() != Some(WRITER_THREAD) {
+        flush(FLUSH_PATIENCE);
+    }
+    report(info);
+}));
+```
+
+`take_hook` hands back the current hook, the one that prints `thread
+'..' panicked at ..`, and the new one calls it after flushing, so the
+panic still reaches stderr directly, after the lines that led to it. The
+writer thread itself skips the flush: it would only be waiting for
+itself.
+
+None of this happens until Bun asks for it. `diag::start()` makes the
+writer, and `bun` calls it just before it builds its runtime. Before
+that, and in any process that never calls it, `diag!` is plain
+`eprintln!`. That matters more than it looks. `relish` shares library
+code with Bun, and its output stays exactly as it was. The tests' output
+is still captured by the test harness, which only sees `eprintln!`. And
+Bun's helper commands, which run before any runtime, behave as before.
+The writer also remembers which process made it. A child forked without
+an `exec` gets a copy of the queue but not of the thread, so it writes
+directly too.
+
+The change itself was mechanical: all 531 prints in Bun's code, found by
+the blocking rule's parser rather than `grep`, so test code stayed as it
+was. The rule learnt to flag the four print macros in async code
+everywhere but `relish`, and in any synchronous function async code
+calls, through the same fixed point as the file calls. The baseline
+didn't grow: there was nothing left to flag.
+
+With the writer in, the harness's stalled stream costs the loop nothing:
+`diagnostics_to_a_stalled_stream_do_not_hold_a_consumer_turn_past_its_deadline`
+ends every turn at its deadline, and with the unread pipe the 100 ms
+sleep takes 100 ms. The hollow fleet calls `diag::start()` too, so its
+numbers measure the cluster, not the disk its logs go to.
+
 #### The lock that went to the back of the queue
 
 The 24-hour memory run of the published 0.2.6 (#1417) logged a different

@@ -328,7 +328,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             if !launch.launched(&record.oci_spec) {
                 // The launch is what the runtime runs: fence and retire it
                 // below like a launch with no record at all.
-                eprintln!(
+                crate::diag!(
                     "bun: {}: adoption record conflicts with its runtime launch; retiring the launch",
                     record.instance_id
                 );
@@ -354,7 +354,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .map(|record| record.instance_id.clone())
             .collect();
         for id in &lost_launches {
-            eprintln!(
+            crate::diag!(
                 "bun: {id}: adoption record from an earlier boot has no runtime launch; retiring it"
             );
             self.retire_instance_artifacts_fully(id).await?;
@@ -431,7 +431,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // The runtime refused it and has cleaned up what it owned.
                 Ok(Ok(false)) => {}
                 Ok(Err(error)) => {
-                    eprintln!("bun: {id}: sidecar adoption failed, starting it again: {error}");
+                    crate::diag!("bun: {id}: sidecar adoption failed, starting it again: {error}");
                     sidecars::kill_unless_forgotten(
                         self.supervisor.grill(),
                         &id,
@@ -440,7 +440,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     .await?;
                 }
                 Err(_) => {
-                    eprintln!("bun: {id}: sidecar adoption timed out, starting it again");
+                    crate::diag!("bun: {id}: sidecar adoption timed out, starting it again");
                     sidecars::kill_unless_forgotten(
                         self.supervisor.grill(),
                         &id,
@@ -515,7 +515,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .map_err(|error| BunError::AdoptionState(error.to_string()))?;
         if let Err(error) = swept {
             // Only an optimisation is lost: a stale record is never adopted.
-            eprintln!("bun: stale sidecar adoption records kept: {error}");
+            crate::diag!("bun: stale sidecar adoption records kept: {error}");
         }
         Ok(())
     }
@@ -538,7 +538,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// it gets the adoption's budget on top of its own. Nothing the
     /// adoption started is left behind.
     async fn fence_unanswered_adoption(&self, id: &InstanceId) -> Result<(), BunError> {
-        eprintln!(
+        crate::diag!(
             "bun: {id}: runtime adoption didn't answer in {} s; stopping it to start it again",
             ADOPTION_TIMEOUT.as_secs()
         );
@@ -744,7 +744,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             let identity = match crate::sesame::identity::load_identity(&identity_dir) {
                 Ok(identity) => identity,
                 Err(e) => {
-                    eprintln!("bun: warning: could not restore identity for {runtime_id}: {e}");
+                    crate::diag!("bun: warning: could not restore identity for {runtime_id}: {e}");
                     None
                 }
             };
@@ -828,10 +828,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.finish_sidecar_adoption(sidecar_directory, &kept_sidecars, &sidecar_adoption)
             .await?;
         if adopted_count > 0 {
-            println!("bun: adopted {adopted_count} running instance(s) from a previous process");
+            crate::diag_stdout!(
+                "bun: adopted {adopted_count} running instance(s) from a previous process"
+            );
         }
         if !sidecar_adoption.adopted.is_empty() {
-            println!(
+            crate::diag_stdout!(
                 "bun: adopted {} running sidecar(s) with them",
                 sidecar_adoption.adopted.len()
             );
@@ -873,11 +875,11 @@ async fn load_sidecar_records(directory: PathBuf) -> Vec<crate::grill::records::
     match loaded {
         Ok(Ok(records)) => records,
         Ok(Err(error)) => {
-            eprintln!("bun: sidecar adoption records unreadable, so sidecars restart: {error}");
+            crate::diag!("bun: sidecar adoption records unreadable, so sidecars restart: {error}");
             Vec::new()
         }
         Err(error) => {
-            eprintln!("bun: sidecar adoption records unread, so sidecars restart: {error}");
+            crate::diag!("bun: sidecar adoption records unread, so sidecars restart: {error}");
             Vec::new()
         }
     }

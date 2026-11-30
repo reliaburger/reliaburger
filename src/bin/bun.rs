@@ -576,12 +576,12 @@ async fn refresh_leader_security_view(
         Ok(view) => {
             council.adopt_leader_security_view(view).await;
             if last_error.take().is_some() {
-                println!("bun: fetched the leader's security view");
+                reliaburger::diag_stdout!("bun: fetched the leader's security view");
             }
         }
         Err(error) => {
             if last_error.as_ref() != Some(&error) {
-                eprintln!(
+                reliaburger::diag!(
                     "bun: no Raft seat, and the leader's security view is unavailable \
                      (keeping the last one): {error}"
                 );
@@ -647,7 +647,9 @@ async fn await_api_credentials(
     if !store.read().await.is_empty() || refuse_open_non_loopback_bind(listen).is_ok() {
         return Ok(());
     }
-    println!("bun: waiting for replicated API credentials before opening {listen}");
+    reliaburger::diag_stdout!(
+        "bun: waiting for replicated API credentials before opening {listen}"
+    );
     tokio::time::timeout(deadline, async {
         loop {
             if !store.read().await.is_empty() {
@@ -708,7 +710,7 @@ async fn refresh_crl_and_trust(
     match identity.adopt_council_trust(&state).await {
         Ok(true) => {
             let trust = identity.snapshot();
-            println!(
+            reliaburger::diag_stdout!(
                 "bun: installed the council's trust set: {} Node CA(s), {} root(s)",
                 trust.trust.node_cas.len(),
                 trust.trust.roots.len()
@@ -719,7 +721,7 @@ async fn refresh_crl_and_trust(
         Err(error) => {
             let error = error.to_string();
             if last_error.as_ref() != Some(&error) {
-                eprintln!("bun: WARNING: keeping the current trust set: {error}");
+                reliaburger::diag!("bun: WARNING: keeping the current trust set: {error}");
                 *last_error = Some(error);
             }
         }
@@ -749,7 +751,7 @@ async fn build_ingress_cert_resolver(
     let (keypair, params) = match reliaburger::sesame::ca::ca_signing_material(ingress_ca, ikm) {
         Ok(material) => material,
         Err(e) => {
-            eprintln!(
+            reliaburger::diag!(
                 "bun: WARNING: could not load the Ingress CA ({e}); \
                  `tls = \"cluster\"` routes will use a self-signed cert"
             );
@@ -769,7 +771,7 @@ async fn build_ingress_cert_resolver(
     ) {
         Ok(resolver) => Some(std::sync::Arc::new(resolver)),
         Err(e) => {
-            eprintln!("bun: WARNING: could not build the ingress cert resolver ({e})");
+            reliaburger::diag!("bun: WARNING: could not build the ingress cert resolver ({e})");
             None
         }
     }
@@ -807,7 +809,7 @@ async fn reload_ingress_resolver_on_ca_change(
             build_ingress_cert_resolver(&council, routing_table.clone(), lifetime).await
         {
             resolver.replace(inner);
-            println!(
+            reliaburger::diag_stdout!(
                 "bun: ingress now signs `tls = \"cluster\"` leaves with the rotated Ingress CA"
             );
         }
@@ -827,12 +829,12 @@ async fn run_testapp(
     let app = reliaburger::bun::testapp::TestApp::start_on_port(parsed, port)
         .await
         .with_context(|| format!("failed to bind testapp on port {port}"))?;
-    println!(
+    reliaburger::diag_stdout!(
         "testapp: listening on 0.0.0.0:{} (mode: {mode})",
         app.port()
     );
     tokio::signal::ctrl_c().await.ok();
-    println!("testapp: shutting down");
+    reliaburger::diag_stdout!("testapp: shutting down");
     app.shutdown();
     Ok(())
 }
@@ -856,7 +858,7 @@ fn main() -> anyhow::Result<()> {
         let version = std::env::current_exe()
             .map(|exe| reliaburger::upgrade::resolve_running_version(&exe))
             .unwrap_or_else(|_| reliaburger::upgrade::version::compiled_version());
-        println!(
+        reliaburger::diag_stdout!(
             "{}",
             serde_json::to_string(&reliaburger::upgrade::CompatibilityAnswer::this_binary(
                 version
@@ -931,11 +933,20 @@ fn main() -> anyhow::Result<()> {
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     limit_malloc_arenas();
+    // From here on, diagnostics go through a writer thread, so a slow
+    // stderr can't hold a runtime worker (#2592).
+    if let Err(error) = reliaburger::diag::start() {
+        eprintln!("bun: warning: diagnostics write directly to stderr: {error}");
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| anyhow::anyhow!("failed to construct Tokio runtime: {error}"))?;
-    runtime.block_on(run_agent(cli))
+    let result = runtime.block_on(run_agent(cli));
+    // The tasks the runtime stops on its way down may still print.
+    drop(runtime);
+    reliaburger::diag::flush(reliaburger::diag::FLUSH_PATIENCE);
+    result
 }
 
 /// Start the agent loop's stall watchdog, unless `threshold_ms` is 0. A
@@ -952,7 +963,7 @@ fn start_loop_watchdog(
     match LoopWatchdog::spawn_to_stderr(loop_meter.heartbeat(), settings) {
         Ok(watchdog) => Some(watchdog),
         Err(error) => {
-            eprintln!("bun: agent loop stall watchdog not started: {error}");
+            reliaburger::diag!("bun: agent loop stall watchdog not started: {error}");
             None
         }
     }
@@ -993,7 +1004,7 @@ fn resolve_join_seeds(join: &[String]) -> anyhow::Result<Vec<std::net::SocketAdd
         match entry.to_socket_addrs() {
             Ok(addrs) => seeds.extend(addrs),
             Err(error) => {
-                eprintln!("warning: cluster.join seed {entry:?} did not resolve: {error}");
+                reliaburger::diag!("warning: cluster.join seed {entry:?} did not resolve: {error}");
             }
         }
     }
@@ -1022,7 +1033,7 @@ async fn prepare_storage_directory(
                     fallback.display()
                 )
             })?;
-            eprintln!(
+            reliaburger::diag!(
                 "bun: using fallback {label} store at {} (cannot create {}: {primary_error})",
                 fallback.display(),
                 configured.display()
@@ -1057,12 +1068,12 @@ fn count_upgrade_boot(original_argv: &[String]) -> reliaburger::upgrade::manager
         Ok(EarlyBoot::ExecPrevious { symlink }) => {
             // Only returns on error; on success the process is replaced.
             let error = manager::exec_symlink(&symlink, original_argv);
-            eprintln!("bun: warning: cannot exec the previous version: {error}");
+            reliaburger::diag!("bun: warning: cannot exec the previous version: {error}");
             EarlyBoot::Uncounted
         }
         Ok(early) => early,
         Err(error) => {
-            eprintln!("bun: warning: cannot count this boot of an upgrade: {error}");
+            reliaburger::diag!("bun: warning: cannot count this boot of an upgrade: {error}");
             EarlyBoot::Uncounted
         }
     }
@@ -1116,7 +1127,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     let exe_path = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("failed to resolve current executable path: {e}"))?;
     let running_version = reliaburger::upgrade::resolve_running_version(&exe_path);
-    println!(
+    reliaburger::diag_stdout!(
         "bun: reliaburger node agent {}",
         reliaburger::upgrade::version::describe(
             &running_version,
@@ -1133,8 +1144,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // exit before it reads its config, as a release that rejects it would.
     // Release builds never contain this branch.
     if cfg!(debug_assertions) && debug_sidecar_exists(&exe_path, ".fail-early") {
-        eprintln!("bun: fail-early sidecar present; exiting (test hook)");
-        std::process::exit(101);
+        reliaburger::diag!("bun: fail-early sidecar present; exiting (test hook)");
+        reliaburger::diag::exit(101);
     }
 
     // A rootless runc cluster is a contradiction between the command line
@@ -1286,7 +1297,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     ) {
         Ok(manager) => Some(manager),
         Err(e) => {
-            eprintln!("bun: warning: self-upgrade unavailable: {e}");
+            reliaburger::diag!("bun: warning: self-upgrade unavailable: {e}");
             None
         }
     };
@@ -1300,7 +1311,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 let error = manager.exec_current_symlink();
                 anyhow::bail!("failed to exec previous version during revert: {error}");
             }
-            Err(e) => eprintln!("bun: warning: upgrade startup recovery failed: {e}"),
+            Err(e) => reliaburger::diag!("bun: warning: upgrade startup recovery failed: {e}"),
         }
         // Hash our own binary now, off the request path. `/v1/version`
         // reports the digest, and a joiner's compatibility check gives up
@@ -1315,8 +1326,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // the crash-loop revert machinery gets exercised for real. Release
     // builds never contain this branch.
     if cfg!(debug_assertions) && debug_sidecar_exists(&exe_path, ".fail-boot") {
-        eprintln!("bun: fail-boot sidecar present; exiting (test hook)");
-        std::process::exit(101);
+        reliaburger::diag!("bun: fail-boot sidecar present; exiting (test hook)");
+        reliaburger::diag::exit(101);
     }
 
     // Select runtime
@@ -1522,18 +1533,20 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         }
         api_identity = params.identity.clone();
         if params.identity.is_some() {
-            println!("bun: mTLS enabled on the Raft RPC, reporting and API transports");
+            reliaburger::diag_stdout!(
+                "bun: mTLS enabled on the Raft RPC, reporting and API transports"
+            );
         } else if config.security.require_mtls {
             unreachable!("enforce_mtls_mode rejects require_mtls without an identity");
         } else {
-            eprintln!(
+            reliaburger::diag!(
                 "bun: WARNING — DEVELOPMENT-ONLY plaintext cluster transports are enabled because \
                  [security] require_mtls is false. Do not use this configuration on a shared or \
                  production network."
             );
         }
 
-        println!(
+        reliaburger::diag_stdout!(
             "bun: cluster mode — gossip on {}, {} seed(s)",
             params.gossip_addr,
             params.seeds.len()
@@ -1560,7 +1573,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 )
                 .await;
                 if let Some(reason) = stopped {
-                    eprintln!(
+                    reliaburger::diag!(
                         "bun: council Raft core stopped: {reason}; shutting down so the service manager restarts bun"
                     );
                     let _ = failure.set(reason);
@@ -1608,7 +1621,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         reliaburger::bun::audit::AuditLimits::from_total(config.storage.audit_max_bytes),
     ) {
         Ok(log) => events.set_audit_log(log),
-        Err(error) => eprintln!(
+        Err(error) => reliaburger::diag!(
             "bun: audit log at {} unavailable, audit records stay in memory only: {error}",
             audit_directory.display()
         ),
@@ -1681,7 +1694,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Naming an escape-hatch capability is allowed, but loudly.
     let runtime_allowlist = config.runtime.knob_allowlist();
     for capability in runtime_allowlist.escape_capabilities() {
-        eprintln!(
+        reliaburger::diag!(
             "bun: warning: [runtime] allowed_capabilities lists {capability}, which gives a \
              container near-root power over its own namespaces; apps whose tokens carry \
              host-exec may ask for it"
@@ -1723,7 +1736,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         0
     };
     if config.resources.gpu_enabled {
-        println!("bun: GPU support enabled, {gpu_count} device(s) detected");
+        reliaburger::diag_stdout!("bun: GPU support enabled, {gpu_count} device(s) detected");
     }
     #[cfg(target_os = "linux")]
     let rootless = reliaburger::grill::rootless::is_rootless();
@@ -1761,13 +1774,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     .await
     .context("snapshot restore recovery task")?;
     for error in unsettled.iter().chain(&interrupted.errors) {
-        eprintln!("bun: {error}");
+        reliaburger::diag!("bun: {error}");
     }
     for path in &interrupted.removed {
-        eprintln!("bun: deleted interrupted snapshot {}", path.display());
+        reliaburger::diag!("bun: deleted interrupted snapshot {}", path.display());
     }
     for path in &interrupted.unexplained {
-        eprintln!(
+        reliaburger::diag!(
             "bun: {} is a snapshot subvolume with no metadata and no intent; it is never \
              listed, uploaded or pruned",
             path.display()
@@ -1834,7 +1847,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             };
             match loaded {
                 Ok(ebpf) => {
-                    eprintln!(
+                    reliaburger::diag!(
                         "bun: eBPF data path loaded (attached={})",
                         ebpf.is_attached()
                     );
@@ -1856,13 +1869,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         anyhow::anyhow!(error).context("cannot recover durable kernel policy")
                     );
                 }
-                Err(error) => eprintln!(
+                Err(error) => reliaburger::diag!(
                     "bun: failed to load eBPF data path: {error}; continuing without enforcement"
                 ),
             }
         }
         #[cfg(not(all(feature = "ebpf", target_os = "linux")))]
-        eprintln!(
+        reliaburger::diag!(
             "bun: [ebpf] enabled but this binary lacks Linux eBPF support; \
              network faults and egress allowlists are NOT enforced"
         );
@@ -1889,7 +1902,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // loudly rather than let the operator discover it only when a build or a
     // heal quietly fails (B3).
     if cli.cluster && service_token.is_none() {
-        eprintln!(
+        reliaburger::diag!(
             "bun: WARNING: clustered node started without [security] master_key_path. \
              Registry writes (rbrg build), cross-node image replication and self-upgrade \
              binary fetches authenticate with the internal service token derived from that \
@@ -2065,7 +2078,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 reliaburger::os::slot::install(slot);
             }
         }
-        Err(error) => eprintln!("bun: OS updates disabled: {error}"),
+        Err(error) => reliaburger::diag!("bun: OS updates disabled: {error}"),
     }
     if let (Some(council), Some(membership_rx)) =
         (api_council.clone(), upgrade_membership_rx.clone())
@@ -2134,7 +2147,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 ) {
                     Ok(client) => Some(Arc::new(client)),
                     Err(error) => {
-                        eprintln!("bun: WARNING: cannot fetch the leader's security view: {error}");
+                        reliaburger::diag!(
+                            "bun: WARNING: cannot fetch the leader's security view: {error}"
+                        );
                         None
                     }
                 }
@@ -2369,7 +2384,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     let task_runner = agent.delegated_task_runner(&data_base)?;
     let forgotten = task_runner.forget_retired_executors().await;
     if forgotten > 0 {
-        eprintln!("bun: forgot {forgotten} retired executor identities");
+        reliaburger::diag!("bun: forgot {forgotten} retired executor identities");
     }
     #[cfg(all(feature = "ebpf", target_os = "linux"))]
     let task_runner = if let Some(kernel) = agent.delegated_namespace_kernel() {
@@ -2394,7 +2409,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         let dns_faults_rx = agent.dns_faults_watch();
         let dns_shutdown = shutdown.clone();
         let dns_addr = bound_dns.local_addr()?;
-        println!("bun: dns responder ready on {dns_addr}");
+        reliaburger::diag_stdout!("bun: dns responder ready on {dns_addr}");
         let server = reliaburger::bun::readiness::spawn_owned(
             "dns",
             true,
@@ -2414,8 +2429,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             let outcome = server.await;
             if !dns_shutdown.is_cancelled() {
                 match outcome {
-                    Ok(()) => eprintln!("bun: dns responder stopped unexpectedly"),
-                    Err(error) => eprintln!("bun: dns responder task failed: {error}"),
+                    Ok(()) => reliaburger::diag!("bun: dns responder stopped unexpectedly"),
+                    Err(error) => reliaburger::diag!("bun: dns responder task failed: {error}"),
                 }
                 // Readiness cannot remain true after a critical resolver task
                 // exits. Stop the node so gossip/report staleness withdraws
@@ -2490,9 +2505,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to bind ingress listeners: {e}"))?;
         service_endpoints.ingress_http = Some(format!("http://{}", bound.http_addr));
         service_endpoints.ingress_https = Some(format!("https://{}", bound.https_addr));
-        println!(
+        reliaburger::diag_stdout!(
             "bun: ingress listening on http {} / https {}",
-            bound.http_addr, bound.https_addr
+            bound.http_addr,
+            bound.https_addr
         );
         reliaburger::bun::readiness::spawn_owned(
             "ingress",
@@ -2503,7 +2519,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 ready.ready();
 
                 if let Err(e) = bound.serve().await {
-                    eprintln!("bun: ingress proxy exited with error: {e}");
+                    reliaburger::diag!("bun: ingress proxy exited with error: {e}");
                 }
             },
         );
@@ -2556,7 +2572,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         }));
     }
 
-    println!("bun: observability enabled (metrics + logs + alerts)");
+    reliaburger::diag_stdout!("bun: observability enabled (metrics + logs + alerts)");
 
     // Spawn metrics collection task
     let collection_mayo = Arc::clone(&mayo_store);
@@ -2575,7 +2591,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     feeder_handles.push(tokio::spawn(async move {
         // Off the runtime: the first refresh reads every process on the host.
         let Ok(mut collector) = tokio::task::spawn_blocking(SystemCollector::new).await else {
-            eprintln!("bun: metrics collector failed to start");
+            reliaburger::diag!("bun: metrics collector failed to start");
             return;
         };
         let mut job_cgroups = reliaburger::mayo::job_metrics::CgroupCpu::default();
@@ -2589,7 +2605,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         Ok(collector) => collector,
                         // A panic in sysinfo took the collector with it.
                         Err(error) => {
-                            eprintln!("bun: metrics refresh failed: {error}");
+                            reliaburger::diag!("bun: metrics refresh failed: {error}");
                             match tokio::task::spawn_blocking(SystemCollector::new).await {
                                 Ok(collector) => collector,
                                 Err(_) => break,
@@ -2678,7 +2694,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         && let Err(e) =
                             reliaburger::mayo::store::flush_off_lock(&collection_mayo).await
                     {
-                        eprintln!("bun: metrics flush error: {e}");
+                        reliaburger::diag!("bun: metrics flush error: {e}");
                     }
                 }
             }
@@ -2784,7 +2800,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 match reliaburger::ketchup::log_store::flush_shared(&log_flush_store).await {
                     Ok(_) => false,
                     Err(e) => {
-                        eprintln!("bun: log flush error: {e}");
+                        reliaburger::diag!("bun: log flush error: {e}");
                         true
                     }
                 };
@@ -2805,7 +2821,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 tokio::select! {
                     _ = rollup_flush_shutdown.cancelled() => {
                         if let Err(e) = reliaburger::mayo::rollup_store::flush_off_lock(&rollup_store).await {
-                            eprintln!("bun: final rollup flush error: {e}");
+                            reliaburger::diag!("bun: final rollup flush error: {e}");
                         }
                         break;
                     }
@@ -2813,7 +2829,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         // The write runs outside the store lock, so the
                         // aggregator's ingest and queries go on (#2443).
                         if let Err(e) = reliaburger::mayo::rollup_store::flush_off_lock(&rollup_store).await {
-                            eprintln!("bun: rollup flush error: {e}");
+                            reliaburger::diag!("bun: rollup flush error: {e}");
                         }
                     }
                 }
@@ -2844,11 +2860,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         let before = now_secs.saturating_sub(u64::from(retention_days) * 86_400);
                         let store = retention_mayo.read().await;
                         match store.prune(before).await {
-                            Ok(n) if n > 0 => println!(
+                            Ok(n) if n > 0 => reliaburger::diag_stdout!(
                                 "bun: metrics retention pruned {n} file(s) older than {retention_days}d"
                             ),
                             Ok(_) => {}
-                            Err(e) => eprintln!("bun: metrics retention prune error: {e}"),
+                            Err(e) => reliaburger::diag!("bun: metrics retention prune error: {e}"),
                         }
                     }
                 }
@@ -2869,7 +2885,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             .name
             .clone()
             .unwrap_or_else(|| "local".to_string());
-        println!(
+        reliaburger::diag_stdout!(
             "bun: log export enabled → {export_dest} (every {}s)",
             config.logs.export_interval_secs
         );
@@ -2886,13 +2902,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         let data_dir = export_store.read().await.data_dir().to_path_buf();
                         match export_logs(&data_dir, &export_dest, &node_id, &mut checkpoint).await {
                             Ok(result) if result.files_exported > 0 => {
-                                println!("bun: exported {} log file(s) to {}", result.files_exported, export_dest);
+                                reliaburger::diag_stdout!("bun: exported {} log file(s) to {}", result.files_exported, export_dest);
                             }
                             // Disk-pressure relief (or a manual export) holds the
                             // checkpoint and is shipping these same files; the
                             // next tick picks up anything it missed.
                             Err(reliaburger::ketchup::types::KetchupError::ExportBusy) => {}
-                            Err(e) => eprintln!("bun: log export error: {e}"),
+                            Err(e) => reliaburger::diag!("bun: log export error: {e}"),
                             _ => {}
                         }
                     }
@@ -2972,13 +2988,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                             .as_secs();
                         dp_export_holds.record("logs", log_result.export_error.is_some(), now);
                         if let Some(error) = &log_result.export_error {
-                            eprintln!(
+                            reliaburger::diag!(
                                 "bun: log export failed during disk pressure: {error}; \
                                  no log files are pruned until an export works"
                             );
                         }
                         if log_result.files_pruned > 0 {
-                            println!(
+                            reliaburger::diag_stdout!(
                                 "bun: disk pressure — pruned {} log file(s), reclaimed {} bytes",
                                 log_result.files_pruned, log_result.bytes_reclaimed
                             );
@@ -3000,13 +3016,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                             now,
                         );
                         if let Some(error) = &metrics_result.export_error {
-                            eprintln!(
+                            reliaburger::diag!(
                                 "bun: metrics export failed during disk pressure: {error}; \
                                  no metrics files are pruned until an export works"
                             );
                         }
                         if metrics_result.files_pruned > 0 {
-                            println!(
+                            reliaburger::diag_stdout!(
                                 "bun: disk pressure — pruned {} metrics file(s), reclaimed {} bytes",
                                 metrics_result.files_pruned, metrics_result.bytes_reclaimed
                             );
@@ -3027,10 +3043,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                                 .await
                             {
                                 Ok(pruned) if pruned > 0 => {
-                                    println!("bun: pruned {pruned} expired rollup(s)");
+                                    reliaburger::diag_stdout!("bun: pruned {pruned} expired rollup(s)");
                                 }
                                 Ok(_) => {}
-                                Err(e) => eprintln!("bun: rollup prune error: {e}"),
+                                Err(e) => reliaburger::diag!("bun: rollup prune error: {e}"),
                             }
                         }
 
@@ -3043,7 +3059,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         let council_disk = match FilesystemUsage::measure(&dp_raft_dir).await {
                             Ok(usage) => Some(usage),
                             Err(error) => {
-                                eprintln!(
+                                reliaburger::diag!(
                                     "bun: could not measure disk usage under {}: {error}",
                                     dp_raft_dir.display()
                                 );
@@ -3055,14 +3071,14 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         let should_resign = verdict == ResignationVerdict::Resign;
                         if *dp_pressured_tx.borrow() != should_resign {
                             if let (true, Some(usage)) = (should_resign, council_disk) {
-                                println!(
+                                reliaburger::diag_stdout!(
                                     "bun: sustained disk pressure on {} ({}% used, {} bytes free) — advertising council resignation",
                                     dp_raft_dir.display(),
                                     usage.used_percent(),
                                     usage.available_bytes
                                 );
                             } else {
-                                println!("bun: disk pressure cleared — withdrawing council resignation");
+                                reliaburger::diag_stdout!("bun: disk pressure cleared — withdrawing council resignation");
                             }
                             let _ = dp_pressured_tx.send(should_resign);
                         }
@@ -3086,7 +3102,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     let listener = api_socket
         .listen(1024)
         .with_context(|| format!("failed to listen for Bun API on {}", cli.listen))?;
-    println!("bun: API server listening on {}", listener.local_addr()?);
+    reliaburger::diag_stdout!("bun: API server listening on {}", listener.local_addr()?);
 
     // L10: the catalog used to be `default()` on every boot — image
     // metadata evaporated on restart. Load the persisted copy; a
@@ -3099,7 +3115,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     let loaded_catalog = ManifestCatalog::load_from(&catalog_path)
         .map_err(|e| anyhow::anyhow!("failed to load pickle catalog: {e}"))?;
     if !loaded_catalog.manifests.is_empty() {
-        println!(
+        reliaburger::diag_stdout!(
             "bun: pickle catalog loaded ({} manifests)",
             loaded_catalog.manifests.len()
         );
@@ -3116,7 +3132,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         // BLOCKING-OK: startup, before the evaluation loop runs; one small file
         let restored = evaluator.restore_firing(&alerts_state_path);
         if restored > 0 {
-            println!("bun: {restored} firing alert(s) restored");
+            reliaburger::diag_stdout!("bun: {restored} firing alert(s) restored");
         }
         Some(Arc::new(RwLock::new(evaluator)))
     } else {
@@ -3182,7 +3198,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             image_binder.clone(),
         );
         gitops_local_check = Some(sync.local_check);
-        println!(
+        reliaburger::diag_stdout!(
             "bun: gitops sync loop started (it syncs only if the cluster has a [gitops] configuration)"
         );
         Some(webhook_tx)
@@ -3427,7 +3443,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         .as_ref()
         .is_some_and(|forwarder| forwarder.requires_mtls());
     if registry_needs_mtls {
-        eprintln!(
+        reliaburger::diag!(
             "bun: WARNING — {}",
             reliaburger::pickle::types::PickleError::RegistryNeedsMtls
         );
@@ -3682,7 +3698,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         );
 
         if !config.alerts.destinations.is_empty() {
-            println!(
+            reliaburger::diag_stdout!(
                 "bun: alert webhooks enabled ({} destination(s), every {}s)",
                 config.alerts.destinations.len(),
                 eval_interval,
@@ -3713,7 +3729,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                             let path = eval_state_path.clone();
                             let saved = tokio::task::spawn_blocking(move || firing.save(&path)).await;
                             if let Ok(Err(error)) = saved {
-                                eprintln!("bun: saving firing alerts to {}: {error}", eval_state_path.display());
+                                reliaburger::diag!("bun: saving firing alerts to {}: {error}", eval_state_path.display());
                             }
                         }
 
@@ -3859,12 +3875,14 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     } else {
         "unauthenticated (loopback only)"
     };
-    println!("bun: Pickle registry listening on {registry_addr} ({transport}, {auth})");
+    reliaburger::diag_stdout!(
+        "bun: Pickle registry listening on {registry_addr} ({transport}, {auth})"
+    );
 
     if registry_cluster_advertise.is_some()
         && registry_addr.ip().to_string() != config.images.registry_bind
     {
-        println!(
+        reliaburger::diag_stdout!(
             "bun: Pickle registry derived peer-reachable bind {registry_addr} from cluster advertise address"
         );
     }
@@ -3939,7 +3957,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         for (id, error) in sweep_sessions.cleanup_expired(
                             &sweep_store, std::time::SystemTime::now(),
                         ).await {
-                            eprintln!("pickle: upload {id} cleanup will retry: {error}");
+                            reliaburger::diag!("pickle: upload {id} cleanup will retry: {error}");
                         }
                     }
                 }
@@ -4041,13 +4059,15 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     .await
                     .is_err()
                 {
-                    eprintln!("bun: GC skipped — agent unavailable to report active images");
+                    reliaburger::diag!(
+                        "bun: GC skipped — agent unavailable to report active images"
+                    );
                     continue;
                 }
                 let active = match rx.await {
                     Ok(active) => active,
                     Err(_) => {
-                        eprintln!("bun: GC skipped — active-image query dropped");
+                        reliaburger::diag!("bun: GC skipped — active-image query dropped");
                         continue;
                     }
                 };
@@ -4070,10 +4090,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     .await
                 {
                     Ok(expired) if !expired.is_empty() => {
-                        println!("bun: expired {} untagged image(s)", expired.len());
+                        reliaburger::diag_stdout!(
+                            "bun: expired {} untagged image(s)",
+                            expired.len()
+                        );
                     }
                     Ok(_) => {}
-                    Err(error) => eprintln!("bun: image expiry will retry: {error}"),
+                    Err(error) => reliaburger::diag!("bun: image expiry will retry: {error}"),
                 }
 
                 // Phase 1: nominate (fs walk off the runtime) against the
@@ -4116,12 +4139,14 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 let deleted = match gc_registry.collect_garbage(report).await {
                     Ok(deleted) => deleted,
                     Err(error) => {
-                        eprintln!("bun: GC retained blobs after failed transaction: {error}");
+                        reliaburger::diag!(
+                            "bun: GC retained blobs after failed transaction: {error}"
+                        );
                         continue;
                     }
                 };
                 if !deleted.is_empty() {
-                    println!("bun: gc removed {} blob(s)", deleted.len());
+                    reliaburger::diag_stdout!("bun: gc removed {} blob(s)", deleted.len());
                 }
             }
         });
@@ -4186,7 +4211,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 .await;
 
                 for error in &outcome.errors {
-                    eprintln!("bun: pickle heal: {error}");
+                    reliaburger::diag!("bun: pickle heal: {error}");
                 }
             }
         });
@@ -4203,7 +4228,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             let mut sigterm = match signal(SignalKind::terminate()) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("bun: failed to install SIGTERM handler: {e}");
+                    reliaburger::diag!("bun: failed to install SIGTERM handler: {e}");
                     tokio::signal::ctrl_c().await.ok();
                     signal_shutdown.cancel();
                     return;
@@ -4218,7 +4243,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         {
             tokio::signal::ctrl_c().await.ok();
         }
-        println!("\nbun: received shutdown signal");
+        reliaburger::diag_stdout!("\nbun: received shutdown signal");
         signal_shutdown.cancel();
     });
 
@@ -4244,12 +4269,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         handle.abort();
     }
     if let Err(e) = reliaburger::mayo::store::flush_off_lock(&mayo_store).await {
-        eprintln!("bun: final metrics flush error: {e}");
+        reliaburger::diag!("bun: final metrics flush error: {e}");
     }
     if let Err(e) = reliaburger::ketchup::log_store::flush_shared(&log_store).await {
-        eprintln!("bun: final log flush error: {e}");
+        reliaburger::diag!("bun: final log flush error: {e}");
     }
-    println!("bun: shutdown complete");
+    reliaburger::diag_stdout!("bun: shutdown complete");
     if let Some(reason) = raft_failure.get() {
         anyhow::bail!("council Raft core stopped: {reason}");
     }
@@ -4329,11 +4354,11 @@ async fn select_runtime(
                 #[cfg(target_os = "macos")]
                 AnyGrill::Apple(_) => "apple-container",
             };
-            println!("bun: auto-detected runtime: {kind}");
+            reliaburger::diag_stdout!("bun: auto-detected runtime: {kind}");
             Ok(runtime)
         }
         RuntimeChoice::Process => {
-            println!("bun: using process runtime");
+            reliaburger::diag_stdout!("bun: using process runtime");
             Ok(AnyGrill::Process(ProcessGrill::with_owner(
                 instances_dir.to_path_buf(),
                 std::env::current_exe()?,
@@ -4343,7 +4368,7 @@ async fn select_runtime(
         RuntimeChoice::Runc | RuntimeChoice::Mixed => {
             let is_rootless = reliaburger::grill::rootless::is_rootless();
             let mode = if is_rootless { "rootless" } else { "root" };
-            println!("bun: using {name} runtime ({mode})");
+            reliaburger::diag_stdout!("bun: using {name} runtime ({mode})");
             let grill = create_runc_runtime(instances_dir, image_directory, is_rootless, mirrors)?
                 .with_stop_confirmation_timeout(stop_confirmation);
             if name == RuntimeChoice::Mixed {
@@ -4468,7 +4493,7 @@ async fn route_previous_runtime_launches(runtime: &AnyGrill) -> anyhow::Result<(
         .context("timed out routing launches from the previous runtime")?
         .context("cannot route launches from the previous runtime")?;
         if !routed.is_empty() {
-            eprintln!(
+            reliaburger::diag!(
                 "bun: routed {} launch(es) from the previous runtime: {}",
                 routed.len(),
                 routed
@@ -4563,7 +4588,7 @@ async fn bind_workload_dns(
     let bound = bound.map_err(|error| {
         anyhow::anyhow!("failed to bind DNS responder before readiness: {error}")
     })?;
-    println!("bun: workloads use DNS nameserver {nameserver}");
+    reliaburger::diag_stdout!("bun: workloads use DNS nameserver {nameserver}");
     let capability = reliaburger::onion::dns::DnsCapability {
         enabled: true,
         ready: true,

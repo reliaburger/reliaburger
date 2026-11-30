@@ -1361,7 +1361,7 @@ pub(super) async fn write_audit(state: &ApiState, event: crate::bun::events::Aud
         (has_log, store.record_audit(event))
     };
     if has_log && !receipt.written().await {
-        eprintln!("bun: audit record {action} is not on disk; the action went ahead");
+        crate::diag!("bun: audit record {action} is not on disk; the action went ahead");
     }
 }
 

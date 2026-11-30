@@ -933,11 +933,11 @@ pub async fn run_health_probes(
                 let (now_healthy, flipped) =
                     tracker.record_endpoint(&instance_id, addr, outcome.is_ok());
                 match (flipped, &outcome) {
-                    (Some(false), Err(reason)) => eprintln!(
+                    (Some(false), Err(reason)) => crate::diag!(
                         "wrapper: {instance_id} at {addr} is unreachable from this node: {reason}"
                     ),
                     (Some(true), _) => {
-                        eprintln!(
+                        crate::diag!(
                             "wrapper: {instance_id} at {addr} is reachable from this node again"
                         )
                     }

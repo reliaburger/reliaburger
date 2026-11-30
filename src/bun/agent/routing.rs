@@ -331,11 +331,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // Unavailable source evidence cannot authorise erasing
                 // previously installed namespace/firewall bindings.
                 Ok(Err(error)) => {
-                    eprintln!("sesame: source identity for {id} is unavailable: {error}");
+                    crate::diag!("sesame: source identity for {id} is unavailable: {error}");
                     return;
                 }
                 Err(_) => {
-                    eprintln!(
+                    crate::diag!(
                         "sesame: source identity for {id} did not arrive within the turn; the next tick retries"
                     );
                     return;
@@ -357,11 +357,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     sidecar_unbound = true;
                 }
                 Ok(Err(error)) => {
-                    eprintln!("sesame: source identity for sidecar {id} is unavailable: {error}");
+                    crate::diag!(
+                        "sesame: source identity for sidecar {id} is unavailable: {error}"
+                    );
                     return;
                 }
                 Err(_) => {
-                    eprintln!(
+                    crate::diag!(
                         "sesame: source identity for sidecar {id} did not arrive within the turn; the next tick retries"
                     );
                     return;
@@ -448,7 +450,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         });
         drop(ebpf);
         if let Err(error) = reconciled {
-            eprintln!("sesame: firewall reconciliation failed: {error}");
+            crate::diag!("sesame: firewall reconciliation failed: {error}");
         } else {
             self.namespace_firewall_stale = sidecar_unbound;
         }
@@ -601,7 +603,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // froze discovery and ingress for every app in the cluster (#700).
         // The rebuild already left the bad route out.
         if let Err(error) = candidate.rebuild(&merged, &ingress) {
-            eprintln!("wrapper: cluster catalogue {generation} skipped invalid routes: {error}");
+            crate::diag!("wrapper: cluster catalogue {generation} skipped invalid routes: {error}");
         }
 
         // Readers may retain old request guards. This commits the new views,
@@ -677,7 +679,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let mut ingress = self.ingress_configs.clone();
         ingress.extend(self.cluster_ingress_configs.clone());
         if let Err(e) = table.rebuild(&merged, &ingress) {
-            eprintln!("wrapper: ingress routing rebuild rejected some routes: {e}");
+            crate::diag!("wrapper: ingress routing rebuild rejected some routes: {e}");
         }
         drop(table);
 
@@ -713,7 +715,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             Err(e) => {
                 // A malformed operator CIDR never reaches nft (NET8); the
                 // previous ruleset stays in force.
-                eprintln!("warning: firewall ruleset generation failed: {e}");
+                crate::diag!("warning: firewall ruleset generation failed: {e}");
                 return;
             }
         };
@@ -744,12 +746,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .filter_map(|instance| instance.host_port),
         );
         for port in crate::firewall::rules::foreign_listeners_on_this_node(range, &own) {
-            eprintln!(
+            crate::diag!(
                 "warning: something that isn't Bun listens on TCP port {port}, inside \
                  [network] port_range ({}-{}); the perimeter firewall closes that range \
                  to everything outside the cluster, so outsiders can't reach it. Move \
                  port_range or the service",
-                range.0, range.1
+                range.0,
+                range.1
             );
         }
     }

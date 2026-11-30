@@ -524,7 +524,7 @@ impl VolumeManager {
             if !unmounted {
                 // Removing the image under a live mount would let a retry
                 // mount a second image over it. Keep it, and say so.
-                eprintln!(
+                crate::diag!(
                     "warning: couldn't unmount {} after its first provisioning failed; \
                      unmount it and remove {} before the next start",
                     path.display(),
@@ -536,7 +536,7 @@ impl VolumeManager {
         match std::fs::remove_file(loop_image_path(path)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => eprintln!(
+            Err(error) => crate::diag!(
                 "warning: couldn't remove {} after its first provisioning failed: {error}",
                 loop_image_path(path).display()
             ),

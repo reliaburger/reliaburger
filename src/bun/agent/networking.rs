@@ -291,7 +291,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let grill = self.supervisor.grill().clone();
         tokio::spawn(async move {
             if let Err(error) = grill.release_network_reference(&reference).await {
-                eprintln!(
+                crate::diag!(
                     "bun: handing back {}'s untracked network reference failed: {error}",
                     reference.instance_id
                 );
@@ -778,7 +778,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         cgroup_id: u64,
         error: crate::sesame::egress::EgressMapError,
     ) {
-        eprintln!("sesame: egress rewrite failed for cgroup {cgroup_id}: {error}");
+        crate::diag!("sesame: egress rewrite failed for cgroup {cgroup_id}: {error}");
         let affected = self
             .egress_bindings
             .iter()
@@ -936,7 +936,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
         let plan = egress::plan_live_egress_health(capability, &expected, &kernel_enforced);
         for cgroup_id in &plan.repair {
-            eprintln!("sesame: live check restoring egress enforcement for cgroup {cgroup_id}");
+            crate::diag!("sesame: live check restoring egress enforcement for cgroup {cgroup_id}");
             if let Err(error) = self.reprogram_cgroup_egress(*cgroup_id, None).await {
                 self.handle_egress_rewrite_failure(*cgroup_id, error).await;
             }
@@ -986,17 +986,17 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.egress_affected_workloads
             .extend(affected_apps.iter().cloned());
         for (app_name, namespace) in affected_apps {
-            eprintln!("sesame: stopping {namespace}/{app_name}: live kernel policy was lost");
+            crate::diag!("sesame: stopping {namespace}/{app_name}: live kernel policy was lost");
             // The stop waits out its grace off the loop; if it fails, its
             // completion fences execution (`fence_after_failed_stop`).
             if let Err(error) = self.stop_app_unattended(&app_name, &namespace).await {
-                eprintln!(
+                crate::diag!(
                     "sesame: failed to stop {namespace}/{app_name} after egress loss: {error}"
                 );
                 // No stop is pending to ask again, so the next egress
                 // check does, and collects whatever is still running.
                 if let Err(error) = self.fence_after_failed_stop(&app_name, &namespace).await {
-                    eprintln!("sesame: execution fence for {namespace}/{app_name}: {error}");
+                    crate::diag!("sesame: execution fence for {namespace}/{app_name}: {error}");
                 }
             }
         }
@@ -1017,7 +1017,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
         match self.fence_app_execution(app_name, namespace).await {
             Err(error @ BunError::StillRunning { .. }) => return Err(error),
-            Err(error) => eprintln!(
+            Err(error) => crate::diag!(
                 "sesame: execution fencing remains unconfirmed for {namespace}/{app_name}: {error}"
             ),
             Ok(()) => {}
@@ -1176,7 +1176,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             let new_resolved = match resolution.resolved {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    eprintln!(
+                    crate::diag!(
                         "sesame: egress re-resolve failed for {}: {error}",
                         request.instance_id.0
                     );
@@ -1261,7 +1261,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             })
             .collect();
         for id in &missing {
-            eprintln!(
+            crate::diag!(
                 "sesame: sweep found unbound egress policy for {}; fencing",
                 id.0
             );
@@ -1280,14 +1280,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             let enforced = match egress::list_enforced_cgroups(&mut ebpf.bpf) {
                 Ok(set) => set,
                 Err(e) => {
-                    eprintln!("sesame: sweep could not list enforced cgroups: {e}");
+                    crate::diag!("sesame: sweep could not list enforced cgroups: {e}");
                     return;
                 }
             };
             let entries = match egress::list_egress_entry_cgroups(&mut ebpf.bpf) {
                 Ok(set) => set,
                 Err(e) => {
-                    eprintln!("sesame: sweep could not list egress entries: {e}");
+                    crate::diag!("sesame: sweep could not list egress entries: {e}");
                     return;
                 }
             };
@@ -1303,18 +1303,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if !plan.stale.is_empty() {
             let mut ebpf = handle.lock().await;
             for cgroup_id in &plan.stale {
-                eprintln!(
+                crate::diag!(
                     "sesame: sweep deleting kernel egress state for departed cgroup {cgroup_id}"
                 );
                 if let Err(e) = egress::delete_cgroup_egress_state(&mut ebpf.bpf, *cgroup_id) {
-                    eprintln!("sesame: sweep scrub failed for cgroup {cgroup_id}: {e}");
+                    crate::diag!("sesame: sweep scrub failed for cgroup {cgroup_id}: {e}");
                 }
             }
         }
         // A task's allowlist is its runtime's to repair; the task stops when
         // its namespace check fails.
         for cgroup_id in plan.repair.iter().filter(|id| expected.contains(id)) {
-            eprintln!("sesame: sweep restoring egress enforcement for cgroup {cgroup_id}");
+            crate::diag!("sesame: sweep restoring egress enforcement for cgroup {cgroup_id}");
         }
         // Rewrite every live cgroup's entries: idempotent inserts, and the
         // only way lost entries (as opposed to a lost flag) come back.

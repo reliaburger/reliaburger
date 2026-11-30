@@ -128,7 +128,7 @@ impl Drop for CommittedPointer {
     fn drop(&mut self) {
         // BLOCKING-OK: one small commit, once, as the store closes.
         if let Err(error) = self.flush() {
-            eprintln!("raft: could not write the committed pointer on close: {error}");
+            crate::diag!("raft: could not write the committed pointer on close: {error}");
         }
     }
 }
@@ -463,9 +463,9 @@ impl DurableLogStore {
             match result {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
-                    eprintln!("raft: could not write the committed pointer: {error}")
+                    crate::diag!("raft: could not write the committed pointer: {error}")
                 }
-                Err(error) => eprintln!("raft: the committed pointer flush failed: {error}"),
+                Err(error) => crate::diag!("raft: the committed pointer flush failed: {error}"),
             }
         });
     }

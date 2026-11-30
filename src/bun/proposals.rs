@@ -320,7 +320,7 @@ async fn record(events: Option<&Arc<RwLock<EventStore>>>, records: Vec<AuditEven
     };
     for receipt in receipts {
         if !receipt.written().await {
-            eprintln!("bun: a proposal audit record is not on disk");
+            crate::diag!("bun: a proposal audit record is not on disk");
         }
     }
 }
@@ -638,7 +638,7 @@ pub fn spawn_proposal_reaper(
             }
             let now = crate::testkit::lease::now_unix_millis();
             if let Err(error) = reap_once(&council, events.as_ref(), &node, now).await {
-                eprintln!("bun: proposal reaping deferred: {error}");
+                crate::diag!("bun: proposal reaping deferred: {error}");
             }
         }
     })

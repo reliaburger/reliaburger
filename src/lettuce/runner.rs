@@ -269,7 +269,7 @@ pub fn spawn_gitops_sync(
                         .write(RaftRequest::GitOpsSyncUpdate(Box::new(state)))
                         .await
                     {
-                        eprintln!("gitops: could not acknowledge unchanged sync: {error}");
+                        crate::diag!("gitops: could not acknowledge unchanged sync: {error}");
                     }
                     continue;
                 }
@@ -295,7 +295,7 @@ pub fn spawn_gitops_sync(
                 .is_none_or(|state| state.warnings != outcome.warnings);
             if warnings_changed {
                 for warning in &outcome.warnings {
-                    eprintln!("gitops: warning: {warning}");
+                    crate::diag!("gitops: warning: {warning}");
                 }
             }
 
@@ -312,7 +312,7 @@ pub fn spawn_gitops_sync(
             // an already-committed change is a harmless no-op.
             let report = apply_changes(&council, term, &outcome.changes, binder.as_ref()).await;
             if let Some(reason) = &report.abandoned {
-                eprintln!("gitops: sync abandoned: {reason}");
+                crate::diag!("gitops: sync abandoned: {reason}");
                 continue;
             }
             if !report.refused.is_empty() {
@@ -343,7 +343,7 @@ pub fn spawn_gitops_sync(
                 } else {
                     "applied"
                 };
-                println!(
+                crate::diag_stdout!(
                     "gitops: {what} {applied} change(s) from {}",
                     sha.unwrap_or("?")
                 );
@@ -426,13 +426,13 @@ fn publish_local_check(
         return;
     }
     match &check {
-        LocalConfigCheck::Differs { fields } => eprintln!(
+        LocalConfigCheck::Differs { fields } => crate::diag!(
             "gitops: this node's [gitops] differs from the cluster's ({}); the cluster's \
              configuration in Raft is used. Change it with `relish gitops set`",
             fields.join(", ")
         ),
         LocalConfigCheck::Unreadable { reason } => {
-            eprintln!("gitops: can't read the cluster's GitOps configuration: {reason}")
+            crate::diag!("gitops: can't read the cluster's GitOps configuration: {reason}")
         }
         _ => {}
     }
@@ -451,7 +451,7 @@ async fn seed_cluster_config(
     let stored = match StoredGitOpsConfig::seal(local, master_key) {
         Ok(stored) => stored,
         Err(error) => {
-            eprintln!("gitops: not seeding the cluster from [gitops]: {error}");
+            crate::diag!("gitops: not seeding the cluster from [gitops]: {error}");
             return false;
         }
     };
@@ -464,7 +464,7 @@ async fn seed_cluster_config(
     {
         Ok(CouncilResponse::Refused { .. }) => true,
         Ok(_) => {
-            println!(
+            crate::diag_stdout!(
                 "gitops: seeded the cluster's GitOps configuration from this node's [gitops] \
                  ({} {})",
                 super::git::redact_url_credentials(&local.repo),
@@ -473,7 +473,7 @@ async fn seed_cluster_config(
             true
         }
         Err(error) => {
-            eprintln!("gitops: could not seed the cluster's GitOps configuration: {error}");
+            crate::diag!("gitops: could not seed the cluster's GitOps configuration: {error}");
             false
         }
     }
@@ -517,7 +517,7 @@ async fn record_failure(
     // written to Raft `last_error` (M27) — defence in depth on top of the
     // source-level redaction in `git::redact_git_output`.
     let error = super::git::redact_url_credentials(error);
-    eprintln!("gitops: sync failed: {error}");
+    crate::diag!("gitops: sync failed: {error}");
     let now = now_millis();
     let mut sync_state = desired.gitops_sync_state.clone().unwrap_or_default();
     sync_state.phase = SyncPhase::Error;
@@ -551,7 +551,7 @@ async fn record_failure(
         .write(RaftRequest::GitOpsSyncUpdate(Box::new(sync_state)))
         .await
     {
-        eprintln!("gitops: failed to record sync failure: {e}");
+        crate::diag!("gitops: failed to record sync failure: {e}");
     }
 }
 
@@ -572,7 +572,7 @@ async fn record_partial(
         .as_ref()
         .map_or("?", |commit| commit.sha.as_str());
     let error = super::git::redact_url_credentials(&partial_sync_error(sha, refused));
-    eprintln!("gitops: {error}");
+    crate::diag!("gitops: {error}");
     let now = now_millis();
     let mut sync_state = desired.gitops_sync_state.clone().unwrap_or_default();
     sync_state.phase = SyncPhase::Error;
@@ -601,7 +601,7 @@ async fn record_partial(
         .write(RaftRequest::GitOpsSyncUpdate(Box::new(sync_state)))
         .await
     {
-        eprintln!("gitops: failed to record a partial sync: {e}");
+        crate::diag!("gitops: failed to record a partial sync: {e}");
     }
 }
 
@@ -655,7 +655,7 @@ async fn record_success(
         .write(RaftRequest::GitOpsSyncUpdate(Box::new(sync_state)))
         .await
     {
-        eprintln!("gitops: failed to record sync state: {e}");
+        crate::diag!("gitops: failed to record sync state: {e}");
     }
 }
 
@@ -679,7 +679,7 @@ async fn record_coordinator(council: &CouncilNode, sync_state: &mut SyncState) {
     let previous = sync_state.coordinator_node_id.clone();
     if let Some(election) = current_coordinator(council, previous.as_deref()).await {
         if election.reason == CoordinatorElectionReason::Failover {
-            println!(
+            crate::diag_stdout!(
                 "gitops: coordinator failover — {} now drives syncs (was {})",
                 election.node_id,
                 previous.as_deref().unwrap_or("?")
@@ -948,7 +948,7 @@ async fn write_judged_app(
                 .iter()
                 .map(ToString::to_string)
                 .collect();
-            eprintln!("gitops: {}", denials.join("; "));
+            crate::diag!("gitops: {}", denials.join("; "));
             return Judged::Refused(denial_reason(&judgement.verdict.denials));
         }
         let warnings: Vec<String> = judgement
@@ -958,12 +958,12 @@ async fn write_judged_app(
             .map(ToString::to_string)
             .collect();
         for filled in &judgement.filled {
-            println!("gitops: {filled}");
+            crate::diag_stdout!("gitops: {filled}");
         }
         // An audit finding goes to the node's log; `relish policy audit`
         // lists it while the app breaks the rule (#1119).
         for audited in &judgement.verdict.audits {
-            eprintln!("gitops: audit: {audited}");
+            crate::diag!("gitops: audit: {audited}");
         }
         let mut spec = judgement.spec;
         if let Some(binder) = app.binder {
@@ -971,7 +971,7 @@ async fn write_judged_app(
             match binder.bind_app(&app.app_id.name, &mut spec, &catalog).await {
                 Ok(bindings) => {
                     for binding in bindings {
-                        println!("gitops: {binding}");
+                        crate::diag_stdout!("gitops: {binding}");
                     }
                 }
                 Err(error) => return Judged::Unbound(error.to_string()),
@@ -995,7 +995,7 @@ async fn write_judged_app(
             Ok(CouncilResponse::PolicyGenerationMoved { .. }) => continue,
             outcome => {
                 for warning in &warnings {
-                    println!("gitops: warning: {warning}");
+                    crate::diag_stdout!("gitops: warning: {warning}");
                 }
                 return Judged::Written { outcome, warnings };
             }

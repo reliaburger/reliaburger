@@ -240,7 +240,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // As in `local_callers`: a runtime that can't prove a cgroup
                 // leaves the caller out, and says why.
                 Some(Err(error)) => {
-                    eprintln!(
+                    crate::diag!(
                         "smoker: caller {} has no provable cgroup: {error}",
                         caller.id
                     );
@@ -261,7 +261,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // Key the callers the task named. This reconcile's own cuts that miss
         // the turn come back for this answer to wait on.
         if let Err(error) = self.reconcile_connect_faults().await {
-            eprintln!("smoker: network fault reconcile: {error}");
+            crate::diag!("smoker: network fault reconcile: {error}");
         }
         injection
             .late_cuts

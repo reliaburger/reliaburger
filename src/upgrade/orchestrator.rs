@@ -641,7 +641,7 @@ fn record_transient_failure(record: &mut NodeUpgradeRecord, reason: String, now:
         );
         return;
     }
-    eprintln!(
+    crate::diag!(
         "bun: directive to {} not delivered (attempt {attempts}), retrying: {reason}",
         record.node_id
     );
@@ -1081,7 +1081,7 @@ pub async fn run_orchestrator(
         if quorum_ok || !voter_phase {
             hold_logged = None;
         } else if hold_logged.as_deref() != Some(upgrade.upgrade_id.as_str()) {
-            eprintln!(
+            crate::diag!(
                 "bun: cluster upgrade {} waiting: {live_voters} of {configured_voters} voters alive, \
                  and a voter's swap must leave {} for quorum",
                 upgrade.upgrade_id,
@@ -1098,9 +1098,10 @@ pub async fn run_orchestrator(
         let next = step(upgrade.clone(), &control, &context).await;
 
         if next.phase == ClusterUpgradePhase::Completed {
-            println!(
+            crate::diag_stdout!(
                 "bun: cluster upgrade {} to {} complete",
-                next.upgrade_id, next.target_version
+                next.upgrade_id,
+                next.target_version
             );
             // Persist the FINAL state before clearing, so the archived
             // history entry shows the completed walk (every node Healthy),
@@ -1122,7 +1123,7 @@ pub async fn run_orchestrator(
                 .await;
         } else if next != upgrade {
             if let ClusterUpgradePhase::Paused { reason } = &next.phase {
-                eprintln!("bun: cluster upgrade {} paused: {reason}", next.upgrade_id);
+                crate::diag!("bun: cluster upgrade {} paused: {reason}", next.upgrade_id);
             }
             let upgrade_id = next.upgrade_id.clone();
             match council
@@ -1134,12 +1135,12 @@ pub async fn run_orchestrator(
                 // It ended while this step ran (an abort, say): the state
                 // machine keeps what the operator decided.
                 Ok(crate::council::CouncilResponse::Refused { reason }) => {
-                    eprintln!("bun: cluster upgrade {upgrade_id}: dropping this step: {reason}");
+                    crate::diag!("bun: cluster upgrade {upgrade_id}: dropping this step: {reason}");
                 }
                 Ok(_) => {}
                 // A lost phase-transition write (e.g. a node newly marked
                 // Failed) was invisible to operators; surface it (M17).
-                Err(e) => eprintln!("bun: cluster upgrade phase update failed to commit: {e}"),
+                Err(e) => crate::diag!("bun: cluster upgrade phase update failed to commit: {e}"),
             }
         }
     }

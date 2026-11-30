@@ -179,7 +179,7 @@ pub async fn serve_until_claimed(
     let announcing = tokio::spawn(async move {
         let address = wait_for_address(ADDRESS_WAIT).await;
         if address.is_none() {
-            eprintln!(
+            crate::diag!(
                 "reliaburger: no IPv4 address after {}s; announcing without one",
                 ADDRESS_WAIT.as_secs()
             );
@@ -187,7 +187,7 @@ pub async fn serve_until_claimed(
         match announce(&announced_info, address) {
             Ok(daemon) => Some(daemon),
             Err(error) => {
-                eprintln!("reliaburger: not announcing over mDNS ({error}); claim by address");
+                crate::diag!("reliaburger: not announcing over mDNS ({error}); claim by address");
                 None
             }
         }

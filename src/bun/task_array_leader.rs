@@ -1594,7 +1594,7 @@ async fn report_run_changes(state: &ApiState, tracker: &mut super::job_events::J
         let message = change.message();
         let (kind, severity) = change.event_kind();
         if change.notifies() {
-            eprintln!("bun: {message}");
+            crate::diag!("bun: {message}");
         }
         if let Some(events) = &state.events {
             events.write().await.record(
@@ -1730,7 +1730,7 @@ async fn fire_due_schedules(state: &ApiState, cursor: &mut Option<String>, cron:
         {
             Ok(None) => fired.push(schedule),
             Ok(Some(_)) => {}
-            Err(error) => eprintln!("bun: cron {key}: {error}"),
+            Err(error) => crate::diag!("bun: cron {key}: {error}"),
         }
     }
     if !fired.is_empty() {
@@ -1759,9 +1759,10 @@ async fn report_skipped(
         if !skipped {
             continue;
         }
-        eprintln!(
+        crate::diag!(
             "bun: cron {}/{}: skipped the {minute} occurrence, no active-run slot was free",
-            schedule.namespace, schedule.name
+            schedule.namespace,
+            schedule.name
         );
         events.write().await.record(
             now,
@@ -1864,7 +1865,7 @@ async fn prune_retired_runs(state: &ApiState) {
         retention_secs,
     };
     if let Err(error) = write_task_array(state, write).await {
-        eprintln!("bun: task arrays: retention write failed: {error}");
+        crate::diag!("bun: task arrays: retention write failed: {error}");
     }
 }
 
@@ -1945,7 +1946,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
                 // It may have restarted, and lost every template with it.
                 memory.templates.forget_node(&node);
                 if round.has_active && !memory.failing.contains_key(&node) {
-                    eprintln!("bun: task arrays: sync with {node} failed: {reason}");
+                    crate::diag!("bun: task arrays: sync with {node} failed: {reason}");
                     memory.failing.insert(node, Instant::now());
                 }
             }
@@ -2007,9 +2008,13 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
         return;
     };
     for report in memory.refused.observe(&refused) {
-        eprintln!(
+        crate::diag!(
             "bun: task array {}: refused chunk {} (attempt {}) from {}: {}; its chunks go back to the queue after {REFUSALS_BEFORE_REQUEUE} ticks of this",
-            report.batch_id, report.chunk.0, report.attempt, report.node, report.reason
+            report.batch_id,
+            report.chunk.0,
+            report.attempt,
+            report.node,
+            report.reason
         );
     }
     if writes.is_empty() {
@@ -2018,7 +2023,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     match write_tick(state, writes).await {
         Ok(refused) => {
             for (batch_id, reason) in refused {
-                eprintln!("bun: task array {batch_id}: tick write refused: {reason}");
+                crate::diag!("bun: task array {batch_id}: tick write refused: {reason}");
             }
             send_new_grants(
                 state,
@@ -2031,7 +2036,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
         }
         // The entry may still commit; the next tick's requests carry
         // whatever it granted.
-        Err(error) => eprintln!("bun: task arrays: tick write failed: {error}"),
+        Err(error) => crate::diag!("bun: task arrays: tick write failed: {error}"),
     }
 }
 
