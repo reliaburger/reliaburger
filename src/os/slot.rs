@@ -134,25 +134,84 @@ pub fn pe_architecture(head: &[u8]) -> Result<&'static str, String> {
     }
 }
 
+/// The tries systemd-sysupdate gives an update's UKI (`TriesLeft=` in
+/// `10-uki.transfer`); the boot check has the same number.
+pub const UPDATE_TRIES: u64 = 2;
+
+/// How systemd-boot counted this boot, from its `LoaderBootCountPath` EFI
+/// variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootCount {
+    /// Not counted: the entry has been blessed, or never had a counter.
+    Uncounted,
+    /// A try of an entry with tries left: an update on trial.
+    Trial,
+    /// An entry with no tries left. systemd-boot boots one when the ESP
+    /// has no other entry, and counts it too (#2581). The boot check marks
+    /// such a boot failed and doesn't reboot, since a reboot would only
+    /// boot it again.
+    OutOfTries,
+}
+
+impl BootCount {
+    /// Reads the variable's contents as efivarfs shows them (four bytes of
+    /// attributes, then the renamed entry's path in UTF-16), or `None` when
+    /// it isn't set.
+    ///
+    /// systemd-boot renames `…+1-1.efi` to `…+0-2.efi` before the last
+    /// try, so `+0-` alone doesn't mean out of tries: the tries done must
+    /// be more than an update gets. A count that can't be read is a
+    /// [`BootCount::Trial`], as the boot check takes it: a failed try then
+    /// reboots, and systemd-boot falls back if it can.
+    pub fn from_variable(contents: Option<&[u8]>) -> Self {
+        let Some(contents) = contents else {
+            return Self::Uncounted;
+        };
+        let units: Vec<u16> = contents
+            .get(4..)
+            .unwrap_or_default()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let path = String::from_utf16_lossy(&units);
+        let tries_done = path
+            .trim_end_matches('\0')
+            .strip_suffix(".efi")
+            .and_then(|stem| stem.rsplit_once("+0-"))
+            .and_then(|(_, done)| done.parse::<u64>().ok());
+        match tries_done {
+            Some(done) if done > UPDATE_TRIES => Self::OutOfTries,
+            _ => Self::Trial,
+        }
+    }
+}
+
 /// What the saved state means once the node is up again on `running`: a
 /// reboot into the target that left us on another version was a fallback.
 ///
-/// `counted` says this boot started as a counted one: systemd-boot booted an
-/// entry with tries left. (It sets `LoaderBootCountPath` at boot, and the
-/// variable stays for the whole boot, blessed or not.) bun starts before the
-/// boot check passes, so a counted boot of the target can still fail and
-/// fall back. It keeps `Rebooting`, so that a fallback reads as one on the
-/// next start, until [`OsSlot`] sees this boot blessed or a later boot of
-/// the target isn't counted.
-pub fn after_boot(saved: OsUpdateState, running: Option<&str>, counted: bool) -> OsUpdateState {
+/// `count` says how systemd-boot counted this boot. (It sets
+/// `LoaderBootCountPath` at boot, and the variable stays for the whole
+/// boot, blessed or not.) bun starts before the boot check passes, so a
+/// trial boot of the target can still fail and fall back. It keeps
+/// `Rebooting`, so that a fallback reads as one on the next start, until
+/// [`OsSlot`] sees this boot blessed or a later boot of the target isn't
+/// counted. A boot of the target with no tries left has failed: there was
+/// nothing to fall back to.
+pub fn after_boot(saved: OsUpdateState, running: Option<&str>, count: BootCount) -> OsUpdateState {
     match saved {
-        OsUpdateState::Rebooting { target } if running == Some(target.as_str()) => {
-            if counted {
-                OsUpdateState::Rebooting { target }
-            } else {
-                OsUpdateState::Idle
-            }
-        }
+        OsUpdateState::Rebooting { target } if running == Some(target.as_str()) => match count {
+            BootCount::Trial => OsUpdateState::Rebooting { target },
+            BootCount::Uncounted => OsUpdateState::Idle,
+            BootCount::OutOfTries => OsUpdateState::Failed {
+                reason: format!(
+                    "{target} failed its boot checks and is out of tries, but systemd-boot \
+                     had no other version to boot, so the node runs it on a failed boot"
+                ),
+                target,
+            },
+        },
         OsUpdateState::Rebooting { target } => OsUpdateState::Failed {
             reason: format!(
                 "booted {} instead: {target} failed its boot checks, so systemd-boot fell back",
@@ -191,8 +250,8 @@ pub struct SlotPaths {
     /// The reboot, as argv.
     pub reboot: Vec<String>,
     /// systemd-boot's `LoaderBootCountPath` EFI variable: present for the
-    /// whole of a boot that started counted (with tries left), even once
-    /// it's blessed.
+    /// whole of a boot that started counted, even once it's blessed, and
+    /// on one with no tries left too ([`BootCount`]).
     pub boot_count: PathBuf,
     /// Succeeds once this boot is blessed (`boot-complete.target` reached),
     /// as argv.
@@ -305,7 +364,8 @@ impl OsSlot {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let saved = after_boot(saved, running.as_deref(), paths.boot_count.exists());
+        let count = BootCount::from_variable(std::fs::read(&paths.boot_count).ok().as_deref());
+        let saved = after_boot(saved, running.as_deref(), count);
         let _ = save(&paths.state_file, &saved);
         // On a trial boot of the target, `Rebooting` stays on disk for the
         // next start to judge, but the reboot is done: nothing is under way.
@@ -804,23 +864,23 @@ mod tests {
             target: "2026.42.0".into(),
         };
         assert_eq!(
-            after_boot(rebooting.clone(), Some("2026.42.0"), false),
+            after_boot(rebooting.clone(), Some("2026.42.0"), BootCount::Uncounted),
             OsUpdateState::Idle
         );
         assert!(matches!(
-            after_boot(rebooting, Some("2026.41.0"), false),
+            after_boot(rebooting, Some("2026.41.0"), BootCount::Uncounted),
             OsUpdateState::Failed { reason, .. } if reason.starts_with("booted 2026.41.0 instead")
         ));
         assert!(matches!(
             after_boot(
                 OsUpdateState::Staging { target: "x".into() },
                 Some("y"),
-                false
+                BootCount::Uncounted
             ),
             OsUpdateState::Failed { .. }
         ));
         assert_eq!(
-            after_boot(OsUpdateState::Idle, Some("y"), false),
+            after_boot(OsUpdateState::Idle, Some("y"), BootCount::Uncounted),
             OsUpdateState::Idle
         );
     }
@@ -833,19 +893,141 @@ mod tests {
         let rebooting = OsUpdateState::Rebooting {
             target: "2026.42.0".into(),
         };
-        let on_trial = after_boot(rebooting.clone(), Some("2026.42.0"), true);
+        let on_trial = after_boot(rebooting.clone(), Some("2026.42.0"), BootCount::Trial);
         assert_eq!(on_trial, rebooting, "a counted boot isn't blessed yet");
         // bun restarts within the trial: still on trial.
-        let on_trial = after_boot(on_trial, Some("2026.42.0"), true);
+        let on_trial = after_boot(on_trial, Some("2026.42.0"), BootCount::Trial);
         assert!(matches!(
-            after_boot(on_trial.clone(), Some("2026.41.0"), false),
+            after_boot(on_trial.clone(), Some("2026.41.0"), BootCount::Uncounted),
             OsUpdateState::Failed { target, .. } if target == "2026.42.0"
         ));
         // Blessed: the next boot of the target isn't counted.
         assert_eq!(
-            after_boot(on_trial, Some("2026.42.0"), false),
+            after_boot(on_trial, Some("2026.42.0"), BootCount::Uncounted),
             OsUpdateState::Idle
         );
+    }
+
+    /// `LoaderBootCountPath` as efivarfs shows it: four bytes of
+    /// attributes, then the entry's path in UTF-16, NUL-terminated.
+    fn boot_count_variable(entry: &str) -> Vec<u8> {
+        let mut bytes = vec![6, 0, 0, 0];
+        for unit in format!("\\EFI\\Linux\\{entry}\0").encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The last of an update's two tries reads `+0-2`, like a boot with
+    /// none left would before systemd-boot counted it; the tries done tell
+    /// them apart (#2581).
+    #[test]
+    fn a_boot_is_out_of_tries_only_past_the_tries_an_update_gets() {
+        for (entry, expected) in [
+            ("reliaburger-os_2026.49.0+1-1.efi", BootCount::Trial),
+            ("reliaburger-os_2026.49.0+0-2.efi", BootCount::Trial),
+            ("reliaburger-os_2026.49.0+0-3.efi", BootCount::OutOfTries),
+            ("reliaburger-os_2026.49.0+0-11.efi", BootCount::OutOfTries),
+            ("rb+0-3.efi", BootCount::OutOfTries),
+        ] {
+            assert_eq!(
+                BootCount::from_variable(Some(&boot_count_variable(entry))),
+                expected,
+                "{entry}"
+            );
+        }
+        assert_eq!(BootCount::from_variable(None), BootCount::Uncounted);
+    }
+
+    /// Falling back is the safe side: a count bun can't read is a trial,
+    /// as the boot check takes it.
+    #[test]
+    fn a_count_that_can_t_be_read_is_a_trial() {
+        for bytes in [
+            Vec::new(),
+            vec![6, 0, 0, 0],
+            vec![6, 0, 0, 0, 0xd8],
+            boot_count_variable("rb.efi"),
+            boot_count_variable("rb+0-x.efi"),
+        ] {
+            assert_eq!(
+                BootCount::from_variable(Some(&bytes)),
+                BootCount::Trial,
+                "{bytes:?}"
+            );
+        }
+    }
+
+    /// bun and the boot check agree on how many tries an update gets.
+    #[test]
+    fn bun_knows_the_tries_the_transfer_gives_an_update() {
+        let transfer = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/image/mkosi.extra/usr/lib/reliaburger/sysupdate.d/10-uki.transfer"
+        ))
+        .unwrap();
+        assert!(
+            transfer
+                .lines()
+                .any(|line| line == format!("TriesLeft={UPDATE_TRIES}")),
+            "10-uki.transfer doesn't give an update {UPDATE_TRIES} tries"
+        );
+    }
+
+    /// Both versions bad, or the target the only one on the ESP:
+    /// systemd-boot boots it with no tries left, and the boot check marks
+    /// the boot failed instead of rebooting. bun says the update failed,
+    /// rather than holding it on trial for a blessing that never comes.
+    #[test]
+    fn a_target_booted_with_no_tries_left_failed() {
+        let rebooting = OsUpdateState::Rebooting {
+            target: "2026.42.0".into(),
+        };
+        let state = after_boot(rebooting, Some("2026.42.0"), BootCount::OutOfTries);
+        assert!(
+            matches!(
+                &state,
+                OsUpdateState::Failed { target, reason }
+                    if target == "2026.42.0" && reason.contains("out of tries")
+            ),
+            "{state:?}"
+        );
+        // Every boot after that is out of tries too, and stays failed.
+        assert_eq!(
+            after_boot(state.clone(), Some("2026.42.0"), BootCount::OutOfTries),
+            state
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slot_booted_with_no_tries_left_is_not_on_trial() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("os-update.json");
+        let boot_count = dir.path().join("LoaderBootCountPath");
+        let rebooting = OsUpdateState::Rebooting {
+            target: "2026.42.0".into(),
+        };
+        std::fs::write(&state_file, serde_json::to_vec(&rebooting).unwrap()).unwrap();
+        std::fs::write(
+            &boot_count,
+            boot_count_variable("reliaburger-os_2026.42.0+0-3.efi"),
+        )
+        .unwrap();
+        let paths = SlotPaths {
+            state_file: state_file.clone(),
+            boot_count,
+            boot_complete: vec!["false".into()],
+            ..SlotPaths::default()
+        };
+        let slot = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.42.0".into()));
+        assert!(!slot.on_trial().await);
+        assert!(matches!(
+            slot.state().await,
+            OsUpdateState::Failed { target, .. } if target == "2026.42.0"
+        ));
+        let saved: OsUpdateState =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert!(matches!(saved, OsUpdateState::Failed { .. }), "{saved:?}");
     }
 
     /// The same through [`OsSlot::new`]: on the trial boot the node reports

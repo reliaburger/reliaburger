@@ -10,8 +10,13 @@
 # A machine with no seed doesn't start bun: `bun appliance prepare` waits
 # for a claim (W5) and serves the claim API meanwhile. That counts as
 # healthy too, since it's bun answering.
+#
+# `boot-check deadline` is reliaburger-boot-deadline.service: it forces a
+# reboot of a counted boot that hasn't completed (#2245), unless it's out
+# of tries. One script, so the two read a boot's count the same way.
 set -u
-. /usr/lib/os-release
+# Always there on the appliance; the deadline's tests run anywhere.
+[ -r /usr/lib/os-release ] && . /usr/lib/os-release
 # BOOT_CHECK_EFIVARS is for image/tests/test_boot_check.py; the unit unsets
 # it (UnsetEnvironment=), so the manager's environment can't supply it.
 efivars=${BOOT_CHECK_EFIVARS:-/sys/firmware/efi/efivars}
@@ -49,10 +54,52 @@ uptime_seconds() {
     read -r up _ < "${BOOT_CHECK_UPTIME:-/proc/uptime}"
     echo "${up%.*}"
 }
+boot_count="$efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 counted() {
-    # systemd-boot sets this only when the entry has tries left (+N).
-    [ -e "$efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f" ]
+    [ -e "$boot_count" ]
 }
+# The tries an update gets (10-uki.transfer's TriesLeft=, which
+# test_boot_check.py checks this against).
+tries=2
+# The entry this boot came from, as systemd-boot renamed it before the
+# kernel started (reliaburger-os_<version>+<left>-<done>.efi): efivarfs
+# shows four bytes of attributes, then the path in UTF-16.
+booted_entry() {
+    tail -c +5 "$boot_count" 2>/dev/null | tr -d '\000' | sed 's|.*\\||'
+}
+# Whether systemd-boot booted an entry with no tries left. With no other
+# entry on the ESP it does, counts that boot too (+0-2 becomes +0-3) and
+# still sets LoaderBootCountPath (#2581). The last try reads +0-2 as well,
+# so it's the count of tries done that tells them apart. A count it can't
+# read is a counted boot with tries left: a failed try then reboots, and
+# systemd-boot falls back if it can.
+out_of_tries() {
+    counted || return 1
+    tries_done=$(booted_entry | sed -n 's/.*+0-\([0-9][0-9]*\)\.efi$/\1/p')
+    [ -n "$tries_done" ] && [ "$tries_done" -gt "$tries" ]
+}
+# Said on the console and in the journal (the units' journal+console). The
+# version has failed every try it had, and there's nothing to fall back to:
+# a reboot boots the same entry again, so the node stays up to be looked at.
+say_out_of_tries() {
+    say "reliaburger: OS ${IMAGE_VERSION:-unknown} is out of tries ($(booted_entry)), and systemd-boot had no other version to boot: this boot failed, and the node stays up without rebooting$1"
+}
+if [ "${1:-}" = deadline ]; then
+    if out_of_tries; then
+        say_out_of_tries " (the boot deadline is not rebooting it either)"
+        exit 0
+    fi
+    systemctl is-active -q boot-complete.target && exit 0
+    say "reliaburger: counted boot not complete $(uptime_seconds) s after the kernel started, forcing a reboot (systemd-boot falls back after the last try)"
+    systemctl reboot --force || systemctl reboot --force --force
+    exit 0
+fi
+# Failed, so boot-complete.target isn't reached and systemd-bless-boot
+# never marks the entry good: it failed its tries, whatever bun does now.
+if out_of_tries; then
+    say_out_of_tries ""
+    exit 1
+fi
 report() {
     say "reliaburger: $1 on OS ${IMAGE_VERSION:-unknown}"
     {

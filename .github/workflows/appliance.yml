@@ -659,6 +659,25 @@ jobs:
           sudo apt-get install -y -qq mtools
           image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION"
 
+      - name: Boot with no tries left and no network link (x86-64, KVM)
+        # The only entry on the ESP is out of tries, so systemd-boot boots
+        # it anyway: the boot check marks it failed, and neither it nor the
+        # deadline reboots, rather than looping (#2581).
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --exhausted
+
+      - name: Journal of a hung boot after a reset (x86-64, KVM)
+        # A counted boot hangs and is reset 90 s in: its journal must still
+        # be on the disk, short of its last few seconds (#2583).
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --journal
+
       - name: Upload the image
         uses: actions/upload-artifact@v4
         with:
