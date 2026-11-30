@@ -410,9 +410,10 @@ fn forget_cluster_files(
 /// Run `relish local ACTION` as the command line does: an outcome, or the
 /// error to print, which [`failure_exit_code`] says how to exit with.
 ///
-/// With `-o json` or `yaml`, a `status` for a cluster that doesn't exist is
+/// With `-o json` or `yaml`, any action on a cluster that doesn't exist is
 /// an agent envelope on stdout with the code `not_found`, so a script or an
-/// agent can tell "no such cluster" from "a cluster that isn't ready".
+/// agent can tell "no such cluster" from "a cluster that isn't ready", and
+/// finds on stdout why it exited 5.
 pub async fn run_command(
     action: Action,
     name: &str,
@@ -424,17 +425,16 @@ pub async fn run_command(
         return Ok(CommandOutcome::Clean);
     };
     let error = classify(&error);
-    if action != Action::Status
-        || output == OutputFormat::Human
-        || !matches!(error, RelishError::LocalClusterNotFound { .. })
-    {
+    if output == OutputFormat::Human || !matches!(error, RelishError::LocalClusterNotFound { .. }) {
         return Err(error);
     }
-    let envelope = Envelope::<()>::failed(
-        CommandName::LocalStatus,
-        BuildInfo::current(),
-        AgentError::from(&error),
-    );
+    let command = match action {
+        Action::Status => CommandName::LocalStatus,
+        Action::Start => CommandName::LocalStart,
+        Action::Stop => CommandName::LocalStop,
+        Action::Destroy => CommandName::LocalDestroy,
+    };
+    let envelope = Envelope::<()>::failed(command, BuildInfo::current(), AgentError::from(&error));
     print_envelope(&envelope, output)?;
     Ok(CommandOutcome::Exited(envelope.exit_status().code()))
 }

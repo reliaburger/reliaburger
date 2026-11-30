@@ -1,0 +1,177 @@
+"""A counted boot that never completes reboots anyway (#2245).
+
+A counted boot, a new OS version on trial, only uses up a try when it
+reboots: systemd-boot takes the try off before it starts the kernel, and
+falls back once none are left. `boot-check` reboots when bun or the address
+is missing after its 150 s, but nothing else did. The check is
+`Type=oneshot`, which systemd never times out, so a check stuck in a call
+that never returns (a netlink dump behind a wedged NIC driver, say), a check
+killed, or a `systemctl reboot` that failed left the node up on the trial
+version for good. In the 0.3.2 Wyse lab a node sat like that for 20 minutes
+until someone power-cycled it.
+
+`reliaburger-boot-deadline.timer` fires 180 s after the kernel starts, only
+on a counted boot, and its service forces a reboot unless
+`boot-complete.target` is active by then. These tests check the units (they
+run anywhere), then run the service's command with a stub `systemctl`.
+
+    python3 -m unittest discover -s image/tests -p 'test_boot_deadline.py'
+"""
+
+import os
+import re
+import shlex
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SYSTEM = ROOT / "image" / "mkosi.extra" / "usr" / "lib" / "systemd" / "system"
+TIMER = SYSTEM / "reliaburger-boot-deadline.timer"
+SERVICE = SYSTEM / "reliaburger-boot-deadline.service"
+BOOT_CHECK = ROOT / "image" / "mkosi.extra" / "usr" / "lib" / "reliaburger" / "boot-check"
+# systemd-boot sets this EFI variable only on a boot whose entry has tries left.
+COUNTED = ("/sys/firmware/efi/efivars/"
+           "LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
+
+
+def settings(path):
+    """The unit's `key=value` lines, as {key: [values]}."""
+    found = {}
+    for line in path.read_text().splitlines():
+        if line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        found.setdefault(key, []).append(value)
+    return found
+
+
+def counted_boot_budget():
+    match = re.search(r"^if counted; then limit=(\d+); else limit=\d+; fi$",
+                      BOOT_CHECK.read_text(), re.MULTILINE)
+    if match is None:
+        raise AssertionError("boot-check no longer sets its limits on one line")
+    return int(match.group(1))
+
+
+def deadline_seconds():
+    (value,) = settings(TIMER)["OnBootSec"]
+    match = re.fullmatch(r"(\d+)s", value)
+    if match is None:
+        raise AssertionError(f"OnBootSec={value} isn't in seconds")
+    return int(match.group(1))
+
+
+class DeadlineUnits(unittest.TestCase):
+    def test_the_deadline_counts_from_the_kernel_like_the_check(self):
+        # OnBootSec= is the monotonic clock since the kernel started, as the
+        # check's /proc/uptime is, so a clock that jumps at its first NTP
+        # sync can't fire it early.
+        self.assertIn("OnBootSec", settings(TIMER))
+        self.assertNotIn("OnCalendar", settings(TIMER))
+        self.assertEqual(settings(TIMER)["AccuracySec"], ["1s"])
+
+    def test_the_deadline_leaves_the_check_its_budget_and_its_own_reboot(self):
+        # The check gives up at 150 s and then reports and reboots by
+        # itself, which takes a few seconds; the deadline is only for a
+        # check that never got that far.
+        self.assertGreaterEqual(deadline_seconds(), counted_boot_budget() + 30)
+
+    def test_only_a_counted_boot_has_a_deadline(self):
+        # Nothing falls back from an ordinary boot, and a machine enrolling
+        # or waiting for its claim can take as long as it needs.
+        for unit in (TIMER, SERVICE):
+            with self.subTest(unit=unit.name):
+                self.assertEqual(settings(unit).get("ConditionPathExists"), [COUNTED])
+
+    def test_the_timer_is_enabled_from_usr(self):
+        # An OS update changes /usr, not /etc, where a preset's symlink
+        # would live: a node installed from an older image must still get
+        # its deadline on the first boot of the new one.
+        link = SYSTEM / "timers.target.wants" / TIMER.name
+        self.assertTrue(link.is_symlink(), f"{link} isn't a symlink")
+        self.assertEqual(os.readlink(link), f"../{TIMER.name}")
+        self.assertEqual(settings(TIMER)["Unit"], [SERVICE.name])
+
+    def test_the_deadline_never_waits_for_the_network(self):
+        # The point is a boot whose network never comes up.
+        ordering = " ".join(value for key, values in settings(TIMER).items()
+                            for value in values if key in ("After", "Requires", "BindsTo"))
+        ordering += " " + " ".join(value for key, values in settings(SERVICE).items()
+                                   for value in values if key in ("After", "Requires", "BindsTo"))
+        for network in ("network-online.target", "network.target",
+                        "systemd-networkd-wait-online.service", "reliaburger-netlog.service"):
+            self.assertNotIn(network, ordering)
+
+    def test_the_service_says_why_on_the_console(self):
+        self.assertEqual(settings(SERVICE)["StandardOutput"], ["journal+console"])
+        self.assertEqual(settings(SERVICE)["Type"], ["oneshot"])
+
+
+class DeadlineCommand(unittest.TestCase):
+    """The service's ExecStart=, run with a stub systemctl."""
+
+    def run_deadline(self, complete=False, force_fails=False):
+        (command,) = settings(SERVICE)["ExecStart"]
+        # No `$` or `%`: systemd would expand them before the shell sees
+        # the command.
+        self.assertNotIn("$", command)
+        self.assertNotIn("%", command)
+        argv = shlex.split(command)
+        self.assertEqual(argv[:2], ["/bin/sh", "-c"])
+        with tempfile.TemporaryDirectory() as stub_dir:
+            stub = Path(stub_dir) / "systemctl"
+            stub.write_text(
+                "#!/bin/sh\n"
+                'echo "$*" >> "$STUB_DIR/systemctl.log"\n'
+                'case "$*" in\n'
+                '  "is-active -q boot-complete.target") [ -n "${COMPLETE:-}" ] ;;\n'
+                '  "reboot --force") [ -z "${FORCE_FAILS:-}" ] ;;\n'
+                "esac\n")
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+            env = dict(os.environ, PATH=f"{stub_dir}:{os.environ['PATH']}", STUB_DIR=stub_dir)
+            if complete:
+                env["COMPLETE"] = "1"
+            if force_fails:
+                env["FORCE_FAILS"] = "1"
+            result = subprocess.run(["sh", "-c", argv[2]], env=env, capture_output=True,
+                                    text=True, timeout=30)
+            log = Path(stub_dir) / "systemctl.log"
+            return result, log.read_text().splitlines() if log.exists() else []
+
+    def test_a_completed_boot_is_left_alone(self):
+        result, calls = self.run_deadline(complete=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["is-active -q boot-complete.target"])
+        self.assertEqual(result.stdout, "")
+
+    def test_a_boot_still_not_complete_is_forced_to_reboot(self):
+        # Forced: the orderly stop may be what's stuck, and the boot has
+        # already failed. Every process is still killed and the disks
+        # synced and remounted read-only first.
+        result, calls = self.run_deadline()
+        self.assertEqual(calls, ["is-active -q boot-complete.target", "reboot --force"])
+        self.assertIn(f"reliaburger: counted boot not complete {deadline_seconds()} s after "
+                      "the kernel started, forcing a reboot", result.stdout)
+
+    def test_a_refused_forced_reboot_reboots_at_once(self):
+        result, calls = self.run_deadline(force_fails=True)
+        self.assertEqual(calls, ["is-active -q boot-complete.target", "reboot --force",
+                                 "reboot --force --force"])
+
+
+class DeadlineFallbackTime(unittest.TestCase):
+    """A Wyse 3040 whose tries both hang still falls back within S5's 10
+    minutes, on the model test_fallback_limit.py checks against the lab."""
+
+    def test_two_hung_tries_fall_back_within_the_limit(self):
+        import test_fallback_limit as limit
+
+        seconds = limit.wyse_fallback(deadline_seconds(), limit.tries())
+        self.assertLessEqual(seconds, 600, f"a Wyse would take {seconds} s to fall back")
+
+
+if __name__ == "__main__":
+    unittest.main()

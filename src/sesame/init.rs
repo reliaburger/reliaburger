@@ -24,16 +24,24 @@ use super::types::{
 #[derive(Debug, thiserror::Error)]
 pub enum InitError {
     #[error("CA generation failed: {0}")]
-    CaFailed(#[from] ca::CaError),
+    CaFailed(ca::CaError),
     #[error("secret key generation failed: {0}")]
-    SecretFailed(#[from] secret::SecretError),
+    SecretFailed(secret::SecretError),
     #[error("crypto error: {0}")]
-    CryptoFailed(#[from] crypto::CryptoError),
+    CryptoFailed(crypto::CryptoError),
     #[error("failed to build the root CA backup: {0}")]
-    RootBackupFailed(#[from] RootBackupError),
+    RootBackupFailed(RootBackupError),
     #[error("OIDC keypair generation failed: {0}")]
-    OidcFailed(#[from] oidc::OidcError),
+    OidcFailed(oidc::OidcError),
 }
+
+crate::error_chain::cause_from!(
+    InitError::CaFailed(ca::CaError),
+    InitError::SecretFailed(secret::SecretError),
+    InitError::CryptoFailed(crypto::CryptoError),
+    InitError::RootBackupFailed(RootBackupError),
+    InitError::OidcFailed(oidc::OidcError),
+);
 
 /// The result of initialising a new cluster.
 pub struct InitResult {

@@ -227,8 +227,10 @@ pub(super) async fn images_handler(
         .iter()
         .filter(|(digest, _)| listed(digest))
         .collect();
-    // Unpacked here before sizes were recorded (0.3.4), so the size is
-    // unknown rather than none.
+    // Digests with a copy unpacked before 0.3.5 that couldn't be measured,
+    // so its size is unknown rather than none. A digest can be in both
+    // maps: then its `unpacked` bytes count only its copies of known
+    // size, a lower bound.
     let unknown: std::collections::BTreeSet<&String> = sizes
         .unknown
         .iter()

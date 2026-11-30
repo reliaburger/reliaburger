@@ -638,8 +638,9 @@ fn gossip_and_raft(summary: &ClusterSummary, now: u64) -> Vec<Line<'static>> {
             lines.push(labelled(
                 "",
                 format!(
-                    "{} updates received, {change}",
-                    verdict::grouped(gossip.updates_received)
+                    "updates in {}, out {}, {change}",
+                    verdict::grouped(gossip.updates_received),
+                    verdict::grouped(gossip.updates_sent)
                 ),
             ));
         }

@@ -25,7 +25,7 @@ static BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/source.tar.zst"
 pub enum SourceBundleError {
     /// The bundle couldn't be decompressed, packed or read as a tarball.
     #[error("failed to read the source bundle: {0}")]
-    Read(#[source] io::Error),
+    Read(io::Error),
 
     /// A build that doesn't embed the bundle lost the checkout it reads.
     #[error(
@@ -43,12 +43,8 @@ pub enum SourceBundleError {
     NotEmpty(PathBuf),
 
     /// Writing the extracted tree failed.
-    #[error("failed to write {}: {source}", path.display())]
-    Write {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error("failed to write {}: {cause}", path.display())]
+    Write { path: PathBuf, cause: io::Error },
 }
 
 /// Where this binary's source comes from.
@@ -192,7 +188,7 @@ pub fn files_in(tar: &[u8]) -> Result<Vec<SourceFile>, SourceBundleError> {
 pub fn extract_from(tar: &[u8], dir: &Path) -> Result<usize, SourceBundleError> {
     let write_error = |source| SourceBundleError::Write {
         path: dir.to_path_buf(),
-        source,
+        cause: source,
     };
     if dir.exists() {
         let mut entries = std::fs::read_dir(dir).map_err(write_error)?;
@@ -222,7 +218,7 @@ pub fn extract_from(tar: &[u8], dir: &Path) -> Result<usize, SourceBundleError> 
             .unpack_in(dir)
             .map_err(|source| SourceBundleError::Write {
                 path: dir.join(&path),
-                source,
+                cause: source,
             })?;
         if !unpacked {
             return Err(SourceBundleError::UnsafePath(path));

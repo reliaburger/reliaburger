@@ -74,7 +74,7 @@ pub struct CommandOutput {
 pub enum CommandError {
     /// Filesystem or owner-control evidence was unavailable.
     #[error("runtime command failed: {0}")]
-    Io(#[from] io::Error),
+    Io(io::Error),
     /// The deadline expired, leaving the command's ownership record intact.
     #[error("runtime command {command:?} did not finish within {timeout:?}")]
     TimedOut {
@@ -90,6 +90,8 @@ pub enum CommandError {
     #[error("runtime command output exceeds 1 MiB limit")]
     OutputTooLarge,
 }
+
+crate::error_chain::cause_from!(CommandError::Io(io::Error),);
 
 impl CommandError {
     /// Whether a live owner's answer was lost or late, so that asking again

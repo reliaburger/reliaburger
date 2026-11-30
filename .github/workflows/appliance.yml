@@ -648,6 +648,17 @@ jobs:
           image/tests/os-update.sh image/mkosi.output "$IMAGE_VERSION" \
             "$RUNNER_TEMP/lab-release" "$NEXT_VERSION" source-bin/relish-linux-x86_64 --no-link
 
+      - name: Hung boot check with no network link (x86-64, KVM)
+        # A counted boot whose boot check never returns, with the link down
+        # from the start: reliaburger-boot-deadline.timer must force both
+        # tries to reboot, so they're used up (#2245). No cluster needed.
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq mtools
+          image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION"
+
       - name: Upload the image
         uses: actions/upload-artifact@v4
         with:

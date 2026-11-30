@@ -24,8 +24,10 @@ pub enum SecretError {
     #[error("invalid ENC[AGE:...] format: {0}")]
     InvalidFormat(String),
     #[error("crypto error: {0}")]
-    Crypto(#[from] crypto::CryptoError),
+    Crypto(crypto::CryptoError),
 }
+
+crate::error_chain::cause_from!(SecretError::Crypto(crypto::CryptoError),);
 
 const ENC_PREFIX: &str = "ENC[AGE:";
 const ENC_SUFFIX: &str = "]";

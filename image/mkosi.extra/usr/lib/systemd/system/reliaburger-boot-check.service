@@ -9,6 +9,9 @@
 # waiting for the network before the check made each Wyse try longer. The
 # script times a counted boot from the kernel's start and wants an address
 # as well as a healthy bun.
+# A Type=oneshot unit never times out, so if this check never finishes on a
+# counted boot, reliaburger-boot-deadline.timer forces the reboot that uses
+# the try up, 180 s after the kernel started.
 [Unit]
 Description=Reliaburger boot check
 Wants=reliaburger.service

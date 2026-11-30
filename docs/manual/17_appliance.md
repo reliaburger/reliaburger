@@ -861,7 +861,7 @@ shows secrets, tokens or environment variables.
 | 1 Status | who the machine is, then `relish status`'s lines and `wtf`'s counts, the ones that need attention first | the machine, bun's summary, `wtf` every five minutes |
 | 2 Metrics | CPU, memory, the data partition and the network, with four minutes of history | the machine |
 | 3 Workloads | the instances on this node: state, restarts, CPU and memory | bun (`/v1/top`) |
-| 4 Cluster | gossip's members and Raft's leader, term and quorum, then every node's role, applied and log index and lag | bun's summary and every node's council view |
+| 4 Cluster | gossip's members, the membership updates this node has received and sent, and its last change; Raft's leader, term and quorum, then every node's role, applied and log index and lag | bun's summary and every node's council view |
 | 5 Versions | the OS image, kernel, bun, runc, systemd and Buildah | the machine |
 | 6 Logs | the journal of `reliaburger` and `reliaburger-boot-check` | `journalctl` |
 
@@ -1046,8 +1046,12 @@ and the node has a network address. If either is missing 150 seconds after
 the kernel starts, the try fails, and after the second the node goes back to
 the previous version by itself. The check doesn't wait for the network to
 come up, so a node whose network never comes up on the new version falls
-back too, rather than staying cut off. On a Wyse 3040, two tries should
-fall back in about 8 minutes 20 seconds. The lab timed the older three-try
+back too, rather than staying cut off. And if a try hasn't passed its check
+180 seconds after the kernel started, because the check itself is stuck,
+the node forces a reboot, which uses the try up all the same; the console
+says `counted boot not complete 180 s after the kernel started`. On a Wyse
+3040, two tries should fall back in about 8 minutes 20 seconds, and two
+stuck ones in about 9 minutes 20. The lab timed the older three-try
 check at 10 min 28 s and 11 min 38 s; the two-try check's run on the
 Wyses is still to come.
 
@@ -1122,6 +1126,10 @@ state 76 -> 77), so it needs a fresh cluster, not `relish os upgrade`; install
 it on a fresh cluster instead: `relish netboot` and `relish machines claim`
 (see https://github.com/reliaburger/reliaburger/blob/main/docs/releasing.md#compatibility-before-100)
 ```
+
+The check gives up after two minutes, refuses a release file over 1 MiB,
+and asks again when the cluster answers 503 during a leader election, so a
+slow or misbehaving release host fails the command instead of holding it.
 
 A release that lists no such file, which is every release built before
 0.3.5, is refused the same way. Unknown can't count as "the same" when

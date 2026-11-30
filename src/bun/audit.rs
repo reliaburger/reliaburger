@@ -119,16 +119,16 @@ pub struct AuditListing {
 #[derive(Debug, thiserror::Error)]
 pub enum AuditError {
     /// The log directory couldn't be created or listed.
-    #[error("audit log directory {path}: {source}")]
+    #[error("audit log directory {path}: {cause}")]
     Directory {
         path: PathBuf,
-        source: std::io::Error,
+        cause: std::io::Error,
     },
     /// A segment couldn't be read or repaired.
-    #[error("audit log segment {path}: {source}")]
+    #[error("audit log segment {path}: {cause}")]
     Segment {
         path: PathBuf,
-        source: std::io::Error,
+        cause: std::io::Error,
     },
     /// The writer thread couldn't be started.
     #[error("audit log writer thread: {0}")]
@@ -517,7 +517,7 @@ impl SegmentWriter {
     fn open(directory: PathBuf, limits: AuditLimits) -> Result<Self, AuditError> {
         std::fs::create_dir_all(&directory).map_err(|source| AuditError::Directory {
             path: directory.clone(),
-            source,
+            cause: source,
         })?;
         let segments = list_segments(&directory)?;
         let mut writer = Self {
@@ -552,7 +552,7 @@ impl SegmentWriter {
         };
         let contents = std::fs::read(&*path).map_err(|source| AuditError::Segment {
             path: path.clone(),
-            source,
+            cause: source,
         })?;
         if contents.last().is_some_and(|byte| *byte != b'\n') {
             let mut file = std::fs::OpenOptions::new()
@@ -561,7 +561,7 @@ impl SegmentWriter {
                 .and_then(|mut file| file.write_all(b"\n").map(|()| file))
                 .map_err(|source| AuditError::Segment {
                     path: path.clone(),
-                    source,
+                    cause: source,
                 })?;
             let _ = file.flush();
             *size += 1;
@@ -674,7 +674,7 @@ fn to_record(sequence: u64, event: AuditEvent) -> AuditRecord {
 fn list_segments(directory: &Path) -> Result<VecDeque<(PathBuf, u64)>, AuditError> {
     let entries = std::fs::read_dir(directory).map_err(|source| AuditError::Directory {
         path: directory.to_path_buf(),
-        source,
+        cause: source,
     })?;
     let mut segments: Vec<(PathBuf, u64)> = entries
         .filter_map(Result::ok)
@@ -701,7 +701,7 @@ fn read_segment(path: &Path) -> Result<Vec<AuditRecord>, AuditError> {
         Err(source) => {
             return Err(AuditError::Segment {
                 path: path.to_path_buf(),
-                source,
+                cause: source,
             });
         }
     };
@@ -709,7 +709,7 @@ fn read_segment(path: &Path) -> Result<Vec<AuditRecord>, AuditError> {
     for line in std::io::BufReader::new(file).split(b'\n') {
         let line = line.map_err(|source| AuditError::Segment {
             path: path.to_path_buf(),
-            source,
+            cause: source,
         })?;
         if let Ok(record) = serde_json::from_slice::<AuditRecord>(&line) {
             records.push(record);

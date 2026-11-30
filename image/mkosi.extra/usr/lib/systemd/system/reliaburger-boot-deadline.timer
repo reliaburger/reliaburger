@@ -1,0 +1,30 @@
+# The deadline for a counted boot, a new OS version on trial (#2245). The
+# boot check reboots by itself when bun or the address is missing 150 s
+# after the kernel started; this is for when it never gets that far. It's
+# Type=oneshot, which systemd never times out, so a check stuck in a call
+# that doesn't return, a check that was killed, or a reboot it asked for
+# and didn't get would leave the node up on the trial version for good: the
+# try is only used up when the machine resets. In the 0.3.2 Wyse lab a node
+# sat like that for 20 minutes, until someone power-cycled it.
+#
+# OnBootSec= counts from the kernel's start, as the check does. 180 s
+# leaves the check 30 s after its budget to report and reboot itself, and a
+# Wyse 3040 whose two tries both hang still falls back in about 9 min 20 s,
+# inside S5's 10 (image/tests/test_boot_deadline.py). If the number changes,
+# change it in reliaburger-boot-deadline.service's line too.
+#
+# Only on a counted boot: systemd-boot sets LoaderBootCountPath only when
+# the entry has tries left. Nothing falls back from any other boot, and a
+# machine enrolling or waiting for its claim takes as long as it takes.
+#
+# Enabled from /usr (timers.target.wants/ next to this file), not through a
+# preset: preset symlinks live in /etc, which an OS update doesn't change,
+# so a node installed from an older image would never enable it.
+[Unit]
+Description=Reboot a counted boot that hasn't completed 180 s after the kernel started
+ConditionPathExists=/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+
+[Timer]
+OnBootSec=180s
+AccuracySec=1s
+Unit=reliaburger-boot-deadline.service

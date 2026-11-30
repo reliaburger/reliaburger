@@ -146,11 +146,11 @@ pub enum BunError {
 
     /// A port allocation error.
     #[error("port allocation failed: {0}")]
-    Port(#[from] PortError),
+    Port(PortError),
 
     /// An invalid state transition was attempted.
     #[error("invalid state transition: {0}")]
-    InvalidTransition(#[from] InvalidTransition),
+    InvalidTransition(InvalidTransition),
 
     /// The requested workload instance does not exist.
     #[error("instance not found: {instance_id}")]
@@ -220,7 +220,7 @@ pub enum BunError {
     /// A volume snapshot operation failed (unsupported filesystem,
     /// missing snapshot, running app on restore, btrfs failure).
     #[error("snapshot: {0}")]
-    Snapshot(#[from] crate::grill::snapshot::SnapshotError),
+    Snapshot(crate::grill::snapshot::SnapshotError),
 
     /// The workload has exceeded its restart limit.
     #[error(
@@ -257,6 +257,12 @@ pub enum BunError {
     #[error("self-upgrade is not available on this node (no upgrade manager)")]
     UpgradesUnavailable,
 }
+
+crate::error_chain::cause_from!(
+    BunError::Port(PortError),
+    BunError::InvalidTransition(InvalidTransition),
+    BunError::Snapshot(crate::grill::snapshot::SnapshotError),
+);
 
 /// The status an `ApplyEvent::Error` carries when a node refused an app
 /// while its job work makes room for it (#1967): 503, try again shortly.

@@ -91,6 +91,7 @@ pub(super) async fn gather_cluster_summary(
         members,
         gossip: gossip.map(|stats| GossipCounters {
             updates_received: stats.updates_received(),
+            updates_sent: stats.updates_sent(),
             last_change_unix_ms: stats.last_change_unix_ms(),
         }),
         shares,

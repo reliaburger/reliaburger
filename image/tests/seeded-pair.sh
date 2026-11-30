@@ -14,7 +14,8 @@
 # relish sees both nodes alive, node 1 says its seed came from the stick and
 # was wiped from it, and no byte run of that seed is left on the stick
 # (seed_wiped.py), since it carried the master key. Node 1's console
-# dashboard must then show the cluster's verdict on tty1 (#2150).
+# dashboard must then show the cluster's verdict on tty1, and every tab when
+# its key is typed on the VM's keyboard (#2150).
 #
 # Then the pair builds the tour's burger (examples/demo/burger) with the
 # image's own Buildah, for both platforms, and pushes it into Pickle (#2144).
@@ -97,6 +98,7 @@ for i in 0 1; do
         -netdev "tap,id=n0,ifname=rbtap$i,script=no,downscript=no" \
         -device "virtio-net-pci,netdev=n0,mac=${macs[$i]}" \
         "${seed_from[@]}" \
+        -monitor "unix:$work/monitor$i,server,nowait" \
         -display none -serial "file:$work/node$i.log" &
     pids+=($!)
 done
@@ -148,6 +150,16 @@ if [ "$result" = pass ]; then
         fi
         sleep 5
     done
+    # Then its keys: each tab's number and the right arrow, typed on the
+    # VM's keyboard through QEMU's monitor, as at the machine itself, and
+    # each tab read back from tty1 (console_tabs.py).
+    if [ "$dashboard" = pass ] && ! python3 "$(dirname "$0")/console_tabs.py" "$work/monitor0" \
+            --expect 2=CPU --expect 4=Raft --expect "4=updates in" --expect 5=Kernel --expect 5=runc -- \
+            timeout 30 ssh -i "$work/ssh-key" -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o LogLevel=ERROR \
+            "root@${ips[0]}" cat /dev/vcs1; then
+        dashboard=fail
+    fi
     if [ "$dashboard" != pass ]; then
         echo "--- tty1 of node 1 ---"
         fold -w 80 "$work/screen.txt" 2>/dev/null | grep -v '^ *$' || true
@@ -193,7 +205,7 @@ if [ "$result" != pass ]; then
 fi
 {
     echo "### Seeded pair: $result after ${elapsed} s"
-    echo "Console dashboard shows the cluster: $dashboard"
+    echo "Console dashboard shows the cluster and every tab: $dashboard"
     echo "Burger built on the pair: $build after ${build_elapsed} s"
     echo '```'
     "$relish" nodes 2>&1 || true

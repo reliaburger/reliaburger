@@ -798,13 +798,41 @@ version bump.
 The tour also showed burger as `-`. That one was right, but the column
 didn't say why: the tour runs `relish images` straight after `relish build`,
 when burger has been pushed and no node has unpacked it yet. The column now
-says `none` for that. A generation published before 0.3.5, sized or not,
-says `unknown`, from a new `unpacked_unknown` list in `/v1/images`, until
-the image is unpacked again. A row also counts generations pinned to one of
-its platforms' digests, since an app may pin `burger@sha256:<arm64>`. And
-`relish wtf`'s total for a node now counts every generation with a trusted
-size, including one pulled by tag that no row can claim; before, it summed
+says `none` for that. A row also counts generations pinned to one of its
+platforms' digests, since an app may pin `burger@sha256:<arm64>`. And
+`relish wtf`'s total for a node now counts every generation whose size is
+known, including one pulled by tag that no row can claim; before, it summed
 only the ones a row could.
+
+That left the generations published before 0.3.5, sized or not. The first
+version said `unknown` for them, from a new `unpacked_unknown` list in
+`/v1/images`, and left them out of the node's total. A cold review pointed
+at what that does to a node upgraded in place: its total reads 0 bytes, and
+the one place the total is printed is `relish wtf`'s warning that the node's
+collection is failing, which is exactly when its images are piling up. Nor
+would it pass: `claim_published` reuses any generation that has a marker, so
+an image that keeps running keeps its old generation, and its old marker,
+until a pass retires it. So `unpacked_sizes` now measures such a generation
+itself, with the same `tree_bytes` walk an unpack ends with, the first time
+anything asks, and remembers the answer for the rest of the run in a
+`HashMap<PathBuf, u64>` behind the `ImageStoreStatus` every clone of the
+store shares. It doesn't write the size into the marker. A collection pass
+may be removing that generation at the same moment, and a marker written
+after the pass would publish a tree that's no longer there. Walking an old
+tree once per process costs far less than that risk.
+
+The map sits behind a `std::sync::Mutex`, not tokio's, because the only
+code that takes it runs inside `spawn_blocking`: the closure locks it, walks
+and reads markers, and lets the guard drop when it returns, with no
+`.await` in between. `MutexGuard` is `!Send`, so the compiler would refuse
+to hold one across an `.await` in a task that might move between threads.
+Each pass also drops the entries for generations that are gone, so the map
+can't outgrow the trees on disk.
+
+`unknown` is now only for a generation whose walk failed. A digest can still
+have one generation of each kind, so it can sit both in `unpacked`, with the
+bytes of its measured copies, and in `unpacked_unknown`. The API says that
+its bytes are then a lower bound, and the table cell gets a `+`: `3.1 MB+`.
 
 The second needed a record. A pass can fail to do its job two ways: it
 can't read one of the bundles' specs, so it refuses to remove anything (the

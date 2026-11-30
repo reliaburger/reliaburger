@@ -125,7 +125,7 @@ pub enum MayoError {
     #[error("datafusion error: {0}")]
     DataFusion(String),
     #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[error("object store error: {0}")]
     ObjectStore(String),
     /// The caller's query asked for more than a node answers: it ran past
@@ -134,6 +134,8 @@ pub enum MayoError {
     #[error("query rejected: {0}")]
     QueryRejected(String),
 }
+
+crate::error_chain::cause_from!(MayoError::Io(std::io::Error),);
 
 #[cfg(test)]
 mod tests {

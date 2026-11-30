@@ -42,10 +42,10 @@ pub enum NamespaceKeyError {
     #[error("this node holds no wrapping key, so it can't create namespace {0}'s secret key")]
     NoWrappingKey(String),
     /// The blocking re-seal task panicked or was cancelled.
-    #[error("re-sealing namespace {namespace}'s secrets failed: {source}")]
+    #[error("re-sealing namespace {namespace}'s secrets failed: {cause}")]
     Reseal {
         namespace: String,
-        source: tokio::task::JoinError,
+        cause: tokio::task::JoinError,
     },
 }
 
@@ -123,7 +123,7 @@ async fn create_namespace_key(
     .await
     .map_err(|source| NamespaceKeyError::Reseal {
         namespace: namespace.to_string(),
-        source,
+        cause: source,
     })??;
     let count = resealed.len();
 

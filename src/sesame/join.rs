@@ -58,10 +58,15 @@ pub enum JoinError {
     #[error("failed to issue node certificate: {0}")]
     CertIssueFailed(String),
     #[error("crypto error: {0}")]
-    CryptoFailed(#[from] crypto::CryptoError),
+    CryptoFailed(crypto::CryptoError),
     #[error("CA error: {0}")]
-    CaFailed(#[from] ca::CaError),
+    CaFailed(ca::CaError),
 }
+
+crate::error_chain::cause_from!(
+    JoinError::CryptoFailed(crypto::CryptoError),
+    JoinError::CaFailed(ca::CaError),
+);
 
 /// The result of a successful join: the new node's signed certificate
 /// plus the CA chain it needs for mTLS verification.
@@ -155,7 +160,7 @@ pub enum JoinClientError {
     Rejected(String),
     /// The member advertises cluster formats this binary can't speak.
     #[error("cannot join: {0}")]
-    Incompatible(#[from] crate::compatibility::CompatibilityError),
+    Incompatible(crate::compatibility::CompatibilityError),
     #[error("malformed join bundle: {0}")]
     Malformed(String),
     /// The node id isn't one DNS label (#2394); nothing was sent.
@@ -169,6 +174,10 @@ pub enum JoinClientError {
     )]
     FingerprintMismatch { offered: String, expected: String },
 }
+
+crate::error_chain::cause_from!(JoinClientError::Incompatible(
+    crate::compatibility::CompatibilityError
+),);
 
 impl JoinBundle {
     /// Build a wire bundle from an issuer-side [`JoinResult`].

@@ -291,8 +291,9 @@ apply went through; <code>data.ready</code> says whether every app got there bef
 replicas, what it's doing and, when the cluster knows, why it isn't ready.
 The process exits 1 when an app wasn't ready, and 3, 4 or 5, with <code>ok: false</code> and an <code>error.code</code>, when the apply itself failed. An apply changes
 the cluster, so ask your human first.</p>
-<p><code>relish local status -o json</code> is plain JSON, but a missing cluster fails in
-the envelope: <code>not_found</code>, the create command in <code>hint</code>, exit 5.</p>
+<p><code>relish local status -o json</code> is plain JSON, but a missing cluster is an
+envelope, as start/stop/destroy do: <code>not_found</code>, the create command in
+<code>hint</code>, exit 5.</p>
 </section>
 <section class="agents-section" id="commands">
 <h2>Commands <a class="permalink" href="#commands" aria-label="Link to this section">#</a></h2>

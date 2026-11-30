@@ -63,8 +63,10 @@ pub enum ImageError {
     InvalidConfig { digest: String, reason: String },
 
     #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 }
+
+crate::error_chain::cause_from!(ImageError::Io(std::io::Error),);
 
 impl ImageReference {
     /// Parse an image reference string into its components.
@@ -2019,11 +2021,15 @@ mod tests {
     }
 
     /// #2576: markers from before 0.3.5 stay readable, as published
-    /// generations of unknown size. Before 0.3.4 a marker was the word
-    /// alone; 0.3.4's size counted a hard-linked file once per name, so it
-    /// isn't trusted either. Neither counts towards the node's total.
+    /// generations. Before 0.3.4 a marker was the word alone; 0.3.4's size
+    /// counted a hard-linked file once per name, so it isn't trusted
+    /// either. Such a generation is measured the first time sizes are
+    /// read, once per process, so a node upgraded in place doesn't report
+    /// its images as taking nothing. Its marker isn't rewritten: a
+    /// collection pass may be removing the generation meanwhile, and a
+    /// marker written after that would publish a tree that's gone.
     #[tokio::test]
-    async fn older_markers_are_read_as_unknown_sizes() {
+    async fn older_markers_are_measured_once_when_sizes_are_read() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ImageStore::new(tmp.path().join("store"));
         let repository = tmp.path().join("store/rootfs/docker.io/acme/web");
@@ -2032,20 +2038,41 @@ mod tests {
             format!("sha256:{}", "f".repeat(64)),
         ];
         let markers: [&[u8]; 2] = [b"complete\n", b"complete\n457600000\n"];
+        let mut generations = Vec::new();
         for (digest, marker) in digests.iter().zip(markers) {
             let generation = repository
                 .join(digest.replace(':', "%3A"))
                 .join("gen-0123456789abcdef");
-            std::fs::create_dir_all(&generation).unwrap();
+            std::fs::create_dir_all(generation.join("bin")).unwrap();
+            std::fs::write(generation.join("bin/app"), vec![7u8; 256 << 10]).unwrap();
             std::fs::write(generation.with_extension("complete"), marker).unwrap();
+            generations.push(generation);
         }
         // A tree with no marker is a partial unpack, not an image.
         std::fs::create_dir_all(repository.join("v1/gen-fedcba9876543210")).unwrap();
 
         let sizes = store.status().unpacked_sizes().await.unwrap();
-        assert!(sizes.by_digest.is_empty(), "{sizes:?}");
-        assert_eq!(sizes.unknown, HashSet::from(digests));
-        assert_eq!(sizes.total, 0);
+        assert!(sizes.unknown.is_empty(), "{sizes:?}");
+        for digest in &digests {
+            let size = sizes.by_digest[digest];
+            assert!(size >= 256 << 10, "{digest}: the tree is measured: {size}");
+            assert!(
+                size < 1 << 20,
+                "{digest}: not 0.3.4's recorded size: {size}"
+            );
+        }
+        assert_eq!(sizes.total, sizes.by_digest.values().sum::<u64>());
+        assert_eq!(
+            std::fs::read(generations[0].with_extension("complete")).unwrap(),
+            b"complete\n",
+            "the marker is left as it was"
+        );
+
+        // Measured once: a file added since doesn't count, and a second
+        // handle on the store shares what the first measured.
+        std::fs::write(generations[0].join("bin/more"), vec![7u8; 1 << 20]).unwrap();
+        let again = store.status().unpacked_sizes().await.unwrap();
+        assert_eq!(again, sizes);
     }
 
     /// #2524: `relish wtf` says when a node's image collection can't run.

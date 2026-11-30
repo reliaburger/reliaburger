@@ -238,12 +238,16 @@ each file has on disk, and a file with several names once, so busybox's few
 hundred applets, all hard links to one binary, count that binary once. A
 copy pinned to one platform's digest counts towards its image's row. `none`
 means that node hasn't unpacked the image: an image you've just built or
-pushed shows `none` everywhere until something runs it. `unknown` means the
-node unpacked it before 0.3.5, whose sizes weren't recorded (before 0.3.4) or
-counted a hard-linked file once per name (0.3.4); it shows a size once the
-image is unpacked again. `relish images --output json` has the bytes
-under `unpacked`, keyed by digest, and the `unknown` digests under
-`unpacked_unknown`. `relish wtf` warns with `image-collection-failing` when a node's
+pushed shows `none` everywhere until something runs it. A copy unpacked
+before 0.3.5 has no size its marker records the way 0.3.5 counts (before
+0.3.4 there was none; 0.3.4 counted a hard-linked file once per name), so the
+node measures it itself the first time it's asked after it starts, which can
+make that first `relish images` slower. `unknown` means it couldn't. A size
+with a `+` after it, such as `3.1 MB+`, counts only the copies whose size is
+known, and some aren't. `relish images --output json` has the bytes under
+`unpacked`, keyed by digest, and the digests with a copy of unknown size
+under `unpacked_unknown`. A digest can be in both, and its bytes are then a
+lower bound. `relish wtf` warns with `image-collection-failing` when a node's
 last collection failed, or was refused because the node couldn't read one of
 its container bundles' specs and so couldn't tell which images are in use:
 such a node removes nothing until a pass works. A nearly full image

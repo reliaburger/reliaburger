@@ -1266,8 +1266,10 @@ pub enum PickleError {
     #[error("signature verification failed: {0}")]
     SignatureError(String),
     #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 }
+
+crate::error_chain::cause_from!(PickleError::Io(std::io::Error),);
 
 // ---------------------------------------------------------------------------
 // Tests

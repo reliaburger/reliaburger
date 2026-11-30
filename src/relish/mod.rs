@@ -385,6 +385,17 @@ pub enum RelishError {
     #[error("cluster initialisation failed: {0}")]
     InitFailed(String),
 
+    /// `relish image` couldn't fetch, check or write an OS image, or a
+    /// release file it reads (a download error, a bad signature, a file
+    /// past its size cap).
+    #[error("{0}")]
+    Image(String),
+
+    /// A `relish os` command failed: the cluster's answer didn't parse, a
+    /// node it named isn't there, or a settings file couldn't be read.
+    #[error("{0}")]
+    Os(String),
+
     /// A new bare-metal cluster's master-key backup can't be confirmed:
     /// no `--yes` and no terminal to ask at.
     #[error(
