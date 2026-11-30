@@ -21,6 +21,15 @@ WITH_TEST_IMAGES = python3 scripts/test-images/mirror.py run --cache "$(TEST_IMA
 # agents point CARGO_TARGET_DIR outside the checkout, and a path into target/
 # then named nothing (#1859).
 TARGET_DIR = $(or $(CARGO_TARGET_DIR),$(CURDIR)/target)
+# nextest builds every test binary unless told which, and a filter only picks
+# what runs, so a gated target that runs one binary names it: $(call
+# only_test,NAME) is `--test NAME`. Building all of them for the six standard
+# client tests ran a 12 GiB, 60 GiB VM out of memory and disk (0.3.5). A run
+# that reuses a built archive (CI's archived gates, the V02 loops) sets
+# NEXTEST_REUSES_BUILD=1: nextest refuses --test beside --archive-file or
+# --binaries-metadata, and the archive already holds the binary.
+NEXTEST_REUSES_BUILD ?=
+only_test = $(if $(NEXTEST_REUSES_BUILD),,--test $(1))
 
 # --- Rust targets ---
 
@@ -65,7 +74,7 @@ test-doc: ## Run doctests (nextest does not run them)
 	$(CARGO) test --doc
 
 test-slow: ## Run required wall-clock acceptance tests
-	$(NEXTEST) --run-ignored=only -E 'binary(integration)'
+	$(NEXTEST) $(call only_test,integration) --run-ignored=only -E 'binary(integration)'
 
 test-images: ## Fetch the pinned test images (with retries) into the local mirror cache
 	python3 scripts/test-images/mirror.py warm --cache "$(TEST_IMAGE_CACHE)"
@@ -95,20 +104,20 @@ test-hollow: ## Run the 20-node hollow-node harness check (#1401), the 100-node,
 	$(NEXTEST) --run-ignored=only -E '(binary(hollow_nodes) & (test(twenty_hollow_nodes) | test(a_hundred_hollow_nodes))) | (binary(reporting_tcp) & test(five_hundred_workers))'
 
 test-upgrade: ## Run all real-binary self-upgrade acceptance tests
-	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) --run-ignored=only -E 'binary(self_upgrade) | binary(self_upgrade_cluster)'
+	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade) $(call only_test,self_upgrade_cluster) --run-ignored=only -E 'binary(self_upgrade) | binary(self_upgrade_cluster)'
 
 test-upgrade-node: ## Run only the single-node self-upgrade tests
-	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) --run-ignored=only -E 'binary(self_upgrade)'
+	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade) --run-ignored=only -E 'binary(self_upgrade)'
 
 test-upgrade-cluster: ## Run only the cluster self-upgrade tests
-	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) --run-ignored=only -E 'binary(self_upgrade_cluster)'
+	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade_cluster) --run-ignored=only -E 'binary(self_upgrade_cluster)'
 
 test-apple: ## Run deferred Apple adapter development tests on Apple silicon
-	RELIABURGER_APPLE_CONTAINER_TESTS=1 $(NEXTEST) --run-ignored=only -E 'test(/^grill::apple::tests::/)'
+	RELIABURGER_APPLE_CONTAINER_TESTS=1 $(NEXTEST) --lib --run-ignored=only -E 'test(/^grill::apple::tests::/)'
 
 test-standard-clients: ## Push and pull through Pickle's TLS listener with docker, podman, skopeo and crane (Linux; prepare with scripts/standard-clients-host.sh)
 	scripts/standard-clients-host.sh
-	$(NEXTEST) --run-ignored=only -E 'binary(suite) & test(/^registry_standard_clients::/)'
+	$(NEXTEST) $(call only_test,suite) --run-ignored=only -E 'binary(suite) & test(/^registry_standard_clients::/)'
 
 # The agent gym (#1086): every scenario on fresh local clusters, scored against
 # ground truth. The default solver is the scripted baseline, which costs
@@ -132,7 +141,7 @@ test-gym-user: ## Test `relish gym run` on a throwaway local cluster (#1683): th
 	python3 scripts/gym/gym.py user --port-base $(GYM_PORT_BASE) --out '$(GYM_OUT)/user'
 
 test-gpu: ## Detect a real NVIDIA GPU (needs the GPU and nvidia-smi)
-	RELIABURGER_GPU_TESTS=1 $(NEXTEST) --run-ignored=only -E 'test(=bun::gpu::tests::nvidia_detector_finds_hardware)'
+	RELIABURGER_GPU_TESTS=1 $(NEXTEST) --lib --run-ignored=only -E 'test(=bun::gpu::tests::nvidia_detector_finds_hardware)'
 
 test-s3: ## Export logs, round-trip a council backup and interrupt a volume-snapshot upload through a throwaway local S3 server, or a real bucket with RELIABURGER_TEST_S3_URL=s3://bucket/prefix and AWS credentials
 	scripts/test-s3.sh $(NEXTEST) --lib --run-ignored=only -E 'test(=ketchup::export::tests::export_to_real_s3_manual) | test(=council::backup::tests::council_backup_round_trips_through_real_s3) | test(=bun::snapshot_worker::tests::an_interrupted_s3_upload_restarts_cleanly)'

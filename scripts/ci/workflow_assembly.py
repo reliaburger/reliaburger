@@ -186,6 +186,11 @@ def make_selection(root, target, *, archived=False, partition=None):
     prefix = (prefix.replace('$(WITH_TEST_IMAGES)', '').replace('$(CURDIR)', str(root))
               .replace('$(TARGET_DIR)', str(root / 'target')))
     suffix = suffix.replace('$(LINUX_EXCLUDE)', LINUX_EXCLUDE if target == 'test-linux' else '')
+    # $(call only_test,NAME) builds only that test binary. An archived owner
+    # passes NEXTEST_REUSES_BUILD=1, and Make leaves the flag out: nextest
+    # refuses --test beside --binaries-metadata.
+    suffix = re.sub(r'\$\(call only_test,([a-z0-9_]+)\)',
+                    lambda match: '' if archived else '--test ' + match.group(1), suffix)
     c.require('$' not in prefix + suffix, 'unknown Make expansion requires review')
     environment = {}
     for token in shlex.split(prefix):

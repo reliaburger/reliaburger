@@ -111,7 +111,7 @@ jobs:
           name: nextest-archive-${{ matrix.os }}
       - name: Loop ${{ matrix.target }} for ${{ env.LOOP_DURATION }}
         run: >-
-          make ${{ matrix.target }}
+          make ${{ matrix.target }} NEXTEST_REUSES_BUILD=1
           NEXTEST="cargo nextest run --archive-file tests.tar.zst --extract-to . --extract-overwrite --workspace-remap . --profile ci --no-tests=fail --stress-duration $LOOP_DURATION"
           2>&1 | tee loop.log
       - name: Summarise

@@ -1682,6 +1682,20 @@ class V02LoopArchiveTests(unittest.TestCase):
         self.assertIsNotNone(limit)
         self.assertGreaterEqual(int(limit.group(1)), self.MIN_BUILD_MINUTES)
 
+    def test_a_make_loop_on_the_archive_tells_make_it_reuses_a_build(self):
+        # The upgrade targets name their binary with `--test`, which nextest
+        # refuses beside --archive-file; NEXTEST_REUSES_BUILD=1 leaves it out.
+        local = (REPO / "scripts" / "release" / "qualify-v02-loops-local.sh").read_text()
+        for name, text in (("v02-loops.yml", self.loops["upgrade"]),
+                           ("qualify-v02-loops-local.sh", local)):
+            with self.subTest(file=name):
+                commands = re.findall(r"make \S+ [^\n]*(?:\n\s+NEXTEST=[^\n]*)?", text)
+                commands = [command for command in commands if "--archive-file" in command
+                            or "$run" in command]
+                self.assertTrue(commands, "the loops run a make target on the archive")
+                for command in commands:
+                    self.assertIn("NEXTEST_REUSES_BUILD=1", command)
+
     def test_the_archive_builds_exactly_the_binaries_the_loops_select(self):
         self.assert_archives_what_the_loops_run(self.loops)
 

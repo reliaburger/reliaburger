@@ -484,7 +484,7 @@ lane_script() {
     local command
     case $lane in
         test-upgrade-*)
-            command="make $lane NEXTEST=\"$run $stress\"" ;;
+            command="make $lane NEXTEST_REUSES_BUILD=1 NEXTEST=\"$run $stress\"" ;;
         council_disaster_recovery|cluster_failover)
             command="RELIABURGER_CLUSTER_TESTS=1 $run --run-ignored=only -E 'binary($lane)' $stress" ;;
         test-storage-owner-death)
