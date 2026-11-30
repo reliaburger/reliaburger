@@ -155,23 +155,71 @@ impl LocalContext {
         probe: impl FnMut(&str) -> Result<(), super::UnreachableCause>,
     ) -> Result<(super::client::BunClient, EndpointChoice), RelishError> {
         self.validate()?;
-        let ca = match ca_cert {
+        let ca = self.ca_or(ca_cert)?;
+        let choice = self.choose_endpoint(probe)?;
+        let client = self.client_with(&choice.endpoint, token, &ca)?;
+        Ok((client, choice))
+    }
+
+    /// A client for `endpoint`, which must be one of this context's nodes
+    /// ([`lists_endpoint`](Self::lists_endpoint)), with this context's
+    /// bearer and CA unless `token` or `ca_cert` overrides them. The caller
+    /// chose the node, so nothing is probed: `--endpoint` or
+    /// `RELIABURGER_ENDPOINT` naming node 2 means node 2 (#2595).
+    pub fn client_at(
+        &self,
+        endpoint: &str,
+        token: Option<&str>,
+        ca_cert: Option<&Path>,
+    ) -> Result<super::client::BunClient, RelishError> {
+        self.validate()?;
+        if !self.lists_endpoint(endpoint) {
+            return Err(RelishError::ClientConfig(format!(
+                "{endpoint} isn't one of the nodes in the relish context for {}",
+                self.owner
+            )));
+        }
+        let ca = self.ca_or(ca_cert)?;
+        self.client_with(endpoint, token, &ca)
+    }
+
+    /// Whether `endpoint` is one of this context's nodes, compared as URLs,
+    /// so `https://10.0.0.1:9117/` is `https://10.0.0.1:9117`. The context's
+    /// token was issued by this cluster, so it may go to any of them, and to
+    /// nothing else.
+    pub fn lists_endpoint(&self, endpoint: &str) -> bool {
+        self.endpoints()
+            .into_iter()
+            .any(|listed| same_endpoint(listed, endpoint))
+    }
+
+    fn client_with(
+        &self,
+        endpoint: &str,
+        token: Option<&str>,
+        ca: &[u8],
+    ) -> Result<super::client::BunClient, RelishError> {
+        Ok(
+            super::client::BunClient::new_with_ca(
+                endpoint,
+                Some(token.unwrap_or(&self.token)),
+                ca,
+            )?
+            .with_service_endpoints(self.service_endpoints_for(endpoint)),
+        )
+    }
+
+    /// The CA at `ca_cert` when given, else this context's own.
+    fn ca_or(&self, ca_cert: Option<&Path>) -> Result<Vec<u8>, RelishError> {
+        match ca_cert {
             Some(path) => std::fs::read(path).map_err(|error| {
                 RelishError::ClientConfig(format!(
                     "can't read the CA certificate {}: {error}",
                     path.display()
                 ))
-            })?,
-            None => self.read_ca()?,
-        };
-        let choice = self.choose_endpoint(probe)?;
-        let client = super::client::BunClient::new_with_ca(
-            &choice.endpoint,
-            Some(token.unwrap_or(&self.token)),
-            &ca,
-        )?
-        .with_service_endpoints(self.service_endpoints_for(&choice.endpoint));
-        Ok((client, choice))
+            }),
+            None => self.read_ca(),
+        }
     }
 
     /// Every endpoint relish may try, in the order it tries them: the one
@@ -395,6 +443,21 @@ pub fn probe_endpoint(endpoint: &str) -> Result<(), super::UnreachableCause> {
         }
     }
     Err(cause)
+}
+
+/// Whether two endpoint URLs name the same API: the same scheme, host and
+/// port, and the same path once a trailing `/` is dropped. Text that isn't a
+/// URL is compared as it is.
+fn same_endpoint(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(left), Ok(right)) => {
+            left.scheme() == right.scheme()
+                && left.host() == right.host()
+                && left.port_or_known_default() == right.port_or_known_default()
+                && left.path().trim_end_matches('/') == right.path().trim_end_matches('/')
+        }
+        _ => left == right,
+    }
 }
 
 /// The host of an `scheme://host[:port][/path]` URL, brackets and all for
@@ -851,6 +914,47 @@ mod tests {
         assert_eq!(
             choice.passed_over[0].cause,
             crate::relish::UnreachableCause::Refused
+        );
+    }
+
+    #[test]
+    fn every_node_in_the_context_is_listed_however_its_url_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let context = three_nodes(root.path());
+        assert!(context.lists_endpoint(NODE_1));
+        assert!(context.lists_endpoint("https://10.77.0.13:9117/"));
+        assert!(!context.lists_endpoint("https://10.77.0.14:9117"));
+        assert!(!context.lists_endpoint("http://10.77.0.11:9117"));
+        assert!(!context.lists_endpoint("https://10.77.0.11:9118"));
+    }
+
+    #[test]
+    fn a_client_for_one_of_the_contexts_nodes_carries_its_token_and_skips_the_probe() {
+        let root = tempfile::tempdir().unwrap();
+        let hierarchy = crate::sesame::ca::generate_ca_hierarchy("probe", b"ikm").unwrap();
+        std::fs::write(
+            root.path().join("root-ca.crt"),
+            crate::sesame::cert::der_to_pem(&hierarchy.root.ca.certificate_der, "CERTIFICATE"),
+        )
+        .unwrap();
+        let context = three_nodes(root.path());
+
+        let client = context.client_at(NODE_3, None, None).unwrap();
+
+        assert_eq!(client.base_url(), NODE_3);
+        assert!(client.sends_token());
+    }
+
+    #[test]
+    fn a_client_for_a_node_outside_the_context_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let error = three_nodes(root.path())
+            .client_at("https://10.0.0.5:9117", None, None)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("isn't one of the nodes"),
+            "{error}"
         );
     }
 

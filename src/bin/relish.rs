@@ -2620,6 +2620,7 @@ async fn main() -> ExitCode {
     reliaburger::relish::client::set_cli_token(cli.token.clone());
     reliaburger::relish::client::set_cli_ca_cert(cli.ca_cert.clone());
     let endpoint = reliaburger::relish::client::set_cli_endpoint(cli.endpoint.clone());
+    reliaburger::relish::client::record_environment();
     if let Some(Command::Agent(options)) = &cli.command {
         return run_agent(options, endpoint.err()).await;
     }
@@ -4491,6 +4492,13 @@ fn finish(result: Result<(), reliaburger::relish::RelishError>) -> ExitCode {
 fn report(error: &reliaburger::relish::RelishError) {
     use reliaburger::relish::{RelishError, UnreachableCause};
     eprintln!("error: {error}");
+    // A 401 while RELIABURGER_* variables override the saved context is
+    // most often a shell still set up for another cluster (#2595).
+    if matches!(error, RelishError::ApiError { status: 401, .. })
+        && let Some(hint) = reliaburger::relish::client::auth_failure_hint()
+    {
+        eprintln!("{hint}");
+    }
     if matches!(
         error,
         RelishError::AgentUnreachable {

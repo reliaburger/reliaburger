@@ -5,9 +5,10 @@ use std::io::{IsTerminal, Write as _};
 use std::time::Duration;
 
 use super::client::BunClient;
+use super::overrides::ContextOverrides;
 use super::wtf::checks::{CheckKind, check_for};
 use super::wtf::findings::{Unit, finding};
-use super::wtf::{WtfFinding, WtfOk, WtfReport, WtfUnknown, collect, diagnose};
+use super::wtf::{WtfFinding, WtfOk, WtfReport, WtfUnknown, check_environment, collect, diagnose};
 use super::{CommandOutcome, OutputFormat, RelishError};
 
 /// Arguments accepted by the diagnostic command body.
@@ -38,21 +39,38 @@ pub enum WtfView {
     Explain,
 }
 
-/// Run `relish wtf` against the configured Bun endpoint.
+/// Run `relish wtf` against the configured Bun endpoint, with the
+/// `environment` check on this machine's `RELIABURGER_*` variables.
 pub async fn run(args: WtfArgs) -> Result<CommandOutcome, RelishError> {
-    run_with_client(args, &BunClient::default_local()).await
+    let overrides = super::client::context_overrides();
+    run_checked(args, &BunClient::default_local(), overrides.as_ref()).await
 }
 
 /// Run `relish wtf` with an explicit client for tests and embedded callers.
+/// It leaves out the `environment` check, which reads this process's
+/// environment.
 pub async fn run_with_client(
     args: WtfArgs,
     client: &BunClient,
 ) -> Result<CommandOutcome, RelishError> {
+    run_checked(args, client, None).await
+}
+
+/// Run `relish wtf`, adding the `environment` check when `overrides` is
+/// given.
+async fn run_checked(
+    args: WtfArgs,
+    client: &BunClient,
+    overrides: Option<&ContextOverrides>,
+) -> Result<CommandOutcome, RelishError> {
     validate_args(&args)?;
     if args.watch {
-        return run_watch(&args, client).await;
+        return run_watch(&args, client, overrides).await;
     }
-    let report = diagnose(&collect(client, args.app.as_deref()).await?);
+    let mut report = diagnose(&collect(client, args.app.as_deref()).await?);
+    if let Some(overrides) = overrides {
+        check_environment(&mut report, overrides);
+    }
     println!("{}", render_report(&report, args.output, args.view)?);
     Ok(report_outcome(&report))
 }
@@ -80,7 +98,11 @@ fn validate_args(args: &WtfArgs) -> Result<(), RelishError> {
     Ok(())
 }
 
-async fn run_watch(args: &WtfArgs, client: &BunClient) -> Result<CommandOutcome, RelishError> {
+async fn run_watch(
+    args: &WtfArgs,
+    client: &BunClient,
+    overrides: Option<&ContextOverrides>,
+) -> Result<CommandOutcome, RelishError> {
     let mut first = true;
     let mut last_outcome = CommandOutcome::Warnings;
     let interrupt = tokio::signal::ctrl_c();
@@ -96,7 +118,10 @@ async fn run_watch(args: &WtfArgs, client: &BunClient) -> Result<CommandOutcome,
         };
         let report = match collected {
             Ok(inputs) => {
-                let report = diagnose(&inputs);
+                let mut report = diagnose(&inputs);
+                if let Some(overrides) = overrides {
+                    check_environment(&mut report, overrides);
+                }
                 last_outcome = report_outcome(&report);
                 report
             }
