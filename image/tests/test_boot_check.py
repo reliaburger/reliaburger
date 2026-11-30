@@ -15,6 +15,13 @@ Any other boot gets 300 s from the check's start, needs no address, and
 doesn't reboot. `BOOT_CHECK_EFIVARS` points the check at a stand-in for
 `/sys/firmware/efi/efivars`, where systemd-boot says a boot is counted.
 
+systemd-boot boots an entry with no tries left when the ESP has nothing
+else, and counts that boot too (#2581): `+0-2` becomes `+0-3`, and
+`LoaderBootCountPath` names it. That version has used up its tries, and
+there's nothing to fall back to, so a reboot would only boot it again. The
+check marks the boot failed and stays up, so the node can be looked at
+instead of rebooting in a loop.
+
 The budget is counted in seconds since boot, not by the wall clock: a
 machine with a flat RTC battery boots behind, and its first NTP sync jumps
 the clock forward, which would otherwise use the budget up at once.
@@ -37,9 +44,21 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-# systemd-boot sets this EFI variable only on a boot whose entry has tries left.
+# systemd-boot sets this EFI variable on every counted boot, even of an
+# entry with no tries left (#2581).
 COUNTED_VARIABLE = "LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 BOOT_CHECK = ROOT / "image" / "mkosi.extra" / "usr" / "lib" / "reliaburger" / "boot-check"
+
+
+def boot_count_path(entry):
+    """`LoaderBootCountPath` as efivarfs shows it: four bytes of attributes,
+    then the renamed entry's path in UTF-16, NUL-terminated."""
+    path = f"\\EFI\\Linux\\{entry}"
+    return b"\x06\x00\x00\x00" + (path + "\0").encode("utf-16-le")
+
+
+# An update's second boot: systemd-boot renamed +2-0 to +1-1 before it.
+SECOND_TRY = "reliaburger-os_2026.49.0+1-1.efi"
 
 STUBS = {
     # Refused, until the HEALTHY_AFTER-th call if that's set.
@@ -66,8 +85,12 @@ STUBS = {
 @unittest.skipUnless(Path("/usr/lib/os-release").exists(), "boot-check reads /usr/lib/os-release")
 class BootCheckTests(unittest.TestCase):
     def run_boot_check(self, counted=False, healthy_after=None, uptime_at_start=42,
-                       no_address=False, streaming=False, kmsg_out=None):
-        """Run the check; return its result and what it asked systemctl."""
+                       no_address=False, streaming=False, kmsg_out=None, entry=SECOND_TRY,
+                       count_bytes=None):
+        """Run the check; return its result and what it asked systemctl.
+
+        A counted boot's `LoaderBootCountPath` names `entry`, or holds
+        `count_bytes` if they're given."""
         with tempfile.TemporaryDirectory() as stub_dir:
             for name, body in STUBS.items():
                 path = Path(stub_dir) / name
@@ -76,7 +99,9 @@ class BootCheckTests(unittest.TestCase):
             efivars = Path(stub_dir) / "efivars"
             efivars.mkdir()
             if counted:
-                (efivars / COUNTED_VARIABLE).write_bytes(b"")
+                if count_bytes is None:
+                    count_bytes = boot_count_path(entry)
+                (efivars / COUNTED_VARIABLE).write_bytes(count_bytes)
             uptime = Path(stub_dir) / "uptime"
             uptime.write_text(f"{uptime_at_start}.17 80.03\n")
             run_dir = Path(stub_dir) / "run"
@@ -200,6 +225,41 @@ class BootCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("reboot", calls)
 
+    def test_a_boot_with_no_tries_left_is_marked_failed_and_does_not_reboot(self):
+        # Both versions bad, or the only one there: systemd-boot booted the
+        # entry anyway and counted it (+0-3). Rebooting would boot it again.
+        result, calls = self.run_boot_check(counted=True, entry="reliaburger-os_2026.49.0+0-3.efi")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("reliaburger: OS ", result.stdout)
+        self.assertIn(" is out of tries (reliaburger-os_2026.49.0+0-3.efi), and systemd-boot had "
+                      "no other version to boot: this boot failed, and the node stays up "
+                      "without rebooting", result.stdout)
+        self.assertEqual(calls, [])
+
+    def test_a_boot_with_no_tries_left_doesn_t_wait_for_bun(self):
+        # It has failed whatever bun does: blessing it would make a version
+        # that failed both its tries the good one.
+        result, calls = self.run_boot_check(counted=True, healthy_after=1,
+                                            entry="reliaburger-os_2026.49.0+0-5.efi")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("bun healthy", result.stdout)
+        self.assertEqual(calls, [])
+
+    def test_the_last_try_still_reboots_so_systemd_boot_can_fall_back(self):
+        # +1-1 became +0-2 for the last of the two tries: tries left before
+        # it, and the previous version is there to fall back to.
+        result, calls = self.run_boot_check(counted=True, entry="reliaburger-os_2026.49.0+0-2.efi")
+        self.assertIn("reliaburger: counted boot failed, rebooting", result.stdout)
+        self.assertIn("reboot", calls)
+
+    def test_a_count_it_can_t_read_is_still_a_counted_boot(self):
+        # Falling back is the safe side: a failed try reboots.
+        for count_bytes in (b"", b"\x06\x00\x00\x00", boot_count_path("rb.efi")):
+            with self.subTest(count_bytes=count_bytes):
+                result, calls = self.run_boot_check(counted=True, count_bytes=count_bytes)
+                self.assertIn("reliaburger: bun not healthy after 150 s", result.stdout)
+                self.assertIn("reboot", calls)
+
 
 class BootCheckUnitTests(unittest.TestCase):
     """The unit, which runs everywhere (no os-release needed)."""
@@ -233,6 +293,13 @@ class BootCheckUnitTests(unittest.TestCase):
                         "systemd-networkd-wait-online.service", "reliaburger-netlog.service",
                         "reliaburger-time-wait.service"):
             self.assertNotIn(network, ordered_after)
+
+    def test_the_check_knows_how_many_tries_an_update_gets(self):
+        # A boot is out of tries when systemd-boot counted more of them
+        # than an update gets; the last try reads +0-2 too.
+        import test_fallback_limit as limit
+
+        self.assertIn(f"\ntries={limit.tries()}\n", BOOT_CHECK.read_text())
 
 
 if __name__ == "__main__":

@@ -607,6 +607,27 @@ and `--force --force` if that's refused. 180 s leaves the check 30 s past its
 budget to reboot by itself. A hardware watchdog (`RuntimeWatchdogSec=`) would
 also cover a kernel or PID 1 that hangs; it isn't armed.
 
+The deadline runs the check's own script (`boot-check deadline`), so the two
+agree on what a counted boot is. `LoaderBootCountPath` means systemd-boot
+counted the boot, not that the entry had tries left: with no other entry on
+the ESP it boots one that has none, renames it (`+0-2` to `+0-3`) and sets
+the variable anyway (#2581). Both versions bad would then reboot in a loop.
+A boot is out of tries when the variable names a `+0-N` entry with N above
+the two tries an update gets (the last try reads `+0-2`). On such a boot
+the check says so on the console and in the journal and exits non-zero, so
+`boot-complete.target` fails and the entry is never blessed, and neither the
+check nor the deadline reboots: the node stays up to be looked at. bun reads
+the variable the same way (`BootCount` in `src/os/slot.rs`), and a
+`Rebooting` update whose target boots out of tries becomes `Failed`. A
+count that can't be read is a try with tries left, the side that falls
+back.
+
+journald syncs its files 10 s after a write (`SyncIntervalSec=10s`, #2583),
+not its default 5 minutes. Until a sync, what reaches the disk is up to the
+kernel's writeback and Btrfs's commits: a reset 90 s into a hung QEMU boot
+kept only its first 35 s, and wyse-1's 20-minute boot its first 12. A sync
+only follows a write, so an idle node doesn't pay for it.
+
 The 150 s and the two tries are a trade between the two ways the check can
 be wrong, and on the 3040 three tries can't satisfy both. Too long, and a
 broken update falls back too slowly: each try costs the budget plus about

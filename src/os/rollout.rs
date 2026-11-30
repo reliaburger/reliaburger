@@ -279,13 +279,8 @@ async fn watch<C: OsControl>(
         return timed_out
             .then(|| format!("not back after {} minutes", UPDATE_TIMEOUT.as_secs() / 60));
     };
-    // Done only once the boot is blessed: a trial boot can still fail its
-    // boot check and fall back, and the leader polls only nodes that are
-    // updating.
-    if probe.os_version.as_deref() == Some(target) && probe.healthy && !probe.trial {
-        enter(node, OsNodePhase::Done, now);
-        return None;
-    }
+    // A failure first: a target booted with no tries left runs, answers
+    // and isn't on trial, and has still failed (#2581).
     if let OsUpdateState::Failed {
         target: failed,
         reason,
@@ -293,6 +288,13 @@ async fn watch<C: OsControl>(
         && failed == target
     {
         return Some(reason.clone());
+    }
+    // Done only once the boot is blessed: a trial boot can still fail its
+    // boot check and fall back, and the leader polls only nodes that are
+    // updating.
+    if probe.os_version.as_deref() == Some(target) && probe.healthy && !probe.trial {
+        enter(node, OsNodePhase::Done, now);
+        return None;
     }
     timed_out.then(|| {
         format!(
@@ -788,6 +790,41 @@ mod tests {
         assert_eq!(resumed.rollout_id, "r1-retry");
         assert_eq!(resumed.phase, OsRolloutPhase::Running);
         assert_eq!(resumed.nodes[0].phase, OsNodePhase::Pending);
+    }
+
+    /// Both versions bad: systemd-boot boots the target with no tries
+    /// left, so the node runs it, bun answers and nothing's on trial, but
+    /// the node reports the update failed (#2581). That pauses the rollout
+    /// rather than counting the node done and sending the next one a version
+    /// that failed every try.
+    #[tokio::test]
+    async fn a_target_running_out_of_tries_pauses_the_rollout() {
+        let fleet = Fleet::default();
+        let mut rollout = three_nodes();
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        fleet.answers(
+            "10.0.0.3:9117",
+            Some(OsProbe {
+                os_version: Some("2026.42.0".into()),
+                healthy: true,
+                update: OsUpdateState::Failed {
+                    target: "2026.42.0".into(),
+                    reason: "2026.42.0 failed its boot checks and is out of tries".into(),
+                },
+                trial: false,
+            }),
+        );
+        rollout = step(rollout, &fleet, &context(100)).await;
+        assert!(
+            matches!(&rollout.nodes[0].phase, OsNodePhase::Failed { reason } if reason.contains("out of tries")),
+            "{:?}",
+            rollout.nodes[0].phase
+        );
+        assert!(
+            matches!(&rollout.phase, OsRolloutPhase::Paused { .. }),
+            "{:?}",
+            rollout.phase
+        );
     }
 
     /// A node refuses to stage an image whose bun speaks other cluster
