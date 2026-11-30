@@ -3973,9 +3973,17 @@ async fn main() -> ExitCode {
                 LocalAction::Stop => Action::Stop,
                 LocalAction::Destroy => Action::Destroy,
             };
-            lifecycle::run(action, &name, node.as_deref(), yes, cli.output)
-                .await
-                .map_err(|error| reliaburger::relish::RelishError::InitFailed(format!("{error:#}")))
+            let outcome =
+                lifecycle::run_command(action, &name, node.as_deref(), yes, cli.output).await;
+            // A cluster that doesn't exist exits 5, as `not_found` does in
+            // the agent envelope; any other failure exits 1 (#2577).
+            return match outcome {
+                Err(error) => {
+                    report(&error);
+                    ExitCode::from(lifecycle::failure_exit_code(&error))
+                }
+                outcome => finish_outcome(outcome),
+            };
         }
         Command::Setup(options) => {
             let SetupOptions {

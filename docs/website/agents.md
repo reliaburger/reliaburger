@@ -274,6 +274,11 @@ The process exits 1 when an app wasn't ready, and 3, 4 or 5, with `ok:
 false` and an `error.code`, when the apply itself failed. An apply changes
 the cluster, so ask your human first.
 
+`relish local status -o json` prints the local cluster's status as plain
+JSON, but when there's no cluster by that name it fails in the envelope:
+`"command": "local status"`, `error.code` `not_found`, the command that
+creates the cluster in `hint`, and exit 5.
+
 ## Commands
 
 | Command | What it does |

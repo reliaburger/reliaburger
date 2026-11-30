@@ -258,7 +258,8 @@ cluster create --bare-metal` or `relish machines claim --create`:
 | `stick/seeds/<mac>.seed` | a seed per machine, for an `RBSEED` stick |
 
 `relish local destroy --yes` removes a cluster's VMs, credentials and state
-and keeps the cache. `relish uninstall` then removes the CLI, the tools, the
+and keeps the cache. After that, `relish local status` answers `no local
+cluster named "laptop"` and exits `5` (see [exit codes](#exit-codes)). `relish uninstall` then removes the CLI, the tools, the
 cache and the Lima home (plus `context.lock` when no `context.json` is left),
 and leaves anything else under `~/.reliaburger`.
 
@@ -490,6 +491,15 @@ With `-o json` or `-o yaml`, `apply` and `deploy` against an agent that
 doesn't answer still print the plan of what they would have done, as data,
 then exit `1` with `nothing was deployed` on stderr. The JSON parses either
 way, so check the exit code before you trust it.
+
+`relish local` exits `1` when an action fails, including `status` on a
+cluster that isn't ready. When the cluster `--name` names doesn't exist on
+this machine, because it was never created or `relish local destroy` removed
+it, every `relish local` action exits `5`, the code `not_found` has in the
+agent envelope. Human output says so in one line on stderr and names the
+command that creates it. `relish local status -o json` (or `-o yaml`) then
+prints a failed envelope with `"command": "local status"` and `error.code`
+`not_found`; when the cluster exists, its JSON is the status itself.
 
 `relish exec` exits with the remote command's own exit code, so
 `relish exec web ls /ready` works in a shell `if`. It exits `1` when it

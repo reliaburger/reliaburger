@@ -294,6 +294,10 @@ apply went through; <code>data.ready</code> says whether every app got there bef
 replicas, what it's doing and, when the cluster knows, why it isn't ready.
 The process exits 1 when an app wasn't ready, and 3, 4 or 5, with <code>ok: false</code> and an <code>error.code</code>, when the apply itself failed. An apply changes
 the cluster, so ask your human first.</p>
+<p><code>relish local status -o json</code> prints the local cluster's status as plain
+JSON, but when there's no cluster by that name it fails in the envelope:
+<code>"command": "local status"</code>, <code>error.code</code> <code>not_found</code>, the command that
+creates the cluster in <code>hint</code>, and exit 5.</p>
 </section>
 <section class="agents-section" id="commands">
 <h2>Commands <a class="permalink" href="#commands" aria-label="Link to this section">#</a></h2>
