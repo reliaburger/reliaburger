@@ -2,14 +2,13 @@
 """The agent setup playbook's pieces, as the gate runs them (#2557).
 
 The manual's "Setting up a cluster for your human" playbook gives an agent a
-cloud-init file for new machines, sends it to the getting-started chapter to
-remove a cluster built over SSH, and tells it which fields of
-`relish setup -o json` to quote. qualify-ssh-setup.sh --agent-cloud-init and
+cloud-init file for new machines, tells it which fields of
+`relish setup -o json` to quote, and has it quote the report's `teardown`
+command to remove the cluster. qualify-ssh-setup.sh --agent-cloud-init and
 qualify-staged-install.sh --agent use them as the manual has them:
 
   agent_setup.py cloud-init MANUAL KEY_FILE   the agent-cloud-init block's
                                               YAML, with KEY_FILE's public key
-  agent_setup.py removal MANUAL               getting-started's removal steps
   agent_setup.py check REPORT --kind KIND     REPORT is setup's stdout; exits 1
                                               with each problem on stderr
   agent_setup.py next REPORT                  each `next` command, one a line
@@ -18,6 +17,12 @@ qualify-staged-install.sh --agent use them as the manual has them:
   agent_setup.py not-found ENVELOPE           exits 0 only when ENVELOPE, a
                                               `relish local ... -o json`
                                               stdout, is a `not_found` failure
+  agent_setup.py removed ENVELOPE --machines N --expect RESULT
+                                              exits 0 only when ENVELOPE, a
+                                              `setup --ssh ... --remove -o json`
+                                              stdout, removed the cluster: all
+                                              N machines RESULT (removed or
+                                              clean), and the state here gone
 """
 import argparse
 import json
@@ -27,8 +32,6 @@ from pathlib import Path
 START = "<!-- agent-cloud-init:start -->"
 END = "<!-- agent-cloud-init:end -->"
 PLACEHOLDER_KEY = "ssh-ed25519 AAAA...replace-with-your-public-key"
-# The sentence in 00_getting-started.md that introduces the removal steps.
-REMOVAL_ANCHOR = "There's no command to remove such a cluster yet."
 # The fields the playbook's step 4 tells an agent to quote.
 REQUIRED_FIELDS = (
     "nodes",
@@ -73,11 +76,6 @@ def cloud_init(manual, key):
     if yaml.count(PLACEHOLDER_KEY) != 1:
         raise PlaybookError(f"the block doesn't hold the placeholder key {PLACEHOLDER_KEY!r} once")
     return yaml.replace(PLACEHOLDER_KEY, key.strip())
-
-
-def removal_steps(chapter):
-    """The getting-started chapter's steps to remove a node set up over SSH."""
-    return fenced_block(chapter, REMOVAL_ANCHOR, "removal steps")
 
 
 def report_problems(text, kind):
@@ -129,18 +127,17 @@ def next_problems(steps):
 
 
 def teardown_problems(teardown, kind, cluster):
-    if kind == "servers":
-        if not isinstance(teardown, dict) or (teardown.get("kind"), teardown.get("chapter")) != (
-            "manual",
-            "getting-started",
-        ):
-            return [f"teardown is {teardown!r}, not kind manual with chapter getting-started"]
-        return []
-    expected = f"local destroy --name {cluster} --yes"
     if not isinstance(teardown, dict) or teardown.get("kind") != "command":
         return [f"teardown is {teardown!r}, not kind command"]
-    if not str(teardown.get("run", "")).endswith(expected):
-        return [f"teardown runs {teardown.get('run')!r}, not relish {expected}"]
+    run = str(teardown.get("run", ""))
+    if kind == "servers":
+        expected = f"--name {cluster} --remove --yes"
+        if " setup --ssh " not in f" {run}" or not run.endswith(expected):
+            return [f"teardown runs {run!r}, not relish setup --ssh MACHINES {expected}"]
+        return []
+    expected = f"local destroy --name {cluster} --yes"
+    if not run.endswith(expected):
+        return [f"teardown runs {run!r}, not relish {expected}"]
     return []
 
 
@@ -156,6 +153,35 @@ def not_found_problems(text):
     return [] if code == "not_found" else [f"error.code is {code!r}, not 'not_found'"]
 
 
+def removed_problems(text, machines, expect):
+    """Why `text` isn't a `setup remove` envelope that took the cluster off
+    all `machines` machines, each one `expect` (removed or clean), and
+    deleted (or found no) state for it here."""
+    try:
+        envelope = json.loads(text)
+    except json.JSONDecodeError:
+        return ["stdout is not one JSON document"]
+    if not isinstance(envelope, dict) or envelope.get("ok") is not True:
+        return [f"not an answer: {text.strip()[:300]}"]
+    if envelope.get("command") != "setup remove":
+        return [f"command is {envelope.get('command')!r}, not 'setup remove'"]
+    data = envelope.get("data") or {}
+    problems = [] if data.get("confirmed") is True else ["confirmed is not true"]
+    results = [machine.get("result") for machine in data.get("machines") or []]
+    if len(results) != machines:
+        problems.append(f"{len(results)} machines answered, not {machines}")
+    problems += [
+        f"machine {number} is {result!r}, not {expect!r}"
+        for number, result in enumerate(results, start=1)
+        if result != expect
+    ]
+    local = (data.get("local") or {}).get("result")
+    wanted = "deleted" if expect == "removed" else "none"
+    if local != wanted:
+        problems.append(f"the state here is {local!r}, not {wanted!r}")
+    return problems
+
+
 def field(report, path):
     value = report
     for name in path.split("."):
@@ -169,8 +195,6 @@ def main(arguments=None):
     command = commands.add_parser("cloud-init")
     command.add_argument("manual", type=Path)
     command.add_argument("key", type=Path)
-    command = commands.add_parser("removal")
-    command.add_argument("manual", type=Path)
     command = commands.add_parser("check")
     command.add_argument("report", type=Path)
     command.add_argument("--kind", choices=("laptop", "servers"), required=True)
@@ -178,6 +202,10 @@ def main(arguments=None):
     command.add_argument("report", type=Path)
     command = commands.add_parser("not-found")
     command.add_argument("envelope", type=Path)
+    command = commands.add_parser("removed")
+    command.add_argument("envelope", type=Path)
+    command.add_argument("--machines", type=int, required=True)
+    command.add_argument("--expect", choices=("removed", "clean"), required=True)
     command = commands.add_parser("get")
     command.add_argument("report", type=Path)
     command.add_argument("field")
@@ -186,8 +214,6 @@ def main(arguments=None):
     try:
         if options.command == "cloud-init":
             print(cloud_init(options.manual.read_text(), options.key.read_text()), end="")
-        elif options.command == "removal":
-            print(removal_steps(options.manual.read_text()), end="")
         elif options.command == "check":
             problems = report_problems(options.report.read_text(), options.kind)
             for problem in problems:
@@ -195,6 +221,12 @@ def main(arguments=None):
             return 1 if problems else 0
         elif options.command == "not-found":
             problems = not_found_problems(options.envelope.read_text())
+            for problem in problems:
+                print(problem, file=sys.stderr)
+            return 1 if problems else 0
+        elif options.command == "removed":
+            text = options.envelope.read_text()
+            problems = removed_problems(text, options.machines, options.expect)
             for problem in problems:
                 print(problem, file=sys.stderr)
             return 1 if problems else 0

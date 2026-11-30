@@ -1690,15 +1690,28 @@ async fn fire_due_schedules(state: &ApiState, cursor: &mut Option<String>, cron:
     // The read owns what it touches, so the cache goes in and comes back
     // out, as the run tracker does. A failed read starts it afresh.
     let mut moved = std::mem::take(cron);
-    let Some((observed, due, returned)) = read_control(state, move |view| {
+    let Some((scheduled, observed, due, returned)) = read_control(state, move |view| {
+        let scheduled = view
+            .arrays
+            .jobs()
+            .definitions()
+            .any(|(_, record)| record.definition.cron.is_some());
         let due = due_schedules(view.arrays, at, minute, after.as_deref(), &mut moved);
-        (view.arrays.cron_observed_minute(), due, moved)
+        (scheduled, view.arrays.cron_observed_minute(), due, moved)
     })
     .await
     else {
         return;
     };
     *cron = returned;
+    // With no schedule the high-water mark guards nothing, so an idle
+    // cluster writes nothing: the entry was one Raft write a minute on
+    // every voter for nothing (#2587). The mark already written stays, and
+    // a schedule added later is stamped with its registration minute, so
+    // no minute the cluster has passed can fire.
+    if !scheduled {
+        return;
+    }
     if observed.is_none_or(|seen| minute > seen) {
         if write_task_array(state, TaskArrayWrite::CronObserve { minute })
             .await

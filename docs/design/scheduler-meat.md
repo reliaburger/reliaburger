@@ -815,8 +815,13 @@ is `src/bun/task_array_leader.rs`.
   --acknowledge-side-effects`, which writes `Replay`. Without
   `replay_unknown`, an attempt that times out or ends `Unknown` on a live
   worker is treated the same way: the task isn't retried.
-- **Cron.** The leader observes each UTC minute once (`CronObserve`) and
-  claims every matching minute of every schedule as one run. `overlap =
+- **Cron.** While any definition has a schedule, the leader observes each
+  UTC minute once (`CronObserve`, the store's high-water mark: no minute
+  older than it fires) and claims every matching minute of every schedule as
+  one run. With no schedule it writes nothing, so an idle cluster's Raft log
+  doesn't grow (#2587); the mark already written stays, and a schedule added
+  later is stamped with its registration minute, so neither a new leader nor
+  a clock stepped back fires a minute the cluster has passed. `overlap =
   "forbid"` (the default) skips an occurrence while a run is active; `allow`
   starts another. Minutes missed while no leader was available are skipped,
   not replayed (`MissedRunPolicy::Skip`). An occurrence with no active-run
@@ -1121,7 +1126,7 @@ Each tick (`SYNC_INTERVAL`, one second) the leader:
 4. Commits the whole batch as one `TaskArrayWrite::Tick` entry (`tick_entries`; at most `MAX_TICK_WRITES` = 1,024 writes per entry, so more would split). The state machine refuses a `Tick` holding anything but those four progress writes, and otherwise applies each on its own: a refused write (an array pruned since planning, a stale `Unknown`) leaves its array unchanged and is reported by array in `TaskArrayApplied::Ticked` / `CouncilResponse::TaskArrayTicked`; the others apply.
 5. Once the entry has committed, re-reads the committed state and, if it still leads, calls each node the entry gave a chunk (or a new attempt at one) that this tick's own request didn't list (`follow_ups`, #1360). Without this a grant waited a whole tick for the next request, so a held chunk turned over once every two ticks. A node whose call is still out gets no follow-up; its grant goes with its next regular request. The follow-up's control version is read after the commit, so it's never older than the tick's own and each node's fence only moves forward; the next tick collects the answer, and when a node answers twice in one tick `latest_per_node` keeps the later answer (a node reports every finished chunk until the leader retires it). A node with fresh grants every tick is called twice a tick, which costs it a second fence write and fsync per tick.
 
-The dispatch loop therefore writes at most one Raft entry per tick, however many arrays run, plus a `CronObserve` once a minute and one entry per cron fire. The 0.2.0 budget (#668, D18) is at most three entries a second. `make bench-task-arrays` reports the tick's cost in the `leader_tick` group, with 64 arrays on three nodes (about 1.1 ms of planning and applying on the development laptop) and with one array of one-task chunks on ten nodes (about 160 µs).
+The dispatch loop therefore writes at most one Raft entry per tick, however many arrays run, plus a `CronObserve` once a minute while any definition has a schedule (none otherwise, #2587) and one entry per cron fire. The 0.2.0 budget (#668, D18) is at most three entries a second. `make bench-task-arrays` reports the tick's cost in the `leader_tick` group, with 64 arrays on three nodes (about 1.1 ms of planning and applying on the development laptop) and with one array of one-task chunks on ten nodes (about 160 µs).
 
 **Accepted-range bound.** `TaskArrayState` records the grant (`node → attempt → chunks`) whose report retired each chunk, so results and logs can be fetched from the node that ran it. One-task chunks finishing out of order across many nodes split that record into a range per chunk: 65,536 chunks on ten nodes reached 875 KiB of replicated state. Past `MAX_ACCEPTED_RANGES` (4,096) ranges the per-node record folds into `accepted_folded` (`attempt → chunks`), where the same chunks merge into a few ranges; the worst shape stays under 60 KiB. Folding drops the owner but keeps the attempt, which still fences a result row on its own because each attempt of a chunk is granted to exactly one node. `accepted_grant` returns `owner: None` for a folded chunk, and the results and logs endpoints then ask every node for that grant.
 

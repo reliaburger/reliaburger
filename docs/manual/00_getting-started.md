@@ -68,18 +68,23 @@ the `ufw` rule to add, or the SSH tunnel to use instead. The
 [Linux servers guide](https://github.com/reliaburger/reliaburger/blob/main/docs/linux-servers.md)
 covers doing all this by hand.
 
-There's no command to remove such a cluster yet. On each machine, stop Bun,
-unmount what it left mounted for its workloads, delete its files, then
-reboot: the firewall tables and eBPF programs it loaded stay in the kernel
-until the machine restarts.
+To remove such a cluster, name the same machines with `--remove`:
 
 ```sh
-sudo systemctl disable --now reliaburger.service
-findmnt -rn -o TARGET | grep '^/var/lib/reliaburger' | sort -r | xargs -r sudo umount
-sudo rm -rf /etc/reliaburger /var/lib/reliaburger /etc/systemd/system/reliaburger.service \
-  /usr/local/bin/bun /usr/local/bin/bun-* /usr/local/bin/relish
-sudo reboot
+relish setup --ssh ubuntu@10.0.0.1,ubuntu@10.0.0.2,ubuntu@10.0.0.3 --remove
 ```
+
+It checks every machine first, shows what it found on each, and asks before
+it changes anything; `--yes` skips the question. On each machine it stops
+Bun and the workloads it left running, unmounts what they used, deletes
+`/etc/reliaburger`, `/var/lib/reliaburger`, the unit and the binaries, and
+drops the `reliaburger` firewall tables, the iptables rules for containers
+and the eBPF programs, so no reboot is needed. Once every machine is clean
+it deletes this computer's state and saved context for the cluster; if one
+fails, it keeps them, so you can run the same command again. Run twice, it
+finds nothing the second time. `--name` picks the cluster when you gave
+setup one, and the command refuses machines that aren't that cluster's.
+Setup's own report prints the exact command.
 
 Setup saves an admin credential for the cluster in `~/.reliaburger/context.json`
 (readable only by you), so every `relish` command on this machine reaches the
