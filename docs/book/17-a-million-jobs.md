@@ -1782,6 +1782,60 @@ the one entry now dominates. With the tick at one entry a
 second plus a cron observation a minute, the leader stays inside the 0.2.0
 budget of three Raft entries a second (#668).
 
+### A minute nobody asked about
+
+That cron observation turned out to be the busiest thing an idle cluster did.
+In November 2026 we traced the disk of an idle one-node appliance under QEMU:
+no apps, no jobs, no schedules, and it still wrote 10.9 MB in ten minutes,
+1.5 to 1.9 GB a day ([#2587](https://github.com/reliaburger/reliaburger/issues/2587)).
+On a Wyse 3040's eMMC that's flash wear for nothing. About 0.7 GB of it was one
+Raft entry, `TaskArrayWrite::CronObserve { minute }`, which the leader
+committed every minute whether or not any definition had a schedule. A Raft
+entry is small, but every voter appends it to its log and fsyncs, and btrfs
+turns each fsync into tree-log and metadata writes, every metadata block twice.
+
+Why does the entry exist at all? It's the cluster's cron clock high-water
+mark. Each definition remembers the last minute it fired, so it can't fire the
+same minute twice. The store-wide mark covers the rest: a leader whose clock
+runs behind, or a clock stepped backwards, can't fire any minute older than one
+the cluster has already seen go by, because `fire_due_schedules` returns early
+and `admit_job` claims a `Fire` for an older minute without starting a run.
+Minutes that pass with no leader are skipped, not replayed, and the mark is
+what makes "passed" mean the same thing on every leader.
+
+With no schedule, though, the mark guards nothing. So the leader now reads, in
+the same `read_control` closure that finds the due schedules, whether any
+definition has a schedule at all, and returns before writing when none has:
+
+```rust
+let scheduled = view.arrays.jobs().definitions()
+    .any(|(_, record)| record.definition.cron.is_some());
+// ...
+if !scheduled {
+    return;
+}
+```
+
+Is the guarantee still whole? The mark the leader wrote while schedules last
+existed stays in the store, so a clock that has gone back still can't get under
+it. A schedule that appears later is stamped with its registration minute,
+which already stops it firing anything earlier, and the first tick that finds it
+writes `CronObserve` for the current minute before firing, exactly as before.
+The entry's format didn't change, so 0.3.5 needed no `protocol` bump.
+
+Three tests in `tests/suite/task_arrays.rs` pin it down, all with the manual
+`CronClock`. `an_idle_leader_with_no_schedules_writes_no_raft_entries` moves
+the clock on five minutes and checks the Raft log didn't grow; before the fix it
+grew by one entry a minute. `a_leader_with_a_schedule_observes_each_new_minute`
+checks nothing changed once a schedule exists.
+`a_schedule_added_after_an_idle_spell_never_fires_an_observed_minute` fires a
+schedule, stops it, lets idle minutes pass without a write, sets the clock back
+and adds a new schedule. The new one waits for the observed minute, fires once
+there and once more later, and never before.
+
+The other two writers in that trace were the metrics and rollup flushes;
+[Watching Everything](06-watching-everything.md#writing-less) has those.
+
 ### A run nobody can take
 
 Linux turns `[process_workloads] mount_isolation` on by default, and host

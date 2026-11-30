@@ -1218,6 +1218,194 @@ async fn a_cron_occurrence_fires_only_when_the_cron_clock_reaches_its_minute() {
     );
 }
 
+/// An idle leader with no schedules writes nothing to Raft as the minutes
+/// pass. Before #2587 it committed a `CronObserve` every minute whatever
+/// the store held, and on a small node that one entry, fsynced on every
+/// voter, was about 0.7 GB of disk writes a day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_leader_with_no_schedules_writes_no_raft_entries() {
+    let start = reliaburger::meat::batch_ids::epoch_now_secs() / 60 * 60;
+    let clock = CronClock::manual(start);
+    let harness = Harness::start_with_cron_clock(Options::processes(true), clock.clone()).await;
+    let council = harness.council.as_ref().unwrap();
+    let log = harness.council_log.clone().unwrap();
+    // A few leader ticks (50 ms each) to settle whatever startup writes.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = raft_writes::last_index(&log).await;
+
+    for minute in 1..=5 {
+        clock.set(start + minute * 60);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    assert_eq!(
+        raft_writes::last_index(&log).await,
+        before,
+        "the idle leader wrote to Raft with no schedule to guard"
+    );
+    assert_eq!(
+        council
+            .desired_state()
+            .await
+            .task_arrays
+            .cron_observed_minute(),
+        None
+    );
+}
+
+/// Register an every-minute schedule called `name`, as `relish` would.
+async fn put_every_minute_schedule(harness: &Harness, name: &str) {
+    let body = json!({"name":name,"definition":{"template":{"runtime":"process","exec":SHELL,"command":["-c","exit 0"]},"cron":{"expression":"* * * * *"}}});
+    let response = harness
+        .http
+        .post(format!("{}/v1/jobs/runs", harness.base_url))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+}
+
+/// Wait until the store's cron high-water mark reaches `minute`.
+async fn wait_for_observed_minute(council: &CouncilNode, minute: i64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while council
+        .desired_state()
+        .await
+        .task_arrays
+        .cron_observed_minute()
+        != Some(minute)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the leader never observed minute {minute}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The cron-fired runs of `name`, by minute.
+async fn cron_minutes(council: &CouncilNode, name: &str) -> Vec<i64> {
+    let mut minutes: Vec<i64> = council
+        .desired_state()
+        .await
+        .task_arrays
+        .jobs()
+        .runs()
+        .filter(|(_, run)| run.name == name)
+        .filter_map(|(_, run)| match run.trigger {
+            reliaburger::meat::job::RunTrigger::Cron { minute } => Some(minute),
+            _ => None,
+        })
+        .collect();
+    minutes.sort_unstable();
+    minutes
+}
+
+/// With a schedule, the leader still records every new minute it reaches
+/// before it fires anything, as it did before #2587.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_with_a_schedule_observes_each_new_minute() {
+    let start = reliaburger::meat::batch_ids::epoch_now_secs() / 60 * 60;
+    let clock = CronClock::manual(start + 10 * 60);
+    let harness = Harness::start_with_cron_clock(Options::processes(true), clock.clone()).await;
+    let council = harness.council.as_ref().unwrap();
+    put_every_minute_schedule(&harness, "nightly").await;
+    let first = ((start + 10 * 60) / 60) as i64;
+    wait_for_observed_minute(council, first).await;
+    clock.set(start + 11 * 60);
+    wait_for_observed_minute(council, first + 1).await;
+    clock.set(start + 12 * 60);
+    wait_for_observed_minute(council, first + 2).await;
+}
+
+/// A schedule that appears after an idle spell still never fires a minute
+/// older than the newest one the cluster observed: the idle leader stops
+/// writing `CronObserve`, but the high-water mark it wrote while schedules
+/// existed stays, and a clock that goes back can't get under it (#2587).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schedule_added_after_an_idle_spell_never_fires_an_observed_minute() {
+    let start = reliaburger::meat::batch_ids::epoch_now_secs() / 60 * 60;
+    let clock = CronClock::manual(start + 10 * 60);
+    let harness = Harness::start_with_cron_clock(Options::processes(true), clock.clone()).await;
+    let council = harness.council.as_ref().unwrap();
+    let log = harness.council_log.clone().unwrap();
+    let observed = ((start + 10 * 60) / 60) as i64;
+
+    // One schedule fires at the observed minute, then stops: the cluster
+    // has no schedule left.
+    put_every_minute_schedule(&harness, "first").await;
+    wait_for_observed_minute(council, observed).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while cron_minutes(council, "first").await.is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "first never fired");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let response = harness
+        .http
+        .post(format!("{}/v1/stop/first/default", harness.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+
+    // Idle minutes go by without a Raft write.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = raft_writes::last_index(&log).await;
+    for minute in 11..=15 {
+        clock.set(start + minute * 60);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(raft_writes::last_index(&log).await, before);
+
+    // The clock goes back past the observed minute, and a new schedule
+    // arrives. Its registration minute comes from the wall clock, earlier
+    // than the cron clock, so only the high-water mark holds it back.
+    clock.set(start + 9 * 60);
+    put_every_minute_schedule(&harness, "later").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cron_minutes(council, "later").await, Vec::<i64>::new());
+    assert_eq!(
+        council
+            .desired_state()
+            .await
+            .task_arrays
+            .cron_observed_minute(),
+        Some(observed)
+    );
+
+    // At the observed minute it fires once, and no earlier.
+    clock.set(start + 10 * 60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while cron_minutes(council, "later").await.is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "never fired");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // A later minute is claimed as usual: fired, or skipped if the first
+    // run is still going (`overlap = "forbid"`), but never an earlier one.
+    clock.set(start + 16 * 60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while council
+        .desired_state()
+        .await
+        .task_arrays
+        .jobs()
+        .definition("default", "later")
+        .and_then(|record| record.last_observed_minute)
+        != Some(observed + 6)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never claimed again"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let later = cron_minutes(council, "later").await;
+    assert_eq!(later.first(), Some(&observed), "{later:?}");
+    assert!(later.iter().all(|minute| *minute >= observed), "{later:?}");
+    assert_eq!(cron_minutes(council, "first").await, vec![observed]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn toml_apply_routes_ordinary_jobs_and_hooks_through_common_runs() {
     let harness = Harness::start(Options::processes(true)).await;
