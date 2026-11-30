@@ -328,6 +328,17 @@ class ArchivedBinaries(unittest.TestCase):
         self.assertEqual(set(self.w.ARCHIVED_BINARIES), wanted)
         self.assertEqual(len(self.w.ARCHIVED_BINARIES), len(set(self.w.ARCHIVED_BINARIES)))
 
+    def test_each_archived_owner_built_locally_builds_only_the_binaries_it_runs(self):
+        # Run outside CI, an owner builds just its own binaries; inside CI it
+        # reuses the archive and names none (nextest refuses --test there).
+        for gate in self.w.ARCHIVED_GATES:
+            with self.subTest(gate=gate):
+                selectors, _ = self.w.make_selection(REPO, self.w.OWNERS[gate][1])
+                named = {selectors[i + 1] for i, word in enumerate(selectors[:-1]) if word == '--test'}
+                self.assertEqual(named, self.binaries(selectors))
+                archived, _ = self.w.make_selection(REPO, self.w.OWNERS[gate][1], archived=True)
+                self.assertNotIn('--test', archived)
+
     def test_each_archived_binary_is_an_integration_test_target(self):
         for name in self.w.ARCHIVED_BINARIES:
             with self.subTest(binary=name):
