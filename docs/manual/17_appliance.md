@@ -861,7 +861,7 @@ shows secrets, tokens or environment variables.
 | 1 Status | who the machine is, then `relish status`'s lines and `wtf`'s counts, the ones that need attention first | the machine, bun's summary, `wtf` every five minutes |
 | 2 Metrics | CPU, memory, the data partition and the network, with four minutes of history | the machine |
 | 3 Workloads | the instances on this node: state, restarts, CPU and memory | bun (`/v1/top`) |
-| 4 Cluster | gossip's members and Raft's leader, term and quorum, then every node's role, applied and log index and lag | bun's summary and every node's council view |
+| 4 Cluster | gossip's members, the membership updates this node has received and sent, and its last change; Raft's leader, term and quorum, then every node's role, applied and log index and lag | bun's summary and every node's council view |
 | 5 Versions | the OS image, kernel, bun, runc, systemd and Buildah | the machine |
 | 6 Logs | the journal of `reliaburger` and `reliaburger-boot-check` | `journalctl` |
 

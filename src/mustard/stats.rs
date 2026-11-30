@@ -19,6 +19,7 @@ pub struct GossipStats {
 #[derive(Debug, Default)]
 struct Counters {
     updates_received: AtomicU64,
+    updates_sent: AtomicU64,
     /// Unix milliseconds of the last membership change. Zero means none
     /// yet: the atomic can't hold an `Option`, and no real change happens
     /// at the epoch. [`GossipStats::last_change_unix_ms`] turns it back
@@ -37,6 +38,12 @@ impl GossipStats {
             .fetch_add(count, Ordering::Relaxed);
     }
 
+    /// Count `count` membership updates sent in one message.
+    pub fn record_sent(&self, count: usize) {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        self.inner.updates_sent.fetch_add(count, Ordering::Relaxed);
+    }
+
     /// Stamp a membership change at `unix_ms`.
     pub fn record_change(&self, unix_ms: u64) {
         self.inner
@@ -47,6 +54,12 @@ impl GossipStats {
     /// Membership updates received since the node started.
     pub fn updates_received(&self) -> u64 {
         self.inner.updates_received.load(Ordering::Relaxed)
+    }
+
+    /// Membership updates sent since the node started, counting each
+    /// datagram that carried one, whether or not it arrived.
+    pub fn updates_sent(&self) -> u64 {
+        self.inner.updates_sent.load(Ordering::Relaxed)
     }
 
     /// When membership last changed, Unix milliseconds; `None` before the
@@ -72,9 +85,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fresh_node_has_received_nothing_and_seen_no_change() {
+    fn a_fresh_node_has_received_and_sent_nothing_and_seen_no_change() {
         let stats = GossipStats::default();
         assert_eq!(stats.updates_received(), 0);
+        assert_eq!(stats.updates_sent(), 0);
         assert_eq!(stats.last_change_unix_ms(), None);
     }
 
@@ -84,8 +98,10 @@ mod tests {
         let reader = stats.clone();
         stats.record_updates(3);
         stats.record_updates(2);
+        stats.record_sent(4);
         stats.record_change(1_700_000_000_000);
         assert_eq!(reader.updates_received(), 5);
+        assert_eq!(reader.updates_sent(), 4);
         assert_eq!(reader.last_change_unix_ms(), Some(1_700_000_000_000));
     }
 }

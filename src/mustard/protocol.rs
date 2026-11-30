@@ -719,6 +719,7 @@ impl<T: MustardTransport> MustardNode<T> {
     /// dead to its peers, and the log is how an operator finds out why.
     async fn send(&mut self, target: SocketAddr, message: &GossipMessage) {
         self.note_sent(message);
+        self.stats.record_sent(message.payload.updates().len());
         if let Err(error) = self.transport.send(target, message).await
             && let Some(line) = self.send_failures.record(Instant::now(), target, &error)
         {
@@ -2664,6 +2665,34 @@ mod tests {
 
         assert_eq!(stats.updates_received(), 1);
         assert!(stats.last_change_unix_ms() >= first_change);
+    }
+
+    #[tokio::test]
+    async fn sent_updates_are_counted_as_they_leave() {
+        let net = InMemoryNetwork::new();
+        let t1 = net.register(addr(1)).await;
+        let t2 = net.register(addr(2)).await;
+        let node1 = MustardNode::new(NodeId::new("n1"), addr(1), fast_config(), t1);
+        let mut node2 = MustardNode::new(NodeId::new("n2"), addr(2), fast_config(), t2);
+        let stats = node2.stats();
+        assert_eq!(stats.updates_sent(), 0);
+
+        let updates = vec![MembershipUpdate {
+            node_id: NodeId::new("n3"),
+            address: addr(3),
+            state: NodeState::Alive,
+            incarnation: 1,
+        }];
+        let ping = GossipMessage::new(NodeId::new("n1"), 1, GossipPayload::Ping { updates });
+        node1.transport.send(addr(2), &ping).await.unwrap();
+        let (from, message) = node2.transport.recv().await.unwrap();
+        node2.handle_message(from, message).await;
+
+        // node2 answers the ping, and the answer carries what it has queued.
+        let (_, reply) = node1.transport.recv().await.unwrap();
+        let carried = u64::try_from(reply.payload.updates().len()).unwrap();
+        assert!(carried > 0, "the answer piggybacks the news about n3");
+        assert_eq!(stats.updates_sent(), carried);
     }
 
     #[tokio::test(start_paused = true)]

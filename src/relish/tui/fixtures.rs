@@ -284,6 +284,7 @@ impl TestScenario {
             gossip: Section::complete(GossipSection {
                 members: 3,
                 updates_received: 1_204,
+                updates_sent: 1_388,
                 last_change_unix_ms: Some(now_ms - 600_000),
             }),
             versions: Section::from_nodes(
