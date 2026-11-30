@@ -11504,6 +11504,147 @@ measuring itself, and splitting the fleet across machines
 ([#1413](https://github.com/reliaburger/reliaburger/issues/1413)) is how
 we'll find out how much.
 
+### The client that timed itself
+
+The API's slowdown at 1,000 nodes
+([#1412](https://github.com/reliaburger/reliaburger/issues/1412)) didn't
+survive a closer look either, at least not as the leader's. We added an
+outside prober, a `curl` loop in its own process sending an apply to the same
+leader once a second, and timed the leader's own API layer from a request's
+arrival to its response headers. At the same moment the harness said a small
+apply took 759 ms at the median, `curl` said 20 ms and the leader said 2 to
+55 ms. The harness's client ran on the fleet's tokio runtime, next to a
+thousand hollow agents keeping seven cores busy, and a 50 ms sleep in that
+process woke up as much as 1.8 s late. The client was timing its own queue for
+a worker thread.
+
+So the client moved out. `hollow_api_client` is another test in the same
+binary, marked `#[ignore = "subprocess fixture for run_fleet's API client"]`,
+and the harness starts it the way it starts the council: the test binary runs
+itself with `--exact hollow_api_client --ignored`. The parent writes the
+configs into a temporary directory, the child applies them in name order and
+prints one `hollow-apply <microseconds>` line each, and the parent reads them
+back. The child has a runtime of its own and nothing else on it, and its
+startup happens before the clock starts.
+
+The fleet's starvation didn't stop mattering, though; it just stopped hiding.
+A task on the fleet's runtime now sleeps 50 ms over and over and adds up how
+late each sleep wakes, per phase, into the report's `fleet_runtime_lag`. A
+starved fleet now shows up as a starved fleet.
+
+### One node's share
+
+The profile did find real work on the leader that grew faster than the fleet.
+Every placement reconciler polls `GET /v1/placements/{node}` every two
+seconds, so a thousand nodes send about 500 polls a second. Each poll cloned
+the desired state, then walked every app's placements to find the polling
+node's, and for every app called `rollout::app_shares`, which works out the
+rollout share of *every* node the app is placed on, so that `plan_release`
+could plan them all and the handler could keep one. That's O(N) work for one
+poll and O(N²) a second. It also held the borrow of the aggregated reports'
+`watch` channel through all of it, and checked report freshness with
+`stale_nodes.contains`, a linear scan of a `Vec`, reading the clock once per
+check.
+
+None of that work depends on which node is asking. So it's done once per
+change, in a `PlacementIndex` (`src/cluster/placement_index.rs`) that the API
+state keeps behind a `tokio::sync::Mutex`. It holds two things: each node's
+apps and their ordinals, and, for each app whose spec is rolling out, the set
+of nodes the rollout holds back. A poll looks its node up in both.
+
+The hard part of any cache is knowing when it's stale, and here the types
+did most of it for us. The desired state keeps its big collections in
+`Shared<T>`, the copy-on-write wrapper from chapter 2: writing through one
+calls `Arc::make_mut`, which copies the value first if anyone else holds a
+handle on it. The index keeps a handle on every collection it was built from,
+so the state machine can never change one in place under it; any change makes
+a new allocation at a new address, and `Shared::ptr_eq` comparing two
+pointers is a complete change check:
+
+```rust
+fn refresh(&mut self, inputs: &PlacementInputs, now: Instant) {
+    let nodes_current = self
+        .nodes
+        .as_ref()
+        .is_some_and(|index| Shared::ptr_eq(&index.built_from, &inputs.scheduling));
+    if !nodes_current {
+        self.nodes = Some(NodeIndex::build(&inputs.scheduling));
+    }
+    let Some(reports_rx) = self.reports_rx.as_mut() else {
+        return;
+    };
+    // A closed channel keeps its last value, so it never changes again.
+    let reports_changed = reports_rx.has_changed().unwrap_or(false);
+    let holds_current = !reports_changed
+        && self
+            .holds
+            .as_ref()
+            .is_some_and(|holds| holds.is_current(inputs, now));
+    if !holds_current {
+        self.holds = Some(Holds::build(inputs, reports_rx, now));
+    }
+}
+```
+
+The reports side uses the index's own `watch::Receiver`. Each receiver
+remembers the last version it marked as seen, `has_changed()` asks whether
+the sender has published since, and `borrow_and_update()` reads the value
+and marks it seen in one go. Holding the handle (and keeping the old
+pointer alive) costs something: the next write to `scheduling` copies the map
+instead of changing it in place. That's one copy per scheduling change,
+against 500 walks a second.
+
+Time was the change we nearly missed. A report counts as fresh until its
+receive deadline, and nothing publishes when a deadline passes, so a snapshot
+can say "fresh" at one poll and "stale" at the next without changing. The old
+code read the clock on every check and saw it; a cache that waited for a
+publish wouldn't. So the holds remember the earliest deadline among the
+reports they read as fresh, and `is_current` returns false once `now` reaches
+it. `Option::is_none_or` keeps that a single line:
+`self.valid_until.is_none_or(|until| now < until)` is true for `None` (no
+deadline to wait for) and otherwise asks the closure.
+
+Building the holds copies each rolling app's node shares out of the reports
+inside one short borrow, and plans from the copies once it's dropped. A
+`watch::Ref` holds the channel's read lock, and the project's rule (#1273) is
+to never sit on one while doing anything else. In steady state no app is
+rolling (a scale change keeps the released spec, so `rollout_gate` returns
+`None` before anything reads a report), and the leader's placement work comes
+down to a hash lookup and a clone of the node's own specs. The handler
+stopped cloning the desired state too: it copies what it serves out through
+`read_desired`, the closure-taking read from chapter 2, in one snapshot.
+
+The answer had to stay exactly what it was, so the test keeps the old
+per-poll function in the test module as an oracle. A proptest generates
+histories of up to five steps, each a random desired state (some specs
+missing, released and failed rollouts), a random report snapshot (stale
+nodes, unhealthy instances, nodes converged on other versions) and a clock
+that only moves forward, sometimes keeping the last step's state or reports
+so the cache has something to get wrong. One long-lived index answers every
+node at every step, and each answer must match the oracle's. To check the
+test could tell, we broke the deadline check on purpose, and proptest found a
+failing history on its first run.
+
+The other fix was small. `stale_nodes` became a `HashSet<NodeId>`, so
+freshness is a hash lookup, and `report_is_fresh_at(node, now)` takes the
+caller's clock reading. Two other places that built a temporary `HashSet`
+from the old `Vec` on every pass now use the field as it is.
+
+The same run on the same Mac Studio, a few hours apart, before and after:
+
+| | 500, before | 500, after | 1,000, before | 1,000, after |
+|---|---|---|---|---|
+| Small applies, p50 / p99 | 23 / 45 ms | 19 / 28 ms | 1,465 / 2,145 ms | 30 / 143 ms |
+| Council CPU, steady (one core = 100%) | 24% | 20% | 77% | 57% |
+| Fleet's 50 ms sleeps, latest wake-up during the applies | not measured | 0.6 s | not measured | 1.7 s |
+
+The applies fell by fifty times at 1,000 nodes, and most of that is the
+client leaving the fleet's process: in the same phase the fleet's sleeps woke
+up to 1.7 s late, 52 s late in all over 244 sleeps. The council's 20 points of
+CPU are the index. The fleet is still a thousand agents on eighteen cores,
+which is #1413's problem, and the report listener's connection resets at
+1,000 nodes are still there too.
+
 ## Files nobody could read
 
 By 0.1.2, `src/bun/api.rs` had grown to 18,351 lines. About 10,500 of them were

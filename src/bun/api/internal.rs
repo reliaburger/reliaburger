@@ -377,49 +377,6 @@ pub(super) async fn producer_retirement_handler(
     }
 }
 
-/// The apps `desired` places on `node`, each with the spec the node should
-/// run. A spec change reaches nodes one at a time (#692): until the rollout
-/// reaches this node, it's held on the app's last fully rolled-out spec.
-/// Without reports to read progress from, nothing is held.
-fn node_assignments(
-    desired: &crate::council::types::DesiredState,
-    reports: Option<&crate::reporting::aggregator::AggregatedState>,
-    node: &crate::meat::NodeId,
-) -> Vec<crate::cluster::orchestrate::NodeAssignment> {
-    let mut apps = Vec::new();
-    for (app_id, placements) in &desired.scheduling {
-        let mut ordinals: Vec<u32> = placements
-            .iter()
-            .filter(|p| &p.node_id == node)
-            .map(|p| p.ordinal)
-            .collect();
-        if ordinals.is_empty() {
-            continue;
-        }
-        ordinals.sort_unstable();
-        let Some(spec) = desired.apps.get(app_id) else {
-            continue; // spec deleted; placements lag briefly
-        };
-        let release = reports.and_then(|reports| {
-            let shares = crate::cluster::rollout::app_shares(desired, reports, app_id);
-            crate::cluster::rollout::plan_release(spec, desired.rollouts.get(app_id), &shares)
-                .remove(node)
-        });
-        let (spec, held) = match release {
-            Some(crate::cluster::rollout::Release::Hold(previous)) => (previous.clone(), true),
-            _ => (spec.clone(), false),
-        };
-        apps.push(crate::cluster::orchestrate::NodeAssignment {
-            name: app_id.name.clone(),
-            namespace: app_id.namespace.clone(),
-            ordinals,
-            spec,
-            held,
-        });
-    }
-    apps
-}
-
 /// Whether this request reaches a plaintext cluster that has no credential
 /// anywhere: no authenticated caller, no service token (so no master key),
 /// plain HTTP and no API token yet. That's the bootstrap window, where the
@@ -567,12 +524,17 @@ pub(super) async fn placements_handler(
         )
             .into_response();
     }
-    let mut desired = council.desired_state().await;
+    // Each read below copies only what it needs out of the state machine:
+    // the whole desired state names every node, so cloning it on every poll
+    // made each poll cost the size of the fleet (#1412).
+    let security = council
+        .read_desired(|desired| desired.security_state.clone())
+        .await;
     // Receipts must come from this same TLS identity. A plaintext consumer
     // could never send one, so registering it would only freeze discovery.
     let authenticated_consumer = peer.is_some();
     if let Some(peer) = peer {
-        match crate::sesame::renewal::validate_peer(&peer, &desired.security_state) {
+        match crate::sesame::renewal::validate_peer(&peer, &security) {
             Ok(identity) if identity == node_id => {}
             _ => {
                 return (
@@ -589,12 +551,7 @@ pub(super) async fn placements_handler(
         )
             .into_response();
     }
-    if desired
-        .security_state
-        .crl
-        .retired_nodes
-        .contains_key(&node_id)
-    {
+    if security.crl.retired_nodes.contains_key(&node_id) {
         return (
             StatusCode::GONE,
             "node identity is retired; fresh enrolment is required",
@@ -619,12 +576,15 @@ pub(super) async fn placements_handler(
             )
                 .into_response();
         }
-        desired = council.desired_state().await;
     }
     // Registration precedes every first exposure. Once committed, a consumer
     // stays accountable until its view lease lapses and the leader discharges
     // it, or the operator permanently fences it.
-    if authenticated_consumer && !desired.endpoint_consumers.contains(&node_id) {
+    if authenticated_consumer
+        && !council
+            .read_desired(|desired| desired.endpoint_consumers.contains(&node_id))
+            .await
+    {
         let registration = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             council.write(crate::council::RaftRequest::RegisterEndpointConsumer {
@@ -645,64 +605,97 @@ pub(super) async fn placements_handler(
                     .into_response();
             }
         }
-        desired = council.desired_state().await;
-        if !desired.endpoint_consumers.contains(&node_id) {
-            return (StatusCode::GONE, "endpoint consumer identity was retired").into_response();
-        }
     }
     let node = crate::meat::NodeId::new(&node_id);
 
-    let apps = node_assignments(
-        &desired,
-        state
-            .aggregated_rx
-            .as_ref()
-            .map(|reports| reports.borrow())
-            .as_deref(),
+    // One snapshot answers the poll: the registration it checks and every
+    // field it serves come from the same committed state.
+    let snapshot = council
+        .read_desired(|desired| {
+            if authenticated_consumer && !desired.endpoint_consumers.contains(&node_id) {
+                return None;
+            }
+            Some(PlacementSnapshot {
+                inputs: crate::cluster::placement_index::PlacementInputs::of(desired),
+                retirements: lease_retirements(desired, &node),
+                endpoint_generation: desired.endpoint_withdrawals.generation,
+                endpoint_catalog: desired.endpoint_catalog.clone(),
+                endpoint_withdrawals: desired
+                    .endpoint_withdrawals
+                    .pending
+                    .iter()
+                    .filter(|(_, withdrawal)| withdrawal.consumers.contains(&node_id))
+                    .map(|(generation, withdrawal)| {
+                        crate::onion::withdrawal::EndpointWithdrawalInstruction {
+                            generation: *generation,
+                            services: withdrawal.services.clone(),
+                        }
+                    })
+                    .collect(),
+                ingress: crate::cluster::orchestrate::cluster_ingress(desired),
+            })
+        })
+        .await;
+    let Some(snapshot) = snapshot else {
+        return (StatusCode::GONE, "endpoint consumer identity was retired").into_response();
+    };
+    // The index does the cluster-wide work once per change, so a poll costs
+    // only this node's own apps.
+    let apps = state.placement_index.lock().await.node_assignments(
+        &snapshot.inputs,
         &node,
+        tokio::time::Instant::now(),
     );
 
     Json(crate::cluster::orchestrate::NodeAssignments {
         apps,
-        retirements: desired
-            .test_leases
-            .values()
-            .filter(|lease| {
-                matches!(
-                    lease.state,
-                    crate::testkit::lease::TestLeaseState::Cleaning { .. }
-                )
-            })
-            .flat_map(|lease| {
-                lease
-                    .placements
-                    .iter()
-                    .filter(|placement| {
-                        placement.node_id == node && !desired.apps.contains_key(&placement.app_id)
-                    })
-                    .map(|placement| crate::cluster::orchestrate::LeaseRetirement {
-                        lease_id: lease.lease_id.clone(),
-                        placement: placement.clone(),
-                    })
-            })
-            .collect(),
+        retirements: snapshot.retirements,
         // All discovery fields describe the same committed state; serving them
         // does not discharge any cleanup obligation.
-        endpoint_generation: desired.endpoint_withdrawals.generation,
-        endpoint_catalog: (*desired.endpoint_catalog).clone(),
-        endpoint_withdrawals: desired
-            .endpoint_withdrawals
-            .pending
-            .iter()
-            .filter(|(_, withdrawal)| withdrawal.consumers.contains(&node_id))
-            .map(|(generation, withdrawal)| {
-                crate::onion::withdrawal::EndpointWithdrawalInstruction {
-                    generation: *generation,
-                    services: withdrawal.services.clone(),
-                }
-            })
-            .collect(),
-        ingress: crate::cluster::orchestrate::cluster_ingress(&desired),
+        endpoint_generation: snapshot.endpoint_generation,
+        endpoint_catalog: (*snapshot.endpoint_catalog).clone(),
+        endpoint_withdrawals: snapshot.endpoint_withdrawals,
+        ingress: snapshot.ingress,
     })
     .into_response()
+}
+
+/// What one placement poll copies out of the desired state.
+struct PlacementSnapshot {
+    inputs: crate::cluster::placement_index::PlacementInputs,
+    retirements: Vec<crate::cluster::orchestrate::LeaseRetirement>,
+    endpoint_generation: u64,
+    endpoint_catalog: crate::council::types::Shared<crate::onion::catalog::EndpointCatalog>,
+    endpoint_withdrawals: Vec<crate::onion::withdrawal::EndpointWithdrawalInstruction>,
+    ingress: Vec<crate::cluster::orchestrate::IngressAssignment>,
+}
+
+/// The confirmed-cleanup instructions for `node`: placements of cleaning
+/// test leases whose apps have left the desired state.
+fn lease_retirements(
+    desired: &crate::council::types::DesiredState,
+    node: &crate::meat::NodeId,
+) -> Vec<crate::cluster::orchestrate::LeaseRetirement> {
+    desired
+        .test_leases
+        .values()
+        .filter(|lease| {
+            matches!(
+                lease.state,
+                crate::testkit::lease::TestLeaseState::Cleaning { .. }
+            )
+        })
+        .flat_map(|lease| {
+            lease
+                .placements
+                .iter()
+                .filter(|placement| {
+                    &placement.node_id == node && !desired.apps.contains_key(&placement.app_id)
+                })
+                .map(|placement| crate::cluster::orchestrate::LeaseRetirement {
+                    lease_id: lease.lease_id.clone(),
+                    placement: placement.clone(),
+                })
+        })
+        .collect()
 }

@@ -1518,7 +1518,13 @@ own process, so `ps` can tell them apart), Raft commit latency from a no-op
 write each second, how long one apply takes to put a replica on every node,
 the latency of twenty small applies, and, when a tenth of the fleet loses all
 its traffic at once, how long the council takes to notice and to run the lost
-replicas elsewhere. The script won't start a size while the host's load
+replicas elsewhere. The applies go out from a client in a third process
+(`hollow_api_client`), because a fleet process that saturates its own tokio
+runtime made its own client's timings seconds slower than the council's
+answers (#1412). The report's `fleet_runtime_lag` says how late a 50 ms sleep
+woke up in the fleet process, per phase, so a starved fleet shows up as one.
+`--ports LOW-HIGH` moves the hollow nodes' port range away from another
+process on a shared host. The script won't start a size while the host's load
 average is over 40, and the harness stops a run that crosses it. Nothing hollow
 is in the library or the release binary: it lives under `tests/`. Records are
 in [`qualification/`](qualification/) ([first run](qualification/2026-10-28-hollow-nodes.md)).
