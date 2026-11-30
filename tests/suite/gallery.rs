@@ -6,7 +6,8 @@
 //! code, the way `documented_manifests` checks the manual's:
 //!
 //! - every config on a page passes `relish lint` (a batch manifest,
-//!   `relish batch submit --dry-run`), with no warnings;
+//!   `relish batch submit --dry-run`), with no warnings, the Kubernetes
+//!   YAML included;
 //! - every `relish` command parses with the real CLI and exists in the
 //!   release `install.sh` installs;
 //! - every output headed `OUTPUT` comes from a command that needs no
@@ -257,10 +258,19 @@ fn every_example_config_passes_relish_lint() {
                 format!("relish lint {file}")
             };
             let (printed, _) = run(&check, directory.path(), home.path());
-            if file.ends_with(".toml") && !manifest {
+            // Warnings go to stderr, which `run` puts first. A Kubernetes
+            // YAML file prints its conversion report there too, which is
+            // what it's for, so look for the warnings by their prefix.
+            if !manifest {
                 assert!(
-                    printed.starts_with("config valid: "),
+                    !printed.lines().any(|line| line.starts_with("warning: ")),
                     "{name}: `{check}` warned:\n{printed}"
+                );
+                assert!(
+                    printed
+                        .lines()
+                        .any(|line| line.starts_with("config valid: ")),
+                    "{name}: `{check}` didn't say the config is valid:\n{printed}"
                 );
             }
             checked += 1;
@@ -336,10 +346,12 @@ fn every_output_is_what_relish_prints() {
     assert!(compared >= SHAPES.len(), "compared only {compared} outputs");
 }
 
-/// The static site serves the file its config mounts, so `curl` prints
-/// exactly that file.
+/// The static site's `curl` output, which needs a cluster to run, is the
+/// page its config mounts: the page shows the file it would serve. Serving
+/// it for real takes nginx in a container, which the portable suite can't
+/// start.
 #[test]
-fn the_static_site_serves_the_page_its_config_mounts() {
+fn the_static_sites_curl_output_is_the_page_its_config_mounts() {
     let blocks = blocks(&page("static-site"));
     let files = files(&blocks);
     let config = reliaburger::config::Config::parse(&files["site.toml"]).unwrap();

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import cluster as cluster_module
 import gym
@@ -500,6 +501,44 @@ class Commands(unittest.TestCase):
         self.assertEqual(relative.argv, [os.path.abspath("./agent.sh"), "--fast"])
         with self.assertRaises(ValueError):
             solvers.solver_from_spec("llm")
+
+
+class LostVersions(unittest.TestCase):
+    """A pass whose version query fails still writes its record (L3, #2558).
+
+    On the k3s lab the versions come from `lab.sh versions` over a VM that
+    may be gone by the end of a pass, and its `subprocess` call can raise.
+    The runs were on disk, but results.json and record.md weren't written.
+    """
+
+    class GoneLab:
+        tools = None
+        relish = None
+        planted = {}
+
+        def make_cluster(self, nodes, work_dir):
+            raise AssertionError("the pass is faked")
+
+        def versions(self):
+            raise subprocess.TimeoutExpired(["lab.sh", "versions"], 60)
+
+        def close(self):
+            pass
+
+    def test_a_failed_version_query_still_writes_results_and_the_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "pass"
+            run = {"scenario": "crash-loop", "platform": "k8s", "run": "run-1",
+                   "error": "the lab went away"}
+            with mock.patch.object(gym, "_pass_for", return_value=self.GoneLab()), \
+                    mock.patch.object(gym, "run_pass", return_value=[run]):
+                code = gym.main(["run", "--platform", "k8s", "--solver", "scripted",
+                                 "--scenario", "crash-loop", "--out", str(out)])
+            self.assertEqual(code, 1)
+            document = json.loads((out / "results.json").read_text())
+            self.assertEqual(document["runs"], [run])
+            self.assertIn("lab.sh", document["context"]["versions_error"])
+            self.assertTrue((out / "record.md").is_file())
 
 
 if __name__ == "__main__":

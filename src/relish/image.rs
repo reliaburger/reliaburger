@@ -462,6 +462,41 @@ pub(crate) async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>
         .to_vec())
 }
 
+/// Fetch `url` whole, refusing a body larger than `limit` bytes: for the
+/// small signed files a check reads, where a host that sends far more is
+/// wrong, and holding it all in memory would be too.
+pub(crate) async fn fetch_capped(
+    client: &reqwest::Client,
+    url: &str,
+    limit: usize,
+) -> Result<Vec<u8>, RelishError> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| request_failed(url, &e))?;
+    if !response.status().is_success() {
+        return Err(failed(&format!("{url}: {}", response.status())));
+    }
+    let too_large = || failed(&format!("{url}: larger than {limit} bytes"));
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| request_failed(url, &e))?;
+        if body.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Stream `url` to a temporary file beside `path`, then rename it.
 async fn stream_to(client: &reqwest::Client, url: &str, path: &Path) -> Result<u64, RelishError> {
     let response = client

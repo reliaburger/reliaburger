@@ -643,6 +643,18 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "another_namespaces_vip_is_denied_on_every_port",
+    "binary": "reliaburger::ebpf",
+    "test": "another_namespaces_vip_is_denied_on_every_port"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_udp_connect_to_a_vip_with_no_backend_fails_at_connect",
+    "binary": "reliaburger::ebpf",
+    "test": "a_udp_connect_to_a_vip_with_no_backend_fails_at_connect"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "a_rewritten_backend_entry_keeps_its_round_robin_position",
     "binary": "reliaburger::ebpf",
     "test": "a_rewritten_backend_entry_keeps_its_round_robin_position"

@@ -556,6 +556,8 @@ def _context(platform_, solver, runs, versions):
     if platform_ == "k8s":
         context["platform_versions"] = versions.get("lab", "")
         context["kubectl_version"] = versions.get("kubectl_client", "")
+    if "error" in versions:
+        context["versions_error"] = versions["error"]
     return context
 
 
@@ -648,11 +650,22 @@ def command_run(args):
     try:
         results = run_pass(scenarios, out, where.make_cluster, solver, where.relish, args.runs,
                            args.timeout, where.planted, tools=where.tools)
-        versions = where.versions()
+        versions = _pass_versions(where)
     finally:
         where.close()
     write_pass(out, _context(args.platform, solver, args.runs, versions), results, scenarios)
     return 1 if any("error" in r for r in results) else 0
+
+
+def _pass_versions(where):
+    """What the pass ran on, read after it. A failed read is noted, not raised:
+    the lab VM may be gone by then, and the pass's runs are worth more than
+    its version line."""
+    try:
+        return where.versions()
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"couldn't read the versions: {error}", file=sys.stderr)
+        return {"error": str(error)}
 
 
 def bench(platform, set_name, scenarios, solver, solver_spec, out, runs, make_cluster, relish,

@@ -327,8 +327,9 @@ enum route_verdict {
     /* Policy refuses it (a lapsed view lease, a Smoker fault, namespace
      * isolation): the hook returns 0 and the caller sees EPERM. */
     ROUTE_DENY,
-    /* Nothing to route to yet: no backend, or none healthy. The caller
-     * sees ECONNREFUSED, as from a port with nothing listening (#2570). */
+    /* Nothing to route to yet: no backend, or none healthy. A TCP caller
+     * sees ECONNREFUSED, as from a port with nothing listening (#2570); a
+     * UDP caller is denied (see REFUSE_IP4_BE). */
     ROUTE_REFUSE,
 };
 
@@ -414,8 +415,14 @@ no_fault:
     };
 
     struct backend_value *val = bpf_map_lookup_elem(&backend_map, &key);
+    /* No service holds this VIP and port, so there's no owner to check
+     * isolation against. A caller bound to a namespace is denied, as it
+     * would be for another namespace's service: refusing it instead would
+     * tell another namespace's caller which port that service declares,
+     * since the declared one is denied. Only a caller outside every
+     * namespace, which isolation never limits, is refused. */
     if (!val)
-        return ROUTE_REFUSE;  /* no service holds this VIP and port */
+        return source_namespace(bpf_get_current_cgroup_id()) ? ROUTE_DENY : ROUTE_REFUSE;
 
     /* --- Firewall: namespace isolation. App-specific source bindings take
      * precedence over the inherited /reliaburger/<namespace> binding, which
@@ -489,6 +496,15 @@ no_fault:
 #define REFUSE_IP4_BE   bpf_htonl(0x7F000001)  /* 127.0.0.1 */
 #define REFUSE_PORT_BE  0
 
+/* Only a stream socket can be refused that way. A UDP connect() to port 0
+ * succeeds, its sends succeed too, and the port-unreachable only reaches a
+ * later recv(), so a fire-and-forget client would lose every datagram
+ * without an error. Anything but a stream socket is denied instead, which
+ * fails at connect(). */
+#ifndef SOCK_STREAM
+#define SOCK_STREAM 1
+#endif
+
 
 /* ---------- Connect hook ------------------------------------------------ */
 
@@ -526,6 +542,8 @@ int onion_connect(struct bpf_sock_addr *ctx)
         ctx->user_port = be->host_port;
         return 1;  /* proceed with connect() to the rewritten address */
     case ROUTE_REFUSE:
+        if (ctx->type != SOCK_STREAM)
+            return 0;  /* UDP: EPERM at connect(), not sends into nothing */
         ctx->user_ip4  = REFUSE_IP4_BE;
         ctx->user_port = REFUSE_PORT_BE;
         return 1;  /* connect() fails with ECONNREFUSED */
@@ -562,6 +580,8 @@ int onion_connect6(struct bpf_sock_addr *ctx)
             ctx->user_port   = be->host_port;
             return 1;
         case ROUTE_REFUSE:
+            if (ctx->type != SOCK_STREAM)
+                return 0;  /* as connect4 denies a UDP connect */
             /* ::ffff:127.0.0.1 port 0, as connect4 refuses. */
             ctx->user_ip6[3] = REFUSE_IP4_BE;
             ctx->user_port   = REFUSE_PORT_BE;
