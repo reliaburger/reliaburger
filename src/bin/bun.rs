@@ -517,6 +517,11 @@ fn node_capacity(config: &NodeConfig) -> (u32, u32) {
 /// leader's view for a node with no Raft seat, the CRL and the trust set.
 const SECURITY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long shutdown waits for the rollup flush task's final flush. A
+/// flush is one Parquet file and two fsyncs; this only stops a wedged disk
+/// from hanging shutdown.
+const FINAL_ROLLUP_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Wait for the next security refresh: the tick, or a change to the API
 /// tokens this node's replica applied, whichever comes first. Before the
 /// wake-up, a token created on the leader was refused here as "invalid
@@ -2580,7 +2585,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         };
         let mut job_cgroups = reliaburger::mayo::job_metrics::CgroupCpu::default();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(collection_interval));
-        let mut flush_counter = 0u64;
+        let mut flush_schedule = reliaburger::mayo::flush_schedule::FlushSchedule::new(
+            reliaburger::mayo::flush_schedule::METRICS_FLUSH_INTERVAL,
+            reliaburger::mayo::flush_schedule::METRICS_FLUSH_ROWS,
+            std::time::Instant::now(),
+        );
         loop {
             tokio::select! {
                 _ = collection_shutdown.cancelled() => break,
@@ -2663,22 +2672,26 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         });
                     }
 
-                    {
+                    let buffered = {
                         let mut store = collection_mayo.write().await;
                         for m in &samples {
                             store.insert_now(&m.key, m.value);
                         }
-                    }
+                        store.buffer_len()
+                    };
 
-                    flush_counter += 1;
-                    // Flush to Parquet every 6 ticks (~60s at 10s interval).
-                    // `flush_off_lock` drains under a brief lock then writes
-                    // outside it, so concurrent queries don't starve (OBS5).
-                    if flush_counter.is_multiple_of(6)
-                        && let Err(e) =
-                            reliaburger::mayo::store::flush_off_lock(&collection_mayo).await
-                    {
-                        eprintln!("bun: metrics flush error: {e}");
+                    // Flush to Parquet every ten minutes, or sooner once the
+                    // buffer is large (#2587); queries read the buffer
+                    // meanwhile. `flush_off_lock` drains under a brief lock
+                    // then writes outside it, so queries don't starve (OBS5).
+                    let now = std::time::Instant::now();
+                    if flush_schedule.due(now, buffered) {
+                        let result =
+                            reliaburger::mayo::store::flush_off_lock(&collection_mayo).await;
+                        if let Err(e) = &result {
+                            eprintln!("bun: metrics flush error: {e}");
+                        }
+                        flush_schedule.attempted(now, result.is_ok());
                     }
                 }
             }
@@ -2794,13 +2807,19 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Spawn rollup store flush task (H6). The aggregator only ingests cluster
     // rollups into memory; without this a restart loses all rollup history, the
     // 1M-row buffer cap silently drops the oldest data, and the rollup-retention
-    // prune finds no Parquet to act on. Flush periodically and once more on a
+    // prune finds no Parquet to act on. Check once a minute, flush every ten
+    // minutes or sooner once the buffer is large (#2587), and once more on a
     // graceful shutdown so the last window survives.
-    if let Some(rollup_store) = api_rollup_store.clone() {
+    let rollup_flush_handle = api_rollup_store.clone().map(|rollup_store| {
         let rollup_flush_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
             tick.tick().await; // skip the immediate first tick
+            let mut flush_schedule = reliaburger::mayo::flush_schedule::FlushSchedule::new(
+                reliaburger::mayo::flush_schedule::ROLLUP_FLUSH_INTERVAL,
+                reliaburger::mayo::flush_schedule::ROLLUP_FLUSH_ROWS,
+                std::time::Instant::now(),
+            );
             loop {
                 tokio::select! {
                     _ = rollup_flush_shutdown.cancelled() => {
@@ -2810,16 +2829,23 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         break;
                     }
                     _ = tick.tick() => {
+                        let buffered = rollup_store.read().await.buffer_len();
+                        let now = std::time::Instant::now();
+                        if !flush_schedule.due(now, buffered) {
+                            continue;
+                        }
                         // The write runs outside the store lock, so the
                         // aggregator's ingest and queries go on (#2443).
-                        if let Err(e) = reliaburger::mayo::rollup_store::flush_off_lock(&rollup_store).await {
+                        let result = reliaburger::mayo::rollup_store::flush_off_lock(&rollup_store).await;
+                        if let Err(e) = &result {
                             eprintln!("bun: rollup flush error: {e}");
                         }
+                        flush_schedule.attempted(now, result.is_ok());
                     }
                 }
             }
-        });
-    }
+        })
+    });
 
     // Metrics retention (H7). Prune Parquet whose newest datapoint is older
     // than the configured window, keyed on the data's own timestamp (O12) — not
@@ -4233,8 +4259,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     );
 
     // OBS7: the flush loops break on cancellation and drop whatever they'd
-    // buffered since their last tick. Force one final flush of both stores so
-    // the last minute of metrics and logs is durable, not lost on a clean stop.
+    // buffered since their last flush, up to ten minutes of metrics (#2587).
+    // Force one final flush of both stores so it is durable, not lost on a
+    // clean stop.
     //
     // First stop the tasks that feed those buffers (M22): the join set above
     // doesn't cover the log-drain and metrics-collection tasks, so without this
@@ -4248,6 +4275,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     }
     if let Err(e) = reliaburger::ketchup::log_store::flush_shared(&log_store).await {
         eprintln!("bun: final log flush error: {e}");
+    }
+    // The rollup flush task writes its own final flush on cancellation. Wait
+    // for it, or the process could exit first and lose up to ten minutes of
+    // rollups (#2587); bounded, so a wedged disk can't hang shutdown.
+    if let Some(handle) = rollup_flush_handle
+        && tokio::time::timeout(FINAL_ROLLUP_FLUSH_TIMEOUT, handle)
+            .await
+            .is_err()
+    {
+        eprintln!("bun: final rollup flush did not finish in time");
     }
     println!("bun: shutdown complete");
     if let Some(reason) = raft_failure.get() {

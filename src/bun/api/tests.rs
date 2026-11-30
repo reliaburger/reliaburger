@@ -4135,8 +4135,9 @@ async fn unparseable_peer_identity_is_refused_before_any_route() {
 /// Every entry in `log` past `index`, except the task-array leader loop's
 /// cron clock, each named by its log id and payload.
 ///
-/// The router spawns that loop, and it commits `CronObserve` on its first
-/// tick and again on each new wall-clock minute, on its own timer. Nothing
+/// The router spawns that loop, and while any definition has a schedule it
+/// commits `CronObserve` on its first tick and again on each new wall-clock
+/// minute, on its own timer (with none it writes nothing, #2587). Nothing
 /// orders that entry against a test's requests, so counting entries around
 /// a request sees it at random (#1331); this judges what was written.
 async fn writes_after(log: &crate::council::log_store::MemLogStore, index: u64) -> Vec<String> {
@@ -11743,10 +11744,10 @@ async fn assert_stalled_settlement_is_bounded(settlement: StalledSettlement) {
             .map(|(at, _)| at)
             .collect::<Vec<_>>()
     };
-    // The second attempt can only come once the first is abandoned. The rest
-    // of the tick hangs for one more write timeout in between (its
-    // `CronObserve` write), so a healthy leader retries after about two;
-    // the bound leaves room for a loaded runner.
+    // The second attempt can only come once the first is abandoned. A
+    // healthy leader retries on its next tick (with no schedule the tick
+    // makes no `CronObserve` write to hang on, #2587); the bound leaves
+    // room for a loaded runner.
     let bound = write_timeout * 10;
     let started = tokio::time::Instant::now();
     while attempts().len() < 2 {

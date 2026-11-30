@@ -102,7 +102,7 @@ Which units come back is the crate's choice, and it has changed its mind before:
 
 The bump did change one number on purpose. On macOS, sysinfo 0.38 counts used memory the way Activity Monitor does (app memory plus wired plus compressed), where 0.33 added up active, wired, compressed and speculative pages. So `node_memory_used_bytes` on a Mac now matches what you see in Activity Monitor. Linux still computes it as `MemTotal` minus `MemAvailable`. sysinfo 0.34 also turned its `multithread` feature off by default; we turn it back on, so the process scan still runs on a thread pool as it did before the bump.
 
-Collection runs every 10 seconds. Each sample is a `(timestamp, metric_name, labels_json, value)` tuple, stored as an Arrow RecordBatch. When the batch fills up, it's flushed to a Parquet file.
+Collection runs every 10 seconds. Each sample is a `(timestamp, metric_name, labels_json, value)` tuple, buffered in memory and turned into an Arrow RecordBatch when it's flushed to a Parquet file: every ten minutes, or sooner once the buffer holds 50,000 rows ([Writing less](#writing-less) says why it isn't every minute any more).
 
 ## Prometheus scraping
 
@@ -559,7 +559,7 @@ What still grows with history? The list of file names a query starts from, a cou
 
 ### Ten thousand footers
 
-Streaming fixed memory, but not time. Each flush writes one file, a flush runs every minute, and retention keeps seven days, so a node settles at about 10,080 `metrics_NNNNNN.parquet` files. The scan decides whether a file can match from its footer statistics, and to read the footer it has to open the file. So the alert check, asking every 30 seconds for the last two minutes, opened ten thousand files to read rows from two of them. The rollup worker did the same every minute. On a Wyse 3040's eMMC that's seconds of I/O per query, for ever; on the object-store backend, two ranged GETs per object per query ([#2425](https://github.com/reliaburger/reliaburger/issues/2425)).
+Streaming fixed memory, but not time. Each flush writes one file, a flush ran every minute, and retention keeps seven days, so a node settles at about 10,080 `metrics_NNNNNN.parquet` files. The scan decides whether a file can match from its footer statistics, and to read the footer it has to open the file. So the alert check, asking every 30 seconds for the last two minutes, opened ten thousand files to read rows from two of them. The rollup worker did the same every minute. On a Wyse 3040's eMMC that's seconds of I/O per query, for ever; on the object-store backend, two ranged GETs per object per query ([#2425](https://github.com/reliaburger/reliaburger/issues/2425)).
 
 The file name doesn't help (it's a counter, not a time), but the file never changes once it's written. That's the property that makes a cache trivially correct: whatever a footer said, it will always say. So each store keeps a `SourceIndex`, a map from file to its `(min, max)` timestamp, behind an `Arc<Mutex<…>>` that the store, every snapshot of it, and the scan's blocking threads share. A flush records the range of the batch it's about to write, so a new file is never opened just to learn its range. Any other file, after a restart say, gets its entry the first time a query reads its footer. Before opening a source, the scan asks the index:
 
@@ -606,6 +606,34 @@ async fn within_deadline<T>(
 A refused query is `KetchupError::QueryRejected` or the new `MayoError::QueryRejected`, which the handlers turn into a 400 with the reason. The caller asked for too much; retrying won't help, narrowing will.
 
 And the cut is visible. When a cross-node log answer reaches the default cap, or a tail was clamped, the result carries `LogQueryWarning::Truncated { limit }`. `relish logs` already prints every warning, so the operator sees "showing the newest 10000 lines; use --since or --tail to choose others" without the CLI changing at all. An explicit `--tail 50` that the answer fills is not a cut: you asked for fifty. The tests pin each piece: `a_query_without_a_tail_returns_at_most_the_default_row_cap`, `a_named_query_returns_at_most_the_row_limit`, `a_named_rollup_query_returns_at_most_the_row_limit`, `a_tail_above_the_maximum_is_refused_or_clamped`, `a_log_query_cut_at_the_default_cap_says_so`, and two deadline tests that hand `within_deadline` a future that never finishes (`std::future::pending()`) and check the refusal arrives in time.
+
+### Writing less
+
+In November 2026 we pointed kernel tracing at the disk of an idle one-node appliance under QEMU: no apps, nothing scheduled. It wrote 10.9 MB in ten minutes, between 1.5 and 1.9 GB a day ([#2587](https://github.com/reliaburger/reliaburger/issues/2587)). That's not much for a laptop SSD. For the eMMC in a Wyse 3040, which has a finite number of writes in it, it's wear for nothing. Almost all of it came from three timers in Bun that fired once a minute. One was a Raft entry for the cron clock ([A Million Jobs](17-a-million-jobs.md#a-minute-nobody-asked-about) has that one). The other two were ours: the metrics flush and the rollup flush, about 0.55 GB a day each.
+
+How do a couple of 6 KB files a minute become half a gigabyte a day? The flush is careful, as earlier sections explained: write a temporary file, `fsync` it, rename it into place, `fsync` the directory so the rename survives a power cut, and then `fsync` the parent directory too, in case the metrics directory itself was new. That's four `fsync`s for the metrics file and two for the rollup file. On btrfs (the appliance's root filesystem) every `fsync` writes the tree log, every commit rewrites the metadata it touched, and the metadata profile is DUP, so each metadata block goes to the device twice. About 70 KB of real data a minute became 1.1 to 1.3 MB on the device.
+
+So we changed two things.
+
+**Flush less often.** Both buffers now flush every ten minutes, or earlier once they hold 50,000 rows, and still once more on a clean shutdown. The decision is a small type of its own, `FlushSchedule` in `src/mayo/flush_schedule.rs`, so it can be tested without a running Bun:
+
+```rust
+pub fn due(&self, now: Instant, buffered_rows: usize) -> bool {
+    if buffered_rows == 0 {
+        return false;
+    }
+    let waited = now.saturating_duration_since(self.last_attempt) >= self.interval;
+    waited || (!self.failing && buffered_rows >= self.max_rows)
+}
+```
+
+`Instant` is the monotonic clock, so a wall-clock step can't make a flush overdue or postpone one, and `saturating_duration_since` returns zero rather than panicking if the "earlier" instant is somehow later. The `failing` flag copies a lesson from the log store: after a failed flush only the timer retries, so a full disk doesn't turn every 10-second collection tick into another failing write. The metrics loop asks `due` after each collection, and the rollup loop asks once a minute. The intervals are constants (`METRICS_FLUSH_INTERVAL`, `ROLLUP_FLUSH_INTERVAL`) with a comment saying why, not config: nobody has needed to tune them, and a knob nobody turns is another thing to document and test.
+
+What does a longer interval cost? Not freshness. Every query reads the unflushed buffer alongside the files, as it always has (`query_unflushed_buffer_visible` in both stores checks it), so a sample is visible the moment it's inserted. The cost is what a crash loses. A `kill -9` or a power cut now loses up to ten minutes of samples instead of one. A clean stop, an upgrade included, loses nothing, because the shutdown flush stays. For metrics that are mostly read as recent trends, that's a trade we're happy with. The rollup history the council keeps (H6, which has to survive a restart) follows the same rule: a graceful restart keeps everything, and a crash loses at most the last ten minutes of it.
+
+**Sync the parent once.** The parent-directory `fsync` is there for one moment: when the flush has just created the metrics directory, so the directory's own entry is durable before we claim a file inside it is. Doing it on every flush bought nothing. The store now keeps a `directory_confirmed` flag, shared by every pending flush it hands out. The first flush of a store still confirms the parent, because a previous Bun may have created the directory and crashed before syncing it. After that, the parent is synced only when `prepare_local_mayo_directory` had to create a directory again, say because someone deleted it. A steady-state metrics flush is now two `fsync`s, like the rollup one. `the_parent_directory_is_synced_only_when_the_metrics_directory_is_new` counts the parent syncs across five flushes and a deleted directory.
+
+Together with the cron fix, the estimate for an idle node is about 0.1 GB a day, down from 1.5 to 1.9.
 
 ## Hardening the log path
 
