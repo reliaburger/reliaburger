@@ -19,8 +19,14 @@ def run(run_id, status="completed", conclusion="success"):
 class Paths(unittest.TestCase):
     def test_the_patterns_are_appliance_ymls_pull_request_paths(self):
         patterns = gate.workflow_paths(WORKFLOW.read_text())
-        for pattern in ("image/**", "src/bun/**", "src/relish/os.rs", "Cargo.lock"):
+        for pattern in ("image/**", "src/**", "ebpf/**", "build.rs", "Cargo.lock"):
             self.assertIn(pattern, patterns)
+
+    def test_all_of_src_is_one_entry_not_a_list_of_corners(self):
+        # The image carries the PR's own bun, which links nearly all of src/,
+        # so src/** replaced the narrower src/os, src/bun, ... entries.
+        patterns = gate.workflow_paths(WORKFLOW.read_text())
+        self.assertEqual([p for p in patterns if p.startswith("src/")], ["src/**"])
 
     def test_a_workflow_without_a_path_list_is_refused(self):
         with self.assertRaises(ValueError):
@@ -44,8 +50,17 @@ class Paths(unittest.TestCase):
         patterns = gate.workflow_paths(WORKFLOW.read_text())
         self.assertTrue(gate.touches(["docs/roadmap.md", "src/bun/api/os.rs"], patterns))
         self.assertTrue(gate.touches(["Cargo.toml"], patterns))
-        self.assertFalse(gate.touches(["docs/roadmap.md", "src/mustard/gossip.rs"], patterns))
+        self.assertFalse(gate.touches(["docs/roadmap.md", "tests/suite/main.rs"], patterns))
         self.assertFalse(gate.touches([], patterns))
+
+    def test_any_code_bun_links_touches_the_appliance(self):
+        # The image's bun is built from the whole crate, its eBPF programs
+        # and build.rs, so a change to any of them can break what boots.
+        patterns = gate.workflow_paths(WORKFLOW.read_text())
+        for path in ("src/council/raft.rs", "src/mustard/gossip.rs", "src/main.rs",
+                     "ebpf/onion_connect.bpf.c", "build.rs"):
+            with self.subTest(path=path):
+                self.assertTrue(gate.touches(["docs/roadmap.md", path], patterns))
 
     def test_the_touches_command_reads_files_from_stdin(self):
         out = io.StringIO()

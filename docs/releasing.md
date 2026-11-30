@@ -114,7 +114,9 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   label, so it can't merge on the light set
   ([#2483](https://github.com/reliaburger/reliaburger/issues/2483)).
   Once it's ready, and when it changes a file `appliance.yml`'s path list
-  names, it also waits for the appliance's QEMU tests: `ci.yml`'s
+  names (any of `src/`, `ebpf/`, `build.rs`, `image/`, `Cargo.toml` or
+  `Cargo.lock` among them, so in practice every gate PR), it also waits
+  for the appliance's QEMU tests: `ci.yml`'s
   `appliance` job polls `appliance.yml`'s run on the PR's head commit for up
   to 160 minutes and fails unless it passed, and the evidence gate needs
   that job ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)).

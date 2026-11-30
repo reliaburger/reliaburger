@@ -572,9 +572,22 @@ class SelectJobsTests(unittest.TestCase):
         found = self.repo.outputs(base_ref="main", base_sha=base, head_ref="release-1-3-5")
         self.assertEqual(found["appliance"], "true")
 
+    def test_a_gate_pr_changing_any_code_bun_links_waits_for_the_appliance(self):
+        # The image carries the PR's own bun, built from all of src/, the
+        # eBPF programs and build.rs.
+        for path in ("src/council/raft.rs", "ebpf/onion_connect.bpf.c", "build.rs"):
+            with self.subTest(path=path):
+                self.repo.git("checkout", "-q", self.main)
+                self.repo.branch(f"train-{path.replace('/', '-')}")
+                self.repo.write(path, "changed\n")
+                self.repo.commit("change")
+                found = self.repo.outputs(base_ref="main", base_sha=self.main,
+                                          head_ref="release-1-3-5")
+                self.assertEqual(found["appliance"], "true")
+
     def test_a_gate_pr_that_leaves_the_appliance_alone_does_not_wait(self):
         base = self.stacked_base()
-        self.pull_request("src/mustard/gossip.rs")
+        self.pull_request("tests/suite/main.rs")
         found = self.repo.outputs(base_ref="main", base_sha=base, head_ref="release-1-3-5")
         self.assertEqual(found["appliance"], "false")
 
