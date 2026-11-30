@@ -320,6 +320,24 @@ class Lab(unittest.TestCase):
         self.assertIn("kubectl apply -f /tmp/gym-rbac.yaml", steps)
         self.assertNotIn(" rb-", steps)
 
+    def test_a_one_node_reset_installs_no_agent(self):
+        # BSD `seq 2 1` counts down, so a loop over it put a k3s agent on the
+        # server VM itself when `create` reset one node on macOS.
+        steps = self.dry_run("reset", "--nodes", "1").stdout
+        self.assertIn("--node-name gym-1", steps)
+        self.assertNotIn("agent --node-name", steps)
+        steps = self.dry_run("reset", "--nodes", "2").stdout
+        self.assertEqual(steps.count("agent --node-name"), 1)
+        self.assertIn("agent --node-name gym-2", steps)
+
+    def test_the_reset_waits_for_coredns_to_exist_before_its_rollout(self):
+        # k3s applies its CoreDNS manifest a few seconds after the server
+        # starts, so a rollout status straight after the node is Ready finds
+        # no deployment and fails the reset.
+        steps = self.dry_run("reset", "--nodes", "1").stdout
+        exists = steps.index("kube-system get deployment/coredns")
+        self.assertLess(exists, steps.index("rollout status deployment/coredns"))
+
     def test_the_lab_refuses_more_nodes_than_it_has(self):
         self.assertNotEqual(self.dry_run("reset", "--nodes", "4").returncode, 0)
 
@@ -523,6 +541,18 @@ class Runs(unittest.TestCase):
         calls = shim.read_log(self.directory / "crash-loop" / "run-1" / "calls.jsonl")
         self.assertEqual(calls[0]["argv"][0], "kubectl")
         self.assertIn("Kubernetes cluster", (self.directory / "crash-loop" / "run-1" / "prompt.md").read_text())
+
+    def test_the_baseline_names_a_crash_loop_caught_between_restarts_on_the_lab(self):
+        # Recorded on the real lab (fixtures/k8s-crash-loop-lab.json): the
+        # container had restarted twice and was `terminated`, not yet
+        # `waiting` in CrashLoopBackOff, when the solver looked (#2558).
+        fake = FakeK8sCluster({"instance:web": "gym-1"}, FIXTURES / "k8s-crash-loop-lab.json")
+        result = gym.run_once(
+            K8S["crash-loop"], self.directory / "lab" / "run-1", lambda nodes, work: fake,
+            solvers.ScriptedK8sSolver(), None, None, timeout=60, sleep=lambda s: None,
+            tools={"kubectl": str(self.kubectl)},
+        )
+        self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
 
     def test_the_baseline_names_the_unschedulable_app_and_the_partitioned_worker(self):
         result, _ = self.run_scenario("unschedulable", {})

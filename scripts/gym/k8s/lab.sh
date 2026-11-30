@@ -239,7 +239,9 @@ command_reset_nodes() {
         --kube-apiserver-arg=audit-log-maxage=1 \
         --kube-controller-manager-arg=node-monitor-grace-period=$GRACE' \
         /opt/gym/k3s-install.sh"
-    for i in $(seq 2 "$nodes"); do
+    # Not `seq 2 "$nodes"`: BSD seq counts down, so on macOS `seq 2 1` is
+    # "2 1" and a one-node reset put an agent on the server itself.
+    for ((i = 2; i <= nodes; i++)); do
         vm=gymk8s-$i
         ip=$(address_of "$vm")
         iface=$(interface_of "$vm")
@@ -249,8 +251,11 @@ command_reset_nodes() {
             INSTALL_K3S_EXEC='agent --node-name gym-$i --node-ip $ip --flannel-iface $iface' \
             /opt/gym/k3s-install.sh"
     done
+    # k3s applies its CoreDNS manifest a few seconds after the server is up,
+    # so wait for the deployment to exist before waiting on its rollout.
     on gymk8s-1 "for _ in \$(seq 90); do [ \$(k3s kubectl get nodes --no-headers 2>/dev/null | wc -l) -eq $nodes ] && break; sleep 2; done; \
         k3s kubectl wait --for=condition=Ready node --all --timeout=180s && \
+        for _ in \$(seq 90); do k3s kubectl -n kube-system get deployment/coredns >/dev/null 2>&1 && break; sleep 2; done; \
         k3s kubectl -n kube-system rollout status deployment/coredns --timeout=180s"
     run "$LIMACTL" copy "$here/rbac.yaml" gymk8s-1:/tmp/gym-rbac.yaml
     on gymk8s-1 "k3s kubectl apply -f /tmp/gym-rbac.yaml"
