@@ -361,8 +361,12 @@ if [ "$agent" = true ]; then
     published=${published%% *}
     [ "$base_url" = "$published" ] || agent_setup_command+=(--release-mirror "$base_url")
     setup_status=0
+    # stderr goes to the terminal and setup.log through a pipe, not a
+    # process substitution: bash doesn't wait for one, so the grep below
+    # could read the log before tee had written it. A pipeline ends when tee
+    # does, and pipefail keeps setup's exit status.
     "$relish" "${agent_setup_command[@]}" ${setup_args[@]+"${setup_args[@]}"} \
-        > "$evidence/setup.json" 2> >(tee "$evidence/setup.log" >&2) || setup_status=$?
+        2>&1 > "$evidence/setup.json" | tee "$evidence/setup.log" >&2 || setup_status=$?
     install_seconds=$(( $(date +%s) - started ))
     for timings in "$home"/clusters/*/timings.json; do
         if [ -f "$timings" ]; then cp "$timings" "$evidence/timings.json"; fi
@@ -424,12 +428,19 @@ if [ "$agent" = true ]; then
     PATH=$home/bin:$PATH bash -c "$teardown_command" > "$evidence/agent-teardown.log" 2>&1 < /dev/null || status=$?
     [ "$status" -eq 0 ] || agent_check "teardown: \`$teardown_command\`" FAIL "exit $status"
     agent_check "teardown: \`$teardown_command\`" PASS 'exit 0'
-    printf '\n$ relish local status --name %s\n' "$cluster" >> "$evidence/agent-teardown.log"
+    # Exit 5 with the `not_found` envelope (#2577), not just any failure:
+    # a crash, or a regression to exit 1, isn't "no such cluster".
+    printf '\n$ relish local status --name %s -o json\n' "$cluster" >> "$evidence/agent-teardown.log"
     status=0
-    "$relish" local status --name "$cluster" >> "$evidence/agent-teardown.log" 2>&1 || status=$?
+    "$relish" local status --name "$cluster" -o json > "$evidence/status-after.json" \
+        2>> "$evidence/agent-teardown.log" || status=$?
+    cat "$evidence/status-after.json" >> "$evidence/agent-teardown.log"
     left="$(clusters_on_disk)$(lima_vms)"
-    if [ "$status" -ne 0 ] && [ -z "$left" ]; then
-        agent_check '`relish local status` afterwards' PASS "exit $status: no cluster $cluster, no cluster directory and no Lima VM"
+    envelope_problems=$(python3 "$agent_setup" not-found "$evidence/status-after.json" 2>&1) || true
+    if [ "$status" -eq 5 ] && [ -z "$envelope_problems" ] && [ -z "$left" ]; then
+        agent_check '`relish local status` afterwards' PASS "exit 5, not_found: no cluster $cluster, no cluster directory and no Lima VM"
+    elif [ "$status" -eq 5 ] && [ -z "$left" ]; then
+        agent_check '`relish local status` afterwards' FAIL "exit 5, but $(printf '%s' "$envelope_problems" | tr '\n' ' ')"
     else
         agent_check '`relish local status` afterwards' FAIL "exit $status; left: $(printf '%s' "$left" | tr '\n' ' ')"
     fi
