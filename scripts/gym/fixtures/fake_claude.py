@@ -84,6 +84,8 @@ def main(argv):
             {"type": "tool_use", "name": "Bash", "input": {"command": " ".join(command)}}]}},
         {"type": "user", "message": {"content": [{"type": "tool_result", "content": shown.stdout}]}},
         {"type": "result", "subtype": "success", "num_turns": 2, "total_cost_usd": 0.01,
+         "usage": {"input_tokens": 1000, "cache_creation_input_tokens": 200,
+                   "cache_read_input_tokens": 3000, "output_tokens": 400},
          "modelUsage": {"fake-model": {}}, "result": "done",
          "structured_output": json.loads(os.environ["GYM_FAKE_CLAUDE_ANSWER"])},
     ]

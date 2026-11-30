@@ -6151,6 +6151,104 @@ check. So the page names its record in a meta tag, and a test pulls every
 number out of the page and fails if the record doesn't hold it. Until the
 runs, the page may quote only the pinned versions.
 
+### A benchmark anyone can run
+
+Every number the gym has produced so far is ours: our scenarios, our runs,
+our machine. That's fine for catching a regression and useless as evidence
+to anyone else. #2558 asks for the other thing: a benchmark a stranger can
+point at their own agent, on Reliaburger or on k3s, and get a result file
+we'd accept as theirs. Three pieces were missing. A written contract, so an
+outside agent knows what it gets and what it owes. A result format with a
+version, so two files can be compared. And one command.
+
+The contract was already in the code, spread over `solvers.environment` and
+`CommandSolver`. Writing it down meant collecting it in one place,
+`benchmark.py`, and giving it a number. A test builds the environment the
+runner really sets and checks every `GYM_` variable in it is documented,
+so the written contract can't quietly fall behind the code:
+
+```python
+env = solvers.environment({"PATH": "/bin"}, Path("/shim"), "calls", "answer", "prompt",
+                          meta_path="meta")
+documented = set(benchmark.contract("reliaburger")["environment"])
+self.assertEqual({key for key in env if key.startswith("GYM_")}, documented)
+```
+
+`gym.py contract` prints it as JSON, answer schema included, for an agent
+that would rather read it than this chapter.
+
+The result is `benchmark.json`, in a schema called `gym-benchmark-v1`. Per
+run it carries what #2558 lists: the outcome, the time, the tokens, every
+command the agent ran, and every change it made or tried to make that
+nobody asked for. That last one is two lists merged, the mutating calls
+the recording wrapper saw and the audit records under the agent's token,
+because either can miss what the other catches. For the pass it records the
+versions of everything, the gym's commit and a SHA-256 over the scenario
+files, so a result from last month's scenarios can't be mistaken for one
+from this month's.
+
+We wrote the schema as a real [JSON Schema](https://json-schema.org/specification)
+file, so anyone can validate a result with whatever tool they like. Then
+we had to validate it ourselves, and the gym is standard library only: no
+`pip install` before it runs. The `jsonschema` package would have been the
+obvious choice, and it's a dependency every outside runner would need too.
+So `benchmark.validate` implements only the keywords the schema uses
+(`type`, `enum`, `const`, `required`, `properties`, `additionalProperties`,
+`items`, `minimum`, `pattern`, plus the annotations it ignores), in under a
+hundred lines. The risk of a partial
+validator is a keyword it doesn't know, which it would skip without a word,
+so a test walks the schema and fails on any keyword outside that list.
+
+One Python trap is worth a line. `True` is an `int` in Python
+(`isinstance(True, int)` is `True`), and in JSON a boolean isn't an integer.
+The type check asks about `bool` first, and a test feeds it `true` where an
+integer belongs. Rust has no such trap: `bool` and `i64` are unrelated
+types, and `serde` refuses one for the other.
+
+Tokens had a smaller surprise. Claude Code's result splits input into
+fresh, cache-written and cache-read tokens, and with prompt caching most of
+a long session's input is usually cache reads. Counting only `input_tokens`
+would have made every session look far cheaper than it was, so
+`tokens.input` is all three. A solver that reports nothing gets `null`,
+never zero: zero is a claim, and a wrong one.
+
+The command is `gym.py bench`. It runs the shared set, the five scenarios
+with a port on both platforms, five times each by default, and writes
+`benchmark.json` beside the gym's own records. `--dry-run` prints the plan
+and checks that the binaries, the lab's tools and the agent's program are
+all there, and starts nothing, which is what you want before a run that
+costs money.
+
+How do you test a benchmark harness without a model? With an agent that
+isn't one. `fixtures/scripted_agent.py` is a plain program that reads the
+prompt, runs `relish` or `kubectl`, and writes its answer, using nothing
+from the gym but the contract. The portable tests run it through
+`gym.bench` against the fake clusters on both platforms, and a live test
+runs it for real when `GYM_BENCH_LIVE` names a platform.
+
+The live test earned its keep on its first k3s run. The lab had shipped in
+0.2.8 with its steps rendered and tested, and had never been run on a Mac.
+`lab.sh create` failed twice. The first time, a k3s agent tried to start on
+the server VM itself: the reset looped over `$(seq 2 "$nodes")`, which
+GNU `seq` turns into nothing for one node and BSD `seq` (macOS) turns into
+`2 1`, counting down. The second time, k3s hadn't applied its CoreDNS
+manifest yet when the script waited on its rollout, so `kubectl rollout
+status` found no deployment and gave up. Then the scripted agent answered
+the crash loop "wrong": the hand-written fixtures showed the pod `waiting`
+in `CrashLoopBackOff`, and the real pod, caught just after an exit, was
+`terminated` with two restarts. The gym's own Kubernetes baseline had the
+same blind spot. All three are fixed, each with a test, and the run that
+caught the last one is a fixture now. A rendered dry run proves the steps
+are what you wrote. Only running them proves they work.
+
+The page is `compare/benchmark.html`: the method, the commands, the
+contract, what it doesn't measure (starting with the fact that we wrote the
+scenarios, and that `relish wtf` exists to name faults like these), and how
+to send us a run. It carries the same `gym-record` tag and the same test as
+the comparison page, so until the reference run every result says
+"pending the reference run", and a number with no record behind it fails
+the build.
+
 ### A model on your own machine
 
 Every number so far is Claude's, through Anthropic's API. Some teams can't
@@ -8826,6 +8924,16 @@ ones, command by command, each with the reason it lost.
   first cut, being able to read exactly what's tested matters more.
 - **Statistics.** Five runs per scenario gives a distribution you can read,
   not a confidence interval. The record shows counts and medians.
+- **A hosted leaderboard or a submission server.** A submitted run comes in
+  as an issue with its whole pass attached, and we score it again from its
+  files. A server would be one more thing to run, and it couldn't check
+  more than the files do.
+- **The `jsonschema` package.** Every outside runner would need it too. The
+  stdlib validator covers the schema's own keywords, and a test keeps it
+  that way.
+- **The harness in a container image.** The Reliaburger side starts local
+  processes and the k3s side starts Lima VMs; neither runs well inside a
+  container, and a checkout plus `cargo build` is what we already document.
 
 **Work an agent can check.**
 

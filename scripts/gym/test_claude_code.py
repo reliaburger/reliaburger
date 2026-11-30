@@ -68,6 +68,13 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(meta["cost_usd"], 0.01)
         self.assertFalse(meta["timed_out"])
 
+    def test_the_tokens_count_cached_input_and_reach_the_benchmark_result(self):
+        # Claude Code splits input into fresh, cache-written and cache-read
+        # tokens; the benchmark's `tokens.input` is all three (#2558).
+        meta = self.run_claude()["solver_meta"]
+        self.assertEqual(meta["prompt_tokens"], 1000 + 200 + 3000)
+        self.assertEqual(meta["completion_tokens"], 400)
+
     def test_the_record_names_the_model_and_the_client(self):
         result = self.run_claude()
         document = {

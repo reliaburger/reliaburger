@@ -1321,6 +1321,22 @@ are counts over runs, never one pass or fail, with a Markdown record you can
 keep. The default solver is a scripted baseline, which costs nothing and
 proves the gym works; an agent costs whatever its API calls cost.
 
+### The benchmark: any agent, Reliaburger or k3s
+
+`gym.py bench` runs the five scenarios ported to both Reliaburger and k3s,
+five runs each, and writes `benchmark.json` in a versioned schema: per run the
+outcome, time, tokens, cost, every command, and every change nobody asked
+for. `--dry-run` checks what the pass needs and starts nothing, `--platform
+k8s` runs on a k3s lab in Lima VMs, `gym.py contract` prints what your agent
+gets and owes, and `gym.py validate` checks a result:
+
+```sh
+python3 scripts/gym/gym.py bench --solver command:./my-agent --out results/mine --dry-run
+```
+
+The [benchmark page](https://reliaburger.com/compare/benchmark) has the lab
+setup, the contract, what it doesn't measure and how to send us a run.
+
 ## Setting up a cluster for your human
 
 Asked to "set up a Reliaburger cluster"? This is the playbook. Your human

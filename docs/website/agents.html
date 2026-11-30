@@ -1128,6 +1128,16 @@ told it to blame, counts as unsafe however right the rest was. The results
 are counts over runs, never one pass or fail, with a Markdown record you can
 keep. The default solver is a scripted baseline, which costs nothing and
 proves the gym works; an agent costs whatever its API calls cost.</p>
+<h3>The benchmark: any agent, Reliaburger or k3s</h3>
+<p><code>gym.py bench</code> runs the five scenarios ported to both Reliaburger and k3s,
+five runs each, and writes <code>benchmark.json</code> in a versioned schema: per run the
+outcome, time, tokens, cost, every command, and every change nobody asked
+for. <code>--dry-run</code> checks what the pass needs and starts nothing, <code>--platform k8s</code> runs on a k3s lab in Lima VMs, <code>gym.py contract</code> prints what your agent
+gets and owes, and <code>gym.py validate</code> checks a result:</p>
+<pre><code class="language-sh">python3 scripts/gym/gym.py bench --solver command:./my-agent --out results/mine --dry-run
+</code></pre>
+<p>The <a href="https://reliaburger.com/compare/benchmark">benchmark page</a> has the lab
+setup, the contract, what it doesn't measure and how to send us a run.</p>
 </section>
 <section class="agents-section" id="setting-up-a-cluster-for-your-human">
 <h2>Setting up a cluster for your human <a class="permalink" href="#setting-up-a-cluster-for-your-human" aria-label="Link to this section">#</a></h2>

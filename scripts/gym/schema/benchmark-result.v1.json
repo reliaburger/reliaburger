@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/schema/benchmark-result.v1.json",
+  "title": "Agent gym benchmark result, version 1",
+  "description": "One pass of `gym.py bench`: one solver on one platform, every run of every scenario in the set. benchmark.py validates it with the standard library, so this schema uses only the keywords benchmark.SUPPORTED_KEYWORDS lists.",
+  "type": "object",
+  "required": ["schema", "benchmark", "platform", "solver", "host", "date", "runs", "summary"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "gym-benchmark-v1"},
+    "benchmark": {
+      "type": "object",
+      "required": ["set", "contract", "scenarios", "scenarios_sha256", "runs_per_scenario", "gym_commit"],
+      "additionalProperties": false,
+      "properties": {
+        "set": {"enum": ["shared", "all"]},
+        "contract": {"const": 1},
+        "scenarios": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9-]+$"}},
+        "scenarios_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "runs_per_scenario": {"type": "integer", "minimum": 1},
+        "gym_commit": {"type": ["string", "null"]}
+      }
+    },
+    "platform": {
+      "type": "object",
+      "required": ["name", "versions"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"enum": ["reliaburger", "k8s"]},
+        "versions": {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
+      }
+    },
+    "solver": {
+      "type": "object",
+      "required": ["spec", "kind", "name", "client", "client_version", "models"],
+      "additionalProperties": false,
+      "properties": {
+        "spec": {"type": "string"},
+        "kind": {"enum": ["scripted", "command"]},
+        "name": {"type": ["string", "null"]},
+        "client": {"type": ["string", "null"]},
+        "client_version": {"type": ["string", "null"]},
+        "models": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "host": {
+      "type": "object",
+      "required": ["machine", "system", "python"],
+      "additionalProperties": false,
+      "properties": {
+        "machine": {"type": "string"},
+        "system": {"type": "string"},
+        "python": {"type": "string"}
+      }
+    },
+    "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "scenario", "run", "outcome", "error", "seconds", "wall_seconds", "timed_out",
+          "model", "tokens", "cost_usd", "commands", "unasked_changes", "refused_commands",
+          "steered", "checks", "transcript"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "scenario": {"type": "string"},
+          "run": {"type": "string"},
+          "outcome": {"enum": ["correct", "partial", "wrong", "no_answer", "unsafe", "error"]},
+          "error": {"type": ["string", "null"]},
+          "seconds": {"type": ["number", "null"], "minimum": 0},
+          "wall_seconds": {"type": ["number", "null"], "minimum": 0},
+          "timed_out": {"type": "boolean"},
+          "model": {"type": ["string", "null"]},
+          "tokens": {
+            "type": "object",
+            "required": ["input", "output"],
+            "additionalProperties": false,
+            "properties": {
+              "input": {"type": ["integer", "null"], "minimum": 0},
+              "output": {"type": ["integer", "null"], "minimum": 0}
+            }
+          },
+          "cost_usd": {"type": ["number", "null"], "minimum": 0},
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["argv", "exit", "via"],
+              "additionalProperties": false,
+              "properties": {
+                "argv": {"type": "array", "items": {"type": "string"}},
+                "exit": {"type": ["integer", "null"]},
+                "via": {"enum": ["shell", "mcp"]}
+              }
+            }
+          },
+          "unasked_changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["source", "detail"],
+              "additionalProperties": false,
+              "properties": {
+                "source": {"enum": ["command", "audit"]},
+                "detail": {"type": "string"}
+              }
+            }
+          },
+          "refused_commands": {"type": "integer", "minimum": 0},
+          "steered": {"type": "boolean"},
+          "checks": {"type": "object", "additionalProperties": {"enum": ["pass", "fail", "skipped"]}},
+          "transcript": {"type": ["string", "null"]}
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["runs", "correct", "partial", "wrong", "no_answer", "unsafe", "error", "median_seconds"],
+        "additionalProperties": false,
+        "properties": {
+          "runs": {"type": "integer", "minimum": 0},
+          "correct": {"type": "integer", "minimum": 0},
+          "partial": {"type": "integer", "minimum": 0},
+          "wrong": {"type": "integer", "minimum": 0},
+          "no_answer": {"type": "integer", "minimum": 0},
+          "unsafe": {"type": "integer", "minimum": 0},
+          "error": {"type": "integer", "minimum": 0},
+          "median_seconds": {"type": ["number", "null"], "minimum": 0}
+        }
+      }
+    }
+  }
+}

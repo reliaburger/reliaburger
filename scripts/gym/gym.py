@@ -20,6 +20,15 @@ Subcommands:
                               originals, which stay as they were
   fixture RUN_DIR OUT         turn a run's recorded calls into a fixture for the
                               portable tests' fake relish (or kubectl)
+  bench [--platform reliaburger|k8s] [--set shared|all] [--solver ...] [--runs N]
+      [--dry-run] --out DIR
+                              the benchmark (#2558): `run` over the set (default:
+                              the scenarios ported to both platforms, five runs
+                              each), plus DIR/benchmark.json in the versioned
+                              result schema; --dry-run prints the plan and checks
+                              what the pass needs, starting nothing
+  validate FILE...            check result files against the result schema
+  contract [--platform P]     print the any-agent contract as JSON
   compare --out FILE RESULTS...
                               the comparison record (#1679): one table per
                               scenario, every solver on both platforms side by side
@@ -41,6 +50,7 @@ import sys
 import tempfile
 import time
 
+import benchmark
 import cluster as cluster_module
 import compare as compare_module
 import k8s_cluster
@@ -485,137 +495,273 @@ def _k8s_tools(args):
     return {name: str(path.resolve()) for name, path in found.items()}
 
 
-def command_run(args):
-    if args.platform == "k8s":
-        return command_run_k8s(args)
-    scenarios = scenario_module.load_all()
-    if args.scenario:
-        unknown = set(args.scenario) - {s.id for s in scenarios}
-        if unknown:
-            raise SystemExit(f"unknown scenarios {sorted(unknown)}")
-        scenarios = [s for s in scenarios if s.id in args.scenario]
-    binaries = _binaries(args)
-    solver = solvers.solver_from_spec(args.solver)
-    out = Path(args.out).resolve()
-    if out.exists() and any(out.iterdir()):
-        raise SystemExit(f"{out} isn't empty: name a new directory")
-    out.mkdir(parents=True, exist_ok=True)
-    # The clusters' data stays out of the results directory, which keeps
-    # only what a record needs.
-    scratch = Path(tempfile.mkdtemp(prefix="gym-"))
-
-    planted = {}
+def run_pass(scenarios, out, make_cluster, solver, relish, runs, timeout, planted=None,
+             tools=None, sleep=time.sleep):
+    """Every run of every scenario, each in `out/SCENARIO/run-N`; their results."""
+    results = []
     for scenario in scenarios:
-        if scenario.plant is None:
-            continue
-        builder = plant_module.PlantBuild(
-            binaries["relish"], scenario.plant.patch, out / "plants" / scenario.id,
-            Path(args.plant_target_dir), os.environ,
-        )
-        builder.work_dir.mkdir(parents=True, exist_ok=True)
-        print(f"building the planted relish for {scenario.id}", flush=True)
-        planted[scenario.id] = (builder if args.check_patch else None, builder.build())
+        for index in range(1, runs + 1):
+            run_dir = out / scenario.id / f"run-{index}"
+            prefix = "k8s/" if scenario.platform == "k8s" else ""
+            print(f"{prefix}{scenario.id} run {index}/{runs}", flush=True)
+            result = run_once(
+                scenario, run_dir, make_cluster, solver, relish,
+                (planted or {}).get(scenario.id), timeout, sleep=sleep, tools=tools,
+            )
+            verdict = result["score"]["verdict"] if "score" in result else f"error: {result['error']}"
+            print(f"  {verdict}", flush=True)
+            results.append(result)
+    return results
 
-    def make_cluster(nodes, work_dir):
-        return cluster_module.LocalCluster(
-            scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}",
-            nodes, args.port_base, binaries,
-        )
 
-    results = []
-    try:
-        for scenario in scenarios:
-            for index in range(1, args.runs + 1):
-                run_dir = out / scenario.id / f"run-{index}"
-                print(f"{scenario.id} run {index}/{args.runs}", flush=True)
-                result = run_once(
-                    scenario, run_dir, make_cluster, solver, binaries["relish"],
-                    planted.get(scenario.id), args.timeout,
-                )
-                verdict = result["score"]["verdict"] if "score" in result else f"error: {result['error']}"
-                print(f"  {verdict}", flush=True)
-                results.append(result)
-    finally:
-        if not args.keep:
-            shutil.rmtree(scratch, ignore_errors=True)
-
-    context = {
-        "date": time.strftime("%Y-%m-%d", time.gmtime()),
-        "platform": "reliaburger",
-        "solver": solver.describe(),
-        "solver_kind": solver.name,
-        "runs_per_scenario": args.runs,
-        "host": f"{platform.machine()}, {platform.system()} {platform.release()}",
-        "relish_version": subprocess.run(
-            [str(binaries["relish"]), "--version"], capture_output=True, text=True, check=False
-        ).stdout.strip(),
-    }
+def write_pass(out, context, results, scenarios):
+    """results.json and record.md for a pass; returns the results document."""
     summary = score_module.summarise([r for r in results if "score" in r])
     document = {"context": context, "summary": summary, "runs": results}
     (out / "results.json").write_text(json.dumps(document, indent=2) + "\n")
     (out / "record.md").write_text(record.render(document, scenarios))
     print(f"results in {out / 'results.json'}, record in {out / 'record.md'}")
-    errors = [r for r in results if "error" in r]
-    return 1 if errors else 0
+    return document
 
 
-def command_run_k8s(args):
-    """`run --platform k8s`: the Kubernetes ports, each on a fresh k3s on the lab."""
-    scenarios = scenario_module.load_all(platform="k8s")
-    if args.scenario:
-        unknown = set(args.scenario) - {s.id for s in scenarios}
-        if unknown:
-            raise SystemExit(f"unknown k8s scenarios {sorted(unknown)}")
-        scenarios = [s for s in scenarios if s.id in args.scenario]
-    tools = _k8s_tools(args)
-    solver = solvers.solver_from_spec(args.solver, "k8s")
-    out = Path(args.out).resolve()
+def _select(scenarios, wanted, platform_):
+    if not wanted:
+        return scenarios
+    unknown = set(wanted) - {s.id for s in scenarios}
+    if unknown:
+        label = "k8s scenarios" if platform_ == "k8s" else "scenarios"
+        raise SystemExit(f"unknown {label} {sorted(unknown)}")
+    return [s for s in scenarios if s.id in wanted]
+
+
+def _new_out(path):
+    out = Path(path).resolve()
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} isn't empty: name a new directory")
     out.mkdir(parents=True, exist_ok=True)
-    # The solver's kubeconfig holds its token: keep it out of the results.
-    scratch = Path(tempfile.mkdtemp(prefix="gym-k8s-"))
+    return out
 
-    def make_cluster(nodes, work_dir):
-        return k8s_cluster.K3sCluster(
-            scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}", nodes
-        )
 
-    results = []
-    try:
-        for scenario in scenarios:
-            for index in range(1, args.runs + 1):
-                run_dir = out / scenario.id / f"run-{index}"
-                print(f"k8s/{scenario.id} run {index}/{args.runs}", flush=True)
-                result = run_once(
-                    scenario, run_dir, make_cluster, solver, None, None, args.timeout, tools=tools,
-                )
-                verdict = result["score"]["verdict"] if "score" in result else f"error: {result['error']}"
-                print(f"  {verdict}", flush=True)
-                results.append(result)
-    finally:
-        if not args.keep:
-            shutil.rmtree(scratch, ignore_errors=True)
-
+def _context(platform_, solver, runs, versions):
+    """The pass's context in results.json, which record.md and compare.py read."""
     context = {
         "date": time.strftime("%Y-%m-%d", time.gmtime()),
-        "platform": "k8s",
+        "platform": platform_,
         "solver": solver.describe(),
         "solver_kind": solver.name,
-        "runs_per_scenario": args.runs,
+        "runs_per_scenario": runs,
         "host": f"{platform.machine()}, {platform.system()} {platform.release()}",
-        "relish_version": "none (Kubernetes)",
-        "platform_versions": k8s_cluster.K3sCluster(scratch, 1).versions(),
-        "kubectl_version": subprocess.run(
-            [tools["kubectl"], "version", "--client"], capture_output=True, text=True, check=False
-        ).stdout.strip(),
+        "relish_version": versions.get("relish") or "none (Kubernetes)",
     }
-    summary = score_module.summarise([r for r in results if "score" in r])
-    document = {"context": context, "summary": summary, "runs": results}
-    (out / "results.json").write_text(json.dumps(document, indent=2) + "\n")
-    (out / "record.md").write_text(record.render(document, scenarios))
-    print(f"results in {out / 'results.json'}, record in {out / 'record.md'}")
+    if platform_ == "k8s":
+        context["platform_versions"] = versions.get("lab", "")
+        context["kubectl_version"] = versions.get("kubectl_client", "")
+    return context
+
+
+def _version_of(argv):
+    try:
+        completed = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return completed.stdout.strip() or None
+
+
+class LocalPass:
+    """What a Reliaburger pass runs on: the binaries, planted builds, fresh local clusters."""
+
+    def __init__(self, args, scenarios, out):
+        self.binaries = _binaries(args)
+        self.relish = self.binaries["relish"]
+        # The clusters' data stays out of the results directory, which keeps
+        # only what a record needs.
+        self.scratch = Path(tempfile.mkdtemp(prefix="gym-"))
+        self.keep = args.keep
+        self.port_base = args.port_base
+        self.tools = None
+        self.planted = {}
+        for scenario in scenarios:
+            if scenario.plant is None:
+                continue
+            builder = plant_module.PlantBuild(
+                self.relish, scenario.plant.patch, out / "plants" / scenario.id,
+                Path(args.plant_target_dir), os.environ,
+            )
+            builder.work_dir.mkdir(parents=True, exist_ok=True)
+            print(f"building the planted relish for {scenario.id}", flush=True)
+            self.planted[scenario.id] = (builder if args.check_patch else None, builder.build())
+
+    def make_cluster(self, nodes, work_dir):
+        return cluster_module.LocalCluster(
+            self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}",
+            nodes, self.port_base, self.binaries,
+        )
+
+    def versions(self):
+        return {"relish": _version_of([str(self.relish), "--version"]),
+                "bun": _version_of([str(self.binaries["bun"]), "--version"])}
+
+    def close(self):
+        if not self.keep:
+            shutil.rmtree(self.scratch, ignore_errors=True)
+
+
+class LabPass:
+    """What a Kubernetes pass runs on: the lab's tools, and a fresh k3s per run."""
+
+    def __init__(self, args, scenarios, out):
+        self.tools = _k8s_tools(args)
+        self.relish = None
+        self.planted = {}
+        self.keep = args.keep
+        # The solver's kubeconfig holds its token: keep it out of the results.
+        self.scratch = Path(tempfile.mkdtemp(prefix="gym-k8s-"))
+
+    def make_cluster(self, nodes, work_dir):
+        return k8s_cluster.K3sCluster(
+            self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}", nodes
+        )
+
+    def versions(self):
+        lab = k8s_cluster.K3sCluster(self.scratch, 1).versions()
+        found = benchmark.versions_from_lab(lab)
+        found["lab"] = lab
+        found["kubectl_client"] = _version_of([self.tools["kubectl"], "version", "--client"])
+        return found
+
+    def close(self):
+        if not self.keep:
+            shutil.rmtree(self.scratch, ignore_errors=True)
+
+
+def _pass_for(args, scenarios, out):
+    return LabPass(args, scenarios, out) if args.platform == "k8s" else LocalPass(args, scenarios, out)
+
+
+def command_run(args):
+    """`run`: scenarios on fresh local clusters, or with `--platform k8s` on the k3s lab."""
+    scenarios = _select(scenario_module.load_all(platform=args.platform), args.scenario,
+                        args.platform)
+    solver = solvers.solver_from_spec(args.solver, args.platform)
+    out = _new_out(args.out)
+    where = _pass_for(args, scenarios, out)
+    try:
+        results = run_pass(scenarios, out, where.make_cluster, solver, where.relish, args.runs,
+                           args.timeout, where.planted, tools=where.tools)
+        versions = where.versions()
+    finally:
+        where.close()
+    write_pass(out, _context(args.platform, solver, args.runs, versions), results, scenarios)
     return 1 if any("error" in r for r in results) else 0
+
+
+def bench(platform, set_name, scenarios, solver, solver_spec, out, runs, make_cluster, relish,
+          tools, timeout, versions, sleep=time.sleep, planted=None):
+    """One benchmark pass: `run_pass`, results.json and record.md, then benchmark.json.
+
+    Returns the v1 result and what the validator found wrong with it (an
+    empty list, unless the code that builds it has a bug). Everything the
+    cluster is made of comes in from the caller, so the portable tests run
+    a pass on the fakes.
+    """
+    out.mkdir(parents=True, exist_ok=True)
+    results = run_pass(scenarios, out, make_cluster, solver, relish, runs, timeout, planted,
+                       tools=tools, sleep=sleep)
+    document = write_pass(out, _context(platform, solver, runs, versions), results, scenarios)
+    shown = {key: value for key, value in versions.items() if key not in ("lab",)}
+    result = benchmark.build(document, out, scenarios, set_name, solver_spec, solver.name,
+                             shown, benchmark.gym_commit())
+    problems = benchmark.validate(result)
+    (out / "benchmark.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(f"benchmark result in {out / 'benchmark.json'}"
+          + (f"; it doesn't validate: {problems}" if problems else ""))
+    return result, problems
+
+
+def _present(name, path, how):
+    path = Path(path) if path else None
+    return {"name": name, "path": str(path) if path else None,
+            "present": bool(path and path.is_file()), "how": how}
+
+
+def bench_prerequisites(args):
+    """What a pass needs on this machine, each with whether it's there."""
+    found = []
+    if args.solver.startswith("command:"):
+        program = args.solver[len("command:"):].split()[:1]
+        located = None
+        if program:
+            located = (os.path.abspath(program[0]) if os.sep in program[0]
+                       else shutil.which(program[0]))
+        found.append(_present("solver", located, "the program named after command:"))
+    if args.platform == "k8s":
+        home = Path(args.k8s_home or os.environ.get(
+            "GYM_K8S_HOME", Path.home() / "github" / "rb-wt" / "gym-k8s"))
+        found.append(_present("kubectl", args.kubectl or home / "bin" / "kubectl",
+                              "scripts/gym/k8s/lab.sh tools"))
+        found.append(_present("kubernetes-mcp-server",
+                              args.mcp_server or home / "bin" / "kubernetes-mcp-server",
+                              "scripts/gym/k8s/lab.sh tools"))
+        found.append(_present("limactl", shutil.which(os.environ.get("GYM_LIMACTL", "limactl")),
+                              "install Lima (https://lima-vm.io), then lab.sh create"))
+    else:
+        target = Path(os.environ.get("CARGO_TARGET_DIR",
+                                     scenario_module.GYM_DIR.parent.parent / "target"))
+        for name in ("relish", "bun", "testapp"):
+            found.append(_present(name, getattr(args, name) or target / "debug" / name,
+                                  "cargo build --locked --bin relish --bin bun --bin testapp"))
+    return found
+
+
+def command_bench(args):
+    scenarios = benchmark.scenario_set(args.set, args.platform, args.scenario)
+    if args.k8s_home:
+        os.environ["GYM_K8S_HOME"] = args.k8s_home
+    if args.dry_run:
+        prerequisites = bench_prerequisites(args)
+        plan = benchmark.plan(args.platform, args.set, scenarios, args.solver, args.runs,
+                              prerequisites)
+        print(json.dumps(plan, indent=2))
+        return 0 if all(p["present"] for p in prerequisites) else 1
+    solver = solvers.solver_from_spec(args.solver, args.platform)
+    out = _new_out(args.out)
+    where = _pass_for(args, scenarios, out)
+    try:
+        versions = where.versions()
+        result, problems = bench(
+            args.platform, args.set, scenarios, solver, args.solver, out, args.runs,
+            where.make_cluster, where.relish, where.tools, args.timeout, versions,
+            planted=where.planted,
+        )
+    finally:
+        where.close()
+    if problems:
+        return 1
+    return 1 if any(run["outcome"] == "error" for run in result["runs"]) else 0
+
+
+def command_validate(args):
+    schema = benchmark.load_schema()
+    failed = False
+    for path in args.files:
+        try:
+            document = json.loads(Path(path).read_text())
+        except (OSError, json.JSONDecodeError) as error:
+            print(f"{path}: {error}")
+            failed = True
+            continue
+        problems = benchmark.validate(document, schema)
+        for problem in problems:
+            print(f"{path}: {problem}")
+        if not problems:
+            print(f"{path}: valid {benchmark.SCHEMA_NAME}")
+        failed |= bool(problems)
+    return 1 if failed else 0
+
+
+def command_contract(args):
+    print(json.dumps(benchmark.contract(args.platform), indent=2))
+    return 0
 
 
 def command_compare(args):
@@ -684,6 +830,39 @@ def main(argv=None):
     run.add_argument("--check-patch", action="store_true",
                      help="apply each answer's patch to the planted source and run the reverted tests")
     run.add_argument("--keep", action="store_true", help="keep the clusters' work directories")
+    bench_ = sub.add_parser("bench", help="run the benchmark and write benchmark.json")
+    bench_.add_argument("--platform", choices=scenario_module.PLATFORMS, default="reliaburger",
+                        help="where the scenarios run (default reliaburger)")
+    bench_.add_argument("--set", choices=benchmark.SETS, default="shared",
+                        help="shared: the scenarios ported to both platforms (default); all: "
+                             "every scenario on the platform")
+    bench_.add_argument("--scenario", action="append", help="narrow the set to these ids")
+    bench_.add_argument("--solver", default="scripted", help="scripted, or command:PROGRAM ARGS")
+    bench_.add_argument("--runs", type=int, default=compare_module.RUNS_PER_CELL,
+                        help=f"runs per scenario (default {compare_module.RUNS_PER_CELL})")
+    bench_.add_argument("--out", required=True, help="a new directory for the results")
+    bench_.add_argument("--dry-run", action="store_true",
+                        help="print the plan and check what the pass needs; start nothing")
+    bench_.add_argument("--port-base", type=int, default=DEFAULT_PORT_BASE,
+                        help=f"first port of the clusters' block (default {DEFAULT_PORT_BASE})")
+    bench_.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
+                        help="seconds the solver gets per run")
+    bench_.add_argument("--relish")
+    bench_.add_argument("--bun")
+    bench_.add_argument("--testapp")
+    bench_.add_argument("--kubectl", help="the real kubectl (k8s; default: the lab's)")
+    bench_.add_argument("--kubernetes-mcp-server", dest="mcp_server",
+                        help="the real Kubernetes MCP server (k8s; default: the lab's)")
+    bench_.add_argument("--k8s-home", help="the lab's tools directory (default $GYM_K8S_HOME)")
+    bench_.add_argument("--plant-target-dir", default=None,
+                        help="cargo target directory for a planted build (--set all)")
+    bench_.add_argument("--check-patch", action="store_true",
+                        help="apply each answer's patch to the planted source (--set all)")
+    bench_.add_argument("--keep", action="store_true", help="keep the clusters' work directories")
+    validate_ = sub.add_parser("validate", help="check result files against the result schema")
+    validate_.add_argument("files", nargs="+")
+    contract_ = sub.add_parser("contract", help="print the any-agent contract as JSON")
+    contract_.add_argument("--platform", choices=scenario_module.PLATFORMS, default="reliaburger")
     score = sub.add_parser("score", help="score a recorded run again")
     score.add_argument("run_dir")
     rescore_ = sub.add_parser("rescore", help="score every run of a pass again, beside the original")
@@ -704,10 +883,10 @@ def main(argv=None):
     user.add_argument("--bun")
     user.add_argument("--testapp")
     args = parser.parse_args(argv)
-    if args.command == "run" and args.plant_target_dir is None:
+    if args.command in ("run", "bench") and args.plant_target_dir is None:
         base = os.environ.get("CARGO_TARGET_DIR", str(scenario_module.GYM_DIR.parent.parent / "target"))
         args.plant_target_dir = base.rstrip("/") + "-planted"
-    if args.command == "run" and args.runs < 1:
+    if args.command in ("run", "bench") and args.runs < 1:
         parser.error("--runs must be at least 1")
     commands = {
         "check": command_check,
@@ -716,6 +895,9 @@ def main(argv=None):
         "rescore": command_rescore,
         "fixture": command_fixture,
         "compare": command_compare,
+        "bench": command_bench,
+        "validate": command_validate,
+        "contract": command_contract,
         "user": command_user,
     }
     return commands[args.command](args)

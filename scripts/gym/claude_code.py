@@ -22,7 +22,8 @@ recording `relish` first on PATH and a read-only token in
   script writes to `GYM_ANSWER`: the session has no tool that writes files.
 
 It writes what it knows about the session to `GYM_SOLVER_META`: the model,
-the Claude Code version, the date, cost, turns and the tools the session had.
+the Claude Code version, the date, cost, tokens, turns and the tools the
+session had.
 The transcript (stream-json) goes to stdout, which the runner keeps as
 `solver.stdout`.
 
@@ -254,6 +255,13 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         if isinstance(block, dict) and block.get("type") == "tool_use"
     ]
     denials = result.get("permission_denials") or []
+    usage = result.get("usage") or {}
+    # Input is fresh, cache-written and cache-read tokens together: the
+    # benchmark's `tokens.input` counts everything the model read.
+    prompt_tokens = sum(
+        usage.get(key) or 0
+        for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    )
     return {
         "solver": "claude-code",
         "client": "Claude Code",
@@ -266,6 +274,8 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "timed_out": timed_out,
         "turns": result.get("num_turns"),
         "cost_usd": result.get("total_cost_usd"),
+        "prompt_tokens": prompt_tokens if usage else None,
+        "completion_tokens": usage.get("output_tokens"),
         "result_subtype": result.get("subtype"),
         "tools": init.get("tools"),
         "mcp_servers": init.get("mcp_servers"),
