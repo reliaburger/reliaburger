@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::config::app::AppSpec;
 use crate::council::types::DesiredState;
@@ -75,6 +76,46 @@ pub enum Release<'a> {
     Hold(&'a AppSpec),
 }
 
+/// Why some of an app's nodes may hold rather than take its current spec:
+/// the spec they hold on, and whether the current spec's rollout failed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RolloutGate<'a> {
+    /// [`rollout_fingerprint`] of the current spec.
+    pub fingerprint: String,
+    /// The current spec's rollout failed.
+    pub failed: bool,
+    /// The spec a held node is handed.
+    pub previous: &'a AppSpec,
+}
+
+/// The gate [`plan_release`] applies to `desired`, or `None` when every
+/// node gets `desired` whatever the reports say: the council has no earlier
+/// fully rolled-out spec, or `desired` is that spec (a scale change), and
+/// its rollout hasn't failed. Steady state is `None`, so the leader reads
+/// no reports for such an app.
+pub fn rollout_gate<'a>(
+    desired: &'a AppSpec,
+    rollouts: Option<&'a AppRollouts>,
+) -> Option<RolloutGate<'a>> {
+    let fingerprint = rollout_fingerprint(desired);
+    let failed = rollouts
+        .and_then(|rollouts| rollouts.failed_for(&fingerprint))
+        .is_some();
+    let previous = rollouts
+        .and_then(AppRollouts::last_released)
+        .filter(|previous| rollout_fingerprint(previous) != fingerprint);
+    let previous = match previous {
+        Some(previous) => previous,
+        None if failed => desired,
+        None => return None,
+    };
+    Some(RolloutGate {
+        fingerprint,
+        failed,
+        previous,
+    })
+}
+
 /// Decide, for every node an app is placed on, whether it gets the app's
 /// current spec or holds.
 ///
@@ -96,22 +137,16 @@ pub fn plan_release<'a>(
     rollouts: Option<&'a AppRollouts>,
     shares: &BTreeMap<NodeId, NodeShare>,
 ) -> BTreeMap<NodeId, Release<'a>> {
-    let fingerprint = rollout_fingerprint(desired);
-    let failed = rollouts
-        .and_then(|rollouts| rollouts.failed_for(&fingerprint))
-        .is_some();
-    let previous = rollouts
-        .and_then(AppRollouts::last_released)
-        .filter(|previous| rollout_fingerprint(previous) != fingerprint);
-    let previous = match previous {
-        Some(previous) => previous,
-        None if failed => desired,
-        None => {
-            return shares
-                .keys()
-                .map(|node| (node.clone(), Release::Desired))
-                .collect();
-        }
+    let Some(RolloutGate {
+        fingerprint,
+        failed,
+        previous,
+    }) = rollout_gate(desired, rollouts)
+    else {
+        return shares
+            .keys()
+            .map(|node| (node.clone(), Release::Desired))
+            .collect();
     };
     let mut rolling = false;
     shares
@@ -140,17 +175,19 @@ pub fn plan_release<'a>(
 }
 
 /// What `reports` say about `node`'s share of `app_id`, which the leader
-/// placed `placed` replicas of there.
+/// placed `placed` replicas of there, judging the report's freshness as of
+/// `now`.
 pub fn node_share(
     reports: &AggregatedState,
     node: &NodeId,
     app_id: &AppId,
     placed: usize,
+    now: Instant,
 ) -> NodeShare {
     let Some(report) = reports
         .reports
         .get(node)
-        .filter(|_| reports.report_is_fresh(node))
+        .filter(|_| reports.report_is_fresh_at(node, now))
     else {
         return NodeShare::Unsettled;
     };
@@ -176,11 +213,13 @@ pub fn node_share(
     }
 }
 
-/// Every node `app_id` is placed on, with its share as `reports` tell it.
+/// Every node `app_id` is placed on, with its share as `reports` tell it
+/// as of `now`.
 pub fn app_shares(
     desired: &DesiredState,
     reports: &AggregatedState,
     app_id: &AppId,
+    now: Instant,
 ) -> BTreeMap<NodeId, NodeShare> {
     let mut placed: BTreeMap<NodeId, usize> = BTreeMap::new();
     for placement in desired.scheduling.get(app_id).into_iter().flatten() {
@@ -189,7 +228,7 @@ pub fn app_shares(
     placed
         .into_iter()
         .map(|(node, count)| {
-            let share = node_share(reports, &node, app_id, count);
+            let share = node_share(reports, &node, app_id, count, now);
             (node, share)
         })
         .collect()
@@ -209,6 +248,7 @@ pub fn is_rolled_out(spec: &AppSpec, rollouts: Option<&AppRollouts>) -> bool {
 /// placed on and isn't yet their newest rollback target: the leader
 /// commits a `RolloutReleased` for each.
 pub fn newly_released(desired: &DesiredState, reports: &AggregatedState) -> Vec<(AppId, AppSpec)> {
+    let now = Instant::now();
     let mut released: Vec<(AppId, AppSpec)> = desired
         .apps
         .iter()
@@ -218,7 +258,7 @@ pub fn newly_released(desired: &DesiredState, reports: &AggregatedState) -> Vec<
                 return None;
             }
             let fingerprint = rollout_fingerprint(spec);
-            let shares = app_shares(desired, reports, app_id);
+            let shares = app_shares(desired, reports, app_id, now);
             let everywhere = !shares.is_empty()
                 && shares.values().all(|share| {
                     matches!(share, NodeShare::Converged { fingerprint: converged, healthy: true }

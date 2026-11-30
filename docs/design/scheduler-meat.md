@@ -885,6 +885,26 @@ held node keeps the spec it runs. Versions are compared by
 `rollout_fingerprint`, which sets `replicas` and ordinals aside, so a scale
 change is never mistaken for a rollout.
 
+**What a placement poll costs.** Every node polls the leader's
+`GET /v1/placements/{node}` every couple of seconds, about 500 polls a second
+at 1,000 nodes, so a poll must cost that node's share, not the cluster's
+(#1412). The leader answers from a `PlacementIndex`
+(`src/cluster/placement_index.rs`) that keeps each node's apps and ordinals,
+and, for each app whose spec is rolling out, the nodes `plan_release` holds.
+The index keeps the shared `scheduling`, `apps` and `rollouts` collections it
+was built from and compares pointers (`Arc::ptr_eq`): the state machine copies
+a shared collection before changing it while anyone else holds it, so a
+change always has a new address. It rebuilds the holds when the aggregated
+reports publish (`watch::Receiver::has_changed`) and when the first report it
+read as fresh reaches its receive deadline, because freshness changes with
+time as well as with a publish. In steady state no app is rolling and the
+index reads no report at all. The handler copies what it serves out of the
+state machine with `read_desired` rather than cloning the whole desired
+state, which names every node. A property test runs one long-lived index
+through random histories of desired states, report snapshots and clock times
+and checks every node's answer against the old per-poll computation, kept in
+the test module as the oracle.
+
 When a node aborts, it reports the failure and the leader commits
 `RolloutFailed` with the fingerprint, node and reason. From then on that spec
 goes to nobody who doesn't already run it, until the operator applies a

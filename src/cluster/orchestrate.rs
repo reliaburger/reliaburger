@@ -5850,7 +5850,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -5898,7 +5898,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -5942,7 +5942,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("guarded"), guarded)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::from([(NodeId::new("guarded"), capability)]),
             readiness: HashMap::new(),
@@ -5996,7 +5996,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("unsafe"), unsafe_report)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::from([(NodeId::new("unsafe"), capability)]),
             readiness: HashMap::new(),
@@ -6024,7 +6024,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -6207,7 +6207,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -6267,7 +6267,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -6503,7 +6503,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -7557,7 +7557,7 @@ image = "busybox:latest"
         reports
             .readiness
             .insert(NodeId::new("busy"), readiness("busy", true));
-        reports.stale_nodes.push(NodeId::new("home"));
+        reports.stale_nodes.insert(NodeId::new("home"));
         let alive = HashSet::from([NodeId::new("busy"), NodeId::new("home")]);
         reports.receive_deadlines = reports
             .reports
@@ -8431,7 +8431,7 @@ image = "busybox:latest"
                 },
             );
         }
-        reports.stale_nodes.push(NodeId::new("stale"));
+        reports.stale_nodes.insert(NodeId::new("stale"));
 
         let unheard = unheard_nodes(&alive, &reports, Duration::from_secs(300));
 
@@ -9465,7 +9465,7 @@ image = "busybox:latest"
                 tokio::time::Instant::now() + Duration::from_secs(30),
             )]),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -9503,7 +9503,7 @@ image = "busybox:latest"
                 tokio::time::Instant::now() + Duration::from_secs(30),
             )]),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -9675,7 +9675,7 @@ mod audit_stale_endpoints {
             resources: None,
         }];
         let mut reports = AggregatedState::default();
-        reports.stale_nodes.push(id.clone());
+        reports.stale_nodes.insert(id.clone());
         reports.reports.insert(
             id.clone(),
             StateReport {
@@ -9727,7 +9727,7 @@ mod audit_stale_endpoints {
 
         // Its payload is evicted but the node stays stale: withdrawn, not carried.
         let mut evicted = AggregatedState::default();
-        evicted.stale_nodes.push(NodeId::new("n1"));
+        evicted.stale_nodes.insert(NodeId::new("n1"));
         let catalog = build_endpoint_catalog(&members, &evicted, &desired).unwrap();
         assert!(
             backends(&catalog).is_empty(),
@@ -9780,9 +9780,9 @@ mod audit_stale_endpoints {
             },
         );
         assert!(!has_stale_member(&members, &reports));
-        reports.stale_nodes.push(NodeId::new("retired"));
+        reports.stale_nodes.insert(NodeId::new("retired"));
         assert!(!has_stale_member(&members, &reports));
-        reports.stale_nodes.push(NodeId::new("planned"));
+        reports.stale_nodes.insert(NodeId::new("planned"));
         assert!(has_stale_member(&members, &reports));
     }
 }
@@ -10577,7 +10577,7 @@ mod scheduler_policy {
     /// report fresh.
     fn stale_for(stale: &str, ago: Duration) -> AggregatedState {
         let mut reports = AggregatedState::default();
-        reports.stale_nodes.push(NodeId::new(stale));
+        reports.stale_nodes.insert(NodeId::new(stale));
         reports
             .stale_since
             .insert(NodeId::new(stale), Instant::now().checked_sub(ago).unwrap());
@@ -10694,14 +10694,14 @@ mod scheduler_policy {
     #[test]
     fn only_alive_nodes_stale_past_the_grace_have_lapsed() {
         let mut reports = stale_for("lapsed", GRACE + Duration::from_secs(5));
-        reports.stale_nodes.push(NodeId::new("recent"));
+        reports.stale_nodes.insert(NodeId::new("recent"));
         reports.stale_since.insert(
             NodeId::new("recent"),
             Instant::now().checked_sub(Duration::from_secs(5)).unwrap(),
         );
         // Stale with no time recorded: hold rather than guess.
-        reports.stale_nodes.push(NodeId::new("unknown"));
-        reports.stale_nodes.push(NodeId::new("departed"));
+        reports.stale_nodes.insert(NodeId::new("unknown"));
+        reports.stale_nodes.insert(NodeId::new("departed"));
         reports.stale_since.insert(
             NodeId::new("departed"),
             Instant::now().checked_sub(GRACE * 2).unwrap(),
@@ -10735,7 +10735,12 @@ mod scheduler_policy {
             .or_default()
             .release(&previous);
         let released = |desired: &DesiredState| -> Vec<String> {
-            let shares = app_shares(desired, &AggregatedState::default(), &app);
+            let shares = app_shares(
+                desired,
+                &AggregatedState::default(),
+                &app,
+                tokio::time::Instant::now(),
+            );
             plan_release(&current, desired.rollouts.get(&app), &shares)
                 .into_iter()
                 .filter(|(_, release)| matches!(release, Release::Desired))
