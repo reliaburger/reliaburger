@@ -1,0 +1,149 @@
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun: agent loop stalled 786 ms in follow_up (consumer_sync/activate), 286 ms past its turn deadline; thread snapshot (pid 1045, 59 threads):
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1045 bun S wchan=futex_do_wait syscall=futex(0xf91f35dd5f98, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1086 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f35acf858, 0x80, 0x1) [ran the agent loop]
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     futex_do_wait+0x50/0xd0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __futex_wait+0xa4/0x140
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     futex_wait+0x90/0x140
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_futex+0x1b0/0x270
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __arm64_sys_futex+0x108/0x210
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     invoke_syscall.constprop.0+0x60/0xf0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0_svc_common.constprop.0+0x114/0x140
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_el0_svc+0x28/0x58
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0_svc+0x40/0x1e0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0t_64_sync_handler+0xc0/0x110
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0t_64_sync+0x1b8/0x1c0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1087 tokio-rt-worker D wchan=__lock_buffer syscall=close(0x4f, 0x0, 0x0)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __lock_buffer+0x4c/0xa0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_get_write_access+0x174/0x4c0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     jbd2_journal_get_write_access+0xc4/0x140
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __ext4_journal_get_write_access+0x54/0x1c0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_orphan_file_del+0x80/0x1e0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_orphan_del+0x1ac/0x360
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_evict_inode+0x3d4/0x678
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     evict+0xf4/0x280
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     iput_final+0xb8/0x170
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     iput+0xc8/0x1b0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     dentry_unlink_inode+0xf8/0x1f8
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __dentry_kill+0x88/0x238
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ... 17 more
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1127 tokio-rt-worker D wchan=__lock_buffer syscall=read(0x90, 0xbc7544630470, 0x2000)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __lock_buffer+0x4c/0xa0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_get_write_access+0x174/0x4c0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     jbd2_journal_get_write_access+0xc4/0x140
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __ext4_journal_get_write_access+0x54/0x1c0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_reserve_inode_write+0x80/0x188
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __ext4_mark_inode_dirty+0x78/0x380
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_dirty_inode+0x6c/0xc0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __mark_inode_dirty+0x6c/0x680
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     touch_atime+0x258/0x2c0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     filemap_read+0x41c/0x4e0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     generic_file_read_iter+0x40/0x200
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_file_read_iter+0x5c/0x248
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ... 9 more
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1128 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f3549f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1240 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f34f79858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1250 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f3528f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1265 audit-writer S wchan=futex_do_wait syscall=futex(0xf91f34d64858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1266 loop-watchdog R [this watchdog]
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1270 bun S wchan=futex_do_wait syscall=futex(0xbc7542206d08, 0x89, 0x66)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1271 bun S wchan=futex_do_wait syscall=futex(0xbc7542206d88, 0x89, 0x62)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1367 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f34524858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1462 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f34314858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2209 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2ffff858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2228 tokio-rt-worker D wchan=jbd2_log_wait_commit syscall=fsync(0x8f, 0x0, 0x0)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     jbd2_log_wait_commit+0xa0/0x170
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __jbd2_journal_force_commit+0x60/0xf0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     jbd2_journal_force_commit+0x28/0x60
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_force_commit+0x38/0x60
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_sync_file+0x414/0x580
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_fsync+0x58/0x130
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __arm64_sys_fsync+0x24/0x50
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     invoke_syscall.constprop.0+0x60/0xf0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0_svc_common.constprop.0+0x114/0x140
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_el0_svc+0x28/0x58
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0_svc+0x40/0x1e0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0t_64_sync_handler+0xc0/0x110
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ... 1 more
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2229 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2fbdf858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2230 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2f9cf858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2231 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2f7bf858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2232 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2f5af858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2233 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2f39f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2234 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2f18f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2235 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2ef7f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2236 tokio-rt-worker D wchan=jbd2_log_wait_commit syscall=fsync(0x44, 0x0, 0x0)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     jbd2_log_wait_commit+0xa0/0x170
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     jbd2_complete_transaction+0xa0/0xf0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_fc_commit+0x31c/0x450
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_sync_file+0x380/0x580
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_fsync+0x58/0x130
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __arm64_sys_fsync+0x24/0x50
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     invoke_syscall.constprop.0+0x60/0xf0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0_svc_common.constprop.0+0x114/0x140
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_el0_svc+0x28/0x58
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0_svc+0x40/0x1e0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0t_64_sync_handler+0xc0/0x110
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0t_64_sync+0x1b8/0x1c0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2591 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2eb5f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2592 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2e94f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2593 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2e73f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2594 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2e52f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2595 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2e31f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2596 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2e10f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2597 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2deff858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2598 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2dcef858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2599 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2dadf858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2600 tokio-rt-worker D wchan=jbd2_log_wait_commit syscall=fsync(0x85, 0x0, 0x0)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     jbd2_log_wait_commit+0xa0/0x170
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __jbd2_journal_force_commit+0x60/0xf0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     jbd2_journal_force_commit+0x28/0x60
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_force_commit+0x38/0x60
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_sync_file+0x414/0x580
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_fsync+0x58/0x130
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __arm64_sys_fsync+0x24/0x50
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     invoke_syscall.constprop.0+0x60/0xf0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0_svc_common.constprop.0+0x114/0x140
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_el0_svc+0x28/0x58
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0_svc+0x40/0x1e0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0t_64_sync_handler+0xc0/0x110
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ... 1 more
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2601 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2d6bf858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2602 tokio-rt-worker D wchan=folio_wait_bit_common syscall=fdatasync(0x4a, 0x0, 0x0)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     folio_wait_bit_common+0x17c/0x3f8
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     folio_wait_bit+0x24/0x60
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     folio_wait_writeback+0x68/0x198
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __filemap_fdatawait_range+0xa4/0x148
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     file_write_and_wait_range+0x128/0x180
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ext4_sync_file+0x98/0x580
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_fsync+0x58/0x130
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     __arm64_sys_fdatasync+0x24/0x50
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     invoke_syscall.constprop.0+0x60/0xf0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0_svc_common.constprop.0+0x114/0x140
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     do_el0_svc+0x28/0x58
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     el0_svc+0x40/0x1e0
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:     ... 2 more
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2603 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2d29f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2604 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2d08f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2605 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2ce7f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2606 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2cc6f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2607 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2ca5f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2608 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2c84f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2609 tokio-rt-worker S wchan=unix_stream_data_wait syscall=recvfrom(0x8d, 0xf91f2c63cbb0, 0x200)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2610 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2c42f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2611 tokio-rt-worker S wchan=unix_stream_data_wait syscall=recvfrom(0x7f, 0xf91f2c21bdc0, 0x200)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2612 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2c00f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2613 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2bdff858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2614 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2bbef858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 522187 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2b9df858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1656847 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2b7cf858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1656848 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2b5bf858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1656849 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2b3af858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1656850 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2b19f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1656851 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2af8f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1656852 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2ad7f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1656853 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2ab6f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1656854 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2a95f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 1656855 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2a74f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2809122 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2a53f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun:   tid 2809123 tokio-rt-worker S wchan=futex_do_wait syscall=futex(0xf91f2a32f858, 0x80, 0x1)
+Nov 29 12:10:02 lima-rb-7e2679b74892-2 bun[1045]: bun: end of thread snapshot
