@@ -17,6 +17,10 @@
 #                  commit, or empty
 #   lint         - run lint and format: with `code`, and on its own for a
 #                  draft or a 0.4.0 branch (below)
+#   appliance    - wait for appliance.yml's QEMU tests: only on a train's
+#                  gate PR into main, out of draft, that changes a file
+#                  appliance.yml's own `pull_request` paths name
+#                  (scripts/ci/appliance_gate.py, #2484)
 #
 # Pushes (to main and to every train), schedules and manual runs get
 # everything; so does build.yml's call. A merge-queue group gets everything
@@ -81,13 +85,16 @@ set -euo pipefail
 
 output="${GITHUB_OUTPUT:-/dev/stdout}"
 
+# Set below, for a ready gate PR only; every emit writes it.
+appliance=false
+
 # emit code gossip heavy task_arrays macos s3 [portable [tested_by [lint]]]
 emit() {
     local portable="${7:-$1}" tested_by="${8:-}" lint="${9:-$1}"
-    printf 'code=%s\ngossip=%s\nheavy=%s\ntask_arrays=%s\nmacos=%s\ns3=%s\nportable=%s\ntested_by=%s\nlint=%s\n' \
-        "$1" "$2" "$3" "$4" "$5" "$6" "$portable" "$tested_by" "$lint" >>"$output"
-    printf 'code=%s gossip=%s heavy=%s task_arrays=%s macos=%s s3=%s portable=%s tested_by=%s lint=%s\n' \
-        "$1" "$2" "$3" "$4" "$5" "$6" "$portable" "$tested_by" "$lint" >&2
+    printf 'code=%s\ngossip=%s\nheavy=%s\ntask_arrays=%s\nmacos=%s\ns3=%s\nportable=%s\ntested_by=%s\nlint=%s\nappliance=%s\n' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$portable" "$tested_by" "$lint" "$appliance" >>"$output"
+    printf 'code=%s gossip=%s heavy=%s task_arrays=%s macos=%s s3=%s portable=%s tested_by=%s lint=%s appliance=%s\n' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$portable" "$tested_by" "$lint" "$appliance" >&2
 }
 
 case "${GITHUB_REF:-}" in
@@ -118,6 +125,16 @@ fi
 # --no-renames lists both sides of a move: with rename detection Git names
 # only the destination, so moving src/x.rs to docs/x.md looked docs-only.
 changed=$(git diff --no-renames --name-only "${BASE_SHA}...${HEAD_SHA:-HEAD}")
+
+# A train's gate PR into main, out of draft, waits for the appliance's QEMU
+# tests when it changes what they test. The path list is appliance.yml's own,
+# read from this checkout, so the two can't drift (#2484).
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ "${EVENT}" = pull_request ] && [ "${BASE_REF}" = main ] && [ "${DRAFT:-false}" != true ] &&
+    [[ "${HEAD_REF:-}" =~ ^release-[0-9]+-[0-9]+-[0-9]+$ ]]; then
+    appliance=$(python3 "$here/appliance_gate.py" touches \
+        --workflow "$here/../../.github/workflows/appliance.yml" <<<"$changed")
+fi
 
 # Documentation that neither the build nor any test reads (#2485). Under
 # docs/ that's only the plans, the talks, the research notes and the PDF

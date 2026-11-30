@@ -114,6 +114,13 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   ready for review the evidence gate refuses it until it carries the
   label, so it can't merge on the light set
   ([#2483](https://github.com/reliaburger/reliaburger/issues/2483)).
+  Once it's ready, and when it changes a file `appliance.yml`'s path list
+  names, it also waits for the appliance's QEMU tests: `ci.yml`'s
+  `appliance` job polls `appliance.yml`'s run on the PR's head commit for up
+  to 160 minutes and fails unless it passed, and the evidence gate needs
+  that job ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)).
+  If the appliance run goes red and a re-run turns it green, re-run the gate
+  PR's failed CI jobs too.
 
 So nothing reaches a train without every Linux job having passed on that
 exact commit, and nothing reaches `main` without the full set. What enforces

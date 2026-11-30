@@ -148,7 +148,7 @@ summary = "An appliance OS, `relish netboot` and claiming machines over the LAN,
 restrictions = "x86_64 and arm64 machines with UEFI network boot and a wired card the installer has a driver for. Built for the Dell Wyse 3040; other firmware may still have surprises. New in 0.3.0, so its shape may still change."
 issues = [407]
 docs = ["docs/manual/17_appliance.md"]
-evidence = "CI netboots, claims, seeds and updates QEMU appliances on every image change (x86_64; boot test only on aarch64). The release gate doesn't cover it. The Wyse lab exit test (#407) ran on 0.3.0's candidate 4 and on 0.3.2; 0.3.3 and 0.3.4 went out before it, and it runs in 0.3.5. Claiming over the LAN (#405) and `relish netboot` itself (#404) are done. The console's dashboard shipped in 0.3.3 (#2150 stays open). Since 0.3.4 `relish netboot` gives a machine's install ticket only to the address its DHCP request came from (#2389). 0.3.4 changes the cluster formats, and `relish os upgrade` doesn't yet refuse such an image (#2566): reinstall instead."
+evidence = "CI netboots, claims, seeds and updates QEMU appliances on every image change (x86_64; boot test only on aarch64), and a train's gate PR into main waits for those tests to pass (#2484); the release soaks don't cover it. The Wyse lab exit test (#407) ran on 0.3.0's candidate 4 and on 0.3.2; 0.3.3 and 0.3.4 went out before it, and it runs in 0.3.5. Claiming over the LAN (#405) and `relish netboot` itself (#404) are done. The console's dashboard shipped in 0.3.3 (#2150 stays open). Since 0.3.4 `relish netboot` gives a machine's install ticket only to the address its DHCP request came from (#2389). 0.3.4 changes the cluster formats, and `relish os upgrade` doesn't yet refuse such an image (#2566): reinstall instead."
 needs_maintainer = "Alpha or Beta once the Wyse lab exit test has a record?"
 
 [[group.feature]]
@@ -861,7 +861,7 @@ summary = "Signed A/B updates of the appliance OS, rolled across the cluster by 
 restrictions = "The rollout moves a node's workloads itself; draining every node before its reboot comes in 0.4.0 (#661)."
 issues = [661]
 docs = ["docs/manual/17_appliance.md#updating-the-os"]
-evidence = "Shipped in 0.3.0 (#406). Since 0.3.1 node shutdown runs each app's `pre_stop` and stop grace (#2118), and a rollout keeps host-path apps with their data and shows its cordons (#2119, #2120). CI updates a QEMU appliance cluster and falls back from a broken update on every image change; the release gate doesn't cover it."
+evidence = "Shipped in 0.3.0 (#406). Since 0.3.1 node shutdown runs each app's `pre_stop` and stop grace (#2118), and a rollout keeps host-path apps with their data and shows its cordons (#2119, #2120). CI updates a QEMU appliance cluster and falls back from a broken update on every image change, and a train's gate PR into main waits for it (#2484); the release soaks don't cover it."
 
 # --- Self-healing ------------------------------------------------------------
 

@@ -500,7 +500,7 @@ class SelectJobsTests(unittest.TestCase):
             with self.subTest(base=base_ref):
                 found = self.repo.outputs(base_ref=base_ref, base_sha=self.main, draft=True, **labels)
                 self.assertEqual(found, dict({key: "false" for key in ALL}, portable="false", tested_by="",
-                                             lint="true"))
+                                             lint="true", appliance="false"))
         self.assertEqual(self.repo.select(base_sha=self.main, draft=False)["heavy"], True)
 
     def test_a_0_4_0_branch_runs_only_the_cheap_set_until_its_release_opens(self):
@@ -509,7 +509,7 @@ class SelectJobsTests(unittest.TestCase):
             with self.subTest(head=head_ref):
                 found = self.repo.outputs(base_sha=self.main, head_ref=head_ref, full_ci=True)
                 self.assertEqual(found, dict({key: "false" for key in ALL}, portable="false", tested_by="",
-                                             lint="true"))
+                                             lint="true", appliance="false"))
         # Only the prefix counts.
         self.assertTrue(self.repo.select(base_sha=self.main, head_ref="fix/0-4-0/x")["heavy"])
 
@@ -520,7 +520,7 @@ class SelectJobsTests(unittest.TestCase):
         found = self.repo.outputs(base_sha=self.main, head_ref="0-3-4/ci-workflows",
                                   base_ref="release-1-3-4", full_ci=True)
         self.assertEqual(found, dict({key: "false" for key in ALL}, portable="false", tested_by="",
-                                     lint="true"))
+                                     lint="true", appliance="false"))
         self.assertTrue(self.repo.select(base_sha=self.main, head_ref="0-3-4-x")["heavy"])
 
     def test_a_documentation_only_draft_skips_lint_too(self):
@@ -562,6 +562,36 @@ class SelectJobsTests(unittest.TestCase):
         self.assertEqual(before, {"code": False, "gossip": False, "heavy": False, "task_arrays": False, "macos": False, "s3": False})
         self.assertEqual(after, {"code": True, "gossip": False, "heavy": True, "task_arrays": False, "macos": False, "s3": False})
 
+    # The appliance's QEMU tests (appliance.yml) are required on a train's
+    # gate PR into main, once it's ready, when it touches what they test
+    # (#2484). `appliance` selects the ci.yml job that waits for them.
+
+    def test_a_ready_gate_pr_touching_the_appliance_waits_for_its_tests(self):
+        base = self.stacked_base()
+        self.pull_request("src/bun/api/os.rs", "docs/roadmap.md")
+        found = self.repo.outputs(base_ref="main", base_sha=base, head_ref="release-1-3-5")
+        self.assertEqual(found["appliance"], "true")
+
+    def test_a_gate_pr_that_leaves_the_appliance_alone_does_not_wait(self):
+        base = self.stacked_base()
+        self.pull_request("src/mustard/gossip.rs")
+        found = self.repo.outputs(base_ref="main", base_sha=base, head_ref="release-1-3-5")
+        self.assertEqual(found["appliance"], "false")
+
+    def test_only_the_ready_gate_pr_waits_for_the_appliance(self):
+        base = self.stacked_base()
+        self.pull_request("image/mkosi.conf")
+        for kwargs in (dict(base_ref="main", head_ref="release-1-3-5", draft=True),
+                       dict(base_ref="main", head_ref="feature"),
+                       dict(base_ref="release-1-3-5", head_ref="0-3-5/fix"),
+                       dict(base_ref="main", head_ref="release-candidate")):
+            with self.subTest(**kwargs):
+                self.assertEqual(self.repo.outputs(base_sha=base, **kwargs)["appliance"], "false")
+        for event in ("push", "merge_group", "schedule"):
+            with self.subTest(event=event):
+                self.assertEqual(self.repo.outputs(event=event, base_sha=base, base_ref="main",
+                                                   head_ref="release-1-3-5")["appliance"], "false")
+
 
 class TrainPushTests(unittest.TestCase):
     """A train push the merge queue already tested runs nothing (#1723)."""
@@ -587,7 +617,7 @@ class TrainPushTests(unittest.TestCase):
     def test_a_push_the_queue_passed_runs_no_job(self):
         found = self.push(queue_run="44820647332")
         self.assertEqual(found, dict({key: "false" for key in ALL}, portable="false", tested_by="44820647332",
-                                     lint="false"))
+                                     lint="false", appliance="false"))
 
     def test_a_train_whose_dependencies_differ_from_mains_still_saves_its_cache(self):
         self.repo.write("Cargo.lock", "[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n")
@@ -608,7 +638,7 @@ class TrainPushTests(unittest.TestCase):
             with self.subTest(queue_run=queue_run):
                 found = self.push(queue_run=queue_run)
                 self.assertEqual(found, dict({key: "true" for key in ALL}, portable="true", tested_by="",
-                                             lint="true"))
+                                             lint="true", appliance="false"))
 
     def test_a_push_to_main_runs_everything_whatever_it_is_told(self):
         found = self.push(queue_run="7", ref="refs/heads/main")

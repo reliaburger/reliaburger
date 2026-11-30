@@ -628,6 +628,31 @@ class TrainAndQueueTests(unittest.TestCase):
         for name in ["changes", "ci-policy", "ignored-evidence"]:
             self.assertIn(guard, self.jobs[name], name)
 
+    def test_a_ready_gate_pr_waits_for_the_appliance_tests(self):
+        # appliance.yml is in no ruleset and no merge queue, so a train could
+        # land on main with its QEMU tests red or never run. On the gate PR,
+        # once select jobs says it touches what they test, this job waits for
+        # that run on the PR's head commit and fails unless it passed; the
+        # final gate needs it (#2484).
+        changes = self.jobs["changes"]
+        self.assertIn("appliance: ${{ steps.select.outputs.appliance }}", changes)
+        job = self.jobs["appliance"]
+        self.assertIn("    name: appliance image on the gate PR\n", job)
+        self.assertIn("    needs: changes\n", job)
+        self.assertIn("    if: needs.changes.outputs.appliance == 'true'\n", job)
+        self.assertRegex(job, r"\n    permissions:\n      contents: read\n      actions: read\n")
+        self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}", job)
+        self.assertIn("scripts/ci/appliance_gate.py wait", job)
+        self.assertIn('--sha "$HEAD_SHA"', job)
+        minutes = int(re.search(r"timeout-minutes: (\d+)", job).group(1))
+        wait = int(re.search(r"--timeout-minutes (\d+)", job).group(1))
+        # The script gives up, and says why, before GitHub kills the job.
+        self.assertLess(wait, minutes)
+        # A whole appliance run took 62 to 91 minutes (#2484).
+        self.assertGreaterEqual(wait, 120)
+        # select-jobs.sh reads the path list from appliance.yml itself.
+        self.assertIn("appliance_gate.py", (REPO / "scripts" / "ci" / "select-jobs.sh").read_text())
+
     def test_the_final_gate_waits_for_every_other_job_and_always_reports(self):
         gate = self.jobs["ignored-evidence"]
         needs = set(re.search(r"needs: \[([^\]]*)\]", gate).group(1).split(", "))
@@ -1848,6 +1873,22 @@ class ApplianceTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn(path, paths)
                 self.assertTrue(list(REPO.glob(path)), f"{path} matches no file")
+
+    def test_the_image_builds_when_the_crates_bun_and_relish_compile_against_change(self):
+        # The image's bun and relish are built from the PR with --locked, so
+        # a dependency change is a change to what the QEMU tests boot (#2484).
+        triggers = self.text.split("\njobs:", 1)[0]
+        pull_request = triggers.split("\n  pull_request:", 1)[1]
+        paths = re.findall(r'(?m)^      - "([^"]+)"$', pull_request)
+        for path in ("Cargo.toml", "Cargo.lock"):
+            with self.subTest(path=path):
+                self.assertIn(path, paths)
+
+    def test_the_appliance_stays_out_of_the_merge_queue(self):
+        # 60 to 90 minutes per group would stall the queue; the gate PR
+        # waits for it instead (ci.yml's appliance job, #2484).
+        triggers = self.text.split("\njobs:", 1)[0]
+        self.assertNotRegex(triggers, r"(?m)^  merge_group:")
 
     def test_every_build_checks_its_manifest_for_an_ssh_server_before_uploading(self):
         # #401: a published image has no SSH server. The check reads the
