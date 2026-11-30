@@ -631,6 +631,18 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "an_empty_service_in_another_namespace_is_still_denied",
+    "binary": "reliaburger::ebpf",
+    "test": "an_empty_service_in_another_namespace_is_still_denied"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_vip_whose_backends_are_all_unhealthy_refuses_the_connection",
+    "binary": "reliaburger::ebpf",
+    "test": "a_vip_whose_backends_are_all_unhealthy_refuses_the_connection"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "a_rewritten_backend_entry_keeps_its_round_robin_position",
     "binary": "reliaburger::ebpf",
     "test": "a_rewritten_backend_entry_keeps_its_round_robin_position"
@@ -1546,6 +1558,12 @@
     "function": "apply_wait_returns_once_the_apps_run_and_names_what_never_does",
     "binary": "reliaburger::placement",
     "test": "apply_wait_returns_once_the_apps_run_and_names_what_never_does"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "apply_wait_returns_only_once_every_node_routes_to_the_service",
+    "binary": "reliaburger::placement",
+    "test": "apply_wait_returns_only_once_every_node_routes_to_the_service"
   },
   {
     "source": "tests/placement.rs",
