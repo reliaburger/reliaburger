@@ -327,7 +327,7 @@ class RunnerSnapshotTests(unittest.TestCase):
     PS_SELECT = (
         "  1 Ss   /sbin/init\n"
         "  4242 Dl  /home/runner/work/x/target/debug/deps/owned_rootless-0a1b --exact "
-        "rootless_published_port_survives_bun_replacement --nocapture\n"
+        "rootless_port_and_launcher_survive_recovery_and_helper_replacement --nocapture\n"
         "  4300 Sl  /usr/bin/cargo-nextest nextest run --profile ci\n"
         "  4400 D   [kworker/u8:3+flush-8:0]\n"
         "  4500 S   bash\n"
@@ -374,7 +374,7 @@ esac
                 self.assertIn(text, out)
             # The running tests are nextest's progress: which ones, for how long.
             tests = out.split("--- running test processes", 1)[1].split("\n--- ", 1)[0]
-            self.assertIn("rootless_published_port_survives_bun_replacement", tests)
+            self.assertIn("rootless_port_and_launcher_survive_recovery_and_helper_replacement", tests)
             self.assertNotIn("bash", tests)
 
     def test_it_prints_kernel_stacks_of_stuck_and_test_processes_only(self):
