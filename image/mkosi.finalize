@@ -1,4 +1,29 @@
 #!/bin/sh
+# Two build steps on the finished tree. A finalize script: it runs after the
+# presets and every other step that writes /etc. Only the main image has it;
+# the installer needs neither.
+set -eu
+
+# Let two hardware watchdog drivers load (#2582). Ubuntu's kernel package
+# blacklists every watchdog driver (/usr/lib/modprobe.d/
+# blacklist_linux_<kernel>.conf), so its hardware never gets a driver and
+# systemd's RuntimeWatchdogSec= (systemd/system.conf.d/
+# 50-reliaburger-watchdog.conf) has no /dev/watchdog0 to arm. With the two
+# lines gone, udev loads each driver when its hardware is there, and only
+# then: iTCO_wdt for the Intel chipset TCO timer (the Wyse 3040's Atom
+# x5-Z8350, whose lpc_ich creates the device, and most Intel mini PCs), and
+# i6300esb for QEMU's Intel 6300ESB, the VM tests' watchdog. A blacklist
+# can't be undone from another file, and naming a driver in modules-load.d
+# doesn't get round it: systemd-modules-load skips a blacklisted module. The
+# file is in /usr, which only an OS update replaces, with this step done
+# again on its kernel.
+for blacklist in "$BUILDROOT"/usr/lib/modprobe.d/blacklist_linux_*.conf; do
+    [ -e "$blacklist" ] || continue
+    sed -e '/^blacklist iTCO_wdt$/d' -e '/^blacklist i6300esb$/d' "$blacklist" >"$blacklist.new"
+    mv "$blacklist.new" "$blacklist"
+    echo "watchdog drivers: $(basename "$blacklist") no longer blacklists iTCO_wdt or i6300esb"
+done
+
 # Ship a pristine copy of this image's /etc in /usr/share/factory/etc.
 #
 # /etc lives on the data partition, so an OS update (which replaces only
@@ -7,10 +32,6 @@
 # nodes. reliaburger-etc-sync.service compares this copy with the node's /etc
 # on the first boot of each new /usr and updates what the node never changed
 # (mkosi.extra/usr/lib/reliaburger/etc-sync).
-#
-# A finalize script: it runs after the presets and every other step that
-# writes /etc. Only the main image has it; the installer doesn't need one.
-set -eu
 factory="$BUILDROOT/usr/share/factory/etc"
 rm -rf "$factory"
 mkdir -p "$factory"

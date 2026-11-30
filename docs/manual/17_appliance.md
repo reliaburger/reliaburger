@@ -1052,9 +1052,15 @@ the node forces a reboot, which uses the try up all the same; the console
 says `counted boot not complete 180 s after the kernel started`. A failed
 try reboots at once, without stopping its services one by one: the version
 has already failed. It waits at most 10 seconds for its disks to sync, so a
-disk that has stopped answering can't hold it up either. On a Wyse 3040, two tries should fall back in about 8
-and a half minutes, and two stuck ones in about 9 minutes 20. The lab
-timed the older three-try check at 10 min 28 s and 11 min 38 s; the
+disk that has stopped answering can't hold it up either. If the kernel
+itself or systemd hangs, so that nothing can reboot, the machine's hardware
+watchdog resets it within 20 seconds, which uses the try up too. The image
+arms the watchdog on every boot, on a machine that has one: the Wyse 3040's
+Intel chipset timer, and most Intel mini PCs'. A machine without one runs
+as before, and only the deadline covers it. On a Wyse 3040, two tries
+should fall back in about 8 and a half minutes, two stuck ones in about 9
+minutes 20, and two that hang just before the deadline in just under 10.
+The lab timed the older three-try check at 10 min 28 s and 11 min 38 s; the
 two-try check's run on the Wyses is still to come.
 
 If there's no other version to go back to, because both are bad, the node
@@ -1074,8 +1080,8 @@ os status` shows the update as failed. When the node later reboots into the
 new version and that boot passes its checks, the failure clears, and
 `relish os resume` counts the node as done.
 
-A try that hangs and is reset, by the deadline or by the power button,
-still leaves its journal on the disk, short of its last 10 seconds or so.
+A try that hangs and is reset, by the deadline, the watchdog or the power
+button, still leaves its journal on the disk, short of its last 10 seconds or so.
 On a lab image, read it over SSH on the next boot with `journalctl -b -1`.
 
 bun does this across the cluster, one node at a time. See what each node runs

@@ -698,6 +698,18 @@ jobs:
           set -euo pipefail
           image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --journal
 
+      - name: Hardware watchdog (x86-64, KVM)
+        # The image arms systemd's RuntimeWatchdogSec= (#2582): with QEMU's
+        # 6300ESB its driver loads and PID 1 arms it, with no watchdog the
+        # settings do no harm, and a hung kernel is reset by it.
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          image/tests/watchdog-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION"
+          image/tests/watchdog-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --no-device
+          image/tests/watchdog-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" --hang
+
       - name: Upload the image
         uses: actions/upload-artifact@v4
         with:
