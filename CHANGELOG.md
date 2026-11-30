@@ -11,7 +11,7 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
-## [0.3.4] - 2026-11-29
+## [0.3.4] - 2026-11-30
 
 The November code audit: fixes from a section-by-section audit of the code, across the council, jobs, metrics and logs, images and the registry, ingress, DNS, gossip, containers, the appliance and CI. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.4), [release log](docs/release-log.md#034-the-november-code-audit).
 

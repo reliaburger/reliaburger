@@ -601,7 +601,7 @@ migration and no feature gate
   keeps 0.3.2's cluster formats, so a 0.3.2 cluster rolls onto it in place
   ([upgrading from 0.3.2](releasing.md#upgrading-from-032)).
 - [x] **0.3.4: the November code audit.** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.4)
-  on 29 November 2026
+  on 30 November 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/37)).
   A patch release with the findings of the
   [November 2026 code audit](https://github.com/reliaburger/reliaburger/issues/2364)
@@ -617,13 +617,28 @@ migration and no feature gate
   ([#2565](https://github.com/reliaburger/reliaburger/issues/2565));
   candidate 1's build failed on a test too slow under coverage
   ([closure](qualification/2026-11-29-v0.3.4-release-closure.md)). The Wyse
-  lab's exit test
-  ([#407](https://github.com/reliaburger/reliaburger/issues/407)) runs on a
-  `release-1-3-4` appliance image with the candidate's code, and the
-  appliance console
+  lab didn't run before the release: the maintainer chose to release
+  without it, and its exit test
+  ([#407](https://github.com/reliaburger/reliaburger/issues/407)) moves to
+  0.3.5. The appliance console
   ([#2150](https://github.com/reliaburger/reliaburger/issues/2150)) stays
   open. 0.3.4 moves the wire protocol from 61 to 62 and the state format
   from 76 to 77, so a 0.3.3 cluster starts afresh ([upgrading from 0.3.3](releasing.md#upgrading-from-033)).
+- [ ] **0.3.5: "Proof"**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/39)).
+  Agent-guided setup to Beta, the gym as a public benchmark any agent can run
+  against Reliaburger and k3s, the published agent comparison with
+  Kubernetes, and a worked-examples gallery. The features review in the
+  Positioning milestone settles its scope, and the Wyse lab's exit test
+  ([#407](https://github.com/reliaburger/reliaburger/issues/407)) runs in
+  it. Next.
+- [ ] **Positioning**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/38)).
+  Docs only, with no versioned release: everything ships by merging to
+  `main`. Who the site speaks to, claims that carry their caveats, a features
+  page reviewed against the release, pages that can't go stale, a cloud
+  walkthrough, 1.0 criteria and a place to talk. Starts after 0.3.4, as
+  0.3.5 does.
 - [ ] **0.4.0: "Planned maintenance"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
   [review](plans/2026-11-19-review-0.4.x.md),
@@ -638,7 +653,7 @@ migration and no feature gate
   rolling OS update of three appliance nodes, where a volume app keeps every
   acknowledged write and no instance dies without its stop hook. The
   [0.4.x review](plans/2026-11-19-review-0.4.x.md) of 19 November 2026 set
-  this order for 0.4.0 to 0.4.5. Next after 0.3.4.
+  this order for 0.4.0 to 0.4.5. Next after 0.3.5.
 - [ ] **0.4.1: "The front door"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
   [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
@@ -776,17 +791,18 @@ what's shipped and what's scheduled.
   ([#286](https://github.com/reliaburger/reliaburger/issues/286)), missed
   0.3.0 and passed on three Wyse 3040s running 0.3.2 on 23 November 2026
   ([lab record](qualification/2026-11-20-wyse-3040.md)). The V02 leftovers
-  ([#287](https://github.com/reliaburger/reliaburger/issues/287)) are in
+  ([#287](https://github.com/reliaburger/reliaburger/issues/287)) closed in
   [0.3.4](https://github.com/reliaburger/reliaburger/milestone/37): the
   snapshot uploader passed 20 of 20 power cuts on Btrfs
   ([record](qualification/2026-11-23-power-cut-volumes.md),
-  [#2227](https://github.com/reliaburger/reliaburger/pull/2227)), and the
+  [#2227](https://github.com/reliaburger/reliaburger/pull/2227)), the
   `v02-loops` bounds, first
   [recorded](qualification/2026-11-12-v02-loops-bounds.md) on 12 November,
   passed the quiet macOS upgrade-node rerun 115 of 115 on 26 November
-  ([record](qualification/2026-11-26-v02-upgrade-node-macos.md)); the
-  macOS upgrade-cluster and registry-new-leader lanes wait for a quiet
-  Studio. V04, the cold installs on Linux x86_64
+  ([record](qualification/2026-11-26-v02-upgrade-node-macos.md)), and every
+  lane, the macOS ones included, has a bound from the quiet run on the 0.3.4
+  train on 28 November
+  ([record](qualification/2026-11-28-v02-loops-local.md)). V04, the cold installs on Linux x86_64
   and arm64
   ([#288](https://github.com/reliaburger/reliaburger/issues/288)), passed on
   the published 0.2.8 on 12 November 2026: a ready cluster in a median 84.8 s
