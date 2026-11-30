@@ -1,0 +1,20 @@
+# Started by reliaburger-boot-deadline.timer, which says why. If
+# boot-complete.target isn't active (the boot check hasn't passed), force a
+# reboot: systemd-boot has already taken this try off, so the reset uses it
+# up, and after the last one it boots the previous version.
+#
+# --force: every process is killed and the disks are synced and remounted
+# read-only, but units aren't stopped one by one. By now the boot has
+# failed, and an orderly stop may be what's stuck (the check itself, in a
+# call it can't be killed out of until it returns). --force --force, if
+# that's refused, reboots at once.
+#
+# No `$` or `%` in the command: systemd would expand them first.
+[Unit]
+Description=Reboot a counted boot that hasn't completed
+ConditionPathExists=/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+
+[Service]
+Type=oneshot
+StandardOutput=journal+console
+ExecStart=/bin/sh -c 'systemctl is-active -q boot-complete.target && exit 0; echo "reliaburger: counted boot not complete 180 s after the kernel started, forcing a reboot (systemd-boot falls back after the last try)"; systemctl reboot --force || systemctl reboot --force --force'
