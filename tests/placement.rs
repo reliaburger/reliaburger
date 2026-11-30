@@ -4962,3 +4962,93 @@ async fn apply_wait_returns_once_the_apps_run_and_names_what_never_does() {
         }
     }
 }
+
+/// #2570: when `relish apply --wait` says a service is ready, every node
+/// already routes its clients to every replica. Seen on a 0.3.3 quickstart:
+/// a Redis `queue` and a worker connecting to `queue:6379` failed with
+/// "Operation not permitted" for about 4 s past the ready report, because
+/// the wait counted instances running on their own nodes, and the other
+/// nodes' connect hooks had no backend until the leader's next endpoint
+/// catalogue reached them. Each node's `/v1/resolve` is the view its
+/// connect hook was given, so the test reads it straight after the wait
+/// returns, without polling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("r1", base, vec![], &shutdown).await;
+    let n2 = start_node("r2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("r3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            nodes.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await,
+        "no leader elected"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await; // let reports land
+    let follower = nodes
+        .iter()
+        .find(|n| !*n.thinks_leader.borrow())
+        .expect("a follower");
+    let poll = Duration::from_millis(250);
+
+    // Three rounds, each a fresh service, so one lucky catalogue timing
+    // can't pass the test alone.
+    for round in 0..3 {
+        let queue = format!("queue{round}");
+        let (_file, source) = manifest(&format!(
+            r#"
+            [app.{queue}]
+            script = "exec sleep 600"
+            replicas = 2
+            port = 6379
+
+            [app.worker{round}]
+            script = "exec sleep 600"
+            replicas = 3
+        "#
+        ));
+        let data =
+            apply_and_wait_once_routed(&source, Duration::from_secs(90), poll, &follower.client)
+                .await;
+        assert!(data.ready, "{data:#?}");
+        let mut views = Vec::new();
+        for node in nodes {
+            let view = node
+                .client
+                .resolve_all()
+                .await
+                .unwrap_or_else(|error| panic!("{} didn't resolve: {error}", node.name));
+            let healthy = view
+                .iter()
+                .find(|entry| entry.app_name == queue)
+                .map_or(0, |entry| entry.healthy_backends);
+            views.push((node.name.clone(), healthy));
+        }
+        assert!(
+            views.iter().all(|(_, healthy)| *healthy == 2),
+            "round {round}: --wait said {queue} was ready while a node routed to fewer than \
+             its 2 replicas: {views:?}"
+        );
+        let app = data.apps.iter().find(|app| app.app == queue).unwrap();
+        assert_eq!(app.routable, Some(true), "{data:#?}");
+        // A worker serves no port, so there's nothing to route to it.
+        let worker = data
+            .apps
+            .iter()
+            .find(|app| app.app == format!("worker{round}"))
+            .unwrap();
+        assert_eq!(worker.routable, None, "{data:#?}");
+    }
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}

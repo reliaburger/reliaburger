@@ -1032,6 +1032,17 @@ fn the_relay_forwards_each_nodes_version_for_wtf() {
     assert!(!relay_allows(&axum::http::Method::POST, "v1/version"));
 }
 
+/// `relish apply --wait` asks every node for its routing, which only that
+/// node knows: a service is ready once every node routes to it (#2570).
+/// Only the whole list; one name's answer isn't needed.
+#[test]
+fn the_relay_forwards_each_nodes_routing_for_apply_wait() {
+    let get = axum::http::Method::GET;
+    assert!(relay_allows(&get, "v1/resolve"));
+    assert!(!relay_allows(&axum::http::Method::POST, "v1/resolve"));
+    assert!(!relay_allows(&get, "v1/resolve/web"));
+}
+
 /// `relish wtf` asks every node for its GitOps view, since only a node knows
 /// whether its own `[gitops]` drifts; without this every cluster's check
 /// came back UNKNOWN (#1286). Configuring GitOps stays off the relay.
