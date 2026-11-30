@@ -15,6 +15,24 @@
 #   4. a second operator, with a fresh RELIABURGER_HOME, is refused on the
 #      same machines before anything is written, and Bun keeps its pid.
 #
+# --agent-cloud-init runs the agent playbook's path as well (#2557). Each VM
+# gets the manual's agent-cloud-init block, verbatim but for a throwaway
+# key, as its user-data, and the operator logs in as the `reliaburger` user
+# it makes. Lima writes its own user-data, so the block arrives as a second
+# cloud-init instance: a NoCloud seed with a new instance-id, read on a real
+# reboot. Setup runs with -o json, and the run also checks that
+#
+#   0. cloud-init finishes, and the user logs in by key with BatchMode and
+#      runs sudo without a password;
+#   1. stdout is one JSON document with the fields the playbook quotes, and
+#      its teardown points to the getting-started chapter;
+#   5. each `next` command succeeds and the `app` address answers;
+#   6. the getting-started removal steps, run on node 1, leave no unit, no
+#      /etc/reliaburger, no /var/lib/reliaburger and no reliaburger_fw
+#      tables once it has rebooted.
+#
+# The VMs then live in their own LIMA_HOME, never the default one.
+#
 # It writes a Markdown record with each step's result and the setup's
 # timings. The VMs are deleted afterwards unless --keep is given or a step
 # failed, so the evidence survives. It never touches a VM it didn't make.
@@ -27,7 +45,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 --relish PATH --record FILE [--machines N] [--ubuntu 24.04|26.04] [--keep] [-- SETUP_OPTIONS...]" >&2
+    echo "usage: $0 --relish PATH --record FILE [--machines N] [--ubuntu 24.04|26.04] [--agent-cloud-init] [--keep] [-- SETUP_OPTIONS...]" >&2
     exit 2
 }
 
@@ -39,12 +57,14 @@ refuse() {
 relish=
 record=
 keep=no
+agent=no
 machines=3
 ubuntu=24.04
 setup_options=()
 while [[ $# -gt 0 ]]; do
     case $1 in
         --keep) keep=yes; shift ;;
+        --agent-cloud-init) agent=yes; shift ;;
         --machines) [[ $# -ge 2 ]] || usage; machines=$2; shift 2 ;;
         --ubuntu) [[ $# -ge 2 ]] || usage; ubuntu=$2; shift 2 ;;
         --relish) [[ $# -ge 2 ]] || usage; relish=$2; shift 2 ;;
@@ -83,11 +103,25 @@ if [[ $codename != noble ]]; then
 fi
 home=$work/home
 mkdir -p "$home" "$work/bin"
+login=$USER
+identity=${LIMA_HOME:-$HOME/.lima}/_config/user
+if [[ $agent == yes ]]; then
+    # A short path: Lima's control sockets must fit in 104 bytes.
+    LIMA_HOME=$(mktemp -d /tmp/rbsa.XXXXXX)/lima
+    export LIMA_HOME
+    login=reliaburger
+    identity=$work/agent-key
+    ssh-keygen -q -t ed25519 -N "" -C "qualify-ssh-setup throwaway $run" -f "$identity"
+    python3 "$here/agent_setup.py" cloud-init "$here/../../docs/manual/16_working-with-an-ai-agent.md" \
+        "$identity.pub" >"$work/user-data"
+    python3 "$here/agent_setup.py" removal "$here/../../docs/manual/00_getting-started.md" >"$work/removal.sh"
+fi
 
-# The wrapper: Lima's key, and no host-key prompts for VMs made a minute ago.
+# The wrapper: the operator's key, and no host-key prompts for VMs made a
+# minute ago.
 cat >"$work/bin/ssh" <<EOF
 #!/bin/sh
-exec /usr/bin/ssh -i "\$HOME/.lima/_config/user" -o IdentitiesOnly=yes \\
+exec /usr/bin/ssh -i "$identity" -o IdentitiesOnly=yes \\
     -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "\$@"
 EOF
 chmod +x "$work/bin/ssh"
@@ -101,9 +135,10 @@ fail() { results+=("| $1 | FAIL | $2 |"); echo "FAIL: $1: $2" >&2; failed=yes; }
 cleanup() {
     if [[ $keep == no && $failed == no ]]; then
         for vm in "${vms[@]}"; do limactl delete --force "$vm" >/dev/null 2>&1 || true; done
+        [[ $agent == no ]] || rm -rf "$(dirname "$LIMA_HOME")"
         rm -rf "$work"
     else
-        echo "kept: VMs ${vms[*]}, RELIABURGER_HOME $home" >&2
+        echo "kept: VMs ${vms[*]} in LIMA_HOME ${LIMA_HOME:-$HOME/.lima}, RELIABURGER_HOME $home" >&2
     fi
 }
 trap cleanup EXIT
@@ -114,6 +149,55 @@ for vm in "${vms[@]}"; do
 done
 for vm in "${vms[@]}"; do limactl start "$vm" >"$work/lima-$vm.log" 2>&1 & done
 wait
+
+# The agent playbook's user-data, as a second cloud-init instance: a seed
+# with a new instance-id, the only datasource cloud-init may read, and a
+# reboot. Lima's network config stays as it is, as a provider's would.
+seed_agent_cloud_init() {
+    local vm=$1 before now
+    before=$(limactl shell "$vm" cat /proc/sys/kernel/random/boot_id)
+    limactl copy "$work/user-data" "$vm:/tmp/agent-user-data"
+    limactl shell "$vm" sudo bash -c 'set -e
+        mkdir -p /var/lib/cloud/seed/nocloud
+        install -m 0600 /tmp/agent-user-data /var/lib/cloud/seed/nocloud/user-data
+        printf "instance-id: agent-%s\nlocal-hostname: %s\n" "$1" "$(hostname)" \
+            >/var/lib/cloud/seed/nocloud/meta-data
+        printf "datasource_list: [ NoCloud ]\ndatasource:\n  NoCloud:\n    fs_label: rb-no-such-label\nnetwork:\n  config: disabled\n" \
+            >/etc/cloud/cloud.cfg.d/90-agent-qualify.cfg
+        rm -f /var/lib/cloud/instance/obj.pkl
+        (sleep 1; systemctl reboot) >/dev/null 2>&1 &' _ "$run"
+    for _ in $(seq 1 100); do
+        sleep 3
+        now=$(limactl shell "$vm" cat /proc/sys/kernel/random/boot_id 2>/dev/null) || continue
+        [[ $now == "$before" ]] || return 0
+    done
+    return 1
+}
+
+# Wait for ssh to `login` on a Lima port, up to five minutes.
+wait_for_login() {
+    local port=$1
+    for _ in $(seq 1 100); do
+        ssh -o BatchMode=yes -o ConnectTimeout=5 -p "$port" "$login@127.0.0.1" true 2>/dev/null && return 0
+        sleep 3
+    done
+    return 1
+}
+
+if [[ $agent == yes ]]; then
+    seeding=()
+    for vm in "${vms[@]}"; do
+        seed_agent_cloud_init "$vm" >"$work/seed-$vm.log" 2>&1 &
+        seeding+=("$!")
+    done
+    seeded=yes
+    for job in "${seeding[@]}"; do wait "$job" || seeded=no; done
+    if [[ $seeded == yes ]]; then
+        pass "agent-cloud-init seeded" "each VM rebooted into a cloud-init instance whose only user-data is the manual's block"
+    else
+        fail "agent-cloud-init seeded" "a VM didn't come back from its reboot; see seed-*.log in $work"
+    fi
+fi
 
 # On the Mac Studio (macOS 27.2, Ubuntu 24.04 guests) some VMs boot with
 # systemd-logind spinning on epoll without reading, so every later ssh login
@@ -133,27 +217,76 @@ for vm in "${vms[@]}"; do
     fi
 done
 
+# The playbook's own checks, from this computer: cloud-init done, then the
+# user logs in by key without a prompt and runs sudo without a password.
+if [[ $agent == yes && $failed == no ]]; then
+    waits=()
+    logins=()
+    for vm in "${vms[@]}"; do
+        port=$(limactl list --format '{{.SSHLocalPort}}' "$vm")
+        status=0
+        output=
+        if wait_for_login "$port"; then
+            output=$(ssh -o BatchMode=yes -p "$port" "$login@127.0.0.1" cloud-init status --wait 2>&1) || status=$?
+        else
+            status=255
+        fi
+        # 2: finished, with only warnings.
+        if [[ ($status == 0 || $status == 2) && $output == *"status: done"* ]]; then
+            waits+=("$vm: exit $status")
+        else
+            fail "cloud-init status --wait" "$vm: exit $status, ${output:-no ssh login as $login}"
+        fi
+        if [[ $(ssh -o BatchMode=yes -p "$port" "$login@127.0.0.1" 'sudo -n true && id -un' 2>&1) == "$login" ]]; then
+            logins+=("$vm")
+        else
+            fail "key login and sudo" "$vm: $login can't log in with BatchMode or can't sudo without a password"
+        fi
+    done
+    if [[ ${#waits[@]} -eq $machines ]]; then
+        pass "cloud-init status --wait" "status: done on every VM (${waits[*]})"
+    fi
+    if [[ ${#logins[@]} -eq $machines ]]; then
+        pass "key login and sudo" "$login logs in by key with BatchMode and runs sudo -n on every VM"
+    fi
+fi
+
 targets=()
 addresses=()
 for vm in "${vms[@]}"; do
     port=$(limactl list --format '{{.SSHLocalPort}}' "$vm")
-    target=$USER@127.0.0.1:$port
+    target=$login@127.0.0.1:$port
     targets+=("$target")
-    addresses+=("$(ssh -p "$port" "$USER@127.0.0.1" \
+    addresses+=("$(ssh -p "$port" "$login@127.0.0.1" \
         "ip -4 -o addr show scope global | awk 'NR == 1 { split(\$4, a, \"/\"); print a[1] }'")")
 done
 joined_targets=$(IFS=,; echo "${targets[*]}")
 joined_addresses=$(IFS=,; echo "${addresses[*]}")
 setup=("$relish" setup --ssh "$joined_targets" --advertise "$joined_addresses"
     ${setup_options[@]+"${setup_options[@]}"})
+[[ $agent == no ]] || setup+=(-o json)
 
 bun_pid() {
     local port=${1##*:}
-    ssh -p "$port" "$USER@127.0.0.1" 'systemctl show -p MainPID --value reliaburger'
+    ssh -p "$port" "$login@127.0.0.1" 'systemctl show -p MainPID --value reliaburger'
 }
 
-# 1. Setup.
-if RELIABURGER_HOME=$home "${setup[@]}" >"$work/setup.log" 2>&1; then
+# 1. Setup. With -o json the report alone goes to stdout, progress to stderr.
+: >"$work/setup.log"
+if [[ $failed == yes ]]; then
+    fail "setup --ssh" "not run: the machines weren't ready"
+elif [[ $agent == yes ]]; then
+    if RELIABURGER_HOME=$home "${setup[@]}" >"$work/setup.json" 2>"$work/setup.log"; then
+        pass "setup --ssh -o json" "exit 0, in $(python3 "$here/agent_setup.py" get "$work/setup.json" seconds 2>/dev/null || echo '?') s"
+        if problems=$(python3 "$here/agent_setup.py" check "$work/setup.json" --kind servers 2>&1); then
+            pass "the JSON report" "one document on stdout, with nodes (each with ssh), api, app, context, back_up, root_backup, next, teardown {kind: manual, chapter: getting-started} and warnings"
+        else
+            fail "the JSON report" "$(tr '\n' ';' <<<"$problems")"
+        fi
+    else
+        fail "setup --ssh -o json" "exit $?; see the log below"
+    fi
+elif RELIABURGER_HOME=$home "${setup[@]}" >"$work/setup.log" 2>&1; then
     pass "setup --ssh" "$(grep -m1 'ready in' "$work/setup.log" || echo finished)"
 else
     fail "setup --ssh" "exit $?; see the log below"
@@ -186,8 +319,8 @@ if [[ $failed == no ]]; then
     unsettled=()
     for index in "${!targets[@]}"; do
         port=${targets[$index]##*:}
-        restarts=$(ssh -p "$port" "$USER@127.0.0.1" 'systemctl show -p NRestarts --value reliaburger')
-        listening=$(ssh -p "$port" "$USER@127.0.0.1" 'sudo ss -ltnH "sport = :9117" | wc -l')
+        restarts=$(ssh -p "$port" "$login@127.0.0.1" 'systemctl show -p NRestarts --value reliaburger')
+        listening=$(ssh -p "$port" "$login@127.0.0.1" 'sudo ss -ltnH "sport = :9117" | wc -l')
         if [[ $(bun_pid "${targets[$index]}") != "${pids[$index]}" || $restarts != 0 || $listening -lt 1 ]]; then
             unsettled+=("node $((index + 1)): restarts $restarts, listeners $listening")
         fi
@@ -205,7 +338,7 @@ if [[ $failed == no ]]; then
     if RELIABURGER_HOME=$home "${setup[@]}" >"$work/resume.log" 2>&1; then
         after=$(bun_pid "${targets[0]}")
         if [[ $before == "$after" ]]; then
-            pass "setup again" "$(grep -m1 'ready in' "$work/resume.log"); node 1's Bun kept pid $before"
+            pass "setup again" "$(grep -m1 'ready in' "$work/resume.log" || echo finished); node 1's Bun kept pid $before"
         else
             fail "setup again" "node 1's Bun restarted: pid $before became $after"
         fi
@@ -228,6 +361,64 @@ if [[ $failed == no ]]; then
     fi
 fi
 
+# 5. The agent has its human run each `next` command, and open the app.
+if [[ $agent == yes && $failed == no ]]; then
+    : >"$work/next.log"
+    while IFS= read -r command; do
+        printf '$ %s\n' "$command" >>"$work/next.log"
+        status=0
+        PATH=$(dirname "$relish"):$PATH RELIABURGER_HOME=$home bash -c "$command" >>"$work/next.log" 2>&1 </dev/null ||
+            status=$?
+        if [[ $status == 0 ]]; then
+            pass "next: \`$command\`" "exit 0"
+        else
+            fail "next: \`$command\`" "exit $status; see the next commands below"
+        fi
+    done < <(python3 "$here/agent_setup.py" next "$work/setup.json")
+    app=$(python3 "$here/agent_setup.py" get "$work/setup.json" app)
+    answered=no
+    for _ in $(seq 1 20); do
+        if curl -fsS --max-time 10 "$app" >"$work/app.txt" 2>&1; then answered=yes; break; fi
+        sleep 3
+    done
+    if [[ $answered == yes ]]; then
+        pass "app answers" "\`curl $app\`: $(head -c 120 "$work/app.txt" | tr '\n' ' ')"
+    else
+        fail "app answers" "\`curl $app\`: $(tail -1 "$work/app.txt")"
+    fi
+fi
+
+# 6. The report's teardown: the getting-started steps on node 1, which end
+# in a reboot. Only then are the firewall tables gone from the kernel.
+if [[ $agent == yes && $failed == no ]]; then
+    port=${targets[0]##*:}
+    remote() { ssh -p "$port" "$login@127.0.0.1" "$@"; }
+    boot_before=$(remote cat /proc/sys/kernel/random/boot_id)
+    tables_before=$(remote 'sudo nft list tables' | grep -c reliaburger_fw || true)
+    remote bash -s <"$work/removal.sh" >"$work/removal.log" 2>&1 || true
+    rebooted=no
+    for _ in $(seq 1 100); do
+        sleep 3
+        now=$(remote cat /proc/sys/kernel/random/boot_id 2>/dev/null) || continue
+        if [[ $now != "$boot_before" ]]; then rebooted=yes; break; fi
+    done
+    if [[ $rebooted == no ]]; then
+        fail "removal steps" "node 1 didn't come back from the reboot"
+    else
+        left=()
+        [[ -z $(remote 'systemctl list-unit-files --no-legend reliaburger.service') ]] || left+=("reliaburger.service")
+        remote 'test ! -e /etc/reliaburger' || left+=("/etc/reliaburger")
+        remote 'test ! -e /var/lib/reliaburger' || left+=("/var/lib/reliaburger")
+        tables_after=$(remote 'sudo nft list tables' | grep -c reliaburger_fw || true)
+        [[ $tables_after == 0 ]] || left+=("$tables_after reliaburger_fw tables")
+        if [[ ${#left[@]} -eq 0 ]]; then
+            pass "removal steps" "node 1 rebooted with no unit, no /etc/reliaburger, no /var/lib/reliaburger and no reliaburger_fw tables ($tables_before before)"
+        else
+            fail "removal steps" "after the reboot node 1 still has ${left[*]}"
+        fi
+    fi
+fi
+
 finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 verdict=PASS
 [[ $failed == no ]] || verdict=FAIL
@@ -239,16 +430,43 @@ verdict=PASS
     printf '| Host | %s |\n' "$(sw_vers -productName 2>/dev/null || uname -s) $(sw_vers -productVersion 2>/dev/null || uname -r), $(uname -m)"
     printf '| Lima | %s |\n' "$(limactl --version)"
     printf '| Guests | Ubuntu %s |\n' "$ubuntu"
-    printf '| Setup options | `%s` |\n\n' "${setup_options[*]:-none}"
+    printf '| Setup options | `%s` |\n' "${setup_options[*]:-none}"
+    if [[ $agent == yes ]]; then
+        printf '| Machines | the manual'"'"'s `agent-cloud-init` block as user-data; user `%s`, with a throwaway ed25519 key |\n' "$login"
+    fi
+    printf '\n'
+
     printf '| Step | Result | Detail |\n|---|---|---|\n'
     printf '%s\n' "${results[@]}"
     if [[ ${#guest_notes[@]} -gt 0 ]]; then
         printf '\n## Guest repairs\n\n'
         printf -- '- %s\n' "${guest_notes[@]}"
     fi
+    if [[ $agent == yes ]]; then
+        printf '\n## User-data\n\nThe manual'"'"'s block, with the throwaway key in place of the placeholder:\n\n```yaml\n'
+        cat "$work/user-data"
+        printf '```\n'
+    fi
     printf '\n## Setup\n\n```\n'
     sed 's/[[:cntrl:]]\[[0-9;]*m//g' "$work/setup.log"
     printf '```\n'
+    if [[ -s $work/setup.json ]]; then
+        printf '\n## setup -o json (stdout)\n\n```json\n'
+        cat "$work/setup.json"
+        printf '```\n'
+    fi
+    if [[ -s $work/next.log ]]; then
+        printf '\n## The next commands\n\n```\n'
+        sed 's/[[:cntrl:]]\[[0-9;]*m//g' "$work/next.log"
+        printf '```\n'
+    fi
+    if [[ -s $work/removal.log || $agent == yes && -n ${tables_before:-} ]]; then
+        printf '\n## Removal on node 1\n\n```sh\n'
+        cat "$work/removal.sh"
+        printf '```\n\n```\n'
+        cat "$work/removal.log"
+        printf '```\n'
+    fi
     if [[ -n ${wtf:-} ]]; then
         printf '\n## relish wtf\n\n```\n%s\n```\n' "$wtf"
     fi

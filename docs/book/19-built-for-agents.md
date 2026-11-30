@@ -5581,6 +5581,35 @@ checked.
 - `tests/suite/website.rs` checks the two tabs, the exact prompt, and that the
   page it names carries the playbook.
 
+Those tests read the playbook. None of them follows it, and for 0.3.5
+(#2557) the release gate does, in two lanes. Both lean on
+`scripts/release/agent_setup.py`, which pulls the pieces out of the manual
+as it's written: the `agent-cloud-init` block between its markers, the
+getting-started removal steps, and the report fields step 4 names. Its unit
+tests run against the real chapters, so a reworded manual breaks there
+first, not halfway through a gate.
+
+`qualify-ssh-setup.sh --agent-cloud-init` boots three Lima VMs with the
+block, with only a throwaway key changed. Lima writes its own user-data, so
+the block can't be a VM's first boot. It goes in as a second cloud-init
+instance: a NoCloud seed with a new instance-id, and a real reboot. From
+then on the harness logs in only as the `reliaburger` user the block made.
+It runs `setup --ssh -o json`, checks that stdout is one document with every
+field the playbook quotes, runs each `next` command, and fetches the `app`.
+Then it does what the report's `teardown` says: it runs the getting-started
+removal steps on one node, waits for the reboot, and looks for anything
+left. `qualify-staged-install.sh --agent` does the laptop half:
+`--install-only`, which must build nothing, then `setup --quickstart -o
+json`, its `next` commands, and the report's own `teardown.run`.
+
+The first runs failed in the harness, not in `relish`. The laptop report's
+first `next` is `relish manual tour`, which refuses without a terminal. The
+playbook already says so, and has the agent read the tour as Markdown, so
+the lane now runs it in a pseudo-terminal, the way the human it's for
+would. And `relish local destroy` keeps the cluster's `operation.lock`, so a
+concurrent setup can't lock a different file. A check that took any
+directory left behind for a cluster read that as one nobody had removed.
+
 The playbook made the agent chapter bigger than the 24 KiB every other
 `relish agent` command defaults to, so the first `relish agent guide` call
 trimmed it every time. That's why the guide got its own default (see
