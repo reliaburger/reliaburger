@@ -685,7 +685,18 @@ journald syncs its files 10 s after a write (`SyncIntervalSec=10s`, #2583),
 not its default 5 minutes. Until a sync, what reaches the disk is up to the
 kernel's writeback and Btrfs's commits: a reset 90 s into a hung QEMU boot
 kept only its first 35 s, and wyse-1's 20-minute boot its first 12. A sync
-only follows a write, so an idle node doesn't pay for it.
+only follows a write, so what it costs depends on how much the node logs.
+We measured an idle claimed node, a one-node cluster from a create seed, in
+QEMU on the 0.3.4 image, over 10 minutes after a 2-minute settle. Its
+journal took one line in that time (the measuring script's own), so
+journald synced once with either setting, and the disk took 1,044 writes
+(13.4 MB) with the default and 1,078 (13.9 MB) with 10 s, the same within
+noise: nearly all of a node's writes come from elsewhere. So the setting
+stays for the whole boot rather than only until `boot-complete.target`. A
+node that logs steadily pays at most one sync (an `fsync` and a header
+update of the journal file) every 10 s, about 8,640 a day; a busy
+multi-node cluster may log more than this one did, and the three-Wyse lab
+should measure it on eMMC.
 
 The 150 s and the two tries are a trade between the two ways the check can
 be wrong, and on the 3040 three tries can't satisfy both. Too long, and a
