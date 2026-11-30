@@ -550,8 +550,12 @@ line says which nodes don't route to it yet:
 [  14s] queue: ready, 1/1 running on node-2
 ```
 
-A node that doesn't answer doesn't hold the wait. Through an entry node
-running 0.3.4 or older, which doesn't relay each node's routing, `--wait`
+A node that doesn't answer at all doesn't hold the wait. A node that lists
+its instances but doesn't show its routing in time does, because nothing
+says it routes yet; the line names it, `no routing answer from node-2`, and
+`routable` stays `null` until it answers. An instance on a node the app no
+longer runs on is on its way out, so the wait doesn't wait for a route to
+it. Through an entry node running 0.3.4 or older, which doesn't relay each node's routing, `--wait`
 goes by the running replicas alone and says so once:
 
 ```text
@@ -619,7 +623,8 @@ With `-o json`, `apply --wait` answers in the same envelope as `relish
 agent` (see [working with an AI agent](16_working-with-an-ai-agent.md)):
 `ok` is `true` whenever the apply went through, `data.ready` says whether
 every app is ready, `data.apps` has each one's counts, phase and reason (and
-`routable`, whether every node routes to a service), and
+`routable`, whether every node routes to a service: `null` when it can't
+be told), and
 `next` points at `relish apps` for the ones that aren't. A failed apply is
 `ok: false` with an `error.code`. Without `--wait`, `apply -o json` prints
 the node's answer as before.

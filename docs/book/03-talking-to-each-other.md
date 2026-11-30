@@ -659,7 +659,32 @@ let ready = evidence.desired_replicas == 0
 
 `unrouted` is an `Option<Vec<String>>`: `None` when the app serves no port, or when the routing couldn't be read. `as_ref()` borrows the vector inside instead of moving it out, and `is_none_or(Vec::is_empty)` reads "not checked, or nobody left", passing the method itself where Python would want a `lambda`.
 
-What counts as "couldn't be read" took a little care. An entry node running 0.3.4 doesn't relay `v1/resolve`, so it answers 404 for every node. Then the wait goes by the instances alone, as it did before, and prints once that it can't check routing. Any other failure (a timeout, a leader election mid-read) fails that whole look, and the wait asks again a second later. Treating a transient error as "no routing to check" would have said ready too early, which is the bug we were fixing. A node that doesn't answer at all doesn't hold the wait, the same way a node that doesn't answer for its instances doesn't.
+What counts as "couldn't be read" took a little care. An entry node running 0.3.4 doesn't relay `v1/resolve`, so it answers 404 for every node. Then the wait goes by the instances alone, as it did before, and prints once that it can't check routing. Any other failure (a timeout, a leader election mid-read) fails that whole look, and the wait asks again a second later. Treating a transient error as "no routing to check" would have said ready too early, which is the bug we were fixing.
+
+A cold review of the change found the same mistake one level down. Each node's `/v1/resolve` goes through that node's agent loop, which is at its busiest straight after a deploy, so on a loaded cluster every relayed read can miss its five-second timeout. Then `views` is empty, `unrouted_nodes` has nothing to iterate and returns an empty list, and an empty list read as "every node routes". The app came out ready with `routable: true`, having checked nothing. Now a node that answered for its instances but not for its routing is *unseen*, and an unseen node holds the wait as an unrouted one does. The two lists travel together:
+
+```rust
+struct Routes {
+    unrouted: Vec<String>,
+    unseen: Vec<String>,
+}
+
+impl Routes {
+    fn routable(&self) -> Option<bool> {
+        if !self.unrouted.is_empty() {
+            Some(false)
+        } else if !self.unseen.is_empty() {
+            None
+        } else {
+            Some(true)
+        }
+    }
+}
+```
+
+`routable` is the JSON field, so the three answers matter: `false` when some node is seen not to route, `null` while one hasn't said, and `true` only when every node that answered does. An `Option<bool>` is the natural Rust type for "yes, no or unknown", and `serde` writes `None` as `null` with no extra code. A node that didn't answer at all, for its instances or its routing, still doesn't hold the wait: its instances aren't counted either, and a node that's down shouldn't stop an apply.
+
+The same review asked what happens to the old version during an update. The wait asks for a route to every running replica, and a replica on a node the app moved off can still report `running` while it drains, after every node has withdrawn its route. Could the rollout already count as finished by then? It can. The leader releases a rollout once every node the app is *placed on* runs the new spec, with exactly as many instances as placed (a draining one still counts, so an old instance on a placed node holds the release back). A node the app was moved off isn't in that check at all. So `--wait` now asks for routes only to replicas on nodes in the app's placements; on a standalone node there are no placements, and every replica counts. `a_leaving_replica_on_a_node_the_app_moved_off_isnt_waited_on` holds that line, and `a_node_that_shows_its_instances_but_not_its_routing_holds_the_wait` the first.
 
 `apply_wait_returns_only_once_every_node_routes_to_the_service` in `tests/placement.rs` applies a two-replica `queue` and a three-replica worker three times on a real three-node cluster, and reads every node's view the moment the wait returns, without polling. Before the fix it failed on the third round: one node routed to one of the queue's two replicas. That's the evidence that the gap was propagation, not the eBPF program.
 
