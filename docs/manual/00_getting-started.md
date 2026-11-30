@@ -87,8 +87,9 @@ cluster without flags. Then take the tour: `relish manual tour`.
 
 Manage the laptop cluster with `relish local status`, `relish local stop`,
 `relish local start` and `relish local destroy --yes`. `stop` and `start` also
-take a single node, as in `relish local stop node-3`. `relish uninstall`
-removes Relish itself once the cluster is gone.
+take a single node, as in `relish local stop node-3`. Once a cluster is
+destroyed, `relish local status` says there's no cluster by that name and
+exits `5`. `relish uninstall` removes Relish itself once the cluster is gone.
 
 ## A server or a VM you already have
 

@@ -2149,6 +2149,87 @@ pub enum NodeCondition {
 
 Unlike a C enum, a Rust variant can carry its own fields, so "not running" arrives with the state Lima reported. The command prints every node and exits 1 unless all are `Ready`. `Unknown` counts as unhealthy: if we couldn't look, we can't claim it's fine. The older `relish dev` commands likewise validate their saved state file (cluster name, node list, VM ownership) before touching Lima, because parsing JSON proves we have Rust values, not that they describe *our* cluster.
 
+#### When there's no cluster at all
+
+The exit code was right in one case where the words weren't. After `relish
+local destroy --name laptop --yes`, `relish local status --name laptop` printed
+this and exited 1 (#2577):
+
+```text
+error: cluster initialisation failed: No such file or directory (os error 2): No such file or directory (os error 2)
+```
+
+It's true that there's no cluster. But it reads like a crash, and it says the
+same thing twice. Three small mistakes stacked up to produce it.
+
+The first was that nothing asked whether the cluster exists. `Operation::load`
+went straight to `std::fs::canonicalize` on the cluster's directory, and the
+operating system's `ENOENT` came back as a bare `io::Error`. A destroyed
+cluster is even subtler: `destroy` keeps the directory and its
+`operation.lock` (deleting a lock file is a race, as the uninstall section
+below explains), so the lock opens fine and only `state.json` is missing. So
+the state file is what says the cluster exists, and `load` checks for it
+first:
+
+```rust
+if !root.join("clusters").join(name).join("state.json").is_file() {
+    return Err(RelishError::LocalClusterNotFound {
+        name: name.to_string(),
+        others: cluster_names(root),
+    });
+}
+```
+
+`others` lists the clusters this machine does have, so a typo in `--name`
+shows the right name next to the wrong one.
+
+The second was the label. `relish local` returns an `anyhow::Error`, and the
+command line turned every one of them into `RelishError::InitFailed`, whose
+message starts "cluster initialisation failed". That's the wrong words for
+`status`, `stop` or `destroy`. Now a missing cluster keeps its own variant,
+found with `error.downcast_ref::<RelishError>()`. `downcast_ref` is how you
+ask an `anyhow::Error`, which hides the concrete type behind a trait object,
+"are you secretly one of these?" It answers with an `Option<&RelishError>`,
+so `if let Some(...)` both checks and unpacks. Anything else becomes a plain
+`RelishError::Local` with no prefix.
+
+The third was the doubling, and it wasn't local to this command at all. A
+Rust error can point at the error that caused it: the
+`std::error::Error` trait has a `source()` method, roughly Go's `Unwrap()`.
+anyhow's `{:#}` format walks that chain and joins each link with `: `. Our
+`RelishError::Io` was declared like this:
+
+```rust
+#[error("{0}")]
+Io(#[from] std::io::Error),
+```
+
+`thiserror` reads `#[from]` as "this field is the source", and `"{0}"` prints
+the same field as the message. So the variant printed the I/O error *and*
+handed it on as its cause, and every chain walk printed it twice. The fix is
+`#[error(transparent)]`, which forwards both the message and `source()` to
+the inner error, so the wrapper adds nothing to the chain. Fourteen variants
+across the crate had the same shape. A test in `tests/suite/error_chains.rs`
+reads every `.rs` file under `src/` and fails on `#[error("{0}")]` above a
+`#[from]` or `#[source]` field, so a new one can't creep back.
+
+Now the same command says one thing:
+
+```text
+error: no local cluster named "laptop"; create it with `relish setup --quickstart`
+```
+
+and exits 5, the code `not_found` has in the agent envelope. With `-o json`
+it prints that envelope on stdout, `ok: false` with `error.code` set to
+`not_found` and the create command in `hint`, because an agent matches codes,
+not sentences. The successful `-o json` answer stays the plain status object
+the qualification scripts already read; only the failure is an envelope. A
+cluster that exists but isn't ready still exits 1, so a script can tell "no
+such cluster" from "not healthy yet". The tests run the real `relish` binary
+against an empty `RELIABURGER_HOME` and against a destroyed cluster's
+leftovers, and compare stderr byte for byte, which is what catches a message
+printed twice.
+
 The tutorial's "lose a node" step used to mean typing a `limactl` path and a
 generated VM name. Now it's `relish local stop node-3`. `select_node` accepts
 the name `relish nodes` prints (which is the VM name), a number from 1 or

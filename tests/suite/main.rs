@@ -59,6 +59,7 @@ mod dns;
 mod doc_snippets;
 mod documented_manifests;
 mod endpoint_withdrawal;
+mod error_chains;
 mod fixture_scripts;
 mod gallery;
 mod gitops;
