@@ -93,6 +93,21 @@ nothing before nextest: in CI the cluster and acceptance suites run from the
 `build tests` job's nextest archive, and the `qualify-*.sh` scripts already
 build with `cargo test --no-run`.
 
+Since nextest builds every test target unless it's told which, a gated target
+whose filter selects one binary names it, so a local run builds only that
+binary: `make test-slow` builds `integration`, `make test-upgrade-node` and
+`make test-upgrade-cluster` their own, `make test-upgrade` both, and `make
+test-standard-clients` only `suite` (building all of them for its six tests
+ran a 12 GiB, 60 GiB VM out of memory and disk). `make test-apple` and `make
+test-gpu` build only the library's tests (`--lib`). The recipes write this as
+`$(call only_test,NAME)`. nextest refuses `--test` beside `--archive-file` or
+`--binaries-metadata`, so a run that reuses a built archive passes
+`NEXTEST_REUSES_BUILD=1`, and Make leaves the flag out: CI's archived owners
+(`make_owner.py`) and the V02 upgrade loops do. `test_make_prebuilds.py`
+checks each scoped target builds exactly the binaries its filter names, and
+that the flag drops out on reuse. `make test-cluster` and `make test-hollow`
+still build every binary.
+
 ### The development container
 
 [`.devcontainer/`](../.devcontainer) is a ready environment for the portable

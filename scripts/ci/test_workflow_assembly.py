@@ -24,6 +24,8 @@ test-cluster:
 test-linux:
 \t$(CARGO) test --no-run --features ebpf
 \tRELIABURGER_RUNC_TESTS=1 RELIABURGER_BUN_BINARY="$(CURDIR)/target/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(owned_runc) | binary(test_storage)) $(LINUX_EXCLUDE)'
+test-slow:
+\t$(NEXTEST) $(call only_test,integration) --run-ignored=only -E 'binary(integration)'
 test-rootless-runc:
 \tRELIABURGER_ROOTLESS_RUNC_TESTS=1 $(NEXTEST) --features ebpf --run-ignored=only -E 'binary(owned_rootless)'
 '''
@@ -122,6 +124,23 @@ class WorkflowAssembly(unittest.TestCase):
                                      '--profile', 'ci', '--run-ignored=only', '-E',
                                      'binary(cluster_failover) | binary(cluster_gossip) '])
         self.assertEqual(environment, {'RELIABURGER_CLUSTER_TESTS': '1'})
+
+    def test_a_scoped_owner_builds_only_its_binary(self):
+        selectors, _ = self.w.make_selection(self.root, 'test-slow')
+        self.assertEqual(selectors, ['--profile', 'ci', '--test', 'integration', '--run-ignored=only',
+                                     '-E', 'binary(integration)'])
+
+    def test_a_scoped_owner_that_reuses_the_archive_names_no_build_target(self):
+        # nextest refuses --test beside --binaries-metadata; Make leaves it
+        # out when the owner passes NEXTEST_REUSES_BUILD=1.
+        selectors, _ = self.w.make_selection(self.root, 'test-slow', archived=True)
+        self.assertNotIn('--test', selectors)
+        self.assertEqual(selectors[-3:], ['--run-ignored=only', '-E', 'binary(integration)'])
+
+    def test_a_scope_naming_no_plain_binary_refuses(self):
+        self.root.joinpath('Makefile').write_text('test:\n\t$(NEXTEST) $(call only_test,$(X))\n')
+        with self.assertRaises(c.Invalid):
+            self.w.make_selection(self.root, 'test')
 
     def test_an_archived_owner_never_opens_the_archive_itself(self):
         # The job extracts once; an owner that named the archive would
