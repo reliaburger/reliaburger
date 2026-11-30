@@ -659,7 +659,7 @@ pub async fn set_settings(path: &Path, output: OutputFormat) -> Result<(), Relis
 }
 
 fn failed(message: &str) -> RelishError {
-    RelishError::InitFailed(message.to_string())
+    RelishError::Os(message.to_string())
 }
 
 #[cfg(test)]
@@ -1046,9 +1046,22 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt as _;
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
             let mut held = Vec::new();
             while let Ok((mut socket, _)) = listener.accept().await {
+                // Answer only once the request is in, as `stalling_server`
+                // in image.rs does: hyper drops a connection that talks
+                // before it has asked anything, so a client slower than
+                // this host failed at once with "error sending request"
+                // instead of waiting on the body.
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
                 let _ = socket
                     .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\nx")
                     .await;
@@ -1056,7 +1069,10 @@ mod tests {
             }
         });
         let channel_url = format!("http://{address}/releases/download/os-channel/os-channel.json");
-        let (_, trust) = serve_release(None).await;
+        // Every release file comes from the host above, so the check never
+        // reaches a signature to verify: any trust will do.
+        let (_, public) = crate::upgrade::signing::generate_keypair().unwrap();
+        let trust = ChannelTrust::from_keys(vec![public]);
         let started = tokio::time::Instant::now();
         let error = check_formats_within(
             &client,

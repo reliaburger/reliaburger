@@ -586,7 +586,7 @@ pub fn write(image: &Path, device: &Path, confirmed: bool) -> Result<Written, Re
 }
 
 fn failed(message: &str) -> RelishError {
-    RelishError::InitFailed(message.to_string())
+    RelishError::Image(message.to_string())
 }
 
 #[cfg(test)]
