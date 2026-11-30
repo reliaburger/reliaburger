@@ -53,6 +53,12 @@ def steps(job):
     return [block for block in blocks if block.lstrip().startswith("- ")]
 
 
+def dry_run_with(target, *variables):
+    """`make -n target VARIABLE=value ...`: its status and every line it printed."""
+    result = subprocess.run(["make", "-n", target, *variables], cwd=REPO, capture_output=True, text=True)
+    return result.returncode, result.stdout.splitlines() + result.stderr.splitlines()
+
+
 def dry_run(target):
     result = subprocess.run(["make", "-n", target], cwd=REPO, capture_output=True, text=True)
     return result.returncode, result.stdout.splitlines()
@@ -76,6 +82,27 @@ class LocalGateTests(unittest.TestCase):
         _, ci = dry_run("ci")
         self.assertTrue(any("unittest discover -s scripts/ci" in line for line in ci), ci)
         self.assertTrue(any("ignored_owners.py reasons" in line for line in ci), ci)
+
+    def test_every_phony_target_has_a_rule(self):
+        # A merge kept mcp-registry-publish in .PHONY and dropped its rule,
+        # so `make mcp-registry-publish` said "Nothing to be done" and
+        # published nothing.
+        text = (REPO / "Makefile").read_text()
+        phony = set()
+        for names in re.findall(r"(?m)^\.PHONY:(.*)$", text):
+            phony.update(names.split())
+        rules = set()
+        for names in re.findall(r"(?m)^([A-Za-z0-9_.%/-]+(?:[ \t]+[A-Za-z0-9_.%/-]+)*)[ \t]*:(?!=)", text):
+            rules.update(names.split())
+        self.assertIn("ci", rules)
+        self.assertEqual(sorted(phony - rules), [])
+
+    def test_mcp_registry_publish_runs_the_checked_publish(self):
+        status, lines = dry_run_with("mcp-registry-publish", "TAG=v0.3.4")
+        self.assertEqual(status, 0, lines)
+        self.assertTrue(any("mcp_registry_publish.py --tag \"v0.3.4\"" in line for line in lines), lines)
+        status, _ = dry_run_with("mcp-registry-publish")
+        self.assertNotEqual(status, 0)
 
     def test_the_ci_scripts_target_runs_the_image_script_tests(self):
         # The appliance's Python tests ran only in appliance.yml, which the
