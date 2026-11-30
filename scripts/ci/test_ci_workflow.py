@@ -1819,13 +1819,37 @@ class ApplianceTests(unittest.TestCase):
             if name not in ("plan", "scripts"):
                 self.assertRegex(job, r"(^|\n)    needs: (\[plan|plan)", name)
 
-    def test_nothing_publishes_on_a_schedule_until_v0_3_0_is_promoted(self):
-        # Maintainer, 7 October 2026: the weekly publish stays off until
-        # v0.3.0 is promoted, so the train landing on main publishes nothing
-        # by itself. A dispatch with `publish` is the only way to publish.
+    def test_the_weekly_publish_runs_on_monday_mornings(self):
+        # Off until v0.3.0 was promoted (maintainer, 7 October 2026); back on
+        # for 0.3.5. A schedule runs on main only, and the plan job makes it
+        # a publishing run there.
         triggers = self.text.split("\njobs:", 1)[0]
-        self.assertNotRegex(triggers, r"(?m)^\s+schedule:")
-        self.assertNotRegex(triggers, r"(?m)^\s+- cron:")
+        self.assertRegex(triggers, r'\n  schedule:\n(?:\s+#.*\n)*    - cron: "0 4 \* \* 1"\n')
+        plan = self.jobs["plan"]
+        self.assertIn("EVENT: ${{ github.event_name }}", plan)
+        self.assertIn('[ "$GITHUB_REF" = refs/heads/main ]', plan)
+        self.assertIn('[ "$EVENT" = schedule ]', plan)
+        # The header no longer says the schedule is off.
+        header = self.text.split("\non:", 1)[0]
+        self.assertNotIn("is off", header)
+
+    def test_the_plan_job_makes_a_scheduled_run_on_main_a_publish(self):
+        script = re.search(r"        run: \|\n((?:          .*\n|\n)+)", self.jobs["plan"]).group(1)
+        script = "\n".join(line[10:] for line in script.splitlines())
+        decide = script[:script.index('week=')]
+        for event, ref, broken, publish_input, expected in (
+                ("schedule", "refs/heads/main", "", "", "true"),
+                ("schedule", "refs/heads/release-1-3-5", "", "", "false"),
+                ("workflow_dispatch", "refs/heads/main", "false", "false", "false"),
+                ("workflow_dispatch", "refs/heads/main", "false", "true", "true"),
+                ("workflow_dispatch", "refs/heads/main", "true", "true", "false"),
+                ("pull_request", "refs/pull/1/merge", "", "", "false")):
+            with self.subTest(event=event, ref=ref, broken=broken, publish=publish_input):
+                done = subprocess.run(["bash", "-c", decide + 'echo "$publish"'], capture_output=True, text=True,
+                                      env={**os.environ, "EVENT": event, "GITHUB_REF": ref, "BROKEN": broken,
+                                           "PUBLISH_INPUT": publish_input})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.strip(), expected)
 
     def test_a_publish_signs_verifies_and_publishes_although_bun_is_skipped(self):
         # A publish takes bun from the release, so the `bun` job (built from

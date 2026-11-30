@@ -45,15 +45,14 @@ reaches `candidate.json`, staging or promotion.
 The appliance OS images are built separately, by
 `.github/workflows/appliance.yml`. A publishing run releases them as
 `os-<version>-<arch>` with a signed `os-channel.json`, which is what `relish
-image download` and `relish os` read. Today only a manual dispatch with
-`publish` set publishes. The weekly scheduled build (Monday 04:00 UTC,
-`cron: "0 4 * * 1"`) is switched off until v0.3.0 is promoted (maintainer,
-7 October 2026), so the 0.3.0 train reaching main publishes nothing by
-itself. **After v0.3.0 is promoted, dispatch a publish and restore the
-`schedule` trigger** in `appliance.yml`, as [step 8 of
-staging](#staging-a-candidate) says. Its plan job already treats a scheduled
-run on main as a publishing one, and a build whose packages match the last
-release publishes nothing.
+image download` and `relish os` read. Two kinds of run publish: a manual
+dispatch on `main` with `publish` set, and the weekly scheduled run (Monday
+04:00 UTC, `cron: "0 4 * * 1"`), which GitHub starts only on `main`. The
+plan job treats both as publishing runs, both take `bun` and `relish` from
+the newest published `v*` release, and a build whose packages match the last
+release publishes nothing, so a quiet week costs a build and releases
+nothing. The schedule was off from 7 October 2026 until v0.3.0 was promoted,
+and came back in 0.3.5.
 
 There's no Intel macOS build. 0.2.1 was the last release with
 `relish-macos-x86_64` (maintainer decision, 17 October 2026,
@@ -2210,20 +2209,9 @@ the real `curl … | sh` install against it on every host we advertise.
    `os-channel` release. A build whose packages match the last release
    publishes nothing, so a patch release that changes no package is a no-op.
 
-   After v0.3.0's promotion, and only once, restore the weekly scheduled
-   publish the maintainer paused until then ([why](#what-the-workflow-builds)):
-   add back to `appliance.yml`'s `on:` block
-
-   ```yaml
-     schedule:
-       - cron: "0 4 * * 1"
-   ```
-
-   drop the paragraph saying it's off from the workflow's header and from
-   [What the workflow builds](#what-the-workflow-builds), and turn
-   `test_nothing_publishes_on_a_schedule_until_v0_3_0_is_promoted` in
-   `scripts/ci/test_ci_workflow.py` into a test that the schedule is there.
-   The plan job already treats a scheduled run on `main` as a publishing one.
+   Between releases the weekly scheduled run publishes on its own, every
+   Monday at 04:00 UTC ([what the workflow builds](#what-the-workflow-builds)),
+   so dispatching after a promotion only saves waiting for Monday.
 
 9. **Publish the performance records**, after the tag
    ([why](#performance-records-after-the-tag)). They don't block the release;

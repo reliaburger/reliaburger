@@ -423,7 +423,10 @@ ordinary join tokens up to an hour).
 ### 4.1 The release channel
 
 `appliance.yml` publishes each OS release as GitHub releases
-`os-<version>-<arch>`, versioned `YYYY.WW.N`. It also publishes a channel,
+`os-<version>-<arch>`, versioned `YYYY.WW.N`: on a dispatch on `main` with
+`publish`, and every Monday at 04:00 UTC from a scheduled run on `main`, which
+publishes nothing when no package changed since the last release. It also
+publishes a channel,
 `os-channel.json`:
 
 ```json
@@ -761,10 +764,6 @@ The data partition (`/etc`, `/var`, bun's state under
 
 ## 5. What's deferred
 
-- **The weekly OS build is off** until v0.3.0 is promoted (maintainer, 7
-  October 2026). `appliance.yml` publishes only on a dispatch with `publish`.
-  [Releasing](../releasing.md#what-the-workflow-builds) says to restore the
-  `schedule` trigger after the tag.
 - **Secure Boot** has to be off: the UKIs are unsigned, and netboot relies on
   passing a command line.
 - **BIOS** firmware isn't supported, only UEFI.
