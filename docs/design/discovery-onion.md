@@ -75,7 +75,7 @@ Onion consists of one eBPF object (`onion_connect.bpf.o`) with four programs, th
 - Hook type: `BPF_CGROUP_INET4_CONNECT` (and `BPF_CGROUP_INET6_CONNECT` for `onion_connect6`)
 - Attachment point: root cgroup v2 (`/sys/fs/cgroup`)
 - Trigger: Any `connect()` syscall
-- Behaviour: Checks whether the destination IP falls within the virtual IP range (127.128.0.0/16). If yes, looks up `(vip, port)` in `backend_map`, selects a healthy backend via round-robin, checks namespace isolation and `firewall_map`, then rewrites the destination address and port to the selected backend's real `host_ip:host_port`. If the VIP is not found or no healthy backends exist, the hook denies the connection by returning 0, which the kernel surfaces to `connect()` as `EPERM`. A destination outside the VIP range is never rewritten, but when `destination_map` says a workload owns it (a backend's container address, a published host port, any port of a container address), the same namespace check applies before the caller's egress allowlist does.
+- Behaviour: Checks whether the destination IP falls within the virtual IP range (127.128.0.0/16). If yes, looks up `(vip, port)` in `backend_map`, selects a healthy backend via round-robin, checks namespace isolation and `firewall_map`, then rewrites the destination address and port to the selected backend's real `host_ip:host_port`. If the VIP is not found or no healthy backends exist, there is nothing to route to yet, and the hook refuses the connection: it rewrites the destination to `127.0.0.1` port 0, where nothing can listen, so `connect()` fails with `ECONNREFUSED`. A policy refusal (a lapsed view lease that rules out every healthy backend, a Smoker partition or drop, namespace isolation) denies it by returning 0, which the kernel surfaces to `connect()` as `EPERM`. Isolation is checked before the backend count, so another namespace's caller is denied whether or not the service has backends (#2570). A destination outside the VIP range is never rewritten, but when `destination_map` says a workload owns it (a backend's container address, a published host port, any port of a container address), the same namespace check applies before the caller's egress allowlist does.
 
 ### BPF Maps
 
@@ -298,7 +298,7 @@ struct view_lease_value {
 };
 ```
 
-A clustered consumer sets `enforced` when it recovers its consumer ownership (expired until the first leader answer) and moves `expires_ns` forward each time it publishes an answer. When `enforced == 1` and the boot clock has passed `expires_ns`, the hook selects only among backends whose `local` flag is set; a virtual address with no healthy local backend fails with `EPERM`. No entry means a standalone node. Rust mirror: `onion::types::ViewLeaseValue`. See §7.6 for why it exists.
+A clustered consumer sets `enforced` when it recovers its consumer ownership (expired until the first leader answer) and moves `expires_ns` forward each time it publishes an answer. When `enforced == 1` and the boot clock has passed `expires_ns`, the hook selects only among backends whose `local` flag is set; a virtual address whose healthy backends are all remote fails with `EPERM`, and one with no healthy backend at all with `ECONNREFUSED`. No entry means a standalone node. Rust mirror: `onion::types::ViewLeaseValue`. See §7.6 for why it exists.
 
 ### Supplementary BPF Map: `cgroup_namespace_map`
 
@@ -563,6 +563,14 @@ When the application calls `connect(127.128.0.3, 6379)`, the eBPF program interc
 **eBPF pseudocode for `onion_connect`:**
 
 ```c
+// Nothing to route to: send the connect to 127.0.0.1 port 0, where nothing
+// can listen, so it fails with ECONNREFUSED (§5.5).
+static int refuse(struct bpf_sock_addr *ctx) {
+    ctx->user_ip4 = bpf_htonl(0x7F000001);
+    ctx->user_port = 0;
+    return 1;
+}
+
 SEC("cgroup/connect4")
 int onion_connect(struct bpf_sock_addr *ctx) {
     __u32 dst_ip = bpf_ntohl(ctx->user_ip4);
@@ -585,10 +593,11 @@ int onion_connect(struct bpf_sock_addr *ctx) {
     };
 
     struct backend_value *val = bpf_map_lookup_elem(&backend_map, &key);
-    if (!val || val->count == 0)
-        return 0;  // -EPERM: no backends registered
+    if (!val)
+        return refuse(ctx);  // ECONNREFUSED: no service holds this VIP
 
-    // --- Firewall check ---
+    // --- Firewall check (before the backend count, so another namespace
+    // can't tell an empty service from a full one) ---
     __u64 src_cgroup = bpf_get_current_cgroup_id();
 
     // Check namespace isolation (default policy: same namespace only)
@@ -623,6 +632,7 @@ int onion_connect(struct bpf_sock_addr *ctx) {
     __u32 selected_idx = 0;
     __u32 attempts = 0;
     int found = 0;
+    int any_healthy = 0;
 
     #pragma unroll
     for (int i = 0; i < MAX_BACKENDS; i++) {
@@ -631,6 +641,8 @@ int onion_connect(struct bpf_sock_addr *ctx) {
 
         __u32 idx = __sync_fetch_and_add(&val->rr_index, 1) % val->count;
 
+        if (idx < MAX_BACKENDS && val->backends[idx].healthy == 1)
+            any_healthy = 1;
         if (idx < MAX_BACKENDS && val->backends[idx].healthy == 1 &&
             (!local_only || val->backends[idx].local == 1)) {
             selected_idx = idx;
@@ -640,8 +652,10 @@ int onion_connect(struct bpf_sock_addr *ctx) {
         attempts++;
     }
 
+    // val->count == 0 lands here too: no backend registered yet.
     if (!found)
-        return 0;  // -EPERM: no healthy backends
+        return any_healthy ? 0           // -EPERM: the lapsed lease rules them out
+                           : refuse(ctx); // ECONNREFUSED: nothing to route to yet
 
     // Rewrite destination to the selected backend
     struct backend_endpoint *be = &val->backends[selected_idx];
@@ -725,6 +739,8 @@ Bun receives state changes from the reporting tree and translates them into BPF 
    c. Cleans up related firewall_map entries
 ```
 
+**Ready before routable:** a replica is `running` on its own node as soon as its health check passes, and that node routes to it at once. Every other node routes to it only after its next report reaches the leader, the leader's next scheduler tick commits a catalogue with it, and the node's next placement poll installs that catalogue: several seconds on the default timers. `relish apply --wait` therefore counts a service ready only when every node that answers lists every running replica as a healthy backend in `GET /v1/resolve`, read through the entry node's relay. In consumer mode a node installs a view in the kernel before it swaps the userspace view `/v1/resolve` reads, so a backend listed healthy there is one its connect hook routes to. A node names its own backends by instance id and another node's by the catalogue's `node:address:port[:generation]` id; `onion::service_map::backend_is_instance` matches either to the instance a node reports (#2570). An entry node that predates relaying `v1/resolve` answers 404, and `--wait` then goes by the replicas alone and says so.
+
 **How the catalogue is replicated:** In a cluster the leader rebuilds the endpoint catalogue from the reports on every scheduler tick and, when it differs from the committed one, commits a `PublishEndpoints` Raft entry carrying only the difference (#2438): each added or changed service in full (VIP, port, `allow_from` and every backend with its health flag and execution identity) and the qualified ids of the removed services. The entry is guarded by the publication generation the leader read. Apply builds the next catalogue from the committed one plus the changes, checks the whole result against retired nodes and retired executions, plans the withdrawals against the previous catalogue, and stores it. A change set that changes and removes the same service, or removes one the catalogue doesn't hold, is refused. One backend's health flipping therefore writes one service into the log, not the cluster's whole catalogue. Nodes never read the log for this; they read the committed catalogue, so the entry format doesn't change what they install.
 
 **Publication failure handling:** A node refuses a whole catalogue generation only when the catalogue itself can't be trusted: a stale or rewritten generation, a VIP allocation that fails validation, or a collision with this node's local services. One app's ingress route is not the catalogue. A route whose TLS mode doesn't parse, or whose rate limit is zero or can't derive a burst, is left out of the routing table, logged with its namespace and app, and the rest of the generation installs as normal: every service's VIP, backends, DNS answer and every other route. Before 0.2.1 both cluster paths (the plain catalogue publication and the discovery-owning consumer view) turned that one bad route into a refusal of the generation, which froze discovery and ingress for every app in the cluster at the last good catalogue (#700). Config validation now refuses such an ingress at `relish apply` and `relish lint`, so skipping is the fallback for a spec that predates the check.
@@ -750,7 +766,9 @@ The `onion_connect` eBPF program selects backends using round-robin with health 
 2. Compute `candidate = rr_index % val->count`.
 3. If `backends[candidate].healthy == 1`, select it.
 4. Otherwise, try the next index. Repeat up to `val->count` times.
-5. If no healthy backend is found after a full scan, the hook returns 0, which the kernel surfaces to `connect()` as `-EPERM`.
+5. If no healthy backend is found after a full scan, the hook refuses the connection with `ECONNREFUSED` by rewriting it to `127.0.0.1` port 0. If healthy backends exist but a lapsed view lease rules them all out, it returns 0, which the kernel surfaces to `connect()` as `-EPERM`.
+
+The refusal is a rewrite, not an errno, because returning 0 from a `cgroup/connect4` program always means `EPERM`, and `bpf_set_retval()`, which can choose another errno, needs Linux 5.18 where Onion supports 5.8 (§2). Nothing can listen on port 0, since binding it picks an ephemeral port, so the kernel answers the SYN with a reset. Before 0.3.5 the hook answered `EPERM` for an empty service, and clients started alongside a new one logged "Operation not permitted" until it had a routable backend (#2570).
 
 Bun rewrites a service's whole `backend_map` entry on every update and full sync, and keeps the entry's `rr_index` when it does (`carry_round_robin` in `src/onion/ebpf/maps.rs`). Before #2454 each write reset it to 0, so a service whose entry was rewritten between connections sent nearly all of them to its first backend.
 
@@ -1078,8 +1096,9 @@ The eBPF programs are tested using the BPF test infrastructure (`BPF_PROG_TEST_R
 **Connect rewrite tests:**
 
 - `connect()` to a VIP with healthy backends rewrites to a valid backend.
-- `connect()` to a VIP with no healthy backends returns `-EPERM`.
-- `connect()` to a VIP not in `backend_map` returns `-EPERM`.
+- `connect()` to a VIP with no backends, or only unhealthy ones, returns `-ECONNREFUSED`, over IPv4 and v4-mapped IPv6.
+- `connect()` to a VIP not in `backend_map` returns `-ECONNREFUSED`.
+- `connect()` from another namespace to a service with no backends returns `-EPERM`.
 - `connect()` to a non-VIP address passes through untouched.
 - Round-robin distributes across healthy backends evenly.
 - Backends marked `healthy=0` are never selected.

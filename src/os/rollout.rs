@@ -790,6 +790,58 @@ mod tests {
         assert_eq!(resumed.nodes[0].phase, OsNodePhase::Pending);
     }
 
+    /// A node refuses to stage an image whose bun speaks other cluster
+    /// formats (#2566, `os::slot`). The rollout records that node as failed,
+    /// pauses, and sends no other node the update.
+    #[tokio::test]
+    async fn a_node_refusing_the_images_formats_fails_and_pauses_the_rollout() {
+        let fleet = Fleet::default();
+        let mut rollout = three_nodes();
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        let refusal = crate::os::format_refusal(
+            "2026.42.0",
+            Some(crate::compatibility::Compatibility {
+                protocol: 61,
+                state: 76,
+            }),
+            Some(crate::compatibility::Compatibility {
+                protocol: 62,
+                state: 77,
+            }),
+        )
+        .unwrap();
+        fleet.answers(
+            "10.0.0.3:9117",
+            Some(OsProbe {
+                os_version: Some("2026.41.0".into()),
+                healthy: true,
+                update: OsUpdateState::Failed {
+                    target: "2026.42.0".into(),
+                    reason: refusal.clone(),
+                },
+                trial: false,
+            }),
+        );
+        rollout = step(rollout, &fleet, &context(100)).await;
+        assert_eq!(
+            rollout.nodes[0].phase,
+            OsNodePhase::Failed {
+                reason: format!("w1: {refusal}")
+            }
+        );
+        assert!(
+            matches!(&rollout.phase, OsRolloutPhase::Paused { reason } if reason.contains("protocol 61 -> 62")),
+            "{:?}",
+            rollout.phase
+        );
+        let again = step(rollout.clone(), &fleet, &context(200)).await;
+        assert_eq!(again, rollout);
+        assert!(
+            fleet.directed.lock().unwrap().is_empty(),
+            "no other node was told to update"
+        );
+    }
+
     #[tokio::test]
     async fn a_node_that_never_comes_back_pauses_the_rollout() {
         let fleet = Fleet::default();

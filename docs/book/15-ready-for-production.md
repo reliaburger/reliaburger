@@ -9746,6 +9746,164 @@ looks the same from the turn's side, and only a thread snapshot tells the
 two apart. #1853's snapshot did: no worker was blocked there. The others
 had no snapshot, so some of their history may be this instead.
 
+#### The close that stopped the clock
+
+0.3.4's eight-hour jobs final had one slow turn, and it didn't fit the
+story the last few sections told (#2565). A `consumer_sync/activate`
+turn took 1,073 ms against its 1 s budget. The step waited on a discovery
+journal write, a `spawn_blocking` save and fsync, under
+`timeout_at(turn_deadline)`, which was 500 ms away. The write took
+1,083 ms. So the timer fired about 570 ms late, in the same 10 ms as the
+fsync finished. Why would a timer care when an fsync finishes?
+
+The watchdog's snapshot answered half of it. No thread was in
+`epoll_pwait`. Tokio has no timer thread of its own: a worker with
+nothing to run parks, and one parked worker at a time holds the *driver*,
+the `epoll` wait that also sleeps until the next timer is due. When that
+worker wakes, it lets go of the driver and runs whatever woke it. Another
+worker takes the driver over only when it parks in turn. So if the
+worker that last held the driver picks up a task that blocks, and every
+other worker is asleep on its own condition variable, nobody waits on
+`epoll` and nobody fires timers. Every deadline in the process is late
+by however long that task blocks. The loop's code did nothing wrong
+again; it just had nobody to wake it. When the fsync finished, its
+blocking thread woke a worker from outside the runtime, that worker
+parked on the driver, and the overdue timer fired at once.
+
+The other half was two threads in `D`, both behind the ext4 journal. One
+was in `close()`, inside `ext4_orphan_del`: the last close of a file
+someone had already deleted, so the kernel was freeing the inode there
+and then. The other was in an 8 KiB `read()`, updating the file's access
+time. Which files? The snapshot gave the syscall and its first argument,
+`fd 0x4f`, and nothing more.
+
+So the snapshot now resolves it. For a thread in `D` whose syscall takes
+a file descriptor first (`read`, `close`, `fsync` and the rest of
+`FD_SYSCALLS`), it reads the link `/proc/self/task/<tid>/fd/<fd>`. A
+thread shares its process's descriptor table, so that's the same link as
+`/proc/<pid>/fd/<fd>`, and it fits the fake `/proc` tree the tests
+already build:
+
+```
+bun:   tid 1127 tokio-runtime-w D wchan=jbd2_log_wait_commit syscall=read(0x90, 0xffff8000, 0x2000) fd 144 -> /var/lib/reliaburger/logs/web/segment-17.log
+```
+
+The kernel marks an unlinked file's path ` (deleted)`, which is exactly
+the hint the close case needs. Except the close case can't have it.
+`close()` takes the descriptor out of the table first and only then
+drops the file, so a thread stuck freeing the inode has nothing left to
+resolve. The snapshot says `fd 79 -> not open: a close has already
+released it` rather than nothing, and
+`a_close_in_flight_has_already_let_go_of_its_fd` pins that. Only threads
+in `D` are resolved: one sleeping in `read()` is waiting on a pipe or a
+socket, not on the disk.
+
+That left us hunting for the close by reading code. A blocking-call rule
+already caught every `std::fs` call in async code, so this had to be
+something it couldn't see, and there was a big one. A `tokio::fs::File`
+does its reads and writes on the blocking pool, but it has no `Drop` of
+its own: dropped while idle, it closes its file on whatever thread drops
+it. In async code that's a worker. Usually a close costs nothing. The
+last close of a deleted file costs a journal commit.
+
+The best match was in task-array result compaction, which the jobs tier
+runs after every finished run. `compact_run` rewrites a run's results on
+the blocking pool and unlinks its ledger and live index. Then, back in
+async code, `indexes.insert(batch_id, index)` put the compact index in
+the map and dropped the old `Arc<TaskResultIndex>` it returned, which
+held the live index's `std::fs::File`, now deleted. That's
+`ext4_orphan_del` on a worker, once per finished run. The ledger writer
+had the same shape when a run's directory was removed under it, and the
+snapshot export's spool, a `NamedTempFile` that deletes itself on drop,
+did it with a file that can be gigabytes. The 8 KiB read we couldn't
+place: every 8 KiB read we found already ran on the blocking pool, so
+that one stays open until the new snapshot names it.
+
+The fix is a wrapper, `DropOffRuntime<T>`, which does for any value what
+`ScopedDir` already did for a directory (#1871): when it's dropped inside
+a runtime, it hands the value to the blocking pool to be dropped there.
+
+```rust
+pub struct DropOffRuntime<T: Send + 'static> {
+    value: ManuallyDrop<T>,
+}
+
+impl<T: Send + 'static> Drop for DropOffRuntime<T> {
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs once, and nothing reads `self.value` after
+        // this; it is the only place the value is taken out.
+        let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || drop(value));
+            }
+            Err(_) => drop(value),
+        }
+    }
+}
+```
+
+`Drop::drop` gets `&mut self`, a borrow, but `spawn_blocking` needs to
+own the value to move it to another thread. You can't move a field out
+of a borrow; Rust would be left with a half-empty struct whose own drop
+then runs on a value that's gone. `ManuallyDrop<T>` is a wrapper the
+compiler never drops by itself, and `ManuallyDrop::take` moves the value
+out of it. That's `unsafe` because nothing stops you taking it twice, so
+the `SAFETY` comment says why we don't: `drop` runs exactly once. The
+other way is an `Option<T>` and `take()`, which is safe but makes every
+`Deref` handle a `None` that can't happen. `T: Send + 'static` is what
+`spawn_blocking` demands: the value crosses threads, and it mustn't
+borrow anything that could die first.
+
+The wrapper derefs to the value, and passes `AsyncRead`, `AsyncWrite`
+and `AsyncSeek` through, so a wrapped file still streams through axum's
+`ReaderStream`. Async code opens files with
+`crate::off_runtime_drop::open` (and `create`, `open_with`, `from_std`),
+which wrap at once. The compaction drops its replaced indexes through
+it, `delete_unknown` pulls the forgotten ones out of the map with
+`HashMap::extract_if` (it removes and yields every entry the closure
+picks) and wraps them, and a ledger writer's task returns its ledger
+wrapped, because a `JoinHandle` dropped early leaves the task to drop its
+own output, on a worker. The capture-file readers, the registry's blob
+download, which garbage collection may delete mid-stream, and the log
+archive download open their files the new way too.
+
+One file is deliberately left alone. An upgrade candidate's handle must
+be closed before the candidate runs, because Linux won't exec a file
+that's open for writing, so a close that happens "later, somewhere else"
+would turn into `ETXTBSY`. It carries a `BLOCKING-OK` tag saying so.
+
+The rule learnt two things. It now flags opening a `tokio::fs::File` in
+async code, awaited or not, since the await only covers the open. And it
+flags synchronous reads on a handle the code already holds:
+`.read(buf)`, `.read_to_end`, `.read_exact`, `.read_line`, `std::io::copy`.
+Those names belong to tokio's `AsyncReadExt` too, and a tokio read
+needn't be awaited where it's written: one is handed to `select!`, another
+to `timeout`. Without types, the rule tells them apart the way the
+compiler does, by what's in scope: a method only means `std::io::Read`'s
+if that trait is imported, so the rule looks for these reads only in
+files that import `Read`, `BufRead` or `FileExt`. `.read()` with no
+argument is a lock, and `.read(true)` is an `OpenOptions` builder, so
+neither counts. It doesn't follow a synchronous helper that reads this
+way: every decoder reads an in-memory buffer with the same methods, and
+a helper that opens its own file is caught by the open already.
+
+What it still can't see is a value that holds a file, dropped in async
+code: the `Arc<TaskResultIndex>` above looks like any other `Arc`. That
+needs types, and those we wrapped by hand. The CLI's sites went into the
+baseline; `relish` has no loop to stall.
+
+The test is the first in the loop harness to show the 0.3.4 shape
+exactly. `a_close_stalled_on_another_task_does_not_hold_a_consumer_turn_past_its_deadline`
+runs the agent on a two-worker runtime, stalls a consumer step's journal
+write well past the deadline, and has a sibling task wake on a timer and
+drop a handle whose close holds its thread for 1.5 s. Woken by a timer,
+the sibling runs on the worker that was driving the timers. Dropped
+plainly, the worst turn took 1.70 s in six runs out of six. Dropped
+through `DropOffRuntime`, every turn ended at its deadline. We kept only
+the passing version: the failing one pins which worker tokio picks, and
+that's tokio's to change.
+
 #### The lock that went to the back of the queue
 
 The 24-hour memory run of the published 0.2.6 (#1417) logged a different

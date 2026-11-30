@@ -54,6 +54,8 @@ Every comparison maps concepts and shows installation, everyday commands and upg
 
 [Evidence, versions and comparison method](https://reliaburger.com/compare/methodology) · [Try Reliaburger](https://reliaburger.com/#install)
 
+Running an AI agent on your cluster? [The agent gym benchmark](https://reliaburger.com/compare/benchmark) scores any agent on the same planted faults, on Reliaburger and on k3s, and you can run it yourself.
+
 ---
 
 The Markdown copy of <https://reliaburger.com/compare/>.

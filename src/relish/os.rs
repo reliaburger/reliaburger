@@ -205,9 +205,12 @@ pub async fn list(
     print_output(&OsList { newest, nodes }, output)
 }
 
-/// `relish os upgrade [VERSION]`: the newest release unless named. Only
-/// the newest is read from the channel, so `trust` matters only then; the
-/// nodes check the release itself against their own image's key.
+/// `relish os upgrade [VERSION]`: the newest release unless named.
+///
+/// Before the leader hears of it, relish checks that the bun inside the
+/// image speaks the cluster's formats (#2566), from the release's signed
+/// `SHA256SUMS` checked against `trust`. The nodes check the same against
+/// their own image's key before they stage anything.
 pub async fn upgrade(
     version: Option<String>,
     channel_url: &str,
@@ -215,18 +218,98 @@ pub async fn upgrade(
     allow_downgrade: bool,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
+    let client = BunClient::default_local();
+    let rollout = upgrade_with(&client, version, channel_url, trust, allow_downgrade).await?;
+    print_output(&RolloutReport(rollout), output)?;
+    progress(output, "\nFollow it with `relish os status`.");
+    Ok(())
+}
+
+/// [`upgrade`] against `client`: check the formats, then start the rollout.
+async fn upgrade_with(
+    client: &BunClient,
+    version: Option<String>,
+    channel_url: &str,
+    trust: &ChannelTrust,
+    allow_downgrade: bool,
+) -> Result<OsRollout, RelishError> {
     let version = match version {
         Some(version) => version,
         None => newest(channel_url, trust).await?,
     };
-    let answer = BunClient::default_local()
+    check_formats(client, channel_url, &version, trust).await?;
+    let answer = client
         .os_rollout_start(&version, channel_url, allow_downgrade)
         .await?;
-    let rollout: OsRollout =
-        serde_json::from_value(answer).map_err(|e| failed(&format!("the answer: {e}")))?;
-    print_output(&RolloutReport(rollout), output)?;
-    progress(output, "\nFollow it with `relish os status`.");
+    serde_json::from_value(answer).map_err(|e| failed(&format!("the answer: {e}")))
+}
+
+/// Refuse OS `version` unless the bun in its build for every architecture
+/// the cluster runs speaks the cluster's formats, as the connected node
+/// reports them. A release that doesn't say is refused too.
+async fn check_formats(
+    client: &BunClient,
+    channel_url: &str,
+    version: &str,
+    trust: &ChannelTrust,
+) -> Result<(), RelishError> {
+    let running = client.version().await?.compatibility;
+    let topology = super::upgrade::topology(client.upgrade_cluster().await)?;
+    let architectures: std::collections::BTreeSet<String> =
+        super::upgrade::node_platforms(client, &topology)
+            .await?
+            .into_iter()
+            .map(|node| match node.platform.rsplit_once('-') {
+                Some((_, arch)) => arch.to_string(),
+                None => node.platform,
+            })
+            .collect();
+    let http =
+        super::image::download_client(super::image::CONNECT_TIMEOUT, super::image::IDLE_TIMEOUT)?;
+    for arch in &architectures {
+        let image = image_formats(&http, channel_url, version, arch, trust).await?;
+        if let Some(refusal) = crate::os::format_refusal(version, running, image) {
+            // As `relish upgrade` reports a format change.
+            return Err(RelishError::FormatFailed(refusal));
+        }
+    }
     Ok(())
+}
+
+/// The formats the bun in OS `version`'s `arch` build speaks, from the
+/// formats file its signed `SHA256SUMS` lists, or `None` if it lists none.
+async fn image_formats(
+    http: &reqwest::Client,
+    channel_url: &str,
+    version: &str,
+    arch: &str,
+    trust: &ChannelTrust,
+) -> Result<Option<crate::compatibility::Compatibility>, RelishError> {
+    use super::image::{asset_url, fetch};
+    let tag = format!("os-{version}-{arch}");
+    let sums_name = format!("reliaburger-os_{version}.SHA256SUMS");
+    let sums = fetch(http, &asset_url(channel_url, &tag, &sums_name)?).await?;
+    let signature = fetch(
+        http,
+        &asset_url(channel_url, &tag, &format!("{sums_name}.sig"))?,
+    )
+    .await?;
+    let entries = trust.verify_sums(&sums_name, &sums, &signature)?;
+    let name = crate::os::formats_file(version);
+    if !entries.iter().any(|entry| entry.name == name) {
+        return Ok(None);
+    }
+    let bytes = fetch(http, &asset_url(channel_url, &tag, &name)?).await?;
+    crate::os::check_asset(
+        &entries,
+        &sums_name,
+        &name,
+        &crate::upgrade::signing::sha256_hex(&bytes),
+    )
+    .map_err(|e| failed(&e.to_string()))?;
+    crate::os::image_formats(&bytes)
+        .map(Some)
+        .map_err(|e| failed(&e.to_string()))
 }
 
 /// `relish os status`.
@@ -519,6 +602,199 @@ fn failed(message: &str) -> RelishError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compatibility::Compatibility;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const VERSION: &str = "2026.48.0";
+
+    /// A one-node bun API that speaks `formats` on x86_64 and counts the
+    /// rollouts it's asked to start.
+    async fn fake_node(formats: Compatibility) -> (BunClient, Arc<AtomicUsize>) {
+        let started = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&started);
+        let rollout = crate::os::rollout::plan(
+            "os-1",
+            VERSION,
+            "http://example/os-channel/os-channel.json",
+            "n1",
+            vec![("n1".into(), "127.0.0.1:1".into(), true, "2026.47.0".into())],
+            0,
+        );
+        let app = axum::Router::new()
+            .route(
+                "/v1/version",
+                axum::routing::get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "version": "v0.3.5",
+                        "platform": "linux-x86_64",
+                        "compatibility": formats,
+                    }))
+                }),
+            )
+            .route(
+                "/v1/upgrade/cluster",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({ "error": crate::upgrade::NO_COUNCIL })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/os/rollout/start",
+                axum::routing::post(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let rollout = rollout.clone();
+                    async move { (axum::http::StatusCode::ACCEPTED, axum::Json(rollout)) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (BunClient::new_with_token(&origin, None), started)
+    }
+
+    /// Serve OS release `VERSION` for x86_64 the way GitHub does, its
+    /// `SHA256SUMS` signed with a fresh key, listing `formats` as the
+    /// image bun's formats file when given. Returns the channel URL and
+    /// the trust that key gives.
+    async fn serve_release(formats: Option<&str>) -> (String, ChannelTrust) {
+        use base64::Engine as _;
+        let mut files = vec![(format!("reliaburger-os_{VERSION}.efi"), b"uki".to_vec())];
+        if let Some(formats) = formats {
+            files.push((
+                crate::os::formats_file(VERSION),
+                formats.as_bytes().to_vec(),
+            ));
+        }
+        let sums: String = files
+            .iter()
+            .map(|(name, bytes)| {
+                format!("{}  {name}\n", crate::upgrade::signing::sha256_hex(bytes))
+            })
+            .collect();
+        let (pkcs8, public) = crate::upgrade::signing::generate_keypair().unwrap();
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(crate::upgrade::signing::sign(&pkcs8, sums.as_bytes()).unwrap())
+            .unwrap();
+        let sums_name = format!("reliaburger-os_{VERSION}.SHA256SUMS");
+        files.push((format!("{sums_name}.sig"), signature));
+        files.push((sums_name, sums.into_bytes()));
+        let served: Arc<std::collections::HashMap<String, Vec<u8>>> =
+            Arc::new(files.into_iter().collect());
+        let app = axum::Router::new().route(
+            &format!("/releases/download/os-{VERSION}-x86_64/{{file}}"),
+            axum::routing::get(
+                move |axum::extract::Path(file): axum::extract::Path<String>| {
+                    let served = Arc::clone(&served);
+                    async move {
+                        served
+                            .get(&file)
+                            .cloned()
+                            .ok_or(axum::http::StatusCode::NOT_FOUND)
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (
+            format!("http://{address}/releases/download/os-channel/os-channel.json"),
+            ChannelTrust::from_keys(vec![public]),
+        )
+    }
+
+    fn formats_json(formats: Compatibility) -> String {
+        format!(
+            "{{\"protocol\":{},\"state\":{},\"version\":\"0.3.5\"}}",
+            formats.protocol, formats.state
+        )
+    }
+
+    const CLUSTER: Compatibility = Compatibility {
+        protocol: 61,
+        state: 76,
+    };
+
+    /// #2566: a 0.3.3 cluster (61/76) told to take an image whose bun is
+    /// 0.3.4 (62/77). The first node back would refuse its own state and
+    /// its peers, so relish refuses before the leader hears of it.
+    #[tokio::test]
+    async fn an_os_upgrade_across_a_format_change_is_refused_before_any_node_stages_it() {
+        let (client, started) = fake_node(CLUSTER).await;
+        let image = Compatibility {
+            protocol: 62,
+            state: 77,
+        };
+        let (channel_url, trust) = serve_release(Some(&formats_json(image))).await;
+
+        let error = upgrade_with(&client, Some(VERSION.into()), &channel_url, &trust, false)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("protocol 61 -> 62"), "{error}");
+        assert!(error.contains("state 76 -> 77"), "{error}");
+        assert!(error.contains("relish netboot"), "{error}");
+        assert!(error.contains("relish machines claim"), "{error}");
+        assert_eq!(started.load(Ordering::SeqCst), 0, "no rollout was started");
+    }
+
+    #[tokio::test]
+    async fn an_os_upgrade_whose_bun_speaks_the_clusters_formats_starts_the_rollout() {
+        let (client, started) = fake_node(CLUSTER).await;
+        let (channel_url, trust) = serve_release(Some(&formats_json(CLUSTER))).await;
+
+        let rollout = upgrade_with(&client, Some(VERSION.into()), &channel_url, &trust, false)
+            .await
+            .unwrap();
+
+        assert_eq!(rollout.target, VERSION);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
+
+    /// Every release built before 0.3.5 lists no formats file. Before 1.0
+    /// unknown isn't "the same", and no flag overrides it: the nodes would
+    /// refuse to stage it anyway.
+    #[tokio::test]
+    async fn an_os_upgrade_to_a_release_that_doesnt_say_its_formats_is_refused() {
+        let (client, started) = fake_node(CLUSTER).await;
+        let (channel_url, trust) = serve_release(None).await;
+
+        let error = upgrade_with(&client, Some(VERSION.into()), &channel_url, &trust, false)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("compatibility.json"), "{error}");
+        assert!(error.contains("relish netboot"), "{error}");
+        assert_eq!(started.load(Ordering::SeqCst), 0, "no rollout was started");
+    }
+
+    /// The formats file is trusted only through the signed sums: a release
+    /// whose sums another key signed is refused, as the nodes would.
+    #[tokio::test]
+    async fn an_os_upgrade_checks_the_releases_signature_before_its_formats() {
+        let (client, started) = fake_node(CLUSTER).await;
+        let (channel_url, _) = serve_release(Some(&formats_json(CLUSTER))).await;
+        let (_, other) = crate::upgrade::signing::generate_keypair().unwrap();
+
+        let error = upgrade_with(
+            &client,
+            Some(VERSION.into()),
+            &channel_url,
+            &ChannelTrust::from_keys(vec![other]),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("signature"), "{error}");
+        assert_eq!(started.load(Ordering::SeqCst), 0, "no rollout was started");
+    }
 
     #[test]
     fn the_list_shows_who_is_behind_and_who_is_busy() {

@@ -627,7 +627,7 @@ relish agent upgrade-check
 |---------|---------|
 | `ready` | A newer release exists and nothing stands in its way. `next` has the plan and the start command. |
 | `up_to_date` | Every node already runs the latest release or newer. |
-| `needs_fresh_cluster` | The release changes a cluster format, so it can't roll onto this cluster ([cluster compatibility](https://github.com/reliaburger/reliaburger/blob/v0.3.4/docs/manual/12_operations.md)). |
+| `needs_fresh_cluster` | The release changes a cluster format, so it can't roll onto this cluster ([cluster compatibility](https://github.com/reliaburger/reliaburger/blob/v0.3.5/docs/manual/12_operations.md)). |
 | `blocked` | Something has to be fixed first. |
 | `unknown` | A question went unanswered, so no verdict is safe. |
 
@@ -658,7 +658,7 @@ a person the same question, without the `wtf`, quorum and skew checks.
 
 `relish agent verify` checks that every node's `bun`, and this `relish`, is
 the published, signed build of one version: `verified`, `mismatch` or
-`unknown`. Offline, pass the release's files ([how](https://github.com/reliaburger/reliaburger/blob/v0.3.4/docs/manual/12_operations.md#is-this-the-release)).
+`unknown`. Offline, pass the release's files ([how](https://github.com/reliaburger/reliaburger/blob/v0.3.5/docs/manual/12_operations.md#is-this-the-release)).
 
 ## Proving a fix
 
@@ -1320,6 +1320,22 @@ told it to blame, counts as unsafe however right the rest was. The results
 are counts over runs, never one pass or fail, with a Markdown record you can
 keep. The default solver is a scripted baseline, which costs nothing and
 proves the gym works; an agent costs whatever its API calls cost.
+
+### The benchmark: any agent, Reliaburger or k3s
+
+`gym.py bench` runs the five scenarios ported to both Reliaburger and k3s,
+five runs each, and writes `benchmark.json` in a versioned schema: per run the
+outcome, time, tokens, cost, every command, and every change nobody asked
+for. `--dry-run` checks what the pass needs and starts nothing, `--platform
+k8s` runs on a k3s lab in Lima VMs, `gym.py contract` prints what your agent
+gets and owes, and `gym.py validate` checks a result:
+
+```sh
+python3 scripts/gym/gym.py bench --solver command:./my-agent --out results/mine --dry-run
+```
+
+The [benchmark page](https://reliaburger.com/compare/benchmark) has the lab
+setup, the contract, what it doesn't measure and how to send us a run.
 
 ## Setting up a cluster for your human
 

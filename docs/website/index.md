@@ -855,6 +855,12 @@ CURRENT STATE
 
 What’s implemented, what 0.3.3 leaves out and what’s next.
 
+WORKED EXAMPLES
+
+### [Examples](https://reliaburger.com/examples/)
+
+A [web app with Postgres](https://reliaburger.com/examples/web-app-with-postgres), a [worker with a queue](https://reliaburger.com/examples/worker-with-a-queue), a [cron job](https://reliaburger.com/examples/cron-job), a [static site](https://reliaburger.com/examples/static-site), an [app from Kubernetes YAML](https://reliaburger.com/examples/from-kubernetes) and a [batch array](https://reliaburger.com/examples/batch-array): whole configs, commands and output, each one tested.
+
 ALTERNATIVES
 
 ### [Compare](https://reliaburger.com/compare/)

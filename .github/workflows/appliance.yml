@@ -243,6 +243,16 @@ jobs:
           install -D -m 0755 "dl/relish-linux-$ARCH" image/bin-tree/usr/lib/reliaburger/bin/relish
           echo "### bun and relish from \`$tag\`" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Read bun's cluster formats
+        # What the image's bun speaks, before a broken build replaces it.
+        # Every build lists it in its SHA256SUMS (below), and bun and relish
+        # refuse an OS update across a format change, or one that doesn't
+        # say (#2566). The runner has the image's architecture, so it runs.
+        run: |
+          set -euo pipefail
+          image/bin-tree/usr/lib/reliaburger/bin/bun --compatibility \
+            | tee "$RUNNER_TEMP/bun-compatibility.json"
+
       - name: Break bun on purpose (spike S4)
         # workflow_dispatch's broken_bun, or a commit adding image/spike-broken-bun
         # (dispatch needs the workflow on main): the whole build is broken,
@@ -397,9 +407,11 @@ jobs:
           cp image/netboot/boot.ipxe image/mkosi.output/netboot/
           ls -l image/mkosi.output/netboot
 
-      - name: List the netboot files in SHA256SUMS
+      - name: List the netboot files and bun's formats in SHA256SUMS
         # One signature then covers everything a release publishes: the image,
-        # the installer and iPXE (relish image download checks them all).
+        # the installer and iPXE (relish image download checks them all), and
+        # the formats its bun speaks (#2566). The lab's next and broken builds
+        # list them too: bun refuses to stage a release without them.
         run: |
           set -euo pipefail
           cd image/mkosi.output
@@ -407,6 +419,11 @@ jobs:
           for f in "reliaburger-os-installer_$IMAGE_VERSION.efi" netboot/*; do
             printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(basename "$f")" >> "$sums"
           done
+          formats=(python3 "$GITHUB_WORKSPACE/scripts/release/os_release.py" compatibility
+            --answer "$RUNNER_TEMP/bun-compatibility.json")
+          "${formats[@]}" --version "$IMAGE_VERSION" .
+          [ -z "${NEXT_VERSION:-}" ] || "${formats[@]}" --version "$NEXT_VERSION" "$RUNNER_TEMP/next"
+          [ -z "${BROKEN_VERSION:-}" ] || "${formats[@]}" --version "$BROKEN_VERSION" "$RUNNER_TEMP/broken"
           cat "$sums"
 
       - name: Sign (throwaway key)
@@ -643,6 +660,7 @@ jobs:
             image/mkosi.output/*.manifest
             image/mkosi.output/*.build
             image/mkosi.output/*.SHA256SUMS*
+            image/mkosi.output/*.compatibility.json
             image/mkosi.output/spike-signing-key.pub.pem
             image/mkosi.output/netboot/
           if-no-files-found: error

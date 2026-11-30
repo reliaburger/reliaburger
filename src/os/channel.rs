@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::compatibility::Compatibility;
 use crate::upgrade::signing::{PublicKey, sha256_hex, verify_detached};
 
 /// Why an OS channel or release was refused.
@@ -29,6 +30,8 @@ pub enum OsError {
     AssetDigest { asset: String, sums: String },
     #[error("OS version must be YYYY.WW.N, not {0:?}")]
     Version(String),
+    #[error("the release's cluster formats file isn't valid: {0}")]
+    FormatsFile(String),
 }
 
 /// An OS build's version: ISO year, ISO week, and the build within that
@@ -202,6 +205,70 @@ pub fn check_asset(
         });
     }
     Ok(())
+}
+
+/// The file a release lists in its `SHA256SUMS` to say which cluster
+/// formats the bun inside its image speaks: that bun's answer to
+/// `bun --compatibility`, written at build time (`os_release.py
+/// compatibility`). The signed sums vouch for it like any other artefact.
+/// Releases built before 0.3.5 don't have one (#2566).
+pub fn formats_file(version: &str) -> String {
+    format!("reliaburger-os_{version}.compatibility.json")
+}
+
+/// The formats in a release's [`formats_file`].
+pub fn image_formats(bytes: &[u8]) -> Result<Compatibility, OsError> {
+    // Not `Compatibility` itself, which refuses unknown fields: bun's answer
+    // carries its version too, and a later bun may add more.
+    #[derive(Deserialize)]
+    struct Answer {
+        protocol: u32,
+        state: u32,
+    }
+    let answer: Answer =
+        serde_json::from_slice(bytes).map_err(|e| OsError::FormatsFile(e.to_string()))?;
+    Ok(Compatibility {
+        protocol: answer.protocol,
+        state: answer.state,
+    })
+}
+
+/// Why OS `version`, whose bun speaks `image` formats, can't roll onto a
+/// cluster speaking `running`, if it can't. `None` for either means it
+/// isn't known, which is refused too: before 1.0 any change of formats
+/// needs a fresh cluster, so unknown can't be taken for "the same".
+///
+/// The nodes would take the new image one at a time; the first one back
+/// would refuse its own state and its peers, so the rollout could never
+/// finish. A fresh cluster is the way across.
+pub fn format_refusal(
+    version: &str,
+    running: Option<Compatibility>,
+    image: Option<Compatibility>,
+) -> Option<String> {
+    const FRESH: &str = "install it on a fresh cluster instead: `relish netboot` and \
+                         `relish machines claim`";
+    let policy = crate::compatibility::POLICY_URL;
+    let Some(running) = running else {
+        return Some(format!(
+            "the cluster doesn't report which formats it speaks, so OS {version} can't be \
+             checked against them; {FRESH} (see {policy})"
+        ));
+    };
+    let Some(image) = image else {
+        return Some(format!(
+            "OS {version} doesn't say which cluster formats its bun speaks (its SHA256SUMS \
+             lists no {}; releases built before 0.3.5 don't), so it can't roll onto a \
+             running cluster; {FRESH} (see {policy})",
+            formats_file(version)
+        ));
+    };
+    crate::upgrade::compatibility::format_jump(running, image).map(|jump| {
+        format!(
+            "OS {version}'s bun changes the cluster formats ({jump}), so it needs a fresh \
+             cluster, not `relish os upgrade`; {FRESH} (see {policy})"
+        )
+    })
 }
 
 /// Parse `sha256sum` output: `<64 hex>  <name>` per line, `*` before the
@@ -434,6 +501,81 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *reliaburger-os
         }
         let path = format!("{}  ../etc/passwd\n", "a".repeat(64));
         assert!(parse_sums("s", path.as_bytes()).is_err());
+    }
+
+    const CLUSTER: Compatibility = Compatibility {
+        protocol: 61,
+        state: 76,
+    };
+
+    #[test]
+    fn the_formats_file_is_named_for_its_version() {
+        assert_eq!(
+            formats_file("2026.48.0"),
+            "reliaburger-os_2026.48.0.compatibility.json"
+        );
+    }
+
+    #[test]
+    fn the_formats_file_is_bun_s_compatibility_answer() {
+        let formats = image_formats(br#"{"protocol":62,"state":77,"version":"0.3.5"}"#).unwrap();
+        assert_eq!(
+            formats,
+            Compatibility {
+                protocol: 62,
+                state: 77
+            }
+        );
+        // A later bun may say more; the two numbers are what count.
+        assert!(image_formats(br#"{"protocol":62,"state":77,"commit":"abc"}"#).is_ok());
+        for bad in [
+            &b""[..],
+            b"{}",
+            br#"{"protocol":62}"#,
+            br#"{"protocol":-1,"state":77}"#,
+        ] {
+            assert!(
+                matches!(image_formats(bad), Err(OsError::FormatsFile(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_whose_bun_speaks_the_cluster_s_formats_may_roll() {
+        assert_eq!(
+            format_refusal("2026.48.0", Some(CLUSTER), Some(CLUSTER)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_image_whose_bun_changes_the_formats_is_refused_naming_both_pairs() {
+        let image = Compatibility {
+            protocol: 62,
+            state: 77,
+        };
+        let refusal = format_refusal("2026.48.0", Some(CLUSTER), Some(image)).unwrap();
+        assert!(refusal.contains("2026.48.0"), "{refusal}");
+        assert!(refusal.contains("protocol 61 -> 62"), "{refusal}");
+        assert!(refusal.contains("state 76 -> 77"), "{refusal}");
+        assert!(refusal.contains("relish netboot"), "{refusal}");
+        assert!(refusal.contains("relish machines claim"), "{refusal}");
+    }
+
+    /// Before 1.0 there's no compatibility between formats, so a release
+    /// that doesn't say which it speaks (every one built before 0.3.5) may
+    /// be a jump: unknown is refused, not taken for "the same".
+    #[test]
+    fn an_image_that_doesn_t_say_its_formats_is_refused() {
+        let refusal = format_refusal("2026.45.0", Some(CLUSTER), None).unwrap();
+        assert!(
+            refusal.contains("reliaburger-os_2026.45.0.compatibility.json"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("relish netboot"), "{refusal}");
+        let refusal = format_refusal("2026.45.0", None, Some(CLUSTER)).unwrap();
+        assert!(refusal.contains("doesn't report"), "{refusal}");
     }
 
     #[test]

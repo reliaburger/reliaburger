@@ -18,6 +18,12 @@ Subcommands, each run by .github/workflows/appliance.yml:
       The same channel for a CI lab build, signed with that run's throwaway
       key (DER PKCS#8) instead of the release key, which it never reads. It
       names the run's next version, the one the lab updates to.
+  compatibility --answer ANSWER --version V DIR
+      Write DIR/reliaburger-os_V.compatibility.json from ANSWER, what the
+      image's `bun --compatibility` printed, and list it in
+      DIR/reliaburger-os_V.SHA256SUMS before that is signed. It names the
+      cluster formats (protocol, state) the image's bun speaks, so bun and
+      relish refuse an OS update across a format change (#2566).
   next-version --week YYYY.WW TAG...
       Print the next YYYY.WW.N given the existing os-<version>-<arch> tags.
   unchanged --previous MANIFEST --current MANIFEST [--previous-record F --current-record F]
@@ -89,6 +95,43 @@ def channel_document(version, sums_by_arch):
                                "sums_sha256": sha256_file(sums)}
     document = {"schema": 1, "version": version, "architectures": architectures}
     return json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+
+
+def formats_file(version):
+    """The name src/os/channel.rs looks for in a release's SHA256SUMS."""
+    return f"reliaburger-os_{version}.compatibility.json"
+
+
+def write_compatibility(answer, version, directory):
+    """Write the image bun's formats beside the build and list them in its
+    SHA256SUMS. The signature over SHA256SUMS then vouches for them too."""
+    if not VERSION.fullmatch(version):
+        raise ValueError(f"OS version must be YYYY.WW.N, not {version!r}")
+    try:
+        document = json.loads(answer)
+    except ValueError as error:
+        raise ValueError(f"bun's --compatibility answer isn't JSON: {error}") from None
+    if not isinstance(document, dict):
+        raise ValueError("bun's --compatibility answer isn't a JSON object")
+    for field in ("protocol", "state"):
+        value = document.get(field)
+        # bool is an int in Python; JSON's true isn't a format number.
+        if type(value) is not int or value < 0:
+            raise ValueError(f"bun's --compatibility answer has no {field} number")
+    directory = Path(directory)
+    sums = directory / f"reliaburger-os_{version}.SHA256SUMS"
+    if not sums.is_file():
+        raise FileNotFoundError(f"no {sums}")
+    if Path(str(sums) + ".sig").exists():
+        raise ValueError(f"{sums.name} is signed already; list the formats before signing")
+    name = formats_file(version)
+    if any(line.split()[-1:] == [name] for line in sums.read_text().splitlines()):
+        raise ValueError(f"{sums.name} lists {name} already")
+    path = directory / name
+    path.write_bytes(json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+    with sums.open("a") as stream:
+        stream.write(f"{sha256_file(path)}  {name}\n")
+    return path
 
 
 def release_tag(version, arch):
@@ -182,6 +225,10 @@ def main(argv=None):
     lab.add_argument("--version", required=True)
     lab.add_argument("--out", required=True)
     lab.add_argument("sums", nargs="+", help="ARCH=path/to/reliaburger-os_V.SHA256SUMS")
+    f = sub.add_parser("compatibility")
+    f.add_argument("--answer", required=True, help="what the image's `bun --compatibility` printed")
+    f.add_argument("--version", required=True)
+    f.add_argument("directory", help="the build's output, holding reliaburger-os_V.SHA256SUMS")
     n = sub.add_parser("next-version")
     n.add_argument("--week", required=True)
     n.add_argument("tags", nargs="*")
@@ -207,6 +254,8 @@ def main(argv=None):
             raise FileNotFoundError(f"no key at {key}")
         sums = dict(item.split("=", 1) for item in args.sums)
         print(write_channel(args.version, sums, args.out, key))
+    elif args.command == "compatibility":
+        print(write_compatibility(Path(args.answer).read_text(), args.version, args.directory))
     elif args.command == "next-version":
         print(next_version(args.week, args.tags))
     elif args.command == "unchanged":

@@ -634,7 +634,63 @@ that record doesn't hold. Until the real runs the tag is empty, the page says
 "No results yet" and quotes only the lab's pinned versions, and it carries
 `noindex`. The index doesn't link it until then.
 
+`compare/benchmark.html` is the gym as a benchmark anyone can run
+([#2558](https://github.com/reliaburger/reliaburger/issues/2558)): the
+method, the commands, the contract and the result schema, which are
+published now, and results, which aren't. It follows the same rule: a
+`gym-record` meta tag, empty until the reference run, and
+`scripts/gym/test_compare.py` failing on any number the record doesn't
+hold. Unlike the comparison it's indexed and linked from the index, because
+its method is useful before any result is in; every result cell says
+"pending the reference run".
+
 Serve the directory with the preview command above and open `/compare/` or
 `/compare/methodology`. Check all local links and fragments, desktop and narrow
 layouts, and the command examples with the current CLI's `RELISH_PARSE_ONLY=1`.
 The comparison pages use only `assets/copy.js`; they don't load the tour player.
+
+### Worked examples
+
+`examples/` is the gallery
+([#2559](https://github.com/reliaburger/reliaburger/issues/2559)): one page
+per common shape, each with its whole config, the commands and what they
+print, and `examples/index.html` linking them all. The pages are hand-written
+HTML like the comparisons, with `style.css` and `comparisons.css`, and
+`llms.txt` names the gallery under "Start here". `tests/suite/gallery.rs`
+checks every page, so put each part in a `.terminal` box whose heading says
+what it is:
+
+- `FILE <span>NAME</span>` with `<pre><code class="language-toml">` (or
+  `language-yaml`): a file to save. It must pass `relish lint` with no
+  warnings (a batch manifest, `relish batch submit --dry-run`), and a
+  command on the page must use it.
+- `RUN <span>sh</span>` with `language-sh`: commands. Every `relish` line,
+  including after a `|`, must parse with the real CLI and exist in the
+  release `install.sh` installs.
+- `OUTPUT <span>COMMAND</span>` with `language-text`: what a command from a
+  `RUN` box prints. Only commands that need no cluster (`lint`, `import`,
+  `compile`, anything with `--dry-run`) can have one: the test runs it in a
+  directory holding the page's files and compares, standard error first. A
+  `> FILE` sends standard output to that file, which must match the page's
+  `FILE` box of that name.
+- `ON YOUR CLUSTER <span>COMMAND</span>` with `language-text`: output that
+  needs a cluster, which the test can't run. Keep it to output you've seen or
+  that the code fixes, and say in the prose what varies.
+
+Keep the `language-` class the only attribute on `<code>`: it makes each box
+a fenced block of that language in the Markdown copy, where
+`tests/suite/documented_manifests.rs` checks the TOML again.
+
+To add an example, the release you add it in:
+
+1. Pick a shape people deploy that the gallery lacks, and use real public
+   images where the example can run as written; where it's your app, say so
+   (`ghcr.io/example/…`) and say what the image has to do.
+2. Copy the closest page to `examples/NAME.html`, change its `<title>`,
+   description, `alternate` link and sections, and run each command you
+   show.
+3. Link it from `examples/index.html`, and from the homepage's `#examples`
+   card if it's a shape people look for first.
+4. Add it to `SHAPES` in `tests/suite/gallery.rs` if the gallery must always
+   have it, then run `make agent-docs` to write its Markdown copy and the new
+   `llms.txt`, and `cargo nextest run --test suite gallery::`.

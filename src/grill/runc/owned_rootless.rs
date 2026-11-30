@@ -53,7 +53,7 @@ async fn role_failure(
             .role_log_stem(role)
             .await?
             .ok_or_else(|| io::Error::other("missing role logs"))?;
-        let file = tokio::fs::File::open(stem.with_extension("stderr")).await?;
+        let file = crate::off_runtime_drop::open(stem.with_extension("stderr")).await?;
         let mut bytes = Vec::new();
         file.take(4096).read_to_end(&mut bytes).await?;
         Ok::<_, io::Error>(String::from_utf8_lossy(&bytes).into_owned())

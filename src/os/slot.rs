@@ -3,7 +3,9 @@
 //!
 //! The node fetches the target release's `SHA256SUMS` and its signature
 //! from the release beside the channel (`…/os-<version>-<arch>/`), checks
-//! the signature against the release keys, downloads the UKI and the two
+//! the signature against the release keys, refuses a release whose bun
+//! speaks other cluster formats than this one's (or doesn't say which, as
+//! the release's `.compatibility.json` would, #2566), downloads the UKI and the two
 //! `/usr` images into a root-only staging directory, checking each against
 //! `SHA256SUMS`, and lets `systemd-sysupdate` copy them into the spare slot
 //! and onto the ESP. Then it reboots. systemd-boot gives the new version
@@ -21,8 +23,10 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use super::rollout::{OsDirective, OsUpdateState};
-use super::{OsError, SumsEntry, check_asset, signed_sums};
-use crate::upgrade::signing::PublicKey;
+use super::{
+    OsError, SumsEntry, check_asset, format_refusal, formats_file, image_formats, signed_sums,
+};
+use crate::upgrade::signing::{PublicKey, sha256_hex};
 
 /// Where the appliance's sysupdate definitions live: only an appliance has
 /// them, so they're also how bun knows it's running on one.
@@ -444,6 +448,14 @@ impl OsSlot {
         let entries = signed_sums(&sums_name, &sums, &signature, &self.keys)
             .map_err(|e: OsError| e.to_string())?;
         let files = wanted(&entries, version)?;
+        self.check_formats(
+            &client,
+            &entries,
+            &sums_name,
+            version,
+            &url(&formats_file(version))?,
+        )
+        .await?;
 
         let staging = self.paths.staging.clone();
         let incoming = tokio::task::spawn_blocking(move || empty_incoming(&staging))
@@ -477,11 +489,38 @@ impl OsSlot {
 }
 
 impl OsSlot {
+    /// Refuse a release whose bun speaks other cluster formats than this
+    /// one, or doesn't say which (#2566), before any image is downloaded.
+    /// `relish os upgrade` checks the same first; this holds when that's
+    /// bypassed, and it's the only check against this node's own bun.
+    async fn check_formats(
+        &self,
+        client: &reqwest::Client,
+        entries: &[SumsEntry],
+        sums_name: &str,
+        version: &str,
+        url: &str,
+    ) -> Result<(), String> {
+        let name = formats_file(version);
+        let image = if entries.iter().any(|entry| entry.name == name) {
+            let bytes = fetch(client, url, self.paths.timeouts.idle).await?;
+            check_asset(entries, sums_name, &name, &sha256_hex(&bytes))
+                .map_err(|e| e.to_string())?;
+            Some(image_formats(&bytes).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        match format_refusal(version, Some(crate::compatibility::CURRENT), image) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
     /// Refuse a UKI built for another architecture than this node's.
     async fn check_architecture(&self, uki: &Path) -> Result<(), String> {
         use tokio::io::AsyncReadExt;
         let mut head = Vec::new();
-        tokio::fs::File::open(uki)
+        crate::off_runtime_drop::open(uki)
             .await
             .map_err(|e| format!("{}: {e}", uki.display()))?
             .take(PE_HEAD_BYTES)
@@ -647,7 +686,7 @@ async fn download(
     if !response.status().is_success() {
         return Err(format!("{url}: {}", response.status()));
     }
-    let mut file = tokio::fs::File::create(path)
+    let mut file = crate::off_runtime_drop::create(path)
         .await
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -925,7 +964,9 @@ mod tests {
         bytes
     }
 
-    /// The three files of release `version`, with `uki` as its UKI.
+    /// The files of release `version`, with `uki` as its UKI: the three
+    /// sysupdate takes, then the formats file saying its bun speaks this
+    /// build's formats.
     fn release_files(version: &str, uki: Vec<u8>) -> Vec<(String, Vec<u8>)> {
         vec![
             (format!("reliaburger-os_{version}.efi"), uki),
@@ -936,6 +977,10 @@ mod tests {
             (
                 format!("reliaburger-os_{version}.usr-verity.2c3d.raw.zst"),
                 b"verity".to_vec(),
+            ),
+            (
+                crate::os::formats_file(version),
+                serde_json::to_vec(&crate::compatibility::CURRENT).unwrap(),
             ),
         ]
     }
@@ -1070,7 +1115,7 @@ mod tests {
             std::fs::read_to_string(&log).unwrap(),
             format!("sysupdate {version}\nreboot\n")
         );
-        for (name, bytes) in &files {
+        for (name, bytes) in &files[..3] {
             assert_eq!(
                 &std::fs::read(dir.path().join("staging").join(name)).unwrap(),
                 bytes
@@ -1109,6 +1154,77 @@ mod tests {
         assert!(
             matches!(&state, OsUpdateState::Failed { reason, .. }
                 if reason.contains("aarch64") && reason.contains("x86_64")),
+            "{state:?}"
+        );
+        assert!(!log.exists(), "neither sysupdate nor the reboot ran");
+    }
+
+    /// An OS image whose bun speaks other cluster formats would come back
+    /// refusing its own state and its peers (#2566). The node checks before
+    /// it downloads an image, so nothing is half-applied, and the rollout
+    /// sees the update fail with both pairs named.
+    #[tokio::test]
+    async fn a_release_whose_bun_changes_the_cluster_formats_is_never_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let mut files = release_files(version, pe_header(0x8664));
+        let current = crate::compatibility::CURRENT;
+        files[3].1 = format!(
+            "{{\"protocol\":{},\"state\":{},\"version\":\"9.9.9\"}}",
+            current.protocol + 1,
+            current.state + 1
+        )
+        .into_bytes();
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let log = dir.path().join("commands.log");
+        let slot = OsSlot::new(
+            recording_paths(dir.path()),
+            "x86_64",
+            vec![public],
+            Some("2026.41.0".into()),
+        );
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        let state = settled(&slot, &log).await;
+        let protocol = format!("protocol {} -> {}", current.protocol, current.protocol + 1);
+        let state_jump = format!("state {} -> {}", current.state, current.state + 1);
+        assert!(
+            matches!(&state, OsUpdateState::Failed { reason, .. }
+                if reason.contains(&protocol) && reason.contains(&state_jump)
+                    && reason.contains("relish netboot")),
+            "{state:?}"
+        );
+        assert!(!log.exists(), "neither sysupdate nor the reboot ran");
+        assert!(
+            !dir.path().join("staging").join(&files[0].0).exists(),
+            "no image was staged"
+        );
+    }
+
+    /// Every release built before 0.3.5 lists no formats file. Unknown
+    /// isn't "the same" before 1.0, so the node refuses it.
+    #[tokio::test]
+    async fn a_release_that_doesnt_say_its_cluster_formats_is_never_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let mut files = release_files(version, pe_header(0x8664));
+        files.truncate(3);
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let log = dir.path().join("commands.log");
+        let slot = OsSlot::new(
+            recording_paths(dir.path()),
+            "x86_64",
+            vec![public],
+            Some("2026.41.0".into()),
+        );
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        let state = settled(&slot, &log).await;
+        assert!(
+            matches!(&state, OsUpdateState::Failed { reason, .. }
+                if reason.contains("compatibility.json")),
             "{state:?}"
         );
         assert!(!log.exists(), "neither sysupdate nor the reboot ran");

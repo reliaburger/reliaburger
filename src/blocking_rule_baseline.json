@@ -216,6 +216,12 @@
     "count": 1
   },
   {
+    "path": "src/relish/bench_jobs.rs",
+    "function": "run",
+    "call": ".open() (closed where it's dropped)",
+    "count": 1
+  },
+  {
     "path": "src/relish/ca_cmd.rs",
     "function": "ca_rotate",
     "call": "open_and_verify",
@@ -265,6 +271,12 @@
   },
   {
     "path": "src/relish/commands.rs",
+    "function": "read_join_token",
+    "call": "tokio::fs::File::open (closed where it's dropped)",
+    "count": 1
+  },
+  {
+    "path": "src/relish/commands.rs",
     "function": "secret_pubkey",
     "call": "resolve_secret_pubkey",
     "count": 1
@@ -279,6 +291,12 @@
     "path": "src/relish/commands.rs",
     "function": "submit_task_manifest_with_client",
     "call": "std::fs::read_to_string",
+    "count": 1
+  },
+  {
+    "path": "src/relish/commands.rs",
+    "function": "write_archive_file",
+    "call": ".open() (closed where it's dropped)",
     "count": 1
   },
   {
@@ -432,6 +450,12 @@
     "count": 1
   },
   {
+    "path": "src/relish/image.rs",
+    "function": "stream_to",
+    "call": "tokio::fs::File::create (closed where it's dropped)",
+    "count": 1
+  },
+  {
     "path": "src/relish/manifest.rs",
     "function": "load",
     "call": "read_file",
@@ -462,9 +486,33 @@
     "count": 1
   },
   {
+    "path": "src/relish/netboot/http.rs",
+    "function": "artefact",
+    "call": "tokio::fs::File::open (closed where it's dropped)",
+    "count": 1
+  },
+  {
+    "path": "src/relish/netboot/netlog.rs",
+    "function": "append",
+    "call": ".open() (closed where it's dropped)",
+    "count": 1
+  },
+  {
+    "path": "src/relish/quickstart/runner.rs",
+    "function": "enrol",
+    "call": "tokio::fs::File::open (closed where it's dropped)",
+    "count": 1
+  },
+  {
     "path": "src/relish/quickstart/runner.rs",
     "function": "run",
     "call": "crate::relish::install::invocation",
+    "count": 1
+  },
+  {
+    "path": "src/relish/quickstart/server_runner.rs",
+    "function": "enrol",
+    "call": "tokio::fs::File::open (closed where it's dropped)",
     "count": 1
   },
   {
@@ -501,6 +549,12 @@
     "path": "src/relish/source.rs",
     "function": "run",
     "call": "documents",
+    "count": 1
+  },
+  {
+    "path": "src/relish/upgrade.rs",
+    "function": "push_blob",
+    "call": "tokio::fs::File::open (closed where it's dropped)",
     "count": 1
   },
   {

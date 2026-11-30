@@ -1105,6 +1105,36 @@ on different versions.
 A bun upgrade and an OS rollout never run at once: both restart nodes, so
 each refuses to start while the other is under way.
 
+### An OS update can't change the cluster's formats
+
+Each OS image carries its own bun, and that bun speaks one pair of cluster
+formats (protocol and state). Before 1.0, a node refuses peers and state
+of any other pair, so a rollout to an image whose bun speaks other formats
+would strand the first node it updated. `relish os upgrade` checks first.
+Each release's signed `SHA256SUMS` lists a small file,
+`reliaburger-os_<version>.compatibility.json`, holding what its bun answers
+to `bun --compatibility`. relish reads it for every architecture your
+nodes run and compares it with the formats the cluster reports:
+
+```
+error: format failed: OS 2026.48.0's bun changes the cluster formats (protocol 61 -> 62,
+state 76 -> 77), so it needs a fresh cluster, not `relish os upgrade`; install
+it on a fresh cluster instead: `relish netboot` and `relish machines claim`
+(see https://github.com/reliaburger/reliaburger/blob/main/docs/releasing.md#compatibility-before-100)
+```
+
+A release that lists no such file, which is every release built before
+0.3.5, is refused the same way. Unknown can't count as "the same" when
+any difference needs a fresh cluster, and no flag overrides it. Each node
+checks again before it downloads an image, against its own bun, so a
+rollout started some other way stops at its first node: that node reports
+the refusal, and the rollout pauses on it with nothing staged.
+
+To move to such an image, start a fresh cluster on it. Back up what you
+need, then reinstall the machines with `relish netboot` and
+`relish machines claim`, as in "Serve them", "Install" and "Claim them"
+above.
+
 ### What happens to `/etc`
 
 An update replaces `/usr`, but `/etc` lives on the node's data partition. So
@@ -1147,9 +1177,10 @@ relish os status
 ```
 
 `relish os list` then shows the next version as the newest release, and
-`relish os upgrade` rolls it out. The nodes fetch the release from beside
-that channel and check it against the key their own image carries, which for
-a CI build is the same run's key.
+`relish os upgrade` rolls it out. relish checks the release's `SHA256SUMS`
+against the same key, for its bun's cluster formats. The nodes fetch the
+release from beside that channel and check it against the key their own
+image carries, which for a CI build is the same run's key.
 
 `--key` replaces the release keys rather than adding to them, and only for
 that one command: relish says so on stderr each time, and names the key file
@@ -1157,11 +1188,11 @@ in the line that reports the check. It's never stored, and nothing on the
 nodes changes. Without it, relish checks a channel against the release keys
 it carries and nothing else, and refuses a lab channel with a pointer to
 `--key`. `relish image download` takes the same option. `relish os upgrade`
-refuses `--key` with a version you name, because it doesn't read the channel
-then:
+takes it with a version you name too: it reads no channel then, but it
+still checks that release's signed `SHA256SUMS`:
 
 ```sh
-relish os upgrade 2026.41.8 --channel "$channel"
+relish os upgrade 2026.41.8 --channel "$channel" --key next/lab-signing-key.pub.pem
 ```
 
 To check the channel by hand, it's signed like a published one:
@@ -1185,8 +1216,8 @@ ssh root@<node> /usr/lib/reliaburger/os-stage \
 ssh root@<node> systemctl reboot
 ```
 
-`relish os upgrade 2026.41.9 --channel "$channel"` works too (a named
-version, so no `--key`), but the leader picks the node, and the rollout
+`relish os upgrade 2026.41.9 --channel "$channel" --key
+next/lab-signing-key.pub.pem` works too, but the leader picks the node, and the rollout
 pauses once it falls back. Either way, it's a test: don't roll it
 across a cluster you care about.
 
@@ -1208,6 +1239,10 @@ across a cluster you care about.
 - **No emulation for builds.** A multi-platform build's `RUN` steps for
   the other architecture can't run on an appliance. Cross-compile, or build
   for your nodes' architecture only ("Where builds run", above).
+- **An OS update can't cross a change of cluster formats.** An image whose
+  bun speaks other formats than the cluster, or a release from before 0.3.5
+  that doesn't say, needs a fresh cluster ("An OS update can't change the
+  cluster's formats", above).
 - **Two machines can't roll a bun upgrade or an OS update.** Both are in
   the council, and taking one down would leave the other without a majority,
   so `relish upgrade start` and `relish os upgrade` refuse. Use three or more.

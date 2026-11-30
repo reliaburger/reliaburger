@@ -1632,6 +1632,16 @@ The scenarios count work rather than timing turns against the host's disk (#508,
 
 **Recovery:** Automatic for transient failures, within the attempt budget. A refusal needs the spec fixed and the job resubmitted.
 
+### 7.14 A Worker Blocked in File I/O Leaves Timers Undriven
+
+**What happens:** Some task makes a synchronous file call on a tokio worker, and the disk is slow to answer: typically the last `close()` of a file that was unlinked while open, which frees the inode and waits for the ext4 journal (`ext4_orphan_del`). Tokio drives its timers only from a parked worker that holds the driver. If the blocked worker was that one and the others sleep on their condition variables, no timer in Bun fires until the call returns. In 0.3.4's jobs final this held a `consumer_sync/activate` turn for 1,073 ms against its 500 ms deadline: the deadline's timer fired 570 ms late, as the journal commit cleared (#2565, after #1857 and #1871).
+
+**Detection:** The slow-turn line, and the loop watchdog's thread snapshot (`src/bun/loop_watchdog.rs`, #1707): no thread in `epoll_pwait`, and a `tokio-runtime-w` thread in `D` in a file syscall. For a thread in `D` whose syscall takes a descriptor (`read`, `close`, `fsync` and the rest of `FD_SYSCALLS`), the snapshot reads `/proc/self/task/<tid>/fd/<fd>` and prints the file, ` (deleted)` mark included. A thread blocked inside `close()` has already given its descriptor up and prints `not open: a close has already released it`; its kernel stack says why it waits.
+
+**Impact:** Every deadline-bounded await in the process overruns by however long the call blocks, so #1707's hand-off at the turn deadline can't hold its bound.
+
+**Prevention:** No file call blocks a worker. `src/blocking_rule.rs` flags, in async code: every `std::fs` call and blocking helper (#1857, #1860); a synchronous read on a held handle (`.read(buf)`, `.read_to_end`, `.read_exact`, `.read_line`, `std::io::copy`) in a file that imports `std::io::Read`, `BufRead` or `FileExt`; and opening a `tokio::fs::File`, whose close runs wherever it's dropped. Async code opens through `crate::off_runtime_drop` (`open`, `create`, `open_with`, `from_std`), whose `DropOffRuntime<T>` drops its value on the blocking pool when dropped inside a runtime. Values that hold a file and come back from the blocking pool are wrapped by hand, since the rule has no types: the task-array result indexes that compaction and cleanup replace or forget, a ledger writer's returned ledger, and the snapshot export's spool file. A deliberate exception carries `// BLOCKING-OK: <why>`; the upgrade candidate's handle is one, because it must be closed before the candidate is executed. `a_close_stalled_on_another_task_does_not_hold_a_consumer_turn_past_its_deadline` (loop harness) drops a handle whose close takes 1.5 s from a timer-woken sibling task during a stalled consumer write, and every turn still ends at its deadline.
+
 ---
 
 ## 8. Security Considerations

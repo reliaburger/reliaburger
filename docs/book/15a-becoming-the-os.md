@@ -966,7 +966,47 @@ pub struct ChannelTrust {
 
 `ChannelTrust::from_key_file(None)` gives the release keys, and `from_key_file(Some(path))` reads and parses one Ed25519 PEM key. The fields are private, so nothing outside the module can push a key in some other way. `verify` wraps `OsChannel::verified` and makes its errors say which key failed. Without `--key`, a failed check adds a pointer to `--key`, since a lab channel is by far the likeliest reason. With it, the error names the file. Rust's `match` on a tuple, `(&error, &self.operator_key)`, picks the message for each pair of cases, and the compiler makes sure no pair is left out.
 
-`relish os upgrade` takes `--key` only when it reads the channel, which is when you don't name a version. clap's `conflicts_with = "version"` turns the other case into an argument error, so a key that would silently do nothing is refused instead. The tests in `src/relish/image.rs` check the lab channel from `os_release.py` against each kind of trust: refused by the release keys with a pointer to `--key`, accepted with its run's key, refused with any other key, and the release keys gone once `--key` is given. CI's OS update test now runs `relish os list --key` and expects the next version to be the newest, then `relish os upgrade --key` without naming it. A test in `src/os/channel.rs` still pins down the channel itself: it passes every rule a published channel does with its run's key, and fails the signature check against the release keys.
+At first `relish os upgrade` took `--key` only when it read the channel, which is when you don't name a version. clap's `conflicts_with = "version"` turned the other case into an argument error, so a key that would silently do nothing was refused instead. Since the format check below, relish reads a named version's signed `SHA256SUMS` too, so the key does something either way, and the conflict is gone. The tests in `src/relish/image.rs` check the lab channel from `os_release.py` against each kind of trust: refused by the release keys with a pointer to `--key`, accepted with its run's key, refused with any other key, and the release keys gone once `--key` is given. CI's OS update test now runs `relish os list --key` and expects the next version to be the newest, then `relish os upgrade --key` without naming it. A test in `src/os/channel.rs` still pins down the channel itself: it passes every rule a published channel does with its run's key, and fails the signature check against the release keys.
+
+### An image is a bun upgrade too
+
+Every OS image carries a bun. So rolling an image across a cluster is also a bun upgrade, and Chapter 14's rule applies to it: before 1.0, a release that changes the cluster formats (the protocol and state generations in `src/compatibility.rs`) needs a fresh cluster. A node refuses peers and state of another generation, so the first node to come back on the new image would refuse its own data directory and its neighbours, and the rollout could never finish. `relish upgrade` has refused such a jump since 0.2, through `format_change`. Nothing on the OS path looked (#2566). A 0.3.3 cluster (protocol 61, state 76) told to take an image built with 0.3.4's bun (62, 77) would have bricked its first node.
+
+The fix is a refusal, and the hard part is knowing what to compare. The cluster's pair is easy: `/v1/version` reports it. The image's pair is inside a compressed, verity-protected `/usr` partition, and we don't want relish downloading 500 MB to find two numbers. So the build writes them down. Right after it fetches bun, `appliance.yml` runs `bun --compatibility` on the runner (the image job runs on the image's own architecture, so the binary runs), and `os_release.py compatibility` writes the answer beside the image as `reliaburger-os_<version>.compatibility.json` and adds a line for it to the release's `SHA256SUMS`, before the sums are signed:
+
+```json
+{"protocol":62,"state":77,"version":"0.3.5"}
+```
+
+Why a file in `SHA256SUMS` rather than a field in the signed `os-channel.json`? Three reasons. The nodes never read the channel; they read `SHA256SUMS`, so that's the one place both sides look. A named version, such as a downgrade or the lab's broken build, isn't in the channel at all. And `OsChannel` denies unknown fields, so a new field would make every 0.3.4 relish refuse the new channel. An extra line in `SHA256SUMS` costs nothing: a node takes only the three files it needs (`slot::wanted`) and ignores the rest. The signature over `SHA256SUMS` vouches for the new file like any other, so it needs no signature of its own.
+
+Both sides then make the same decision, in `crate::os::format_refusal`:
+
+```rust
+pub fn format_refusal(
+    version: &str,
+    running: Option<Compatibility>,
+    image: Option<Compatibility>,
+) -> Option<String> {
+    // ... `None` for either side is refused, saying which ...
+    crate::upgrade::compatibility::format_jump(running, image).map(|jump| {
+        format!(
+            "OS {version}'s bun changes the cluster formats ({jump}), so it needs a fresh \
+             cluster, not `relish os upgrade`; {FRESH} (see {policy})"
+        )
+    })
+}
+```
+
+`format_jump` is the comparison `relish upgrade`'s `format_change` used to make inline, moved into `crate::upgrade` so both paths share it. It returns `Some("protocol 61 -> 62, state 76 -> 77")` or `None`, which is why the message can name both pairs without any more code. `Option::map` turns a `Some(jump)` into `Some(message)` and leaves a `None` alone: "if there's a jump, describe it". Python would write `message if jump else None`; Rust does it without the `if`, and the type says the answer may be missing.
+
+What about a release that doesn't say, which is every OS release built before this change? We had three choices: let it through, refuse it, or refuse it unless the operator passes `--force`. Letting it through is what bricked the node in the first place. `--force` sounds kind, but it can't work. The nodes run the same check, and the only way to tell them to skip it would be a new field in the stage directive or in `DesiredState::os_rollout`, which is a wire and state change in a release we promised wouldn't make one. A flag that relish honours and every node ignores is worse than no flag. So unknown is refused, with no override, and the message says why and what to do: install the new image on a fresh cluster with `relish netboot` and `relish machines claim`.
+
+relish checks every architecture the cluster runs. It asks each node its platform with `node_platforms`, the same function `relish upgrade` uses to pick an artefact per node, then fetches each architecture's `SHA256SUMS` and signature, checks them against the release keys (or `--key`), fetches the formats file and checks its hash against the sums. Only then does it ask the leader to start. The node does the same in `OsSlot::stage`, against its own `CURRENT`, right after it verifies the sums and before it downloads a single image. So a rollout started some other way, by an older relish or a hand-written `curl`, still stops at its first node: the node reports `Failed` with the reason, the leader pauses the rollout on it, and no slot has been written.
+
+The tests follow the two paths. In `src/relish/os.rs`, a fake bun API (an axum router answering `/v1/version`, `/v1/upgrade/cluster` and `/v1/os/rollout/start`) and a fake GitHub release count how many rollouts relish starts: none for a jump, none for a release that doesn't say, none for sums another key signed, one when the pairs match. In `src/os/slot.rs`, the existing staging tests serve a formats file with `CURRENT` in it and still end in a reboot, while one with `CURRENT` plus one ends `Failed` naming both pairs, with nothing staged and neither sysupdate nor the reboot run. A rollout test feeds that refusal back through `step` and checks the node is marked failed and nobody else is told to update. `scripts/release/test_os_release.py` covers the writer: it refuses an answer without two non-negative integers (Python's `True` is an `int`, so it checks `type(value) is int`), refuses to touch sums that are already signed, and lists the file once.
+
+The lab had to change in one place. The fallback test names the broken version, so relish used to read no channel and needed no key. Now it reads that version's signed `SHA256SUMS`, which the lab signs with its run's key, so the test passes `--key` there too.
 
 ### Keeping /etc in step
 

@@ -15,5 +15,6 @@ pub mod rollout;
 pub mod slot;
 
 pub use channel::{
-    ChannelArch, OsChannel, OsError, OsVersion, SumsEntry, check_asset, signed_sums,
+    ChannelArch, OsChannel, OsError, OsVersion, SumsEntry, check_asset, format_refusal,
+    formats_file, image_formats, signed_sums,
 };
