@@ -75,7 +75,7 @@ Onion consists of one eBPF object (`onion_connect.bpf.o`) with four programs, th
 - Hook type: `BPF_CGROUP_INET4_CONNECT` (and `BPF_CGROUP_INET6_CONNECT` for `onion_connect6`)
 - Attachment point: root cgroup v2 (`/sys/fs/cgroup`)
 - Trigger: Any `connect()` syscall
-- Behaviour: Checks whether the destination IP falls within the virtual IP range (127.128.0.0/16). If yes, looks up `(vip, port)` in `backend_map`, selects a healthy backend via round-robin, checks namespace isolation and `firewall_map`, then rewrites the destination address and port to the selected backend's real `host_ip:host_port`. If the VIP is not found or no healthy backends exist, there is nothing to route to yet, and the hook refuses the connection: it rewrites the destination to `127.0.0.1` port 0, where nothing can listen, so `connect()` fails with `ECONNREFUSED`. A policy refusal (a lapsed view lease that rules out every healthy backend, a Smoker partition or drop, namespace isolation) denies it by returning 0, which the kernel surfaces to `connect()` as `EPERM`. Isolation is checked before the backend count, so another namespace's caller is denied whether or not the service has backends (#2570). A destination outside the VIP range is never rewritten, but when `destination_map` says a workload owns it (a backend's container address, a published host port, any port of a container address), the same namespace check applies before the caller's egress allowlist does.
+- Behaviour: Checks whether the destination IP falls within the virtual IP range (127.128.0.0/16). If yes, looks up `(vip, port)` in `backend_map`, selects a healthy backend via round-robin, checks namespace isolation and `firewall_map`, then rewrites the destination address and port to the selected backend's real `host_ip:host_port`. If the service has no healthy backend, there is nothing to route to yet, and the hook refuses a TCP connection: it rewrites the destination to `127.0.0.1` port 0, where nothing can listen, so `connect()` fails with `ECONNREFUSED`. A UDP `connect()` is denied instead (`EPERM`), since one to port 0 would succeed and lose every datagram silently. A VIP and port no service holds has no owner to check isolation against, so a caller bound to a namespace is denied and only a caller outside every namespace is refused; otherwise another namespace's caller could tell the declared port from the others. A policy refusal (a lapsed view lease that rules out every healthy backend, a Smoker partition or drop, namespace isolation) denies it by returning 0, which the kernel surfaces to `connect()` as `EPERM`. Isolation is checked before the backend count, so another namespace's caller is denied whether or not the service has backends (#2570). A destination outside the VIP range is never rewritten, but when `destination_map` says a workload owns it (a backend's container address, a published host port, any port of a container address), the same namespace check applies before the caller's egress allowlist does.
 
 ### BPF Maps
 
@@ -564,8 +564,11 @@ When the application calls `connect(127.128.0.3, 6379)`, the eBPF program interc
 
 ```c
 // Nothing to route to: send the connect to 127.0.0.1 port 0, where nothing
-// can listen, so it fails with ECONNREFUSED (§5.5).
+// can listen, so it fails with ECONNREFUSED (§5.5). Only a TCP socket: a UDP
+// connect there would succeed and its datagrams vanish, so UDP is denied.
 static int refuse(struct bpf_sock_addr *ctx) {
+    if (ctx->type != SOCK_STREAM)
+        return 0;                   // -EPERM at connect()
     ctx->user_ip4 = bpf_htonl(0x7F000001);
     ctx->user_port = 0;
     return 1;
@@ -593,8 +596,10 @@ int onion_connect(struct bpf_sock_addr *ctx) {
     };
 
     struct backend_value *val = bpf_map_lookup_elem(&backend_map, &key);
-    if (!val)
-        return refuse(ctx);  // ECONNREFUSED: no service holds this VIP
+    if (!val)  // no service holds this VIP and port, so no owner to check
+        return source_namespace(bpf_get_current_cgroup_id())
+                   ? 0            // -EPERM for any namespaced caller
+                   : refuse(ctx); // ECONNREFUSED outside every namespace
 
     // --- Firewall check (before the backend count, so another namespace
     // can't tell an empty service from a full one) ---
@@ -1097,7 +1102,8 @@ The eBPF programs are tested using the BPF test infrastructure (`BPF_PROG_TEST_R
 
 - `connect()` to a VIP with healthy backends rewrites to a valid backend.
 - `connect()` to a VIP with no backends, or only unhealthy ones, returns `-ECONNREFUSED`, over IPv4 and v4-mapped IPv6.
-- `connect()` to a VIP not in `backend_map` returns `-ECONNREFUSED`.
+- `connect()` to a VIP not in `backend_map` returns `-ECONNREFUSED` outside every namespace, and `-EPERM` from a namespaced caller, on any port of another namespace's VIP included.
+- A UDP `connect()` to a VIP with nothing to route to returns `-EPERM`.
 - `connect()` from another namespace to a service with no backends returns `-EPERM`.
 - `connect()` to a non-VIP address passes through untouched.
 - Round-robin distributes across healthy backends evenly.

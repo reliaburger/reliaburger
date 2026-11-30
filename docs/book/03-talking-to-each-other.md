@@ -932,7 +932,26 @@ enum route_verdict {
 
 A deny still returns 0. A refusal can't, since 0 always means `EPERM`. Linux 5.18 added `bpf_set_retval()`, which lets a cgroup hook choose the errno, but Onion supports kernels back to 5.8, and an object that calls a helper the kernel doesn't have fails the verifier and doesn't load at all. Instead the hook says yes and rewrites the destination to `127.0.0.1` port 0. Nothing can listen on port 0 (binding it hands you an ephemeral port instead), so the kernel answers the SYN with a reset and `connect()` fails with `ECONNREFUSED`, synchronously for a blocking socket, and through `SO_ERROR` for a non-blocking one. The v4-mapped path in connect6 does the same with `::ffff:127.0.0.1`.
 
-The order of the checks matters more than it did. Isolation now runs before the backend count, so a caller from another namespace gets `EPERM` whether the service has backends or not. Otherwise the difference between "refused" and "denied" would tell it whether a service it can't reach has any replicas. And a lapsed view lease (§ "When a node goes quiet") stays a denial: when healthy backends exist but the lease rules them all out, that's this node refusing to route, not an empty service. `an_empty_service_in_another_namespace_is_still_denied` and `a_vip_whose_backends_are_all_unhealthy_refuses_the_connection` in `tests/ebpf.rs` hold both lines.
+The order of the checks matters more than it did. Isolation now runs before the backend count, so a caller from another namespace gets `EPERM` whether the service has backends or not. Otherwise the difference between "refused" and "denied" would tell it whether a service it can't reach has any replicas.
+
+Our first version still leaked one thing, and a cold review caught it. The map is keyed by VIP *and* port, and when the lookup found nothing, `route_vip` refused at once, before isolation could run. So a caller in namespace A connecting to B's VIP got `EPERM` on the port B's service declares and `ECONNREFUSED` on every other port, and could find the declared port by trying them. (That the service exists was never secret: Onion DNS answers `<app>.<namespace>` across namespaces.) The fix can't run the isolation check there, because with no entry there's no owner to check against. So it asks the only question it can answer, whether the caller belongs to a namespace at all:
+
+```c
+if (!val)
+    return source_namespace(bpf_get_current_cgroup_id()) ? ROUTE_DENY : ROUTE_REFUSE;
+```
+
+A caller bound to a namespace is denied a VIP and port no service holds, as isolation would deny it another namespace's service. Only a caller outside every namespace, which isolation never limits (a host process, or the test runner), is refused. The cost is that a workload dialling the wrong port of its *own* service gets `EPERM` again, as everyone did before 0.3.5. The precise answer would need a second map from VIP alone to its owner, which is more state to keep in step for a case where the client is wrong anyway. `another_namespaces_vip_is_denied_on_every_port` tries both ports from both namespaces.
+
+The refusal had a second blind spot: `cgroup/connect4` runs for UDP `connect()` too. For TCP, port 0 on loopback means a reset and `ECONNREFUSED`. A UDP socket has no handshake, so the connect *succeeds*, every `send` succeeds, and the kernel's "port unreachable" only shows up as an error on a later `recv`, which a fire-and-forget client (statsd to a service VIP, say) never calls. Its datagrams would vanish without a word. So the refusal is for stream sockets only; anything else is still denied with `EPERM`, which fails at `connect()` where the client can see it:
+
+```c
+case ROUTE_REFUSE:
+    if (ctx->type != SOCK_STREAM)
+        return 0;  /* UDP: EPERM at connect(), not datagrams sent nowhere */
+```
+
+`ctx->type` is the socket's type, one of the fields a `bpf_sock_addr` program may read. `a_udp_connect_to_a_vip_with_no_backend_fails_at_connect` connects a UDP socket over IPv4 and over a v4-mapped IPv6 address, and checks TCP to the same VIP is still refused. And a lapsed view lease (§ "When a node goes quiet") stays a denial: when healthy backends exist but the lease rules them all out, that's this node refusing to route, not an empty service. `an_empty_service_in_another_namespace_is_still_denied` and `a_vip_whose_backends_are_all_unhealthy_refuses_the_connection` in `tests/ebpf.rs` hold both lines.
 
 ### connect4 has a sibling
 

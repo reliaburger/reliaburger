@@ -1687,6 +1687,136 @@ async fn an_empty_service_in_another_namespace_is_still_denied() {
     );
 }
 
+/// A caller from another namespace learns nothing from the port it tries.
+/// `route_vip` used to refuse a VIP and port no service holds before it
+/// looked at isolation, so another namespace's caller got `EPERM` on the
+/// port the service declares and `ECONNREFUSED` on every other one, and
+/// could find the declared port by trying. With no service at that port
+/// there's no owner to check against, so a caller bound to any namespace
+/// is denied; only a caller outside every namespace, which isolation never
+/// limits, is refused (see `ebpf_connect_to_vip_no_backends_refused`).
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn another_namespaces_vip_is_denied_on_every_port() {
+    use reliaburger::sesame::firewall;
+
+    let mut ebpf = load_ebpf();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let mut map = ServiceMap::new();
+    map.register_app("ported-dest", "backend-ns", 7781, None)
+        .unwrap();
+    let service = ServiceId::new("backend-ns", "ported-dest");
+    map.add_backend(
+        &service,
+        BackendInstance {
+            instance_id: "ported-dest-0".to_string(),
+            node_ip: Ipv4Addr::LOCALHOST,
+            host_port: backend_port,
+            healthy: true,
+            local: true,
+        },
+    )
+    .unwrap();
+    let entry = map.resolve(&service).unwrap().clone();
+    BpfServiceMap::new()
+        .update_backends_bpf(&mut ebpf, entry.vip, entry.port, &entry)
+        .expect("write backend entry");
+    let declared = SocketAddr::new(entry.vip.0.into(), entry.port);
+    let undeclared = SocketAddr::new(entry.vip.0.into(), entry.port + 1);
+
+    let outsider = ProbeCgroup::new("ported-outsider");
+    firewall::write_cgroup_namespace_entry(
+        &mut ebpf.bpf,
+        outsider.id,
+        entry.namespace_id.wrapping_add(1),
+    )
+    .unwrap();
+    let insider = ProbeCgroup::new("ported-insider");
+    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, insider.id, entry.namespace_id).unwrap();
+    let outside_declared = outsider.connect(declared);
+    let outside_undeclared = outsider.connect(undeclared);
+    let inside_declared = insider.connect(declared);
+    let inside_undeclared = insider.connect(undeclared);
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, outsider.id).ok();
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, insider.id).ok();
+    ebpf.detach().unwrap();
+
+    assert!(
+        denied(&outside_declared),
+        "the declared port: {outside_declared:?}"
+    );
+    assert!(
+        denied(&outside_undeclared),
+        "another port is denied the same way, not refused: {outside_undeclared:?}"
+    );
+    assert!(
+        inside_declared.is_ok(),
+        "its own namespace reaches it: {inside_declared:?}"
+    );
+    assert!(
+        denied(&inside_undeclared),
+        "a port no service holds has no owner to vouch for it: {inside_undeclared:?}"
+    );
+}
+
+/// A UDP `connect()` runs the connect hooks too, and the refusal's
+/// loopback port 0 would accept it: the socket connects, every `send`
+/// succeeds, and the datagrams go nowhere, because only a later `recv`
+/// sees the port-unreachable. A fire-and-forget client, statsd to a
+/// service VIP, would lose them without an error. So a UDP connect to a
+/// VIP with nothing to route to is still denied with `EPERM`, which fails
+/// at `connect()`.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_udp_connect_to_a_vip_with_no_backend_fails_at_connect() {
+    let mut ebpf = load_ebpf();
+    let service = ServiceId::new("default", "empty-udp");
+    let mut services = ServiceMap::new();
+    services
+        .register_app("empty-udp", "default", 7790, None)
+        .unwrap();
+    BpfServiceMap::new()
+        .sync_from_service_map(&services, &mut ebpf)
+        .unwrap();
+    let address = SocketAddr::new(VirtualIP::from_service_id(&service).0.into(), 7790);
+    let unknown = SocketAddr::new(
+        VirtualIP::from_service_id(&ServiceId::new("default", "no-such-udp"))
+            .0
+            .into(),
+        7790,
+    );
+    let plain = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .connect(address);
+    let unused = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .connect(unknown);
+    let mapped = std::net::UdpSocket::bind("[::]:0")
+        .unwrap()
+        .connect(v4_mapped(address));
+    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(2));
+    ebpf.detach().unwrap();
+
+    for (what, result) in [
+        ("IPv4", plain),
+        ("an unused VIP", unused),
+        ("v4-mapped", mapped),
+    ] {
+        let err = result.expect_err("a UDP connect with no backend fails");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{what}: denied at connect(), not connected to nothing: {err}"
+        );
+    }
+    assert_eq!(
+        tcp.expect_err("no backend").kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "TCP is still refused"
+    );
+}
+
 /// An explicit grant must identify the destination service, not its bare name.
 #[tokio::test]
 #[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
