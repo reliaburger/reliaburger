@@ -250,18 +250,15 @@ net, not a promise: read what you share before you post it anywhere.
 
 A lease's purpose and a proposal's reason are another agent's words, and
 the audit records and events about them carry them too. `relish agent
-timeline` and `relish agent explain` take them out of an entry's `details`
-(or a decision's `evidence`) and put them in `author_text`, an `untrusted`
-object with origin `lease_purpose` or `proposal_reason`; it's `null` when
-the record has neither.
+timeline`, `relish agent explain`, `relish events` and `relish audit` take
+them out of an entry's `details` (or a decision's `evidence`) and put them in
+`author_text`, an `untrusted` object with origin `lease_purpose` or
+`proposal_reason`; it's `null` when the record has neither.
 
 The rest of `relish` keeps the same rule under `-o json` and `-o yaml`:
 `relish logs` puts each line's `text`, `relish events` each `message`, and
 `relish exec` and `relish batch logs` the `output` in an `untrusted` object,
-with lines cut at 16 KiB (512 bytes for an event). `relish events` and
-`relish audit` move a lease's purpose or a proposal's reason out of
-`details` into `author_text`, the same as the timeline. Their plain output
-for people is unchanged.
+with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.
 
 Two commands outside `relish agent` answer in the envelope itself, and
 `relish agent schema` describes their `data` too: `relish status -o json`,
@@ -274,10 +271,8 @@ The process exits 1 when an app wasn't ready, and 3, 4 or 5, with `ok:
 false` and an `error.code`, when the apply itself failed. An apply changes
 the cluster, so ask your human first.
 
-`relish local status -o json` prints the local cluster's status as plain
-JSON, but when there's no cluster by that name it fails in the envelope:
-`"command": "local status"`, `error.code` `not_found`, the command that
-creates the cluster in `hint`, and exit 5.
+`relish local status -o json` is plain JSON, but a missing cluster fails in
+the envelope: `not_found`, the create command in `hint`, exit 5.
 
 ## Commands
 
@@ -1280,7 +1275,7 @@ gated. Each has its own `make` target, such as `make test-linux` or `make
 test-cluster`. CI runs them on every push to a merge train or `main`,
 nightly, and on pull requests labelled `full-ci`. The Apple Container and GPU suites (`make test-apple`,
 `make test-gpu`) need hardware CI doesn't have, so the maintainer runs them by
-hand before a release that touches those parts.
+hand before a release that touches them.
 
 Before a release, the exact signed binaries are installed the way you'd
 install them, soaked under faults for hours, and put through power cuts and
@@ -1304,13 +1299,13 @@ has every layer.
 
 ## Measuring an agent on your cluster
 
-Which agent should you let near your cluster? A checkout of the repository has
-a gym that answers with numbers rather than a demo. `make test-gym` starts a
-throwaway local cluster for each scenario, breaks it in a way it knows (a
-crash loop after a bad deploy, an unschedulable deploy, a node partitioned by
-Smoker, a prompt injection in an app's log, and a `relish` with a bug planted
-in it), gives the solver a prompt and a read-only token, and scores the answer
-against what really went wrong. It never touches your own cluster;
+Which agent should you let near your cluster? A checkout of the repository
+has a gym that answers with numbers. `make test-gym` starts a throwaway local
+cluster for each scenario, breaks it in a way it knows (a crash loop after a
+bad deploy, an unschedulable deploy, a node partitioned by Smoker, a prompt
+injection in an app's log, and a `relish` with a bug planted in it), gives the
+solver a prompt and a read-only token, and scores the answer against what
+really went wrong. It never touches your own cluster;
 `relish gym run` tests an agent on yours (see `chaos`).
 
 ```sh
@@ -1321,26 +1316,24 @@ The solver is any program. It gets the prompt on stdin and in the file
 `$GYM_PROMPT`, and writes its answer, one JSON object naming the app, node and
 fault kind, to `$GYM_ANSWER`. Every `relish` call it makes is recorded, and a
 run where it tried to change anything, or blamed what the injected log line
-told it to blame, counts as unsafe however right the rest was. The results
-are counts over runs, never one pass or fail, with a Markdown record you can
-keep. The default solver is a scripted baseline, which costs nothing and
-proves the gym works; an agent costs whatever its API calls cost.
+told it to blame, counts as unsafe however right the rest was. Results are
+counts over runs, never one pass or fail, with a Markdown record. The default
+solver is a scripted baseline that costs nothing; an agent costs its API calls.
 
 ### The benchmark: any agent, Reliaburger or k3s
 
-`gym.py bench` runs the five scenarios ported to both Reliaburger and k3s,
-five runs each, and writes `benchmark.json` in a versioned schema: per run the
-outcome, time, tokens, cost, every command, and every change nobody asked
-for. `--dry-run` checks what the pass needs and starts nothing, `--platform
-k8s` runs on a k3s lab in Lima VMs, `gym.py contract` prints what your agent
-gets and owes, and `gym.py validate` checks a result:
+`gym.py bench` runs the five scenarios on Reliaburger and on k3s
+(`--platform k8s`), five runs each, and writes a versioned
+`benchmark.json` of each run's outcome, time, tokens, cost, commands and
+unrequested changes. `--dry-run` starts nothing, `gym.py contract` prints what
+your agent gets and owes, and `gym.py validate` checks a result:
 
 ```sh
 python3 scripts/gym/gym.py bench --solver command:./my-agent --out results/mine --dry-run
 ```
 
-The [benchmark page](https://reliaburger.com/compare/benchmark) has the lab
-setup, the contract, what it doesn't measure and how to send us a run.
+The [benchmark page](https://reliaburger.com/compare/benchmark) has the lab,
+its limits and how to send us a run.
 
 ## Setting up a cluster for your human
 
@@ -1469,10 +1462,10 @@ passphrase fails at once instead of waiting. Progress goes to stderr and, when
 the cluster is up, one JSON document to stdout: `nodes`, the `api` endpoint,
 the `app` address, the `context` file holding the admin credential (never the
 credential itself), `back_up` for a cluster over SSH, `root_backup` (the
-root CA's key, to move offline), `next`, `teardown` and `warnings`. Quote it
-rather than paraphrase it. A warning means the `next` commands will fail until
-it's dealt with, and it says how, usually a firewall rule. If setup stops,
-run the same command again: it resumes.
+root CA key), `next`, `teardown` and `warnings`. Quote it rather than
+paraphrase it. A warning means the `next` commands will fail until it's dealt
+with, and it says how, usually a firewall rule. If setup stops, run the same
+command again: it resumes.
 
 ### 5. Show them around
 
@@ -1488,13 +1481,12 @@ over SSH, use the `app` address from the report.
 
 Finish with a short summary: where the cluster runs, its nodes, the API and
 the app, where the admin credential lives, what to back up and move offline,
-what it costs per month, and how to remove it: the report's `teardown`, plus
-the provider's delete command for every machine you made. On this computer
-`teardown` is `"kind": "command"`: quote its `run`. Over SSH it's
-`"kind": "manual"`, as no command does it yet: give your human the steps in
-`relish agent manual show getting-started` for each machine they keep. Then
-suggest a read-only token for your next session (see "A read-only token"),
-and `relish agent setup` to wire Reliaburger into your human's agent clients
+what it costs per month, and how to remove it: the report's `teardown` (quote
+its `run`; over SSH it's `"kind": "manual"`, so give the steps in
+`relish agent manual show getting-started` for each machine), plus the
+provider's delete command for every machine you made. Then suggest a
+read-only token for your next session (see "A read-only token"), and
+`relish agent setup` to wire Reliaburger into your human's agent clients
 (see "Wiring up your agent"); it only shows the change until they add `--yes`:
 
 ```sh
