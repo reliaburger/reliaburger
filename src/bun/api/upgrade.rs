@@ -676,7 +676,7 @@ pub(super) async fn check_candidate_on_leader(
         return Ok(());
     };
     let unchecked = |reason: String| {
-        eprintln!(
+        crate::diag!(
             "bun: could not check the candidate {} before recording the upgrade ({reason}); \
              each node checks it when directed",
             directive.target_version

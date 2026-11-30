@@ -54,7 +54,7 @@ fn lock_existing(raft: &Path) -> io::Result<Vec<redb::Database>> {
                     path.display()
                 )));
             }
-            Err(error) => eprintln!(
+            Err(error) => crate::diag!(
                 "recovery: {} is unreadable ({error}); it is retained beside the replacement",
                 path.display()
             ),

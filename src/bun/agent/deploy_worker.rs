@@ -705,7 +705,9 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             super::sidecars::kill_sidecars(&self.grill, &registered, self.stop_confirmation_timeout)
                 .await
         {
-            eprintln!("bun: {instance_id}: sidecars of a failed launch await retirement: {error}");
+            crate::diag!(
+                "bun: {instance_id}: sidecars of a failed launch await retirement: {error}"
+            );
         }
         let reason = format!(
             "sidecar {} failed to start: {}",
@@ -1003,7 +1005,9 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             .store_deployed_spec(app_name, namespace, &running)
             .await
         {
-            eprintln!("deploy: could not record {namespace}/{app_name}'s previous spec: {error}");
+            crate::diag!(
+                "deploy: could not record {namespace}/{app_name}'s previous spec: {error}"
+            );
         }
     }
 
@@ -1575,7 +1579,9 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 .store_deployed_spec(app_name, namespace, previous)
                 .await
         {
-            eprintln!("deploy: could not record {namespace}/{app_name}'s previous spec: {error}");
+            crate::diag!(
+                "deploy: could not record {namespace}/{app_name}'s previous spec: {error}"
+            );
         }
         self.ops
             .push_deploy_history(crate::meat::deploy_types::DeployHistoryEntry::finished(

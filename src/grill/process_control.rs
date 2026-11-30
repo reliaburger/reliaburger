@@ -699,7 +699,7 @@ impl ProcessControl {
             })
             .await
             .unwrap_or_else(|error| format!("report failed: {error}"));
-            eprintln!(
+            crate::diag!(
                 "bun: exec through owner {id} has had no answer for {} s: {report}",
                 EXEC_REPORT_AFTER.as_secs()
             );

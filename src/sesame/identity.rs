@@ -315,7 +315,7 @@ pub fn prepare_identity_dir(dir: &Path) -> Result<(), IdentityError> {
             other => {
                 // Fall back to the plain directory rather than failing the
                 // deploy: the key material is still 0700, just disk-backed.
-                eprintln!(
+                crate::diag!(
                     "sesame: warning: tmpfs mount for {} failed ({other:?}); \
                      identity files will be disk-backed",
                     dir.display()

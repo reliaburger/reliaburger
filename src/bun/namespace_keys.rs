@@ -136,7 +136,7 @@ async fn create_namespace_key(
         .await?
     {
         CouncilResponse::Refused { reason } => {
-            eprintln!("bun: namespace {namespace} secret key not created yet: {reason}");
+            crate::diag!("bun: namespace {namespace} secret key not created yet: {reason}");
             Ok(None)
         }
         _ => Ok(Some(count)),
@@ -196,7 +196,7 @@ pub async fn run_namespace_key_loop(
             _ = ticker.tick() => {}
         }
         if let Err(error) = provision_namespace_keys_once(&council, events.as_ref(), &node).await {
-            eprintln!("bun: namespace secret key: {error}");
+            crate::diag!("bun: namespace secret key: {error}");
         }
     }
 }

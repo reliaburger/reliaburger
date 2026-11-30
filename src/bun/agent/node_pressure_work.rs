@@ -111,7 +111,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let controller = Arc::clone(&self.node_pressure);
         tokio::spawn(async move {
             if let Err(error) = controller.lock().await.clear(id).await {
-                eprintln!("smoker: clear node pressure for {id} failed: {error}");
+                crate::diag!("smoker: clear node pressure for {id} failed: {error}");
             }
         });
     }

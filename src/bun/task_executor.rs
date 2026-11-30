@@ -946,9 +946,10 @@ fn joined(
         }
         Err(error) => {
             let index = started.remove(&error.id()).unwrap_or_default();
-            eprintln!(
+            crate::diag!(
                 "bun: task array {}: chunk {} task {index} failed to finish: {error}",
-                work.batch_id, work.chunk.0
+                work.batch_id,
+                work.chunk.0
             );
             TaskRecord {
                 grant_attempt: work.grant_attempt,
@@ -1235,13 +1236,13 @@ impl<R: TaskRunner> TaskAttempts<R> {
             LaunchLogAdmission::Suppress => {}
             LaunchLogAdmission::Log { suppressed } => {
                 if suppressed > 0 {
-                    eprintln!(
+                    crate::diag!(
                         "batch {batch}: {suppressed} earlier launch failures were not logged \
                          (at most {LAUNCH_LOGS_PER_WINDOW} every {}s)",
                         LAUNCH_LOG_WINDOW.as_secs()
                     );
                 }
-                eprintln!(
+                crate::diag!(
                     "batch {batch} task {index} attempt {attempt}/{}: {verdict}: {reason}",
                     self.work.spec.max_attempts
                 );

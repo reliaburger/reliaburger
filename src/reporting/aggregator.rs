@@ -272,7 +272,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
                         // else is a bug worth a loud log, not a silent
                         // stop (CP10).
                         if !self.shutdown.is_cancelled() {
-                            eprintln!("report aggregator: transport closed unexpectedly");
+                            crate::diag!("report aggregator: transport closed unexpectedly");
                         }
                         break;
                     };
@@ -325,7 +325,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
                 {
                     self.rollups_dropped += 1;
                     if self.rollups_dropped.is_power_of_two() {
-                        eprintln!(
+                        crate::diag!(
                             "report aggregator: rollup ingest queue full; {} rollup(s) dropped so far",
                             self.rollups_dropped
                         );
@@ -379,7 +379,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
                 if authenticated == claimed {
                     true
                 } else {
-                    eprintln!(
+                    crate::diag!(
                         "report aggregator: dropping report for {claimed:?} from a peer \
                          authenticated as {authenticated:?} (identity mismatch)"
                     );

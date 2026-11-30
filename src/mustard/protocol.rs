@@ -213,7 +213,7 @@ impl ImplausibleLog {
         {
             return;
         }
-        eprintln!(
+        crate::diag!(
             "mustard: dropped {what} from {sender} with an incarnation above {MAX_INCARNATION} \
              ({} refusal(s) since the last report)",
             self.unreported
@@ -683,7 +683,7 @@ impl<T: MustardTransport> MustardNode<T> {
             && !self.oversize_extension_logged
         {
             self.oversize_extension_logged = true;
-            eprintln!(
+            crate::diag!(
                 "mustard: directory extension does not fit a gossip datagram; \
                  sending membership without it (shorten the node name or labels)"
             );
@@ -726,7 +726,7 @@ impl<T: MustardTransport> MustardNode<T> {
             Ok(()) => self.stats.record_sent(message.payload.updates().len()),
             Err(error) => {
                 if let Some(line) = self.send_failures.record(Instant::now(), target, &error) {
-                    eprintln!("{line}");
+                    crate::diag!("{line}");
                 }
             }
         }
@@ -771,10 +771,11 @@ impl<T: MustardTransport> MustardNode<T> {
                 };
                 if !floor.logged {
                     floor.logged = true;
-                    eprintln!(
+                    crate::diag!(
                         "mustard: dropping an old datagram from departed node {} (at or below \
                          what we heard before reaping it); answering with incarnation {}",
-                        message.sender, held.incarnation
+                        message.sender,
+                        held.incarnation
                     );
                 }
                 return Err(held);

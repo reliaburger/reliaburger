@@ -871,7 +871,7 @@ impl TaskArrayNode {
         let usage = match super::disk_pressure::FilesystemUsage::of(root) {
             Ok(usage) => usage,
             Err(error) => {
-                eprintln!("bun: task arrays: cannot measure the data filesystem: {error}");
+                crate::diag!("bun: task arrays: cannot measure the data filesystem: {error}");
                 return true;
             }
         };
@@ -1610,8 +1610,8 @@ impl TaskArrayNode {
             .await;
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("bun: task arrays: cleanup failed: {error}"),
-            Err(error) => eprintln!("bun: task arrays: cleanup task failed: {error}"),
+            Ok(Err(error)) => crate::diag!("bun: task arrays: cleanup failed: {error}"),
+            Err(error) => crate::diag!("bun: task arrays: cleanup task failed: {error}"),
         }
     }
 
@@ -1653,10 +1653,10 @@ impl TaskArrayNode {
                 match writer.await {
                     Ok(Ok(_closed)) => {}
                     Ok(Err(error)) => {
-                        eprintln!("bun: task array {batch_id}: ledger writer stopped: {error}")
+                        crate::diag!("bun: task array {batch_id}: ledger writer stopped: {error}")
                     }
                     Err(error) => {
-                        eprintln!("bun: task array {batch_id}: ledger writer failed: {error}")
+                        crate::diag!("bun: task array {batch_id}: ledger writer failed: {error}")
                     }
                 }
             }
@@ -1675,7 +1675,7 @@ impl TaskArrayNode {
         let results = match results {
             Ok(results) => results,
             Err(error) => {
-                eprintln!("bun: task arrays: compaction task failed: {error}");
+                crate::diag!("bun: task arrays: compaction task failed: {error}");
                 return;
             }
         };
@@ -1692,7 +1692,7 @@ impl TaskArrayNode {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    eprintln!(
+                    crate::diag!(
                         "bun: task array {batch_id}: can't compact finished results: {error}"
                     );
                     compaction
@@ -1978,7 +1978,7 @@ async fn run_chunk(
     if let Err(error) = durable {
         *failure.lock().await = Some(format!("task durability unavailable: {error}"));
         array_cancel.cancel();
-        eprintln!(
+        crate::diag!(
             "bun: task array {}: cannot acknowledge chunk: {error}",
             work.batch_id
         );

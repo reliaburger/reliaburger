@@ -53,7 +53,7 @@ pub fn release_keys(section: &UpgradeSection) -> Result<Vec<PublicKey>, UpgradeE
         if cfg!(debug_assertions) {
             return override_keys.iter().map(|k| parse_public_key(k)).collect();
         }
-        eprintln!("bun: warning: upgrades.release_keys_override is ignored in release builds");
+        crate::diag!("bun: warning: upgrades.release_keys_override is ignored in release builds");
     }
     compiled_keys()
         .iter()

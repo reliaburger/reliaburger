@@ -192,7 +192,7 @@ async fn load_state_from_backups(
         match restore_backup(&store, key, master_key).await {
             Ok(state) => return Ok(state),
             Err(reason) => {
-                eprintln!("recovery: skipping backup {key}: {reason}");
+                crate::diag!("recovery: skipping backup {key}: {reason}");
                 skipped.push(format!("{key}: {reason}"));
             }
         }

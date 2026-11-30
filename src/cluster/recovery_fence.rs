@@ -157,23 +157,23 @@ fn persisted_peers(council: &CouncilNode, self_name: &str) -> Option<BTreeSet<No
 
 fn log_transition(before: FenceSnapshot, after: FenceSnapshot) {
     match after.state {
-        FenceState::Fenced { newer_epoch } => eprintln!(
+        FenceState::Fenced { newer_epoch } => crate::diag!(
             "council: FENCED: a recovery replaced this node's council (epoch {}) with epoch \
              {newer_epoch}; this node no longer serves Raft or accepts writes. Re-enrol it with \
              a fresh data directory",
             after.epoch
         ),
-        FenceState::Split { other_id } => eprintln!(
+        FenceState::Split { other_id } => crate::diag!(
             "council: FENCED (split): another council claims this node's recovery epoch {} \
              from a different recovery ({other_id}); this node no longer serves Raft or accepts \
              writes. Recover one side again and re-enrol the other",
             after.epoch
         ),
-        FenceState::Serving if before.state == FenceState::Probing => eprintln!(
+        FenceState::Serving if before.state == FenceState::Probing => crate::diag!(
             "council: no peer advertises a newer recovery epoch than {}; serving raft",
             after.epoch
         ),
-        FenceState::Serving if before.state == FenceState::Unclaimed => eprintln!(
+        FenceState::Serving if before.state == FenceState::Unclaimed => crate::diag!(
             "council: joined a council at recovery epoch {}",
             after.epoch
         ),
@@ -266,7 +266,7 @@ pub async fn supervise_recovery_fence(
                             .filter(|peer| !claims.contains_key(peer))
                             .map(|peer| peer.0.as_str())
                             .collect();
-                        eprintln!(
+                        crate::diag!(
                             "council: recovery probe window ({}s after gossip synced) ended \
                              without hearing from every persisted peer (missing: {})",
                             probe_window.as_secs(),
@@ -305,7 +305,7 @@ pub async fn supervise_recovery_fence(
                     retry_at = None;
                 }
                 Err(error) => {
-                    eprintln!(
+                    crate::diag!(
                         "council: could not persist the recovery fence ({error}); retrying in \
                          {}s",
                         FENCE_PERSIST_RETRY.as_secs()

@@ -280,7 +280,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let sweep = match sweep {
             Ok(sweep) => sweep,
             Err(error) => {
-                eprintln!("bun: runtime state sweep failed: {error}");
+                crate::diag!("bun: runtime state sweep failed: {error}");
                 return;
             }
         };

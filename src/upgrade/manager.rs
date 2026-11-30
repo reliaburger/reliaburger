@@ -160,7 +160,7 @@ fn remove_pending_pointer(symlink: &Path) {
     match std::fs::remove_file(pending_pointer_path(symlink)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!("bun: warning: cannot remove the upgrade boot pointer: {error}"),
+        Err(error) => crate::diag!("bun: warning: cannot remove the upgrade boot pointer: {error}"),
     }
 }
 
@@ -193,7 +193,7 @@ pub fn count_upgrade_boot(
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(pointer) => pointer,
             Err(error) => {
-                eprintln!("bun: warning: ignoring an unreadable upgrade boot pointer: {error}");
+                crate::diag!("bun: warning: ignoring an unreadable upgrade boot pointer: {error}");
                 remove_pending_pointer(&symlink);
                 return Ok(EarlyBoot::Uncounted);
             }
@@ -222,10 +222,12 @@ pub fn count_upgrade_boot(
             })
         }
         StartupDecision::RevertAndExecPrevious { marker } => {
-            eprintln!(
+            crate::diag!(
                 "bun: upgrade to {} failed after {} boot attempt(s) running {running}; \
                  reverting to {}",
-                marker.target_version, marker.boot_attempts, marker.previous_version
+                marker.target_version,
+                marker.boot_attempts,
+                marker.previous_version
             );
             marker.store(&pointer.marker)?;
             store.activate(&marker.previous_version)?;
@@ -261,6 +263,8 @@ pub fn exec_symlink(symlink: &Path, original_argv: &[String]) -> UpgradeError {
         }
     }
 
+    // `execv` replaces the process, writer thread and queue included.
+    crate::diag::flush(crate::diag::FLUSH_PATIENCE);
     // execv only returns on failure.
     let err = nix::unistd::execv(&path_c, &argv_c)
         .err()
@@ -701,7 +705,7 @@ impl UpgradeManager {
         // keep the marker so the next boot's check triggers a revert rather
         // than exec the broken binary again with no marker (M17).
         if let Err(restore_err) = self.store.activate(&marker.previous_version) {
-            eprintln!(
+            crate::diag!(
                 "bun: CRITICAL: failed to restore the previous version after a failed exec \
                  ({restore_err}); leaving the upgrade marker in place so the next boot reverts"
             );
@@ -862,8 +866,12 @@ impl UpgradeManager {
         // process's leftover, as big as a release (#892).
         match self.store.remove_stale_candidates() {
             Ok(0) => {}
-            Ok(removed) => eprintln!("bun: removed {removed} unfinished upgrade candidate file(s)"),
-            Err(e) => eprintln!("bun: warning: cannot remove unfinished upgrade candidates: {e}"),
+            Ok(removed) => {
+                crate::diag!("bun: removed {removed} unfinished upgrade candidate file(s)")
+            }
+            Err(e) => {
+                crate::diag!("bun: warning: cannot remove unfinished upgrade candidates: {e}")
+            }
         }
         if let EarlyBoot::Counted {
             marker_path,
@@ -880,7 +888,7 @@ impl UpgradeManager {
             Ok(marker) => marker,
             Err(e) => {
                 // Corrupt marker: archive it rather than refuse to boot.
-                eprintln!("bun: warning: {e}; archiving marker");
+                crate::diag!("bun: warning: {e}; archiving marker");
                 let _ = UpgradeMarker::archive_stale(&self.marker_path);
                 remove_pending_pointer(&symlink);
                 None
@@ -898,9 +906,11 @@ impl UpgradeManager {
             }
 
             StartupDecision::RevertAndExecPrevious { marker } => {
-                eprintln!(
+                crate::diag!(
                     "bun: upgrade to {} failed after {} boot attempt(s); reverting to {}",
-                    marker.target_version, marker.boot_attempts, marker.previous_version
+                    marker.target_version,
+                    marker.boot_attempts,
+                    marker.previous_version
                 );
                 marker.store(&self.marker_path)?;
                 self.store.activate(&marker.previous_version)?;
@@ -921,15 +931,16 @@ impl UpgradeManager {
                 })?;
                 let _ = UpgradeMarker::remove(&self.marker_path);
                 remove_pending_pointer(&symlink);
-                eprintln!(
+                crate::diag!(
                     "bun: revert to {} complete; upgrade {} failed",
-                    marker.previous_version, marker.upgrade_id
+                    marker.previous_version,
+                    marker.upgrade_id
                 );
                 Ok(StartupAction::Continue { verify: None })
             }
 
             StartupDecision::ArchiveStaleMarker { reason } => {
-                eprintln!("bun: warning: archiving stale upgrade marker: {reason}");
+                crate::diag!("bun: warning: archiving stale upgrade marker: {reason}");
                 let _ = UpgradeMarker::archive_stale(&self.marker_path);
                 remove_pending_pointer(&symlink);
                 Ok(StartupAction::Continue { verify: None })
@@ -976,10 +987,10 @@ impl UpgradeManager {
         ) {
             Ok(deleted) => {
                 for version in deleted {
-                    println!("bun: retention gc removed binary {version}");
+                    crate::diag_stdout!("bun: retention gc removed binary {version}");
                 }
             }
-            Err(e) => eprintln!("bun: warning: retention gc failed: {e}"),
+            Err(e) => crate::diag!("bun: warning: retention gc failed: {e}"),
         }
         UpgradeMarker::remove(&self.marker_path)?;
         remove_pending_pointer(&self.store.symlink_path());
@@ -993,7 +1004,7 @@ impl UpgradeManager {
         marker: &UpgradeMarker,
         reason: &str,
     ) -> Result<(), UpgradeError> {
-        eprintln!(
+        crate::diag!(
             "bun: upgrade verification failed ({reason}); reverting to {}",
             marker.previous_version
         );
@@ -1150,7 +1161,7 @@ impl UpgradeManager {
             if !error.is_transient() || started.elapsed() + backoff > self.fetch_retry.budget {
                 return Err(error);
             }
-            eprintln!(
+            crate::diag!(
                 "bun: {error}; retrying the binary fetch in {}ms",
                 backoff.as_millis()
             );

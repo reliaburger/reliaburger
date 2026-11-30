@@ -555,7 +555,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
         // The per-instance identity dir must exist before create (PKI7).
         if let Err(e) = self.prepare_instance_identity(instance_id).await {
-            eprintln!("bun: warning: {e}");
+            crate::diag!("bun: warning: {e}");
         }
 
         // Mount the host paths the policy approves now, resolved (#797).
@@ -770,7 +770,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         self.prepare_storage(app_name, namespace, spec).await?;
         if let Err(e) = self.prepare_instance_identity(instance_id).await {
-            eprintln!("bun: warning: {e}");
+            crate::diag!("bun: warning: {e}");
         }
         let cgroup_path =
             crate::grill::cgroup::instance_cgroup_path(namespace, app_name, instance_id)?;

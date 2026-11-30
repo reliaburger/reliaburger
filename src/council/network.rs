@@ -444,7 +444,7 @@ async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>> {
     stream.read_exact(&mut len_buf).await.ok()?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_RAFT_RPC_SIZE {
-        eprintln!("raft: dropping oversized frame: {len} bytes (max {MAX_RAFT_RPC_SIZE})");
+        crate::diag!("raft: dropping oversized frame: {len} bytes (max {MAX_RAFT_RPC_SIZE})");
         return None;
     }
     // O6: grow the buffer as bytes arrive rather than trusting `len`. A peer
@@ -909,7 +909,7 @@ async fn handle_raft_frame<S: AsyncWrite + Unpin>(
             // before acting on it, or a crash could bring it back claiming
             // nothing with Raft state on disk.
             if let Err(error) = fence.persist().await {
-                eprintln!("raft: could not persist the adopted recovery epoch: {error}");
+                crate::diag!("raft: could not persist the adopted recovery epoch: {error}");
                 return false;
             }
         }
@@ -1282,11 +1282,12 @@ impl TcpRaftNetwork {
                 id: recovery_id,
             };
             if self.fence.observe_peer(peer) {
-                eprintln!(
+                crate::diag!(
                     "raft: fenced: peer {} serves recovery epoch {recovery_epoch}, and this \
                      node's council (epoch {}) is either older or a different recovery of the \
                      same epoch",
-                    self.target_addr, claim.epoch
+                    self.target_addr,
+                    claim.epoch
                 );
             }
             return Err(Unreachable::new(&RouterError(format!(
@@ -1444,7 +1445,7 @@ impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
             // Ask for half the batch. One entry always fits: a write over
             // MAX_ENTRY_BYTES never reaches the log.
             Err(SendError::TooLarge { bytes }) => {
-                eprintln!(
+                crate::diag!(
                     "raft: an append of {sent} entries is {bytes} bytes, over the \
                      {RAFT_SEND_LIMIT_BYTES}-byte send limit; asking for a smaller batch"
                 );

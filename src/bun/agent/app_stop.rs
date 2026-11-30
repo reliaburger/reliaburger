@@ -213,7 +213,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             && pending.fence_on_failure
         {
             if first_attempt {
-                eprintln!("bun: stop of {namespace}/{app_name} failed, fencing execution: {error}");
+                crate::diag!(
+                    "bun: stop of {namespace}/{app_name} failed, fencing execution: {error}"
+                );
             }
             // The fence's runtime work runs off the loop (#393). Nobody hears
             // about the stop until the fence holds, so a caller that sees

@@ -588,7 +588,7 @@ impl RuncGrill {
                 .await
                 && report != super::image::RootfsGcReport::default()
             {
-                eprintln!(
+                crate::diag!(
                     "grill: image collection removed {} generation(s), {} partial tree(s), \
                      {} manifest(s) and {} metadata file(s)",
                     report.generations_removed,
@@ -735,7 +735,7 @@ fn prepare_volume(
         gid: metadata.gid(),
     };
     if metadata.is_dir() && !super::volume::container_can_write(owner, metadata.mode(), wanted) {
-        eprintln!(
+        crate::diag!(
             "warning: host path volume {} is owned by {owner} with mode {:o}; container user \
              {container_user} runs as host {wanted} and can't write to it. Bun never chowns \
              host directories: chown it to {wanted} or make it writable by that user",

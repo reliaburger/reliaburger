@@ -174,7 +174,7 @@ impl FiringAlerts {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
             Err(error) => {
-                eprintln!(
+                crate::diag!(
                     "mayo: reading {}: {error}; no alert restored",
                     path.display()
                 );
@@ -182,7 +182,7 @@ impl FiringAlerts {
             }
         };
         serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-            eprintln!(
+            crate::diag!(
                 "mayo: {} is not valid: {error}; no alert restored",
                 path.display()
             );

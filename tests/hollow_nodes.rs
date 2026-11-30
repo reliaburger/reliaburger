@@ -450,6 +450,7 @@ async fn hollow_fleet_measurement() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "subprocess fixture for run_fleet's council"]
 async fn hollow_council_member() {
+    reliaburger::diag::start().unwrap();
     let base: u16 = std::env::var(COUNCIL_BASE_ENV)
         .expect("run_fleet sets the council's base port")
         .parse()
@@ -1111,6 +1112,9 @@ fn alive_names(
 /// Run one fleet and measure it. Never panics on a slow cluster: whatever
 /// didn't happen in time is `None` in the report, and the caller decides.
 async fn run_fleet(plan: FleetPlan) -> FleetReport {
+    // Bun's diagnostics go through a writer thread, as in `bun` itself, so
+    // a slow log file can't stall the fleet's runtime (#2592).
+    reliaburger::diag::start().unwrap();
     let mut report = FleetReport {
         plan: Some(plan.clone()),
         host: host_name(),
