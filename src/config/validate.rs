@@ -192,7 +192,7 @@ impl Config {
             crate::policy::check_policy(name, policy).map_err(|source| {
                 ConfigError::InvalidPolicy {
                     name: name.clone(),
-                    source,
+                    cause: source,
                 }
             })?;
         }

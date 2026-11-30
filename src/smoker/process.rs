@@ -16,7 +16,7 @@ pub fn kill_process(pid: i32) -> Result<(), ProcessFaultError> {
     .map_err(|e| ProcessFaultError::SignalFailed {
         signal: "SIGKILL",
         pid,
-        source: e,
+        cause: e,
     })
 }
 
@@ -33,7 +33,7 @@ pub fn pause_process(pid: i32) -> Result<(), ProcessFaultError> {
     .map_err(|e| ProcessFaultError::SignalFailed {
         signal: "SIGSTOP",
         pid,
-        source: e,
+        cause: e,
     })
 }
 
@@ -47,7 +47,7 @@ pub fn resume_process(pid: i32) -> Result<(), ProcessFaultError> {
     .map_err(|e| ProcessFaultError::SignalFailed {
         signal: "SIGCONT",
         pid,
-        source: e,
+        cause: e,
     })
 }
 
@@ -66,7 +66,7 @@ pub fn resume_cgroup_processes(cgroup_path: &std::path::Path) -> Result<usize, P
         Err(source) => {
             return Err(ProcessFaultError::ReadProcesses {
                 path: procs,
-                source,
+                cause: source,
             });
         }
     };
@@ -85,19 +85,17 @@ pub fn resume_cgroup_processes(cgroup_path: &std::path::Path) -> Result<usize, P
 /// Errors from process fault injection.
 #[derive(Debug, thiserror::Error)]
 pub enum ProcessFaultError {
-    #[error("failed to read {path}: {source}")]
+    #[error("failed to read {path}: {cause}")]
     ReadProcesses {
         path: std::path::PathBuf,
-        #[source]
-        source: std::io::Error,
+        cause: std::io::Error,
     },
 
-    #[error("failed to send {signal} to pid {pid}: {source}")]
+    #[error("failed to send {signal} to pid {pid}: {cause}")]
     SignalFailed {
         signal: &'static str,
         pid: i32,
-        #[source]
-        source: nix::Error,
+        cause: nix::Error,
     },
 
     #[error("process {pid} not found")]

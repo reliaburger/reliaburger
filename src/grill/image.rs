@@ -63,8 +63,10 @@ pub enum ImageError {
     InvalidConfig { digest: String, reason: String },
 
     #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 }
+
+crate::error_chain::cause_from!(ImageError::Io(std::io::Error),);
 
 impl ImageReference {
     /// Parse an image reference string into its components.

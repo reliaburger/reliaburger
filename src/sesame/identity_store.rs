@@ -31,7 +31,7 @@ use super::types::SerialNumber;
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityStoreError {
     #[error("identity io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[error("failed to parse {file}: {reason}")]
     ParseFailed { file: String, reason: String },
     #[error("identity bundle is incomplete: no commit marker (interrupted install)")]
@@ -39,6 +39,8 @@ pub enum IdentityStoreError {
     #[error("identity bundle is inconsistent: {reason}")]
     InconsistentBundle { reason: String },
 }
+
+crate::error_chain::cause_from!(IdentityStoreError::Io(std::io::Error),);
 
 /// A node's cluster identity: its certificate and private key, plus the CA
 /// certificates a peer verifier needs.

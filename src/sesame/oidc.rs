@@ -38,8 +38,10 @@ pub enum OidcError {
     #[error("JWT issued-at is out of bounds")]
     BadIssuedAt,
     #[error("crypto error: {0}")]
-    Crypto(#[from] crypto::CryptoError),
+    Crypto(crypto::CryptoError),
 }
+
+crate::error_chain::cause_from!(OidcError::Crypto(crypto::CryptoError),);
 
 /// Constraints a JWT must satisfy, on top of a valid signature and unexpired
 /// `exp`. Hardens verification against tokens minted by the right key but for

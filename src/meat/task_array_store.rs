@@ -431,7 +431,7 @@ pub enum TaskArrayStoreError {
     #[error("task array {batch_id} not found")]
     UnknownArray { batch_id: u64 },
     #[error("invalid task array: {0}")]
-    Invalid(#[from] TaskArraySpecError),
+    Invalid(TaskArraySpecError),
     #[error("a task array needs a name")]
     EmptyName,
     #[error(
@@ -450,6 +450,8 @@ pub enum TaskArrayStoreError {
     )]
     TooManyArrays { held: usize },
 }
+
+crate::error_chain::cause_from!(TaskArrayStoreError::Invalid(TaskArraySpecError),);
 
 /// What a job write would do, decided before anything changes.
 enum JobAdmission {

@@ -867,11 +867,8 @@ pub enum DeviceLookupError {
     /// The seccomp filter couldn't be rebuilt for the added capabilities.
     #[error(transparent)]
     Seccomp(#[from] super::seccomp::SeccompError),
-    #[error("device {path} can't be read on this node: {source}")]
-    Unreadable {
-        path: String,
-        source: std::io::Error,
-    },
+    #[error("device {path} can't be read on this node: {cause}")]
+    Unreadable { path: String, cause: std::io::Error },
     #[error("{path} is not a character or block device on this node")]
     NotADevice { path: String },
 }
@@ -898,7 +895,7 @@ pub async fn host_device(path: &Path) -> Result<HostDevice, DeviceLookupError> {
             .await
             .map_err(|source| DeviceLookupError::Unreadable {
                 path: display.clone(),
-                source,
+                cause: source,
             })?;
     let file_type = metadata.file_type();
     let kind = if file_type.is_char_device() {

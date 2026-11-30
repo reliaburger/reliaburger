@@ -478,12 +478,18 @@ pub enum FirewallMapError {
     Unsupported,
 
     #[cfg(all(feature = "ebpf", target_os = "linux"))]
-    #[error("firewall map operation failed: {0}")]
-    MapError(#[from] aya::maps::MapError),
+    // aya's message names the syscall; its source has the errno.
+    #[error("firewall map operation failed: {}", crate::error_chain::joined(.0))]
+    MapError(aya::maps::MapError),
 
     #[error("firewall map {map_name:?} not found in the loaded program")]
     MapNotFound { map_name: &'static str },
 }
+
+crate::error_chain::cause_from!(
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    FirewallMapError::MapError(aya::maps::MapError),
+);
 
 /// eBPF firewall map writers. With the `ebpf` feature these write the
 /// `firewall_map` (per (src_cgroup, dst_app) allow entries) and the

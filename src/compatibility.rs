@@ -431,8 +431,10 @@ pub enum CompatibilityError {
     InvalidState(std::path::PathBuf),
     /// A filesystem operation failed without permission to reinterpret the data.
     #[error("state compatibility I/O failed: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 }
+
+crate::error_chain::cause_from!(CompatibilityError::Io(std::io::Error),);
 
 impl Compatibility {
     /// Reject formats that do not explicitly match this binary's contract.

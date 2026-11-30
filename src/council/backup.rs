@@ -131,7 +131,7 @@ mod base64_bytes {
 #[derive(Debug, thiserror::Error)]
 pub enum BackupError {
     #[error("crypto: {0}")]
-    Crypto(#[from] CryptoError),
+    Crypto(CryptoError),
     #[error(
         "backup envelope version {found} is not supported (this binary supports up to {supported})"
     )]
@@ -145,6 +145,8 @@ pub enum BackupError {
     #[error("not a confirmed leader, skipping the export: {0}")]
     NotLeader(String),
 }
+
+crate::error_chain::cause_from!(BackupError::Crypto(CryptoError),);
 
 /// Seal `payload` (the snapshot JSON bytes) with a key derived from
 /// `master_key`. The returned envelope is safe to store anywhere: without the

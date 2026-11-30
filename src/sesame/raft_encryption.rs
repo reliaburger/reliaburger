@@ -12,12 +12,14 @@ use super::crypto::{self, CryptoError};
 #[derive(Debug, thiserror::Error)]
 pub enum RaftEncryptionError {
     #[error("encryption failed: {0}")]
-    EncryptFailed(#[from] CryptoError),
+    EncryptFailed(CryptoError),
     #[error("decryption failed: entry may be corrupted")]
     DecryptFailed,
     #[error("invalid encrypted entry format")]
     InvalidFormat,
 }
+
+crate::error_chain::cause_from!(RaftEncryptionError::EncryptFailed(CryptoError),);
 
 /// HKDF info string for Raft log encryption key derivation.
 const RAFT_LOG_HKDF_INFO: &str = "reliaburger-raft-log-encryption-v1";

@@ -15,11 +15,13 @@ pub enum ResourceFaultError {
     CgroupError(String),
 
     #[error("i/o error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 
     #[error("resource faults require linux with cgroups v2")]
     UnsupportedPlatform,
 }
+
+crate::error_chain::cause_from!(ResourceFaultError::Io(std::io::Error),);
 
 /// Apply disk I/O throttle to a container via blkio cgroup.
 ///

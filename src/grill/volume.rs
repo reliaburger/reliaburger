@@ -107,8 +107,10 @@ pub enum VolumeError {
     )]
     UnreadableRecord { path: String, reason: String },
     #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 }
+
+crate::error_chain::cause_from!(VolumeError::Io(std::io::Error),);
 
 #[cfg(test)]
 type ProvisionFault = fn(&Path, &Path) -> Result<(), VolumeError>;

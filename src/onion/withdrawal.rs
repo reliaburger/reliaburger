@@ -78,11 +78,13 @@ pub enum WithdrawalError {
     GenerationConflict,
     /// The candidate contains an invalid service or conflicting virtual addresses.
     #[error("invalid endpoint catalogue: {0}")]
-    InvalidCatalogue(#[from] super::types::OnionError),
+    InvalidCatalogue(super::types::OnionError),
     /// Another publication still owns the requested virtual address remotely.
     #[error("endpoint catalogue reuses virtual address {vip} awaiting withdrawal")]
     RetiredVipInUse { vip: std::net::Ipv4Addr },
 }
+
+crate::error_chain::cause_from!(WithdrawalError::InvalidCatalogue(super::types::OnionError),);
 
 impl EndpointWithdrawals {
     /// The first catalogue generation of recovery epoch `epoch`.

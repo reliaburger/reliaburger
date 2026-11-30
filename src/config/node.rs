@@ -83,7 +83,7 @@ impl NodeConfig {
         let content = std::fs::read_to_string(path).map_err(|source| {
             super::error::ConfigError::ReadFile {
                 path: path.to_path_buf(),
-                source,
+                cause: source,
             }
         })?;
         Self::parse(&content)

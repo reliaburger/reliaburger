@@ -477,14 +477,19 @@ pub enum LeaseError {
     #[error("lease persistence is uncertain; reopen the store before further mutations")]
     PersistenceUncertain,
     #[error("lease persistence failed: {0}")]
-    Persistence(#[from] std::io::Error),
+    Persistence(std::io::Error),
     #[error("lease state is malformed: {0}")]
-    Malformed(#[from] serde_json::Error),
+    Malformed(serde_json::Error),
     #[error("lease cleanup failed: {0}")]
     Cleanup(String),
     #[error("lease consensus write failed: {0}")]
     Consensus(String),
 }
+
+crate::error_chain::cause_from!(
+    LeaseError::Persistence(std::io::Error),
+    LeaseError::Malformed(serde_json::Error),
+);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LocalLeaseFile {

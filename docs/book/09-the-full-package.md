@@ -2210,8 +2210,73 @@ handed it on as its cause, and every chain walk printed it twice. The fix is
 `#[error(transparent)]`, which forwards both the message and `source()` to
 the inner error, so the wrapper adds nothing to the chain. Fourteen variants
 across the crate had the same shape. A test in `tests/suite/error_chains.rs`
-reads every `.rs` file under `src/` and fails on `#[error("{0}")]` above a
-`#[from]` or `#[source]` field, so a new one can't creep back.
+read every `.rs` file under `src/` and failed on `#[error("{0}")]` above a
+`#[from]` or `#[source]` field, so a new one couldn't creep back.
+
+A cold review then pointed out that the test checked a narrower rule than
+its own doc comment stated. `"failed to parse TOML: {0}"` over a `#[from]`
+field doubles under `{:#}` just the same, and so does a field merely *named*
+`source`, which thiserror treats as the source without any attribute:
+
+```rust
+#[error("failed to read config file {path}: {source}")]
+ReadFile { path: PathBuf, source: std::io::Error },
+```
+
+A doc comment between the two lines, or a variant over several lines, also
+slipped past a line-by-line match. So the test now parses each file with
+`syn`, the parser the blocking-call rule uses (chapter 15), and visits
+every enum variant and struct: it reads the `#[error(...)]` format string,
+works out which fields thiserror makes the source (`#[from]`, `#[source]`
+or the name `source`), and fails when the message prints one of them as
+`{0}`, `{source}`, `{field:?}` or a `.0` argument. A second test feeds it a
+made-up file with every shape, doubled or not, so the scanner itself is
+tested.
+
+It found 79 more. `transparent` would have fixed them by dropping the
+prefix, but then `{}` (what a Bun log line or an API error body prints)
+would lose "failed to parse TOML", and those messages are what users see.
+So each kept its message, and lost the link instead: an error that says its
+cause in its own message doesn't also return it from `source()`. Every
+error in the crate already follows that half of the rule (none prints only
+a label and leaves its cause to `source()`), so cutting the link loses
+nothing a chain walk would have shown. A `source` field became `cause`.
+`#[from]` was harder, since thiserror's `#[from]` always makes its field the
+source too, and the `From` it writes is what lets `?` convert an
+`io::Error`. We write those `From` impls with a small declarative macro in
+`src/error_chain.rs`:
+
+```rust
+macro_rules! cause_from {
+    ($($(#[$attribute:meta])* $error:ident :: $variant:ident ( $cause:ty )),+ $(,)?) => {
+        $(
+            $(#[$attribute])*
+            impl From<$cause> for $error {
+                fn from(cause: $cause) -> Self {
+                    $error::$variant(cause)
+                }
+            }
+        )+
+    };
+}
+```
+
+`macro_rules!` matches its input against patterns, like a `match` over
+syntax. `$error:ident` captures an identifier, `$cause:ty` a type, and
+`$(...),+` repeats for each comma-separated entry. `$(#[$attribute:meta])*`
+lets an entry carry a `#[cfg(...)]` onto its `impl`. The body expands once
+per entry, so
+`cause_from!(ConfigError::TomlParse(toml::de::Error))` becomes exactly the
+`impl From` you'd write by hand. Unlike a C macro, it works on parsed
+tokens, not text, so it can't capture a stray identifier or break operator
+precedence.
+
+aya's `MapError` was the exception. Its message names the syscall,
+"`bpf_map_update_elem` failed", and returns the errno from `source()`, so
+cutting that link would have hidden the errno. Those four variants print
+the whole chain in their message with `crate::error_chain::joined(.0)`, the
+helper Ketchup already had for reqwest errors, now shared. Their `{}` gains
+the errno. Every other message prints exactly what it did.
 
 Now the same command says one thing:
 
