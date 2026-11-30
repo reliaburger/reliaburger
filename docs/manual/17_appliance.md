@@ -1123,6 +1123,10 @@ it on a fresh cluster instead: `relish netboot` and `relish machines claim`
 (see https://github.com/reliaburger/reliaburger/blob/main/docs/releasing.md#compatibility-before-100)
 ```
 
+The check gives up after two minutes, refuses a release file over 1 MiB,
+and asks again when the cluster answers 503 during a leader election, so a
+slow or misbehaving release host fails the command instead of holding it.
+
 A release that lists no such file, which is every release built before
 0.3.5, is refused the same way. Unknown can't count as "the same" when
 any difference needs a fresh cluster, and no flag overrides it. Each node
