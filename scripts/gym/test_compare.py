@@ -151,6 +151,14 @@ class BenchmarkPage(unittest.TestCase):
     def test_the_page_says_we_wrote_the_scenarios(self):
         self.assertIn("We wrote the scenarios", compare.page_text(BENCHMARK_PAGE.read_text()))
 
+    def test_the_page_stays_out_of_search_until_it_has_results(self):
+        # A results page with no results shouldn't be what a search finds
+        # (maintainer, 30 November 2026). There's no sitemap to drop it from.
+        page = BENCHMARK_PAGE.read_text()
+        named = compare.RECORD_META.search(page).group(1)
+        self.assertEqual('<meta name="robots" content="noindex">' in page, not named)
+        self.assertFalse(list((REPOSITORY / "docs" / "website").rglob("sitemap*")))
+
 
 class Wiring(unittest.TestCase):
     def test_the_page_names_its_markdown_copy(self):
