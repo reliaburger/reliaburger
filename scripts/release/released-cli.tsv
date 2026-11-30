@@ -1,7 +1,7 @@
-# What relish v0.3.3 accepts, read from its -h pages by
+# What relish v0.3.4 accepts, read from its -h pages by
 # scripts/release/released_cli.py. Regenerate it when docs/website/install.sh's
 # default version changes; tests/suite/website.rs checks the two match.
-version	v0.3.3
+version	v0.3.4
 argument	relish agent explain	[ID]
 argument	relish agent lease release	<KIND>
 argument	relish agent lease release	<NAME>
@@ -131,7 +131,7 @@ argument	relish resolve	<NAME>
 argument	relish rollback	<APP>
 argument	relish run	[ARGS]...
 argument	relish scale	<APP>
-argument	relish secret encrypt	<VALUE>
+argument	relish secret encrypt	[VALUE]
 argument	relish secret pubkey	[DIR]
 argument	relish sign	<IMAGE>
 argument	relish snapshot create	<APP>
@@ -824,6 +824,7 @@ option	relish init	Where to write the root CA backup,the only copy of the root k
 option	relish jobs	--definitions		
 option	relish join	--ca-fingerprint	<CA_FINGERPRINT>	
 option	relish join	--identity-dir	<IDENTITY_DIR>	
+option	relish join	--insecure-trust-first-ca		
 option	relish join	--node-id	<NODE_ID>	
 option	relish join	--token-file	<TOKEN_FILE>	
 option	relish join	-o,--output	<OUTPUT>	
@@ -832,10 +833,11 @@ option	relish join	Directory to write the received identity into. Defaults to `i
 option	relish join	Join token issued by `relish init` or `relish join-token	create`	
 option	relish join	Output format: human,json,or yaml. Every command takes json and yaml except the interactive ones,which refuse them [default: human] [possible values: human,json,yaml]		human,json,yaml
 option	relish join	Path to the cluster CA certificate (PEM). When set,the CLI reaches the agent API over HTTPS. Overrides	`RELIABURGER_CA_CERT`	
-option	relish join	Pin the cluster's root CA fingerprint (`sha256:...`). When set,a member offering a different root CA is	refused	
+option	relish join	Pin the cluster's root CA fingerprint (`sha256:...`,printed by `relish init`). A member offering a different root CA is refused before the token is sent. Required unless `--insecure-trust-first-ca` is	given	
 option	relish join	Print	help	
 option	relish join	Read the join token from a private file instead of command-line	arguments	
 option	relish join	This node's identifier (the certificate's common	name)	
+option	relish join	Trust whatever root CA the member offers,unverified,and send it the join token. Someone on the path can then capture the token. Prefer	`--ca-fingerprint`	
 option	relish join-token create	--node-id	<NODE_ID>	
 option	relish join-token create	--ttl	<TTL>	
 option	relish lease break	--namespace	<NAMESPACE>	
@@ -974,6 +976,7 @@ option	relish scale	Scale an app GitOps manages. The next sync puts back the rep
 option	relish scale	Scale only if the app has this many replicas now,so you don't overwrite someone else's	scale	
 option	relish scale	The new count,at least 1 (`relish stop` scales to	zero)	
 option	relish secret encrypt	--pubkey	<PUBKEY>	
+option	relish secret encrypt	--value-file	<VALUE_FILE>	
 option	relish secret pubkey	--namespace	<NAMESPACE>	
 option	relish secret rotate	--finalize		
 option	relish secret rotate	--namespace	<NAMESPACE>	

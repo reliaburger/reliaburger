@@ -7,7 +7,7 @@ bad one back, scale one up, let an AI agent propose a change and undo it, set a 
 `relish manual tour`.
 
 It needs a Mac with Apple silicon, or Linux with QEMU and KVM, plus about 8 GiB
-of free memory and 15 GiB of disk. The one-line install fetches the signed 0.3.3 release.
+of free memory and 15 GiB of disk. The one-line install fetches the signed 0.3.4 release.
 
 ## Install and build the cluster
 
@@ -56,8 +56,9 @@ relish images
 ```
 
 What the cluster's registry holds. `burger:v1` is one row with both
-platforms: an x86 node and an Arm one each pull their own. It's the only image
-the rest of the tour needs.
+platforms: an x86 node and an Arm one each pull their own. The UNPACKED
+column is what the image's unpacked copies take on the node that answered.
+It's the only image the rest of the tour needs.
 
 ## Run it
 
@@ -228,7 +229,7 @@ guardrails, leases between agents and setting up an agent client.
 ## Set a house rule
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/reliaburger/reliaburger/v0.3.3/examples/policies/platform.toml
+curl -fsSLO https://raw.githubusercontent.com/reliaburger/reliaburger/v0.3.4/examples/policies/platform.toml
 relish policy test -f platform.toml -f burger/burger.toml
 ```
 
