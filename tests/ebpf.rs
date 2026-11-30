@@ -477,8 +477,8 @@ async fn a_v4_mapped_connect_to_a_vip_reaches_a_backend() {
     );
     assert_eq!(
         no_backend.unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied,
-        "a VIP with no backend is refused over IPv6 as over IPv4"
+        std::io::ErrorKind::ConnectionRefused,
+        "a VIP with no backend is refused over IPv6 as over IPv4 (#2570)"
     );
 }
 
@@ -692,6 +692,11 @@ async fn a_rewritten_backend_entry_keeps_its_round_robin_position() {
     ebpf.detach().unwrap();
 }
 
+/// A service with no backend yet answers a connect as a port with nothing
+/// listening does: `ECONNREFUSED`. A client retries that; the `EPERM` the
+/// hook used to return reads as a policy refusal, and for a few seconds
+/// after `relish apply --wait` every client of a new service logged
+/// "Operation not permitted" (#2570).
 #[tokio::test]
 #[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
 async fn ebpf_connect_to_vip_no_backends_refused() {
@@ -709,24 +714,72 @@ async fn ebpf_connect_to_vip_no_backends_refused() {
         .sync_from_service_map(&svc_map, &mut ebpf)
         .expect("sync to backend_map");
 
-    // Connect to the VIP — should get ECONNREFUSED
     let vip_addr = SocketAddr::new(vip.0.into(), 7777);
     let result = TcpStream::connect_timeout(&vip_addr, Duration::from_secs(2));
-
-    assert!(
-        result.is_err(),
-        "connect to VIP with no backends should fail"
+    // A VIP no service holds is refused the same way.
+    let unknown = VirtualIP::from_service_id(&ServiceId::new("default", "no-such-service"));
+    let unknown_result = TcpStream::connect_timeout(
+        &SocketAddr::new(unknown.0.into(), 7777),
+        Duration::from_secs(2),
     );
-    // The BPF connect4 hook returns 0 to deny, which the kernel
-    // translates to EPERM (not ECONNREFUSED as you might expect).
-    let err = result.unwrap_err();
+    ebpf.detach().unwrap();
+
+    let err = result.expect_err("connect to VIP with no backends should fail");
     assert_eq!(
         err.kind(),
-        std::io::ErrorKind::PermissionDenied,
-        "expected EPERM from BPF deny, got: {err}"
+        std::io::ErrorKind::ConnectionRefused,
+        "a VIP with no backend is refused, not denied: {err}"
     );
+    let err = unknown_result.expect_err("connect to an unused VIP should fail");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "an unused VIP is refused, not denied: {err}"
+    );
+}
 
+/// #2570: a service whose backends are all unhealthy, as a new one's are
+/// until their health checks pass, has nothing to route to either, so it
+/// refuses the connect with `ECONNREFUSED` too.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_vip_whose_backends_are_all_unhealthy_refuses_the_connection() {
+    let mut ebpf = load_ebpf();
+    // A live listener, so a connect that reached it would succeed.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = ServiceId::new("default", "unhealthy-service");
+    let mut services = ServiceMap::new();
+    services
+        .register_app("unhealthy-service", "default", 7778, None)
+        .unwrap();
+    services
+        .add_backend(
+            &service,
+            BackendInstance {
+                instance_id: "unhealthy-0".to_string(),
+                node_ip: Ipv4Addr::LOCALHOST,
+                host_port: listener.local_addr().unwrap().port(),
+                healthy: false,
+                local: true,
+            },
+        )
+        .unwrap();
+    BpfServiceMap::new()
+        .sync_from_service_map(&services, &mut ebpf)
+        .unwrap();
+    let address = SocketAddr::new(VirtualIP::from_service_id(&service).0.into(), 7778);
+    let plain = TcpStream::connect_timeout(&address, Duration::from_secs(2));
+    let mapped = TcpStream::connect_timeout(&v4_mapped(address), Duration::from_secs(2));
     ebpf.detach().unwrap();
+
+    for (family, result) in [("IPv4", plain), ("v4-mapped", mapped)] {
+        let err = result.expect_err("no healthy backend, so no connection");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionRefused,
+            "{family}: a VIP with only unhealthy backends is refused, not denied: {err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1583,6 +1636,55 @@ async fn namespace_isolation_denies_cross_namespace_by_default() {
     // Forget the probe's identity so a reused cgroup id inherits nothing.
     firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, src_cgroup).ok();
     ebpf.detach().unwrap();
+}
+
+/// #2570: a service with no backend refuses its own namespace's callers
+/// with `ECONNREFUSED`, but another namespace's caller is still denied with
+/// `EPERM`, before the backend count is looked at, so the refusal can't tell
+/// it whether the service has any backends.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn an_empty_service_in_another_namespace_is_still_denied() {
+    use reliaburger::sesame::firewall;
+
+    let mut ebpf = load_ebpf();
+    let mut map = ServiceMap::new();
+    map.register_app("empty-dest", "backend-ns", 7779, None)
+        .unwrap();
+    let entry = map
+        .resolve(&ServiceId::new("backend-ns", "empty-dest"))
+        .unwrap()
+        .clone();
+    BpfServiceMap::new()
+        .update_backends_bpf(&mut ebpf, entry.vip, entry.port, &entry)
+        .expect("write backend entry");
+    let address = SocketAddr::new(entry.vip.0.into(), entry.port);
+
+    let outsider = ProbeCgroup::new("empty-outsider");
+    firewall::write_cgroup_namespace_entry(
+        &mut ebpf.bpf,
+        outsider.id,
+        entry.namespace_id.wrapping_add(1),
+    )
+    .unwrap();
+    let insider = ProbeCgroup::new("empty-insider");
+    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, insider.id, entry.namespace_id).unwrap();
+    let from_outside = outsider.connect(address);
+    let from_inside = insider.connect(address);
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, outsider.id).ok();
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, insider.id).ok();
+    ebpf.detach().unwrap();
+
+    assert!(
+        denied(&from_outside),
+        "another namespace is denied with EPERM: {from_outside:?}"
+    );
+    assert!(
+        from_inside
+            .as_ref()
+            .is_err_and(|error| error.contains("refused")),
+        "the service's own namespace is refused with ECONNREFUSED: {from_inside:?}"
+    );
 }
 
 /// An explicit grant must identify the destination service, not its bare name.

@@ -50,6 +50,26 @@ straight away. A resolver that didn't answer is tried after the others for
 10 seconds. Positive answers are cached for their TTL, at most 30 seconds, so
 a changed external record can take that long to reach containers.
 
+### When a connection is turned away
+
+A connection to a VIP fails in one of two ways, and the error says which:
+
+- `ECONNREFUSED` (connection refused): the service has no healthy instance
+  this node routes to yet. It's what a new service answers until its first
+  replica passes its health check and the cluster's routing reaches this
+  node, a few seconds later, and what a stopped service answers. Retry it,
+  as for a port with nothing listening.
+- `EPERM` (operation not permitted): something refused it on purpose. The
+  caller is in another namespace without an `allow_from` (see
+  [who may connect](#who-may-connect)), a Smoker fault drops or partitions it,
+  or this node has lost the leader (below).
+
+Before 0.3.5 the first case answered `EPERM` too, so a client started
+alongside a new service logged "Operation not permitted" for a few seconds
+until the service's first replica was routable. `relish apply --wait` now
+returns only once every node routes to every replica of a service it applied
+(see [waiting until it runs](01_deploy-an-app.md#waiting-until-it-runs)).
+
 ### When the council has no leader
 
 Each node routes to instances on other nodes only while the council leader

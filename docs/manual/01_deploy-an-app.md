@@ -537,6 +537,27 @@ that the new spec runs healthy on every node it's placed on, after the
 rolling deploy. Each line goes to stderr when something changes, with the
 seconds since the apply.
 
+An app with a `port` is a service, and it's ready only once every node
+routes to it as well: each node's own view of the service lists every
+running replica as a healthy backend, so a client's first connection works
+on any node. A replica runs on its node a few seconds before the other nodes
+learn about it, and until 0.3.5 `--wait` returned in between, so clients
+elsewhere got "Operation not permitted" for those seconds. In between, the
+line says which nodes don't route to it yet:
+
+```text
+[  12s] queue: 1/1 running; not routed yet from node-1, node-3
+[  14s] queue: ready, 1/1 running on node-2
+```
+
+A node that doesn't answer doesn't hold the wait. Through an entry node
+running 0.3.4 or older, which doesn't relay each node's routing, `--wait`
+goes by the running replicas alone and says so once:
+
+```text
+note: the cluster can't show each node's routing (it may run an older release); --wait doesn't wait for every node to route to the apps
+```
+
 A cluster whose leader runs 0.3.2 or older, such as one halfway through
 `relish upgrade` (which upgrades the leader last), can't say whether a
 rollout finished. `--wait` then counts only the instances that run the image
@@ -597,7 +618,8 @@ with `--dry-run` first, then apply it with `--wait`.
 With `-o json`, `apply --wait` answers in the same envelope as `relish
 agent` (see [working with an AI agent](16_working-with-an-ai-agent.md)):
 `ok` is `true` whenever the apply went through, `data.ready` says whether
-every app is ready, `data.apps` has each one's counts, phase and reason, and
+every app is ready, `data.apps` has each one's counts, phase and reason (and
+`routable`, whether every node routes to a service), and
 `next` points at `relish apps` for the ones that aren't. A failed apply is
 `ok: false` with an `error.code`. Without `--wait`, `apply -o json` prints
 the node's answer as before.

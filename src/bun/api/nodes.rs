@@ -212,6 +212,9 @@ pub(super) fn relay_peer_path(method: &axum::http::Method, path: &str) -> Option
         "v1/gitops",
         // `relish nodes` shows each node's version and usage.
         "v1/cluster/summary/node",
+        // `relish apply --wait` waits until every node routes to a
+        // service it applied (#2570).
+        "v1/resolve",
     ];
     let allowed = match *method {
         // `relish test` compares each node's own deploy history.
