@@ -187,8 +187,9 @@ class DeadlineCommand(unittest.TestCase):
         # waits 90 s for a process that ignores SIGTERM. The disks are
         # synced first.
         result, calls = self.run_deadline()
+        # The stub systemctl returns, as a reboot that failed would.
         self.assertEqual(calls, ["is-active -q boot-complete.target", "sync",
-                                 "reboot --force --force"])
+                                 "reboot --force --force", "sysrq b"])
         self.assertIn(f"reliaburger: counted boot not complete {deadline_seconds()} s after "
                       "the kernel started, forcing a reboot", result.stdout)
 
@@ -205,14 +206,22 @@ class DeadlineCommand(unittest.TestCase):
     def test_the_last_try_is_still_forced_to_reboot(self):
         result, calls = self.run_deadline(entry="reliaburger-os_2026.49.0+0-2.efi")
         self.assertEqual(calls, ["is-active -q boot-complete.target", "sync",
-                                 "reboot --force --force"])
+                                 "reboot --force --force", "sysrq b"])
 
     def test_a_third_try_staged_by_0_3_2_is_forced_to_reboot(self):
         # 0.3.0 to 0.3.2 gave an update three tries, so its third reads
         # +0-3, with the old version still on the ESP to fall back to.
         result, calls = self.run_deadline(entry="reliaburger-os_2026.50.0+0-3.efi")
         self.assertNotIn("out of tries", result.stdout)
-        self.assertEqual(calls[-1], "reboot --force --force")
+        self.assertEqual(calls[-2:], ["reboot --force --force", "sysrq b"])
+
+    def test_a_hung_sync_doesn_t_hold_the_deadline_up(self):
+        # The deadline is for a boot stuck in a call that doesn't return,
+        # and a stuck disk is one: sync gets 10 s, then the reboot goes on.
+        result, calls = self.run_deadline(sync_hangs=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("sync hasn't returned after 10 s", result.stdout)
+        self.assertEqual(calls[-2:], ["reboot --force --force", "sysrq b"])
 
 
 class DeadlineFallbackTime(unittest.TestCase):

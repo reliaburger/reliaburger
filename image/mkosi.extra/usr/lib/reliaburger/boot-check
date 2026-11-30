@@ -115,11 +115,38 @@ say_out_of_tries() {
 # its own timeout (bun 30 s, the rest 90 s); and even `--force`, which
 # skips the units, gives every process 90 s to go after SIGTERM, so one
 # process on the broken version that ignores it costs every try 90 s
-# (image/tests/hung-check.sh --failing). After the sync this is a power cut
-# the node already survives, on a version that has failed.
+# (image/tests/hung-check.sh --failing).
+#
+# Nothing here may wait for good either: the deadline is for a boot stuck
+# in a call that doesn't return, and a broken version's stuck disk (an mmc
+# driver regression, a wedged Btrfs) leaves `sync` waiting in the kernel,
+# where no signal ends it. So the sync gets 10 s, and so does systemctl,
+# which syncs again itself before it calls reboot(2). Then the kernel
+# reboots at once through sysrq (always open to root, whatever
+# kernel.sysrq says), syncing nothing. Each step runs in the background,
+# since a process stuck in the kernel can't be killed, and leaves a file
+# in /run when it returns. What reached the disk by then is all a reset
+# keeps: the try fails either way.
+sysrq=${BOOT_CHECK_SYSRQ:-/proc/sysrq-trigger}
+# Runs a command in the background and waits up to $1 s for it to return.
+bounded() {
+    limit=$1
+    shift
+    returned="$run/reliaburger-boot-check.$1-returned"
+    rm -f "$returned"
+    { "$@"; : >"$returned"; } &
+    waited=0
+    while [ ! -e "$returned" ] && [ "$waited" -lt "$limit" ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    [ -e "$returned" ]
+}
 reboot_now() {
-    sync
-    systemctl reboot --force --force
+    bounded 10 sync || say "reliaburger: sync hasn't returned after 10 s, rebooting anyway"
+    bounded 10 systemctl reboot --force --force
+    say "reliaburger: systemctl hasn't rebooted after 10 s, rebooting through sysrq"
+    echo b >"$sysrq"
 }
 if [ "${1:-}" = deadline ]; then
     if out_of_tries; then

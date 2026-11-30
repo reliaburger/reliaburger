@@ -1051,7 +1051,8 @@ back too, rather than staying cut off. And if a try hasn't passed its check
 the node forces a reboot, which uses the try up all the same; the console
 says `counted boot not complete 180 s after the kernel started`. A failed
 try reboots at once, without stopping its services one by one: the version
-has already failed. On a Wyse 3040, two tries should fall back in about 8
+has already failed. It waits at most 10 seconds for its disks to sync, so a
+disk that has stopped answering can't hold it up either. On a Wyse 3040, two tries should fall back in about 8
 and a half minutes, and two stuck ones in about 9 minutes 20. The lab
 timed the older three-try check at 10 min 28 s and 11 min 38 s; the
 two-try check's run on the Wyses is still to come.

@@ -25,6 +25,12 @@ which `BOOT_CHECK_ESP` stands in for: no other entry that's blessed or has
 tries left. Not by this image's tries, since the version that staged the
 entry chose them (0.3.0 to 0.3.2 gave three).
 
+A failed try syncs the disks and reboots, but never waits for good: a stuck
+disk leaves `sync` in the kernel, so the sync and systemctl get 10 s each,
+then the check reboots through sysrq. `BOOT_CHECK_SYSRQ` stands in for
+`/proc/sysrq-trigger`, and every run here sets it: the real one reboots the
+machine running the tests.
+
 The budget is counted in seconds since boot, not by the wall clock: a
 machine with a flat RTC battery boots behind, and its first NTP sync jumps
 the clock forward, which would otherwise use the budget up at once.
@@ -34,7 +40,9 @@ The test runs the script with stub `curl` (bun never answers, or answers
 after `HEALTHY_AFTER` calls), `ip` (one global address, or none with
 `NO_ADDRESS`), `sleep` (each call moves the stand-in uptime 10 s on), `date`
 (each call jumps a day, like a clock syncing),
-`systemctl` (which logs its arguments), `sync` and `journalctl`.
+`systemctl` (which logs its arguments; its reboot never returns with
+`REBOOT_HANGS`), `sync` (which never returns with `SYNC_HANGS`) and
+`journalctl`.
 
     python3 -m unittest discover -s image/tests -p 'test_boot_check.py'
 """
@@ -111,6 +119,10 @@ def end_hung(stub_dir):
 SECOND_TRY = "reliaburger-os_2026.49.0+1-1.efi"
 # The version the update came from, blessed, beside it on the ESP.
 PREVIOUS = "reliaburger-os_2026.48.0.efi"
+# A command that never returns, as one stuck in the kernel on a dead disk
+# wouldn't. It records its pid so the test can end it, and keeps none of the
+# check's files open.
+HANG = 'echo $$ >> "$STUB_DIR/hung.pids"\nexec /bin/sleep 120 </dev/null >/dev/null 2>&1\n'
 
 STUBS = {
     # Refused, until the HEALTHY_AFTER-th call if that's set.
@@ -128,8 +140,11 @@ STUBS = {
     "ip": '[ -n "${NO_ADDRESS:-}" ] && exit 0\n'
           'echo "2: enp1s0    inet 10.77.0.11/24 brd 10.77.0.255 scope global dynamic enp1s0"\n',
     # Both log to the same file, so the tests see their order.
-    "systemctl": 'echo "$*" >> "$STUB_DIR/systemctl.log"\n',
-    "sync": 'echo sync >> "$STUB_DIR/systemctl.log"\n',
+    "systemctl": 'echo "$*" >> "$STUB_DIR/systemctl.log"\n'
+                 'case "$1" in reboot) [ -n "${REBOOT_HANGS:-}" ] || exit 0 ;; *) exit 0 ;; esac\n'
+                 + HANG,
+    "sync": 'echo sync >> "$STUB_DIR/systemctl.log"\n'
+            '[ -n "${SYNC_HANGS:-}" ] || exit 0\n' + HANG,
     "journalctl": 'case "$*" in\n'
                   '  *reliaburger.service*) echo "bun: timed out waiting for replicated API credentials" ;;\n'
                   "esac\n",
@@ -227,10 +242,37 @@ class BootCheckTests(unittest.TestCase):
         # `--force` waits 90 s for a process that ignores SIGTERM
         # (hung-check.sh --failing). So the check syncs the disks itself
         # and has systemctl reboot the kernel directly (#2143).
-        result, calls = self.run_boot_check(counted=True)
+        sysrq = []
+        result, calls = self.run_boot_check(counted=True, sysrq_out=sysrq)
         self.assertEqual(calls[-2:], ["sync", "reboot --force --force"], result.stdout)
         self.assertEqual([call for call in calls if call.startswith("reboot")],
                          ["reboot --force --force"])
+        # The stub systemctl returns, as a reboot that failed would: sysrq
+        # is the last resort.
+        self.assertEqual(sysrq, ["b\n"])
+
+    def test_a_sync_that_never_returns_doesn_t_hold_the_reboot_up(self):
+        # A broken version's stuck disk leaves sync waiting in the kernel,
+        # where nothing kills it. The try must still end, or it's never
+        # used up and the node never falls back.
+        sysrq = []
+        result, calls = self.run_boot_check(counted=True, sync_hangs=True, sysrq_out=sysrq)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("reliaburger: sync hasn't returned after 10 s, rebooting anyway",
+                      result.stdout)
+        self.assertEqual(calls[-2:], ["sync", "reboot --force --force"])
+        self.assertEqual(sysrq, ["b\n"])
+
+    def test_a_reboot_stuck_in_its_own_sync_ends_through_sysrq(self):
+        # systemctl syncs again before it calls reboot(2), and that sync
+        # can hang too. sysrq reboots the kernel without syncing.
+        sysrq = []
+        result, calls = self.run_boot_check(counted=True, sync_hangs=True, reboot_hangs=True,
+                                            sysrq_out=sysrq)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("reliaburger: systemctl hasn't rebooted after 10 s, rebooting through "
+                      "sysrq", result.stdout)
+        self.assertEqual(sysrq, ["b\n"])
 
     def test_a_clock_jumping_forward_leaves_a_counted_boot_its_budget(self):
         # bun answers on the third try, 20 s in, while the wall clock leaps
@@ -399,7 +441,7 @@ class BootCheckUnitTests(unittest.TestCase):
                 / "reliaburger-boot-check.service").read_text()
         service = unit.split("[Service]", 1)[1].split("\n[", 1)[0]
         self.assertIn("\nUnsetEnvironment=BOOT_CHECK_EFIVARS BOOT_CHECK_UPTIME BOOT_CHECK_RUN "
-                      "BOOT_CHECK_KMSG BOOT_CHECK_ESP\n", service)
+                      "BOOT_CHECK_KMSG BOOT_CHECK_ESP BOOT_CHECK_SYSRQ\n", service)
 
     def test_the_check_never_waits_for_the_network(self):
         # Ordered after the network, a version whose network never came up

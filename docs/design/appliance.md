@@ -612,10 +612,26 @@ to cut it short. Once one starts, the deadline's timer is stopped. An
 orderly one stops each unit in turn with its own timeout (bun 30 s, the
 rest 90 s), and even `--force`, which skips the units, gives every process
 90 s to go after SIGTERM: in QEMU, one process that ignored it held each
-try 90 s past its check either way (`hung-check.sh --failing`). After the
-sync, it's a power cut on a version that has already failed. A hardware
-watchdog (`RuntimeWatchdogSec=`) would also cover a kernel or PID 1 that
-hangs; it isn't armed.
+try 90 s past its check either way (`hung-check.sh --failing`). Neither
+step may wait for good either. A broken version's stuck disk (an mmc
+driver regression, a wedged Btrfs) leaves `sync` waiting in the kernel,
+where no signal ends it, and systemctl syncs again before it calls
+`reboot(2)`. So each runs in the background with 10 s to return, and then
+the check writes `b` to `/proc/sysrq-trigger`, which reboots the kernel at
+once without syncing (root can always write it, whatever `kernel.sysrq`
+says; the image leaves it at Ubuntu's 176, which allows reboot from the
+keyboard too). The try is used up either way.
+
+After the sync, the reboot is a reset on a version that has already
+failed. bun's Raft log is fsynced on every append
+(`src/council/durable_log.rs`), so we know of nothing a reset there loses,
+but our power-cut evidence doesn't cover that case yet: the storage lanes
+of `qualify-power-cut-reboot.sh` don't include Raft, and
+`qualify-power-cut-endurance.sh` cuts a one-node quickstart in a Lima VM,
+not an appliance's Btrfs data partition on eMMC, or a council losing a
+voter mid-commit. The three-Wyse smart-plug run (#2067) is what would. A
+hardware watchdog (`RuntimeWatchdogSec=`) would also cover a kernel or PID
+1 that hangs; it isn't armed.
 
 The deadline runs the check's own script (`boot-check deadline`), so the two
 agree on what a counted boot is. `LoaderBootCountPath` means systemd-boot
