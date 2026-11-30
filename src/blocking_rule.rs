@@ -32,12 +32,15 @@
 //!   filesystem journal. Async code opens through
 //!   `crate::off_runtime_drop`, whose files close on the blocking pool;
 //! - owning a `std::fs::File` in async code, which closes it where it's
-//!   dropped (#2565), wherever the type says so: an async function's
-//!   by-value parameter or a typed `let` whose type is or holds one
+//!   dropped (#2565), wherever the type says so: a by-value parameter of
+//!   an async function, a trait's default `async fn` or an `async`
+//!   closure, or a typed `let` whose type is or holds one
 //!   (`BufReader<File>`, `Option<File>`), and a closure handed off the
 //!   runtime that returns one, by its declared return type or because its
-//!   last expression opens it. A borrow drops nothing, and a
-//!   `DropOffRuntime` closes on the blocking pool;
+//!   last expression opens it. A borrow drops nothing, a `DropOffRuntime`
+//!   closes on the blocking pool, and so does a parameter the body moves
+//!   into a closure it hands off the runtime (`spawn_blocking(move ||
+//!   drop(file))`);
 //! - a call of a synchronous crate function that is blocking (#1860): one
 //!   whose own code makes one of the calls above, or calls another such
 //!   function, however deep. The rule reads every file once to collect
@@ -92,7 +95,7 @@
 //! inherit their sites; `relish mcp`, which is long-lived, calls the first
 //! off the runtime.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use syn::spanned::Spanned;
@@ -636,18 +639,36 @@ impl FileVisitor<'_> {
         }
     }
 
-    /// Note each by-value parameter of an async function whose drop closes
-    /// a `std::fs::File` at the end of the call, on the worker (#2565).
-    fn record_owned_parameters<'p>(&mut self, inputs: impl Iterator<Item = &'p syn::FnArg>) {
-        for input in inputs {
-            let syn::FnArg::Typed(parameter) = input else {
-                continue;
-            };
-            if self.owns_std_file(&parameter.ty) {
-                let name = binding_name(&parameter.pat);
+    /// Note each by-value parameter of an async function or closure whose
+    /// drop closes a `std::fs::File` at the end of the call, on the worker
+    /// (#2565). A parameter named in `handed_off` went to a closure on the
+    /// blocking pool, which closes it there.
+    fn record_owned_parameters<'p>(
+        &mut self,
+        parameters: impl Iterator<Item = &'p syn::PatType>,
+        handed_off: &BTreeSet<String>,
+    ) {
+        for parameter in parameters {
+            let name = binding_name(&parameter.pat);
+            if self.owns_std_file(&parameter.ty) && !handed_off.contains(&name) {
                 self.record_in_async(format!("{name}: {STD_FILE_DROPPED}"), parameter.span());
             }
         }
+    }
+
+    /// The names that code `walk` visits hands to a closure run off the
+    /// runtime: a file moved into `spawn_blocking(move || ..)` is dropped
+    /// on the blocking pool, not where the async code would drop it. It
+    /// counts a name the closure mentions anywhere in the body, so a file
+    /// handed off on one branch and dropped on another passes: without
+    /// types, the rule can't follow moves.
+    fn handed_off(&self, walk: impl FnOnce(&mut HandedOff<'_, '_>)) -> BTreeSet<String> {
+        let mut finder = HandedOff {
+            visitor: self,
+            names: BTreeSet::new(),
+        };
+        walk(&mut finder);
+        finder.names
     }
 
     /// Whether a method chain starts at a `std::fs::OpenOptions::new()`.
@@ -871,6 +892,72 @@ impl FileVisitor<'_> {
     }
 }
 
+/// Finds the names a body hands to closures that run off the runtime, for
+/// [`FileVisitor::handed_off`].
+struct HandedOff<'v, 'a> {
+    visitor: &'v FileVisitor<'a>,
+    names: BTreeSet<String>,
+}
+
+impl HandedOff<'_, '_> {
+    fn note_closures<'e>(&mut self, args: impl Iterator<Item = &'e syn::Expr>) {
+        for arg in args {
+            if let syn::Expr::Closure(closure) = arg
+                && closure.asyncness.is_none()
+            {
+                let mut mentions = Mentions::default();
+                for input in &closure.inputs {
+                    mentions.visit_pat(input);
+                }
+                mentions.visit_expr(&closure.body);
+                // A name the closure binds itself is its own, not the
+                // async code's: `let file = tempfile()?` inside it.
+                let outer = mentions.names.difference(&mentions.bound);
+                self.names.extend(outer.cloned());
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for HandedOff<'_, '_> {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(function) = call.func.as_ref()
+            && self.visitor.off_runtime_function(&function.path)
+        {
+            self.note_closures(call.args.iter());
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if self.visitor.off_runtime_method(call) {
+            self.note_closures(call.args.iter());
+        }
+        syn::visit::visit_expr_method_call(self, call);
+    }
+}
+
+/// The single-segment names an expression mentions (`file` in
+/// `drop(file)` or `file.sync_all()`), and the names it binds.
+#[derive(Default)]
+struct Mentions {
+    names: BTreeSet<String>,
+    bound: BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for Mentions {
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        if let Some(name) = path.path.get_ident() {
+            self.names.insert(name.to_string());
+        }
+    }
+
+    fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
+        self.bound.insert(pattern.ident.to_string());
+        syn::visit::visit_pat_ident(self, pattern);
+    }
+}
+
 /// The name a pattern binds, for a hit's text: `file` for `mut file`, `_`
 /// for anything that isn't a single name.
 fn binding_name(pattern: &syn::Pat) -> String {
@@ -878,6 +965,14 @@ fn binding_name(pattern: &syn::Pat) -> String {
         syn::Pat::Ident(binding) => binding.ident.to_string(),
         _ => "_".to_string(),
     }
+}
+
+/// A signature's typed parameters: every one but `self`.
+fn typed_inputs(signature: &syn::Signature) -> impl Iterator<Item = &syn::PatType> {
+    signature.inputs.iter().filter_map(|input| match input {
+        syn::FnArg::Typed(parameter) => Some(parameter),
+        syn::FnArg::Receiver(_) => None,
+    })
 }
 
 /// The chain from a blocking crate function down to its blocking call:
@@ -946,7 +1041,8 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
         let mut key = self.module.clone();
         key.push(name.clone());
         self.with_function(name, is_async, Some(key.join("::")), |this| {
-            this.record_owned_parameters(item.sig.inputs.iter());
+            let handed_off = this.handed_off(|finder| finder.visit_block(&item.block));
+            this.record_owned_parameters(typed_inputs(&item.sig), &handed_off);
             this.visit_block(&item.block);
         });
     }
@@ -962,7 +1058,8 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
             .last()
             .map(|ty| format!("{}::{name}", ty.join("::")));
         self.with_function(name, is_async, key, |this| {
-            this.record_owned_parameters(item.sig.inputs.iter());
+            let handed_off = this.handed_off(|finder| finder.visit_block(&item.block));
+            this.record_owned_parameters(typed_inputs(&item.sig), &handed_off);
             this.visit_block(&item.block);
         });
     }
@@ -976,6 +1073,8 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
         };
         let is_async = item.sig.asyncness.is_some();
         self.with_function(item.sig.ident.to_string(), is_async, None, |this| {
+            let handed_off = this.handed_off(|finder| finder.visit_block(block));
+            this.record_owned_parameters(typed_inputs(&item.sig), &handed_off);
             this.visit_block(block);
         });
     }
@@ -1047,7 +1146,15 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
 
     fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
         if closure.asyncness.is_some() {
-            self.as_async(|this| syn::visit::visit_expr_closure(this, closure));
+            self.as_async(|this| {
+                let handed_off = this.handed_off(|finder| finder.visit_expr(&closure.body));
+                let parameters = closure.inputs.iter().filter_map(|input| match input {
+                    syn::Pat::Type(parameter) => Some(parameter),
+                    _ => None,
+                });
+                this.record_owned_parameters(parameters, &handed_off);
+                syn::visit::visit_expr_closure(this, closure);
+            });
         } else {
             // A synchronous closure in async code usually runs inline (an
             // iterator adapter, say), so it inherits its context.
@@ -1918,4 +2025,49 @@ fn the_rule_flags_std_files_dropped_in_async_code() {
         async fn owns(file: File) {}
     "#;
     assert_eq!(found_in("src/x.rs", tokio_file), pairs(&[]));
+}
+
+/// The same holds wherever an async body takes a file by value: a trait's
+/// default `async fn` and an `async` closure's parameter. And a file the
+/// body hands to a closure on the blocking pool closes there, not on the
+/// worker, so it isn't a hit (#2565 review).
+#[test]
+fn the_rule_follows_owned_files_into_traits_closures_and_the_pool() {
+    let source = r#"
+        use std::fs::File;
+        use tokio::task::spawn_blocking;
+        trait Sink {
+            async fn take(&self, file: File) {}
+            async fn declared(&self, file: File);
+            fn sync_default(&self, file: File) {}
+        }
+        async fn closures() {
+            let handler = async |file: File| {};
+            let borrowed = async |file: &File| {};
+            let sync = |file: File| {};
+        }
+        async fn hands_off(file: File, other: File) {
+            spawn_blocking(move || drop(file)).await;
+        }
+        async fn closes_on_the_pool(file: File) {
+            tokio::task::spawn_blocking(move || {
+                file.sync_all()?;
+                Ok(())
+            })
+            .await;
+        }
+        async fn only_borrows_it_inline(file: File) {
+            let length = (|| file.metadata())();
+        }
+    "#;
+    let dropped = "std::fs::File (closed where it's dropped)";
+    assert_eq!(
+        found_in("src/x.rs", source),
+        pairs(&[
+            ("take", &format!("file: {dropped}")),
+            ("closures", &format!("file: {dropped}")),
+            ("hands_off", &format!("other: {dropped}")),
+            ("only_borrows_it_inline", &format!("file: {dropped}")),
+        ])
+    );
 }

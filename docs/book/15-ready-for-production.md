@@ -9920,6 +9920,25 @@ That's the `ext4_orphan_del` shape exactly, but in a CLI that has no loop
 to stall, so they joined the baseline with the CLI's other sites. Bun
 had none left.
 
+A cold review found two holes and one false alarm. The parameter check
+ran for free functions and `impl` methods, but not for a trait's default
+`async fn` body, nor for an `async |file: File|` closure, so both now
+check their parameters the same way. The false alarm was the fix itself:
+`async fn f(file: File) { spawn_blocking(move || drop(file)).await }`
+hands the file to the pool, which closes it there, yet the rule flagged
+it and would have asked for a `BLOCKING-OK`. Before it checks a
+function's parameters, the rule now walks the body once with a second,
+smaller `Visit` implementation, `HandedOff`, which collects every name
+mentioned in a closure handed to `spawn_blocking` or one of the other
+off-runtime calls. A parameter on that list isn't a hit. `HandedOff`
+holds a shared borrow of the main visitor (`&'v FileVisitor<'a>`), so it
+can ask the same `off_runtime_function` question without copying the
+rules. The borrow ends before the main visitor records anything, which
+needs `&mut self`, and the compiler checks that order for us. Without
+types it can't follow a move, so a file handed off on one branch and
+dropped on the other still passes. That trade favours fewer false
+alarms over catching every last drop.
+
 What it still can't see is a value that holds a file with no type
 written where async code gets it: the `Arc<TaskResultIndex>` above looks
 like any other `Arc`, and `let index = spawn_blocking(..).await?` says
