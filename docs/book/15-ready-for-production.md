@@ -9888,10 +9888,43 @@ neither counts. It doesn't follow a synchronous helper that reads this
 way: every decoder reads an in-memory buffer with the same methods, and
 a helper that opens its own file is caught by the open already.
 
-What it still can't see is a value that holds a file, dropped in async
-code: the `Arc<TaskResultIndex>` above looks like any other `Arc`. That
-needs types, and those we wrapped by hand. The CLI's sites went into the
-baseline; `relish` has no loop to stall.
+Then it learnt to flag dropping a `std::fs::File` in async code, at
+least where the type is written down. An async function that takes a
+`File` by value owns it, and closes it when it returns, on a worker. So
+does one that binds `let file: File`, or a `BufReader<File>`, or an
+`Option<File>`: the rule walks the type's generic arguments, stops at a
+reference (a borrow drops nothing) and stops at `DropOffRuntime`. The
+other way a file reaches async code is back from the blocking pool, so
+the rule also looks at each closure it hands to `spawn_blocking`. One
+that declares `-> io::Result<File>`, or whose last expression is a
+`File::open`, an `OpenOptions` chain's `.open()`, or one of those behind
+`?`, `Ok(..)` or `.map_err(..)`, returns a file for async code to drop.
+`File::open(path).map(DropOffRuntime::new)` doesn't count: by then it's
+wrapped.
+
+`syn` parses a closure's return type into a `syn::ReturnType`, an enum
+with two variants: `Default` when none is written and `Type(arrow, ty)`
+when one is. That's why the check is a `match`, one arm per variant:
+
+```rust
+let returns_file = match &closure.output {
+    syn::ReturnType::Type(_, ty) => self.owns_std_file(ty),
+    syn::ReturnType::Default => self.opens_std_file(&closure.body),
+};
+```
+
+The first pass over the crate found four such files, all in the
+`relish` quickstart: an anonymous `tempfile()` bundle, built on the
+blocking pool and handed to a Lima or SSH child as its standard input.
+That's the `ext4_orphan_del` shape exactly, but in a CLI that has no loop
+to stall, so they joined the baseline with the CLI's other sites. Bun
+had none left.
+
+What it still can't see is a value that holds a file with no type
+written where async code gets it: the `Arc<TaskResultIndex>` above looks
+like any other `Arc`, and `let index = spawn_blocking(..).await?` says
+nothing about what came back. That needs types, and those we wrapped by
+hand.
 
 The test is the first in the loop harness to show the 0.3.4 shape
 exactly. `a_close_stalled_on_another_task_does_not_hold_a_consumer_turn_past_its_deadline`
