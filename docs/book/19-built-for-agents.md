@@ -5504,7 +5504,9 @@ pub enum Teardown {
 which serialises as `{"kind": "command", "run": "relish local destroy --name
 laptop --yes"}` or `{"kind": "manual", "chapter": "getting-started",
 "reason": "..."}`. An agent reads `kind` and knows whether it has a command to
-quote or steps to walk through. Here, unlike the envelope earlier in this
+quote or steps to walk through. The playbook's last step says which: quote
+`run` for a laptop cluster, and for one over SSH read the chapter and give
+your human its steps for each machine, since there's no command to quote. Here, unlike the envelope earlier in this
 chapter, internal tagging is exactly right: the tag is a real field with a
 fixed set of values, not a `bool` serde can't use as one.
 
@@ -5555,6 +5557,19 @@ checked.
   and for one over SSH with insta, checks that no token appears in it, and
   that the human lines still lead with "ready in" (two release scripts grep
   for it) and end with any warning.
+- The same file holds the playbook to the report (#2557). An agent quotes the
+  fields the playbook names, so a field renamed on either side leaves it
+  quoting nothing, and no test noticed. Now one reads the playbook out of the
+  manual as `relish` embeds it, takes every word in backticks after "one JSON
+  document to stdout:" in step 4, plus each "the report's `teardown`", and
+  checks each is a key in both the laptop and the SSH JSON. A second checks
+  the other way: every key is named, or is on a short list of facts about the
+  run (`seconds`, `stages` and the rest) that nobody needs telling. That half
+  caught `root_backup` on its first run. The report had carried the only copy
+  of the root CA's key since #709, and the playbook never told the agent to
+  mention it. A third follows an SSH cluster's `Teardown::Manual` to the
+  chapter it names, and checks that the removal steps are there and that the
+  playbook sends the agent to read them.
 - `src/bin/relish.rs`'s refusal test now has the guided `setup` refusing JSON
   and `setup --quickstart` and `setup --ssh` taking it.
 - `tests/suite/cloud_init.rs` holds the snippet to the code it serves, since

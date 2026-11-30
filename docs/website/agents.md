@@ -1447,10 +1447,11 @@ Neither asks anything. SSH runs with `BatchMode`, so a key that wants a
 passphrase fails at once instead of waiting. Progress goes to stderr and, when
 the cluster is up, one JSON document to stdout: `nodes`, the `api` endpoint,
 the `app` address, the `context` file holding the admin credential (never the
-credential itself), `back_up` for a cluster over SSH, `next`, `teardown` and
-`warnings`. Quote it rather than paraphrase it. A warning means the `next`
-commands will fail until it's dealt with, and it says how, usually a firewall
-rule. If setup stops, run the same command again: it resumes.
+credential itself), `back_up` for a cluster over SSH, `root_backup` (the
+root CA's key, to move offline), `next`, `teardown` and `warnings`. Quote it
+rather than paraphrase it. A warning means the `next` commands will fail until
+it's dealt with, and it says how, usually a firewall rule. If setup stops,
+run the same command again: it resumes.
 
 ### 5. Show them around
 
@@ -1465,12 +1466,15 @@ over SSH, use the `app` address from the report.
 ### 6. Leave a summary and the way out
 
 Finish with a short summary: where the cluster runs, its nodes, the API and
-the app, where the admin credential lives, what to back up, what it costs per
-month, and how to remove it: the report's `teardown`, plus the provider's
-delete command for every machine you made. Then suggest a read-only token for
-your next session (see "A read-only token"), and `relish agent setup` to
-wire Reliaburger into your human's agent clients (see "Wiring up your
-agent"); it only shows the change until they add `--yes`:
+the app, where the admin credential lives, what to back up and move offline,
+what it costs per month, and how to remove it: the report's `teardown`, plus
+the provider's delete command for every machine you made. On this computer
+`teardown` is `"kind": "command"`: quote its `run`. Over SSH it's
+`"kind": "manual"`, as no command does it yet: give your human the steps in
+`relish agent manual show getting-started` for each machine they keep. Then
+suggest a read-only token for your next session (see "A read-only token"),
+and `relish agent setup` to wire Reliaburger into your human's agent clients
+(see "Wiring up your agent"); it only shows the change until they add `--yes`:
 
 ```sh
 relish agent setup

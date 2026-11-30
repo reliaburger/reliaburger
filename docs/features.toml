@@ -93,10 +93,10 @@ name = "Agent-guided setup"
 status = "alpha"
 since = "0.2.7"
 summary = "Paste one line into a coding agent and it follows a playbook: asks where the cluster should run, then installs and builds it."
-restrictions = "The agent does the typing and you make the decisions. On a cloud, it checks prices and asks before creating anything that costs money."
+restrictions = "The agent does the typing and you make the decisions. On a cloud, it checks prices and asks before creating anything that costs money. No command removes a cluster built over SSH yet, so for one the agent gives you the manual's steps for each machine."
 issues = []
 docs = ["docs/manual/16_working-with-an-ai-agent.md#setting-up-a-cluster-for-your-human"]
-evidence = "New in 0.2.7 (homepage install section, agents page). No qualification record runs the playbook end to end; the 0.2.7 exit test (qualification/2026-11-06-v0.2.7-exit-test.md) covers diagnosis, not setup."
+evidence = "New in 0.2.7 (homepage install section, agents page). Since 0.3.5 a portable test checks that every report field the playbook names is in both setups' `-o json` reports, and that an SSH cluster's teardown points to removal steps that exist (#2557). No qualification record runs the playbook end to end; the 0.2.7 exit test (qualification/2026-11-06-v0.2.7-exit-test.md) covers diagnosis, not setup."
 needs_maintainer = "Alpha because no recorded run of the playbook exists, on a laptop or a cloud. Beta if you've run it yourself and want to say so."
 
 [[group.feature]]
