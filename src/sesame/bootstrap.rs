@@ -16,25 +16,25 @@ use super::types::SecurityState;
 /// Errors from loading bootstrap material off disk.
 #[derive(Debug, thiserror::Error)]
 pub enum BootstrapError {
-    #[error("failed to read {path:?}: {source}")]
+    #[error("failed to read {path:?}: {cause}")]
     Read {
         path: PathBuf,
-        source: std::io::Error,
+        cause: std::io::Error,
     },
 
-    #[error("master key {path:?} is not valid hex: {source}")]
+    #[error("master key {path:?} is not valid hex: {cause}")]
     InvalidHex {
         path: PathBuf,
-        source: hex::FromHexError,
+        cause: hex::FromHexError,
     },
 
     #[error("master key {path:?} must be 32 bytes, got {actual}")]
     WrongLength { path: PathBuf, actual: usize },
 
-    #[error("failed to parse security bootstrap {path:?}: {source}")]
+    #[error("failed to parse security bootstrap {path:?}: {cause}")]
     InvalidJson {
         path: PathBuf,
-        source: serde_json::Error,
+        cause: serde_json::Error,
     },
 
     #[error("{path:?} is readable by group or other (mode {mode:#o}); expected 0600")]
@@ -59,7 +59,7 @@ fn check_permissions(path: &Path) -> Result<(), BootstrapError> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path).map_err(|source| BootstrapError::Read {
         path: path.to_path_buf(),
-        source,
+        cause: source,
     })?;
     let mode = meta.permissions().mode();
     // Any group (0o070) or other (0o007) permission bit set is too open.
@@ -96,11 +96,11 @@ pub fn load_master_key(path: &Path) -> Result<[u8; 32], BootstrapError> {
     check_permissions(path)?;
     let contents = std::fs::read_to_string(path).map_err(|source| BootstrapError::Read {
         path: path.to_path_buf(),
-        source,
+        cause: source,
     })?;
     let bytes = hex::decode(contents.trim()).map_err(|source| BootstrapError::InvalidHex {
         path: path.to_path_buf(),
-        source,
+        cause: source,
     })?;
     bytes
         .as_slice()
@@ -116,11 +116,11 @@ pub fn load_bootstrap_state(path: &Path) -> Result<SecurityState, BootstrapError
     check_permissions(path)?;
     let contents = std::fs::read_to_string(path).map_err(|source| BootstrapError::Read {
         path: path.to_path_buf(),
-        source,
+        cause: source,
     })?;
     serde_json::from_str(&contents).map_err(|source| BootstrapError::InvalidJson {
         path: path.to_path_buf(),
-        source,
+        cause: source,
     })
 }
 

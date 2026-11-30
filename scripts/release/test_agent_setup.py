@@ -218,5 +218,40 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn(KEY, stdout)
 
 
+    def test_not_found_passes_only_a_not_found_failure_envelope(self):
+        gone = {"ok": False, "command": "local status", "error": {"code": "not_found"}}
+        cases = [
+            (gone, 0),
+            (dict(gone, ok=True), 1),
+            (dict(gone, error={"code": "internal"}), 1),
+            ({"name": "laptop", "nodes": []}, 1),
+        ]
+        for envelope, expected in cases:
+            path = self.write("status.json", json.dumps(envelope))
+            self.assertEqual(self.run_main("not-found", str(path))[0], expected, envelope)
+        empty = self.write("status.json", "")
+        status, _, stderr = self.run_main("not-found", str(empty))
+        self.assertEqual(status, 1)
+        self.assertIn("not one JSON document", stderr)
+
+
+class StagedInstallScriptTest(unittest.TestCase):
+    """qualify-staged-install.sh --agent, read as text: it runs only in a gate."""
+
+    SCRIPT = (Path(__file__).with_name("qualify-staged-install.sh")).read_text()
+
+    def test_the_teardown_check_wants_exit_5_and_the_not_found_envelope(self):
+        # Any non-zero exit used to pass, a crash included (#2577 review).
+        self.assertIn('local status --name "$cluster" -o json', self.SCRIPT)
+        self.assertIn('[ "$status" -eq 5 ]', self.SCRIPT)
+        self.assertIn('"$agent_setup" not-found', self.SCRIPT)
+        self.assertNotIn('[ "$status" -ne 0 ] && [ -z "$left" ]', self.SCRIPT)
+
+    def test_setup_log_is_written_before_it_is_grepped(self):
+        # Bash doesn't wait for a `>(tee ...)` process substitution, so the
+        # grep after setup could read the log before tee had written it.
+        self.assertNotIn("2> >(tee", self.SCRIPT)
+        self.assertIn('| tee "$evidence/setup.log" >&2', self.SCRIPT)
+
 if __name__ == "__main__":
     unittest.main()

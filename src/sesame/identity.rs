@@ -41,14 +41,20 @@ pub enum IdentityError {
     #[error("failed to sign workload certificate: {0}")]
     SignFailed(String),
     #[error("failed to write identity files: {0}")]
-    WriteFailed(#[from] std::io::Error),
+    WriteFailed(std::io::Error),
     #[error("invalid identity file {file}: {reason}")]
     InvalidFile { file: String, reason: String },
     #[error("OIDC error: {0}")]
-    Oidc(#[from] super::oidc::OidcError),
+    Oidc(super::oidc::OidcError),
     #[error("CA error: {0}")]
-    Ca(#[from] super::ca::CaError),
+    Ca(super::ca::CaError),
 }
+
+crate::error_chain::cause_from!(
+    IdentityError::WriteFailed(std::io::Error),
+    IdentityError::Oidc(super::oidc::OidcError),
+    IdentityError::Ca(super::ca::CaError),
+);
 
 // ---------------------------------------------------------------------------
 // Worker-side: CSR generation

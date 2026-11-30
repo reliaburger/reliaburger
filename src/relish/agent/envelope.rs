@@ -140,6 +140,18 @@ pub enum CommandName {
     #[serde(rename = "local status")]
     #[value(skip)]
     LocalStatus,
+    /// `relish local start -o json`, when there's no such cluster.
+    #[serde(rename = "local start")]
+    #[value(skip)]
+    LocalStart,
+    /// `relish local stop -o json`, when there's no such cluster.
+    #[serde(rename = "local stop")]
+    #[value(skip)]
+    LocalStop,
+    /// `relish local destroy -o json`, when there's no such cluster.
+    #[serde(rename = "local destroy")]
+    #[value(skip)]
+    LocalDestroy,
 }
 
 impl CommandName {
@@ -184,6 +196,9 @@ impl CommandName {
             CommandName::Status => "status",
             CommandName::Apply => "apply",
             CommandName::LocalStatus => "local status",
+            CommandName::LocalStart => "local start",
+            CommandName::LocalStop => "local stop",
+            CommandName::LocalDestroy => "local destroy",
         }
     }
 

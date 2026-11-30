@@ -241,3 +241,27 @@ fn local_status_json_for_a_missing_cluster_is_a_not_found_envelope() {
         "{envelope}"
     );
 }
+
+/// Start, stop and destroy of a cluster that isn't there exit 5 as status
+/// does, so with `-o json` they print the same `not_found` envelope: an
+/// agent that reads exit 5 finds its reason on stdout (#2577 review).
+#[test]
+fn local_start_stop_and_destroy_json_for_a_missing_cluster_are_not_found_envelopes() {
+    let home = tempfile::tempdir().unwrap();
+    for (action, extra) in [("start", None), ("stop", None), ("destroy", Some("--yes"))] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_relish"));
+        command.args(["local", action, "--name", "gone", "-o", "json"]);
+        command.args(extra);
+        let output = command
+            .env("RELIABURGER_HOME", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5), "{action}: {output:?}");
+        assert!(output.stderr.is_empty(), "{action}: {output:?}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{action}: {error}: {output:?}"));
+        assert_eq!(envelope["ok"], false, "{envelope}");
+        assert_eq!(envelope["command"], format!("local {action}"), "{envelope}");
+        assert_eq!(envelope["error"]["code"], "not_found", "{envelope}");
+    }
+}

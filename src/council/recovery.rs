@@ -51,7 +51,7 @@ pub enum RecoveryError {
     )]
     FencedSource { path: String, fenced_by: u64 },
     #[error("backup: {0}")]
-    Backup(#[from] crate::council::backup::BackupError),
+    Backup(crate::council::backup::BackupError),
     #[error("no backup found at {url}")]
     NoBackup { url: String },
     #[error(
@@ -93,6 +93,8 @@ pub enum RecoveryError {
     )]
     NotFenced { path: String },
 }
+
+crate::error_chain::cause_from!(RecoveryError::Backup(crate::council::backup::BackupError),);
 
 /// Offline re-enrolment of a voter fenced out by a recovery (#424): drop the
 /// replaced council's Raft state (log, snapshot and fence record) so the next

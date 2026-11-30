@@ -54,7 +54,7 @@ const NO_EXIT_CODE: i32 = i32::MIN;
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
     #[error("ledger I/O failed: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[error("{path} isn't a task ledger (bad magic)")]
     BadMagic { path: PathBuf },
     #[error("ledger block at byte {offset} is corrupt and isn't the last block")]
@@ -64,6 +64,8 @@ pub enum LedgerError {
     #[error("the ledger writer has stopped")]
     WriterStopped,
 }
+
+crate::error_chain::cause_from!(LedgerError::Io(std::io::Error),);
 
 /// When buffered records must be written and fsynced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

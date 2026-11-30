@@ -99,8 +99,10 @@ pub enum SnapshotError {
     Btrfs(String),
 
     #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 }
+
+crate::error_chain::cause_from!(SnapshotError::Io(std::io::Error),);
 
 /// Version of [`SnapshotMeta`]'s on-disk format.
 pub const SNAPSHOT_META_SCHEMA: u32 = 2;

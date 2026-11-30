@@ -22,6 +22,7 @@ pub mod compatibility;
 pub mod config;
 pub mod council;
 pub(crate) mod durable;
+pub mod error_chain;
 pub mod file_lock;
 pub mod firewall;
 // Fuzz target bodies (#1398): the crate's own tests and the `fuzz/` crate only.

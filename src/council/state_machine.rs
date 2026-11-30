@@ -58,7 +58,7 @@ pub enum SnapshotStoreError {
     #[error("snapshot version marker is malformed: expected 4 bytes, found {found}")]
     MalformedVersion { found: usize },
     #[error("snapshot present but failed to decode: {0}")]
-    Decode(#[from] serde_json::Error),
+    Decode(serde_json::Error),
     #[error(
         "raft log purged up to index {purged_index} but no snapshot exists to cover it; compacted state cannot be reconstructed"
     )]
@@ -71,8 +71,13 @@ pub enum SnapshotStoreError {
         snapshot_index: u64,
     },
     #[error("raft log store read failed: {0}")]
-    LogRead(#[from] StorageError<u64>),
+    LogRead(StorageError<u64>),
 }
+
+crate::error_chain::cause_from!(
+    SnapshotStoreError::Decode(serde_json::Error),
+    SnapshotStoreError::LogRead(StorageError<u64>),
+);
 
 #[cfg(test)]
 thread_local! {

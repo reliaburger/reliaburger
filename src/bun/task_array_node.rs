@@ -373,9 +373,9 @@ pub enum TaskArrayNodeError {
     #[error(transparent)]
     Ledger(#[from] LedgerError),
     #[error("task array file I/O failed: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[error("blocking task failed: {0}")]
-    Join(#[from] tokio::task::JoinError),
+    Join(tokio::task::JoinError),
     #[error("busy: an earlier sync's disk work has not finished, so this node's disk may be stuck")]
     SyncBusy,
     #[error(
@@ -383,6 +383,11 @@ pub enum TaskArrayNodeError {
     )]
     AlreadyFinished { batch_id: u64 },
 }
+
+crate::error_chain::cause_from!(
+    TaskArrayNodeError::Io(std::io::Error),
+    TaskArrayNodeError::Join(tokio::task::JoinError),
+);
 
 /// Runs task attempts: real processes on a node, a fake in tests.
 ///

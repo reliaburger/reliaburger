@@ -6,14 +6,14 @@ use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("failed to read config file {path}: {source}")]
+    #[error("failed to read config file {path}: {cause}")]
     ReadFile {
         path: PathBuf,
-        source: std::io::Error,
+        cause: std::io::Error,
     },
 
     #[error("failed to parse TOML: {0}")]
-    TomlParse(#[from] toml::de::Error),
+    TomlParse(toml::de::Error),
 
     #[error("invalid resource value {value:?}: {reason}")]
     InvalidResourceValue { value: String, reason: String },
@@ -61,13 +61,15 @@ pub enum ConfigError {
     RedactionPlaceholder { app: String, field: String },
 
     /// A `[policy.*]` table that can't be committed (#1117).
-    #[error("policy {name:?}: {source}")]
+    #[error("policy {name:?}: {cause}")]
     InvalidPolicy {
         name: String,
-        source: crate::policy::PolicyError,
+        cause: crate::policy::PolicyError,
     },
 
     /// A `[template.*]` or `[use.*]` that can't expand (#1124).
     #[error(transparent)]
     Template(#[from] super::template::TemplateError),
 }
+
+crate::error_chain::cause_from!(ConfigError::TomlParse(toml::de::Error),);

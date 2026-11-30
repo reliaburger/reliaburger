@@ -45,12 +45,12 @@ pub struct Attempt {
 #[derive(Debug, thiserror::Error)]
 pub enum SolverError {
     /// It couldn't start.
-    #[error("couldn't start the solver `{program}`: {source}")]
+    #[error("couldn't start the solver `{program}`: {cause}")]
     Spawn {
         /// The program.
         program: String,
         /// Why.
-        source: std::io::Error,
+        cause: std::io::Error,
     },
     /// The run was cancelled (Ctrl-C) while it ran; it has been stopped.
     #[error("cancelled")]
@@ -125,7 +125,7 @@ pub async fn run(
     let Some((program, args)) = argv.split_first() else {
         return Err(SolverError::Spawn {
             program: String::new(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "no program"),
+            cause: std::io::Error::new(std::io::ErrorKind::InvalidInput, "no program"),
         });
     };
     let mut command = tokio::process::Command::new(program);
@@ -143,7 +143,7 @@ pub async fn run(
     let started = Instant::now();
     let mut child = command.spawn().map_err(|source| SolverError::Spawn {
         program: program.clone(),
-        source,
+        cause: source,
     })?;
     let mut guard = GroupGuard {
         group: child.id().and_then(|pid| i32::try_from(pid).ok()),

@@ -23,18 +23,17 @@ pub enum RootfsError {
     #[error("rootfs path {path:?} contains a character unsupported by overlayfs options")]
     UnsupportedPath { path: PathBuf },
 
-    #[error("failed to prepare rootfs path {path:?}: {source}")]
+    #[error("failed to prepare rootfs path {path:?}: {cause}")]
     Io {
         path: PathBuf,
-        #[source]
-        source: std::io::Error,
+        cause: std::io::Error,
     },
 
-    #[error("failed to mount private rootfs at {path:?}: {source}")]
-    Mount { path: PathBuf, source: Errno },
+    #[error("failed to mount private rootfs at {path:?}: {cause}")]
+    Mount { path: PathBuf, cause: Errno },
 
-    #[error("failed to unmount private rootfs at {path:?}: {source}")]
-    Unmount { path: PathBuf, source: Errno },
+    #[error("failed to unmount private rootfs at {path:?}: {cause}")]
+    Unmount { path: PathBuf, cause: Errno },
 
     #[error("rootfs worker task failed: {0}")]
     Worker(String),
@@ -118,7 +117,7 @@ pub fn is_mountpoint(path: &Path) -> bool {
 fn mount_private_sync(lower: &Path, bundle: &Path) -> Result<MountedRootfs, RootfsError> {
     let lower = std::fs::canonicalize(lower).map_err(|source| RootfsError::Io {
         path: lower.to_path_buf(),
-        source,
+        cause: source,
     })?;
     let bundle = absolute_path(bundle)?;
     let mountpoint = bundle.join(ROOTFS_DIR);
@@ -147,7 +146,7 @@ fn mount_private_sync(lower: &Path, bundle: &Path) -> Result<MountedRootfs, Root
     for path in [&mountpoint, &upper, &work] {
         std::fs::create_dir_all(path).map_err(|source| RootfsError::Io {
             path: path.to_path_buf(),
-            source,
+            cause: source,
         })?;
     }
     // The overlay's `/` takes its owner and mode from the upper directory.
@@ -171,7 +170,7 @@ fn mount_private_sync(lower: &Path, bundle: &Path) -> Result<MountedRootfs, Root
     )
     .map_err(|source| RootfsError::Mount {
         path: mountpoint.clone(),
-        source,
+        cause: source,
     })?;
 
     Ok(MountedRootfs {
@@ -184,7 +183,10 @@ fn copy_owner_and_mode(from: &Path, to: &Path) -> Result<(), RootfsError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let io = |path: &Path| {
         let path = path.to_path_buf();
-        move |source| RootfsError::Io { path, source }
+        move |source| RootfsError::Io {
+            path,
+            cause: source,
+        }
     };
     let metadata = std::fs::metadata(from).map_err(io(from))?;
     std::os::unix::fs::chown(to, Some(metadata.uid()), Some(metadata.gid())).map_err(io(to))?;
@@ -203,7 +205,7 @@ fn absolute_path(path: &Path) -> Result<PathBuf, RootfsError> {
         .map(|cwd| cwd.join(path))
         .map_err(|source| RootfsError::Io {
             path: path.to_path_buf(),
-            source,
+            cause: source,
         })
 }
 
@@ -227,7 +229,7 @@ fn remove_dir_if_present(path: &Path) -> Result<(), RootfsError> {
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(RootfsError::Io {
             path: path.to_path_buf(),
-            source,
+            cause: source,
         }),
     }
 }
@@ -251,7 +253,7 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), RootfsError> {
     }
     result.map_err(|source| RootfsError::Io {
         path: path.to_path_buf(),
-        source,
+        cause: source,
     })
 }
 
@@ -260,7 +262,7 @@ fn unmount_strict(path: &Path) -> Result<(), RootfsError> {
         Ok(()) | Err(Errno::EINVAL) | Err(Errno::ENOENT) => Ok(()),
         Err(source) => Err(RootfsError::Unmount {
             path: path.to_path_buf(),
-            source,
+            cause: source,
         }),
     }
 }

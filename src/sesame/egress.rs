@@ -461,7 +461,7 @@ pub fn parse_egress_entry(entry: &str) -> Result<Vec<EgressDestination>, EgressE
                 .to_socket_addrs()
                 .map_err(|e| EgressError::DnsResolutionFailed {
                     hostname: host.clone(),
-                    source: e,
+                    cause: e,
                 })?
                 .map(|addr| EgressDestination::Ip {
                     ip: addr.ip(),
@@ -471,7 +471,7 @@ pub fn parse_egress_entry(entry: &str) -> Result<Vec<EgressDestination>, EgressE
             if dests.is_empty() {
                 return Err(EgressError::DnsResolutionFailed {
                     hostname: host,
-                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses found"),
+                    cause: std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses found"),
                 });
             }
             Ok(dests)
@@ -526,7 +526,7 @@ pub async fn re_resolve_egress_async(
                         .await
                         .map_err(|e| EgressError::DnsResolutionFailed {
                             hostname: host.clone(),
-                            source: e,
+                            cause: e,
                         })?
                         .map(|addr| EgressDestination::Ip {
                             ip: addr.ip(),
@@ -536,7 +536,7 @@ pub async fn re_resolve_egress_async(
                 if dests.is_empty() {
                     return Err(EgressError::DnsResolutionFailed {
                         hostname: host,
-                        source: std::io::Error::new(
+                        cause: std::io::Error::new(
                             std::io::ErrorKind::NotFound,
                             "no addresses found",
                         ),
@@ -1082,18 +1082,25 @@ pub enum EgressMapError {
 
     /// The proposed shared-cgroup policy exceeds the supported map representation.
     #[error("egress policy cannot be represented: {0}")]
-    InvalidPolicy(#[from] EgressError),
+    InvalidPolicy(EgressError),
 
     #[error("egress eBPF maps require Linux with --features ebpf")]
     Unsupported,
 
     #[cfg(all(feature = "ebpf", target_os = "linux"))]
-    #[error("egress map operation failed: {0}")]
-    MapError(#[from] aya::maps::MapError),
+    // aya's message names the syscall; its source has the errno.
+    #[error("egress map operation failed: {}", crate::error_chain::joined(.0))]
+    MapError(aya::maps::MapError),
 
     #[error("egress map {map_name:?} not found in the loaded program")]
     MapNotFound { map_name: &'static str },
 }
+
+crate::error_chain::cause_from!(
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    EgressMapError::MapError(aya::maps::MapError),
+    EgressMapError::InvalidPolicy(EgressError),
+);
 
 /// Errors from egress allowlist resolution.
 #[derive(Debug, thiserror::Error)]
@@ -1101,11 +1108,10 @@ pub enum EgressError {
     #[error("invalid egress entry {entry:?}: {reason}")]
     InvalidFormat { entry: String, reason: String },
 
-    #[error("DNS resolution failed for {hostname:?}: {source}")]
+    #[error("DNS resolution failed for {hostname:?}: {cause}")]
     DnsResolutionFailed {
         hostname: String,
-        #[source]
-        source: std::io::Error,
+        cause: std::io::Error,
     },
 
     #[error("CIDR {network} needs {count} ports; the kernel entry holds at most {limit}")]

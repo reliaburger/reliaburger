@@ -43,16 +43,16 @@ pub enum UninstallError {
     #[error("cannot locate the Reliaburger home directory: {0}")]
     Home(String),
     /// Listing a directory or reading the answer failed.
-    #[error("failed to read {}: {source}", .path.display())]
+    #[error("failed to read {}: {cause}", .path.display())]
     Read {
         path: PathBuf,
-        source: std::io::Error,
+        cause: std::io::Error,
     },
     /// Deleting a planned path failed; later paths were not attempted.
-    #[error("failed to remove {}: {source}", .path.display())]
+    #[error("failed to remove {}: {cause}", .path.display())]
     Remove {
         path: PathBuf,
-        source: std::io::Error,
+        cause: std::io::Error,
     },
 }
 
@@ -168,7 +168,7 @@ pub fn execute(plan: &Plan) -> Result<(), UninstallError> {
             crate::relish::local_context::remove_unused_lock(&plan.root.join(CONTEXT)).map_err(
                 |error| UninstallError::Remove {
                     path: path.clone(),
-                    source: std::io::Error::other(error.to_string()),
+                    cause: std::io::Error::other(error.to_string()),
                 },
             )?;
             continue;
@@ -183,7 +183,7 @@ pub fn execute(plan: &Plan) -> Result<(), UninstallError> {
         };
         removal.map_err(|source| UninstallError::Remove {
             path: path.clone(),
-            source,
+            cause: source,
         })?;
     }
     // `remove_dir` only succeeds on an empty directory, which is the point.
@@ -292,7 +292,7 @@ fn confirm() -> Result<(), UninstallError> {
         .read_line(&mut answer)
         .map_err(|source| UninstallError::Read {
             path: PathBuf::from("/dev/stdin"),
-            source,
+            cause: source,
         })?;
     match answer.trim() {
         "y" | "Y" | "yes" | "YES" | "Yes" => Ok(()),
@@ -319,12 +319,12 @@ fn entries(directory: &Path) -> Result<Vec<PathBuf>, UninstallError> {
             .collect::<Result<_, _>>()
             .map_err(|source| UninstallError::Read {
                 path: directory.to_path_buf(),
-                source,
+                cause: source,
             }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(source) => Err(UninstallError::Read {
             path: directory.to_path_buf(),
-            source,
+            cause: source,
         }),
     }
 }

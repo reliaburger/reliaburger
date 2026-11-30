@@ -5600,7 +5600,14 @@ Then it does what the report's `teardown` says: it runs the getting-started
 removal steps on one node, waits for the reboot, and looks for anything
 left. `qualify-staged-install.sh --agent` does the laptop half:
 `--install-only`, which must build nothing, then `setup --quickstart -o
-json`, its `next` commands, and the report's own `teardown.run`.
+json`, its `next` commands, and the report's own `teardown.run`. After the
+teardown it runs `relish local status -o json` and wants exit 5 and a
+`not_found` envelope, which `agent_setup.py not-found` checks. The first
+version passed on any non-zero exit, so a crash would have counted as "no
+cluster". It also used to send setup's stderr to `2> >(tee setup.log)`,
+and bash doesn't wait for a process substitution, so the `grep` that
+followed could read the log before `tee` had written it. A plain pipeline,
+`2>&1 > setup.json | tee setup.log >&2`, ends only when `tee` does.
 
 The first runs failed in the harness, not in `relish`. The laptop report's
 first `next` is `relish manual tour`, which refuses without a terminal. The

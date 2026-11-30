@@ -761,7 +761,7 @@ fn mcp_token() -> Option<String> {
 pub enum EndpointError {
     /// The value isn't an absolute URL.
     #[error("invalid endpoint URL: {0}")]
-    InvalidUrl(#[from] url::ParseError),
+    InvalidUrl(url::ParseError),
     /// The URL has no host component.
     #[error("endpoint URL is missing a host")]
     MissingHost,
@@ -778,6 +778,8 @@ pub enum EndpointError {
     #[error("endpoint URL must use HTTP or HTTPS")]
     UnsupportedScheme,
 }
+
+crate::error_chain::cause_from!(EndpointError::InvalidUrl(url::ParseError),);
 
 /// Record the `--token` CLI flag. Call once, in `main`, before dispatch.
 pub fn set_cli_token(token: Option<String>) {

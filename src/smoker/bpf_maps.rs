@@ -13,12 +13,18 @@ pub enum BpfMapError {
     Unsupported,
 
     #[cfg(all(feature = "ebpf", target_os = "linux"))]
-    #[error("BPF map operation failed: {0}")]
-    MapError(#[from] aya::maps::MapError),
+    // aya's message names the syscall; its source has the errno.
+    #[error("BPF map operation failed: {}", crate::error_chain::joined(.0))]
+    MapError(aya::maps::MapError),
 
     #[error("BPF map {map_name:?} not found in loaded program")]
     MapNotFound { map_name: String },
 }
+
+crate::error_chain::cause_from!(
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    BpfMapError::MapError(aya::maps::MapError),
+);
 
 // ---------------------------------------------------------------------------
 // Real implementations (Linux + ebpf feature)

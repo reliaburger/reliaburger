@@ -23,11 +23,11 @@ pub enum BpfMapError {
     MissingMap { name: &'static str },
 
     #[cfg(feature = "ebpf")]
-    #[error("bpf map {name:?} operation failed: {source}")]
+    // aya's message names the syscall; its source has the errno.
+    #[error("bpf map {name:?} operation failed: {}", crate::error_chain::joined(.cause))]
     Operation {
         name: &'static str,
-        #[source]
-        source: aya::maps::MapError,
+        cause: aya::maps::MapError,
     },
 }
 
@@ -63,7 +63,7 @@ impl BpfServiceMap {
             })?;
         aya::maps::HashMap::try_from(map).map_err(|source| BpfMapError::Operation {
             name: "backend_map",
-            source,
+            cause: source,
         })
     }
 
@@ -94,7 +94,7 @@ impl BpfServiceMap {
             {
                 first_error = Some(BpfMapError::Operation {
                     name: "backend_map",
-                    source,
+                    cause: source,
                 });
             }
         }
@@ -147,7 +147,7 @@ impl BpfServiceMap {
             .insert(key, value, 0)
             .map_err(|source| BpfMapError::Operation {
                 name: "backend_map",
-                source,
+                cause: source,
             })
     }
 
@@ -178,7 +178,7 @@ impl BpfServiceMap {
                 }
                 Err(BpfMapError::Operation {
                     name: "backend_map",
-                    source,
+                    cause: source,
                 })
             }
         }
@@ -205,7 +205,7 @@ impl BpfServiceMap {
             Err(aya::maps::MapError::KeyNotFound) => Ok(None),
             Err(source) => Err(BpfMapError::Operation {
                 name: "backend_map",
-                source,
+                cause: source,
             }),
         }
     }
@@ -223,11 +223,16 @@ impl BpfServiceMap {
             .map_mut(name)
             .ok_or(BpfMapError::MissingMap { name })?;
         let mut lease: aya::maps::HashMap<_, u32, super::super::types::ViewLeaseValue> =
-            aya::maps::HashMap::try_from(map)
-                .map_err(|source| BpfMapError::Operation { name, source })?;
+            aya::maps::HashMap::try_from(map).map_err(|source| BpfMapError::Operation {
+                name,
+                cause: source,
+            })?;
         lease
             .insert(super::super::types::VIEW_LEASE_KEY, value, 0)
-            .map_err(|source| BpfMapError::Operation { name, source })
+            .map_err(|source| BpfMapError::Operation {
+                name,
+                cause: source,
+            })
     }
 
     /// Whether the BPF maps have been initialised.

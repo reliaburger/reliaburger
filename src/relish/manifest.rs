@@ -136,7 +136,7 @@ fn read_file(path: &Path) -> Result<String, RelishError> {
     std::fs::read_to_string(path).map_err(|source| {
         crate::config::ConfigError::ReadFile {
             path: path.to_path_buf(),
-            source,
+            cause: source,
         }
         .into()
     })

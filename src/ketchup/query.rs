@@ -58,21 +58,6 @@ pub const MAX_CONCURRENT_NODE_QUERIES: usize = 16;
 /// messages; anything longer is noise on a terminal.
 const MAX_ERROR_BODY_CHARS: usize = 200;
 
-/// An error and every `source()` beneath it, joined with `": "`.
-///
-/// reqwest's own message is "error sending request for url (...)"; the part
-/// that says *why* (refused, reset, unknown issuer) is further down the chain.
-fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
-}
-
 /// The outcome of a fan-out: merged entries plus any per-node failures.
 ///
 /// A partial result — `entries` holds what the reachable nodes returned and
@@ -252,7 +237,9 @@ pub async fn fan_out_query(
                         .send()
                         .await
                         .map_err(|error| NodeFailureReason::Transport {
-                            detail: error_chain(&error),
+                            // reqwest's own message is "error sending request for url (...)";
+                            // the part that says why is further down the chain.
+                            detail: crate::error_chain::joined(&error),
                         })?;
                 let status = response.status();
                 if !status.is_success() {
@@ -269,11 +256,11 @@ pub async fn fan_out_query(
                     // stops arriving is the connection's.
                     if error.is_decode() {
                         NodeFailureReason::BadBody {
-                            detail: error_chain(&error),
+                            detail: crate::error_chain::joined(&error),
                         }
                     } else {
                         NodeFailureReason::Transport {
-                            detail: error_chain(&error),
+                            detail: crate::error_chain::joined(&error),
                         }
                     }
                 })

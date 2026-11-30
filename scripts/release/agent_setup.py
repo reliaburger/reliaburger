@@ -15,6 +15,9 @@ qualify-staged-install.sh --agent use them as the manual has them:
   agent_setup.py next REPORT                  each `next` command, one a line
   agent_setup.py get REPORT FIELD[.FIELD]     one field, such as app or
                                               teardown.run
+  agent_setup.py not-found ENVELOPE           exits 0 only when ENVELOPE, a
+                                              `relish local ... -o json`
+                                              stdout, is a `not_found` failure
 """
 import argparse
 import json
@@ -141,6 +144,18 @@ def teardown_problems(teardown, kind, cluster):
     return []
 
 
+def not_found_problems(text):
+    """Why `text` isn't the envelope a missing cluster answers with."""
+    try:
+        envelope = json.loads(text)
+    except json.JSONDecodeError:
+        return ["stdout is not one JSON document"]
+    if not isinstance(envelope, dict) or envelope.get("ok") is not False:
+        return [f"not a failure envelope: {text.strip()[:200]}"]
+    code = (envelope.get("error") or {}).get("code")
+    return [] if code == "not_found" else [f"error.code is {code!r}, not 'not_found'"]
+
+
 def field(report, path):
     value = report
     for name in path.split("."):
@@ -161,6 +176,8 @@ def main(arguments=None):
     command.add_argument("--kind", choices=("laptop", "servers"), required=True)
     command = commands.add_parser("next")
     command.add_argument("report", type=Path)
+    command = commands.add_parser("not-found")
+    command.add_argument("envelope", type=Path)
     command = commands.add_parser("get")
     command.add_argument("report", type=Path)
     command.add_argument("field")
@@ -173,6 +190,11 @@ def main(arguments=None):
             print(removal_steps(options.manual.read_text()), end="")
         elif options.command == "check":
             problems = report_problems(options.report.read_text(), options.kind)
+            for problem in problems:
+                print(problem, file=sys.stderr)
+            return 1 if problems else 0
+        elif options.command == "not-found":
+            problems = not_found_problems(options.envelope.read_text())
             for problem in problems:
                 print(problem, file=sys.stderr)
             return 1 if problems else 0

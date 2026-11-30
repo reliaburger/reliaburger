@@ -270,7 +270,7 @@ pub enum NetbootError {
     #[error("{file} is missing, and installs need it")]
     Missing { file: PathBuf },
     #[error("{0}; refusing to serve it")]
-    Unverified(#[from] crate::os::OsError),
+    Unverified(crate::os::OsError),
     #[error("{0} isn't an Ed25519 public key in PEM")]
     InvalidKey(String),
     #[error("invalid MAC address {0:?} (want aa:bb:cc:dd:ee:ff)")]
@@ -286,20 +286,21 @@ pub enum NetbootError {
     /// One of the four servers stopped while serving, which ends the run.
     #[error("{reason}")]
     ServerStopped { reason: String },
-    #[error("{context}: {source}")]
+    #[error("{context}: {cause}")]
     Io {
         context: String,
-        #[source]
-        source: std::io::Error,
+        cause: std::io::Error,
     },
 }
+
+crate::error_chain::cause_from!(NetbootError::Unverified(crate::os::OsError),);
 
 impl NetbootError {
     /// An I/O error, with what was being done when it happened.
     pub fn io(context: impl Into<String>, source: std::io::Error) -> Self {
         NetbootError::Io {
             context: context.into(),
-            source,
+            cause: source,
         }
     }
 }
