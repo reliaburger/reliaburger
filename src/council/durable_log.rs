@@ -133,24 +133,78 @@ impl Drop for CommittedPointer {
     }
 }
 
+/// Whether a store has closed, behind the lock every flush that holds its
+/// own handle to the pointer takes (#2591).
+///
+/// Such a flush keeps the database open while it writes. The store's last
+/// handle takes the same lock as it drops, so it waits for a flush in
+/// flight, and it marks the store closed, so no flush starts after it. The
+/// file is closed when that drop returns, and a reopen straight after works.
+type CloseGate = std::sync::Mutex<bool>;
+
 /// Writes a store's waiting committed pointer on a clean stop (#2437).
 ///
 /// It holds a weak reference (`std::sync::Weak`), which doesn't keep the
 /// store's database open: once every [`DurableLogStore`] handle is gone the
 /// pointer was already written by their `Drop`, and [`Self::flush`] does
-/// nothing.
+/// nothing. While it writes it does hold the store open, so it writes only
+/// under the store's [`CloseGate`] (#2591).
 #[derive(Clone)]
-pub struct CommittedFlusher(std::sync::Weak<CommittedPointer>);
+pub struct CommittedFlusher {
+    pointer: std::sync::Weak<CommittedPointer>,
+    closed: Arc<CloseGate>,
+}
 
 impl CommittedFlusher {
     /// Write the committed pointer if one is still waiting in memory, so
     /// `relish council recover` replays every committed write.
     pub async fn flush(&self) -> Result<(), StorageError<u64>> {
-        let Some(pointer) = self.0.upgrade() else {
+        let flusher = self.clone();
+        run_blocking(move || flusher.flush_now()).await
+    }
+
+    /// Write a waiting pointer now, if the store is still open. Blocking.
+    fn flush_now(&self) -> Result<(), StorageError<u64>> {
+        self.with_open_pointer(|pointer| pointer.flush())
+    }
+
+    /// The delayed flush: let the next pointer schedule another, then write
+    /// this one. Blocking.
+    fn flush_delayed(&self) -> Result<(), StorageError<u64>> {
+        self.with_open_pointer(|pointer| {
+            pointer
+                .flush_scheduled
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            pointer.flush()
+        })
+    }
+
+    /// Run `write` on the pointer while the store is open, holding the
+    /// [`CloseGate`] throughout, so the store's last handle can't close the
+    /// file under it, nor drop before it and leave it holding the file.
+    fn with_open_pointer(
+        &self,
+        write: impl FnOnce(&CommittedPointer) -> Result<bool, StorageError<u64>>,
+    ) -> Result<(), StorageError<u64>> {
+        let closed = lock_gate(&self.closed);
+        if *closed {
+            return Ok(());
+        }
+        let Some(pointer) = self.pointer.upgrade() else {
             return Ok(());
         };
-        run_blocking(move || pointer.flush().map(|_| ())).await
+        write(&pointer).map(|_| ())
+        // `pointer` is dropped here, before `closed` (locals drop in reverse
+        // order), so a store handle waiting at the gate is never left with
+        // this flush still holding the database.
     }
+}
+
+/// Take a [`CloseGate`]. It guards one flag, set once and never left
+/// half-written, so a poisoned lock is used as it is.
+fn lock_gate(gate: &CloseGate) -> std::sync::MutexGuard<'_, bool> {
+    gate.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Durable Raft log + vote storage backed by redb.
@@ -162,6 +216,8 @@ pub struct DurableLogStore {
     db: Arc<Database>,
     /// The committed pointer waiting for the next append (#2437).
     committed: Arc<CommittedPointer>,
+    /// Set by the last handle as it drops, once no flush is in flight (#2591).
+    closed: Arc<CloseGate>,
     /// Input key material for at-rest log encryption, or `None` for a keyless
     /// (dev / pre-security) cluster that stores entries as plaintext JSON.
     ///
@@ -174,6 +230,22 @@ pub struct DurableLogStore {
     /// that is, with an fsync (#2437).
     #[cfg(test)]
     durable_commits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for DurableLogStore {
+    /// The last handle marks the store closed, after waiting for a flush in
+    /// flight to let go of the pointer (#2591). Its fields drop after this
+    /// returns, and with them the pointer (which writes itself) and the
+    /// database, so the file is closed by the time the drop returns.
+    fn drop(&mut self) {
+        // BLOCKING-OK: waits for at most one small commit already in flight.
+        let mut closed = lock_gate(&self.closed);
+        // A flush holds the pointer only under this lock, so with it held
+        // every other strong reference is another store handle.
+        if Arc::strong_count(&self.committed) == 1 {
+            *closed = true;
+        }
+    }
 }
 
 /// Map any error into an openraft read-logs storage error.
@@ -249,6 +321,7 @@ impl DurableLogStore {
                 state: std::sync::Mutex::default(),
                 flush_scheduled: std::sync::atomic::AtomicBool::new(false),
             }),
+            closed: Arc::default(),
             db,
             key,
             #[cfg(test)]
@@ -452,16 +525,12 @@ impl DurableLogStore {
         if self.committed.flush_scheduled.swap(true, Ordering::SeqCst) {
             return;
         }
-        let pointer = Arc::downgrade(&self.committed);
+        let flusher = self.committed_flusher();
         tokio::spawn(async move {
             tokio::time::sleep(COMMITTED_FLUSH_DELAY).await;
-            let Some(pointer) = pointer.upgrade() else {
-                return;
-            };
-            pointer.flush_scheduled.store(false, Ordering::SeqCst);
-            let result = tokio::task::spawn_blocking(move || pointer.flush()).await;
+            let result = tokio::task::spawn_blocking(move || flusher.flush_delayed()).await;
             match result {
-                Ok(Ok(_)) => {}
+                Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     eprintln!("raft: could not write the committed pointer: {error}")
                 }
@@ -473,7 +542,10 @@ impl DurableLogStore {
     /// A handle that writes this store's waiting committed pointer on a
     /// clean stop, without keeping the store open meanwhile (#2437).
     pub fn committed_flusher(&self) -> CommittedFlusher {
-        CommittedFlusher(Arc::downgrade(&self.committed))
+        CommittedFlusher {
+            pointer: Arc::downgrade(&self.committed),
+            closed: Arc::clone(&self.closed),
+        }
     }
 
     /// Test hook: count a durable commit.
@@ -870,6 +942,53 @@ mod tests {
         // A clean stop (the last handle dropped) writes the newest pointer.
         let mut store = DurableLogStore::open(&path).unwrap();
         assert_eq!(store.read_committed().await.unwrap(), Some(log_id(1, 10)));
+    }
+
+    /// #2591: a flush that took its own handle to the pointer (the delayed
+    /// one, or the one a clean stop runs) is still writing when the store's
+    /// last handle drops. The drop waits for it, so the file is closed when
+    /// the drop returns, and an offline reopen straight after (`relish
+    /// council recover`, or a restart in the same process) finds it free,
+    /// not "Database already open".
+    #[test]
+    fn dropping_the_last_handle_waits_for_a_flush_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.redb");
+        let store = DurableLogStore::open(&path).unwrap();
+        {
+            let mut state = store.committed.lock();
+            state.latest = Some(log_id(1, 1));
+            state.dirty = true;
+            state.generation = 1;
+        }
+        // Holding the writer parks the flush inside its commit.
+        let writer = store.db.begin_write().unwrap();
+        let flusher = store.committed_flusher();
+        let flushing = std::thread::spawn(move || flusher.flush_now());
+        while Arc::strong_count(&store.committed) < 2 {
+            std::thread::yield_now();
+        }
+
+        let reopen_path = path.clone();
+        let reopening = std::thread::spawn(move || {
+            drop(store);
+            Database::open(&reopen_path).map(drop)
+        });
+        // Long enough for a drop that doesn't wait to return and reopen; the
+        // drop that waits blocks until the writer goes, whatever this is.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(writer);
+
+        flushing.join().unwrap().unwrap();
+        let reopened = reopening.join().unwrap();
+        assert!(
+            reopened.is_ok(),
+            "the store was still open after its last handle dropped: {reopened:?}"
+        );
+        let store = DurableLogStore::open(&path).unwrap();
+        let on_disk: LogId<u64> =
+            decode_exact(&store.get_meta(COMMITTED_KEY).unwrap().unwrap()).unwrap();
+        assert_eq!(on_disk, log_id(1, 1));
     }
 
     #[test]
