@@ -49,6 +49,9 @@ pub enum CollectionProblem {
 pub struct ImageStoreStatus {
     root: Option<PathBuf>,
     problem: std::sync::Arc<std::sync::Mutex<Option<(CollectionProblem, u64)>>>,
+    /// Sizes measured this run for generations whose marker records none
+    /// this version trusts (#2576), by generation path.
+    measured: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, u64>>>,
 }
 
 // Two handles are equal when they share one record. Needed because the
@@ -66,6 +69,7 @@ impl ImageStoreStatus {
         Self {
             root: Some(root),
             problem: std::sync::Arc::default(),
+            measured: std::sync::Arc::default(),
         }
     }
 
@@ -92,18 +96,27 @@ impl ImageStoreStatus {
     }
 
     /// What the images unpacked here take on disk, from one marker read
-    /// per generation, on a blocking thread. Never walks a tree.
+    /// per generation, on a blocking thread. A generation published before
+    /// 0.3.5, whose marker has no size this version trusts, has its tree
+    /// walked the first time, once per process.
     pub async fn unpacked_sizes(&self) -> io::Result<UnpackedSizes> {
         let Some(root) = self.root.clone() else {
             return Ok(UnpackedSizes::default());
         };
-        tokio::task::spawn_blocking(move || unpacked_sizes(&root.join("rootfs")))
-            .await
-            .map_err(io::Error::other)?
+        let measured = self.measured.clone();
+        tokio::task::spawn_blocking(move || {
+            // A std mutex held on this blocking thread only, never across
+            // an `.await`.
+            let mut measured = measured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            unpacked_sizes(&root.join("rootfs"), &mut measured)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
-    /// Bytes every generation whose size is recorded takes, joined to an
-    /// image or not.
+    /// Bytes every published generation takes, joined to an image or not.
     pub async fn unpacked_total(&self) -> io::Result<u64> {
         Ok(self.unpacked_sizes().await?.total)
     }
@@ -117,10 +130,13 @@ pub struct UnpackedSizes {
     /// every generation of it summed. A pull by tag has no digest in its
     /// path, so it has no entry here.
     pub by_digest: HashMap<String, u64>,
-    /// Digests with a generation here whose marker records no size this
-    /// version trusts: it was published before 0.3.5.
+    /// Digests with a generation here of unknown size: published before
+    /// 0.3.5, so its marker records no size this version trusts, and its
+    /// tree couldn't be measured either. A digest with another generation
+    /// whose size is known is in [`Self::by_digest`] too, and its bytes
+    /// there are then a lower bound.
     pub unknown: HashSet<String>,
-    /// Bytes of every generation with a recorded size, tag pulls included.
+    /// Bytes of every generation whose size is known, tag pulls included.
     pub total: u64,
 }
 
@@ -174,10 +190,21 @@ pub(super) fn tree_bytes(tree: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
-fn unpacked_sizes(rootfs: &Path) -> io::Result<UnpackedSizes> {
+fn unpacked_sizes(
+    rootfs: &Path,
+    measured: &mut HashMap<PathBuf, u64>,
+) -> io::Result<UnpackedSizes> {
     let mut sizes = UnpackedSizes::default();
-    for generation in generations(rootfs)? {
-        let size = recorded_size(&generation);
+    let generations = generations(rootfs)?;
+    // Forget generations a collection pass has removed since.
+    measured.retain(|generation, _| generations.contains(generation));
+    for generation in generations {
+        let published = generation.with_extension("complete").is_file();
+        let size = recorded_size(&generation).or_else(|| {
+            published
+                .then(|| measure_once(&generation, measured))
+                .flatten()
+        });
         if let Some(size) = size {
             sizes.total = sizes.total.saturating_add(size);
         }
@@ -195,13 +222,28 @@ fn unpacked_sizes(rootfs: &Path) -> io::Result<UnpackedSizes> {
             Some(size) => *sizes.by_digest.entry(digest).or_insert(0) += size,
             // Only a published generation counts: a partial tree has no
             // marker at all.
-            None if generation.with_extension("complete").is_file() => {
+            None if published => {
                 sizes.unknown.insert(digest);
             }
             None => {}
         }
     }
     Ok(sizes)
+}
+
+/// The size of a published generation whose marker records none this
+/// version trusts (#2576): measured with [`tree_bytes`] the first time, then
+/// remembered for the rest of the run. Not written to its marker: a
+/// collection pass may be removing the generation, and a marker written
+/// after that would publish a tree that's gone. `None` when the walk
+/// fails, as it does when a pass removes the tree mid-walk.
+fn measure_once(generation: &Path, measured: &mut HashMap<PathBuf, u64>) -> Option<u64> {
+    if let Some(size) = measured.get(generation) {
+        return Some(*size);
+    }
+    let size = tree_bytes(generation).ok()?;
+    measured.insert(generation.to_path_buf(), size);
+    Some(size)
 }
 
 /// Whether a directory name is one [`super::ImageStore::rootfs_generation_path`]

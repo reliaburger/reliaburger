@@ -3194,7 +3194,8 @@ pub async fn images(output: OutputFormat) -> Result<(), RelishError> {
 /// LAYERS (each platform has its own; `--output json` lists them).
 /// UNPACKED is what the image's unpacked copies take on the node that
 /// answered (#2524): `none` where that node hasn't unpacked it, `unknown`
-/// where it did before sizes were recorded (#2576).
+/// where it did before sizes were recorded and couldn't measure them
+/// (#2576), and a `+` after the size when only some copies have one.
 pub fn format_images_table(
     images: &[crate::pickle::types::ImageSummary],
     unpacked: &UnpackedOnNode,
@@ -3242,7 +3243,8 @@ pub fn format_images_table(
 pub struct UnpackedOnNode {
     /// Bytes per image or platform digest.
     pub bytes: std::collections::HashMap<String, u64>,
-    /// Digests unpacked with no size recorded.
+    /// Digests with a copy of unknown size. One can be in `bytes` too,
+    /// for its copies whose size is known.
     pub unknown: std::collections::HashSet<String>,
 }
 
@@ -3257,9 +3259,12 @@ impl UnpackedOnNode {
             .iter()
             .filter_map(|digest| self.bytes.get(*digest).copied())
             .collect();
+        let some_unknown = digests.iter().any(|digest| self.unknown.contains(*digest));
         if !known.is_empty() {
-            format_image_size(known.iter().sum())
-        } else if digests.iter().any(|digest| self.unknown.contains(*digest)) {
+            // Some copies have no size: what's known is a lower bound.
+            let suffix = if some_unknown { "+" } else { "" };
+            format!("{}{suffix}", format_image_size(known.iter().sum()))
+        } else if some_unknown {
             "unknown".to_string()
         } else {
             "none".to_string()
@@ -7022,6 +7027,21 @@ spec:
             .map(|line| line.rsplit("  ").next().unwrap().trim())
             .collect();
         assert_eq!(cells, ["unknown", "none", "none", "3.1 MB"], "{table}");
+    }
+
+    /// #2576 review: a digest can have one generation of known size and
+    /// one of unknown size, and `/v1/images` lists it under both. The
+    /// known bytes are then only part of it, and the cell says so: `+`.
+    #[test]
+    fn images_table_marks_a_size_that_leaves_some_copies_out() {
+        let images = vec![multi_platform_summary()];
+        let unpacked = UnpackedOnNode {
+            bytes: std::collections::HashMap::from([(BURGER_ARM64.to_string(), 3_100_000)]),
+            unknown: std::collections::HashSet::from([BURGER_ARM64.to_string()]),
+        };
+        let table = format_images_table(&images, &unpacked);
+        let cell = table.lines().nth(1).unwrap().rsplit("  ").next().unwrap();
+        assert_eq!(cell.trim(), "3.1 MB+", "{table}");
     }
 
     #[test]
