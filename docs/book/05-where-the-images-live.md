@@ -751,8 +751,60 @@ per generation. `/v1/images` adds an `unpacked` map, digest to bytes, from
 the node that answered, and `relish images` joins it on the digest into an
 UNPACKED column. The join works because apply binds every tag to a digest
 (see the start of this chapter), so the tag directory under `rootfs/` is
-named after the same digest the catalogue lists. A generation published
-before this change has a one-line marker and simply isn't counted.
+named after the same digest the catalogue lists.
+
+The first version of that walk added up `metadata.len()` for every regular
+file it met, and the 0.3.4 tour recording showed what that gets wrong
+(#2576): a 1.9 MB busybox image, UNPACKED 457.6 MB. Busybox is one binary of
+about a megabyte and some four hundred applet names (`ls`, `sh`, `cat`...),
+and in the image each name is a *hard link* to that binary: another
+directory entry for the same inode, not a copy. The tar crate's unpacker
+makes real hard links, so the disk held one megabyte, and the walk counted
+it once per name. The test that pins it unpacks a layer with one 1 MiB file
+and 300 links to it, checks that the unpack really did make links (`nlink`
+is 301), and asserts the recorded size is between one and two MiB. It failed
+with 301 MiB before the fix, and its little brother in `gc.rs`, on 50 links
+made with `std::fs::hard_link`, failed with 51 MiB.
+
+"Size" needed a definition, so we picked `du`'s: the bytes allocated to each
+inode in the generation, each inode once. `tree_bytes` now keeps a
+`HashSet<(u64, u64)>` of (device, inode) pairs and adds an inode's blocks
+only the first time `insert` returns `true`. Device and inode together,
+because an inode number is unique only within one filesystem. The numbers
+come from `std::os::unix::fs::MetadataExt`, an *extension trait*: a trait
+the standard library implements for `Metadata` only on Unix, which adds
+`dev()`, `ino()` and `blocks()` to it once you `use` it. Go puts the same
+fields behind `info.Sys().(*syscall.Stat_t)`, a type assertion that fails at
+run time on the wrong platform; in Rust, the methods don't exist on the
+wrong platform, so the code doesn't compile there. `blocks()` is `st_blocks`,
+always in 512-byte units, so a sparse file counts the blocks it has rather
+than its length (a second test sets a file's length to 1 GiB and expects
+less than a megabyte), and every small file counts the block it occupies,
+which is what it really costs. Directories and symlinks take blocks too, so
+they count as well. We didn't count the blobs a generation was unpacked
+from: they're Pickle's, the SIZE column shows them, and a generation is
+only the tree under its own directory.
+
+That left the sizes 0.3.4 had already written, which are wrong for any
+image with hard links. A node keeps its generations across an upgrade, so
+busybox would have gone on showing 457.6 MB. The marker gained a third line
+that says how its size was measured (`complete\n1052672\nallocated\n`), and
+`recorded_size` trusts a size only when that line is there. A pull still
+only checks that the marker exists, so an old marker keeps its generation
+published; only its size becomes unknown. That is a format change, but an
+additive one that reads every older marker, so 0.3.5 needed no state
+version bump.
+
+The tour also showed burger as `-`. That one was right, but the column
+didn't say why: the tour runs `relish images` straight after `relish build`,
+when burger has been pushed and no node has unpacked it yet. The column now
+says `none` for that. A generation published before 0.3.5, sized or not,
+says `unknown`, from a new `unpacked_unknown` list in `/v1/images`, until
+the image is unpacked again. A row also counts generations pinned to one of
+its platforms' digests, since an app may pin `burger@sha256:<arm64>`. And
+`relish wtf`'s total for a node now counts every generation with a trusted
+size, including one pulled by tag that no row can claim; before, it summed
+only the ones a row could.
 
 The second needed a record. A pass can fail to do its job two ways: it
 can't read one of the bundles' specs, so it refuses to remove anything (the

@@ -240,7 +240,7 @@ means, the numbers that decide it and the line of code that does (see
 | `active-faults` | warning | Smoker faults are active |
 | `disk-high` | warning, critical | A filesystem is 85% full (critical at 95%) |
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
-| `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image |
+| `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
 | `cert-expired` | critical | A certificate has expired |
 | `cert-expiring` | warning | A certificate expires within 14 days without healthy rotation |
 | `registry-lost-images` | critical | No live node holds every layer of an image |

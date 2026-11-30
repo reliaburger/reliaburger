@@ -16,16 +16,17 @@ pulled through the cache live under `cache/<registry>/<repository>`, and the
 columns widen to fit those long names:
 
 ```text
-REPOSITORY                          TAG     PLATFORMS                 LAYERS     SIZE
-burger                              v1      linux/amd64, linux/arm64       -   9.4 MB
-cache/ghcr.io/stefanprodan/podinfo  <none>  linux/amd64, linux/arm64       -  33.0 MB
+REPOSITORY                          TAG     PLATFORMS                 LAYERS     SIZE  UNPACKED
+burger                              v1      linux/amd64, linux/arm64       -   9.4 MB      none
+cache/ghcr.io/stefanprodan/podinfo  <none>  linux/amd64, linux/arm64       -  33.0 MB   71.2 MB
 ```
 
 LAYERS is `-` because each platform has its own. `relish images --output json`
 lists them under `platforms`, each with its own manifest `digest`, `layers`
 and `total_size`; a single-platform image has no `platforms` field. The
 image's `digest` is the index's, which is what a deploy of `burger:v1`
-verifies and pins.
+verifies and pins. UNPACKED is the disk the image's unpacked copies take on
+the node you asked ([Unpacked images](#unpacked-images)).
 
 Private registries take credentials from environment variables that Bun reads
 at startup, so the password never sits in the config:
@@ -232,8 +233,17 @@ An image that's collected and needed again later is pulled and unpacked
 again, from the blob store if its layers are still there.
 
 `relish images` shows how much disk each image's unpacked copies take on the
-node you asked, in its UNPACKED column (`-` for an image that node hasn't
-unpacked). `relish wtf` warns with `image-collection-failing` when a node's
+node you asked, in its UNPACKED column. It counts as `du` does: the blocks
+each file has on disk, and a file with several names once, so busybox's few
+hundred applets, all hard links to one binary, count that binary once. A
+copy pinned to one platform's digest counts towards its image's row. `none`
+means that node hasn't unpacked the image: an image you've just built or
+pushed shows `none` everywhere until something runs it. `unknown` means the
+node unpacked it before 0.3.5, whose sizes weren't recorded (before 0.3.4) or
+counted a hard-linked file once per name (0.3.4); it shows a size once the
+image is unpacked again. `relish images --output json` has the bytes
+under `unpacked`, keyed by digest, and the `unknown` digests under
+`unpacked_unknown`. `relish wtf` warns with `image-collection-failing` when a node's
 last collection failed, or was refused because the node couldn't read one of
 its container bundles' specs and so couldn't tell which images are in use:
 such a node removes nothing until a pass works. A nearly full image

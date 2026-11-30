@@ -203,17 +203,41 @@ pub(super) async fn images_handler(
         .is_ok()
     });
     // What each image's unpacked copies take on this node, by digest
-    // (#2524). A node that can't read its own store still lists images.
-    let unpacked = state
+    // (#2524): the image's own, or one of its platforms' when an app is
+    // pinned to a platform (#2576). Only digests the caller may list. A
+    // node that can't read its own store still lists images.
+    let sizes = state
         .static_capabilities
         .diagnostics
         .image_store
         .unpacked_sizes()
         .await
         .unwrap_or_default();
-    let unpacked: std::collections::BTreeMap<&String, &u64> = unpacked
+    let listed = |digest: &String| {
+        images.iter().any(|image| {
+            image.digest == *digest
+                || image
+                    .platforms
+                    .iter()
+                    .any(|platform| platform.digest == *digest)
+        })
+    };
+    let unpacked: std::collections::BTreeMap<&String, &u64> = sizes
+        .by_digest
         .iter()
-        .filter(|(digest, _)| images.iter().any(|image| image.digest == **digest))
+        .filter(|(digest, _)| listed(digest))
         .collect();
-    Json(serde_json::json!({ "images": images, "unpacked": unpacked })).into_response()
+    // Unpacked here before sizes were recorded (0.3.4), so the size is
+    // unknown rather than none.
+    let unknown: std::collections::BTreeSet<&String> = sizes
+        .unknown
+        .iter()
+        .filter(|digest| listed(digest))
+        .collect();
+    Json(serde_json::json!({
+        "images": images,
+        "unpacked": unpacked,
+        "unpacked_unknown": unknown,
+    }))
+    .into_response()
 }

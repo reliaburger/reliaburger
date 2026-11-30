@@ -18,7 +18,7 @@ use super::oci_pull::retry_registry_read;
 use super::whiteout::{self, LayerEntries, LayerEntry};
 
 mod gc;
-pub use gc::{CollectionProblem, ImageStoreStatus, RootfsGcReport};
+pub use gc::{CollectionProblem, ImageStoreStatus, RootfsGcReport, UnpackedSizes};
 
 /// A parsed OCI image reference.
 ///
@@ -1956,7 +1956,96 @@ mod tests {
         store.unpack_to(vec![layer_c], tagged).await.unwrap();
 
         let sizes = store.status().unpacked_sizes().await.unwrap();
-        assert_eq!(sizes, HashMap::from([(digest, 12)]));
+        let rows: Vec<_> = sizes.by_digest.keys().cloned().collect();
+        assert_eq!(rows, vec![digest.clone()]);
+        // Allocated blocks, so each small file takes at least its bytes,
+        // and the two generations are summed. The tagged one has no row to
+        // join, so it counts only towards the node's total.
+        assert!(sizes.by_digest[&digest] >= 12, "{sizes:?}");
+        assert!(sizes.total > sizes.by_digest[&digest], "{sizes:?}");
+    }
+
+    /// A busybox-like layer: one binary and many applet names, each a hard
+    /// link to it.
+    fn hard_linked_layer(root: &Path, digest: &str, binary: &[u8], links: usize) -> PathBuf {
+        let layer = root.join("blobs").join(digest).join("data");
+        std::fs::create_dir_all(layer.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(&layer).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(binary.len() as u64);
+        header.set_mode(0o755);
+        header.set_entry_type(tar::EntryType::Regular);
+        tar.append_data(&mut header, "bin/busybox", binary).unwrap();
+        for applet in 0..links {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_entry_type(tar::EntryType::Link);
+            tar.append_link(&mut header, format!("bin/applet-{applet}"), "bin/busybox")
+                .unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        layer
+    }
+
+    /// #2576: busybox's applets are hard links to one binary. `relish
+    /// images` showed a 1.9 MB busybox as 457.6 MB unpacked, because every
+    /// link counted the binary again. The recorded size counts each inode
+    /// once.
+    #[tokio::test]
+    async fn a_hard_linked_binary_is_counted_once_in_the_unpacked_size() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let binary: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+        let layer = hard_linked_layer(tmp.path(), "aaaa", &binary, 300);
+        let store = ImageStore::new(tmp.path().join("store"));
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let tag_root = tmp
+            .path()
+            .join("store/rootfs/docker.io/library/busybox")
+            .join(digest.replace(':', "%3A"));
+        let generation = store.unpack_to(vec![layer], tag_root).await.unwrap();
+        let links = std::fs::metadata(generation.join("bin/busybox"))
+            .unwrap()
+            .nlink();
+        assert_eq!(links, 301, "the unpack makes real hard links");
+
+        let sizes = store.status().unpacked_sizes().await.unwrap();
+        let size = sizes.by_digest[&digest];
+        assert!(size >= 1 << 20, "the binary counts once: {size}");
+        assert!(size < 2 << 20, "and only once: {size}");
+    }
+
+    /// #2576: markers from before 0.3.5 stay readable, as published
+    /// generations of unknown size. Before 0.3.4 a marker was the word
+    /// alone; 0.3.4's size counted a hard-linked file once per name, so it
+    /// isn't trusted either. Neither counts towards the node's total.
+    #[tokio::test]
+    async fn older_markers_are_read_as_unknown_sizes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(tmp.path().join("store"));
+        let repository = tmp.path().join("store/rootfs/docker.io/acme/web");
+        let digests = [
+            format!("sha256:{}", "e".repeat(64)),
+            format!("sha256:{}", "f".repeat(64)),
+        ];
+        let markers: [&[u8]; 2] = [b"complete\n", b"complete\n457600000\n"];
+        for (digest, marker) in digests.iter().zip(markers) {
+            let generation = repository
+                .join(digest.replace(':', "%3A"))
+                .join("gen-0123456789abcdef");
+            std::fs::create_dir_all(&generation).unwrap();
+            std::fs::write(generation.with_extension("complete"), marker).unwrap();
+        }
+        // A tree with no marker is a partial unpack, not an image.
+        std::fs::create_dir_all(repository.join("v1/gen-fedcba9876543210")).unwrap();
+
+        let sizes = store.status().unpacked_sizes().await.unwrap();
+        assert!(sizes.by_digest.is_empty(), "{sizes:?}");
+        assert_eq!(sizes.unknown, HashSet::from(digests));
+        assert_eq!(sizes.total, 0);
     }
 
     /// #2524: `relish wtf` says when a node's image collection can't run.
