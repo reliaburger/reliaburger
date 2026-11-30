@@ -498,6 +498,18 @@
     "count": 1
   },
   {
+    "path": "src/relish/quickstart/lima.rs",
+    "function": "command_with_input",
+    "call": "input: std::fs::File (closed where it's dropped)",
+    "count": 1
+  },
+  {
+    "path": "src/relish/quickstart/lima.rs",
+    "function": "install_files",
+    "call": "spawn_blocking -> std::fs::File (closed where it's dropped)",
+    "count": 1
+  },
+  {
     "path": "src/relish/quickstart/runner.rs",
     "function": "enrol",
     "call": "tokio::fs::File::open (closed where it's dropped)",
@@ -519,6 +531,18 @@
     "path": "src/relish/quickstart/server_runner.rs",
     "function": "run",
     "call": "crate::relish::install::invocation",
+    "count": 1
+  },
+  {
+    "path": "src/relish/quickstart/ssh.rs",
+    "function": "install_files",
+    "call": "spawn_blocking -> std::fs::File (closed where it's dropped)",
+    "count": 1
+  },
+  {
+    "path": "src/relish/quickstart/ssh.rs",
+    "function": "root_script_with_input",
+    "call": "input: std::fs::File (closed where it's dropped)",
     "count": 1
   },
   {
