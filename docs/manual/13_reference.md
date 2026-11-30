@@ -92,7 +92,7 @@ On your machine:
 | `init`, `join` | the files written and the root CA `fingerprint` |
 | `ca backup`, `ca verify` | the backup's `cluster`, `fingerprint` and `expires_at` |
 | `sign keygen`, `dev keygen` | where the private key is, and the `public_key` |
-| `setup --quickstart`, `setup --ssh` | what it built: the `nodes`, `api`, `app`, the `context` file, `stages` with their `seconds`, `next`, `teardown` and `warnings`; progress goes to stderr |
+| `setup --quickstart`, `setup --ssh` | what it built: the `nodes`, `api`, `app`, the `context` file, `back_up` and `root_backup`, `stages` with their `seconds`, `next`, `teardown` and `warnings`; progress goes to stderr |
 | `local`, `dev create`, `dev status`, `dev stop`, `dev start`, `dev destroy` | each node and its state, or what the command did to it |
 | `dev test`, `dev disk`, `dev clean` | whether the run `passed`; the build VM's report as `output` |
 | `dev sign-binary`, `dev countersign-binary` | the `signature` file and the binary's `sha256` |
