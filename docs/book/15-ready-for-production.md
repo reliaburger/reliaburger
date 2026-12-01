@@ -775,6 +775,23 @@ lowest free memory in any of the 117 was 0.7 GiB, and the kernel killed nothing 
 tests' own memory-limited cgroups. No 26.04 snapshot has fired yet, because no passing run
 reached minute 36. So the job is required again.
 
+The crate kept growing, and "no swap at all" stopped being enough. On 1 December the 26.04
+job failed three times in one day, each time within five minutes of starting: the kernel killed the
+one rustc building the lib tests at 15.2 GB resident, on a 15.7 GB runner with `/` on the
+snapshot. Runners with swap built the same commits and paged 0.8 to 2.6 GB out at that peak.
+We measured that rustc in a Lima VM with CI's toolchain and flags. It peaked at 15.6 GB with
+four jobs, and the obvious knobs barely moved it: two jobs gave 14.8 GB, one job 14.1 GB at
+80 seconds more, no debug info at all 14.9 GB, and 64 or 1,024 codegen units 14.9 and 15.4
+GB. Most of that memory is the compiler's picture of the whole crate, built before code
+generation starts, so cutting the code into more or fewer pieces doesn't shrink it. The host
+needed swap that never touches the snapshot. That's zram: a block device in memory that
+compresses whatever is written to it, so a page swapped out costs a fraction of its size and
+no disk write at all. Some 24.04 runners on the snapshot already came with 3 GiB of it, and
+used it. Now `give-swap` sets up zram wherever `/` is on device-mapper, installing the kernel
+module if the image leaves it out, at a higher priority than any swap file. In the VM, cut
+down with reserved huge pages to 14.7 GB, the build was killed at 14.3 GB without it, just
+as in CI, and passed with it in 4 minutes 39 seconds, with 1.7 GB in zram at the peak.
+
 Coverage finds unvisited code. It does not tell us whether an assertion is useful, whether a
 webhook test accidentally exercised startup, or whether a five-second performance limit is
 portable. The audit found all three in a suite with lots of coverage. Read the uncovered
