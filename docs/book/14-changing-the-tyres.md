@@ -748,6 +748,46 @@ So the verification task now starts after the API task, and `upgrade::rejoin::ve
 
 We could instead have made `/v1/version` answer at once and report the digest as pending. That would change what every reader of `binary_sha256` has to handle: the leader's same-version gate, the orchestrator's re-check when a node reaches the target, and `relish`. They'd all need a third state, and a "pending" that slipped through would be read as "unknown bytes", which the gate refuses. Moving when the clock starts changes one task and nothing on the wire. The cost is that a slow hash lengthens a replacement's total verification time, by at most one rejoin period.
 
+### A cluster of one
+
+That rule had a hole, and it took until 1 December 2026 to find it ([#2607](https://github.com/reliaburger/reliaburger/issues/2607)). We were measuring a small install on a 1 GiB VM, one node, and ran `relish upgrade start --binary`. The new Bun booted, adopted its workloads, answered `/v1/version`, and sixty seconds later put the old binary back. Every time. It was waiting for a peer to acknowledge it, and a one-node cluster has no peer. So the quickstart's `--nodes 1`, or a single box in a home lab, could never upgrade itself.
+
+Why didn't a test catch it? Because one did, and it said the revert was correct. The node suite (`make test-upgrade-node`) runs one real Bun, and most of its tests run it standalone, without `--cluster`. A standalone node has no gossip, so its replacement skips the rejoin check altogether. The one test that started the node with `--cluster` was there to prove the opposite of what we wanted: called `isolated_replacement_reverts_without_restarting_its_workload`, it started a cluster-mode node with no seed and asserted that its upgrade *reverted*. To that test, a node with nobody to talk to was a node cut off from its cluster. A one-node cluster is exactly such a node, so the test enshrined the bug. The cluster suite (`make test-upgrade-cluster`) never started fewer than three nodes. Each suite was right about what it checked. Nobody had asked about a cluster of one.
+
+The two cases look the same from inside the new process: no peer answers. What tells them apart is history. A node that had peers when its upgrade started and hears from none afterwards has lost them, and committing would be committing blind. A node that had none to begin with can't expect any. So the decision has to be taken *before* the swap, by the old binary, and carried across the `exec` in the marker:
+
+```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MembershipAtStart {
+    #[default]
+    HadPeers,
+    SoleMember,
+}
+```
+
+The agent fills it in as it starts an upgrade or a rollback, from gossip's live members, which include the node itself and count a *suspect* peer as live. A doubt about a peer never relaxes the check. The replacement reads the field, never its own view after boot, because after boot a partitioned node sees an empty cluster too.
+
+`#[serde(default)]` on the new field matters more than it looks. The marker is the one file where two releases talk to each other: the old binary writes it and the new one reads it. A marker written by a release that doesn't know the field must still parse, and `default` makes the missing field `HadPeers`, the stricter answer. Without it, serde would refuse the whole marker, and Bun archives a marker it can't read as stale and boots normally. That would turn "can't tell" into "commit without checking". It also means a one-node cluster upgrading *from* 0.3.4 or earlier still reverts, because that old binary records nothing. We'd rather that than guess.
+
+What does a sole member prove instead? Not just that its API answers; the API answering is what the clocks wait for before they even start. It proves it leads its own council: openraft's metrics report `current_leader == Some(id)`. A one-voter council elects itself as soon as its election timer fires, so a healthy one-node cluster passes well inside the deadline. A worker that was cut off at the start, so it looked alone, leads nothing and still reverts, and a voter in a bigger council can't win an election without a quorum of peers. The evidence became an enum, so the three cases can't be mixed up:
+
+```rust
+pub enum RejoinEvidence {
+    Standalone,
+    PeerAck(watch::Receiver<bool>),
+    PeerAckOrOwnLeadership {
+        peer_ack: watch::Receiver<bool>,
+        metrics: MetricsReceiver,
+    },
+}
+```
+
+A sole member still accepts a peer's acknowledgement. Gossip can be empty for a moment after a restart, before it has heard from anyone, and a follower of a larger council caught in that moment would otherwise revert for no reason. The waiting is a `tokio::select!`, which polls both futures and finishes with whichever completes first, dropping the other. In Go you'd write a `select` over two channels. The difference is that Rust's version cancels the loser by dropping it, with no goroutine left behind.
+
+The first draft didn't compile, and the reason is worth a paragraph. `watch::Receiver::wait_for` returns a `watch::Ref`, a guard holding the channel's read lock, so the caller can look at the value without copying it. The draft kept that guard in a variable and then awaited `std::future::pending()` when the channel had closed. The compiler refused to `tokio::spawn` the result: a `Ref` isn't `Send`, so a future holding one across an `.await` can't move between threads. That refusal also caught a real bug. A read lock held across an await is how two of our tasks once deadlocked ([#1273](https://github.com/reliaburger/reliaburger/issues/1273)). The fix is to keep only a `bool` from the statement, `wait_for(...).await.is_ok()`, so the guard is dropped at the semicolon.
+
+The tests now pin both sides. The node suite's cluster-mode test is `a_one_node_cluster_commits_its_upgrade`, and it checks that the workload kept its pid. The cluster suite gained `a_one_node_cluster_upgrade_commits`, the issue's own scenario through `/v1/upgrade/start`, and `a_node_whose_peers_vanish_after_the_swap_reverts`. That one sends a directive straight to the second node of a two-node cluster, stops the first the moment the directive is accepted, and expects a revert. The marker said "had peers", so silence after the swap means revert.
+
 ### The leader goes last — in place
 
 The original design called for the leader to *transfer* leadership to an already-upgraded member, then upgrade as a follower. We built that, and it failed the integration test in an instructive way. openraft 0.9 has no `transfer_leader`; the closest primitive is `Raft::trigger().elect()`, "call an election on yourself". So the old leader asked an upgraded member to campaign — and it never won. Raft has an *anti-disruption* rule (leader-stickiness): a follower that's recently heard the leader's heartbeat refuses to vote for a challenger, precisely so a flaky node can't unseat a healthy leader. A live leader replicating happily is unseatable this way by design.

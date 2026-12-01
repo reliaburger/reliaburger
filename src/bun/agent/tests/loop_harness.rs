@@ -5016,6 +5016,7 @@ fn verifying_upgrade() -> VerifyingUpgrade {
         phase: MarkerPhase::Verifying,
         boot_attempts: 1,
         pre_upgrade_instances: vec![],
+        membership_at_start: crate::upgrade::marker::MembershipAtStart::HadPeers,
     };
     marker.store(&UpgradeMarker::path_in(&data)).unwrap();
     VerifyingUpgrade {

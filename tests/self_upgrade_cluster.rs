@@ -1819,3 +1819,139 @@ async fn a_registry_outage_at_directive_time_does_not_pause_the_upgrade() {
     harness.wait_for_versions("v0.2.0").await;
     harness.shutdown().await;
 }
+
+/// Whether `api` reports an upgrade marker on disk, or `None` if it
+/// doesn't answer.
+async fn upgrade_in_flight(client: &reqwest::Client, api: &str) -> Option<bool> {
+    let response = client
+        .get(format!("http://{api}/v1/version"))
+        .send()
+        .await
+        .ok()?;
+    let value: serde_json::Value = response.json().await.ok()?;
+    value["upgrade_in_flight"].as_bool()
+}
+
+/// Wait until `node` has no upgrade in flight and answers with a version,
+/// then return that version: the one it committed or reverted to.
+async fn settled_version(harness: &ClusterHarness, node: &ClusterNode) -> String {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if upgrade_in_flight(&harness.client, &node.api).await == Some(false)
+            && let Some(version) = harness.node_version(&node.api).await
+        {
+            return version;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} still had an upgrade in flight after {WAIT:?}",
+            node.name
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires RELIABURGER_UPGRADE_TESTS=1 and a multi-core host; run with make test-upgrade-cluster"]
+async fn a_one_node_cluster_upgrade_commits() {
+    // #2607: `relish upgrade start` on a one-node cluster. The replacement
+    // waited for a gossip acknowledgement no peer could send and reverted
+    // after the rejoin deadline, every time. Every other test here starts
+    // three or four nodes, so none of them could see it.
+    assert!(
+        upgrade_tests_enabled(),
+        "set RELIABURGER_UPGRADE_TESTS=1 on a provisioned multi-core host"
+    );
+    let _serial = SERIAL.lock().await;
+    let harness = ClusterHarness::start(1).await;
+    let leader = harness.wait_for_idle_leader().await;
+    let node = harness.node(&leader);
+    let plan = vec![serde_json::json!({
+        "node_id": node.name,
+        "address": node.api,
+        "role": "Leader",
+    })];
+
+    let upgrade_id = harness
+        .start_upgrade_with_plan(plan, &leader, None, None)
+        .await;
+    let (_, phase) = harness.watch_upgrade(&upgrade_id, true).await;
+    assert_eq!(phase, "Completed");
+
+    // The run records completion just before the leader's own exec, so
+    // only the node itself can say whether the swap held.
+    assert_eq!(
+        settled_version(&harness, node).await,
+        "v0.2.0",
+        "the one-node upgrade reverted instead of committing"
+    );
+    assert_eq!(
+        std::fs::read_link(node.bin_dir.join("bun")).unwrap(),
+        Path::new("bun-v0.2.0")
+    );
+    harness.wait_for_leader().await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires RELIABURGER_UPGRADE_TESTS=1 and a multi-core host; run with make test-upgrade-cluster"]
+async fn a_node_whose_peers_vanish_after_the_swap_reverts() {
+    // The partition guard behind #2607's fix: a node that had a live peer
+    // when its upgrade started must hear from a peer after the swap. Here
+    // the peer goes before the replacement can reach it, so the
+    // replacement finds itself alone (and, outside the council, leading
+    // nothing) and must revert rather than commit blind.
+    assert!(
+        upgrade_tests_enabled(),
+        "set RELIABURGER_UPGRADE_TESTS=1 on a provisioned multi-core host"
+    );
+    let _serial = SERIAL.lock().await;
+    let harness = ClusterHarness::start(2).await;
+    let leader = harness.wait_for_idle_leader().await;
+    let peer = harness
+        .nodes
+        .iter()
+        .find(|node| node.name != leader)
+        .expect("a second node");
+
+    // A node-level directive straight to the peer, the binary already in
+    // its store: no registry, so the leader can go the moment it answers.
+    let path = peer.bin_dir.join("bun-v0.2.0");
+    let bytes = std::fs::read(&path).unwrap();
+    let directive = reliaburger::upgrade::types::UpgradeDirective {
+        upgrade_id: "peers-vanish".to_string(),
+        target_version: "v0.2.0".parse().unwrap(),
+        binary_sha256: signing::sha256_hex(&bytes),
+        embedded_signature: signing::sign(&harness.release_pkcs8, &bytes).unwrap(),
+        external_signature: Some(signing::sign(&harness.external_pkcs8, &bytes).unwrap()),
+        source: reliaburger::upgrade::types::BinarySource::LocalFile { path },
+        network_provenance: false,
+        allow_downgrade: false,
+    };
+    let response = harness
+        .client
+        .post(format!("http://{}/v1/upgrade/apply", peer.api))
+        .timeout(Duration::from_secs(60))
+        .header("authorization", format!("Bearer {}", harness.service_token))
+        .json(&directive)
+        .send()
+        .await
+        .expect("upgrade apply");
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    assert_eq!(status, 202, "directive refused: {body}");
+    // The marker, written before that answer, recorded a live leader. Stop
+    // it now, long before gossip could declare it dead.
+    let _ = harness.node(&leader).stop_tx.send(true);
+
+    assert_eq!(
+        settled_version(&harness, peer).await,
+        "v0.1.0",
+        "a replacement no peer saw committed its upgrade"
+    );
+    assert_eq!(
+        std::fs::read_link(peer.bin_dir.join("bun")).unwrap(),
+        Path::new("bun-v0.1.0")
+    );
+    harness.shutdown().await;
+}

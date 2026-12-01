@@ -1516,6 +1516,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // the service token exists).
     let mut orchestration = None;
     let mut upgrade_rejoin_rx = None;
+    let mut upgrade_council_metrics = None;
     let mut agent = if cli.cluster {
         let mut params = cluster_params_from_config(&config)?;
         registry_cluster_advertise = Some(params.gossip_addr.ip());
@@ -1562,6 +1563,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!("failed to start cluster runtime: {e}"))?;
         upgrade_rejoin_rx = Some(cluster_runtime.gossip_rejoined_rx.clone());
+        upgrade_council_metrics = handle.raft_metrics_rx.clone();
         api_rollup_store = Some(Arc::clone(&cluster_runtime.rollup_store));
         api_council = handle.council.clone();
         // A Raft core that stops on a storage error never restarts in process
@@ -3669,7 +3671,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // A freshly swapped-in version must prove itself: after the boot grace
     // period, ask the agent to verify that every pre-upgrade workload
     // survived, then commit (or flag revert and exit).
-    // Gossip proof is independent of local API health and restored membership.
+    // Gossip proof is independent of local API health and restored
+    // membership; a node that was the only member when the upgrade started
+    // shows its own council leadership instead (#2607).
     // Both clocks start once the replacement can answer for itself: its API
     // task is spawned above, and `/v1/version` reports the binary hash the
     // boot task is still computing. A debug Bun's hash took longer than the
@@ -3685,10 +3689,18 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     manager.running_binary_sha256().await;
                 }
             };
+            // What proves the rejoin comes from the membership recorded
+            // when the upgrade started: a node that was alone then may
+            // prove itself by leading its own council (#2607).
+            let evidence = reliaburger::upgrade::rejoin::RejoinEvidence::for_marker(
+                marker.membership_at_start,
+                upgrade_rejoin_rx,
+                upgrade_council_metrics,
+            );
             let rejoin = reliaburger::upgrade::rejoin::verify_after_answerable(
                 answerable,
                 grace,
-                upgrade_rejoin_rx,
+                evidence,
                 rejoin_timeout,
             )
             .await;
