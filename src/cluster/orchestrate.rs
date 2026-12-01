@@ -2699,7 +2699,12 @@ async fn adopted_instances_match(
 }
 
 /// Recheck convergence after restart without forgetting owned resources.
-/// Missing or incomplete runtime inventory returns an assignment to Pending.
+/// Missing runtime inventory returns an assignment to Pending. A count that
+/// differs from the share keeps the version without its share: an `Applied`
+/// entry means the last deploy here finished on that version, so the node
+/// still runs it, and a halt that kept a healthy replacement leaves one
+/// replica too many (#2609). Pending would strand a held assignment, which
+/// never deploys over it, and the leftover would never retire (#2610).
 pub fn retain_live_assignments(
     applied: &mut AppliedMap,
     statuses: &[crate::bun::agent::InstanceStatus],
@@ -2734,9 +2739,15 @@ pub fn retain_live_assignments(
                     )
             })
             .count();
-        if expected.is_none_or(|expected| active != expected as usize) {
-            *state = AssignmentState::Pending;
+        if expected.is_some_and(|expected| active == expected as usize) {
+            continue;
         }
+        *state = match expected {
+            Some(_) if active > 0 => {
+                version_without_share(state).unwrap_or(AssignmentState::Pending)
+            }
+            _ => AssignmentState::Pending,
+        };
     }
 }
 
@@ -5973,6 +5984,61 @@ image = "busybox:latest"
             applied
                 .values()
                 .all(|state| *state == AssignmentState::Pending)
+        );
+    }
+
+    /// #2610: a halt that kept a healthy replacement beside the old
+    /// instances leaves one more replica than the entry's share. A restart
+    /// that finds it used to turn the entry Pending, and a held assignment
+    /// never deploys over Pending, so the leftover was never retired. The
+    /// node still runs the version, so the entry keeps it without a share:
+    /// the held assignment applies, and no assignment matches it.
+    #[test]
+    fn a_restart_that_finds_a_halts_leftover_keeps_the_version_for_a_held_assignment() {
+        let mut spec = spec_from_toml(
+            r#"[app.web]
+image = "web:v1"
+"#,
+        );
+        spec.replicas = Replicas::Fixed(2);
+        spec.ordinals = Some(vec![0, 1]);
+        let key: (String, String) = ("web".into(), "default".into());
+        let mut applied = BTreeMap::from([(
+            key.clone(),
+            AssignmentState::Applied {
+                fingerprint: serde_json::to_string(&spec).unwrap(),
+            },
+        )]);
+        let running = |id: &str| crate::bun::agent::InstanceStatus {
+            id: id.into(),
+            app_name: "web".into(),
+            namespace: "default".into(),
+            state: "running".into(),
+            restart_count: 0,
+            host_port: None,
+            exit_code: None,
+            pid: Some(42),
+            runtime_unknown: false,
+            status_age_ms: None,
+            age_seconds: None,
+            image: None,
+            data_on_node: false,
+            sidecars: Vec::new(),
+            reason: None,
+        };
+        let statuses = vec![running("web-0"), running("web-1"), running("web-g2-0")];
+
+        retain_live_assignments(&mut applied, &statuses);
+
+        let entry = &applied[&key];
+        assert_ne!(*entry, AssignmentState::Pending);
+        assert!(held_assignment_applies(Some(entry), &spec));
+        assert_ne!(
+            *entry,
+            AssignmentState::Applied {
+                fingerprint: serde_json::to_string(&spec).unwrap(),
+            },
+            "the assignment must deploy again to retire the leftover"
         );
     }
 

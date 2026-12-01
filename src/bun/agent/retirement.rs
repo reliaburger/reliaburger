@@ -51,6 +51,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         self.deployed_specs
             .remove(&(app_name.to_string(), namespace.to_string()));
+        self.forget_outdated_instances(app_name, namespace);
         Ok(())
     }
 

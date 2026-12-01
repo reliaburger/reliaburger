@@ -338,6 +338,8 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     .restore_stopped_routing(app_name, namespace, spec)
                     .await
                 {
+                    self.record_previous_spec(app_name, namespace, previous.as_ref())
+                        .await;
                     let _ = events
                         .send(ApplyEvent::Error {
                             status: None,
@@ -1041,6 +1043,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         let deploy_gen = match self.ops.next_deploy_gen(app_name).await {
             Ok(generation) => generation,
             Err(error) => {
+                // Nothing started or retired: the old instances still run
+                // the previous spec (#2610).
+                self.record_previous_spec(app_name, namespace, previous)
+                    .await;
                 let _ = events
                     .send(ApplyEvent::Error {
                         status: None,
@@ -1128,6 +1134,14 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                                 &started.specs,
                             )
                             .await;
+                        self.note_stopped_rollout(
+                            app_name,
+                            namespace,
+                            spec,
+                            previous,
+                            &started.healthy,
+                        )
+                        .await;
                         let _ = events
                             .send(ApplyEvent::Error {
                                 status: None,
@@ -1165,6 +1179,14 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                                     &started.specs,
                                 )
                                 .await;
+                            self.note_stopped_rollout(
+                                app_name,
+                                namespace,
+                                spec,
+                                previous,
+                                &started.healthy,
+                            )
+                            .await;
                             let detail = match retention {
                                 Ok(()) => "started replacements retained for cleanup".into(),
                                 Err(error) => {
@@ -1271,6 +1293,8 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                         &started.specs,
                     )
                     .await;
+                self.note_stopped_rollout(app_name, namespace, spec, previous, &started.healthy)
+                    .await;
                 let _ = events
                     .send(ApplyEvent::Error {
                         status: None,
@@ -1314,6 +1338,8 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     &started.ports,
                     &started.specs,
                 )
+                .await;
+            self.note_stopped_rollout(app_name, namespace, spec, previous, &new_ids)
                 .await;
             let detail = match retention {
                 Ok(()) => "started replacements retained for cleanup".into(),
@@ -1589,6 +1615,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 "deploy: could not record {namespace}/{app_name}'s previous spec: {error}"
             );
         }
+        if !only_old_instances {
+            self.note_stopped_rollout(app_name, namespace, spec, previous, &started.healthy)
+                .await;
+        }
         self.ops
             .push_deploy_history(crate::meat::deploy_types::DeployHistoryEntry::finished(
                 crate::meat::types::AppId::new(app_name, namespace),
@@ -1619,6 +1649,48 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 message,
             })
             .await;
+    }
+
+    /// Record `previous` as the spec this node runs again: a rollout that
+    /// stored its new spec stopped before it started or retired anything.
+    async fn record_previous_spec(
+        &self,
+        app_name: &str,
+        namespace: &str,
+        previous: Option<&AppSpec>,
+    ) {
+        if let Some(previous) = previous
+            && let Err(error) = self
+                .ops
+                .store_deployed_spec(app_name, namespace, previous)
+                .await
+        {
+            crate::diag!(
+                "deploy: could not record {namespace}/{app_name}'s previous spec: {error}"
+            );
+        }
+    }
+
+    /// A rollout of `spec` stopped partway and left it recorded, with only
+    /// `current` launched from it: the instances it hadn't replaced still
+    /// run `previous`. Unless that is the same version at another share,
+    /// mark them outdated, so the next share change rolls them rather than
+    /// keeping them in place under the new version (#2610).
+    async fn note_stopped_rollout(
+        &self,
+        app_name: &str,
+        namespace: &str,
+        spec: &AppSpec,
+        previous: Option<&AppSpec>,
+        current: &[InstanceId],
+    ) {
+        let same_version = previous
+            .is_some_and(|previous| super::scale_in_place::share_change(previous, spec).is_some());
+        if !same_version {
+            self.ops
+                .note_outdated_instances(app_name, namespace, current)
+                .await;
+        }
     }
 
     /// Bring an aborted rollout back to its old capacity on the previous
@@ -1912,6 +1984,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         let deploy_gen = match self.ops.next_deploy_gen(app_name).await {
             Ok(generation) => generation,
             Err(error) => {
+                // Nothing started or retired: the old instances still run
+                // the previous spec (#2610).
+                self.record_previous_spec(app_name, namespace, previous)
+                    .await;
                 let _ = events
                     .send(ApplyEvent::Error {
                         status: None,
@@ -2178,6 +2254,8 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                         app_name, namespace, spec, new_ids, new_ports, new_specs,
                     )
                     .await;
+                self.note_stopped_rollout(app_name, namespace, spec, previous, new_ids)
+                    .await;
                 let _ = events
                     .send(ApplyEvent::Error {
                         status: None,
@@ -2214,6 +2292,8 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 .retain_started_replacements(
                     app_name, namespace, spec, new_ids, new_ports, new_specs,
                 )
+                .await;
+            self.note_stopped_rollout(app_name, namespace, spec, previous, new_ids)
                 .await;
             let detail = match retention {
                 Ok(()) => "started replacements retained for cleanup".into(),
