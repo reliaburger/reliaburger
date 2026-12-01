@@ -474,8 +474,13 @@ impl Drop for RealNodeHarness {
 
 /// Pids of processes whose command line names `root` (the process owners,
 /// whose `--directory` lives under the harness's data directory).
+///
+/// In the C locale: in a UTF-8 one, macOS's `pgrep -f` stops with "illegal
+/// byte sequence" at any process whose command line isn't valid UTF-8, and
+/// would find nothing to reap (#2598).
 fn processes_under(root: &Path) -> Vec<u32> {
     let Ok(output) = std::process::Command::new("pgrep")
+        .env("LC_ALL", "C")
         .arg("-f")
         .arg(root)
         .output()

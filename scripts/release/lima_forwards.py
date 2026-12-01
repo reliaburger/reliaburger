@@ -7,7 +7,9 @@ its own /tmp, so neither sees the other's leases. Lima's built-in fallback
 rule forwards every port a guest process binds on loopback to the same port
 on the Mac's 127.0.0.1, TCP and UDP. On 28 November a guest test's port,
 forwarded that way, held a Mac node's Raft port and another's API port
-through their upgrade restarts, and both upgrades reverted.
+through their upgrade restarts, and both upgrades reverted. A rule for
+loopback binds doesn't cover a guest process that binds every address: on
+30 November the VM forwarded eight such binds in 27000-29999 (#2597).
 
 The ranges that must stay in the guest are the leased fixture ports
 (TEST_PORTS, 27000-29999) and the ports test Buns hand workloads
@@ -25,20 +27,24 @@ import sys
 TEST_RANGES = [(10000, 14999), (27000, 29999)]
 PROTOCOLS = ("tcp", "udp")
 
-# One rule covers both ranges and the in-process suites' fixed ports between
-# them (15000-26999), which the two hosts would share the same way. Not
-# `guestIP: "0.0.0.0"`: Lima 2.2 stores that with guestIPMustBeZero true, so
-# it covers wildcard binds only and the tests' 127.0.0.1 binds still forward.
+# The guest addresses a test process binds: loopback, as test Buns do, or
+# every address, as a Bun or workload whose config doesn't say does.
+BINDS = ("127.0.0.1", "0.0.0.0")
+
+# Two rules, each covering both ranges and the in-process suites' fixed ports
+# between them (15000-26999), which the two hosts would share the same way.
+# Lima 2.2 stores `guestIP: "0.0.0.0"` with guestIPMustBeZero true, so that
+# rule covers wildcard binds only, and a 127.0.0.1 rule covers loopback binds
+# only: it takes both.
 RULE_YAML = """portForwards:
 - guestIP: "127.0.0.1"
   guestPortRange: [10000, 29999]
   proto: any
+  ignore: true
+- guestIP: "0.0.0.0"
+  guestPortRange: [10000, 29999]
+  proto: any
   ignore: true"""
-
-# Test Buns bind 127.0.0.1. A rule's default guestIP, 127.0.0.1, matches
-# that bind, and so does 0.0.0.0 unless guestIPMustBeZero limits it to
-# wildcard binds.
-LOOPBACK_MATCHES = {"127.0.0.1", "0.0.0.0"}
 
 
 def rule_ports(rule):
@@ -52,8 +58,13 @@ def rule_ports(rule):
     return int(first), int(last)
 
 
-def rule_matches(rule, protocol, port):
-    """Does Lima apply `rule` to a guest process binding 127.0.0.1:`port`?"""
+def rule_matches(rule, protocol, bind, port):
+    """Does Lima apply `rule` to a guest process binding `bind`:`port`?
+
+    A 0.0.0.0 rule matches every bind, unless guestIPMustBeZero limits it to
+    wildcard binds. Any other rule matches only a bind on its own address,
+    so a 127.0.0.1 rule doesn't match a wildcard bind.
+    """
     ports = rule_ports(rule)
     if ports is None or not ports[0] <= port <= ports[1]:
         return False
@@ -61,33 +72,34 @@ def rule_matches(rule, protocol, port):
     if proto not in ("any", protocol):
         return False
     guest_ip = str(rule.get("guestIP", "127.0.0.1"))
-    if guest_ip not in LOOPBACK_MATCHES:
-        return False
-    return not (guest_ip == "0.0.0.0" and rule.get("guestIPMustBeZero", False))
+    if guest_ip == "0.0.0.0":
+        return bind == "0.0.0.0" or not rule.get("guestIPMustBeZero", False)
+    return guest_ip == bind
 
 
-def forwarded(rules, protocol, port):
+def forwarded(rules, protocol, bind, port):
     """Lima applies the first matching rule, then its fallback, which forwards."""
     for rule in rules:
-        if rule_matches(rule, protocol, port):
+        if rule_matches(rule, protocol, bind, port):
             return not rule.get("ignore", False)
     return True
 
 
 def leaks(rules):
-    """Every test port the VM forwards to the Mac, as (protocol, first, last)."""
+    """Every test port the VM forwards to the Mac, as (protocol, bind, first, last)."""
     rules = rules or []
     found = []
     for protocol in PROTOCOLS:
-        for first, last in TEST_RANGES:
-            start = None
-            for port in range(first, last + 2):
-                leaking = port <= last and forwarded(rules, protocol, port)
-                if leaking and start is None:
-                    start = port
-                elif not leaking and start is not None:
-                    found.append((protocol, start, port - 1))
-                    start = None
+        for bind in BINDS:
+            for first, last in TEST_RANGES:
+                start = None
+                for port in range(first, last + 2):
+                    leaking = port <= last and forwarded(rules, protocol, bind, port)
+                    if leaking and start is None:
+                        start = port
+                    elif not leaking and start is not None:
+                        found.append((protocol, bind, start, port - 1))
+                        start = None
     return found
 
 
@@ -105,7 +117,9 @@ def main(argv, stdin=sys.stdin):
     found = leaks(rules)
     if not found:
         return 0
-    ports = ", ".join(f"{protocol} {first}-{last}" for protocol, first, last in found)
+    ports = ", ".join(
+        f"{protocol} {bind}:{first}-{last}" for protocol, bind, first, last in found
+    )
     print(
         f"{name} forwards the test suites' ports to the Mac ({ports}), so its lanes "
         "and the Mac's collide on them. Add this to the VM's lima.yaml "
