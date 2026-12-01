@@ -542,7 +542,7 @@ jobs. What else runs depends on where the change is going:
 | Merge-queue group | Everything but portable macOS; only CI policy and the gate when the group changes nothing but documentation | set by acceptance and the privileged Linux jobs instead of portable macOS, plus any wait for runners |
 | Push to a train | Nothing but CI policy and the gate when the merge queue's run on that commit passed every job at its first attempt; portable Linux too when the train's `Cargo.lock`, `Cargo.toml` or `.cargo/config.toml` differs from `main`'s, to save its cache; everything otherwise | a few minutes; about 25 with portable Linux |
 | Push to `main`, nightly, manual, `build.yml`'s candidate build | Everything | about 45 minutes, plus any wait for macOS runners |
-| [`appliance.yml`](../.github/workflows/appliance.yml), a ready pull request into `main` or a train that changes `image/`, `src/os/`, `src/appliance/`, `src/bun/`, `src/relish/netboot/`, `src/relish/os.rs`, `src/relish/image.rs`, `scripts/release/os_release.py` or the workflow ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)) | Builds both appliance images with the PR's bun and relish, runs `image/tests`' unit tests (which `make test-ci-scripts` also runs), then the QEMU tests: boot, netboot install, `relish netboot` install, seeded and claimed pairs, OS update and fallback. Not in the merge queue, and no ruleset requires it | 60 to 90 minutes |
+| [`appliance.yml`](../.github/workflows/appliance.yml), a ready pull request into `main` or a train that changes `image/`, anything in `src/`, `ebpf/`, `build.rs`, `scripts/demo/netboot.sh`, `scripts/release/os_release.py`, `Cargo.toml`, `Cargo.lock` or the workflow, since the image carries the PR's own bun, built from all of `src/`, `ebpf/` and `build.rs` ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)); and the weekly publish on `main`, Mondays 04:00 UTC | Builds both appliance images with the PR's bun and relish, runs `image/tests`' unit tests (which `make test-ci-scripts` also runs), then the QEMU tests: boot, netboot install, `relish netboot` install, seeded and claimed pairs, OS update and fallback. Not in the merge queue. A train's gate PR into `main` that touches those paths waits for it: `ci.yml`'s `appliance` job ([`appliance_gate.py`](../scripts/ci/appliance_gate.py)) fails unless the run on the PR's head passed, and the final gate needs that job | 60 to 90 minutes |
 | [`macos-nightly.yml`](../.github/workflows/macos-nightly.yml), nightly and by hand | Portable macOS alone (`make lint-macos`, `make test-macos`, relish's doctests) on the newest `release-*` train with work `main` doesn't have, else `main` | about an hour, plus any wait for a macOS runner |
 
 **macOS only where it adds something**
@@ -1878,12 +1878,21 @@ portForwards:
   guestPortRange: [10000, 29999]
   proto: any
   ignore: true
+- guestIP: "0.0.0.0"
+  guestPortRange: [10000, 29999]
+  proto: any
+  ignore: true
 ```
 
-Don't write `guestIP: "0.0.0.0"` for this. Lima 2.2 stores that rule with
+It takes both rules. Lima 2.2 stores the `0.0.0.0` rule with
 `guestIPMustBeZero: true`, so it covers only processes that bind every
-address, and the tests' `127.0.0.1` binds still get forwarded. The rule also covers 15000–26999, the in-process suites' fixed ports, which
-the two hosts would collide on in the same way. Restart the VM after the
+address, and the `127.0.0.1` rule covers only loopback binds. With the
+loopback rule alone, `reliaburger-test` forwarded eight guest binds on
+`0.0.0.0` in 27000–29999 on 30 November, shown in its log as "Forwarding TCP
+from 0.0.0.0:PORT"
+([#2597](https://github.com/reliaburger/reliaburger/issues/2597)). The rules
+also cover 15000–26999, the in-process suites' fixed ports, which the two
+hosts would collide on in the same way. Restart the VM after the
 edit: `limactl stop VM`, then `limactl start VM`. The start truncates
 `ha.stderr.log`, so copy it first if a record needs its lines. Nothing reaches
 `reliaburger-test` through those ports. The power-cut runs use VMs of their

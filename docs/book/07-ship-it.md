@@ -483,6 +483,26 @@ The regression tests replay the grill's call log like the `max_surge` tests abov
 
 Stop-first makes that redeploy safe. It was also unnecessary: the adopted writer already ran exactly what the placement asked for. Chapter 14 ("Adopted, and already done") shows how the reconciler now asks the agent about its adopted instances and records such a placement as applied without deploying it at all.
 
+### One port, one listener
+
+A host app has the same problem with its port. An `exec` or `script` app runs on the node itself, with no network namespace of its own, so `port = 8080` means it listens on the node's 8080, and the health probe asks `127.0.0.1:8080`. With the default `max_surge = 1` a redeploy starts v2 while v1 still holds the port. v2 fails to bind and exits, the rollout can't record a replacement that's already gone, and Bun rolls back. Every redeploy of every one-replica host app with a port did that. It was also wrong when it didn't: a replacement that bound the port with `SO_REUSEPORT` would have had its health checked by whichever process the kernel picked, quite possibly the old one.
+
+The agent gym found it, though not straight away. Its `health-restart` scenario deploys a healthy `web` v1, then a v2 that starts failing its health check, and expects Bun to restart v2. Both versions run `testapp` on one fixed port, so v2 never started at all. Small local models still scored "correct" on 9 November: the prompt says the app keeps restarting, and `health_check_failing` was a good guess. That record even says the cluster reported a failed rollout first. The 0.3.5 exit test, where stronger agents reported what they actually saw, is what caught it (#2599). We bisected expecting a regression and found none: the 9 November build behaves the same. A scenario's answer key needs its own check that the fault happened, not just a scorer.
+
+The fix is one more condition in `DeployConfig::for_app`:
+
+```rust
+let managed_volume = spec.volumes.iter().any(|volume| volume.source.is_none());
+let host_port = spec.port.is_some() && (spec.exec.is_some() || spec.script.is_some());
+if managed_volume || host_port {
+    cfg.strategy = DeployStrategy::Rolling;
+    cfg.max_surge = 0;
+    cfg.max_unavailable = cfg.max_unavailable.max(1);
+}
+```
+
+An image app is left alone: on runc each instance gets its own address and Bun allocates it a host port of its own, so v1 and v2 never compete for one. The `proc-rollout.toml` example had always asked for `max_surge = 0` by hand, with a comment explaining why. A rule everyone has to know is a rule Bun should apply. The tests are a unit test of `for_app` and an integration test that deploys `testapp` on a fixed port through a real `ProcessGrill`, redeploys it and checks that v2 now answers on that port.
+
 ### "Healthy" has to mean the app answered
 
 One more audit finding, and it's the one that would have hurt most in production. The opening of this chapter promised "health-check each new instance before moving on". The live path's version of that promise was a poll on `grill.state == Running` — the *runtime's* view. The process came up, the container didn't crash, so: healthy, publish the backend, retire an old instance. At no point did anyone ask the app the question the operator configured: does `GET /healthz` return 200?

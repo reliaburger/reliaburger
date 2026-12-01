@@ -1,5 +1,6 @@
 //! A relish context that lists several nodes keeps working when the node it
-//! asks first is down (#2241).
+//! asks first is down (#2241), and `RELIABURGER_*` variables mix with it
+//! safely (#2595).
 //!
 //! The real `relish` binary runs against a context whose first endpoint
 //! refuses connections and whose second is a stand-in cluster API served
@@ -133,12 +134,19 @@ fn saved_context(home: &Path) -> Value {
 /// `relish nodes -o json` with `home` as its state directory: exit success,
 /// stdout and stderr.
 async fn relish_nodes(home: &Path) -> (bool, String, String) {
+    relish_nodes_with(home, &[]).await
+}
+
+/// [`relish_nodes`], with `variables` set in its environment and every
+/// other `RELIABURGER_*` connection variable unset.
+async fn relish_nodes_with(home: &Path, variables: &[(&str, &str)]) -> (bool, String, String) {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_relish"))
         .args(["nodes", "-o", "json"])
         .env("RELIABURGER_HOME", home)
         .env_remove("RELIABURGER_TOKEN")
         .env_remove("RELIABURGER_CA_CERT")
         .env_remove("RELIABURGER_ENDPOINT")
+        .envs(variables.iter().copied())
         .kill_on_drop(true)
         .output()
         .await
@@ -224,5 +232,101 @@ async fn a_node_signed_by_another_ca_is_refused_not_passed_over() {
     assert!(!ok, "stdout: {stdout}");
     assert!(stderr.contains("certificate isn't trusted"), "{stderr}");
     assert!(stderr.contains(&impostor), "{stderr}");
+    shutdown.cancel();
+}
+
+/// An endpoint override that names one of the context's own nodes is still
+/// that cluster, so it gets the context's token and CA (#2595). It used to
+/// get neither, and failed on the handshake or with "missing authorization
+/// header".
+#[tokio::test]
+async fn an_endpoint_naming_one_of_the_contexts_nodes_gets_its_token_and_ca() {
+    let home = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let hierarchy = ca::generate_ca_hierarchy("lab", b"ikm").unwrap();
+    let live = stand_in_node(&hierarchy, "wyse-2", &shutdown).await;
+    save_context(home.path(), &hierarchy, &[REFUSING[0], &live]);
+
+    let with_slash = format!("{live}/");
+    let (ok, stdout, stderr) =
+        relish_nodes_with(home.path(), &[("RELIABURGER_ENDPOINT", &with_slash)]).await;
+
+    assert!(ok, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("wyse-2"), "{stdout}");
+    // The operator chose the node, so the dead first node isn't probed.
+    assert!(!stderr.contains("didn't answer"), "{stderr}");
+    shutdown.cancel();
+}
+
+/// An endpoint outside the context never gets the context's token: the
+/// stand-in would accept it, so the 401 proves none was sent. The error says
+/// why, in place of the server's bare "missing authorization header".
+#[tokio::test]
+async fn an_endpoint_outside_the_context_with_no_token_fails_saying_so() {
+    let home = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let hierarchy = ca::generate_ca_hierarchy("lab", b"ikm").unwrap();
+    let elsewhere = stand_in_node(&hierarchy, "wyse-9", &shutdown).await;
+    save_context(home.path(), &hierarchy, &[REFUSING[0]]);
+    let ca_cert = home.path().join("root-ca.crt");
+
+    let (ok, stdout, stderr) = relish_nodes_with(
+        home.path(),
+        &[
+            ("RELIABURGER_ENDPOINT", &elsewhere),
+            ("RELIABURGER_CA_CERT", ca_cert.to_str().unwrap()),
+        ],
+    )
+    .await;
+
+    assert!(!ok, "stdout: {stdout}");
+    assert!(stderr.contains("401"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "RELIABURGER_ENDPOINT is set but no token is: set RELIABURGER_TOKEN or unset \
+             RELIABURGER_ENDPOINT"
+        ),
+        "{stderr}"
+    );
+    shutdown.cancel();
+}
+
+/// The 0.3.5 Wyse lab's case: a token left in the shell from an earlier
+/// cluster beats the context's, and the 401 names it as the likely cause.
+#[tokio::test]
+async fn a_401_names_a_token_variable_left_from_another_cluster() {
+    let home = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let hierarchy = ca::generate_ca_hierarchy("lab", b"ikm").unwrap();
+    let live = stand_in_node(&hierarchy, "wyse-1", &shutdown).await;
+    save_context(home.path(), &hierarchy, &[&live]);
+
+    let (ok, stdout, stderr) = relish_nodes_with(
+        home.path(),
+        &[("RELIABURGER_TOKEN", "rbrg_earlier_cluster")],
+    )
+    .await;
+
+    assert!(!ok, "stdout: {stdout}");
+    assert!(
+        stderr.contains("RELIABURGER_TOKEN is set and overrides relish's saved context"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("unset RELIABURGER_TOKEN"), "{stderr}");
+
+    // `--token` beats the variable, so the variable isn't the cause.
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_relish"))
+        .args(["--token", "rbrg_wrong", "nodes", "-o", "json"])
+        .env("RELIABURGER_HOME", home.path())
+        .env("RELIABURGER_TOKEN", "rbrg_earlier_cluster")
+        .env_remove("RELIABURGER_CA_CERT")
+        .env_remove("RELIABURGER_ENDPOINT")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(!stderr.contains("RELIABURGER_TOKEN is set"), "{stderr}");
     shutdown.cancel();
 }

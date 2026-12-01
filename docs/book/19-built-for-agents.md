@@ -4582,8 +4582,8 @@ tag's `server.json`, the published `candidate.json` (refused unless its
 SHA-256 is the qualified digest), and adds one `mcpb` package per platform
 with the digest the record holds, using `scripts/release/mcp_registry.py`.
 It never hashes a bundle itself, so it can't disagree with what was
-qualified. The job only writes the entry: publishing needs the maintainer's
-GitHub login to the organisation, so it keeps the file as an artefact.
+qualified. The job only writes the entry, and keeps it as an artefact for
+the job after it.
 
 Publishing it is one command, `make mcp-registry-publish TAG=v0.2.8`, and
 it trusts the artefact no more than the job trusted its inputs. A
@@ -4598,6 +4598,33 @@ dots, and the middle one is JSON with an `exp` time, so checking it needs no
 network. The tests put fake `gh` and `mcp-publisher` scripts first on
 `PATH`, the trick `test_homebrew.py` uses, so they never reach GitHub or the
 registry.
+
+That command turned out to be the wrong place to publish from. The
+registry hands out the `io.github.reliaburger/` namespace only to an owner
+of the organisation, and `mcp-publisher login github` signs in through a
+GitHub App whose user tokens can't read organisation roles, so the registry
+saw no organisation and refused with a 403
+([authentication](https://modelcontextprotocol.io/registry/authentication)).
+It wasn't even reachable for a while: a merge kept `mcp-registry-publish`
+in the Makefile's `.PHONY` list and dropped its rule, so `make` said
+"Nothing to be done" and did nothing. A test now fails on any `.PHONY` name
+without a rule.
+
+What can prove the organisation is GitHub Actions' OIDC token: a short-lived
+JWT GitHub mints for a job that asks for `id-token: write`, signed by GitHub
+and naming the repository and its owner. So publishing moved into
+`promote.yml`, as an `mcp-registry-publish` job after the entry's
+([publishing from GitHub Actions](https://modelcontextprotocol.io/registry/github-actions)).
+It has that one extra permission and nothing else: no write token, no
+secret. It installs a pinned `mcp-publisher` release, checking the
+archive's SHA-256 before unpacking it, and runs the same script with two new
+flags: `--entry`, to check the file the previous job wrote instead of
+looking for a finished run (this one hasn't finished), and `--login
+github-oidc`, which always logs in with the job's own token rather than
+trusting one saved on disk. The checks are the same ones, so a release
+reaches the registry only with the bundles that were qualified. The `make`
+target stays for publishing a tag by hand, with an owner's token saved by
+`mcp-publisher login github --token`.
 
 A bundle installed from a desktop client has no shell to pass `--endpoint`
 from, so the manifest's `user_config` declares two settings the client
@@ -9032,10 +9059,6 @@ ones, command by command, each with the reason it lost.
   not images from a badge service: the site makes no third-party requests.
 - **Content negotiation on `Accept: text/markdown`.** GitHub Pages can't
   vary on headers.
-- **Publishing to the MCP Registry from CI.** It needs the maintainer's
-  GitHub login to the organisation, so CI writes the entry and
-  `make mcp-registry-publish` checks and publishes it from their machine
-  (#1695).
 - **The manual as MCP resources.** `manual search` and `manual show` are
   tools already.
 - **An HTTP transport for MCP.** Remote MCP is #1092, with authentication of

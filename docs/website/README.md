@@ -645,9 +645,12 @@ method, the commands, the contract and the result schema, which are
 published now, and results, which aren't. It follows the same rule: a
 `gym-record` meta tag, empty until the reference run, and
 `scripts/gym/test_compare.py` failing on any number the record doesn't
-hold. Unlike the comparison it's indexed and linked from the index, because
-its method is useful before any result is in; every result cell says
-"pending the reference run".
+hold. Unlike the comparison it's linked from the index, because its method
+is useful before any result is in; every result cell says "pending the
+reference run". Like the comparison it carries `noindex` until its record
+exists, so a search doesn't land on a results page with no results
+(maintainer, 30 November 2026); the test fails while the tag and `noindex`
+disagree. The site has no sitemap to drop it from.
 
 Serve the directory with the preview command above and open `/compare/` or
 `/compare/methodology`. Check all local links and fragments, desktop and narrow

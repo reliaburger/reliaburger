@@ -174,6 +174,14 @@ pub async fn run(options: Options) -> Result<()> {
             let context = root.join("context.json");
             // Straight after install.sh, `relish` may not be on PATH yet.
             let relish = crate::relish::install::invocation();
+            // BLOCKING-OK: relish CLI: a one-shot read of the context setup just saved
+            let warning = crate::relish::overrides::warning_after_saving(
+                &context,
+                &crate::relish::overrides::Environment::from_process(),
+            );
+            if let Some(warning) = &warning {
+                eprintln!("warning: {warning}");
+            }
             let report = SetupReport::laptop(LaptopFacts {
                 operation: &operation,
                 timings: &timings,
@@ -182,7 +190,8 @@ pub async fn run(options: Options) -> Result<()> {
                 timings_file: timings_path,
                 relish: &relish,
                 root_backup: bootstrap.root_backup.clone(),
-            });
+            })
+            .with_override_warning(warning, options.output);
             output::print_output(&report, options.output)?;
             Ok(())
         }

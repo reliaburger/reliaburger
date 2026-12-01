@@ -855,6 +855,11 @@ say, because both would write the same volume directory. Expect a moment
 of unavailability on every redeploy of such an app. Host-path volumes don't
 change the rollout.
 
+A host app (`exec` or `script`) with a `port` rolls stop-first too. It runs
+on the node itself and listens on that port there, so a new instance started
+beside the old one couldn't bind it. An image app has its own address, and
+keeps the `[deploy]` table it asks for.
+
 ```sh
 relish history web               # what shipped when, on every node
 relish rollback web              # back to the previous version

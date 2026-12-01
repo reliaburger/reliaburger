@@ -140,7 +140,7 @@ impl Drop for CommittedPointer {
 /// handle takes the same lock as it drops, so it waits for a flush in
 /// flight, and it marks the store closed, so no flush starts after it. The
 /// file is closed when that drop returns, and a reopen straight after works.
-type CloseGate = std::sync::Mutex<bool>;
+pub(crate) type CloseGate = std::sync::Mutex<bool>;
 
 /// Writes a store's waiting committed pointer on a clean stop (#2437).
 ///
@@ -202,7 +202,7 @@ impl CommittedFlusher {
 
 /// Take a [`CloseGate`]. It guards one flag, set once and never left
 /// half-written, so a poisoned lock is used as it is.
-fn lock_gate(gate: &CloseGate) -> std::sync::MutexGuard<'_, bool> {
+pub(crate) fn lock_gate(gate: &CloseGate) -> std::sync::MutexGuard<'_, bool> {
     gate.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

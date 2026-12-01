@@ -249,6 +249,7 @@ means, the numbers that decide it and the line of code that does (see
 | `token-expired` | warning | An API token has expired (not one `relish mcp` made) |
 | `token-expiring` | warning | An API token expires within 14 days (not one `relish mcp` made) |
 | `admin-token-old` | warning | An admin token's secret is over 90 days old |
+| `environment-overrides-context` | warning | `RELIABURGER_ENDPOINT`, `RELIABURGER_TOKEN` or `RELIABURGER_CA_CERT` is set and differs from the saved context, so relish uses it instead ([how relish connects](10_security.md#how-relish-connects)) |
 | `namespace-isolation` | warning | A node can't keep namespaces apart |
 | `gitops-plaintext-secret` | warning | A secret is plaintext in the GitOps repository |
 | `gitops-local-config` | warning | A node's own `[gitops]` is ignored |
@@ -516,9 +517,13 @@ and each cause has its own fix:
 | no answer before the connect timeout | the host is down, or a firewall drops packets to the port; `relish` gives up after 10 seconds |
 
 - `relish` talks to `--endpoint`, then `RELIABURGER_ENDPOINT`, then the
-  laptop cluster's `~/.reliaburger/context.json`, then
-  `http://127.0.0.1:9117`. An explicit endpoint doesn't borrow the saved
-  context's credentials: pass `--token` and `--ca-cert` too.
+  saved `~/.reliaburger/context.json`, then `http://127.0.0.1:9117`. An
+  explicit endpoint gets the context's token and CA only when it's one of
+  the context's nodes: for any other, pass `--token` and `--ca-cert` too.
+- A 401 right after `relish machines claim` or `relish setup` usually means
+  `RELIABURGER_*` variables from another cluster are still exported. The
+  error names them; `unset` them, or check with `relish wtf`
+  ([variables and the saved context](10_security.md#variables-and-the-saved-context)).
 - "the relish context for … can't be used: its CA certificate … is gone"
   means `context.json` still points at a cluster whose directory was
   deleted. Remove `~/.reliaburger/context.json` if that cluster is gone,

@@ -284,6 +284,13 @@ pub const FINDINGS: &[FindingKind] = &[
         }],
     },
     FindingKind {
+        id: "environment-overrides-context",
+        severities: WARNING,
+        meaning: "RELIABURGER_ENDPOINT, RELIABURGER_TOKEN or RELIABURGER_CA_CERT is set and \
+                  differs from relish's saved context, so every command uses it instead",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "namespace-isolation",
         severities: WARNING,
         meaning: "apps span more than one namespace and a node can't keep them apart (no live eBPF hooks), so any namespace reaches any other there",

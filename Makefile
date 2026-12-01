@@ -264,6 +264,10 @@ reference-commands: ## Regenerate the relish command list in docs/manual/13_refe
 features-page: ## Regenerate the website's feature status page (docs/website/features.html) from docs/features.toml
 	python3 scripts/ci/features_page.py write
 
+mcp-registry-publish: ## Check a promoted release's MCP Registry entry and publish it (maintainer only): make mcp-registry-publish TAG=v0.3.4
+	$(if $(TAG),,$(error usage: make mcp-registry-publish TAG=v0.3.4))
+	python3 scripts/release/mcp_registry_publish.py --tag "$(TAG)"
+
 agent-docs: features-page ## Regenerate the agent-facing files from the manual's agent chapter, and every website page's Markdown copy
 	RELIABURGER_UPDATE_AGENT_DOCS=1 $(CARGO) test --test suite -- --exact \
 		agent_docs::every_agent_facing_file_matches_the_chapter \

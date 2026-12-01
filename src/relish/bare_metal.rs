@@ -422,10 +422,20 @@ pub async fn add(
     let fleet: Fleet = serde_json::from_slice(&tokio::fs::read(&fleet_path).await?)
         .map_err(|e| failed(&format!("{}: {e}", fleet_path.display())))?;
     // BLOCKING-OK: relish CLI: a one-shot update of the local context after the seeds are written
-    let refreshed =
-        super::local_context::default_path().and_then(|path| refresh_context_at(&path, &fleet));
-    if let Err(error) = refreshed {
-        eprintln!("warning: relish's context doesn't list the new nodes: {error}");
+    let refreshed = super::local_context::default_path()
+        .and_then(|path| Ok((refresh_context_at(&path, &fleet)?, path)));
+    match refreshed {
+        Err(error) => {
+            eprintln!("warning: relish's context doesn't list the new nodes: {error}");
+        }
+        Ok((true, path)) => {
+            let environment = super::overrides::Environment::from_process();
+            // BLOCKING-OK: relish CLI: a one-shot read of the context just saved
+            if let Some(warning) = super::overrides::warning_after_saving(&path, &environment) {
+                eprintln!("warning: {warning}");
+            }
+        }
+        Ok((false, _)) => {}
     }
     Ok(added)
 }
@@ -765,6 +775,7 @@ pub fn run_create(
     let check = backup_check(yes, std::io::stdin().is_terminal(), &secrets)?;
     let created = create_confirmed(options, || back_up(check, &secrets, output))?;
     let context = adopt(&created, &options.directory)?;
+    context.print_warnings();
     print_output(&ClusterCreated::new(&created, options, context), output)
 }
 
@@ -1021,6 +1032,20 @@ pub struct ContextReport {
     /// needed was gone (#2162).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaced: Option<super::local_context::ReplacedContext>,
+    /// `RELIABURGER_*` variables that override the context just saved, so
+    /// relish won't use it until they're unset (#2595). The caller prints
+    /// them on stderr; JSON carries them here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl ContextReport {
+    /// Print [`warnings`](Self::warnings) on stderr.
+    pub fn print_warnings(&self) {
+        for warning in &self.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
 }
 
 impl std::fmt::Display for ContextReport {
@@ -1059,14 +1084,21 @@ impl std::fmt::Display for ContextReport {
 /// working context is in the way. A context whose files are gone is
 /// replaced, since nothing can use it.
 pub fn adopt(created: &Created, directory: &Path) -> Result<ContextReport, RelishError> {
-    adopt_at(created, directory, &super::local_context::default_path()?)
+    adopt_at(
+        created,
+        directory,
+        &super::local_context::default_path()?,
+        &super::overrides::Environment::from_process(),
+    )
 }
 
-/// [`adopt`], with the context saved at `path`.
+/// [`adopt`], with the context saved at `path`, warning about the variables
+/// in `environment` that override it.
 fn adopt_at(
     created: &Created,
     directory: &Path,
     path: &Path,
+    environment: &super::overrides::Environment,
 ) -> Result<ContextReport, RelishError> {
     let context = context(&created.fleet, directory, &created.admin_token)?;
     let in_the_way = match super::local_context::LocalContext::load(path) {
@@ -1080,12 +1112,21 @@ fn adopt_at(
     } else {
         context.save(path)?
     };
+    // A context kept in place of this one already says what to export.
+    let warnings = if in_the_way {
+        Vec::new()
+    } else {
+        super::overrides::context_warning(&environment.overriding(&context))
+            .into_iter()
+            .collect()
+    };
     Ok(ContextReport {
         adopted: !in_the_way,
         endpoint: context.endpoint,
         ca_cert: context.ca_cert,
         token_file: directory.join("secrets").join("admin.token"),
         replaced,
+        warnings,
     })
 }
 
@@ -1583,6 +1624,7 @@ mod tests {
             ca_cert: PathBuf::from("/c/root-ca.crt"),
             token_file: PathBuf::from("/c/secrets/admin.token"),
             replaced: None,
+            warnings: Vec::new(),
         };
         let report = ClusterCreated::new(&created, &options, context);
 
@@ -1646,6 +1688,7 @@ mod tests {
             ca_cert: PathBuf::from("/c/root-ca.crt"),
             token_file: PathBuf::from("/c/secrets/admin.token"),
             replaced: None,
+            warnings: Vec::new(),
         };
         assert_eq!(
             context.to_string(),
@@ -1683,7 +1726,7 @@ mod tests {
         let path = home.path().join("context.json");
         let created = create(&options(dir.path(), &["d8:9e:f3:00:00:01@192.168.1.51"])).unwrap();
 
-        let report = adopt_at(&created, dir.path(), &path).unwrap();
+        let report = adopt_at(&created, dir.path(), &path, &Default::default()).unwrap();
 
         assert!(report.adopted);
         assert_eq!(report.replaced, None);
@@ -1700,11 +1743,60 @@ mod tests {
         save_other_context(&path, old_ca);
         let created = create(&options(dir.path(), &["d8:9e:f3:00:00:01@192.168.1.51"])).unwrap();
 
-        let report = adopt_at(&created, dir.path(), &path).unwrap();
+        let report = adopt_at(&created, dir.path(), &path, &Default::default()).unwrap();
 
         assert!(!report.adopted);
         assert_eq!(saved_owner(&path), "bare-metal/old");
         assert!(report.to_string().contains("still works, so it was kept"));
+    }
+
+    /// The 0.3.5 Wyse lab's case (#2595): a good claim, then every command
+    /// failed 401, because the shell still exported an earlier cluster's
+    /// variables, which beat the context the claim had just saved.
+    #[test]
+    fn adopting_a_context_warns_about_each_variable_that_overrides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("context.json");
+        let created = create(&options(dir.path(), &["d8:9e:f3:00:00:01@192.168.1.51"])).unwrap();
+        let earlier = super::super::overrides::Environment::from_lookup(|name| match name {
+            "RELIABURGER_ENDPOINT" => Some("https://10.0.0.5:9117".to_string()),
+            "RELIABURGER_TOKEN" => Some("rbrg_old".to_string()),
+            _ => None,
+        });
+
+        let report = adopt_at(&created, dir.path(), &path, &earlier).unwrap();
+
+        assert!(report.adopted);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].starts_with("RELIABURGER_ENDPOINT and RELIABURGER_TOKEN are set"),
+            "{}",
+            report.warnings[0]
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["warnings"][0], report.warnings[0]);
+        // The report on stdout stays as it was; the warning goes to stderr.
+        assert!(!report.to_string().contains("RELIABURGER_"));
+    }
+
+    #[test]
+    fn a_kept_context_gets_no_override_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("context.json");
+        let old_ca = home.path().join("old-ca.crt");
+        std::fs::write(&old_ca, b"old cluster ca").unwrap();
+        save_other_context(&path, old_ca);
+        let created = create(&options(dir.path(), &["d8:9e:f3:00:00:01@192.168.1.51"])).unwrap();
+        let token = super::super::overrides::Environment::from_lookup(|name| {
+            (name == "RELIABURGER_TOKEN").then(|| "rbrg_old".to_string())
+        });
+
+        let report = adopt_at(&created, dir.path(), &path, &token).unwrap();
+
+        assert!(!report.adopted);
+        assert!(report.warnings.is_empty());
     }
 
     /// The Wyse lab's case: the old cluster's directory was deleted, so
@@ -1719,7 +1811,7 @@ mod tests {
         save_other_context(&path, gone.clone());
         let created = create(&options(dir.path(), &["d8:9e:f3:00:00:01@192.168.1.51"])).unwrap();
 
-        let report = adopt_at(&created, dir.path(), &path).unwrap();
+        let report = adopt_at(&created, dir.path(), &path, &Default::default()).unwrap();
 
         assert!(report.adopted);
         assert_eq!(saved_owner(&path), "bare-metal/home");

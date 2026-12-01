@@ -53,6 +53,12 @@ def steps(job):
     return [block for block in blocks if block.lstrip().startswith("- ")]
 
 
+def dry_run_with(target, *variables):
+    """`make -n target VARIABLE=value ...`: its status and every line it printed."""
+    result = subprocess.run(["make", "-n", target, *variables], cwd=REPO, capture_output=True, text=True)
+    return result.returncode, result.stdout.splitlines() + result.stderr.splitlines()
+
+
 def dry_run(target):
     result = subprocess.run(["make", "-n", target], cwd=REPO, capture_output=True, text=True)
     return result.returncode, result.stdout.splitlines()
@@ -76,6 +82,27 @@ class LocalGateTests(unittest.TestCase):
         _, ci = dry_run("ci")
         self.assertTrue(any("unittest discover -s scripts/ci" in line for line in ci), ci)
         self.assertTrue(any("ignored_owners.py reasons" in line for line in ci), ci)
+
+    def test_every_phony_target_has_a_rule(self):
+        # A merge kept mcp-registry-publish in .PHONY and dropped its rule,
+        # so `make mcp-registry-publish` said "Nothing to be done" and
+        # published nothing.
+        text = (REPO / "Makefile").read_text()
+        phony = set()
+        for names in re.findall(r"(?m)^\.PHONY:(.*)$", text):
+            phony.update(names.split())
+        rules = set()
+        for names in re.findall(r"(?m)^([A-Za-z0-9_.%/-]+(?:[ \t]+[A-Za-z0-9_.%/-]+)*)[ \t]*:(?!=)", text):
+            rules.update(names.split())
+        self.assertIn("ci", rules)
+        self.assertEqual(sorted(phony - rules), [])
+
+    def test_mcp_registry_publish_runs_the_checked_publish(self):
+        status, lines = dry_run_with("mcp-registry-publish", "TAG=v0.3.4")
+        self.assertEqual(status, 0, lines)
+        self.assertTrue(any("mcp_registry_publish.py --tag \"v0.3.4\"" in line for line in lines), lines)
+        status, _ = dry_run_with("mcp-registry-publish")
+        self.assertNotEqual(status, 0)
 
     def test_the_ci_scripts_target_runs_the_image_script_tests(self):
         # The appliance's Python tests ran only in appliance.yml, which the
@@ -627,6 +654,31 @@ class TrainAndQueueTests(unittest.TestCase):
                 self.assertNotRegex(condition.group(1), r"always\(\)|failure\(\)|cancelled\(\)", name)
         for name in ["changes", "ci-policy", "ignored-evidence"]:
             self.assertIn(guard, self.jobs[name], name)
+
+    def test_a_ready_gate_pr_waits_for_the_appliance_tests(self):
+        # appliance.yml is in no ruleset and no merge queue, so a train could
+        # land on main with its QEMU tests red or never run. On the gate PR,
+        # once select jobs says it touches what they test, this job waits for
+        # that run on the PR's head commit and fails unless it passed; the
+        # final gate needs it (#2484).
+        changes = self.jobs["changes"]
+        self.assertIn("appliance: ${{ steps.select.outputs.appliance }}", changes)
+        job = self.jobs["appliance"]
+        self.assertIn("    name: appliance image on the gate PR\n", job)
+        self.assertIn("    needs: changes\n", job)
+        self.assertIn("    if: needs.changes.outputs.appliance == 'true'\n", job)
+        self.assertRegex(job, r"\n    permissions:\n      contents: read\n      actions: read\n")
+        self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}", job)
+        self.assertIn("scripts/ci/appliance_gate.py wait", job)
+        self.assertIn('--sha "$HEAD_SHA"', job)
+        minutes = int(re.search(r"timeout-minutes: (\d+)", job).group(1))
+        wait = int(re.search(r"--timeout-minutes (\d+)", job).group(1))
+        # The script gives up, and says why, before GitHub kills the job.
+        self.assertLess(wait, minutes)
+        # A whole appliance run took 62 to 91 minutes (#2484).
+        self.assertGreaterEqual(wait, 120)
+        # select-jobs.sh reads the path list from appliance.yml itself.
+        self.assertIn("appliance_gate.py", (REPO / "scripts" / "ci" / "select-jobs.sh").read_text())
 
     def test_the_final_gate_waits_for_every_other_job_and_always_reports(self):
         gate = self.jobs["ignored-evidence"]
@@ -1794,13 +1846,37 @@ class ApplianceTests(unittest.TestCase):
             if name not in ("plan", "scripts"):
                 self.assertRegex(job, r"(^|\n)    needs: (\[plan|plan)", name)
 
-    def test_nothing_publishes_on_a_schedule_until_v0_3_0_is_promoted(self):
-        # Maintainer, 7 October 2026: the weekly publish stays off until
-        # v0.3.0 is promoted, so the train landing on main publishes nothing
-        # by itself. A dispatch with `publish` is the only way to publish.
+    def test_the_weekly_publish_runs_on_monday_mornings(self):
+        # Off until v0.3.0 was promoted (maintainer, 7 October 2026); back on
+        # for 0.3.5. A schedule runs on main only, and the plan job makes it
+        # a publishing run there.
         triggers = self.text.split("\njobs:", 1)[0]
-        self.assertNotRegex(triggers, r"(?m)^\s+schedule:")
-        self.assertNotRegex(triggers, r"(?m)^\s+- cron:")
+        self.assertRegex(triggers, r'\n  schedule:\n(?:\s+#.*\n)*    - cron: "0 4 \* \* 1"\n')
+        plan = self.jobs["plan"]
+        self.assertIn("EVENT: ${{ github.event_name }}", plan)
+        self.assertIn('[ "$GITHUB_REF" = refs/heads/main ]', plan)
+        self.assertIn('[ "$EVENT" = schedule ]', plan)
+        # The header no longer says the schedule is off.
+        header = self.text.split("\non:", 1)[0]
+        self.assertNotIn("is off", header)
+
+    def test_the_plan_job_makes_a_scheduled_run_on_main_a_publish(self):
+        script = re.search(r"        run: \|\n((?:          .*\n|\n)+)", self.jobs["plan"]).group(1)
+        script = "\n".join(line[10:] for line in script.splitlines())
+        decide = script[:script.index('week=')]
+        for event, ref, broken, publish_input, expected in (
+                ("schedule", "refs/heads/main", "", "", "true"),
+                ("schedule", "refs/heads/release-1-3-5", "", "", "false"),
+                ("workflow_dispatch", "refs/heads/main", "false", "false", "false"),
+                ("workflow_dispatch", "refs/heads/main", "false", "true", "true"),
+                ("workflow_dispatch", "refs/heads/main", "true", "true", "false"),
+                ("pull_request", "refs/pull/1/merge", "", "", "false")):
+            with self.subTest(event=event, ref=ref, broken=broken, publish=publish_input):
+                done = subprocess.run(["bash", "-c", decide + 'echo "$publish"'], capture_output=True, text=True,
+                                      env={**os.environ, "EVENT": event, "GITHUB_REF": ref, "BROKEN": broken,
+                                           "PUBLISH_INPUT": publish_input})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.strip(), expected)
 
     def test_a_publish_signs_verifies_and_publishes_although_bun_is_skipped(self):
         # A publish takes bun from the release, so the `bun` job (built from
@@ -1828,9 +1904,7 @@ class ApplianceTests(unittest.TestCase):
         for path in (
             "image/**",
             ".github/workflows/appliance.yml",
-            "src/os/**",
-            "src/appliance/**",
-            "src/relish/netboot/**",
+            "src/**",
         ):
             with self.subTest(path=path):
                 self.assertIn(path, paths)
@@ -1838,16 +1912,32 @@ class ApplianceTests(unittest.TestCase):
     def test_the_image_tests_run_when_the_code_they_boot_changes(self):
         # The image carries the PR's own bun and relish, and the boot, OS
         # update and fallback tests run bun's start-up and its OS API, so a
-        # change there must build the image too (#2484). os_release.py is
+        # change to anything bun links must build the image too: all of
+        # src/, the eBPF programs and build.rs (#2484). os_release.py is
         # what the plan job calls.
         triggers = self.text.split("\njobs:", 1)[0]
         pull_request = triggers.split("\n  pull_request:", 1)[1]
         paths = re.findall(r'(?m)^      - "([^"]+)"$', pull_request)
-        for path in ("src/bun/**", "src/relish/os.rs", "src/relish/image.rs",
-                     "scripts/release/os_release.py"):
+        for path in ("src/**", "ebpf/**", "build.rs", "scripts/release/os_release.py"):
             with self.subTest(path=path):
                 self.assertIn(path, paths)
                 self.assertTrue(list(REPO.glob(path)), f"{path} matches no file")
+
+    def test_the_image_builds_when_the_crates_bun_and_relish_compile_against_change(self):
+        # The image's bun and relish are built from the PR with --locked, so
+        # a dependency change is a change to what the QEMU tests boot (#2484).
+        triggers = self.text.split("\njobs:", 1)[0]
+        pull_request = triggers.split("\n  pull_request:", 1)[1]
+        paths = re.findall(r'(?m)^      - "([^"]+)"$', pull_request)
+        for path in ("Cargo.toml", "Cargo.lock"):
+            with self.subTest(path=path):
+                self.assertIn(path, paths)
+
+    def test_the_appliance_stays_out_of_the_merge_queue(self):
+        # 60 to 90 minutes per group would stall the queue; the gate PR
+        # waits for it instead (ci.yml's appliance job, #2484).
+        triggers = self.text.split("\njobs:", 1)[0]
+        self.assertNotRegex(triggers, r"(?m)^  merge_group:")
 
     def test_every_build_checks_its_manifest_for_an_ssh_server_before_uploading(self):
         # #401: a published image has no SSH server. The check reads the
