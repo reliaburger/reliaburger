@@ -747,12 +747,14 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
     assert!(ready, "no leader elected");
     tokio::time::sleep(Duration::from_secs(3)).await;
 
+    // Host apps, so each needs a port of its own: two can't share one on a
+    // node (#2601).
     let config = reliaburger::config::Config::parse(
         r#"
         [app.backend]
         script = "exec sleep 600"
         replicas = 2
-        port = 9898
+        port = 9899
 
         [app.frontend]
         script = "exec sleep 600"
