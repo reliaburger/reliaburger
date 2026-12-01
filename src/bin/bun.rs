@@ -2084,6 +2084,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         Ok(keys) => {
             if let Some(slot) = reliaburger::os::slot::OsSlot::detect(keys) {
                 reliaburger::os::slot::install(slot);
+                // An appliance is named after its node, nodes claimed
+                // before 0.3.5 included (#2604).
+                tokio::task::spawn_blocking(|| {
+                    reliaburger::appliance::prepare::name_host(
+                        &reliaburger::appliance::Paths::system(),
+                    )
+                });
             }
         }
         Err(error) => reliaburger::diag!("bun: OS updates disabled: {error}"),

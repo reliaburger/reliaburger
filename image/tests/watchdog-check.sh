@@ -15,7 +15,9 @@
 # RuntimeWatchdogUSec=20s and RebootWatchdogUSec=2min, and PID 1's journal
 # says it's using the hardware watchdog.
 #
-# --no-device leaves the 6300ESB out, as on a machine with no watchdog. It
+# --no-device leaves the 6300ESB out, as on a machine with no watchdog. On
+# x86-64 it also boots QEMU's i440FX machine rather than q35, whose ICH9
+# chipset always has an Intel TCO watchdog (iTCO_wdt). It
 # passes when the settings are there, /dev/watchdog0 isn't, and the VM is
 # still on its first boot 60 s after the unit ran: the settings do no harm.
 #
@@ -150,7 +152,9 @@ case "$(uname -s)-$(uname -m)" in
         ;;
     Linux-x86_64)
         cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
-        machine=(qemu-system-x86_64 -machine q35,accel=kvm -cpu host
+        chipset=q35
+        [ "$mode" = no-device ] && chipset=pc
+        machine=(qemu-system-x86_64 -machine "$chipset,accel=kvm" -cpu host
             -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd)
         ;;
     *) echo "watchdog-check.sh: runs on an Apple silicon Mac or x86-64 Linux" >&2; exit 2 ;;
