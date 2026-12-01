@@ -217,7 +217,11 @@ set server ${next-server}
 :chain
 set tries:int32 0
 echo reliaburger: iPXE ${buildarch} at ${ip}, boot server ${server}
-chain --autofree tftp://${server}/boot.ipxe || goto wait
+chain --autofree tftp://${server}/boot.ipxe || goto failed
+:failed
+# Told to boot the next option: go now, not after the retries below, which
+# are for a server that hasn't answered.
+isset ${reliaburger-next} && goto next || echo -n
 :wait
 # Give up after about 30 s, so a machine whose boot order puts the network
 # first still reaches its disk when no netboot server is around.
@@ -226,6 +230,8 @@ iseq ${waits} 6 && goto give_up || echo -n
 …
 :give_up
 echo reliaburger: no netboot server answered; trying the next boot option
+exit 1
+:next
 exit 1
 ```
 
@@ -287,6 +293,8 @@ chain --autofree http://192.168.1.20:8080/boot.ipxe?mac=${netX/mac}&uuid=${uuid}
 ```
 
 The HTTP handler reads the MAC and SMBIOS UUID from the query and answers with the install script, or with `exit 1` if that machine installed before. It remembers machines in a small JSON file next to the artefacts. At first it did that once the whole installer had streamed out, so a download that died halfway didn't count; the review of the 0.3.0 train pointed out that a finished download isn't a finished install. A machine whose disk write failed was then recorded, sent to a blank disk on its next boot, and stuck there. So now each install script carries a random *install ticket*, and the installer, once the image is written, hashed and given a boot entry, posts it back to `/installed`. Only that report records the machine. The disk report carries the same ticket, so relish believes either report only from the machine it sent the script to. And the installer UKI itself is sent from memory, from the very bytes that were hashed at start-up, since it's the program that checks everything after it. `exit 1` rather than `exit`: UEFI firmware may stop at its boot menu when a boot option returns success, but it moves on to the next one, the disk, after a failure.
+
+That `exit 1` didn't do what we thought, though, and the 0.3.5 Wyse lab showed it (#2603). With the network first in the boot order, an installed Wyse asked relish, got "installed already, booting the next option", printed `Could not boot: Error 0x00000001` twice, then `no boot script yet, retrying in 5 s`, and asked again. Six times, for a minute and a half, before the firmware moved on. In iPXE, `exit` ends the script it's in, not iPXE. Reading `exit_exec` in iPXE's `core/exec.c` shows why: it sets the shell's stop state to "end this command sequence", and the script loop consumes that state as it returns. So the HTTP script's `exit 1` failed the `chain` in the TFTP `boot.ipxe`, whose `|| exit 1` failed the `chain` in `embed.ipxe`, and that one's `|| goto wait` is the path for a server that hasn't answered yet. An exit status can't say "I did answer: go away"; it's the same 1 either way. iPXE settings can, because they're global: a setting one script sets, the next one up reads. So the "boot the next option" scripts now `set reliaburger-next 1` before their `exit 1`, and `embed.ipxe` checks it after a failed chain, before it waits, and exits to the firmware at once. Firmware with iPXE built in, which runs relish's TFTP `boot.ipxe` without our embedded script, still gets the `exit 1` it always did. A unit test holds the two sides together: the scripts relish serves must end with that `set` and `exit 1`, and `embed.ipxe`, read with `include_str!`, must check the same setting between its failed chain and `:wait`. To see it on real iPXE, we built v2.0.0's `ipxe.efi` for arm64 with the old and new `embed.ipxe` and booted each in QEMU, from a FAT disk first in the boot order (QEMU's arm64 firmware has no network boot of its own), with an installed disk second, relish's TFTP script, and its "installed already" answer over HTTP. The old one asked six times and booted the disk after five retries; the new one asked once and booted the disk 20 s after power-on. CI's netboot reinstall test, which boots network first, now fails if iPXE retries after being told the machine installed.
 
 The ticket promised more than it delivered, though. The 0.3.3 audit noticed that it came from `GET /boot.ipxe?mac=<mac>`, which anyone could ask for, naming any MAC: `curl` it with a Wyse's MAC, read the ticket out of the script, post `/installed`, and that Wyse is recorded as installed without ever installing. So now the ticket goes only to the address the machine's own DHCP request came from. The DHCP servers already pair each address with a MAC for the boot logs ([Watching a boot you can't see](#watching-a-boot-you-cant-see)), so the HTTP handler asks them, and it learns the request's address with axum's `ConnectInfo<SocketAddr>` extractor. That one needs the server to record each connection's peer, which is why `relish netboot` serves `router(state).into_make_service_with_connect_info::<SocketAddr>()` rather than the plain router. A machine also holds one ticket at a time, so asking for 256 of them no longer blocks every other install for an hour. The first version of this took "its DHCP request" to mean the request's source address, and CI's reinstall test caught the gap. The firmware asks relish on UDP 4011 from the address the LAN's server gave it, but iPXE then runs DHCP again, takes its boot file from relish's proxy offer and its address from the LAN's server, and needn't get the same one: the firmware asked from `10.42.0.111`, iPXE fetched `boot.ipxe` from `10.42.0.110`, got no ticket, and the installer couldn't ask whether to wipe the disk. iPXE's request for its address is a broadcast DHCPREQUEST naming that address in option 50, so relish hears it even though it's for the other server, and `dhcp::requested_address` pulls the MAC and address out of it. It counts only for a MAC relish answered, which `Peers::requested` checks. Is it airtight? No. DHCP has no authentication either, and a host that forges a DHCP request with the Wyse's MAC still gets its ticket. What it buys is honesty: the design doc says the install LAN is trusted, and the code no longer claims more.
 

@@ -32,7 +32,9 @@
 # installer finds Reliaburger on the disk and, told reliaburger.reinstall=1,
 # reports it like any used disk instead of booting it; --wipe lets relish
 # wipe it. The next boot asks relish again and gets exit, since --reinstall
-# installs each machine once per run, so the VM boots the new install.
+# installs each machine once per run, so the VM boots the new install, on
+# relish's first answer: iPXE doesn't retry it as if no server had
+# answered (#2603).
 # Needs root (the bridge, port 67, a loop device), qemu-system-x86, ovmf,
 # dnsmasq, sfdisk, e2fsprogs and /dev/kvm.
 set -euo pipefail
@@ -215,6 +217,12 @@ if [ "$mode" = router ] && [ "$result" = pass ]; then
         reinstall="reinstalled, but relish netboot didn't say it would send the machine on"
     elif [ "$reinstall" = pass ] && [ "$(grep -c "reliaburger-install: installed .* to " "$log2")" != 1 ]; then
         reinstall="installed more than once in one --reinstall run"
+    elif [ "$reinstall" = pass ] && ! grep -q "reliaburger: this machine installed already" "$log2"; then
+        reinstall="reinstalled, but the next boot didn't get exit from relish netboot"
+    elif [ "$reinstall" = pass ] && awk '/reliaburger: this machine installed already/ { told = 1 }
+            told && /no boot script yet, retrying/ { found = 1 } END { exit !found }' "$log2"; then
+        # iPXE must leave for the disk on relish's first answer (#2603).
+        reinstall="told it installed already, iPXE retried instead of booting the next option"
     fi
     [ "$reinstall" = pass ] || result="first install passed; reinstall: $reinstall"
 fi

@@ -13,6 +13,10 @@ imgfree autoexec.ipxe || echo -n
 
 set tries:int32 0
 set waits:int32 0
+# relish netboot's boot script sets this when the machine has nothing to
+# install (installed already, not on --mac, or its disk kept): an `exit` only
+# ends the script it's in, so this is how the answer reaches here (#2603).
+clear reliaburger-next
 :retry
 dhcp || goto wait
 isset ${proxydhcp/next-server} || goto noproxy
@@ -28,7 +32,11 @@ set server ${next-server}
 :chain
 set tries:int32 0
 echo reliaburger: iPXE ${buildarch} at ${ip}, boot server ${server}
-chain --autofree tftp://${server}/boot.ipxe || goto wait
+chain --autofree tftp://${server}/boot.ipxe || goto failed
+:failed
+# Told to boot the next option: go now, not after the retries below, which
+# are for a server that hasn't answered.
+isset ${reliaburger-next} && goto next || echo -n
 :wait
 # Give up after about 30 s, so a machine whose boot order puts the network
 # first still reaches its disk when no netboot server is around.
@@ -39,4 +47,8 @@ sleep 5
 goto retry
 :give_up
 echo reliaburger: no netboot server answered; trying the next boot option
+exit 1
+:next
+# `exit 1`, not `exit`: UEFI firmware may stop at its boot menu when a boot
+# option returns success, but moves on after a failure.
 exit 1

@@ -114,8 +114,11 @@ warning. A CI lab build uses it for its throwaway run key.
    30 seconds with `exit 1`, so the firmware moves on to the disk.
 3. `boot.ipxe` over TFTP chains to the HTTP one, carrying the machine's MAC,
    SMBIOS UUID and architecture.
-4. The HTTP `boot.ipxe` answers with either the install script or `exit 1`
-   (§2.4). The install script chains the installer UKI with
+4. The HTTP `boot.ipxe` answers with either the install script or a script
+   that sets `reliaburger-next` and exits 1 (§2.4). An iPXE `exit` ends only
+   the script it's in, so the embedded script checks that setting after its
+   chain fails, and exits to the firmware at once instead of retrying as if
+   no server had answered (#2603). The install script chains the installer UKI with
    `reliaburger.url=`, `reliaburger.ask=http://<server>/disk?mac=…&uuid=…&ticket=…`
    and `reliaburger.done=http://<server>/installed?mac=…&uuid=…&ticket=…`
    (only when the machine sent a MAC or UUID), `reliaburger.reinstall=1` for
@@ -156,7 +159,8 @@ passes the kernel command line, and with Secure Boot on a UKI ignores it.
 - `--for` doesn't cut an install off: when it's up, relish waits up to 20
   more minutes for installs that were sent the install script and haven't
   reported.
-- A recorded machine gets `exit 1` and boots its disk. With `--reinstall` it
+- A recorded machine gets `exit 1`, with `reliaburger-next` set, and boots
+  its disk on relish's first answer. With `--reinstall` it
   gets the installer once per run.
 - A machine whose wipe was declined this run gets a script that boots its
   disk.
