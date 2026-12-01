@@ -96,8 +96,8 @@ summary = "Paste one line into a coding agent and it follows a playbook: asks wh
 restrictions = "The agent does the typing and you make the decisions. On a cloud, it checks prices and asks before creating anything that costs money. The setup report's `teardown` is the one command that removes the cluster, for an SSH cluster too from 0.3.5."
 issues = []
 docs = ["docs/manual/16_working-with-an-ai-agent.md#setting-up-a-cluster-for-your-human"]
-evidence = "New in 0.2.7 (homepage install section, agents page). Since 0.3.5 a portable test checks that every report field the playbook names is in both setups' `-o json` reports, and that step 6 quotes the report's `teardown` command (#2557, #2574). No qualification record runs the playbook end to end; the 0.2.7 exit test (qualification/2026-11-06-v0.2.7-exit-test.md) covers diagnosis, not setup."
-needs_maintainer = "Alpha because no recorded run of the playbook exists, on a laptop or a cloud. Beta if you've run it yourself and want to say so."
+evidence = "New in 0.2.7 (homepage install section, agents page). Since 0.3.5 a portable test checks that every report field the playbook names is in both setups' `-o json` reports, and that step 6 quotes the report's `teardown` command (#2557, #2574). On 30 November 2026 Claude Code ran the playbook end to end on a laptop cluster against the published 0.3.4: it asked where and before installing, built with `-o json`, quoted the report's `root_backup` and `teardown`, stopped before every fault in the tour and never showed a token (qualification/2026-11-30-v0.3.5-pre-agent-setup-real-agent.md). No agent has run the SSH or cloud path."
+needs_maintainer = "Alpha until you decide: one recorded agent run on a laptop passes #2557's checks, with the tour's first steps batched into one turn; no agent run over SSH or on a cloud exists. Beta if that's enough."
 
 [[group.feature]]
 name = "Council: Raft and gossip in the agent"
@@ -999,7 +999,7 @@ summary = "Commands that answer an AI agent in one line of JSON within a byte bu
 restrictions = "No command changes a workload. Reading needs only a read-only token; `lease`, `propose`, `withdraw` and `undo` write council records and need a deployer agent token, and `setup --yes` writes agent configs. No LLM runs inside `bun`."
 issues = []
 docs = ["docs/manual/16_working-with-an-ai-agent.md#commands", "docs/manual/16_working-with-an-ai-agent.md#the-contract"]
-evidence = "Exit test passed on 6 November 2026: Claude Code with a read-only token diagnosed three Smoker scenarios and found a planted bug (qualification/2026-11-06-v0.2.7-exit-test.md). New in 0.2.7, so its shapes may still change."
+evidence = "Exit test passed on 6 November 2026: Claude Code with a read-only token diagnosed three Smoker scenarios and found a planted bug (qualification/2026-11-06-v0.2.7-exit-test.md). Passed again on the 0.3.5 train on 30 November 2026, after #2468 changed the advice diagnose gives, with no mutating call in 40 runs (qualification/2026-11-30-v0.3.5-pre-agent-exit-test.md). New in 0.2.7, so its shapes may still change."
 
 [[group.feature]]
 name = "`relish mcp`"
@@ -1026,10 +1026,11 @@ name = "Proving a fix on a throwaway cluster"
 status = "alpha"
 since = "0.2.7"
 summary = "`relish agent patch` extracts the source, builds and tests a change, and boots a throwaway cluster from the patched binaries."
-restrictions = "The binaries it builds are unsigned and stay on the throwaway cluster. Producing a correct diff of the workspace is still being worked on."
+restrictions = "The binaries it builds are unsigned and stay on the throwaway cluster."
 issues = []
 docs = ["docs/manual/16_working-with-an-ai-agent.md#proving-a-fix"]
-evidence = "#1691 (diff) and #1726 (flake in the patch try test) in 0.2.8; `patch apply` lands on the 0.2.8 train (#1703)."
+evidence = "#1691 (diff) and #1726 (flake in the patch try test) in 0.2.8, and `patch apply` (#1703). A gym run with `--check-patch` on the 0.3.5 train, 30 November 2026: Claude Code found the planted bug through `relish agent source` and its patch made both reverted tests pass in 5 of 5 runs (qualification/2026-11-30-v0.3.5-pre-gym-check-patch.md). The gym's sessions may not run `patch build`, `test` or `try`, so that record checks the diagnosis and the diff, not the throwaway cluster. It stays Alpha because no recorded agent session has run `relish agent patch` itself."
+needs_maintainer = "Alpha until an agent's own `relish agent patch` run (build, test and a throwaway cluster) is recorded. Beta if you've run it yourself and want to say so."
 
 [[group.feature]]
 name = "Wiring up your agent"
