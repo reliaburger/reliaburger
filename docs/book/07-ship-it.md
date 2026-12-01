@@ -515,19 +515,20 @@ The two ways out were to tell the app its allocated port (a `PORT` variable, as 
 pub(crate) async fn claim_host_port(
     &self,
     spec: &AppSpec,
+    app: &crate::meat::AppId,
 ) -> Result<Option<u16>, crate::grill::port::PortError> {
     let Some(port) = spec.port else {
         return Ok(None);
     };
     if spec.runs_on_host() {
-        self.port_allocator.share(port).await?;
+        self.port_allocator.share(port, app).await?;
         return Ok(Some(port));
     }
     self.port_allocator.allocate().await.map(Some)
 }
 ```
 
-`let ... else` is Rust's guard clause: bind the pattern or run the `else` block, which has to leave the function. Every consumer of the instance's `host_port` (the local backend, the report the leader builds the cluster catalogue from, adoption after a restart) now agrees with where the app listens, without any of them having to know what kind of app it is. Both a fresh deploy and a rolling replacement go through `claim_host_port`, so they can't disagree.
+`let ... else` is Rust's guard clause: bind the pattern or run the `else` block, which has to leave the function. The local backend and the report the leader builds the cluster catalogue from read the instance's `host_port` as it is, so they now agree with where the app listens without knowing what kind of app it is. Only the code that holds a port again after a restart has to know: adoption and startup retirement check the launch's `host_process` flag, because a host app's port is shared and a container's is its own. Both a fresh deploy and a rolling replacement go through `claim_host_port`, so they can't disagree.
 
 Why `share` and not `reserve`? The first version reserved the port outright, so a second claim failed with `port 8080 is already reserved`. That felt honest: two processes can't both listen on 8080. The cluster suite disagreed. Placement doesn't know a host app's port is a per-node resource, so it happily puts two replicas of one host app on a node. Refusing the second turned a replica that fails to bind (and says so) into an orchestrator retrying a deploy forever. The node isn't the place to fix a placement rule (#2611), so the allocator learned a second kind of hold: a shared port remembers which app holds it and counts that app's claims, stays out of `allocate`'s hands while any remain, and goes back to the pool when the last instance holding it retires.
 
