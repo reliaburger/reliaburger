@@ -1346,17 +1346,15 @@ pub fn plan_pass(
             .unwrap_or_default();
         // A replica that can't hold its host port where it is (a spec
         // change put it there beside another holder) never starts there, so
-        // it neither stays nor waits there (#2611).
-        // The exception is an app with a managed volume: its data is on
-        // that node, so the replica waits there rather than start on an
-        // empty volume elsewhere (#423).
+        // it neither stays nor waits there (#2611). Moving it never leaves
+        // data behind: a host app can't have a managed volume, since
+        // validation refuses volumes on `exec` and `script` apps (#701).
         let collided = host_port_collisions(app_id, spec, previous, &port_sharers, cache);
-        let waits_at_home = has_managed_volume(spec);
         let mut kept: Vec<crate::meat::types::Placement> = match effective_spec.replicas {
             Replicas::Fixed(_) => {
                 let mut holding: Vec<_> = previous
                     .iter()
-                    .filter(|p| waits_at_home || !collided.contains(&p.ordinal))
+                    .filter(|p| !collided.contains(&p.ordinal))
                     .filter(|p| liveness.keeps(app_id, p, spec, cache))
                     .cloned()
                     .collect();
@@ -1366,12 +1364,6 @@ pub fn plan_pass(
             }
             Replicas::DaemonSet => held_daemons,
         };
-        // Kept, but not running: a volume app's replicas waiting at home
-        // for their port.
-        let mut waiting = kept
-            .iter()
-            .filter(|p| collided.contains(&p.ordinal))
-            .count();
         // A kept replica whose request changed is resized where it runs:
         // its node trades the footprint it was committed with for the new
         // one, and the decision records the new one.
@@ -1397,11 +1389,6 @@ pub fn plan_pass(
                 };
                 match home.reserve(app_id, spec, desired.last_placed_nodes.get(app_id), want) {
                     HomeOutcome::Placed(placements) => {
-                        // A home listed twice puts two of a host app's
-                        // replicas on one node; the second waits there.
-                        waiting =
-                            host_port_collisions(app_id, spec, &placements, &port_sharers, cache)
-                                .len();
                         from_home = placements.clone();
                         kept = placements;
                     }
@@ -1409,18 +1396,6 @@ pub fn plan_pass(
                         crate::diag!(
                             "scheduler: {app_id} waits for {node}, which holds its volumes: {reason}"
                         );
-                        // The other waits are the node's to end; this one
-                        // is another app's, so say so where operators look.
-                        if reason == HomeWait::PortTaken {
-                            unschedulable.insert(
-                                app_id.clone(),
-                                crate::meat::types::Unschedulable {
-                                    placed: 0,
-                                    wanted: u32::try_from(want).unwrap_or(u32::MAX),
-                                    reason: crate::meat::types::UnplacedReason::HostPortTaken,
-                                },
-                            );
-                        }
                         continue;
                     }
                 }
@@ -1469,23 +1444,12 @@ pub fn plan_pass(
             scheduler.cluster.restore_job_reservations(credited);
         }
         *cache = scheduler.cluster;
-        let placed =
-            u32::try_from(kept.len() - waiting + decision.placements.len()).unwrap_or(u32::MAX);
-        if unplaced.is_none() && waiting > 0 {
-            unschedulable.insert(
-                app_id.clone(),
-                crate::meat::types::Unschedulable {
-                    placed,
-                    wanted: u32::try_from(want).unwrap_or(u32::MAX),
-                    reason: crate::meat::types::UnplacedReason::HostPortTaken,
-                },
-            );
-        }
         if let Some(unplaced) = unplaced {
             unschedulable.insert(
                 app_id.clone(),
                 crate::meat::types::Unschedulable {
-                    placed,
+                    placed: u32::try_from(kept.len() + decision.placements.len())
+                        .unwrap_or(u32::MAX),
                     wanted: u32::try_from(want).unwrap_or(u32::MAX),
                     reason: unplaced.reason,
                 },
@@ -1819,8 +1783,6 @@ enum HomeWait {
     NotReady,
     /// The node is ready but short of room.
     NoRoom,
-    /// Another host app listens on the app's port there (#2611).
-    PortTaken,
 }
 
 impl std::fmt::Display for HomeWait {
@@ -1830,7 +1792,6 @@ impl std::fmt::Display for HomeWait {
             HomeWait::Unreported => "it hasn't reported fresh state",
             HomeWait::NotReady => "it isn't ready",
             HomeWait::NoRoom => "it has no room yet",
-            HomeWait::PortTaken => "another host app listens on its port there",
         })
     }
 }
@@ -1900,27 +1861,6 @@ impl VolumeHome<'_> {
             }
             if !node_can_run(node, spec, self.dns_required) {
                 return wait(HomeWait::NotReady);
-            }
-            // Another host app took its port there while it was away; its
-            // replica would only be refused (#2611).
-            if crate::meat::filter::host_port(spec)
-                .is_some_and(|port| self.cache.host_port_taken(node, port, Some(app_id)))
-            {
-                return wait(HomeWait::PortTaken);
-            }
-            // One instance of a host app per node: a home listed twice
-            // can run only one replica. The other's volume is there too,
-            // so it goes home and waits for the port rather than start
-            // elsewhere on an empty volume; the pass records why.
-            if crate::meat::filter::host_port(spec).is_some()
-                && homes
-                    .iter()
-                    .any(|home: &crate::meat::types::Placement| &home.node_id == node_id)
-            {
-                crate::diag!(
-                    "scheduler: {app_id} replica {ordinal} returns to {node_id}, which holds \
-                     its volume, but another replica there holds its host port; it waits"
-                );
             }
             let asked = demand.entry(node_id).or_default();
             *asked = asked.saturating_add(&resources);
@@ -11582,138 +11522,5 @@ mod scheduler_policy {
         let plan = host_pass(&desired, &["n1", "n2"], &[("n1", &gone, 8080)]);
 
         assert_eq!(decided(&plan, &web), Some(vec!["n2"]));
-    }
-
-    fn with_managed_volume(mut spec: AppSpec) -> AppSpec {
-        spec.volumes.push(crate::config::types::VolumeSpec {
-            path: "/data".into(),
-            source: None,
-            size: None,
-        });
-        spec
-    }
-
-    /// #2611 review: a managed-volume host app returning to its home waits
-    /// when another host app took its port there, and says why.
-    #[test]
-    fn a_volume_host_app_waiting_for_its_port_records_why() {
-        let db = AppId::new("db", "default");
-        let other = AppId::new("other", "default");
-        let other_spec = host_app(5432, 1);
-        let mut desired = DesiredState::default();
-        desired
-            .scheduling
-            .insert(other.clone(), placed_on(&other_spec, &["n1"]));
-        desired.apps.insert(other, other_spec);
-        desired
-            .last_placed_nodes
-            .insert(db.clone(), vec![NodeId::new("n1")]);
-        desired
-            .apps
-            .insert(db.clone(), with_managed_volume(host_app(5432, 1)));
-
-        let plan = host_pass(&desired, &["n1", "n2"], &[]);
-
-        assert_eq!(decided(&plan, &db), None);
-        assert_eq!(
-            plan.unschedulable.get(&db),
-            Some(&Unschedulable {
-                placed: 0,
-                wanted: 1,
-                reason: UnplacedReason::HostPortTaken,
-            })
-        );
-    }
-
-    /// #2611 review: a home node listed twice for a host app holds both
-    /// replicas' volumes. Only one can bind the port there, but the other
-    /// isn't started elsewhere on an empty volume: both go home, and the
-    /// second waits there with the reason, as a committed stacked volume
-    /// replica does. The next pass keeps it so.
-    #[test]
-    fn a_home_listed_twice_keeps_a_host_apps_second_replica_waiting_there() {
-        let db = AppId::new("db", "default");
-        let spec = with_managed_volume(host_app(5432, 2));
-        let mut desired = DesiredState::default();
-        desired
-            .last_placed_nodes
-            .insert(db.clone(), vec![NodeId::new("n1"), NodeId::new("n1")]);
-        desired.apps.insert(db.clone(), spec);
-        let waiting = Unschedulable {
-            placed: 1,
-            wanted: 2,
-            reason: UnplacedReason::HostPortTaken,
-        };
-
-        let plan = host_pass(&desired, &["n1", "n2"], &[]);
-
-        assert_eq!(decided(&plan, &db), Some(vec!["n1", "n1"]));
-        assert_eq!(plan.unschedulable.get(&db), Some(&waiting));
-
-        let decision = plan.decisions.into_iter().find(|d| d.app_id == db).unwrap();
-        desired.scheduling.insert(db.clone(), decision.placements);
-        let plan = host_pass(&desired, &["n1", "n2"], &[]);
-        assert_eq!(decided(&plan, &db), None);
-        assert_eq!(plan.unschedulable.get(&db), Some(&waiting));
-    }
-
-    /// #2611 review: a two-replica managed-volume host app moves to a port
-    /// another host app holds on one of its homes. That replica's data is
-    /// on that node, so it isn't re-placed on an empty volume elsewhere: it
-    /// stays committed at home and waits for the port, saying why.
-    #[test]
-    fn a_volume_app_whose_port_is_taken_at_home_waits_there() {
-        let db = AppId::new("db", "default");
-        let other = AppId::new("other", "default");
-        let db_spec = with_managed_volume(host_app(5432, 2));
-        let other_spec = host_app(5432, 1);
-        let mut desired = DesiredState::default();
-        desired
-            .scheduling
-            .insert(db.clone(), placed_on(&db_spec, &["n1", "n2"]));
-        desired
-            .scheduling
-            .insert(other.clone(), placed_on(&other_spec, &["n2"]));
-        desired.apps.insert(db.clone(), db_spec);
-        desired.apps.insert(other.clone(), other_spec);
-
-        let plan = host_pass(&desired, &["n1", "n2", "n3"], &[("n2", &other, 5432)]);
-
-        assert_eq!(decided(&plan, &db), None, "db moved off its homes");
-        assert_eq!(
-            plan.unschedulable.get(&db),
-            Some(&Unschedulable {
-                placed: 1,
-                wanted: 2,
-                reason: UnplacedReason::HostPortTaken,
-            })
-        );
-    }
-
-    /// #2611 review: an image app with a managed volume and two replicas on
-    /// one node becomes an `exec` app with a port. Only one can bind it, but
-    /// the other's volume is on that node too, so it waits there rather
-    /// than starting empty somewhere else.
-    #[test]
-    fn a_stacked_volume_app_turned_host_app_waits_at_home() {
-        let db = AppId::new("db", "default");
-        let spec = with_managed_volume(host_app(5432, 2));
-        let mut desired = DesiredState::default();
-        desired
-            .scheduling
-            .insert(db.clone(), placed_on(&spec, &["n1", "n1"]));
-        desired.apps.insert(db.clone(), spec);
-
-        let plan = host_pass(&desired, &["n1", "n2"], &[]);
-
-        assert_eq!(decided(&plan, &db), None, "db moved off its home");
-        assert_eq!(
-            plan.unschedulable.get(&db),
-            Some(&Unschedulable {
-                placed: 1,
-                wanted: 2,
-                reason: UnplacedReason::HostPortTaken,
-            })
-        );
     }
 }
