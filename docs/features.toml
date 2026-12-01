@@ -64,7 +64,7 @@ status = "ready"
 since = "0.1.0"
 summary = "One command installs `relish` and builds a three-node cluster of Linux VMs on your laptop, running real containers."
 restrictions = "Needs a Mac with Apple silicon, or Linux with QEMU and KVM, plus about 8 GiB of free memory and 15 GiB of disk; from 0.3.5 `--profile lite` makes 1 GiB VMs and needs a GiB per node plus one, at the cost of coarser metrics and about 450 MiB for apps per node (#2561; measured in qualification/2026-12-01-lite-profile-1gib-node.md, no soak yet). For development and home labs, not production."
-issues = [1495]
+issues = [1495, 2561]
 docs = ["docs/manual/00_getting-started.md#a-cluster-on-your-laptop", "docs/quickstart.md"]
 evidence = "Every gate run installs this way: two staged installs passed on 0.2.7 (qualification/2026-11-07-v0.2.7-staged-install-apple-silicon.md), and every soak runs on a quickstart cluster. On Linux, QEMU 10.2 and later abort under Lima's user-v2 network while io_uring is enabled (#1495, reproduced 23 Nov 2026 on Fedora with QEMU 10.2.2 and 11.1.3); setup refuses that combination and names the sysctl that avoids it."
 
@@ -74,7 +74,7 @@ status = "beta"
 since = "0.2.6"
 summary = "`relish setup --ssh` checks every machine first, then builds an mTLS cluster on Linux machines you already have; from 0.3.3 its context lists every node, and `relish` falls over to another when the one it asked doesn't answer."
 restrictions = "Ubuntu or Debian, with passwordless sudo and 2 GiB of memory, or 1 GiB with `--profile lite` from 0.3.5 (#2561; a 1 GB e2-micro run is still to come). `relish local` doesn't manage it; from 0.3.5 `relish setup --ssh MACHINES --remove` takes it off its machines again."
-issues = []
+issues = [2561]
 docs = ["docs/manual/00_getting-started.md#a-cluster-on-your-laptop"]
 evidence = "Shipped in 0.2.6 (#1529). scripts/release/qualify-ssh-setup.sh exercises it on Lima VMs (docs/testing.md), but it isn't part of the release gate and there's no qualification record yet. From 0.3.5 its `--agent-cloud-init` lane also runs `--remove` and checks that nothing is left on any machine after a reboot (#2574)."
 
@@ -114,10 +114,10 @@ name = "Clusters of hundreds of nodes"
 status = "alpha"
 since = "0.1.0"
 summary = "Nothing stops you adding more nodes, but every release is soaked on three, and measurements at 500 and 1,000 simulated nodes found limits."
-restrictions = "The leader's API slows sharply between 500 and 1,000 nodes, and gossip at 1,000 doesn't settle within six minutes."
-issues = [1412, 1413]
+restrictions = "Measured on simulated nodes only: from 0.3.5 gossip at 1,000 nodes settles in about 33 s (#1413) and small applies take about 30 ms (#1412), but forwarding an apply still waits on a quorum proof, and no release is soaked on more than three nodes."
+issues = [1412]
 docs = ["docs/qualification/2026-10-28-hollow-nodes.md"]
-evidence = "Hollow-node record of 28 October 2026 (measurements, not a gate) and #1412-#1413 in Later; since 0.3.4 the leader admits every report from 500 nodes instead of refusing thousands (#1411). Every soak is three nodes (docs/website/index.html, 'What the soaks don't prove')."
+evidence = "Hollow-node record of 28 October 2026 (measurements, not a gate) and #1412 still open; 0.3.5 measured gossip at 1,000 nodes converging in 32-33 s, down from 251 s (#1413), and council CPU at 1,000 nodes down from 77% to 53-57%; since 0.3.4 the leader admits every report from 500 nodes instead of refusing thousands (#1411). Every soak is three nodes (docs/website/index.html, 'What the soaks don't prove')."
 
 [[group.feature]]
 name = "Contributor clusters from a checkout"
