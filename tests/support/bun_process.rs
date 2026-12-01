@@ -306,6 +306,12 @@ pub struct PortBlockReservation {
 
 impl PortBlockReservation {
     /// Claim an exact block if both protocols and the fixture leases are free.
+    ///
+    /// The check binds and closes every port, and on macOS a child this
+    /// process spawns meanwhile can inherit one of those sockets and hold
+    /// the port until it exits (#2597). A fixture that binds the block at
+    /// once should treat `AddrInUse` as "lease another block", as
+    /// `cluster_failover` does with `cluster::is_port_taken`.
     pub fn try_reserve(base: u16, count: u16) -> Option<Self> {
         let end = base.checked_add(count)?;
         if count == 0 || base < TEST_PORTS.start || end > TEST_PORTS.end {
