@@ -1872,12 +1872,21 @@ portForwards:
   guestPortRange: [10000, 29999]
   proto: any
   ignore: true
+- guestIP: "0.0.0.0"
+  guestPortRange: [10000, 29999]
+  proto: any
+  ignore: true
 ```
 
-Don't write `guestIP: "0.0.0.0"` for this. Lima 2.2 stores that rule with
+It takes both rules. Lima 2.2 stores the `0.0.0.0` rule with
 `guestIPMustBeZero: true`, so it covers only processes that bind every
-address, and the tests' `127.0.0.1` binds still get forwarded. The rule also covers 15000–26999, the in-process suites' fixed ports, which
-the two hosts would collide on in the same way. Restart the VM after the
+address, and the `127.0.0.1` rule covers only loopback binds. With the
+loopback rule alone, `reliaburger-test` forwarded eight guest binds on
+`0.0.0.0` in 27000–29999 on 30 November, shown in its log as "Forwarding TCP
+from 0.0.0.0:PORT"
+([#2597](https://github.com/reliaburger/reliaburger/issues/2597)). The rules
+also cover 15000–26999, the in-process suites' fixed ports, which the two
+hosts would collide on in the same way. Restart the VM after the
 edit: `limactl stop VM`, then `limactl start VM`. The start truncates
 `ha.stderr.log`, so copy it first if a record needs its lines. Nothing reaches
 `reliaburger-test` through those ports. The power-cut runs use VMs of their
