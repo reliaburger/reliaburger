@@ -26,11 +26,14 @@ and refuses an image app with `needs a container runtime`.
 A host app listens on its `port` on the node itself, and that's the address
 its service name, `relish resolve` and the ingress send traffic to. Only one
 process on a node can listen there, so give a host app with a `port` no more
-replicas than you have nodes: placement doesn't know about the port yet, and
-a second replica on one node fails to bind it. An image app gets a host port
-of its own from the node's range, mapped onto the container's `port`. Before
-0.3.5 a host app's service pointed at a port from that range, where nothing
-listened (#2601).
+replicas than you have nodes: placement doesn't know about the port yet
+(#2611), and a second replica on one node fails to bind it. A node refuses a
+host app whose `port` another host app already uses there (`host app
+default/web already listens on port 8080 on this node`), one Bun serves on
+itself (its API, ingress, DNS, registry or cluster ports), or one already
+published for a container. An image app gets a host port of its own from the
+node's range, mapped onto the container's `port`. Before 0.3.5 a host app's
+service pointed at a port from that range, where nothing listened (#2601).
 
 Try it from a source checkout, with Bun started from the repository root:
 

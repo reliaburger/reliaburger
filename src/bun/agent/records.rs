@@ -719,13 +719,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
             // The surviving instance still holds its port.
             if let Some(port) = record.host_port {
-                if record.oci_spec.host_process {
-                    // A host app listens on its own port, which its other
-                    // instances here share (#2601).
-                    self.supervisor.port_allocator.share(port).await?;
-                } else {
-                    self.supervisor.port_allocator.reserve(port).await?;
-                }
+                let host_app = record
+                    .oci_spec
+                    .host_process
+                    .then(|| crate::meat::AppId::new(&record.app_name, &record.namespace));
+                self.supervisor
+                    .hold_surviving_port(port, host_app.as_ref())
+                    .await?;
             }
 
             // Rebuild the health check from the recorded app spec.

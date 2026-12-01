@@ -11128,6 +11128,94 @@ async fn adopted_instance_port_is_reserved() {
     assert!(agent.supervisor.port_allocator.is_allocated(30123).await);
 }
 
+/// A recorded host app instance, published on its own port 8080 (#2601).
+fn host_adoption_record(instance: &str, app: &str) -> crate::grill::records::InstanceRecord {
+    let mut record = adoption_record(instance, app, false);
+    record.oci_spec.host_process = true;
+    record.host_port = Some(8080);
+    record
+}
+
+/// #2601: two surviving replicas of one host app share its port after a
+/// restart, as they did before it, until the last one retires.
+#[tokio::test]
+async fn adopted_host_app_replicas_share_their_port() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let dir = tempfile::tempdir().unwrap();
+    agent.set_records_dir(dir.path().to_path_buf());
+    for instance in ["default__web-0", "default__web-1"] {
+        let mut record = host_adoption_record(instance, "web");
+        record.replica_index = u32::from(instance.ends_with('1'));
+        crate::grill::records::write_record(dir.path(), &record).unwrap();
+        grill.set_adopt_result(&InstanceId(instance.into()), true);
+    }
+    assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 2);
+    let allocator = agent.supervisor.port_allocator.clone();
+    agent
+        .supervisor
+        .retire_instance(&InstanceId("default__web-0".into()))
+        .await;
+    assert!(allocator.is_allocated(8080).await);
+    agent
+        .supervisor
+        .retire_instance(&InstanceId("default__web-1".into()))
+        .await;
+    assert!(!allocator.is_allocated(8080).await);
+}
+
+/// An instance waiting for its startup retirement keeps its port: a host
+/// app's shared under the app its id names, a container's alone. The
+/// retirement's release gives the shared port back with its last claim.
+#[tokio::test]
+async fn a_retiring_instance_holds_its_port_by_kind() {
+    let (agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    for instance in ["default__web-0", "default__web-1"] {
+        agent
+            .hold_retiring_port(&InstanceId(instance.into()), 8080, true)
+            .await
+            .unwrap();
+    }
+    assert!(
+        agent
+            .hold_retiring_port(&InstanceId("default__api-0".into()), 8080, true)
+            .await
+            .is_err(),
+        "another host app took web's port"
+    );
+    agent
+        .hold_retiring_port(&InstanceId("default__db-0".into()), 30123, false)
+        .await
+        .unwrap();
+    let allocator = agent.supervisor.port_allocator.clone();
+    allocator.release(8080).await.unwrap();
+    assert!(allocator.is_allocated(8080).await);
+    allocator.release(8080).await.unwrap();
+    assert!(!allocator.is_allocated(8080).await);
+    assert!(allocator.is_allocated(30123).await);
+}
+
+/// Two different host apps recorded on one port can't both be adopted:
+/// the second is refused like any conflicting port, and its record kept.
+#[tokio::test]
+async fn adoption_refuses_a_second_host_app_on_the_same_port() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let dir = tempfile::tempdir().unwrap();
+    agent.set_records_dir(dir.path().to_path_buf());
+    for app in ["web", "api"] {
+        let record = host_adoption_record(&format!("default__{app}-0"), app);
+        crate::grill::records::write_record(dir.path(), &record).unwrap();
+        grill.set_adopt_result(&InstanceId(record.instance_id), true);
+    }
+    assert!(agent.adopt_recorded_instances().await.is_err());
+    assert_eq!(agent.supervisor.list_instances().len(), 1);
+    assert_eq!(
+        crate::grill::records::load_records(dir.path())
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 #[tokio::test]
 async fn adoption_never_clobbers_a_tracked_instance() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();

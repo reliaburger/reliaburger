@@ -40,15 +40,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return Ok(true);
         }
         if let Some(port) = launch.spec.port_mapping {
-            if launch.spec.host_process {
-                // A host app's port is its own, shared by its instances (#2601).
-                self.supervisor.port_allocator.share(port.host_port).await?;
-            } else {
-                self.supervisor
-                    .port_allocator
-                    .reserve(port.host_port)
-                    .await?;
-            }
+            self.hold_retiring_port(id, port.host_port, launch.spec.host_process)
+                .await?;
         }
         self.startup_retirements.push_back(launch);
         self.startup_cleanup_pending = true;
@@ -56,6 +49,28 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             readiness.register("discovery:startup-cleanup", true).await;
         }
         Ok(true)
+    }
+
+    /// Hold the port an instance awaiting startup retirement still
+    /// listens on, until its retirement releases it. A host app's port is
+    /// shared under its app (#2601), which the instance id names.
+    pub(super) async fn hold_retiring_port(
+        &self,
+        id: &InstanceId,
+        port: u16,
+        host_process: bool,
+    ) -> Result<(), BunError> {
+        let host_app = if host_process {
+            let identity = crate::grill::InstanceIdentity::parse(&id.0)
+                .ok_or_else(|| startup_refusal(format!("cannot name the app {id} belongs to")))?;
+            Some(crate::meat::AppId::new(identity.app, identity.namespace))
+        } else {
+            None
+        };
+        self.supervisor
+            .hold_surviving_port(port, host_app.as_ref())
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn drive_startup_retirements(&mut self) {

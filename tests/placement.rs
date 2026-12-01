@@ -4997,15 +4997,17 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
     let poll = Duration::from_millis(250);
 
     // Three rounds, each a fresh service, so one lucky catalogue timing
-    // can't pass the test alone.
+    // can't pass the test alone. Each round's queue is a host app on its
+    // own port: two host apps can't share one on a node (#2601).
     for round in 0..3 {
         let queue = format!("queue{round}");
+        let port = 6379 + round;
         let (_file, source) = manifest(&format!(
             r#"
             [app.{queue}]
             script = "exec sleep 600"
             replicas = 2
-            port = 6379
+            port = {port}
 
             [app.worker{round}]
             script = "exec sleep 600"
