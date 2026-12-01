@@ -44,6 +44,8 @@ pub struct Options {
     pub release_mirror: Option<String>,
     /// Print every step's timing, not just the per-stage summary.
     pub timings: bool,
+    /// What every node is sized for: `lite` for 1 GiB VMs (#2561).
+    pub profile: crate::config::node::NodeProfile,
     /// Lines for people, or the [`SetupReport`] as JSON or YAML with the
     /// progress on standard error.
     pub output: OutputFormat,
@@ -128,6 +130,7 @@ pub async fn run(options: Options) -> Result<()> {
         ingress_port: options.ingress_port,
         registry_port: options.registry_port,
         ssh: Vec::new(),
+        profile: options.profile,
     };
     let (mut operation, bootstrap, _setup_lock) = open_operation(&root, spec).await?;
     super::preflight::socket_paths(&root, operation.state.nodes.iter().map(|node| &node.name))?;
@@ -407,7 +410,7 @@ async fn build_cluster(
         .filter(|status| status.as_deref() != Some("Running"))
         .count();
     let to_create = statuses.iter().filter(|status| status.is_none()).count();
-    super::preflight::resources(to_start, to_create, root).await?;
+    super::preflight::resources(to_start, to_create, root, spec.profile).await?;
     // Lima checks for its shared SSH key before taking a lock, so concurrent
     // first starts can overwrite each other's key. Create it ourselves first.
     lima.ensure_user_key().await?;
@@ -421,6 +424,7 @@ async fn build_cluster(
             spec.api_port + index as u16,
             (index == 0).then_some(spec.ingress_port),
             (index == 0).then_some(spec.registry_port),
+            spec.profile,
         )?;
         tokio::fs::write(&config_path, yaml).await?;
         let mut ports = vec![spec.api_port + index as u16];
@@ -618,6 +622,7 @@ async fn configure_node(
                 node.address.context("VM has no address")?,
                 (index > 0).then_some(setup.first_address),
                 setup.peers,
+                setup.spec.profile,
             )?;
             let config_path = setup.directory.join(format!("{}.toml", node.name));
             tokio::fs::write(&config_path, config).await?;
@@ -1044,6 +1049,7 @@ mod tests {
             ingress_port: 18080,
             registry_port: 15050,
             ssh: Vec::new(),
+            profile: crate::config::node::NodeProfile::Standard,
         }
     }
 

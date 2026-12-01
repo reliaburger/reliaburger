@@ -256,6 +256,7 @@ fn saved_cluster(root: &Path, hosts: &[&str]) {
         ingress_port: 18080,
         registry_port: 15050,
         ssh: hosts.iter().map(|host| target(host)).collect(),
+        profile: crate::config::node::NodeProfile::Standard,
     };
     let operation = Operation::open(root, &spec).unwrap();
     std::fs::create_dir_all(operation.directory.join("security")).unwrap();

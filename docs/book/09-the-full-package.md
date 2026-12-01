@@ -2079,6 +2079,127 @@ One more surprise was in our own build, not in Ubuntu. Building `bun` inside a 2
 
 What about one package list for the guest and the appliance? mkosi reads its `Packages=` from an INI-style file, not JSON, so generating one from the other would mean a build step for each. We kept the two files and made a test hold them together instead. `test_guest_images.py` parses `image/mkosi.conf` and fails if the guest's packages, less Buildah, aren't exactly the appliance's node packages. Buildah stayed guest-only, because the five-minute tour builds images on the laptop cluster, until the tour reached bare metal and the appliance got it too (chapter 15a, "A tour that couldn't build").
 
+### A node in 1 GiB
+
+Someone tried the quickstart on an 8 GiB MacBook Air with a browser open and
+got `starting 1 VM(s) needs 4 GiB available memory`
+([#2561](https://github.com/reliaburger/reliaburger/issues/2561)). The
+downloads had all finished; memory was the only thing missing. The same wall
+stood in front of Google's always-free `e2-micro`, which has 1 GB, because
+setup over SSH wanted 2 GiB. "Try it on the smallest thing you have" is how a
+home-lab tool wins people over, and we were turning the smallest things away.
+
+The tempting answer is a second build: a `bun-lite` with features compiled
+out. We didn't start there. A second binary doubles the release matrix, and
+we didn't yet know whether it would buy anything. So the lite profile is one
+switch on the same binary and the same cluster formats:
+
+```sh
+relish setup --quickstart --nodes 1 --profile lite
+```
+
+Setup does most of the work. A lite quickstart VM gets 1 GiB instead of 2,
+preflight wants `nodes + 1` GiB instead of `2 * nodes + 2`, and over SSH the
+floor drops from 1,900 MiB to 900, since a "1 GB" cloud VM reports a little
+under a GiB. The node's config gets one new key, `[resources] profile =
+"lite"`, plus metrics sampled every 60 seconds instead of 10. Those intervals
+were already keys, so setup writes them out where an operator can see and
+change them, rather than having Bun quietly override them.
+
+The profile itself is a two-variant enum, and that's where Rust's `serde`
+earns its keep:
+
+```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeProfile {
+    #[default]
+    Standard,
+    Lite,
+}
+```
+
+`rename_all = "lowercase"` makes the TOML say `"lite"`, and any other string is
+a parse error, not a silently ignored typo. `#[default]` on a variant (stable
+since Rust 1.62) is what `#[derive(Default)]` returns, so a config without the
+key is a standard node. On the field we add
+`skip_serializing_if = "NodeProfile::is_standard"`: a standard node's rendered
+config doesn't grow a line nobody asked for. In Go you'd reach for a string
+constant and an `if` in a validation function; here the type system holds the
+list of profiles, and every `match` on one has to handle both.
+
+Bun reads the profile for the one thing that had no key: its metrics buffer.
+A standard node flushes at 50,000 rows and keeps at most 1,000,000 unflushed
+before shedding the oldest. That second number is about 200 MB, and you only
+reach it when flushes keep failing, say on a full disk. That's a bad day on
+any node, and on a 1 GiB node it's an OOM kill. A lite node flushes at 10,000
+and keeps 100,000.
+
+The profile also travels to `relish status`. Each node's share of the cluster
+summary (chapter 19) now says which profile it runs, with
+`#[serde(default)]` on the field so a share that doesn't say counts as
+standard, and the summary counts them like versions. A cluster with a lite
+node gets a `profile` line saying what lite changes; an all-standard cluster
+gets nothing, so the screen everyone already knows doesn't change. Mixed
+clusters work, since the profile is per node; no gossip or Raft message
+changed, so nothing had to bump `protocol` in `src/compatibility.rs`.
+
+What we left alone is as much a decision as what we changed. The issue
+suggested dropping `reserved_memory` from 512 MiB to 192. But the budget is
+about 200 MiB for the OS and up to 250 MiB for Bun at its peak, so reserving
+less would let the scheduler promise workloads memory the node doesn't have.
+We kept 512 MiB, which leaves a 1 GiB node about 450 MiB for apps, the issue's
+own target. We didn't turn on zram or put `MemoryMax=` on Bun's unit: one
+changes a machine the operator owns, the other turns a slow leak into a
+restart loop, and Bun's unit already says `OOMScoreAdjust=-900`, so the kernel
+kills a workload first. And builds stay on. The issue wanted them off, as the
+biggest peak a node has, but the tour's second command is `relish build`, and
+Buildah runs as its own process: if a build runs a small node out of memory,
+it's the build that dies.
+
+The upgrade path didn't need anything either. The 0.2.0 soak had Bun OOM-killed
+holding a 114 MB release several times over (#892), and since 0.2.0 the
+candidate streams to disk as it arrives. A lite node was the place to prove it
+stays fixed, which brings us to the numbers.
+
+We built release binaries of the branch, booted a one-node lite quickstart,
+and sampled Bun's `VmRSS` and `VmHWM` (its peak since it last exec'd) from
+`/proc` inside the VM
+([record](../qualification/2026-12-01-lite-profile-1gib-node.md)). Idle, Bun
+sat at 110–121 MiB. The tour's `relish build` finished in 55 seconds, both
+platforms, which settled the builds question. With all twelve of the tour's
+containers on that one node, Bun held 104 MiB. So the runtime profile was
+enough: no `bun-lite` needed.
+
+The surprise was in the kernel, not in Bun. A minute after the tour's apps
+came up, `dmesg` filled with `nf_conntrack: table full, dropping packet`. The
+kernel sizes its connection-tracking table from memory, and a 1 GiB VM gets
+7,680 entries. The counter calls six layers for every burger and the diner
+orders twice a second, each a fresh connection that lingers in `TIME_WAIT`
+for two minutes: about 6,000 entries, plus DNS, and the table was full. On a
+2 GiB node there's twice the room and the tour spreads over three of them,
+which is why nobody had seen it. A lite VM now gets 65,536 entries, set as a
+module option so it holds whenever the module loads, which costs at most
+about 20 MB of kernel memory when every entry is in use. On the next run
+node 1, which serves ingress, held 23,040 of them, three times what the
+default would have allowed, and dropped nothing.
+
+The other surprise was the upgrade. The candidate arrived, the signature
+check passed, and the new Bun started. A minute later it reverted itself:
+`gossip did not rejoin within 60 seconds`. A replacement proves it's healthy
+by hearing a gossip acknowledgement from a peer, and a one-node cluster has
+no peer to hear from. That's true of every `--nodes 1` cluster, standard or
+lite, and it gets its own fix. On three lite nodes the same upgrade walked the
+cluster and committed on every node, with Bun's peak at 240 MiB on the
+leader, most of it the candidate's file pages read through the signature
+check's memory map, which the kernel can drop when it needs them. No node
+was OOM-killed.
+
+The biggest cost on a busy lite node, it turned out, isn't Bun at all. Each
+container keeps a `runc` process for its lifetime, about 10 MiB each: twelve
+containers, 117 MiB. That's the next thing to look at if 1 GiB nodes are to
+run more than a tour.
+
 ### Status from any node
 
 A one-replica app can run on the third VM while your CLI connects to the first.

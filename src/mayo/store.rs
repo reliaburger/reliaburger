@@ -80,7 +80,9 @@ pub const APP_QUERY_ROW_LIMIT: usize = 10_000;
 /// Most rows one unfiltered `/v1/metrics?name=*` query returns from one node.
 pub const ALL_QUERY_ROW_LIMIT: usize = 10_000;
 
-const MAX_PENDING_METRIC_ROWS: usize = 1_000_000;
+/// The most unflushed metric rows a standard node keeps before shedding the
+/// oldest.
+pub const MAX_PENDING_METRIC_ROWS: usize = 1_000_000;
 
 /// How long one metrics or rollup query may run before it is refused
 /// (#2382). Under the cross-node fan-out's ten-second wait, so a node
@@ -1077,6 +1079,13 @@ impl MayoStore {
         // Drop the oldest. `pop_front` on a `VecDeque` is O(1); the `Vec`
         // this used to be moved every remaining row on each shed (#2450).
         while self.buffer.len() > available && self.buffer.pop_front().is_some() {}
+    }
+
+    /// Keep at most `rows` unflushed rows (buffer plus a pending flush),
+    /// shedding the oldest beyond that. Opening a store sets
+    /// [`MAX_PENDING_METRIC_ROWS`]; a lite node sets fewer (#2561).
+    pub fn set_max_pending_rows(&mut self, rows: usize) {
+        self.max_pending_rows = rows;
     }
 
     /// The newest sample of the node-level metric `name` (such as
@@ -2126,6 +2135,20 @@ mod tests {
             store.insert(&MetricKey::simple("m"), Sample::at(timestamp, 1.0));
         }
         assert_eq!(store.buffer_len(), 1_000);
+    }
+
+    /// #2561: a lite node keeps a tenth of a standard node's unflushed rows.
+    #[tokio::test]
+    async fn a_lite_node_sheds_the_oldest_rows_at_its_smaller_cap() {
+        use crate::config::node::NodeProfile;
+        let (mut store, _dir) = test_store();
+        store.set_max_pending_rows(NodeProfile::Lite.metrics_max_pending_rows());
+        let cap = NodeProfile::Lite.metrics_max_pending_rows() as u64;
+        for timestamp in 1..=cap + 10 {
+            store.insert(&MetricKey::simple("m"), Sample::at(timestamp, 1.0));
+        }
+        assert_eq!(store.buffer_len() as u64, cap);
+        assert!(cap * 10 <= NodeProfile::Standard.metrics_max_pending_rows() as u64);
     }
 
     /// #2450: what shedding drops is the oldest, never the newest.

@@ -1150,9 +1150,10 @@ whether to pay for it. You do the rest, and say what you're doing as you go.</p>
 silicon, or Linux with QEMU and KVM, plus about 8 GiB of free memory and
 15 GiB of disk.</li>
 <li><strong>Machines they already have</strong>, over SSH. Each needs Ubuntu 24.04 or Debian
-12 or later on x86_64 or aarch64, 2 CPU cores, 2 GiB of memory, 10 GiB free
-under <code>/var/lib</code>, an SSH key that logs in without a prompt and passwordless
-<code>sudo</code>. TCP port 9117 on the first one must be reachable from this computer.</li>
+12 or later on x86_64 or aarch64, 2 CPU cores, 2 GiB of memory (1 GiB with
+<code>--profile lite</code>), 10 GiB free under <code>/var/lib</code>, an SSH key that logs in
+without a prompt and passwordless <code>sudo</code>. TCP port 9117 on the first one must
+be reachable from this computer.</li>
 <li><strong>A cloud</strong>: new machines that meet the same bar, made with the provider's
 own CLI.</li>
 <li><strong>Spare machines with nothing on them</strong>: old mini PCs or thin clients that
@@ -1169,7 +1170,7 @@ paid without an explicit yes. Be honest when a free machine is too small. As
 of November 2026:</p>
 <ul>
 <li>Google Cloud's always-free machine is one <code>e2-micro</code>, with 1 GB of memory:
-too small for a node (<a href="https://docs.cloud.google.com/free/docs/free-cloud-features">free features</a>).</li>
+a node only with <code>--profile lite</code> (<a href="https://docs.cloud.google.com/free/docs/free-cloud-features">free features</a>).</li>
 <li>Oracle Cloud's Always Free Arm allowance comes to 2 OCPUs and 12 GB a month,
 in the home region: enough for one or two nodes
 (<a href="https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm">Always Free resources</a>).</li>

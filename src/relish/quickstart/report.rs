@@ -329,6 +329,7 @@ mod tests {
             ingress_port: 18080,
             registry_port: 15050,
             ssh: ssh.iter().map(|target| target.parse().unwrap()).collect(),
+            profile: crate::config::node::NodeProfile::Standard,
         };
         let mut operation = Operation::open(root, &spec).unwrap();
         // Real names carry the operation's random identifier.
