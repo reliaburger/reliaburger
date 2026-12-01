@@ -10,6 +10,16 @@
 # The key defaults to the one baked into this image. Spike builds each sign
 # with their own throwaway key, so staging a later build needs that build's
 # spike-signing-key.pub.pem passed explicitly.
+#
+# A version whose entry on the ESP has no tries left (+0-2, after a failed
+# update) counts as installed to systemd-sysupdate, which then writes no
+# fresh entry, and systemd-boot skips the spent one: the version could
+# never be staged again (#2602). So os-stage removes the version's spent
+# entries first, and sysupdate repairs the version with a fresh entry. It
+# refuses to say "reboot" unless the ESP then has an entry of the version
+# with tries left. OS_STAGE_STAGING, OS_STAGE_ESP and OS_STAGE_SYSUPDATE
+# stand in for the staging directory, the ESP's EFI/Linux and
+# systemd-sysupdate in image/tests/test_os_stage.py.
 set -euo pipefail
 
 say() { echo "os-stage: $*"; }
@@ -22,7 +32,10 @@ fail() {
 url=${1%/}
 version=$2
 key=${3:-/usr/lib/reliaburger/os-signing-key.pub.pem}
-staging=/var/lib/reliaburger/os-staging
+staging=${OS_STAGE_STAGING:-/var/lib/reliaburger/os-staging}
+# systemd-gpt-auto-generator mounts the ESP at /boot.
+esp=${OS_STAGE_ESP:-/boot/EFI/Linux}
+sysupdate=${OS_STAGE_SYSUPDATE:-/usr/lib/systemd/systemd-sysupdate}
 sums="reliaburger-os_${version}.SHA256SUMS"
 
 install -d -m 0700 "$staging"
@@ -51,6 +64,30 @@ find "$staging" -maxdepth 1 -type f -delete
 for file in $wanted; do
     mv "$work/$file" "$staging/"
 done
+# The version's entries, by their tries counter: `+<left>` or
+# `+<left>-<done>`. None left is `+0` or `+0-<done>`.
+counted() { [[ $1 =~ ^reliaburger-os_${version//./\\.}\+([0-9]+)(-[0-9]+)?\.efi$ ]]; }
+spent() { counted "$1" && [[ ${BASH_REMATCH[1]} =~ ^0+$ ]]; }
+for path in "$esp"/reliaburger-os_"$version"+*.efi; do
+    name=${path##*/}
+    [ -e "$path" ] && spent "$name" || continue
+    say "removing $name: it has no tries left, so systemd-sysupdate wouldn't write $version a fresh entry"
+    rm -f "$path" || fail "$version's entry $name has no tries left, and removing it failed"
+done
 say "staged $version; running systemd-sysupdate"
-/usr/lib/systemd/systemd-sysupdate --definitions=/usr/lib/reliaburger/sysupdate.d update "$version"
+"$sysupdate" --definitions=/usr/lib/reliaburger/sysupdate.d update "$version"
+bootable='' left_spent=''
+for path in "$esp"/reliaburger-os_"$version".efi "$esp"/reliaburger-os_"$version"+*.efi; do
+    name=${path##*/}
+    [ -e "$path" ] || continue
+    if [ "$name" = "reliaburger-os_$version.efi" ] || { counted "$name" && ! spent "$name"; }; then
+        bootable=$name
+    elif spent "$name"; then
+        left_spent=$name
+    fi
+done
+if [ -z "$bootable" ]; then
+    [ -z "$left_spent" ] || fail "$version's entry $left_spent has no tries left, so systemd-boot wouldn't boot it; don't reboot"
+    fail "systemd-sysupdate left no entry for $version in $esp; don't reboot"
+fi
 say "done; reboot to try $version (two tries, then systemd-boot falls back)"

@@ -702,6 +702,23 @@ out of tries, whose first try fails, is out of tries on its second, since
 the stuck entry is no fallback. It's never blessed and stays up as
 `Failed`, rather than having its health checked a second time.
 
+Staging gives a version whose tries ran out fresh ones (#2602). After a
+failed update its entry reads `+0-2`, which still matches
+`10-uki.transfer`, so systemd-sysupdate counts the version installed,
+writes nothing, and systemd-boot skips the entry: before the fix, the
+version could never be staged on that node again, and the reboot came back
+on the old version as if the new one had failed its checks. bun and
+`os-stage` now delete the target's entries with no tries left before they
+run sysupdate. The version is then incomplete rather than installed, and
+sysupdate repairs it: the `/usr` partitions it wrote before are kept ("No
+need to acquire"), and the UKI is written afresh, `+2-0`, from the files
+just checked. Deleting rather than renaming to `+2-0` means the UKI that
+boots is the one checked against the signed sums this time. After
+sysupdate, bun refuses to reboot unless the ESP has an entry of the target
+that's blessed or has tries left; the update then fails with the entry's
+name and "has no tries left". `image/tests/hung-check.sh --restage`
+checks it against the real sysupdate in QEMU.
+
 bun can also save `Failed` for a target the node then runs: the reboot
 command errored or ran past its 2 minutes after sysupdate had put the
 target on the ESP, or bun restarted once sysupdate had installed it. A
