@@ -154,11 +154,13 @@ async fn runc_owned_task_arrays_pack_profiles_reuse_slots_and_retire_cancelled_p
             .outcome,
         AttemptOutcome::Cancelled
     );
+    // Every executor reservation is back, so no retirement is in flight: the
+    // pool returns a lease only after retiring and forgetting its executor
+    // (#678). Before this check, the eviction loop could forget an idle
+    // executor between the inventory read and its state read (#2612).
+    assert_eq!(budget.available(), Resources::new(500, 64 << 20, 0));
     for entry in runtime.launch_inventory().await.unwrap().unwrap() {
-        assert_eq!(
-            runtime.state(&entry.instance_id).await.unwrap(),
-            ContainerState::Stopped
-        );
+        assert_retired(&runtime, &entry.instance_id).await;
     }
     drop(app);
     assert_eq!(budget.available(), Resources::new(1000, 128 << 20, 0));
@@ -971,11 +973,11 @@ async fn delegated_namespace_isolation_and_policy_loss(isolation: &str) {
         reported.contains("namespace enforcement was lost"),
         "{isolation}: {retired:?}"
     );
+    // The attempt retired its executor before it returned. Only a retirement
+    // that missed its deadline is left to the eviction loop, which can
+    // forget the identity between these two reads (#2612).
     for owner in runtime.launch_inventory().await.unwrap().unwrap() {
-        assert_eq!(
-            runtime.state(&owner.instance_id).await.unwrap(),
-            ContainerState::Stopped
-        );
+        assert_retired(&runtime, &owner.instance_id).await;
     }
     // These two host backends were published directly by this fixture, without
     // application discovery owners. Retire only those known keys before testing
