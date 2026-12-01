@@ -45,15 +45,14 @@ reaches `candidate.json`, staging or promotion.
 The appliance OS images are built separately, by
 `.github/workflows/appliance.yml`. A publishing run releases them as
 `os-<version>-<arch>` with a signed `os-channel.json`, which is what `relish
-image download` and `relish os` read. Today only a manual dispatch with
-`publish` set publishes. The weekly scheduled build (Monday 04:00 UTC,
-`cron: "0 4 * * 1"`) is switched off until v0.3.0 is promoted (maintainer,
-7 October 2026), so the 0.3.0 train reaching main publishes nothing by
-itself. **After v0.3.0 is promoted, dispatch a publish and restore the
-`schedule` trigger** in `appliance.yml`, as [step 8 of
-staging](#staging-a-candidate) says. Its plan job already treats a scheduled
-run on main as a publishing one, and a build whose packages match the last
-release publishes nothing.
+image download` and `relish os` read. Two kinds of run publish: a manual
+dispatch on `main` with `publish` set, and the weekly scheduled run (Monday
+04:00 UTC, `cron: "0 4 * * 1"`), which GitHub starts only on `main`. The
+plan job treats both as publishing runs, both take `bun` and `relish` from
+the newest published `v*` release, and a build whose packages match the last
+release publishes nothing, so a quiet week costs a build and releases
+nothing. The schedule was off from 7 October 2026 until v0.3.0 was promoted,
+and came back in 0.3.5.
 
 There's no Intel macOS build. 0.2.1 was the last release with
 `relish-macos-x86_64` (maintainer decision, 17 October 2026,
@@ -114,6 +113,15 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   ready for review the evidence gate refuses it until it carries the
   label, so it can't merge on the light set
   ([#2483](https://github.com/reliaburger/reliaburger/issues/2483)).
+  Once it's ready, and when it changes a file `appliance.yml`'s path list
+  names (any of `src/`, `ebpf/`, `build.rs`, `image/`, `Cargo.toml` or
+  `Cargo.lock` among them, so in practice every gate PR), it also waits
+  for the appliance's QEMU tests: `ci.yml`'s
+  `appliance` job polls `appliance.yml`'s run on the PR's head commit for up
+  to 160 minutes and fails unless it passed, and the evidence gate needs
+  that job ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)).
+  If the appliance run goes red and a re-run turns it green, re-run the gate
+  PR's failed CI jobs too.
 
 So nothing reaches a train without every Linux job having passed on that
 exact commit, and nothing reaches `main` without the full set. What enforces
@@ -1230,8 +1238,8 @@ publication. It reads the tag's `server.json` and the published
 `candidate.json` (refused unless its SHA-256 is the qualified digest), adds one
 `mcpb` package per platform with
 [`mcp_registry.py`](../scripts/release/mcp_registry.py), prints the entry in
-the run summary and keeps it as the `mcp-registry-server-json` artefact. It
-publishes nothing. A dry run needs no secrets:
+the run summary and keeps it as the `mcp-registry-server-json` artefact.
+That job publishes nothing and needs no secrets, so a dry run is the same:
 
 ```sh
 gh release download v0.2.8 --repo reliaburger/reliaburger --pattern candidate.json
@@ -1239,38 +1247,47 @@ git show v0.2.8:server.json > tagged-server.json
 python3 scripts/release/mcp_registry.py --record candidate.json --server tagged-server.json
 ```
 
-Publishing it is the maintainer's one release-time step, after each
-promotion:
+Publishing is automatic: `promote.yml`'s `mcp-registry-publish` job runs
+after it, and there's no release-time step for the maintainer
+([#1695](https://github.com/reliaburger/reliaburger/issues/1695)). The
+registry gives the `io.github.reliaburger/` namespace only to an owner of
+the organisation, and `mcp-publisher login github`'s device sign-in can't
+read organisation roles, so it gets 403. A GitHub Actions OIDC token, which
+names the repository's owner, can
+([authentication](https://modelcontextprotocol.io/registry/authentication),
+[publishing from GitHub Actions](https://modelcontextprotocol.io/registry/github-actions)).
+The job has `id-token: write` and no other write permission or secret. It
+downloads the entry, installs a pinned `mcp-publisher` release whose
+SHA-256 it checks, and runs
+[`mcp_registry_publish.py`](../scripts/release/mcp_registry_publish.py)
+`--entry registry/server.json --login github-oidc`. The script checks the
+entry before anything is sent: its name is `io.github.reliaburger/relish`,
+its version is the tag's, and it has exactly one `mcpb` package per relish
+platform, each pointing at the tag's `relish-<platform>.mcpb` with the
+SHA-256 GitHub stores for that published asset. The release must be public,
+not a draft or pre-release. Then it runs `mcp-publisher login github-oidc`
+and `mcp-publisher publish`. Any failed check publishes nothing. Its tests
+fake `gh` and `mcp-publisher` on `PATH`. To move to a newer
+`mcp-publisher`, change `MCP_PUBLISHER_VERSION` and `MCP_PUBLISHER_SHA256`
+together, taking the digest from that release's
+`registry_<version>_checksums.txt`.
+
+If the job fails, re-run it. To publish a promoted tag by hand instead (as
+the maintainer did for v0.3.4), an owner of the organisation logs in with a
+token that can read organisation roles (a classic token with `read:org`, or
+a fine-grained one with Members read-only), then runs the same checks
+against the tag's Promote run:
 
 ```sh
-make mcp-registry-publish TAG=v0.2.8
+mcp-publisher login github --token "$TOKEN"
+make mcp-registry-publish TAG=v0.3.4
 ```
 
-[`mcp_registry_publish.py`](../scripts/release/mcp_registry_publish.py) finds
-the successful `promote.yml` run for the tag (runs are named
-`Promote <tag>`; pass `--run <id>` to the script for one that isn't),
-downloads its `mcp-registry-server-json` artefact into a temporary directory
-and checks the entry before anything is sent: its name is
-`io.github.reliaburger/relish`, its version is the tag's, and it has exactly
-one `mcpb` package per relish platform, each pointing at the tag's
-`relish-<platform>.mcpb` with the SHA-256 GitHub stores for that published
-asset. The release must be public, not a draft or pre-release. Then it runs
-`mcp-publisher login github`, only when there's no unexpired registry token in
-`~/.config/mcp-publisher/token.json`, and `mcp-publisher publish` in that
-directory. Any failed check publishes nothing. Its tests fake `gh` and
-`mcp-publisher` on `PATH`.
-
-Once, before the first publish:
-
-1. `brew install mcp-publisher`.
-2. Use a GitHub account that belongs to the `reliaburger` organisation:
-   the registry's `io.github.reliaburger/` namespace is proved by a GitHub
-   login. `mcp-publisher login github` opens GitHub's device sign-in. If
-   the publish is refused for the namespace, check that the registry can
-   see your membership of the organisation (a public membership, or the
-   registry's GitHub app allowed in the organisation).
-3. `gh auth login`, if `gh` isn't signed in already; the command uses it to
-   find the run and the release.
+The command finds the successful `promote.yml` run for the tag (runs are
+named `Promote <tag>`; pass `--run <id>` to the script for one that isn't),
+downloads its artefact into a temporary directory, checks it as above and
+publishes it with the saved login. It needs `gh` signed in and
+`mcp-publisher` on `PATH` (`brew install mcp-publisher`).
 
 After publishing, check it:
 `curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.reliaburger/relish"`.
@@ -2203,20 +2220,9 @@ the real `curl … | sh` install against it on every host we advertise.
    `os-channel` release. A build whose packages match the last release
    publishes nothing, so a patch release that changes no package is a no-op.
 
-   After v0.3.0's promotion, and only once, restore the weekly scheduled
-   publish the maintainer paused until then ([why](#what-the-workflow-builds)):
-   add back to `appliance.yml`'s `on:` block
-
-   ```yaml
-     schedule:
-       - cron: "0 4 * * 1"
-   ```
-
-   drop the paragraph saying it's off from the workflow's header and from
-   [What the workflow builds](#what-the-workflow-builds), and turn
-   `test_nothing_publishes_on_a_schedule_until_v0_3_0_is_promoted` in
-   `scripts/ci/test_ci_workflow.py` into a test that the schedule is there.
-   The plan job already treats a scheduled run on `main` as a publishing one.
+   Between releases the weekly scheduled run publishes on its own, every
+   Monday at 04:00 UTC ([what the workflow builds](#what-the-workflow-builds)),
+   so dispatching after a promotion only saves waiting for Monday.
 
 9. **Publish the performance records**, after the tag
    ([why](#performance-records-after-the-tag)). They don't block the release;

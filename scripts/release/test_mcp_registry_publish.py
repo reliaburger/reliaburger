@@ -169,7 +169,7 @@ class PublishTests(unittest.TestCase):
             return main(["--tag", TAG, *extra])
 
     def calls(self):
-        return self.log.read_text().splitlines()
+        return self.log.read_text().splitlines() if self.log.exists() else []
 
     def publisher_calls(self):
         return [call for call in self.calls() if call.startswith("mcp-publisher")]
@@ -207,6 +207,34 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.run_main("--run", "42"), 0)
         self.assertFalse(any(call.startswith("gh run list") for call in self.calls()))
         self.assertIn("gh run download 42 ", self.calls()[0])
+
+    def test_an_entry_file_is_checked_and_published_without_a_run_lookup(self):
+        # promote.yml's publish job passes the artefact it just downloaded.
+        self.assertEqual(self.run_main("--entry", str(self.artefact), "--login", "github-oidc"), 0)
+        self.assertFalse(any(call.startswith("gh run") for call in self.calls()))
+        login, publish = self.publisher_calls()
+        self.assertTrue(login.startswith("mcp-publisher login github-oidc in"), login)
+        self.assertTrue(publish.startswith("mcp-publisher publish in"), publish)
+        self.assertEqual((self.root / "published.json").read_text(), promoted_entry())
+
+    def test_oidc_logs_in_even_with_a_saved_token(self):
+        # A token on disk belongs to whoever saved it; in Actions the job's
+        # own OIDC identity is the one that counts.
+        token = self.home / TOKEN_FILE
+        token.parent.mkdir(parents=True)
+        token.write_text(json.dumps({"method": "github", "token": jwt(4_000_000_000)}))
+        self.assertEqual(self.run_main("--login", "github-oidc"), 0)
+        self.assertEqual([call.split(" in ")[0] for call in self.publisher_calls()],
+                         ["mcp-publisher login github-oidc", "mcp-publisher publish"])
+
+    def test_an_entry_file_that_fails_the_checks_publishes_nothing(self):
+        self.artefact.write_text(entry(record("v0.2.7"), server("0.2.7")))
+        self.assertEqual(self.run_main("--entry", str(self.artefact), "--login", "github-oidc"), 1)
+        self.assertEqual(self.publisher_calls(), [])
+
+    def test_a_missing_entry_file_publishes_nothing(self):
+        self.assertEqual(self.run_main("--entry", str(self.root / "absent.json")), 1)
+        self.assertEqual(self.publisher_calls(), [])
 
     def test_no_promote_run_for_the_tag_publishes_nothing(self):
         with unittest.mock.patch.dict(os.environ, self.environment, clear=True):

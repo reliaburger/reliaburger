@@ -102,6 +102,7 @@ jobs:
       portable: ${{ steps.select.outputs.portable }}
       tested_by: ${{ steps.select.outputs.tested_by }}
       lint: ${{ steps.select.outputs.lint }}
+      appliance: ${{ steps.select.outputs.appliance }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -141,6 +142,34 @@ jobs:
           # A draft runs only lint until it's marked ready for review.
           DRAFT: ${{ github.event.pull_request.draft == true }}
         run: scripts/ci/select-jobs.sh
+
+  appliance:
+    # The appliance's QEMU tests (appliance.yml: boot, netboot install,
+    # seeded and claimed pairs, OS update and fallback) take 60 to 90
+    # minutes, so they stay out of the merge queue and no ruleset requires
+    # them. A train's gate PR into main carries the requirement instead
+    # (#2484): select jobs picks this job when the ready gate PR changes a
+    # file appliance.yml's own paths name, and it waits for that workflow's
+    # run on the PR's head commit and fails unless it passed. The final gate
+    # needs it. After re-running a red appliance run green, re-run this
+    # run's failed jobs.
+    name: appliance image on the gate PR
+    needs: changes
+    if: needs.changes.outputs.appliance == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for the appliance's QEMU tests on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          python3 scripts/ci/appliance_gate.py wait --repository "$GITHUB_REPOSITORY"
+          --sha "$HEAD_SHA" --timeout-minutes 160
 
   ci-policy:
     # The CI scripts' own tests (job selection, ignored-test owners, JUnit
@@ -1088,7 +1117,7 @@ jobs:
     # always reports, so a skipped owner can never stand in for a pass. A
     # closed PR's run has nothing to report.
     name: ignored-test evidence
-    needs: [changes, ci-policy, lint, minimum-rust, source-bundle, portable, doctests, linux, linux-next, build-tests, cluster, acceptance, contract-boundaries, macos, benchmarks, task-array-benchmarks, s3]
+    needs: [changes, appliance, ci-policy, lint, minimum-rust, source-bundle, portable, doctests, linux, linux-next, build-tests, cluster, acceptance, contract-boundaries, macos, benchmarks, task-array-benchmarks, s3]
     if: ${{ always() && github.event.action != 'closed' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
