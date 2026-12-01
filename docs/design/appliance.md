@@ -632,9 +632,47 @@ but our power-cut evidence doesn't cover that case yet: the storage lanes
 of `qualify-power-cut-reboot.sh` don't include Raft, and
 `qualify-power-cut-endurance.sh` cuts a one-node quickstart in a Lima VM,
 not an appliance's Btrfs data partition on eMMC, or a council losing a
-voter mid-commit. The three-Wyse smart-plug run (#2067) is what would. A
-hardware watchdog (`RuntimeWatchdogSec=`) would also cover a kernel or PID
-1 that hangs; it isn't armed.
+voter mid-commit. The three-Wyse smart-plug run (#2067) is what would.
+
+The check and the deadline both reboot through a working PID 1, so a kernel
+or PID 1 that hangs needs the hardware watchdog (#2582).
+`system.conf.d/50-reliaburger-watchdog.conf` sets `RuntimeWatchdogSec=20s`:
+PID 1 pings the device every 10 s, and when nothing does for 20 s the
+hardware resets the machine, which uses the try up like any other reset. A
+hang just before the deadline resets at most 20 s after the deadline would
+have rebooted, so two such tries on a 3040 come to the 9 min 19 s of two
+hung tries plus 40 s, about 9 min 59 s, inside S5's 10 minutes
+(`test_watchdog.py`); a longer timeout wouldn't fit, and a shorter one
+leaves PID 1 less slack on a loaded 2 GB machine. `RebootWatchdogSec=2min`
+bounds the last phase of an orderly reboot (systemd-shutdown, after the
+units: 90 s for processes after SIGTERM, then unmounting and syncing) at 2
+minutes rather than systemd's 10, so a reboot into a new version that sticks
+there doesn't spend S5's budget. The check's and the deadline's own reboots
+skip that phase (`--force --force`, then sysrq). It's armed on every boot,
+not only counted ones: a hang on a blessed version is just as stuck.
+
+The drivers are the catch. Ubuntu's kernel package blacklists every
+watchdog driver (`/usr/lib/modprobe.d/blacklist_linux_<kernel>.conf`), and a
+blacklist can't be undone from another file; systemd-modules-load skips a
+blacklisted module too, so naming it in `modules-load.d` does nothing. So
+`mkosi.finalize` deletes two lines from that file at build time, `iTCO_wdt`
+(the Intel chipset TCO timer, which `lpc_ich` creates on the 3040's Atom
+x5-Z8350 and on most Intel mini PCs) and `i6300esb` (QEMU's Intel 6300ESB,
+the tests' watchdog), and udev loads either when its hardware is there.
+Both are in `linux-modules`, not `-extra`, on amd64 and arm64. The device
+appears after PID 1 has read its settings; PID 1 opens it when it does. A
+machine with neither has no `/dev/watchdog0`, and then the settings "have no
+effect" (systemd-system.conf(5)): PID 1 logs nothing above debug and runs
+on. `image/tests/watchdog-check.sh` boots the image with a 6300ESB and
+checks that PID 1 says `Using hardware watchdog /dev/watchdog0` and the
+kernel reports it active with a 20 s timeout; with `--no-device` that a VM
+without one boots and stays up; with `--hang` that a kernel halted by a
+crash (`kernel.panic=0`, then sysrq `c`) is reset, 24 s after the crash in
+QEMU on a Mac. SIGSTOP can't stand in for a hung PID 1, since the kernel
+drops it for init. Other mini PCs' timers (AMD's `sp5100_tco`, ACPI's
+`wdat_wdt`) stay blacklisted until a machine we support needs one. Whether
+the 3040's firmware lets `iTCO_wdt` reset it (the `NO_REBOOT` bit) is for
+the Wyse lab to show.
 
 The deadline runs the check's own script (`boot-check deadline`), so the two
 agree on what a counted boot is. `LoaderBootCountPath` means systemd-boot
