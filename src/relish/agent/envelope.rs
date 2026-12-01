@@ -504,6 +504,23 @@ impl From<&RelishError> for AgentError {
                 agent_error
             }
             RelishError::PolicyDenied { .. } => AgentError::new(ErrorCode::Forbidden, message),
+            RelishError::ChaosRefused(reason) => {
+                use crate::testkit::chaos::RefusalReason;
+                let code = match reason {
+                    RefusalReason::MissingOperation { .. } | RefusalReason::ProtectedCluster => {
+                        ErrorCode::Forbidden
+                    }
+                    RefusalReason::TooFewNodes { .. }
+                    | RefusalReason::MissingCapability { .. }
+                    | RefusalReason::NoHermeticWorkload => ErrorCode::Conflict,
+                    RefusalReason::NoScenarios
+                    | RefusalReason::NonInteractiveConfirmation
+                    | RefusalReason::InteractiveConfirmation
+                    | RefusalReason::Cancelled => ErrorCode::Usage,
+                };
+                AgentError::new(code, message)
+            }
+            RelishError::TestRun(_) => AgentError::new(ErrorCode::Usage, message),
             RelishError::InvalidFlag { .. }
             | RelishError::InvalidName { .. }
             | RelishError::InvalidImageTag { .. } => AgentError::new(ErrorCode::Usage, message),
@@ -763,6 +780,8 @@ mod tests {
 
     #[test]
     fn relish_errors_map_to_their_codes() {
+        use crate::testkit::chaos::RefusalReason;
+        use crate::testkit::safety::OperationPermission;
         let cases = [
             (
                 RelishError::AgentUnreachable {
@@ -822,6 +841,40 @@ mod tests {
                 ErrorCode::Usage,
             ),
             (RelishError::LimaNotFound, ErrorCode::UnsupportedPlatform),
+            // The chaos suite's refusals were "API error (status 0)" and
+            // `api` (#2604). A policy that doesn't allow it is forbidden;
+            // a cluster that can't take it, a conflict; and a run that
+            // asked for nothing, or wasn't confirmed, a usage error.
+            (
+                RelishError::ChaosRefused(RefusalReason::MissingOperation {
+                    operation: OperationPermission::ProvisionIsolatedWorkloads,
+                }),
+                ErrorCode::Forbidden,
+            ),
+            (
+                RelishError::ChaosRefused(RefusalReason::ProtectedCluster),
+                ErrorCode::Forbidden,
+            ),
+            (
+                RelishError::ChaosRefused(RefusalReason::TooFewNodes { found: 1 }),
+                ErrorCode::Conflict,
+            ),
+            (
+                RelishError::ChaosRefused(RefusalReason::NoHermeticWorkload),
+                ErrorCode::Conflict,
+            ),
+            (
+                RelishError::ChaosRefused(RefusalReason::NonInteractiveConfirmation),
+                ErrorCode::Usage,
+            ),
+            (
+                RelishError::ChaosRefused(RefusalReason::Cancelled),
+                ErrorCode::Usage,
+            ),
+            (
+                RelishError::TestRun(crate::testkit::runner::RunError::InvalidTimeout),
+                ErrorCode::Usage,
+            ),
             (
                 RelishError::Io(std::io::Error::other("disk on fire")),
                 ErrorCode::Internal,

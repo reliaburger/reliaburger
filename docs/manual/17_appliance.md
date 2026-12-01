@@ -89,6 +89,8 @@ It saves what an install needs. `--all` also fetches the pieces only OS
 updates use, the kernel image and the `/usr` images, for serving updates
 yourself. `--channel URL` reads another release channel than the published
 one, such as a CI lab build's, and `--key` names the public key that signs it.
+An empty `--channel` (an unset shell variable) is refused before relish
+fetches anything, here and in `relish os list` and `relish os upgrade`.
 
 ### A CI lab build
 
@@ -579,6 +581,8 @@ relish machines claim ~/home-cluster --create --name home \
   cluster ports before they've joined (those ports all need the cluster's
   certificates). Without it, only the machines listed here get through.
 - The machines become `home-1`, `home-2` and `home-3`, in the order given.
+  That's also each machine's host name, in its SSH prompt, its logs and
+  the DHCP leases your router shows.
 - The council, the machines that hold the cluster's state and vote on every
   change, grows to five voters. Five ride out two failures at once. Seven
   would ride out three, but every voter keeps the council's log and votes on
@@ -1117,7 +1121,8 @@ or two later. While a node drains and updates it takes no new work, and
 If a node comes back on its old version, because the new one failed its boot
 check on both tries, or doesn't come back within 45 minutes, the rollout
 pauses and `relish os status` says which node and why. A download that
-stops delivering bytes for a minute (`download stalled for 60 s`), or a
+stops delivering bytes for a minute (`download stalled for 60 s, after N
+bytes in T s`, T counted from the request), or a
 `systemd-sysupdate` that runs past 20 minutes, fails the node's update with
 that reason, so the rollout pauses on it at once rather than after 45 minutes. `relish os resume`
 tries that node again; `relish os abort` stops, leaving each node on the

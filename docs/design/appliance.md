@@ -408,6 +408,12 @@ moved away from, and nothing above the device can reach those. The real
 protection is that the seed lives on the disk only from the claim to the end
 of prepare.
 
+A prepared node is named after its node (#2604): `/etc/hostname` and the
+running kernel's host name take `node.name` from `node.toml`, instead of the
+image's `reliaburger`. Prepare does it when it writes `node.toml`, and bun
+on every start on an appliance, so nodes claimed earlier are renamed too. A
+name that isn't a DNS label, or a write that fails, leaves the old name.
+
 ### 3.6 The RBSEED stick
 
 Prepare waits up to 10 seconds for `/dev/disk/by-label/RBSEED`, mounts it
@@ -567,7 +573,10 @@ arriving on a download (there's no limit on a whole download), 1 MiB for
 `SHA256SUMS` and its signature, 20 minutes for `systemd-sysupdate` and 2 for
 the reboot command, whose child is killed when it runs over. The defaults are
 `StagingTimeouts`; tests shorten them. A `Failed` node pauses the rollout with
-its reason, and `resume` starts a fresh attempt.
+its reason, and `resume` starts a fresh attempt. The 60 s is time without a
+byte, reset by every chunk, not time since the download began; a stalled
+download's reason says how many bytes arrived and how long after the request
+(`download stalled for 60 s, after N bytes in T s`, #2418).
 
 The node's progress is in `/var/lib/reliaburger/os-update.json` (Idle,
 Staging, Rebooting, Failed) and in `/v1/version` as `os_version` and
