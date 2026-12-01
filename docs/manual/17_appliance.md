@@ -324,7 +324,9 @@ installer puts the disk first again by itself.
 
 If you leave the network first, it still works, only slower. With the netboot
 server running, an installed machine is told to boot its disk, which costs a
-few seconds. With the server off, the firmware tries every kind of network
+few seconds: its console says `this machine installed already, booting the
+next option`, and the firmware boots the disk straight after. (Before 0.3.5
+iPXE retried that answer every 5 seconds for about a minute and a half.) With the server off, the firmware tries every kind of network
 boot it has before it gives up and boots the disk, which can take minutes.
 
 ## Install

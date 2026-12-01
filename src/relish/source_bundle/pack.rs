@@ -55,6 +55,8 @@ pub const ALLOWLIST: &[&str] = &[
     "docs/linux-servers.md",
     // The shutdown budget is checked against the appliance's unit (#2118).
     "image/mkosi.extra/usr/lib/systemd/system/reliaburger.service",
+    // relish netboot's scripts are checked against the iPXE one (#2603).
+    "image/netboot/embed.ipxe",
     "Makefile",
     ".config",
     // The read set.
