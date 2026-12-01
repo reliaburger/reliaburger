@@ -2922,19 +2922,17 @@ async fn cgroup_host_executor_retires_a_dropped_callers_slot_without_a_restart()
     execution.abort();
     assert!(execution.await.unwrap_err().is_cancelled());
     tokio::time::timeout(Duration::from_secs(10), async {
-        while runtime.state(&id).await.unwrap() != ContainerState::Stopped {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("dropped connection did not retire the original subtree");
-    tokio::time::timeout(Duration::from_secs(10), async {
         while budget.available() != budget.capacity() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("the dropped caller's reservation waited for a restart");
+    // The pool returns the reservation only once retirement is proven, and
+    // by then it has forgotten the identity too, unless that forget failed
+    // (#678). Polling the state for `Stopped` before this raced the forget
+    // and saw `NotFound` (#2612).
+    assert_retired(&runtime, &id).await;
     drop(runner);
     let recovered_budget = ExecutionBudget::new(budget.capacity());
     let recovered = OwnedRunner::for_data_dir(AnyGrill::Process(runtime.clone()), &root)
