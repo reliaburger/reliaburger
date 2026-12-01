@@ -56,6 +56,31 @@ pub struct UpgradeMarker {
     pub boot_attempts: u32,
     /// Workloads that were running just before the swap.
     pub pre_upgrade_instances: Vec<InstanceInventory>,
+    /// Whether this node had live gossip peers when the upgrade started,
+    /// which decides what proves the replacement rejoined (#2607).
+    ///
+    /// The previous binary writes the marker and the new one reads it, so
+    /// a marker from a release without this field must still parse: it
+    /// defaults to [`MembershipAtStart::HadPeers`], the stricter check.
+    #[serde(default)]
+    pub membership_at_start: MembershipAtStart,
+}
+
+/// What the node's gossip membership looked like when an upgrade started.
+///
+/// Recorded before the swap, never re-read after it: a node that loses its
+/// peers mid-upgrade must not decide from its own empty view that it was
+/// alone all along, and commit without anyone having seen it (#2607).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MembershipAtStart {
+    /// At least one other live member (or no record of the start): the
+    /// replacement commits only once a peer acknowledges it.
+    #[default]
+    HadPeers,
+    /// No other live member: a one-node cluster, or the last node alive.
+    /// The replacement may commit on a peer's acknowledgement or on
+    /// leading its own council, since no peer may be there to answer.
+    SoleMember,
 }
 
 /// Node-level upgrade phase.
@@ -281,6 +306,7 @@ mod tests {
                 pid: 4242,
                 full_id: "default__web-0".to_string(),
             }],
+            membership_at_start: MembershipAtStart::HadPeers,
         }
     }
 
@@ -450,5 +476,33 @@ mod tests {
         UpgradeMarker::remove(&path).unwrap();
         UpgradeMarker::remove(&path).unwrap(); // already gone: still fine
         assert!(!path.exists());
+    }
+
+    // #2607: the previous binary writes the marker the new one reads. A
+    // marker from a release that never recorded the membership must still
+    // load, and must keep the stricter, peer-acknowledged check.
+    #[test]
+    fn a_marker_without_a_recorded_membership_loads_as_had_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = UpgradeMarker::path_in(dir.path());
+        let mut json = serde_json::to_value(marker(MarkerPhase::Executed, 0)).unwrap();
+        json.as_object_mut().unwrap().remove("membership_at_start");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, json.to_string()).unwrap();
+
+        let loaded = UpgradeMarker::load(&path).unwrap().unwrap();
+        assert_eq!(loaded.membership_at_start, MembershipAtStart::HadPeers);
+    }
+
+    #[test]
+    fn a_sole_member_marker_survives_the_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = UpgradeMarker::path_in(dir.path());
+        let mut sole = marker(MarkerPhase::Executed, 0);
+        sole.membership_at_start = MembershipAtStart::SoleMember;
+        sole.store(&path).unwrap();
+
+        let loaded = UpgradeMarker::load(&path).unwrap().unwrap();
+        assert_eq!(loaded.membership_at_start, MembershipAtStart::SoleMember);
     }
 }

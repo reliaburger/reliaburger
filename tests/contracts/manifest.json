@@ -6832,9 +6832,9 @@
           ]
         },
         {
-          "id": "legacy-ci-reliaburger-self_upgrade-isolated_replacement_reverts_without_restarting_its_workload",
+          "id": "legacy-ci-reliaburger-self_upgrade-a_one_node_cluster_commits_its_upgrade",
           "binary": "reliaburger::self_upgrade",
-          "test": "isolated_replacement_reverts_without_restarting_its_workload",
+          "test": "a_one_node_cluster_commits_its_upgrade",
           "requires": [
             "upgrade-node"
           ],
@@ -6961,6 +6961,28 @@
           "id": "legacy-ci-reliaburger-self_upgrade_cluster-a_registry_outage_at_directive_time_does_not_pause_the_upgrade",
           "binary": "reliaburger::self_upgrade_cluster",
           "test": "a_registry_outage_at_directive_time_does_not_pause_the_upgrade",
+          "requires": [
+            "upgrade-cluster"
+          ],
+          "sources": [
+            "tests/self_upgrade_cluster.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-self_upgrade_cluster-a_one_node_cluster_upgrade_commits",
+          "binary": "reliaburger::self_upgrade_cluster",
+          "test": "a_one_node_cluster_upgrade_commits",
+          "requires": [
+            "upgrade-cluster"
+          ],
+          "sources": [
+            "tests/self_upgrade_cluster.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-self_upgrade_cluster-a_node_whose_peers_vanish_after_the_swap_reverts",
+          "binary": "reliaburger::self_upgrade_cluster",
+          "test": "a_node_whose_peers_vanish_after_the_swap_reverts",
           "requires": [
             "upgrade-cluster"
           ],

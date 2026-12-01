@@ -1807,9 +1807,9 @@
   },
   {
     "source": "tests/self_upgrade.rs",
-    "function": "isolated_replacement_reverts_without_restarting_its_workload",
+    "function": "a_one_node_cluster_commits_its_upgrade",
     "binary": "reliaburger::self_upgrade",
-    "test": "isolated_replacement_reverts_without_restarting_its_workload"
+    "test": "a_one_node_cluster_commits_its_upgrade"
   },
   {
     "source": "tests/self_upgrade_cluster.rs",
@@ -1876,6 +1876,18 @@
     "function": "a_registry_outage_at_directive_time_does_not_pause_the_upgrade",
     "binary": "reliaburger::self_upgrade_cluster",
     "test": "a_registry_outage_at_directive_time_does_not_pause_the_upgrade"
+  },
+  {
+    "source": "tests/self_upgrade_cluster.rs",
+    "function": "a_one_node_cluster_upgrade_commits",
+    "binary": "reliaburger::self_upgrade_cluster",
+    "test": "a_one_node_cluster_upgrade_commits"
+  },
+  {
+    "source": "tests/self_upgrade_cluster.rs",
+    "function": "a_node_whose_peers_vanish_after_the_swap_reverts",
+    "binary": "reliaburger::self_upgrade_cluster",
+    "test": "a_node_whose_peers_vanish_after_the_swap_reverts"
   },
   {
     "source": "tests/test_storage.rs",
