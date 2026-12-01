@@ -148,6 +148,12 @@ pub struct FleetReport {
     /// How late the fleet process's runtime woke a 50 ms sleep, per phase.
     /// A fleet that starves its own runtime shows up here.
     pub fleet_runtime_lag: Vec<RuntimeLag>,
+    /// Every 5 s of the join: how far the slowest hollow nodes were from
+    /// seeing everyone, and whether what they lacked was unknown to them
+    /// or held as down (#1413).
+    pub join_timeline: Vec<JoinSample>,
+    /// Gossip publishes and suspicions per hollow node, per phase (#1413).
+    pub gossip_activity: Vec<GossipActivity>,
     pub resources: Vec<PhaseResources>,
     pub churn: Option<ChurnReport>,
     /// Why the run stopped early, if it did.
@@ -197,6 +203,35 @@ impl Summary {
             max: samples.last().copied(),
         }
     }
+}
+
+/// The fleet's view of its own membership at one moment of the join.
+#[derive(Debug, Default, Serialize)]
+pub struct JoinSample {
+    /// Since the last hollow node started.
+    pub at_ms: u64,
+    /// Hollow nodes that see every member alive.
+    pub converged: usize,
+    /// The fewest live peers any hollow node sees.
+    pub alive_min: usize,
+    /// The fewest peers any hollow node holds in any state.
+    pub known_min: usize,
+    /// Hollow nodes that hold every member but some as down: what they lack
+    /// is a refutation, not a member.
+    pub holding_down: usize,
+}
+
+/// What the hollow nodes' gossip did over one phase, per node per second.
+#[derive(Debug, Default, Serialize)]
+pub struct GossipActivity {
+    pub phase: &'static str,
+    pub seconds: f64,
+    /// Snapshots published to each node's live-membership watch.
+    pub membership_publishes_per_node_s: f64,
+    /// Directories published to each node's directory watch.
+    pub directory_publishes_per_node_s: f64,
+    /// Suspicions raised, across the whole fleet, per second.
+    pub suspicions_per_s: f64,
 }
 
 /// How late a runtime woke a [`LAG_PROBE`] sleep over one phase.
@@ -296,6 +331,7 @@ async fn a_hundred_hollow_nodes_and_a_thousand_apps_summarise_within_a_second() 
     assert_eq!(blocks.len(), NODES, "not enough free port blocks");
     let council = CouncilProcess::start(3);
     let mut fleet = Fleet {
+        marks: Vec::new(),
         nodes: (0..NODES).map(|_| None).collect(),
         blocks,
         counters: Arc::new(FleetCounters::default()),
@@ -1003,6 +1039,9 @@ where
 }
 
 struct Fleet {
+    /// Gossip counters at the start of each phase: the phase, when, the
+    /// totals over the running nodes, and how many were running.
+    marks: Vec<(&'static str, Instant, [u64; 3], usize)>,
     nodes: Vec<Option<HollowNode>>,
     blocks: Vec<u16>,
     counters: Arc<FleetCounters>,
@@ -1061,6 +1100,64 @@ impl Fleet {
         node.shutdown.cancel();
         drop(node);
         lost
+    }
+
+    /// Record the gossip counters as `phase` starts.
+    fn mark(&mut self, phase: &'static str) {
+        let mut totals = [0u64; 3];
+        let mut running = 0;
+        for node in self.nodes.iter().flatten() {
+            totals[0] += node.gossip.membership_publishes();
+            totals[1] += node.gossip.directory_publishes();
+            totals[2] += node.gossip.suspicions();
+            running += 1;
+        }
+        self.marks.push((phase, Instant::now(), totals, running));
+    }
+
+    /// Per-phase rates from the marks. A node stopped in a phase takes its
+    /// counters with it, so a phase that stopped nodes reads low.
+    fn gossip_activity(&self) -> Vec<GossipActivity> {
+        self.marks
+            .windows(2)
+            .map(|pair| {
+                let (phase, started, before, _) = pair[0];
+                let (_, ended, after, running) = pair[1];
+                let seconds = ended.duration_since(started).as_secs_f64().max(0.001);
+                let per_node_s = |i: usize| {
+                    after[i].saturating_sub(before[i]) as f64 / seconds / running.max(1) as f64
+                };
+                GossipActivity {
+                    phase,
+                    seconds,
+                    membership_publishes_per_node_s: per_node_s(0),
+                    directory_publishes_per_node_s: per_node_s(1),
+                    suspicions_per_s: after[2].saturating_sub(before[2]) as f64 / seconds,
+                }
+            })
+            .collect()
+    }
+
+    /// The fleet's view of its membership now, `at` since the last start.
+    fn join_sample(&self, members: usize, at: Duration) -> JoinSample {
+        let mut sample = JoinSample {
+            at_ms: millis(at),
+            alive_min: usize::MAX,
+            known_min: usize::MAX,
+            ..JoinSample::default()
+        };
+        for node in self.nodes.iter().flatten() {
+            let alive = node.alive_peers();
+            let known = node.known_peers();
+            sample.alive_min = sample.alive_min.min(alive);
+            sample.known_min = sample.known_min.min(known);
+            if alive + 1 >= members {
+                sample.converged += 1;
+            } else if known + 1 >= members {
+                sample.holding_down += 1;
+            }
+        }
+        sample
     }
 
     fn converged(&self, members: usize) -> bool {
@@ -1143,6 +1240,7 @@ async fn run_fleet(plan: FleetPlan) -> FleetReport {
     let stop_lag_probe = CancellationToken::new();
     let lag_probe = spawn_lag_probe(sampler.phase(), stop_lag_probe.clone());
     let mut fleet = Fleet {
+        marks: Vec::new(),
         nodes: (0..plan.hollow_nodes).map(|_| None).collect(),
         blocks,
         counters: Arc::new(FleetCounters::default()),
@@ -1156,6 +1254,8 @@ async fn run_fleet(plan: FleetPlan) -> FleetReport {
         report.stopped = Some(reason);
     }
 
+    fleet.mark("done");
+    report.gossip_activity = fleet.gossip_activity();
     sampler.enter("done");
     stop_lag_probe.cancel();
     report.fleet_runtime_lag = lag_probe.await.unwrap_or_default();
@@ -1231,12 +1331,20 @@ async fn measure(
 
     // Both views at once: the council can list everyone well before the
     // last hollow node has heard of the last one, or the other way round.
+    fleet.mark("join");
     let joined = Instant::now();
+    let mut next_sample = Duration::ZERO;
     while joined.elapsed() < wait
         && (report.gossip_converged_ms.is_none() || report.council_sees_all_ms.is_none())
     {
         if report.gossip_converged_ms.is_none() && fleet.converged(total_members) {
             report.gossip_converged_ms = Some(millis(joined.elapsed()));
+        }
+        if joined.elapsed() >= next_sample {
+            report
+                .join_timeline
+                .push(fleet.join_sample(total_members, joined.elapsed()));
+            next_sample += Duration::from_secs(5);
         }
         if report.council_sees_all_ms.is_none()
             && council
@@ -1266,6 +1374,7 @@ async fn measure(
     check_load(sampler)?;
 
     sampler.enter("deploy");
+    fleet.mark("deploy");
     report.replicas = plan.hollow_nodes;
     let web = format!(
         r#"
@@ -1338,11 +1447,13 @@ async fn measure(
     check_load(sampler)?;
 
     sampler.enter("steady");
+    fleet.mark("steady");
     tokio::time::sleep(Duration::from_secs(plan.steady_secs)).await;
     check_load(sampler)?;
 
     if plan.churn_fraction > 0.0 {
         sampler.enter("churn");
+        fleet.mark("churn");
         report.churn = Some(churn(plan, council, fleet, wanted, wait).await);
     }
     Ok(())
