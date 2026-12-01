@@ -120,7 +120,7 @@ The work runs as a factory line (maintainer, 6 November 2026). The Mac Studio is
 - **Toolchain**: CI pins the compiler in the workflows (`toolchain: 1.98.0` in 22 jobs, 1.97.0 for the minimum-Rust job; see "Compiler baseline" in [docs/releasing.md](docs/releasing.md)). Lint with that version (`cargo +1.98.0 clippy --all-targets -- -D warnings`), or lints diverge
 - **Formatting**: rustfmt defaults, enforced in CI
 - **Linting**: clippy with default lints, warnings are errors
-- **Logging**: diagnostics go to stderr via `eprintln!`; there is no `tracing` or `log` crate
+- **Logging**: diagnostics go to stderr, with no `tracing` or `log` crate. Bun's code prints with `crate::diag!` (and `crate::diag_stdout!` for stdout), which a writer thread writes once `bun` calls `diag::start()`, so a slow stderr can't stall a runtime worker (#2592); `relish`'s own code uses `eprintln!` and `println!`. The blocking-call rule flags `eprintln!`, `eprint!`, `println!` and `print!` in Bun's async code.
 
 ## Testing
 

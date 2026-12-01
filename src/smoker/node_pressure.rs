@@ -182,7 +182,7 @@ impl NodePressureController {
             Ok(()) => true,
             Err(reason) => {
                 if limits.enabled() {
-                    eprintln!("smoker: node pressure is unavailable for now: {reason}");
+                    crate::diag!("smoker: node pressure is unavailable for now: {reason}");
                 }
                 false
             }
@@ -416,7 +416,7 @@ impl NodePressureController {
             let ids: Vec<FaultId> = self.active.keys().copied().collect();
             for id in ids {
                 if let Err(error) = self.clear(id).await {
-                    eprintln!("smoker: clear node pressure for {id} failed: {error}");
+                    crate::diag!("smoker: clear node pressure for {id} failed: {error}");
                 }
             }
         }
@@ -869,7 +869,7 @@ pub fn run_helper(
     }
 
     use std::io::Write as _;
-    println!("ready");
+    crate::diag_stdout!("ready");
     std::io::stdout()
         .flush()
         .map_err(|error| format!("failed to report helper readiness: {error}"))?;

@@ -1240,7 +1240,7 @@ impl RuncGrill {
             // again. Refusing stopped Bun at every start (#1849).
             let stem = context.role_log_stem(RuntimeRole::Launcher).await?;
             if stem.is_none() || adoption.log_stem != stem {
-                eprintln!(
+                crate::diag!(
                     "runc: {id}: adoption record names other logs than the generation's launcher; retiring the generation"
                 );
                 runtime.owned_cleanup(&id, &context).await?;
@@ -1258,7 +1258,7 @@ impl RuncGrill {
             // the agent, and every workload on the node, down with it (#607).
             // BLOCKING-OK: procfs, answered from memory
             if adoption.pid != launcher_pid || !crate::grill::records::is_live(&adoption) {
-                eprintln!(
+                crate::diag!(
                     "runc: {id}: adoption record names another process than the running launcher {launcher_pid}; retiring the generation"
                 );
                 runtime.owned_cleanup(&id, &context).await?;
@@ -1399,7 +1399,7 @@ impl RuncGrill {
                 Ok((None, _)) | Err(GrillError::NotFound { .. }) => return,
                 Err(error) => {
                     if sender.is_closed() || watch.check_failed(tokio::time::Instant::now()) {
-                        eprintln!("ketchup: not following {instance}: {error}");
+                        crate::diag!("ketchup: not following {instance}: {error}");
                         return;
                     }
                     tokio::time::sleep(FOLLOW_POLL).await;

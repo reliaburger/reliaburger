@@ -460,6 +460,9 @@ pub struct ApiState {
     /// scheduler uses. `None` standalone.
     pub aggregated_rx:
         Option<tokio::sync::watch::Receiver<crate::reporting::aggregator::AggregatedState>>,
+    /// The leader's per-node view of placements, so each placement poll
+    /// costs only the polling node's apps (#1412).
+    pub placement_index: Arc<tokio::sync::Mutex<crate::cluster::placement_index::PlacementIndex>>,
     /// This node's gossip name.
     pub node_name: Option<String>,
     /// Immutable SPIFFE trust domain for build-signing identities.
@@ -628,6 +631,9 @@ pub fn router_with_upgrade(
         cluster_http,
         api_port,
         upgrade,
+        placement_index: Arc::new(tokio::sync::Mutex::new(
+            crate::cluster::placement_index::PlacementIndex::new(aggregated_rx.clone()),
+        )),
         aggregated_rx,
         trust_domain,
         node_name,
@@ -1361,7 +1367,7 @@ pub(super) async fn write_audit(state: &ApiState, event: crate::bun::events::Aud
         (has_log, store.record_audit(event))
     };
     if has_log && !receipt.written().await {
-        eprintln!("bun: audit record {action} is not on disk; the action went ahead");
+        crate::diag!("bun: audit record {action} is not on disk; the action went ahead");
     }
 }
 

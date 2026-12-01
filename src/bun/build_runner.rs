@@ -670,7 +670,7 @@ async fn write_build_state(
             Err(error) => error,
         };
         if attempt >= 3 && started.elapsed() + pause > patience {
-            eprintln!("bun: build {build_id}: state update not written to raft: {error}");
+            crate::diag!("bun: build {build_id}: state update not written to raft: {error}");
             return;
         }
         tokio::time::sleep(pause).await;
@@ -1217,7 +1217,7 @@ pub async fn run_build(request: BuildSubmitRequest, build_id: u64, ctx: BuildRun
             finish_build_state(&ctx.api, build_id, BuildState::Completed { image }).await;
         }
         Err(reason) => {
-            eprintln!("bun: build {build_id} ({}) failed: {reason}", request.name);
+            crate::diag!("bun: build {build_id} ({}) failed: {reason}", request.name);
             finish_build_state(&ctx.api, build_id, BuildState::Failed { reason }).await;
         }
     }
@@ -1369,7 +1369,7 @@ async fn run_build_inner(
             ));
         }
         Err(reason) => {
-            eprintln!(
+            crate::diag!(
                 "bun: build {build_id}: image pushed but unsigned ({reason}); \
                  deploys need require_signatures = false"
             );
@@ -1458,16 +1458,16 @@ async fn prune_build_storage(
     let size = match tokio::task::spawn_blocking(move || storage_size_bytes(&root)).await {
         Ok(Ok(size)) => size,
         Ok(Err(e)) => {
-            eprintln!("bun: build cleanup: measuring Buildah storage failed: {e}");
+            crate::diag!("bun: build cleanup: measuring Buildah storage failed: {e}");
             return;
         }
         Err(e) => {
-            eprintln!("bun: build cleanup: measuring Buildah storage failed: {e}");
+            crate::diag!("bun: build cleanup: measuring Buildah storage failed: {e}");
             return;
         }
     };
     if size > settings.cache_max_bytes {
-        eprintln!(
+        crate::diag!(
             "bun: build cleanup: Buildah storage holds {size} bytes, over the {} byte cache cap; \
              removing every cached image",
             settings.cache_max_bytes
@@ -1486,17 +1486,17 @@ async fn run_cleanup_command(cmd: &[String], dir: &std::path::Path, timeout: std
         Ok(out) if out.status.success() => {}
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            eprintln!(
+            crate::diag!(
                 "bun: build cleanup: `{}` failed: {}",
                 cmd.join(" "),
                 stderr.trim()
             );
         }
         Err(BoundedError::Timeout) => {
-            eprintln!("bun: build cleanup: `{}` timed out", cmd.join(" "));
+            crate::diag!("bun: build cleanup: `{}` timed out", cmd.join(" "));
         }
         Err(BoundedError::Spawn(e)) => {
-            eprintln!("bun: build cleanup: `{}` did not start: {e}", cmd.join(" "));
+            crate::diag!("bun: build cleanup: `{}` did not start: {e}", cmd.join(" "));
         }
     }
 }
@@ -1745,7 +1745,7 @@ pub async fn build_submit_handler(
         .await
         {
             last_error = format!("context transfer to {} failed: {e}", candidate.api_url);
-            eprintln!("bun: build delegation: {last_error}");
+            crate::diag!("bun: build delegation: {last_error}");
             continue;
         }
 
@@ -1765,12 +1765,12 @@ pub async fn build_submit_handler(
                     candidate.api_url,
                     response.status()
                 );
-                eprintln!("bun: build delegation: {last_error}");
+                crate::diag!("bun: build delegation: {last_error}");
                 continue;
             }
             Err(e) => {
                 last_error = format!("builder {} unreachable: {e}", candidate.api_url);
-                eprintln!("bun: build delegation: {last_error}");
+                crate::diag!("bun: build delegation: {last_error}");
                 continue;
             }
         };

@@ -790,7 +790,7 @@ async fn no_backend(
         .await
         .record(std::time::Instant::now(), route_key);
     if let Some(line) = line {
-        eprintln!("{line}");
+        crate::diag!("{line}");
     }
     StatusCode::BAD_GATEWAY.into_response()
 }

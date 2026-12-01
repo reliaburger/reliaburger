@@ -517,13 +517,14 @@ pub async fn run_rollout(
         }
         match &next.phase {
             OsRolloutPhase::Completed => {
-                println!(
+                crate::diag_stdout!(
                     "bun: OS rollout {} to {} complete",
-                    next.rollout_id, next.target
+                    next.rollout_id,
+                    next.target
                 )
             }
             OsRolloutPhase::Paused { reason } => {
-                eprintln!("bun: OS rollout {} paused: {reason}", next.rollout_id)
+                crate::diag!("bun: OS rollout {} paused: {reason}", next.rollout_id)
             }
             _ => {}
         }
@@ -537,12 +538,12 @@ pub async fn run_rollout(
         {
             // Aborted (or resumed under a new id) while this step ran.
             Ok(crate::council::CouncilResponse::Refused { reason }) => {
-                eprintln!("bun: OS rollout {rollout_id}: dropping this step: {reason}");
+                crate::diag!("bun: OS rollout {rollout_id}: dropping this step: {reason}");
                 continue;
             }
             Ok(_) => {}
             Err(error) => {
-                eprintln!("bun: OS rollout {rollout_id}: recording progress: {error}");
+                crate::diag!("bun: OS rollout {rollout_id}: recording progress: {error}");
                 continue;
             }
         }

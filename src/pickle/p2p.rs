@@ -599,7 +599,9 @@ impl ClusterSource {
             && let Err(error) =
                 super::api::record_commit(&self.state, root.clone(), tag.clone()).await
         {
-            eprintln!("warning: pull-through cache could not record {cached_repo}:{tag}: {error}");
+            crate::diag!(
+                "warning: pull-through cache could not record {cached_repo}:{tag}: {error}"
+            );
         }
         self.materialise_for_architecture(
             &cached_repo,

@@ -444,7 +444,7 @@ pub async fn start(
     let expected_council = match &params.identity {
         Some(identity) => crate::council::admission::ExpectedCouncil::load(identity.directory())
             .unwrap_or_else(|error| {
-                eprintln!(
+                crate::diag!(
                     "cluster: could not read the expected council in {} ({error}); this node \
                      takes Raft replication only once a voter it knows vouches for the leader",
                     identity.directory().display()
@@ -456,7 +456,7 @@ pub async fn start(
     // BLOCKING-OK: one small file read once at startup, before any task runs on this worker
     let previous_council = crate::council::admission::load_previous_council(&raft_dir)
         .unwrap_or_else(|error| {
-            eprintln!(
+            crate::diag!(
                 "cluster: could not read the voters this node's recovery replaced ({error}); \
                  gossip epoch claims are confirmed with its current voters only"
             );
@@ -484,12 +484,12 @@ pub async fn start(
     tokio::spawn(async move {
         council_shutdown.cancelled().await;
         if let Err(error) = shutdown_council.shutdown().await {
-            eprintln!("cluster: council shutdown failed: {error}");
+            crate::diag!("cluster: council shutdown failed: {error}");
         }
         // The committed pointer rides on the next append (#2437); a clean
         // stop writes the last one, so recovery replays every committed write.
         if let Err(error) = committed_flusher.flush().await {
-            eprintln!("cluster: could not write the committed pointer: {error}");
+            crate::diag!("cluster: could not write the committed pointer: {error}");
         }
     });
 
@@ -681,7 +681,7 @@ pub async fn start(
         started_at,
     );
     if let crate::council::backup::BackupStatus::Disabled { reason } = &backup_status {
-        eprintln!("cluster: council backup configured but disabled: {reason}");
+        crate::diag!("cluster: council backup configured but disabled: {reason}");
     }
     let (backup_tx, backup_rx) = watch::channel(backup_status);
     if let (Some(store), Some(master_key)) = (backup_store, params.wrapping_ikm) {
@@ -758,7 +758,7 @@ pub async fn start(
         // BLOCKING-OK: startup, before the agent loop or any workload runs
         crate::mayo::rollup_store::RollupStore::new(params.data_dir.join("rollups"));
     if let Err(e) = initial_rollup_store.hydrate_seen_windows().await {
-        eprintln!("bun: WARNING: could not seed rollup idempotency from disk: {e}");
+        crate::diag!("bun: WARNING: could not seed rollup idempotency from disk: {e}");
     }
     let rollup_store = Arc::new(tokio::sync::RwLock::new(initial_rollup_store));
     let (mut aggregator, aggregated_rx) = ReportAggregator::new(
@@ -869,7 +869,7 @@ fn spawn_supervised(
     let guarded = async move {
         task.await;
         if !task_shutdown.is_cancelled() {
-            eprintln!("cluster: {name} task exited unexpectedly (before shutdown)");
+            crate::diag!("cluster: {name} task exited unexpectedly (before shutdown)");
         }
     };
     match supervision.readiness {
@@ -1660,10 +1660,10 @@ async fn reconcile_council_once(
             return;
         }
         match council.raft().trigger().elect().await {
-            Ok(()) => eprintln!(
+            Ok(()) => crate::diag!(
                 "council reconciler: voter {self_id} campaigning to depose disk-pressured leader {leader}"
             ),
-            Err(e) => eprintln!(
+            Err(e) => crate::diag!(
                 "council reconciler: voter {self_id} failed to trigger deposition election: {e}"
             ),
         }
@@ -1719,7 +1719,7 @@ async fn reconcile_council_once(
     // to depose it (above), then gets replaced as an ordinary voter.
     if disk_pressured.contains(&self_id) {
         if pick_deposition_target(&voters, &health, self_id, disk_pressured).is_none() {
-            eprintln!(
+            crate::diag!(
                 "council reconciler: leader {self_id} under disk pressure but no healthy voter to hand off to; holding"
             );
         }
@@ -1822,8 +1822,8 @@ fn log_membership_op(
 ) {
     match result {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("council reconciler: {operation} failed: {e}"),
-        Err(_) => eprintln!("council reconciler: {operation} timed out; will retry"),
+        Ok(Err(e)) => crate::diag!("council reconciler: {operation} failed: {e}"),
+        Err(_) => crate::diag!("council reconciler: {operation} timed out; will retry"),
     }
 }
 

@@ -434,7 +434,9 @@ where
         match send(left).await {
             Ok(()) => return Ok(true),
             Err(BunError::Grill(crate::grill::GrillError::StopUnanswered { instance, reason })) => {
-                eprintln!("bun: {instance}: stop request got no answer ({reason}); asking again");
+                crate::diag!(
+                    "bun: {instance}: stop request got no answer ({reason}); asking again"
+                );
             }
             Err(error) => return Err(error),
         }
@@ -461,12 +463,14 @@ async fn run_pre_stop<G: Grill>(
 ) {
     match tokio::time::timeout(pre_stop.timeout, grill.exec(id, &pre_stop.command)).await {
         Ok(Ok(output)) if output.exit_code == 0 => {}
-        Ok(Ok(output)) => eprintln!(
+        Ok(Ok(output)) => crate::diag!(
             "bun: {id}: pre_stop exited with status {}; stopping anyway",
             output.exit_code
         ),
-        Ok(Err(error)) => eprintln!("bun: {id}: pre_stop could not run: {error}; stopping anyway"),
-        Err(_) => eprintln!(
+        Ok(Err(error)) => {
+            crate::diag!("bun: {id}: pre_stop could not run: {error}; stopping anyway")
+        }
+        Err(_) => crate::diag!(
             "bun: {id}: pre_stop ran past its {}s bound; stopping anyway",
             pre_stop.timeout.as_secs()
         ),
@@ -2072,7 +2076,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.reopen_uncertain_discovery().await;
         self.collect_landed_egress_write().await;
         if let Err(error) = self.fence_lapsed_view().await {
-            eprintln!("bun: withdrawing the lapsed cluster view awaits retry: {error}");
+            crate::diag!("bun: withdrawing the lapsed cluster view awaits retry: {error}");
         }
         self.drive_startup_retirements().await;
         self.drive_deferred_retirements().await;

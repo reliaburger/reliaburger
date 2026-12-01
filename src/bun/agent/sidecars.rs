@@ -203,7 +203,7 @@ pub(super) async fn stop_sidecars<G: Grill>(
             _ => {}
         }
         if let Err(error) = stop_instance_alone(grill, id, &stop, confirmation_timeout).await {
-            eprintln!("bun: {id}: sidecar stop not confirmed, retirement kills it: {error}");
+            crate::diag!("bun: {id}: sidecar stop not confirmed, retirement kills it: {error}");
         }
     }
 }
@@ -449,7 +449,7 @@ impl SidecarRecordWriter {
             sender
         });
         if queue.send(write).is_err() {
-            eprintln!("bun: sidecar record writer has stopped; a Bun restart restarts sidecars");
+            crate::diag!("bun: sidecar record writer has stopped; a Bun restart restarts sidecars");
         }
     }
 }
@@ -483,7 +483,7 @@ async fn write_sidecar_records<G: Grill>(
                 )
                 .await;
                 if let Err(reason) = recorded {
-                    eprintln!(
+                    crate::diag!(
                         "bun: {sidecar}: sidecar not recorded for adoption, so a Bun restart restarts it: {reason}"
                     );
                 }
@@ -499,7 +499,7 @@ async fn write_sidecar_records<G: Grill>(
                 })
                 .await;
                 if let Ok(Err(error)) = updated {
-                    eprintln!("bun: {sidecar}: sidecar restarts not recorded: {error}");
+                    crate::diag!("bun: {sidecar}: sidecar restarts not recorded: {error}");
                 }
             }
             #[cfg(test)]
@@ -1151,7 +1151,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         sidecar: &InstanceId,
         reason: &str,
     ) {
-        eprintln!("bun: {sidecar} is parked, {parent} runs on: {reason}");
+        crate::diag!("bun: {sidecar} is parked, {parent} runs on: {reason}");
         self.sidecars.park(sidecar, reason);
         // Its count, which the refused restart raised, outlives a Bun
         // restart, and its record no longer says it's in backoff (#2336).
@@ -1215,7 +1215,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         tokio::spawn(async move {
             for sidecar in sidecars {
                 if let Err(error) = grill.forget_retired(&sidecar).await {
-                    eprintln!("bun: {sidecar}: runtime metadata kept: {error}");
+                    crate::diag!("bun: {sidecar}: runtime metadata kept: {error}");
                 }
                 let Some(directory) = records.clone() else {
                     continue;
@@ -1226,7 +1226,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 })
                 .await;
                 if let Ok(Err(error)) = removed {
-                    eprintln!("bun: {sidecar}: adoption record kept: {error}");
+                    crate::diag!("bun: {sidecar}: adoption record kept: {error}");
                 }
             }
         });

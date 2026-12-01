@@ -301,14 +301,14 @@ impl PickleState {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     failures += 1;
-                    eprintln!(
+                    crate::diag!(
                         "pickle: repository {} retirement pending: {error}",
                         receipt.repository
                     );
                 }
                 Err(_) => {
                     failures += 1;
-                    eprintln!(
+                    crate::diag!(
                         "pickle: repository {} retirement timed out; ownership retained",
                         receipt.repository
                     );
@@ -340,7 +340,7 @@ impl PickleState {
             tokio::select! { _ = shutdown.cancelled() => return, _ = ticker.tick() => {} }
             tokio::select! {
                 _ = shutdown.cancelled() => return,
-                line = self.reap_registry_leases_tick(&mut log) => if let Some(line) = line { eprintln!("{line}"); }
+                line = self.reap_registry_leases_tick(&mut log) => if let Some(line) = line { crate::diag!("{line}"); }
             }
         }
     }

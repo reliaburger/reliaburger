@@ -233,7 +233,7 @@ impl WebhookDispatcher {
             let body = match self.body_for(dest, transition) {
                 Ok(b) => b,
                 Err(e) => {
-                    eprintln!(
+                    crate::diag!(
                         "mayo: failed to serialise payload for {}: {e}",
                         redact_url(&dest.url)
                     );
@@ -383,7 +383,7 @@ impl WebhookDispatcher {
             match self.send_once(dest, body).await {
                 Ok(()) => return,
                 Err(e) => {
-                    eprintln!(
+                    crate::diag!(
                         "mayo: webhook attempt {} to {} failed: {}",
                         attempt + 1,
                         redact_url(&dest.url),
@@ -395,7 +395,7 @@ impl WebhookDispatcher {
                 }
             }
         }
-        eprintln!(
+        crate::diag!(
             "mayo: webhook delivery to {} failed after 3 attempts",
             redact_url(&dest.url)
         );

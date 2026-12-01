@@ -1112,7 +1112,7 @@ pub async fn results_handler(
                 NodeAnswer::Nothing => {}
                 NodeAnswer::Unreachable(reason) => {
                     if let Some(reason) = reason {
-                        eprintln!("bun: task array {batch_id}: results from {node}: {reason}");
+                        crate::diag!("bun: task array {batch_id}: results from {node}: {reason}");
                     }
                     unreachable.push(node);
                 }
@@ -1129,7 +1129,7 @@ pub async fn results_handler(
             NodeAnswer::Nothing => {}
             NodeAnswer::Unreachable(reason) => {
                 if let Some(reason) = reason {
-                    eprintln!("bun: task array {batch_id}: results from {node}: {reason}");
+                    crate::diag!("bun: task array {batch_id}: results from {node}: {reason}");
                 }
                 unreachable.push(node);
             }

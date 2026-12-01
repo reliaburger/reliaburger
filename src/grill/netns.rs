@@ -643,7 +643,7 @@ pub async fn add_port_mapping_with_commands(
 
         tokio::spawn(async move {
             if let Err(e) = run_tcp_proxy(listener, container_ip, container_port, token).await {
-                eprintln!("tcp proxy error for port {host_port}: {e}");
+                crate::diag!("tcp proxy error for port {host_port}: {e}");
             }
         });
 
@@ -970,7 +970,7 @@ async fn run_tcp_proxy(
                 let (client, _addr) = match accept {
                     Ok(pair) => pair,
                     Err(e) => {
-                        eprintln!("tcp proxy accept error: {e}");
+                        crate::diag!("tcp proxy accept error: {e}");
                         continue;
                     }
                 };

@@ -502,7 +502,7 @@ async fn serve_udp(
                     // read) must never kill the resolver for every container
                     // on the node.
                     Err(e) => {
-                        eprintln!("onion-dns: recv error (ignored): {e}");
+                        crate::diag!("onion-dns: recv error (ignored): {e}");
                         continue;
                     }
                 };
@@ -1198,7 +1198,7 @@ fn build_response(query: &[u8], rcode: u8, vip: Option<VirtualIP>) -> Vec<u8> {
         response.set_edns(edns);
     }
     response.to_vec().unwrap_or_else(|error| {
-        eprintln!("onion-dns: cannot encode response: {error}");
+        crate::diag!("onion-dns: cannot encode response: {error}");
         Vec::new()
     })
 }

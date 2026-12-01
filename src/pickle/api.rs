@@ -1305,7 +1305,7 @@ async fn discard_upload(state: &PickleState, upload_id: &str) {
         Ok(()) => {
             state.sessions.complete(upload_id).await;
         }
-        Err(error) => eprintln!("pickle: upload {upload_id} cleanup will retry: {error}"),
+        Err(error) => crate::diag!("pickle: upload {upload_id} cleanup will retry: {error}"),
     }
 }
 
@@ -2169,7 +2169,7 @@ impl PickleState {
                     .map_err(|error| PickleError::ReplicationFailed(error.to_string()))?
                 {
                     crate::council::CouncilResponse::Refused { reason } => {
-                        eprintln!(
+                        crate::diag!(
                             "pickle: expiry of {}@{} refused: {reason}",
                             expire.repository,
                             expire.digest.as_str()

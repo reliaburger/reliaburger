@@ -374,7 +374,7 @@ pub fn spawn_leader_scheduler(
                     }
                 }
                 if let Some(message) = &warning {
-                    eprintln!("scheduler: {message}");
+                    crate::diag!("scheduler: {message}");
                 }
                 backlog_warning = warning;
             }
@@ -390,7 +390,7 @@ pub fn spawn_leader_scheduler(
             let catalog = match build_endpoint_catalog(&members, &reports, &desired) {
                 Ok(catalog) => Some(catalog),
                 Err(error) => {
-                    eprintln!("scheduler: failed to allocate endpoint catalogue: {error}");
+                    crate::diag!("scheduler: failed to allocate endpoint catalogue: {error}");
                     None
                 }
             };
@@ -406,9 +406,9 @@ pub fn spawn_leader_scheduler(
                     // machine. Only committed catalogue state suppresses retry.
                     Ok(CouncilResponse::Applied { .. }) => {}
                     Ok(response) => {
-                        eprintln!("scheduler: endpoint catalogue was not applied: {response:?}");
+                        crate::diag!("scheduler: endpoint catalogue was not applied: {response:?}");
                     }
-                    Err(e) => eprintln!("scheduler: failed to publish endpoint catalogue: {e}"),
+                    Err(e) => crate::diag!("scheduler: failed to publish endpoint catalogue: {e}"),
                 }
             }
 
@@ -427,10 +427,10 @@ pub fn spawn_leader_scheduler(
                     .await
                 {
                     Ok(CouncilResponse::Refused { reason }) => {
-                        eprintln!("scheduler: rollout of {app_id} not recorded: {reason}");
+                        crate::diag!("scheduler: rollout of {app_id} not recorded: {reason}");
                     }
                     Ok(_) => {}
-                    Err(e) => eprintln!("scheduler: failed to record rollout of {app_id}: {e}"),
+                    Err(e) => crate::diag!("scheduler: failed to record rollout of {app_id}: {e}"),
                 }
             }
 
@@ -590,7 +590,7 @@ pub fn spawn_leader_scheduler(
                 }
 
                 if deferred > 0 {
-                    eprintln!(
+                    crate::diag!(
                         "scheduler: placement pass is full; {deferred} apps wait for the next pass"
                     );
                 }
@@ -631,12 +631,12 @@ pub fn spawn_leader_scheduler(
                             continue;
                         }
                         Ok(Ok(crate::council::types::CouncilResponse::Refused { reason })) => {
-                            eprintln!("scheduler: placement pass refused: {reason}")
+                            crate::diag!("scheduler: placement pass refused: {reason}")
                         }
                         Ok(Err(error)) => {
-                            eprintln!("scheduler: failed to commit placement pass: {error}")
+                            crate::diag!("scheduler: failed to commit placement pass: {error}")
                         }
-                        Err(_) => eprintln!(
+                        Err(_) => crate::diag!(
                             "scheduler: placement acknowledgement timed out; outcome unknown; next tick replans from committed state"
                         ),
                         // Committed: say why each app's new replicas went where
@@ -657,7 +657,7 @@ pub fn spawn_leader_scheduler(
                         let blocked = quota_blocked_events(&desired.quota_blocked, &quota_blocked);
                         record_placement_events(blocked, events.as_ref()).await
                     }
-                    Err(e) => eprintln!("scheduler: failed to record quota-blocked apps: {e}"),
+                    Err(e) => crate::diag!("scheduler: failed to record quota-blocked apps: {e}"),
                 }
             }
             // A short app is logged and raised as an event when its shortfall
@@ -668,7 +668,7 @@ pub fn spawn_leader_scheduler(
                     Ok(_) => {
                         record_placement_events(shortfall_events(&changes), events.as_ref()).await
                     }
-                    Err(e) => eprintln!("scheduler: failed to record unschedulable apps: {e}"),
+                    Err(e) => crate::diag!("scheduler: failed to record unschedulable apps: {e}"),
                 }
             }
         }
@@ -969,7 +969,7 @@ fn shortfall_events(changes: &[ShortfallChange]) -> Vec<PlacementEvent> {
 
     let mut events = Vec::new();
     for change in changes {
-        eprintln!("scheduler: {change}");
+        crate::diag!("scheduler: {change}");
         let (app_id, severity, details) = match change {
             ShortfallChange::Started(app_id, short) => {
                 let reason = serde_json::to_value(short.reason)
@@ -1317,7 +1317,7 @@ pub fn plan_pass(
         {
             // Log only news, not the same rejection every tick.
             if desired.quota_blocked.get(app_id) != Some(&e) {
-                eprintln!("scheduler: quota rejects {app_id}: {e}");
+                crate::diag!("scheduler: quota rejects {app_id}: {e}");
             }
             quota_blocked.insert(app_id.clone(), e);
             continue;
@@ -1383,7 +1383,7 @@ pub fn plan_pass(
                         kept = placements;
                     }
                     HomeOutcome::Wait { node, reason } => {
-                        eprintln!(
+                        crate::diag!(
                             "scheduler: {app_id} waits for {node}, which holds its volumes: {reason}"
                         );
                         continue;
@@ -2193,7 +2193,7 @@ pub fn spawn_autoscaler(
                     Err(e) => {
                         // Config validation catches this on apply, so a bad
                         // block shouldn't reach here — log and skip if it does.
-                        eprintln!("autoscaler: invalid [autoscale] for {app_id}: {e}");
+                        crate::diag!("autoscaler: invalid [autoscale] for {app_id}: {e}");
                         continue;
                     }
                 };
@@ -2285,14 +2285,14 @@ fn record_autoscale_write(
     match written {
         Ok(CouncilResponse::Applied { .. }) => tracker.apply_decision(decision, now),
         Ok(CouncilResponse::Refused { reason }) => {
-            eprintln!("autoscaler: council refused the override for {app_id}: {reason}")
+            crate::diag!("autoscaler: council refused the override for {app_id}: {reason}")
         }
         Ok(other) => {
-            eprintln!(
+            crate::diag!(
                 "autoscaler: unexpected council answer to the override for {app_id}: {other:?}"
             )
         }
-        Err(e) => eprintln!("autoscaler: failed to commit override for {app_id}: {e}"),
+        Err(e) => crate::diag!("autoscaler: failed to commit override for {app_id}: {e}"),
     }
 }
 
@@ -2835,11 +2835,11 @@ async fn poll_consumer(
     let update = match synchronised {
         Ok(Ok(update)) => update,
         Ok(Err(error)) => {
-            eprintln!("orchestrator: {error}");
+            crate::diag!("orchestrator: {error}");
             return None;
         }
         Err(_) => {
-            eprintln!("orchestrator: cluster discovery publication timed out");
+            crate::diag!("orchestrator: cluster discovery publication timed out");
             return None;
         }
     };
@@ -2957,7 +2957,9 @@ fn spawn_placement_reconciler_with_io_timeout(
             };
             match loaded {
                 Ok(owned) => break owned,
-                Err(error) => eprintln!("orchestrator: cannot load placement ownership: {error}"),
+                Err(error) => {
+                    crate::diag!("orchestrator: cannot load placement ownership: {error}")
+                }
             }
             tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -3008,7 +3010,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                 };
                 retain_live_assignments(&mut applied, &statuses);
                 if let Err(error) = persist_placements(checkpoint_path.as_deref(), &applied).await {
-                    eprintln!("orchestrator: cannot persist recovered ownership: {error}");
+                    crate::diag!("orchestrator: cannot persist recovered ownership: {error}");
                     continue;
                 }
                 checkpoint_verified = true;
@@ -3083,10 +3085,11 @@ fn spawn_placement_reconciler_with_io_timeout(
                     && awaits_allocation(&assignments.endpoint_catalog, assignment)
                 {
                     if awaiting.insert(key.clone()) {
-                        eprintln!(
+                        crate::diag!(
                             "orchestrator: {}/{} is placed here but its service allocation \
                              hasn't committed yet; deploying once it has",
-                            key.0, key.1
+                            key.0,
+                            key.1
                         );
                     }
                     continue;
@@ -3108,12 +3111,15 @@ fn spawn_placement_reconciler_with_io_timeout(
                         Ok(()) => {
                             applied = next;
                             backoff.clear(&key);
-                            eprintln!(
+                            crate::diag!(
                                 "orchestrator: adopted instances of {}/{} already run their placement; not redeploying",
-                                key.0, key.1
+                                key.0,
+                                key.1
                             );
                         }
-                        Err(error) => eprintln!("orchestrator: cannot record convergence: {error}"),
+                        Err(error) => {
+                            crate::diag!("orchestrator: cannot record convergence: {error}")
+                        }
                     }
                     continue;
                 }
@@ -3131,7 +3137,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                 let mut next = applied.clone();
                 next.insert(key.clone(), AssignmentState::Pending);
                 if let Err(error) = persist_placements(checkpoint_path.as_deref(), &next).await {
-                    eprintln!("orchestrator: cannot record placement ownership: {error}");
+                    crate::diag!("orchestrator: cannot record placement ownership: {error}");
                     continue;
                 }
                 applied = next;
@@ -3199,7 +3205,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                         match persist_placements(checkpoint_path.as_deref(), &next).await {
                             Ok(()) => applied = next,
                             Err(error) => {
-                                eprintln!("orchestrator: cannot record the rollback: {error}")
+                                crate::diag!("orchestrator: cannot record the rollback: {error}")
                             }
                         }
                     }
@@ -3229,7 +3235,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                         }
                         _ => backoff.record_failure(&key, &fingerprint, now),
                     };
-                    eprintln!(
+                    crate::diag!(
                         "orchestrator: deploy of {}/{} failed (attempt {}), retrying in {}s: {error}",
                         key.0,
                         key.1,
@@ -3243,7 +3249,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                 next.insert(key, AssignmentState::Applied { fingerprint });
                 match persist_placements(checkpoint_path.as_deref(), &next).await {
                     Ok(()) => applied = next,
-                    Err(error) => eprintln!("orchestrator: cannot record convergence: {error}"),
+                    Err(error) => crate::diag!("orchestrator: cannot record convergence: {error}"),
                 }
                 // The leader releases the next node once it hears this.
                 publish_converged(&cmd_tx, &applied);
@@ -3324,19 +3330,21 @@ async fn report_rollout_failure(
         result = tokio::time::timeout(io_timeout, request.send()) => result,
     };
     match sent {
-        Ok(Ok(response)) if response.status().is_success() => eprintln!(
+        Ok(Ok(response)) if response.status().is_success() => crate::diag!(
             "orchestrator: rollout of {}/{} failed here; the leader holds the app on its previous spec",
-            report.namespace, report.app_name
+            report.namespace,
+            report.app_name
         ),
-        Ok(Ok(response)) => eprintln!(
+        Ok(Ok(response)) => crate::diag!(
             "orchestrator: the leader refused the rollout failure of {}/{}: {}",
             report.namespace,
             report.app_name,
             response.status()
         ),
-        _ => eprintln!(
+        _ => crate::diag!(
             "orchestrator: could not report the rollout failure of {}/{} to the leader",
-            report.namespace, report.app_name
+            report.namespace,
+            report.app_name
         ),
     }
 }
@@ -3406,7 +3414,7 @@ impl Retirer<'_> {
             let app = &retirement.placement.app_id;
             let key = (app.name.clone(), app.namespace.clone());
             if retirement.placement.node_id.0 != self.node_name || seen.contains(&key) {
-                eprintln!("orchestrator: refusing conflicting retirement instruction");
+                crate::diag!("orchestrator: refusing conflicting retirement instruction");
                 continue;
             }
             if Some(&key) != busy {
@@ -3467,7 +3475,7 @@ impl Retirer<'_> {
                     let mut next = applied.clone();
                     next.remove(&key);
                     if let Err(error) = persist_placements(self.checkpoint_path, &next).await {
-                        eprintln!("orchestrator: cannot record retirement: {error}");
+                        crate::diag!("orchestrator: cannot record retirement: {error}");
                         continue;
                     }
                     *applied = next;
@@ -3476,23 +3484,26 @@ impl Retirer<'_> {
                     }
                 }
                 Ok(Ok(Err(e))) => {
-                    eprintln!(
+                    crate::diag!(
                         "orchestrator: retirement of {}/{} failed, will retry: {e}",
-                        key.0, key.1
+                        key.0,
+                        key.1
                     );
                     forget_convergence(applied, key, self.checkpoint_path).await;
                 }
                 Ok(Err(error)) => {
-                    eprintln!(
+                    crate::diag!(
                         "orchestrator: retirement of {}/{}: {error}; will retry",
-                        key.0, key.1
+                        key.0,
+                        key.1
                     );
                     forget_convergence(applied, key, self.checkpoint_path).await;
                 }
                 Err(_) => {
-                    eprintln!(
+                    crate::diag!(
                         "orchestrator: retirement of {}/{} exceeded {retire_timeout:?}; ownership retained",
-                        key.0, key.1
+                        key.0,
+                        key.1
                     );
                     forget_convergence(applied, key, self.checkpoint_path).await;
                 }
@@ -3517,7 +3528,7 @@ impl Retirer<'_> {
         };
         if !matches!(acknowledged, Ok(Ok(ref response)) if response.status() == reqwest::StatusCode::NO_CONTENT)
         {
-            eprintln!(
+            crate::diag!(
                 "orchestrator: lease retirement acknowledgement failed; leader retains ownership"
             );
         }
@@ -3549,7 +3560,7 @@ async fn forget_convergence(
     // The in-memory state already drives this process; a failed write only
     // means a restart re-derives convergence from the runtime inventory.
     if let Err(error) = persist_placements(checkpoint_path, applied).await {
-        eprintln!("orchestrator: cannot record unfinished retirement: {error}");
+        crate::diag!("orchestrator: cannot record unfinished retirement: {error}");
     }
 }
 
@@ -5850,7 +5861,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -5898,7 +5909,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -5942,7 +5953,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("guarded"), guarded)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::from([(NodeId::new("guarded"), capability)]),
             readiness: HashMap::new(),
@@ -5996,7 +6007,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("unsafe"), unsafe_report)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::from([(NodeId::new("unsafe"), capability)]),
             readiness: HashMap::new(),
@@ -6024,7 +6035,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -6207,7 +6218,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -6267,7 +6278,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -6503,7 +6514,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -7557,7 +7568,7 @@ image = "busybox:latest"
         reports
             .readiness
             .insert(NodeId::new("busy"), readiness("busy", true));
-        reports.stale_nodes.push(NodeId::new("home"));
+        reports.stale_nodes.insert(NodeId::new("home"));
         let alive = HashSet::from([NodeId::new("busy"), NodeId::new("home")]);
         reports.receive_deadlines = reports
             .reports
@@ -8431,7 +8442,7 @@ image = "busybox:latest"
                 },
             );
         }
-        reports.stale_nodes.push(NodeId::new("stale"));
+        reports.stale_nodes.insert(NodeId::new("stale"));
 
         let unheard = unheard_nodes(&alive, &reports, Duration::from_secs(300));
 
@@ -9465,7 +9476,7 @@ image = "busybox:latest"
                 tokio::time::Instant::now() + Duration::from_secs(30),
             )]),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -9503,7 +9514,7 @@ image = "busybox:latest"
                 tokio::time::Instant::now() + Duration::from_secs(30),
             )]),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -9675,7 +9686,7 @@ mod audit_stale_endpoints {
             resources: None,
         }];
         let mut reports = AggregatedState::default();
-        reports.stale_nodes.push(id.clone());
+        reports.stale_nodes.insert(id.clone());
         reports.reports.insert(
             id.clone(),
             StateReport {
@@ -9727,7 +9738,7 @@ mod audit_stale_endpoints {
 
         // Its payload is evicted but the node stays stale: withdrawn, not carried.
         let mut evicted = AggregatedState::default();
-        evicted.stale_nodes.push(NodeId::new("n1"));
+        evicted.stale_nodes.insert(NodeId::new("n1"));
         let catalog = build_endpoint_catalog(&members, &evicted, &desired).unwrap();
         assert!(
             backends(&catalog).is_empty(),
@@ -9780,9 +9791,9 @@ mod audit_stale_endpoints {
             },
         );
         assert!(!has_stale_member(&members, &reports));
-        reports.stale_nodes.push(NodeId::new("retired"));
+        reports.stale_nodes.insert(NodeId::new("retired"));
         assert!(!has_stale_member(&members, &reports));
-        reports.stale_nodes.push(NodeId::new("planned"));
+        reports.stale_nodes.insert(NodeId::new("planned"));
         assert!(has_stale_member(&members, &reports));
     }
 }
@@ -10577,7 +10588,7 @@ mod scheduler_policy {
     /// report fresh.
     fn stale_for(stale: &str, ago: Duration) -> AggregatedState {
         let mut reports = AggregatedState::default();
-        reports.stale_nodes.push(NodeId::new(stale));
+        reports.stale_nodes.insert(NodeId::new(stale));
         reports
             .stale_since
             .insert(NodeId::new(stale), Instant::now().checked_sub(ago).unwrap());
@@ -10694,14 +10705,14 @@ mod scheduler_policy {
     #[test]
     fn only_alive_nodes_stale_past_the_grace_have_lapsed() {
         let mut reports = stale_for("lapsed", GRACE + Duration::from_secs(5));
-        reports.stale_nodes.push(NodeId::new("recent"));
+        reports.stale_nodes.insert(NodeId::new("recent"));
         reports.stale_since.insert(
             NodeId::new("recent"),
             Instant::now().checked_sub(Duration::from_secs(5)).unwrap(),
         );
         // Stale with no time recorded: hold rather than guess.
-        reports.stale_nodes.push(NodeId::new("unknown"));
-        reports.stale_nodes.push(NodeId::new("departed"));
+        reports.stale_nodes.insert(NodeId::new("unknown"));
+        reports.stale_nodes.insert(NodeId::new("departed"));
         reports.stale_since.insert(
             NodeId::new("departed"),
             Instant::now().checked_sub(GRACE * 2).unwrap(),
@@ -10735,7 +10746,12 @@ mod scheduler_policy {
             .or_default()
             .release(&previous);
         let released = |desired: &DesiredState| -> Vec<String> {
-            let shares = app_shares(desired, &AggregatedState::default(), &app);
+            let shares = app_shares(
+                desired,
+                &AggregatedState::default(),
+                &app,
+                tokio::time::Instant::now(),
+            );
             plan_release(&current, desired.rollouts.get(&app), &shares)
                 .into_iter()
                 .filter(|(_, release)| matches!(release, Release::Desired))

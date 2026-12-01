@@ -209,7 +209,7 @@ turns short:
 | Turn meter | Times every turn by branch, exports `bun_agent_loop_turn_seconds{branch}` through Mayo, logs any turn over 250 ms with the command or deploy op it ran. Tests read the worst turn, including one still running | [`src/bun/loop_meter.rs`](../src/bun/loop_meter.rs) |
 | Starvation harness | One scenario per inline await from the review: a `MockGrill` whose calls can each be slowed (`set_call_delay`), a council whose writes hang, a log client that never reads, and test-only stalls for awaits no mock stands behind (the disk, `nft`). Each scenario queues a status command during the slow work and fails unless it's answered, and the worst turn ends, within 1 s | [`src/bun/agent/tests/loop_harness.rs`](../src/bun/agent/tests/loop_harness.rs) |
 | Inline-await rule | Parses the agent's source with `syn`, walks every method a turn can reach from `run_loop`, and fails on an await with neither the turn's deadline (`tokio::time::timeout_at(deadline, ..)`) nor a `// LOOP-INLINE: <why>` comment. A fixed `tokio::time::timeout` needs the tag too: 1 s is already the whole budget (#418). `select!` arm bodies and `join!` futures count as turn code (#1860). An fsync never gets one: since #1853 every durable write a turn starts runs in a task the turn waits for only until its deadline | [`src/bun/agent/tests/loop_rule.rs`](../src/bun/agent/tests/loop_rule.rs) |
-| No blocking file call in async code | Parses all of `src/` with `syn` and fails on a file call made directly in an `async fn`, `async` block or `async` closure that isn't awaited (`std::fs`, `File::open`, `OpenOptions::open`, `sync_all`, `set_len`, raw `nix` calls, `std::thread::sleep`, and any synchronous crate function that makes one, however many calls deep: the rule computes that set as a fixed point over the crate, #1860). It reads `select!`, `join!` and other macro arguments too. Such a call ties up a runtime worker, and whatever task is queued there, the agent loop included (#1857). Move the call into `spawn_blocking` or use `tokio::fs`, or tag it `// BLOCKING-OK: <why>`. Older sites are in `src/blocking_rule_baseline.json`, which may only shrink | [`src/blocking_rule.rs`](../src/blocking_rule.rs) |
+| No blocking file call in async code | Parses all of `src/` with `syn` and fails on a file call made directly in an `async fn`, `async` block or `async` closure that isn't awaited (`std::fs`, `File::open`, `OpenOptions::open`, `sync_all`, `set_len`, raw `nix` calls, `std::thread::sleep`, and any synchronous crate function that makes one, however many calls deep: the rule computes that set as a fixed point over the crate, #1860). It reads `select!`, `join!` and other macro arguments too. In Bun's code (everything but `relish`'s) it also flags `eprintln!`, `eprint!`, `println!` and `print!`, which write on the calling thread; Bun prints through `crate::diag!` and `crate::diag_stdout!` instead (#2592). Such a call ties up a runtime worker, and whatever task is queued there, the agent loop included (#1857). Move the call into `spawn_blocking` or use `tokio::fs`, or tag it `// BLOCKING-OK: <why>`. Older sites are in `src/blocking_rule_baseline.json`, which may only shrink | [`src/blocking_rule.rs`](../src/blocking_rule.rs) |
 | Soak gate | The V02 checker reads each node's turn histogram at every settle and heavy check and fails the tier on any turn over 1 s | [`scripts/release/sustained_check.py`](../scripts/release/sustained_check.py) (`turn_findings`) |
 
 The first three run in `make test`; the gate's own tests run with the other
@@ -1518,7 +1518,13 @@ own process, so `ps` can tell them apart), Raft commit latency from a no-op
 write each second, how long one apply takes to put a replica on every node,
 the latency of twenty small applies, and, when a tenth of the fleet loses all
 its traffic at once, how long the council takes to notice and to run the lost
-replicas elsewhere. The script won't start a size while the host's load
+replicas elsewhere. The applies go out from a client in a third process
+(`hollow_api_client`), because a fleet process that saturates its own tokio
+runtime made its own client's timings seconds slower than the council's
+answers (#1412). The report's `fleet_runtime_lag` says how late a 50 ms sleep
+woke up in the fleet process, per phase, so a starved fleet shows up as one.
+`--ports LOW-HIGH` moves the hollow nodes' port range away from another
+process on a shared host. The script won't start a size while the host's load
 average is over 40, and the harness stops a run that crosses it. Nothing hollow
 is in the library or the release binary: it lives under `tests/`. Records are
 in [`qualification/`](qualification/) ([first run](qualification/2026-10-28-hollow-nodes.md)).

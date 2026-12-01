@@ -1274,8 +1274,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             match manager.mark_revert_pending(&marker, &reason) {
                 Ok(()) => {
                     let _ = response.send(Ok(false));
-                    eprintln!("bun: {reason}; restarting into the previous binary");
-                    std::process::exit(1);
+                    crate::diag!("bun: {reason}; restarting into the previous binary");
+                    crate::diag::exit(1);
                 }
                 Err(error) => {
                     let _ = response.send(Err(BunError::Upgrade(error)));
@@ -1295,7 +1295,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // is a failed swap.
         if self.cluster.is_some() {
             if let Err(reason) = self.verify_upgrade_inventory(&marker).await {
-                eprintln!("bun: note: {reason} — not reverting (cluster reschedules placements)");
+                crate::diag!(
+                    "bun: note: {reason} — not reverting (cluster reschedules placements)"
+                );
             }
             self.commit_verified_upgrade(manager, marker, response)
                 .await;
@@ -1310,8 +1312,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             Err(reason) => {
                 let _ = manager.mark_revert_pending(&marker, &reason);
                 let _ = response.send(Ok(false));
-                eprintln!("bun: exiting so the supervisor can restart into the revert");
-                std::process::exit(1);
+                crate::diag!("bun: exiting so the supervisor can restart into the revert");
+                crate::diag::exit(1);
             }
         }
     }

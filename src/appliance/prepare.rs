@@ -758,7 +758,7 @@ fn run_command(program: &str, args: &[&str]) -> bool {
 
 /// Console lines carry the prefix the boot test and the lab grep for.
 fn say(message: &str) {
-    println!("reliaburger: {message}");
+    crate::diag_stdout!("reliaburger: {message}");
 }
 
 #[cfg(test)]

@@ -100,7 +100,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             match crate::sesame::identity::create_workload_csr(&spiffe_uri) {
                 Ok(pair) => pair,
                 Err(error) => {
-                    eprintln!("bun: identity for {instance_id}: CSR generation failed: {error}");
+                    crate::diag!("bun: identity for {instance_id}: CSR generation failed: {error}");
                     answer(reply);
                     return;
                 }
@@ -152,7 +152,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let (task, output) = match outcome {
             Ok((task, output)) => (task, Some(output)),
             Err(error) => {
-                eprintln!("bun: workload identity signing task failed: {error}");
+                crate::diag!("bun: workload identity signing task failed: {error}");
                 (error.id(), None)
             }
         };
@@ -197,7 +197,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let signed_workload = match signed.result {
             Ok(signed_workload) => signed_workload,
             Err(error) => {
-                eprintln!("bun: identity for {instance_id}: CSR signing failed: {error}");
+                crate::diag!("bun: identity for {instance_id}: CSR signing failed: {error}");
                 return None;
             }
         };
@@ -250,7 +250,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         result: Result<(), String>,
     ) {
         if let Err(error) = result {
-            eprintln!("bun: identity for {instance_id}: failed to store: {error}");
+            crate::diag!("bun: identity for {instance_id}: failed to store: {error}");
             return;
         }
         if let Some(instance) = self.supervisor.get_instance_mut(instance_id) {

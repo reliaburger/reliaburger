@@ -116,7 +116,7 @@ fn cut_open_connections(
             // own; their sockets live in the host's, among every other
             // caller's, so they are left alone.
             Ok(_) | Err(crate::smoker::network::NetnsCommandError::NoNamespace { .. }) => {}
-            Err(error) => eprintln!("smoker: cutting open connections: {error}"),
+            Err(error) => crate::diag!("smoker: cutting open connections: {error}"),
         }
     }
 }
@@ -662,7 +662,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     tokio::spawn(async move {
                         for id in ids {
                             if let Err(error) = grill.kill(&id).await {
-                                eprintln!("smoker: node-kill container {} failed: {error}", id.0);
+                                crate::diag!("smoker: node-kill container {} failed: {error}", id.0);
                             }
                         }
                     });
@@ -877,7 +877,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     if let Err(e) = crate::smoker::process::resume_process(*pid) {
                         // A process that exited while paused is fine; anything
                         // else is worth a line so a stuck workload is visible.
-                        eprintln!("smoker: resume (auto) pid {pid} failed: {e}");
+                        crate::diag!("smoker: resume (auto) pid {pid} failed: {e}");
                     }
                 }
             }
@@ -885,7 +885,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 for (_id, cgroup, value) in self.rejoin_cgroups(rule, saved) {
                     // BLOCKING-OK: cgroupfs, an in-memory kernel interface: no disk behind it
                     if let Err(e) = crate::smoker::resource::restore_cpu_max(&cgroup, &value) {
-                        eprintln!(
+                        crate::diag!(
                             "smoker: restore cpu.max on {} failed: {e}",
                             cgroup.display()
                         );
@@ -896,7 +896,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 for (_id, cgroup, value) in self.rejoin_cgroups(rule, saved) {
                     // BLOCKING-OK: cgroupfs, an in-memory kernel interface: no disk behind it
                     if let Err(e) = crate::smoker::resource::restore_memory_high(&cgroup, &value) {
-                        eprintln!(
+                        crate::diag!(
                             "smoker: restore memory.high on {} failed: {e}",
                             cgroup.display()
                         );
@@ -910,7 +910,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         // BLOCKING-OK: cgroupfs, an in-memory kernel interface: no disk behind it
                         crate::smoker::resource::remove_disk_io_throttle(&cgroup, device)
                     {
-                        eprintln!("smoker: lift io.max on {path} failed: {e}");
+                        crate::diag!("smoker: lift io.max on {path} failed: {e}");
                     }
                 }
             }
@@ -928,7 +928,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             FaultReversal::NodeQuiesce => {
                 if let Some(cluster) = &self.cluster {
                     cluster.partition_blocklists.node_gate.restore();
-                    eprintln!(
+                    crate::diag!(
                         "smoker: reversed node fault {} on {:?}; transports quiesced={}",
                         rule.id,
                         rule.target_node,
@@ -972,11 +972,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 &cgroup,
                 spec.linux.resources.as_ref(),
             ) {
-                eprintln!("smoker: restoring {id}'s recorded limits failed: {error}");
+                crate::diag!("smoker: restoring {id}'s recorded limits failed: {error}");
             }
             // BLOCKING-OK: cgroupfs, an in-memory kernel interface: no disk behind it
             if let Err(error) = crate::smoker::process::resume_cgroup_processes(&cgroup) {
-                eprintln!("smoker: resuming {id}'s processes failed: {error}");
+                crate::diag!("smoker: resuming {id}'s processes failed: {error}");
             }
         }
         // A runtime that keeps no cgroup of its own (the process runtime)
@@ -1049,9 +1049,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let mut expired_dns = false;
         for rule in &expired {
             if !rule.target_service.is_empty() {
-                eprintln!(
+                crate::diag!(
                     "smoker: fault {} expired ({}), cleaning up",
-                    rule.id, rule.fault_type
+                    rule.id,
+                    rule.fault_type
                 );
             }
             // Undo persistent non-eBPF effects too: SIGCONT a paused
@@ -1194,7 +1195,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     }
                     Ok(Ok(None)) => None,
                     Ok(Err(error)) => {
-                        eprintln!("smoker: caller {id} has no provable cgroup: {error}");
+                        crate::diag!("smoker: caller {id} has no provable cgroup: {error}");
                         None
                     }
                     Err(_) => {
@@ -1279,7 +1280,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     }
                     Ok(Ok(None)) => None,
                     Ok(Err(error)) => {
-                        eprintln!("smoker: attempt {id} has no provable cgroup: {error}");
+                        crate::diag!("smoker: attempt {id} has no provable cgroup: {error}");
                         None
                     }
                     Err(_) => {
@@ -1327,14 +1328,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return;
         }
         if let Err(error) = self.reconcile_connect_faults().await {
-            eprintln!("smoker: network fault reconcile: {error}");
+            crate::diag!("smoker: network fault reconcile: {error}");
         }
         // Nobody is waiting on this reconcile's answer, so its late cuts (and
         // any a failed injection left) finish from a task.
         self.spawn_late_cuts();
         #[cfg(target_os = "linux")]
         for (instance, error) in self.reconcile_delays().await {
-            eprintln!("smoker: delay on {instance}: {error}");
+            crate::diag!("smoker: delay on {instance}: {error}");
         }
     }
 
@@ -1390,7 +1391,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let failures = self.reconcile_delays().await;
         for (instance, failure) in &failures {
             if matches!(failure, DelayFailure::Pending(_)) {
-                eprintln!("smoker: delay on {instance}: {failure}");
+                crate::diag!("smoker: delay on {instance}: {failure}");
             }
         }
         delay_injection_outcome(&callers, &failures)
@@ -1458,11 +1459,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let mut swept = true;
         for (instance, outcome) in instances.iter().zip(outcomes) {
             match outcome {
-                Ok(Ok(true)) => eprintln!("smoker: removed a stale delay from {instance}"),
+                Ok(Ok(true)) => crate::diag!("smoker: removed a stale delay from {instance}"),
                 Ok(
                     Ok(false) | Err(crate::smoker::network::NetnsCommandError::NoNamespace { .. }),
                 ) => {}
-                Ok(Err(error)) => eprintln!("smoker: stale delay sweep: {error}"),
+                Ok(Err(error)) => crate::diag!("smoker: stale delay sweep: {error}"),
                 Err(_) => swept = false,
             }
         }

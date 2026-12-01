@@ -1218,7 +1218,7 @@ impl DeployOps {
             })
             .await;
         if let Err(error) = outcome {
-            eprintln!(
+            crate::diag!(
                 "bun: stopping {} before every node confirmed it is withdrawn: {error}",
                 old_id.0
             );

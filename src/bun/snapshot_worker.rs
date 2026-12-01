@@ -594,7 +594,7 @@ async fn upload_archive(
             });
         }
         ExistingArchive::Damaged(why) => {
-            eprintln!("bun: snapshot sweep: replacing {key}: {why}");
+            crate::diag!("bun: snapshot sweep: replacing {key}: {why}");
         }
         ExistingArchive::Absent => {}
     }
@@ -748,7 +748,7 @@ pub async fn run_snapshot_loop(
         ) {
             Ok(uploader) => Some(uploader),
             Err(e) => {
-                eprintln!("bun: snapshot upload disabled: {e}");
+                crate::diag!("bun: snapshot upload disabled: {e}");
                 None
             }
         },
@@ -772,31 +772,33 @@ pub async fn run_snapshot_loop(
         )
         .await;
         for error in &report.errors {
-            eprintln!("bun: snapshot sweep: {error}");
+            crate::diag!("bun: snapshot sweep: {error}");
         }
         if report.interrupted_removed > 0 {
-            eprintln!(
+            crate::diag!(
                 "bun: snapshot sweep: deleted {} half-made snapshot(s) of interrupted creates",
                 report.interrupted_removed
             );
         }
         for path in &report.unexplained {
-            eprintln!(
+            crate::diag!(
                 "bun: snapshot sweep: {path} is a snapshot subvolume with no metadata and no \
                  intent; it is never listed, uploaded or pruned. Inspect it and delete it with \
                  `btrfs subvolume delete` if nothing needs it"
             );
         }
         if report.held > 0 {
-            eprintln!(
+            crate::diag!(
                 "bun: snapshot sweep: keeping {} snapshot(s) past retention until they upload",
                 report.held
             );
         }
         if report.created + report.pruned + report.uploaded > 0 {
-            println!(
+            crate::diag_stdout!(
                 "bun: snapshot sweep: {} created, {} pruned, {} uploaded",
-                report.created, report.pruned, report.uploaded
+                report.created,
+                report.pruned,
+                report.uploaded
             );
         }
     }

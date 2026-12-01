@@ -70,7 +70,7 @@ pub(crate) fn persisted_node_index(
                 .find(|network| overlaps(*index, **network));
             if let Some((address, prefix)) = overlapping {
                 let (subnet, length) = subnet_network(*index);
-                eprintln!(
+                crate::diag!(
                     "bun: container subnet {subnet}/{length} overlaps the host's network \
                      {address}/{prefix}; trying the next one"
                 );

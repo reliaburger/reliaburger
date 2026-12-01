@@ -162,7 +162,7 @@ impl EgressResolver {
         match tokio::time::timeout(EGRESS_DNS_PATIENCE, lookup).await {
             Ok(Ok(Ok(destinations))) => destinations,
             _ => {
-                eprintln!(
+                crate::diag!(
                     "sesame: egress resolution unavailable; retaining deny-all until re-resolution"
                 );
                 Vec::new()

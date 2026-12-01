@@ -43,7 +43,7 @@ pub fn compute_diff(
     // means its apps count as running, so a node that actually died reports no
     // `MissingApp` and its workloads are never rescheduled. Its own reports must
     // not be treated as current truth.
-    let stale: HashSet<&NodeId> = actual.stale_nodes.iter().collect();
+    let stale = &actual.stale_nodes;
     let mut actual_placements: HashSet<(AppId, NodeId)> = HashSet::new();
     for (node_id, report) in &actual.reports {
         if stale.contains(node_id) {
@@ -176,7 +176,7 @@ mod tests {
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports,
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -214,7 +214,7 @@ mod tests {
         let desired = desired_with_placements(vec![(app("web", "prod"), node("n1"))]);
         // n1 reports web/prod running, but n1 is stale.
         let mut actual = actual_with_apps(vec![(node("n1"), vec![("web".into(), "prod".into())])]);
-        actual.stale_nodes = vec![node("n1")];
+        actual.stale_nodes = [node("n1")].into();
         let reported: HashSet<NodeId> = [node("n1")].into();
         let corrections = compute_diff(&desired, &actual, &[node("n1")], &reported);
 

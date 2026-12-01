@@ -155,10 +155,10 @@ pub async fn run_token_sweep_loop(
         }
         let now = SystemTime::now();
         if let Err(error) = sweep_expired_tokens_once(&council, events.as_ref(), &node, now).await {
-            eprintln!("bun: token expiry sweep failed: {error}");
+            crate::diag!("bun: token expiry sweep failed: {error}");
         }
         if let Err(error) = retire_signing_keys_once(&council, events.as_ref(), &node, now).await {
-            eprintln!("bun: OIDC signing key retirement failed: {error}");
+            crate::diag!("bun: OIDC signing key retirement failed: {error}");
         }
     }
 }

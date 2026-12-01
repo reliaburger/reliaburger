@@ -582,7 +582,7 @@ impl ImageStore {
                 if let Err(cleanup) = std::fs::remove_dir_all(&target)
                     && cleanup.kind() != std::io::ErrorKind::NotFound
                 {
-                    eprintln!(
+                    crate::diag!(
                         "warning: could not remove partial image tree {}: {cleanup}",
                         target.display()
                     );
@@ -671,7 +671,7 @@ impl ImageStore {
         let live = match live {
             Ok(live) => live,
             Err(error) => {
-                eprintln!("warning: image collection skipped: {error}");
+                crate::diag!("warning: image collection skipped: {error}");
                 self.unpacking
                     .status
                     .record(Some(CollectionProblem::Refused), now);
@@ -684,7 +684,7 @@ impl ImageStore {
                 Some(report)
             }
             Err(error) => {
-                eprintln!("warning: image collection failed: {error}");
+                crate::diag!("warning: image collection failed: {error}");
                 self.unpacking
                     .status
                     .record(Some(CollectionProblem::Failed), now);
@@ -883,7 +883,7 @@ impl ImageStore {
                 }
                 Ok(None) => {}
                 Err(reason) => {
-                    eprintln!(
+                    crate::diag!(
                         "warning: pull-through cache failed for {image}: {reason} — \
                          falling back to a direct pull"
                     );
@@ -898,10 +898,11 @@ impl ImageStore {
             Some(mirror) => match self.fetch_external(&image_ref, &mirror).await {
                 Ok(fetched) => fetched,
                 Err(reason) => {
-                    eprintln!(
+                    crate::diag!(
                         "warning: mirror {} failed for {image}: {reason} — \
                          falling back to {}",
-                        mirror.registry, image_ref.registry
+                        mirror.registry,
+                        image_ref.registry
                     );
                     self.fetch_external(&image_ref, &image_ref).await?
                 }
@@ -1063,7 +1064,7 @@ impl ImageStore {
         match super::oci_pull::verify(&bytes, digest, size) {
             Ok(()) => Some(bytes),
             Err(error) => {
-                eprintln!(
+                crate::diag!(
                     "warning: ignoring local image metadata {}: {error}",
                     path.display()
                 );
@@ -1205,11 +1206,11 @@ impl ImageStore {
                     Err(error) => Err(error.into()),
                 };
                 if let Err(error) = stored {
-                    eprintln!("warning: could not keep pin metadata {digest}: {error}");
+                    crate::diag!("warning: could not keep pin metadata {digest}: {error}");
                 }
             }
             if let Err(error) = self.store_metadata(&blobs.config_digest, bytes).await {
-                eprintln!("warning: could not keep pin metadata for {image_ref:?}: {error}");
+                crate::diag!("warning: could not keep pin metadata for {image_ref:?}: {error}");
             }
         }
         Ok(PulledImage { rootfs, config })
@@ -1416,7 +1417,7 @@ pub fn unpack_layers_with_owner(
                     continue;
                 }
                 LayerEntry::Unsafe => {
-                    eprintln!(
+                    crate::diag!(
                         "image: skipping whiteout with unsafe path {}",
                         path.display()
                     );
