@@ -11,7 +11,15 @@
 # /dev/root keep their 3 GiB /swapfile and never stalled. Telling a snapshot
 # from a plain linear map needs root and dmsetup; no runner we've seen has
 # any other device-mapper root, so any /dev/mapper/ or /dev/dm- source is
-# refused. Without swap, the OOM killer acts instead, and leaves a log.
+# refused for a swap file.
+#
+# On device-mapper it swaps to zram instead: compressed pages kept in memory,
+# which never touch the disk (#2622). With no swap at all, the lib tests' one
+# rustc reached 15 GB on those runners on 1 Dec 2026 and the kernel killed
+# it three times in a day; runners with a swap file paged 1 to 2.5 GB out at
+# that peak and passed. Ubuntu ships zram.ko in linux-modules-extra, so it is
+# installed when the kernel lacks it. With no zram either, the OOM killer
+# acts, and leaves a log.
 #
 # Usage: give-swap TOTAL_KB DIRECTORY
 # PROC_ROOT stands in for /proc in the tests.
@@ -34,6 +42,21 @@ source=$(findmnt --noheadings --output SOURCE --target "$directory")
 case "$source" in
 /dev/mapper/* | /dev/dm-*)
     echo "no swap file: $directory is on $source, a device-mapper device; paging through a snapshot froze a runner (#1943)"
+    if ! sudo modprobe zram 2> /dev/null; then
+        sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" > /dev/null 2>&1 || true
+        if ! sudo modprobe zram 2> /dev/null; then
+            echo "no zram either: this kernel has no zram module"
+            exit 0
+        fi
+    fi
+    # Priority 100 puts it ahead of any swap file the image has.
+    if ! device=$(sudo zramctl --find --size "$((total - have))K" --algorithm zstd); then
+        echo "no zram device: zramctl found none free"
+        exit 0
+    fi
+    sudo mkswap "$device" > /dev/null
+    sudo swapon --priority 100 "$device"
+    echo "swap: added $((total - have)) kB of zram on $device"
     exit 0
     ;;
 esac

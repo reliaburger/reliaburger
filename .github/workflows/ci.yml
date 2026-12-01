@@ -551,9 +551,9 @@ jobs:
         # heavy step below takes back the default with `choom -n 0`.
         run: scripts/ci/protect-runner "$RUNNER_TEMP/runner-pids"
       - name: Give the build swap
-        # Tops up to 8 GiB on /, which is /dev/root on these runners;
-        # give-swap refuses a device-mapper snapshot, where paging froze a
-        # 26.04 host.
+        # Tops up to 8 GiB on /, which is /dev/root on most of these
+        # runners. give-swap puts no swap file on a device-mapper snapshot,
+        # where paging froze a 26.04 host, and uses zram there instead.
         run: |
           scripts/ci/give-swap 8388608 /
           free -h
@@ -735,7 +735,11 @@ jobs:
         # /dev/mapper/cow-root, a dm-snapshot, and no swap: a swap file
         # there froze the host for 34 minutes on 20 Nov (run 44648854969),
         # so give-swap adds none on device-mapper, and the Makefile's
-        # test-linux target keeps the build's peak to one big rustc.
+        # test-linux target keeps the build's peak to one big rustc. That
+        # one rustc grew to 15 GB, and on 1 Dec the kernel killed it three
+        # times on cow-root runners, while runners with swap paged 1 to
+        # 2.5 GB out and passed (#2622). So on device-mapper give-swap adds
+        # zram, swap kept compressed in memory, which never touches the disk.
         run: |
           scripts/ci/give-swap 8388608 /
           free -h

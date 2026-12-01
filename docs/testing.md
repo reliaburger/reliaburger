@@ -604,8 +604,8 @@ build for one).
 Both privileged Linux jobs guard their hosted runner the way the 26.04 job
 learned to (#1943). The runner's own processes run at `oom_score_adj` -1000
 (`scripts/ci/protect-runner`) and every heavy step goes back under
-`choom -n 0`; swap is topped up to 8 GiB, never on device-mapper
-(`scripts/ci/give-swap`); and `scripts/ci/watch-runner` samples disk, memory,
+`choom -n 0`; swap is topped up to 8 GiB, with a swap file, or with zram
+where `/` is on device-mapper (`scripts/ci/give-swap`, #2622); and `scripts/ci/watch-runner` samples disk, memory,
 swap and memory stall every 5 s, stopping the build or the tests at a disk or
 memory floor or a held stall. Every heavy step has its own limit inside the
 job's, so a hang fails one step and the reports still run. The watcher writes
