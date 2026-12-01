@@ -1025,6 +1025,53 @@ async fn the_share_left_after_a_refused_replica_moves_is_not_rolled() {
     assert!(reported_refusals(&mut agent).await.is_empty());
 }
 
+/// #2609 review: a halted rollout that started nothing and retired
+/// nothing leaves exactly the old instances, so the spec this node runs is
+/// still the previous one. It used to record the new spec anyway, and the
+/// retry of that spec then found it "already running" with a capacity
+/// refusal pending, took the empty in-place change and completed while
+/// every instance still ran the old version.
+#[tokio::test]
+async fn a_halt_that_started_nothing_keeps_the_previous_spec_recorded() {
+    let (mut agent, _grill, job) = agent_with_web_beside_another_apps_lease().await;
+    let before = live_web_ids(&agent);
+    let halting = |image: &str| {
+        Config::parse(&format!(
+            "[app.web]\nimage = '{image}'\nreplicas = 1\ncpu = '500m'\nmemory = '64Mi'\n\
+             [app.web.deploy]\nauto_rollback = false\n"
+        ))
+        .unwrap()
+    };
+
+    let events = drain_deploy(&mut agent, halting("web:v2")).await;
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. }) if message.contains("halted")),
+        "{events:?}"
+    );
+    assert_eq!(live_web_ids(&agent), before, "a halt changes nothing here");
+    let key = ("web".to_string(), "default".to_string());
+    assert_eq!(
+        agent
+            .deployed_specs
+            .get(&key)
+            .and_then(|spec| spec.image.clone()),
+        Some("web:v1".to_string()),
+        "the node records the spec it runs"
+    );
+
+    // With room, the retry of the new version really rolls it out.
+    drop(job);
+    expect_complete(&drain_deploy(&mut agent, halting("web:v2")).await);
+    assert_eq!(web_instances(&agent).len(), 1);
+    assert!(
+        web_instances(&agent)
+            .iter()
+            .all(|(_, image)| image == "web:v2"),
+        "{:?}",
+        web_instances(&agent)
+    );
+}
+
 /// #967: a rolling replacement reserves its new instance from the budget
 /// before the old one leaves, so a full budget can refuse it too.
 #[tokio::test]
