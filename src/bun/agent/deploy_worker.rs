@@ -1572,7 +1572,13 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         };
         // Every instance runs the previous spec again, so that's the spec
         // this node runs: what a restart, a report or the next rollout reads.
-        if result == crate::meat::deploy_types::DeployResult::RolledBack
+        // A halt that started nothing and retired nothing leaves exactly the
+        // old instances too (#2609).
+        let only_old_instances = result == crate::meat::deploy_types::DeployResult::RolledBack
+            || (result == crate::meat::deploy_types::DeployResult::Halted
+                && retired == 0
+                && started.healthy.is_empty());
+        if only_old_instances
             && let Some(previous) = previous
             && let Err(error) = self
                 .ops
