@@ -27,8 +27,8 @@ use crate::council::handover::{HANDOVER_HOLD, pressured_voter_holds};
 use crate::council::network::{TcpRaftNetworkFactory, serve_raft_rpc_with_admission};
 use crate::council::node::CouncilNode;
 use crate::council::selection::{
-    CouncilAction, CouncilObservation, CouncilSelectionConfig, HealthTracker, ObservedMember,
-    plan_council_action, select_council_candidates,
+    CandidateCache, CouncilAction, CouncilObservation, CouncilSelectionConfig, HealthTracker,
+    ObservedMember, plan_council_action,
 };
 use crate::council::state_machine::CouncilStateMachine;
 use crate::council::types::{CouncilConfig, CouncilNodeInfo};
@@ -1361,7 +1361,7 @@ pub fn spawn_council_reconciler_with_config(
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_council_reconciler_with_pressure(
     council: Arc<CouncilNode>,
-    membership_rx: watch::Receiver<Vec<MembershipSnapshot>>,
+    mut membership_rx: watch::Receiver<Vec<MembershipSnapshot>>,
     disk_pressured_rx: watch::Receiver<BTreeSet<u64>>,
     port_offset: i32,
     self_id: u64,
@@ -1372,6 +1372,7 @@ pub fn spawn_council_reconciler_with_pressure(
     tokio::spawn(async move {
         let mut tracker = HealthTracker::default();
         let mut deposition_throttle = DepositionThrottle::default();
+        let mut candidates = ReconcilerCandidates::default();
         let mut tick = tokio::time::interval(config.tick_interval);
         loop {
             tokio::select! {
@@ -1380,13 +1381,14 @@ pub fn spawn_council_reconciler_with_pressure(
                     let disk_pressured = disk_pressured_rx.borrow().clone();
                     reconcile_council_once(
                         &council,
-                        &membership_rx,
+                        &mut membership_rx,
                         port_offset,
                         self_id,
                         &self_info,
                         &config,
                         &mut tracker,
                         &mut deposition_throttle,
+                        &mut candidates,
                         &disk_pressured,
                     )
                     .await;
@@ -1529,20 +1531,85 @@ pub fn spawn_gossip_leader_reporter(
     });
 }
 
+/// The reconciler's copy of gossip's membership, and the council
+/// candidates ranked from it, kept between ticks (#1413). The copy and the
+/// filtered list change only when the membership watch, the retired names
+/// or the disk-pressured set do, and each change moves `generation`, which
+/// is what tells the [`CandidateCache`] to rank again.
+#[derive(Default)]
+struct ReconcilerCandidates {
+    /// Gossip's live members, less retired nodes.
+    members: Vec<MembershipSnapshot>,
+    /// `members` less disk-pressured nodes: who may be a candidate.
+    unpressured: Vec<MembershipSnapshot>,
+    /// The retired names and pressured ids `members` was filtered with.
+    filter: Option<(BTreeSet<String>, BTreeSet<u64>)>,
+    generation: u64,
+    cache: CandidateCache,
+}
+
+impl ReconcilerCandidates {
+    /// Bring the copy up to date, if the watch or the filters changed.
+    fn refresh(
+        &mut self,
+        membership_rx: &mut watch::Receiver<Vec<MembershipSnapshot>>,
+        retired: &BTreeSet<String>,
+        disk_pressured: &BTreeSet<u64>,
+    ) {
+        let filter_changed = self
+            .filter
+            .as_ref()
+            .is_none_or(|(r, p)| r != retired || p != disk_pressured);
+        // One borrow: whether it's new and the copy come from the same value.
+        let members = {
+            let latest = membership_rx.borrow_and_update();
+            (latest.has_changed() || filter_changed || self.generation == 0).then(|| latest.clone())
+        };
+        let Some(mut members) = members else {
+            return;
+        };
+        members.retain(|member| !retired.contains(&member.node_id.0));
+        self.unpressured = members
+            .iter()
+            .filter(|member| {
+                !disk_pressured.contains(&identity::raft_id_from_name(&member.node_id.0))
+            })
+            .cloned()
+            .collect();
+        self.members = members;
+        self.filter = Some((retired.clone(), disk_pressured.clone()));
+        self.generation += 1;
+    }
+}
+
 /// One reconciler tick: observe, plan, execute at most one action.
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_council_once(
     council: &CouncilNode,
-    membership_rx: &watch::Receiver<Vec<MembershipSnapshot>>,
+    membership_rx: &mut watch::Receiver<Vec<MembershipSnapshot>>,
     port_offset: i32,
     self_id: u64,
     self_info: &CouncilNodeInfo,
     config: &CouncilReconcilerConfig,
     tracker: &mut HealthTracker,
     deposition_throttle: &mut DepositionThrottle,
+    candidates_memo: &mut ReconcilerCandidates,
     disk_pressured: &BTreeSet<u64>,
 ) {
     let now = Instant::now();
+    let metrics = council.metrics().borrow().clone();
+    let membership = metrics.membership_config.membership().clone();
+    let voters: BTreeSet<u64> = membership.voter_ids().collect();
+    // Everything below is a voter's: only a voter can lead, be deposed or
+    // campaign to depose. A node outside the voter set used to rebuild the
+    // directory and rank the whole membership every tick for nothing, which
+    // is O(N) a tick on each of N nodes (#1413). Its tracker is dropped, so
+    // a node promoted later starts its hysteresis clocks afresh rather than
+    // from a stale reading.
+    if !voters.contains(&self_id) {
+        *tracker = HealthTracker::default();
+        return;
+    }
     // Only the retired names, copied out under the lock (#2436).
     let retired: BTreeSet<String> = council
         .read_desired(|state| {
@@ -1558,13 +1625,10 @@ async fn reconcile_council_once(
     if retired.contains(&self_info.name) {
         return;
     }
-    let mut snapshot = membership_rx.borrow().clone();
-    snapshot.retain(|member| !retired.contains(&member.node_id.0));
-    let directory = council_directory(&snapshot, self_id, self_info, port_offset, now);
+    candidates_memo.refresh(membership_rx, &retired, disk_pressured);
+    let snapshot = &candidates_memo.members;
+    let directory = council_directory(snapshot, self_id, self_info, port_offset, now);
 
-    let metrics = council.metrics().borrow().clone();
-    let membership = metrics.membership_config.membership().clone();
-    let voters: BTreeSet<u64> = membership.voter_ids().collect();
     let learners: BTreeSet<u64> = membership
         .nodes()
         .map(|(id, _)| *id)
@@ -1586,7 +1650,8 @@ async fn reconcile_council_once(
     // A disk-pressured voter is giving its seat up (12b.2 T3), so it frees
     // that seat for a replacement and isn't a candidate for one, nor is any
     // other pressured node. Otherwise a full council has no seat to offer
-    // and the pressured voter is never replaced (#1523).
+    // and the pressured voter is never replaced (#1523). `unpressured`
+    // leaves them out of the candidates.
     let is_pressured =
         |name: &NodeId| disk_pressured.contains(&identity::raft_id_from_name(&name.0));
     let staying_voters: Vec<NodeId> = present_voters
@@ -1594,13 +1659,9 @@ async fn reconcile_council_once(
         .filter(|name| !is_pressured(name))
         .cloned()
         .collect();
-    let unpressured: Vec<MembershipSnapshot> = snapshot
-        .iter()
-        .filter(|member| !is_pressured(&member.node_id))
-        .cloned()
-        .collect();
-    let selected = select_council_candidates(
-        &unpressured,
+    let selected = candidates_memo.cache.select(
+        candidates_memo.generation,
+        &candidates_memo.unpressured,
         &staying_voters,
         selection.max_council_size,
         &selection,
@@ -1612,7 +1673,8 @@ async fn reconcile_council_once(
         .collect();
 
     // Track health for everyone the planner may reason about. This runs on
-    // followers too, so the hysteresis clocks are warm on leader failover.
+    // following voters too, so the hysteresis clocks are warm on leader
+    // failover.
     let tracked: BTreeSet<u64> = voters
         .iter()
         .chain(learners.iter())
@@ -2104,19 +2166,20 @@ mod tests {
         .await
         .expect("the abandoned joint step committed");
 
-        let (_membership_tx, membership_rx) = watch::channel(Vec::new());
+        let (_membership_tx, mut membership_rx) = watch::channel(Vec::new());
         let config = CouncilReconcilerConfig::default();
         let mut tracker = HealthTracker::default();
         let mut throttle = DepositionThrottle::default();
         reconcile_council_once(
             &nodes[0],
-            &membership_rx,
+            &mut membership_rx,
             1,
             1,
             &info("node-1", 9001),
             &config,
             &mut tracker,
             &mut throttle,
+            &mut ReconcilerCandidates::default(),
             &BTreeSet::new(),
         )
         .await;
@@ -2198,13 +2261,14 @@ mod tests {
         peer_a.first_seen = now - Duration::from_secs(600);
         let mut peer_b = snap("node-3", 9447, now);
         peer_b.first_seen = now - Duration::from_secs(600);
-        let (_membership_tx, membership_rx) = watch::channel(vec![peer_a, peer_b]);
+        let (_membership_tx, mut membership_rx) = watch::channel(vec![peer_a, peer_b]);
 
         let mut config = fast_reconciler_config();
         config.op_timeout = Duration::from_secs(1);
         config.selection.max_promotion_lag = 8;
         let mut tracker = HealthTracker::default();
         let mut deposition_throttle = DepositionThrottle::default();
+        let mut candidates = ReconcilerCandidates::default();
         let no_pressure = BTreeSet::new();
         let expected: BTreeSet<u64> = names.iter().map(|n| raft_id_from_name(n)).collect();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -2212,13 +2276,14 @@ mod tests {
             let started = tokio::time::Instant::now();
             reconcile_council_once(
                 &nodes[0],
-                &membership_rx,
+                &mut membership_rx,
                 1,
                 self_id,
                 &self_info,
                 &config,
                 &mut tracker,
                 &mut deposition_throttle,
+                &mut candidates,
                 &no_pressure,
             )
             .await;
@@ -2452,26 +2517,28 @@ mod tests {
         peer_a.first_seen = now - Duration::from_secs(600);
         let mut peer_b = snap("node-3", 9447, now);
         peer_b.first_seen = now - Duration::from_secs(600);
-        let (_membership_tx, membership_rx) = watch::channel(vec![peer_a, peer_b]);
+        let (_membership_tx, mut membership_rx) = watch::channel(vec![peer_a, peer_b]);
 
         // Drive ticks manually until the council reaches three voters. Each
         // tick performs at most one membership action.
         let config = fast_reconciler_config();
         let mut tracker = HealthTracker::default();
         let mut deposition_throttle = DepositionThrottle::default();
+        let mut candidates = ReconcilerCandidates::default();
         let no_pressure = BTreeSet::new();
         let expected: BTreeSet<u64> = names.iter().map(|n| raft_id_from_name(n)).collect();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             reconcile_council_once(
                 &nodes[0],
-                &membership_rx,
+                &mut membership_rx,
                 1,
                 self_id,
                 &self_info,
                 &config,
                 &mut tracker,
                 &mut deposition_throttle,
+                &mut candidates,
                 &no_pressure,
             )
             .await;
@@ -2549,11 +2616,12 @@ mod tests {
                 peer
             })
             .collect();
-        let (_membership_tx, membership_rx) = watch::channel(peers);
+        let (_membership_tx, mut membership_rx) = watch::channel(peers);
 
         let config = fast_reconciler_config();
         let mut tracker = HealthTracker::default();
         let mut deposition_throttle = DepositionThrottle::default();
+        let mut candidates = ReconcilerCandidates::default();
         let no_pressure = BTreeSet::new();
         let membership = |node: &CouncilNode| {
             let metrics = node.metrics().borrow().clone();
@@ -2567,13 +2635,14 @@ mod tests {
         while settled_ticks < 10 {
             reconcile_council_once(
                 &nodes[0],
-                &membership_rx,
+                &mut membership_rx,
                 1,
                 self_id,
                 &self_info,
                 &config,
                 &mut tracker,
                 &mut deposition_throttle,
+                &mut candidates,
                 &no_pressure,
             )
             .await;
@@ -2651,11 +2720,12 @@ mod tests {
                 peer
             })
             .collect();
-        let (_membership_tx, membership_rx) = watch::channel(peers);
+        let (_membership_tx, mut membership_rx) = watch::channel(peers);
 
         let config = fast_reconciler_config();
         let mut tracker = HealthTracker::default();
         let mut deposition_throttle = DepositionThrottle::default();
+        let mut candidates = ReconcilerCandidates::default();
         let voters = |node: &CouncilNode| -> BTreeSet<u64> {
             node.metrics()
                 .borrow()
@@ -2672,13 +2742,14 @@ mod tests {
         loop {
             reconcile_council_once(
                 &nodes[0],
-                &membership_rx,
+                &mut membership_rx,
                 1,
                 self_id,
                 &self_info,
                 &config,
                 &mut tracker,
                 &mut deposition_throttle,
+                &mut candidates,
                 &pressure,
             )
             .await;
@@ -2776,24 +2847,26 @@ mod tests {
         let council = single_bootstrap_council().await;
         let self_id = 1u64;
         let self_info = info("node-1", 9444);
-        let (_membership_tx, membership_rx) = watch::channel(Vec::new());
+        let (_membership_tx, mut membership_rx) = watch::channel(Vec::new());
 
         let config = fast_reconciler_config();
         let mut tracker = HealthTracker::default();
         let mut deposition_throttle = DepositionThrottle::default();
+        let mut candidates = ReconcilerCandidates::default();
         // A couple of ticks with an empty gossip view: the single-voter
         // council must stay exactly as it is.
         let no_pressure = BTreeSet::new();
         for _ in 0..3 {
             reconcile_council_once(
                 &council,
-                &membership_rx,
+                &mut membership_rx,
                 1,
                 self_id,
                 &self_info,
                 &config,
                 &mut tracker,
                 &mut deposition_throttle,
+                &mut candidates,
                 &no_pressure,
             )
             .await;
@@ -2873,16 +2946,17 @@ mod tests {
                 peer
             })
             .collect();
-        let (_membership_tx, membership_rx) = watch::channel(peers);
+        let (_membership_tx, mut membership_rx) = watch::channel(peers);
         reconcile_council_once(
             &nodes[index],
-            &membership_rx,
+            &mut membership_rx,
             1,
             raft_id_from_name(&name),
             &info(&name, 9444 + 2 * index as u16),
             &fast_reconciler_config(),
             &mut HealthTracker::default(),
             &mut DepositionThrottle::default(),
+            &mut ReconcilerCandidates::default(),
             pressured,
         )
         .await;

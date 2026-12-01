@@ -86,6 +86,57 @@ finds nothing the second time. `--name` picks the cluster when you gave
 setup one, and the command refuses machines that aren't that cluster's.
 Setup's own report prints the exact command.
 
+### Small machines: the lite profile
+
+A standard node wants 2 GiB of memory. From 0.3.5 `--profile lite` builds
+nodes that fit in 1 GiB, on either path:
+
+```sh
+relish setup --quickstart --nodes 1 --profile lite
+relish setup --ssh ubuntu@10.0.0.1 --profile lite
+```
+
+The quickstart's VMs get 1 GiB each instead of 2, and its check wants a GiB
+free per node plus one more, rather than two per node plus two: an 8 GiB Mac
+with a browser open usually has that. Over SSH a machine needs 900 MiB, which
+lets in the 1 GB free-tier machines (Google's `e2-micro`, AWS's `t4g.micro`).
+When the standard check fails and lite would pass, setup says so.
+
+It's the same binary and the same cluster. Setup writes
+`[resources] profile = "lite"` into each node's config, and the node:
+
+- samples its own metrics and scrapes its apps every 60 seconds instead of
+  every 10 (`[metrics] collection_interval_secs` and
+  `app_scrape_interval_secs`, which you can change);
+- flushes its metrics buffer to disk at 10,000 rows instead of 50,000, and
+  keeps at most 100,000 unflushed rows instead of 1,000,000, so a disk that
+  refuses writes can't grow Bun by 200 MB.
+
+`relish status` shows a `profile` line on a cluster with a lite node, and
+`relish agent context` carries the same line.
+
+A lite quickstart VM also gets a 65,536-entry connection-tracking table.
+The kernel sizes it from memory, and on a 1 GiB VM its 7,680 entries filled
+up with the tour's apps on one node, so the kernel dropped packets. Setup
+over SSH leaves the machine's own setting alone: if `dmesg` says
+`nf_conntrack: table full`, raise it with
+`sudo sysctl -w net.netfilter.nf_conntrack_max=65536`.
+
+Measured on 1 GiB Lima VMs, Bun used 100–120 MiB idle or running the tour's
+twelve containers, and peaked at 240 MiB during an upgrade
+([record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-01-lite-profile-1gib-node.md)).
+
+What you give up: a minute between samples, so short spikes can slip
+between them, and about 450 MiB for workloads on a 1 GiB node, since the
+node still holds back `reserved_memory` (512 MiB) for the OS and Bun. The
+tour's apps fit; a database won't. Builds still run on the node (the tour's
+took under a minute), and a build that runs out of memory is killed before
+Bun is. A setup can't change profile halfway: rerun it with the profile it
+started with. A one-node cluster, lite or not, upgrades itself from 0.3.5
+onwards. One on 0.3.4 should be reinstalled rather than upgraded: 0.3.4's
+upgrade marker doesn't note that the node is the only member, so the upgrade
+rolls back.
+
 Setup saves an admin credential for the cluster in `~/.reliaburger/context.json`
 (readable only by you), so every `relish` command on this machine reaches the
 cluster without flags. Then take the tour: `relish manual tour`.

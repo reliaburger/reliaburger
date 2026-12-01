@@ -197,6 +197,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
     }
 
+    /// Whether gossip shows this node any live peer as an upgrade starts,
+    /// for its marker (#2607). A node without a cluster has no gossip, and
+    /// its replacement no rejoin check, so it records the default.
+    fn upgrade_membership_at_start(&self) -> crate::upgrade::marker::MembershipAtStart {
+        let Some(handle) = &self.cluster else {
+            return crate::upgrade::marker::MembershipAtStart::default();
+        };
+        crate::upgrade::rejoin::membership_at_start(
+            &handle.local_node_id,
+            &handle.membership_rx.borrow(),
+        )
+    }
+
     /// The running workloads an upgrade's marker records, without pids yet.
     fn upgrade_inventory_entries(&self) -> Vec<InventoryEntry> {
         self.supervisor
@@ -270,6 +283,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.draining
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let entries = self.upgrade_inventory_entries();
+        let membership = self.upgrade_membership_at_start();
         let grill = self.supervisor.grill().clone();
         let preparing = kind.clone();
         let task = self.follow_ups.spawn(async move {
@@ -283,7 +297,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 "upgrade-fixture phase=inventory-end-prepare-begin elapsed={:?}",
                 fixture_started.elapsed()
             );
-            let prepared = manager.prepare(&directive, inventory).await;
+            let prepared = manager.prepare(&directive, inventory, membership).await;
             #[cfg(test)]
             eprintln!(
                 "upgrade-fixture phase=prepare-end elapsed={:?} successful={}",
@@ -320,11 +334,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.draining
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let entries = self.upgrade_inventory_entries();
+        let membership = self.upgrade_membership_at_start();
         let grill = self.supervisor.grill().clone();
         let preparing = kind.clone();
         let task = self.follow_ups.spawn(async move {
             let inventory = read_inventory(&grill, entries).await;
-            let prepared = manager.prepare_rollback(version, inventory).await;
+            let prepared = manager
+                .prepare_rollback(version, inventory, membership)
+                .await;
             FollowUp::UpgradePrepared(UpgradePreparation {
                 kind,
                 prepared,

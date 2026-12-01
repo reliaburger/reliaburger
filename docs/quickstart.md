@@ -80,7 +80,9 @@ and later abort under Lima's `user-v2` network while io_uring is open to
 ordinary users ([#1495](https://github.com/reliaburger/reliaburger/issues/1495)),
 so setup refuses that combination; `sudo sysctl -w kernel.io_uring_disabled=1`,
 or QEMU 10.1 or older, gets you past it. Allow at
-least 8 GiB of available memory and 15 GiB of free disk for the default cluster;
+least 8 GiB of available memory and 15 GiB of free disk for the default cluster
+(with `--profile lite`, 1 GiB VMs and a GiB free per node plus one;
+[getting started](manual/00_getting-started.md#small-machines-the-lite-profile));
 image download time also depends on your connection. The VMs don't install
 anything at first boot, so setup doesn't depend on Ubuntu's package mirrors. No host directories are mounted into the VMs. Managed Lima state lives under
 `~/.reliaburger/lima`, isolated from your normal Lima configuration.

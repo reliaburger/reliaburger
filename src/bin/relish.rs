@@ -162,6 +162,24 @@ struct RunOptions {
     args: Vec<String>,
 }
 
+/// `relish setup --profile`: what each node is sized for (#2561).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SetupProfile {
+    /// 2 GiB of memory or more.
+    Standard,
+    /// 1 GiB of memory.
+    Lite,
+}
+
+impl From<SetupProfile> for reliaburger::config::node::NodeProfile {
+    fn from(profile: SetupProfile) -> Self {
+        match profile {
+            SetupProfile::Standard => Self::Standard,
+            SetupProfile::Lite => Self::Lite,
+        }
+    }
+}
+
 // `relish setup`, boxed to keep the generated `Command` parser
 // small (see `AuditOptions`).
 #[derive(clap::Args)]
@@ -204,6 +222,10 @@ struct SetupOptions {
     /// Also print every setup step's timing (always saved as timings.json).
     #[arg(long, requires = "quickstart")]
     timings: bool,
+    /// What each node is sized for: `standard` (2 GiB), or `lite` for 1 GiB
+    /// VMs or machines, with coarser metrics.
+    #[arg(long, requires = "managed", value_enum, default_value_t = SetupProfile::Standard)]
+    profile: SetupProfile,
     /// Remove the cluster from the --ssh machines instead, and this
     /// machine's state for it. Asks first, unless --yes.
     #[arg(
@@ -4008,6 +4030,7 @@ async fn main() -> ExitCode {
                 development_binaries,
                 release_mirror,
                 timings,
+                profile,
                 remove,
                 yes,
                 ref dir,
@@ -4051,6 +4074,7 @@ async fn main() -> ExitCode {
                             ingress_port: ingress_port.unwrap_or(18080),
                             development_binaries,
                             release_mirror,
+                            profile: profile.into(),
                             output: cli.output,
                         },
                     )
@@ -4070,6 +4094,7 @@ async fn main() -> ExitCode {
                         development_binaries,
                         release_mirror,
                         timings,
+                        profile: profile.into(),
                         output: cli.output,
                     },
                 )
@@ -6307,6 +6332,36 @@ mod tests {
             args.extend(flag);
             assert!(parse(&args).is_err(), "{flag:?}");
         }
+    }
+
+    /// #2561: `--profile` goes with either setup path and nothing else.
+    #[test]
+    fn parse_setup_profile() {
+        for managed in [["--quickstart", "--nodes"], ["--ssh", "u@a"]] {
+            let mut args = vec!["relish", "setup", managed[0]];
+            if managed[0] == "--quickstart" {
+                args.extend(["--nodes", "1"]);
+            } else {
+                args.push(managed[1]);
+            }
+            args.extend(["--profile", "lite"]);
+            let cli = parse(&args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::Setup(ref options) if options.profile == SetupProfile::Lite
+            ));
+        }
+        let cli = parse(&["relish", "setup", "--quickstart"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Setup(ref options) if options.profile == SetupProfile::Standard
+        ));
+        assert!(parse(&["relish", "setup", "--profile", "lite"]).is_err());
+        assert!(parse(&["relish", "setup", "--quickstart", "--profile", "tiny"]).is_err());
+        assert_eq!(
+            reliaburger::config::node::NodeProfile::from(SetupProfile::Lite),
+            reliaburger::config::node::NodeProfile::Lite
+        );
     }
 
     /// Every `relish ...` command quoted in backticks in `source`'s

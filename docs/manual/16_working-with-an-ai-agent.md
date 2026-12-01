@@ -1357,9 +1357,10 @@ Offer four places and wait for the answer:
   silicon, or Linux with QEMU and KVM, plus about 8 GiB of free memory and
   15 GiB of disk.
 - **Machines they already have**, over SSH. Each needs Ubuntu 24.04 or Debian
-  12 or later on x86_64 or aarch64, 2 CPU cores, 2 GiB of memory, 10 GiB free
-  under `/var/lib`, an SSH key that logs in without a prompt and passwordless
-  `sudo`. TCP port 9117 on the first one must be reachable from this computer.
+  12 or later on x86_64 or aarch64, 2 CPU cores, 2 GiB of memory (1 GiB with
+  `--profile lite`), 10 GiB free under `/var/lib`, an SSH key that logs in
+  without a prompt and passwordless `sudo`. TCP port 9117 on the first one must
+  be reachable from this computer.
 - **A cloud**: new machines that meet the same bar, made with the provider's
   own CLI.
 - **Spare machines with nothing on them**: old mini PCs or thin clients that
@@ -1378,7 +1379,7 @@ paid without an explicit yes. Be honest when a free machine is too small. As
 of November 2026:
 
 - Google Cloud's always-free machine is one `e2-micro`, with 1 GB of memory:
-  too small for a node ([free features](https://docs.cloud.google.com/free/docs/free-cloud-features)).
+  a node only with `--profile lite` ([free features](https://docs.cloud.google.com/free/docs/free-cloud-features)).
 - Oracle Cloud's Always Free Arm allowance comes to 2 OCPUs and 12 GB a month,
   in the home region: enough for one or two nodes
   ([Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)).

@@ -27,6 +27,7 @@ fn node_share(node: &str, cpu_percent: f64) -> NodeSummary {
     NodeSummary {
         node: node.to_string(),
         version: "0.3.1".to_string(),
+        profile: crate::config::node::NodeProfile::Standard,
         council: NodeCouncilView::default(),
         apps: Vec::new(),
         newest_log_unix_ms: None,
@@ -287,6 +288,7 @@ impl TestScenario {
                 updates_sent: 1_388,
                 last_change_unix_ms: Some(now_ms - 600_000),
             }),
+            profiles: Vec::new(),
             versions: Section::from_nodes(
                 VersionsSection {
                     versions: vec![VersionCount {

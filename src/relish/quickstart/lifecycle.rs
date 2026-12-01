@@ -637,6 +637,7 @@ mod tests {
             ingress_port: 18080,
             registry_port: 15050,
             ssh: vec!["u@a".parse().unwrap()],
+            profile: crate::config::node::NodeProfile::Standard,
         };
         let error = refuse_ssh_cluster(&spec).unwrap_err().to_string();
         assert!(error.contains("only manages VMs"), "{error}");
@@ -840,6 +841,7 @@ fi
                 ingress_port: 18080,
                 registry_port: 15050,
                 ssh: Vec::new(),
+                profile: crate::config::node::NodeProfile::Standard,
             },
         )
         .unwrap()

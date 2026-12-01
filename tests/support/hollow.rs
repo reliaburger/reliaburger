@@ -172,6 +172,10 @@ pub struct HollowNode {
     pub gossip_port: u16,
     /// Live gossip members as this node sees them.
     pub membership_rx: watch::Receiver<Vec<MembershipSnapshot>>,
+    /// Every member this node's gossip holds, down ones included.
+    pub roster_rx: watch::Receiver<Vec<MembershipSnapshot>>,
+    /// This node's gossip counters: publishes and suspicions (#1413).
+    pub gossip: reliaburger::mustard::stats::GossipStats,
     pub status: StatusReader,
     pub grill: HollowGrill,
     /// Quiescing this gate drops all of the node's cluster traffic, as if
@@ -187,6 +191,17 @@ impl HollowNode {
     /// How many other members this node's gossip shows alive.
     pub fn alive_peers(&self) -> usize {
         self.membership_rx
+            .borrow()
+            .iter()
+            .filter(|member| member.node_id.0 != self.name)
+            .count()
+    }
+
+    /// How many other members this node's gossip holds in any state,
+    /// down ones included: with [`Self::alive_peers`], it tells a member
+    /// this node never heard of from one it holds as dead (#1413).
+    pub fn known_peers(&self) -> usize {
+        self.roster_rx
             .borrow()
             .iter()
             .filter(|member| member.node_id.0 != self.name)
@@ -252,6 +267,8 @@ pub async fn start_hollow_node(spec: HollowSpec) -> std::io::Result<HollowNode> 
         .clone()
         .ok_or_else(|| std::io::Error::other("cluster mode has no Raft metrics"))?;
     let directory_rx = cluster_runtime.directory_rx.clone();
+    let roster_rx = cluster_runtime.roster_rx.clone();
+    let gossip = cluster_runtime.gossip_stats.clone();
     let gate = handle.partition_blocklists.node_gate.clone();
 
     let grill = HollowGrill::new(counters);
@@ -341,6 +358,8 @@ pub async fn start_hollow_node(spec: HollowSpec) -> std::io::Result<HollowNode> 
         name,
         gossip_port,
         membership_rx,
+        roster_rx,
+        gossip,
         status,
         grill,
         gate,
