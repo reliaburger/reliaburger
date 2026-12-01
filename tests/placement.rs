@@ -1156,7 +1156,7 @@ async fn a_host_apps_port_holds_one_instance_per_node() {
     apply_until_short(&n2, &nodes, &host_app("edge", 2), &edge, short).await;
     assert_eq!(
         short.to_string(),
-        "placed 1 of 2 replicas: every node that could run it already runs a host app on its port"
+        "placed 1 of 2 replicas: every node that could run it already has its port taken"
     );
 
     // The one replica comes up on the edge node and answers on the port.

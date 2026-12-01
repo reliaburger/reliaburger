@@ -1909,6 +1909,89 @@ mod properties {
             }
         }
 
+        /// #2611 review: the same holds starting from any committed state,
+        /// including replicas stacked on one node and different apps
+        /// sharing a port there, as a spec change can leave behind: after
+        /// one pass, no node keeps two placements that need one host port.
+        #[test]
+        fn a_pass_from_any_committed_state_leaves_no_host_port_held_twice(
+            nodes in 1usize..6,
+            apps in prop::collection::vec(
+                (0u16..3, 1u32..6, any::<bool>(), prop::collection::vec(0usize..6, 0..6)),
+                1..8,
+            ),
+        ) {
+            use crate::cluster::orchestrate::{PassMembers, plan_pass};
+
+            let mut desired = crate::council::types::DesiredState::default();
+            for (index, (port, replicas, host, committed)) in apps.iter().enumerate() {
+                let source = if *host {
+                    format!("script = \"serve\"\nport = {}", 8000 + port)
+                } else {
+                    format!("image = \"app:1\"\nport = {}", 8000 + port)
+                };
+                let mut spec: AppSpec = toml::from_str(&source).unwrap();
+                spec.replicas = Replicas::Fixed(*replicas);
+                let placements: Vec<Placement> = committed
+                    .iter()
+                    .take(*replicas as usize)
+                    .zip(0u32..)
+                    .map(|(node_index, ordinal)| Placement {
+                        node_id: node(node_index % nodes, &NodeShape { cpu: 1, memory_mib: 1, used_percent: 0 }).node_id,
+                        resources: crate::meat::admission::app_requests(&spec),
+                        ordinal,
+                    })
+                    .collect();
+                if !placements.is_empty() {
+                    desired.scheduling.insert(app_id(index), placements);
+                }
+                desired.apps.insert(app_id(index), spec);
+            }
+            let mut cache = ClusterStateCache::new();
+            for index in 0..nodes {
+                let mut state = node(index, &NodeShape { cpu: 64_000, memory_mib: 65_536, used_percent: 0 });
+                state.capabilities.process = crate::meat::cluster_state::ProcessWorkloadCapability {
+                    enabled: true,
+                    allowed_binaries: vec!["/bin/sh".into()],
+                };
+                cache.set_node(state);
+            }
+            let members = PassMembers {
+                alive: cache.node_ids().into_iter().collect(),
+                ..Default::default()
+            };
+
+            let plan = plan_pass(
+                &mut cache,
+                &desired,
+                &members,
+                &mut crate::meat::quota::QuotaLedger::default(),
+                false,
+            );
+
+            let mut held: HashMap<(NodeId, u16), Vec<(AppId, u32)>> = HashMap::new();
+            for (app, spec) in &desired.apps {
+                let Some(port) = crate::meat::filter::host_port(spec) else {
+                    continue;
+                };
+                let placements = plan
+                    .decisions
+                    .iter()
+                    .find(|decision| &decision.app_id == app)
+                    .map(|decision| decision.placements.clone())
+                    .or_else(|| desired.scheduling.get(app).cloned())
+                    .unwrap_or_default();
+                for placement in placements {
+                    held.entry((placement.node_id.clone(), port))
+                        .or_default()
+                        .push((app.clone(), placement.ordinal));
+                }
+            }
+            for ((node_id, port), holders) in &held {
+                prop_assert!(holders.len() == 1, "{} holds {} for {:?}", node_id, port, holders);
+            }
+        }
+
         #[test]
         fn quota_never_exceeded(
             shapes in prop::collection::vec(node_shape(), 1..8),

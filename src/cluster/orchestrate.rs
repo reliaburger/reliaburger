@@ -9,7 +9,7 @@
 //! leadership changes self-heal — there is no per-instance RPC whose
 //! failure needs bespoke bookkeeping.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1193,6 +1193,7 @@ pub fn plan_pass(
     // converged, up front. A placement is only OK if it targets a node still
     // alive, ready and capable of enforcing the spec — capability loss is a
     // state change that forces the same re-plan as node loss or a cordon.
+    let port_sharers = committed_host_ports(desired);
     let mut planned: Vec<AppPass<'_>> = Vec::with_capacity(app_ids.len());
     for app_id in &app_ids {
         let Some(spec) = desired.apps.get(app_id) else {
@@ -1241,6 +1242,8 @@ pub fn plan_pass(
                     && placements
                         .iter()
                         .all(|p| p.resources == requested && liveness.keeps(app_id, p, spec, cache))
+                    && host_port_collisions(app_id, spec, placements, &port_sharers, cache)
+                        .is_empty()
             })
             .unwrap_or(false);
         planned.push(AppPass {
@@ -1341,10 +1344,15 @@ pub fn plan_pass(
             .get(app_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        // A replica that can't hold its host port where it is (a spec
+        // change put it there beside another holder) never starts there, so
+        // it neither stays nor waits there (#2611).
+        let collided = host_port_collisions(app_id, spec, previous, &port_sharers, cache);
         let mut kept: Vec<crate::meat::types::Placement> = match effective_spec.replicas {
             Replicas::Fixed(_) => {
                 let mut holding: Vec<_> = previous
                     .iter()
+                    .filter(|p| !collided.contains(&p.ordinal))
                     .filter(|p| liveness.keeps(app_id, p, spec, cache))
                     .cloned()
                     .collect();
@@ -1386,6 +1394,18 @@ pub fn plan_pass(
                         crate::diag!(
                             "scheduler: {app_id} waits for {node}, which holds its volumes: {reason}"
                         );
+                        // The other waits are the node's to end; this one
+                        // is another app's, so say so where operators look.
+                        if reason == HomeWait::PortTaken {
+                            unschedulable.insert(
+                                app_id.clone(),
+                                crate::meat::types::Unschedulable {
+                                    placed: 0,
+                                    wanted: u32::try_from(want).unwrap_or(u32::MAX),
+                                    reason: crate::meat::types::UnplacedReason::HostPortTaken,
+                                },
+                            );
+                        }
                         continue;
                     }
                 }
@@ -1451,6 +1471,7 @@ pub fn plan_pass(
             let mut stranded: Vec<_> = previous
                 .iter()
                 .filter(|p| !kept.iter().any(|k| k.ordinal == p.ordinal))
+                .filter(|p| !collided.contains(&p.ordinal))
                 .cloned()
                 .collect();
             stranded.sort_by_key(|p| p.ordinal);
@@ -1662,6 +1683,76 @@ fn number_placements(
     (placements, ordinals)
 }
 
+/// For each node and host port, the host apps committed there on it, in
+/// id order (#2611).
+fn committed_host_ports(
+    desired: &crate::council::types::DesiredState,
+) -> HashMap<(NodeId, u16), BTreeSet<crate::meat::types::AppId>> {
+    let mut sharers: HashMap<(NodeId, u16), BTreeSet<crate::meat::types::AppId>> = HashMap::new();
+    for (app_id, placements) in &desired.scheduling {
+        let Some(port) = desired
+            .apps
+            .get(app_id)
+            .and_then(crate::meat::filter::host_port)
+        else {
+            continue;
+        };
+        for placement in placements {
+            sharers
+                .entry((placement.node_id.clone(), port))
+                .or_default()
+                .insert(app_id.clone());
+        }
+    }
+    sharers
+}
+
+/// The ordinals of `app_id`'s `placements` that can't hold its host port
+/// on their node (#2611). Placement keeps a host app to one instance per
+/// port per node, but a spec change can still pile them up: an image app
+/// with stacked replicas becomes an `exec` app, a host app gains a port, or
+/// one moves to a port another host app on its node holds. The node refuses
+/// or fails to bind those for good, and none of that is a capacity refusal,
+/// so nothing else moves them.
+///
+/// The tie-breaks keep the older holder, deterministically, so two apps
+/// never take turns: of one app's copies on a node, the lowest ordinal; of
+/// different apps, whichever the node reports holding the port, or, before
+/// any report, the first committed there by app id.
+fn host_port_collisions(
+    app_id: &crate::meat::types::AppId,
+    spec: &AppSpec,
+    placements: &[crate::meat::types::Placement],
+    sharers: &HashMap<(NodeId, u16), BTreeSet<crate::meat::types::AppId>>,
+    cache: &ClusterStateCache,
+) -> HashSet<u32> {
+    let Some(port) = crate::meat::filter::host_port(spec) else {
+        return HashSet::new();
+    };
+    let mut first_on: HashMap<&NodeId, u32> = HashMap::new();
+    for placement in placements {
+        let first = first_on
+            .entry(&placement.node_id)
+            .or_insert(placement.ordinal);
+        *first = (*first).min(placement.ordinal);
+    }
+    placements
+        .iter()
+        .filter(|placement| {
+            let node = &placement.node_id;
+            let holds = match cache.reported_port_holder(node, port) {
+                Some(holder) => holder == app_id,
+                None => sharers
+                    .get(&(node.clone(), port))
+                    .and_then(|apps| apps.first())
+                    .is_none_or(|first| first == app_id),
+            };
+            first_on.get(node) != Some(&placement.ordinal) || !holds
+        })
+        .map(|placement| placement.ordinal)
+        .collect()
+}
+
 /// Record in `cache` exactly the replicas of `app_id` that `kept` places on
 /// each node, so the scheduler spreads what it adds around them.
 fn count_kept_replicas(
@@ -1790,6 +1881,15 @@ impl VolumeHome<'_> {
                 .is_some_and(|port| self.cache.host_port_taken(node, port, Some(app_id)))
             {
                 return wait(HomeWait::PortTaken);
+            }
+            // One instance of a host app per node: a home listed twice
+            // takes one replica, and the other is placed elsewhere.
+            if crate::meat::filter::host_port(spec).is_some()
+                && homes
+                    .iter()
+                    .any(|home: &crate::meat::types::Placement| &home.node_id == node_id)
+            {
+                continue;
             }
             let asked = demand.entry(node_id).or_default();
             *asked = asked.saturating_add(&resources);
@@ -2672,6 +2772,15 @@ fn build_cluster_cache(
                     0,
                 ),
             );
+        }
+        for instance in &report.running_apps {
+            if let Some(port) = instance.port {
+                cache.record_reported_port(
+                    &member.node_id,
+                    &crate::meat::AppId::new(&instance.app_name, &instance.namespace),
+                    port,
+                );
+            }
         }
         for refusal in &report.capacity_refusals {
             cache.record_capacity_refusal(
@@ -11257,5 +11366,251 @@ mod scheduler_policy {
                 reason: UnplacedReason::HostPortTaken,
             })
         );
+    }
+
+    /// Plan one pass over host nodes `nodes`, all alive, with `reported`
+    /// (node, app, port) instances already holding ports there.
+    fn host_pass(
+        desired: &DesiredState,
+        nodes: &[&str],
+        reported: &[(&str, &AppId, u16)],
+    ) -> PassPlan {
+        let mut cache = ClusterStateCache::new();
+        for name in nodes {
+            cache.set_node(host_node(name));
+        }
+        for (node, app, port) in reported {
+            cache.record_reported_port(&NodeId::new(*node), app, *port);
+        }
+        let members = PassMembers {
+            alive: names(nodes),
+            ..Default::default()
+        };
+        plan_pass(
+            &mut cache,
+            desired,
+            &members,
+            &mut QuotaLedger::default(),
+            false,
+        )
+    }
+
+    fn decided<'a>(plan: &'a PassPlan, app: &AppId) -> Option<Vec<&'a str>> {
+        plan.decisions
+            .iter()
+            .find(|decision| &decision.app_id == app)
+            .map(nodes_of)
+    }
+
+    /// #2611 review: host app `cache` changes its port to the one `queue`
+    /// already listens on, on the node they share. The node would refuse
+    /// it for good, so its placement there no longer holds: it moves to a
+    /// node with the port free, and `queue`, which holds the port, stays.
+    #[test]
+    fn a_host_app_moved_onto_another_apps_port_leaves_that_node() {
+        let queue = AppId::new("queue", "default");
+        let cache_app = AppId::new("cache", "default");
+        let queue_spec = host_app(6379, 1);
+        let cache_spec = host_app(6379, 1);
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(queue.clone(), placed_on(&queue_spec, &["n1"]));
+        desired
+            .scheduling
+            .insert(cache_app.clone(), placed_on(&cache_spec, &["n1"]));
+        desired.apps.insert(queue.clone(), queue_spec);
+        desired.apps.insert(cache_app.clone(), cache_spec);
+
+        let plan = host_pass(&desired, &["n1", "n2"], &[("n1", &queue, 6379)]);
+
+        assert_eq!(decided(&plan, &cache_app), Some(vec!["n2"]));
+        assert_eq!(decided(&plan, &queue), None);
+
+        // With nowhere else to go it waits, and isn't left committed where
+        // it can't start.
+        let plan = host_pass(&desired, &["n1"], &[("n1", &queue, 6379)]);
+        assert_eq!(decided(&plan, &cache_app), Some(vec![]));
+        assert_eq!(
+            plan.unschedulable.get(&cache_app),
+            Some(&Unschedulable {
+                placed: 0,
+                wanted: 1,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+    }
+
+    /// #2611 review: an image app with two replicas on one node becomes an
+    /// `exec` app with a port. Only one of them can bind it there: the
+    /// lower ordinal stays and the other moves to a free node.
+    #[test]
+    fn an_image_app_turned_host_app_unstacks_its_replicas() {
+        let web = AppId::new("web", "default");
+        let spec = host_app(8080, 3);
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(web.clone(), placed_on(&spec, &["n1", "n1", "n2"]));
+        desired.apps.insert(web.clone(), spec);
+
+        let plan = host_pass(&desired, &["n1", "n2", "n3"], &[]);
+
+        let decision = plan
+            .decisions
+            .iter()
+            .find(|decision| decision.app_id == web)
+            .expect("web is re-planned");
+        let placed: Vec<(u32, &str)> = decision
+            .placements
+            .iter()
+            .map(|p| (p.ordinal, p.node_id.0.as_str()))
+            .collect();
+        assert_eq!(placed, [(0, "n1"), (1, "n3"), (2, "n2")]);
+        assert!(plan.unschedulable.is_empty(), "{:?}", plan.unschedulable);
+    }
+
+    /// #2611 review: a host app with no port gains one while two of its
+    /// replicas share a node, in a cluster with no free node. The extra
+    /// replica is retired and waits, rather than failing to bind for good.
+    #[test]
+    fn a_host_app_gaining_a_port_retires_a_stacked_replica_it_cannot_move() {
+        let web = AppId::new("web", "default");
+        let spec = host_app(8080, 3);
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(web.clone(), placed_on(&spec, &["n1", "n1", "n2"]));
+        desired.apps.insert(web.clone(), spec);
+
+        let plan = host_pass(&desired, &["n1", "n2"], &[]);
+
+        let mut nodes = decided(&plan, &web).expect("web is re-planned");
+        nodes.sort_unstable();
+        assert_eq!(nodes, ["n1", "n2"]);
+        assert_eq!(
+            plan.unschedulable.get(&web),
+            Some(&Unschedulable {
+                placed: 2,
+                wanted: 3,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+    }
+
+    /// #2611 review: a host daemon set and a fixed host app on one port.
+    /// Whichever holds a node first keeps it; the other never lands there.
+    #[test]
+    fn a_daemon_set_and_a_fixed_app_on_one_port_share_no_node() {
+        let web = AppId::new("web", "default");
+        let agent = AppId::new("agent", "system");
+        let mut daemon = host_app(9100, 1);
+        daemon.replicas = Replicas::DaemonSet;
+
+        let mut desired = DesiredState::default();
+        let web_spec = host_app(9100, 1);
+        desired
+            .scheduling
+            .insert(web.clone(), placed_on(&web_spec, &["n1"]));
+        desired.apps.insert(web.clone(), web_spec);
+        desired.apps.insert(agent.clone(), daemon.clone());
+        let plan = host_pass(&desired, &["n1", "n2", "n3"], &[]);
+        let mut daemons = decided(&plan, &agent).expect("the daemon set is placed");
+        daemons.sort_unstable();
+        assert_eq!(daemons, ["n2", "n3"]);
+        assert_eq!(decided(&plan, &web), None);
+
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(agent.clone(), placed_on(&daemon, &["n1", "n2"]));
+        desired.apps.insert(agent.clone(), daemon);
+        desired.apps.insert(web.clone(), host_app(9100, 2));
+        let plan = host_pass(&desired, &["n1", "n2", "n3"], &[]);
+        assert_eq!(decided(&plan, &web), Some(vec!["n3"]));
+        assert_eq!(
+            plan.unschedulable.get(&web),
+            Some(&Unschedulable {
+                placed: 1,
+                wanted: 2,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+    }
+
+    /// #2611 review: an instance a node still reports holds its port, even
+    /// when its app was deleted or moved to another port this pass: the
+    /// node's allocator still has it.
+    #[test]
+    fn a_reported_instance_holds_its_port_after_its_app_is_gone() {
+        let gone = AppId::new("old", "default");
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(web.clone(), host_app(8080, 1));
+
+        let plan = host_pass(&desired, &["n1", "n2"], &[("n1", &gone, 8080)]);
+
+        assert_eq!(decided(&plan, &web), Some(vec!["n2"]));
+    }
+
+    fn with_managed_volume(mut spec: AppSpec) -> AppSpec {
+        spec.volumes.push(crate::config::types::VolumeSpec {
+            path: "/data".into(),
+            source: None,
+            size: None,
+        });
+        spec
+    }
+
+    /// #2611 review: a managed-volume host app returning to its home waits
+    /// when another host app took its port there, and says why.
+    #[test]
+    fn a_volume_host_app_waiting_for_its_port_records_why() {
+        let db = AppId::new("db", "default");
+        let other = AppId::new("other", "default");
+        let other_spec = host_app(5432, 1);
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(other.clone(), placed_on(&other_spec, &["n1"]));
+        desired.apps.insert(other, other_spec);
+        desired
+            .last_placed_nodes
+            .insert(db.clone(), vec![NodeId::new("n1")]);
+        desired
+            .apps
+            .insert(db.clone(), with_managed_volume(host_app(5432, 1)));
+
+        let plan = host_pass(&desired, &["n1", "n2"], &[]);
+
+        assert_eq!(decided(&plan, &db), None);
+        assert_eq!(
+            plan.unschedulable.get(&db),
+            Some(&Unschedulable {
+                placed: 0,
+                wanted: 1,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+    }
+
+    /// #2611 review: a home node listed twice for a host app takes only
+    /// one of its replicas; the other is placed on a node with the port free.
+    #[test]
+    fn a_home_listed_twice_takes_one_replica_of_a_host_app() {
+        let db = AppId::new("db", "default");
+        let mut desired = DesiredState::default();
+        desired
+            .last_placed_nodes
+            .insert(db.clone(), vec![NodeId::new("n1"), NodeId::new("n1")]);
+        desired
+            .apps
+            .insert(db.clone(), with_managed_volume(host_app(5432, 2)));
+
+        let plan = host_pass(&desired, &["n1", "n2"], &[]);
+
+        let mut nodes = decided(&plan, &db).expect("db is placed");
+        nodes.sort_unstable();
+        assert_eq!(nodes, ["n1", "n2"]);
     }
 }

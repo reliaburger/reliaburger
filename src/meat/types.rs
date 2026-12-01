@@ -273,7 +273,7 @@ impl fmt::Display for UnplacedReason {
                  call its secret providers or allow its runtime knobs"
             }
             UnplacedReason::HostPortTaken => {
-                "every node that could run it already runs a host app on its port"
+                "every node that could run it already has its port taken"
             }
             UnplacedReason::NoRoom => "no node that can run it has room",
         })

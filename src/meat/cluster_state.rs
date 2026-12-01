@@ -150,6 +150,10 @@ pub struct ClusterStateCache {
     /// The port each host app listens on, on its nodes (#2611). A node
     /// running any instance of one of these apps holds that port.
     host_ports: HashMap<AppId, u16>,
+    /// The host ports each node reports its instances holding, and whose
+    /// instance holds each. These stay held until the node stops the
+    /// instance, whatever desired state says about its app now.
+    reported_ports: HashMap<NodeId, HashMap<u16, AppId>>,
 }
 
 impl ClusterStateCache {
@@ -161,7 +165,23 @@ impl ClusterStateCache {
             capacity_refusals: HashMap::new(),
             job_reservations: HashMap::new(),
             host_ports: HashMap::new(),
+            reported_ports: HashMap::new(),
         }
+    }
+
+    /// Record that `node_id` reported an instance of `app_id` holding host
+    /// port `port`: a host app's own port, or the one the node published a
+    /// container on.
+    pub fn record_reported_port(&mut self, node_id: &NodeId, app_id: &AppId, port: u16) {
+        self.reported_ports
+            .entry(node_id.clone())
+            .or_default()
+            .insert(port, app_id.clone());
+    }
+
+    /// The app whose instance `node_id` reported holding host port `port`.
+    pub fn reported_port_holder(&self, node_id: &NodeId, port: u16) -> Option<&AppId> {
+        self.reported_ports.get(node_id)?.get(&port)
     }
 
     /// Record the port host app `app_id` listens on, or that it listens on
@@ -173,18 +193,24 @@ impl ClusterStateCache {
         };
     }
 
-    /// Whether a host app's instance on `node` holds `port`: one it runs,
-    /// one committed to it, or one reserved this pass. Instances of
-    /// `replacing` don't count.
+    /// Whether an instance on `node` holds host port `port`: one the node
+    /// reports holding it, whatever its app's spec says now (it may have
+    /// been deleted or moved to another port), or one of a host app on that
+    /// port that runs there, is committed there or was reserved there this
+    /// pass. Instances of `replacing` don't count.
     pub fn host_port_taken(
         &self,
         node: &SchedulerNodeState,
         port: u16,
         replacing: Option<&AppId>,
     ) -> bool {
-        node.app_replicas.iter().any(|(app, count)| {
-            *count > 0 && Some(app) != replacing && self.host_ports.get(app) == Some(&port)
-        })
+        let reported = self
+            .reported_port_holder(&node.node_id, port)
+            .is_some_and(|holder| Some(holder) != replacing);
+        reported
+            || node.app_replicas.iter().any(|(app, count)| {
+                *count > 0 && Some(app) != replacing && self.host_ports.get(app) == Some(&port)
+            })
     }
 
     /// Record what job work holds on `node_id`. The caller has already

@@ -33,9 +33,12 @@ addresses, such as `127.0.0.1` or the containers' gateway, as they always
 could. Only one
 process on a node can listen there, so placement puts at most one instance of
 a host app with a `port` on each node, and never two host apps with the same
-`port` on one node. A replica that has nowhere left to go waits, and `relish
+`port` on one node. That holds after a change too: give a host app a port
+another host app on its node uses, or a port to an app with two replicas on
+one node, and the replica that can't bind it moves or waits. A replica that
+has nowhere left to go waits, and `relish
 status` says why: `placed 2 of 3 replicas: every node that could run it
-already runs a host app on its port`. Give such an app no more replicas than
+already has its port taken`. Give such an app no more replicas than
 you have nodes it can run on, or give each app its own port. An image app
 isn't limited this way: its `port` is inside its container. A node refuses a
 host app whose `port` another host app already uses there (`host app
@@ -449,9 +452,9 @@ App: web (namespace default)
 The reason is the first rule no node passes, in the order the scheduler checks
 them: no node is ready, no ready node has the app's `required` labels, none
 runs containers for an image app, none can enforce its egress or DNS needs or
-run its host binary, every one already runs a host app on the port a host app
-listens on (`every node that could run it already runs a host app on its
-port`), or none has room.
+run its host binary, every one already has the port a host app listens on
+taken (`every node that could run it already has its port taken`), or none
+has room.
 `relish wtf` raises an `unschedulable` warning with the same reason, and the
 leader logs it and records a `placement` event once when it starts and once
 when it clears. Add a node, free some room, or relax the constraint, and the

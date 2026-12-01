@@ -116,11 +116,12 @@ pub fn host_port(spec: &AppSpec) -> Option<u16> {
     spec.port.filter(|_| spec.runs_on_host())
 }
 
-/// Whether `node` still has the host port the workload listens on free:
-/// no host app's instance there holds it, counting what it runs, what's
-/// committed to it and what this pass has reserved. `replacing` is an app
-/// whose own instances don't count, because the new one replaces them (a
-/// daemon set's copy). True for a workload with no host port.
+/// Whether `node` still has the host port the workload listens on free (see
+/// [`ClusterStateCache::host_port_taken`]): nothing the node reports holds
+/// it, and no host app on that port runs there, is committed there or was
+/// reserved there this pass. `replacing` is an app whose own instances
+/// don't count, because the new one replaces them (a daemon set's copy).
+/// True for a workload with no host port.
 pub fn host_port_free(
     requirements: &WorkloadRequirements,
     cluster: &ClusterStateCache,
@@ -980,7 +981,7 @@ mod tests {
         assert_eq!(reason, UnplacedReason::HostPortTaken);
         assert_eq!(
             reason.to_string(),
-            "every node that could run it already runs a host app on its port"
+            "every node that could run it already has its port taken"
         );
 
         let mut full = running("full", true, &["/bin/sh"]);
