@@ -747,12 +747,14 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
     assert!(ready, "no leader elected");
     tokio::time::sleep(Duration::from_secs(3)).await;
 
+    // Host apps, so each needs a port of its own: two can't share one on a
+    // node (#2601).
     let config = reliaburger::config::Config::parse(
         r#"
         [app.backend]
         script = "exec sleep 600"
         replicas = 2
-        port = 9898
+        port = 9899
 
         [app.frontend]
         script = "exec sleep 600"
@@ -5233,15 +5235,17 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
     let poll = Duration::from_millis(250);
 
     // Three rounds, each a fresh service, so one lucky catalogue timing
-    // can't pass the test alone.
+    // can't pass the test alone. Each round's queue is a host app on its
+    // own port: two host apps can't share one on a node (#2601).
     for round in 0..3 {
         let queue = format!("queue{round}");
+        let port = 6379 + round;
         let (_file, source) = manifest(&format!(
             r#"
             [app.{queue}]
             script = "exec sleep 600"
             replicas = 2
-            port = 6379
+            port = {port}
 
             [app.worker{round}]
             script = "exec sleep 600"

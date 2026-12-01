@@ -691,6 +691,12 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "a_host_apps_vip_reaches_the_port_it_listens_on",
+    "binary": "reliaburger::ebpf",
+    "test": "a_host_apps_vip_reaches_the_port_it_listens_on"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "agent_drop_fault_refuses_vip_with_eperm",
     "binary": "reliaburger::ebpf",
     "test": "agent_drop_fault_refuses_vip_with_eperm"

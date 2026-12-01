@@ -158,7 +158,7 @@ impl DeployConfig {
             .map(Self::from_spec)
             .unwrap_or_default();
         let managed_volume = spec.volumes.iter().any(|volume| volume.source.is_none());
-        let host_port = spec.port.is_some() && (spec.exec.is_some() || spec.script.is_some());
+        let host_port = spec.port.is_some() && spec.runs_on_host();
         if managed_volume || host_port {
             cfg.strategy = DeployStrategy::Rolling;
             cfg.max_surge = 0;

@@ -21,8 +21,31 @@ binary in `[process_workloads] allowed_binaries`. An image app needs a
 container runtime: runc pulls `image` from a registry and runs it the way
 Kubernetes would (`command` replaces the image's entrypoint, `args` its default
 arguments). The process runtime (`bun --runtime process`) runs host apps only
-and refuses an image app with `needs a container runtime`. Try it from a
-source checkout, with Bun started from the repository root:
+and refuses an image app with `needs a container runtime`.
+
+A host app listens on its `port` on the node itself, and that's where its
+service name, `relish resolve` and the ingress send traffic: `127.0.0.1` on
+its own node, the node's address from others. So a host app must listen on
+all addresses (`0.0.0.0`) to be reachable from other nodes; one that listens
+only on `127.0.0.1` is reachable only from its own. A container on the same node
+can't reach a host app through its service name yet, because `127.0.0.1` in
+a container is the container's own (#2617). Namespace isolation doesn't
+really cover a host app: other namespaces can still reach it at the node's
+addresses, such as `127.0.0.1` or the containers' gateway, as they always
+could. Only one
+process on a node can listen there, so give a host app with a `port` no more
+replicas than you have nodes: placement doesn't know about the port yet
+(#2611), and a second replica on one node fails to bind it. A node refuses a
+host app whose `port` another host app already uses there (`host app
+default/web already listens on port 8080 on this node`), one Bun serves on
+itself (its API, ingress, DNS, registry or cluster ports), or one already
+published for a container. If Bun restarts and finds a surviving host app
+on such a port, it stops that instance and records an event saying why. An
+image app gets a host port of its own from the
+node's range, mapped onto the container's `port`. Before 0.3.5 a host app's
+service pointed at a port from that range, where nothing listened (#2601).
+
+Try it from a source checkout, with Bun started from the repository root:
 
 ```sh
 bun --runtime process --config examples/node/process-runtime.toml

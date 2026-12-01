@@ -249,6 +249,18 @@ pub fn isolation_plan(
 ///
 /// An address two owners claim at once (a stale catalogue meeting a reused
 /// port) becomes contested and denies every namespaced caller.
+///
+/// Nothing is claimed on 127.0.0.1 (#2601). A host app's local backend is
+/// there, and so are the catalogue entries of a node that advertises
+/// loopback, but every network namespace has a 127.0.0.1 of its own and the
+/// connect hook goes by cgroup: a key would deny a container in another
+/// namespace its own `localhost` on that port.
+///
+/// So for a host app this map keys only the node address and port the
+/// catalogue names. The app listens on the node itself, and other
+/// namespaces still reach it at 127.0.0.1, 0.0.0.0, ::1 or the bridge
+/// gateway, as they always could: the VIP's own check is the isolation a
+/// host app has.
 pub fn destination_entries(
     services: &[ServiceEntry],
     catalog: &crate::onion::catalog::EndpointCatalog,
@@ -256,6 +268,9 @@ pub fn destination_entries(
 ) -> std::collections::BTreeMap<DestinationKey, DestinationValue> {
     let mut entries = std::collections::BTreeMap::new();
     let mut claim = |key: DestinationKey, value: DestinationValue| {
+        if key.ip == u32::from(std::net::Ipv4Addr::LOCALHOST).to_be() {
+            return;
+        }
         entries
             .entry(key)
             .and_modify(|current: &mut DestinationValue| {
@@ -1028,6 +1043,38 @@ mod tests {
         assert_eq!(
             plan.namespaces[&crate::onion::vip::name_to_id("frontend")].len(),
             2
+        );
+    }
+
+    /// #2601: a host app is published at 127.0.0.1 on its own port, and a
+    /// single-node cluster's catalogue names the node at 127.0.0.1 too.
+    /// Every network namespace has its own 127.0.0.1, and the connect hook
+    /// goes by cgroup, not namespace, so a key there would deny a container
+    /// in another namespace its own `localhost:8080`. No key is claimed on
+    /// 127.0.0.1; the other loopback addresses still are.
+    #[test]
+    fn the_hosts_own_loopback_address_claims_no_destination() {
+        let mut host_app = make_service("web", "a", 7, 70, None);
+        host_app.backends[0].node_ip = Ipv4Addr::LOCALHOST;
+        host_app.backends[0].host_port = 8080;
+        host_app.backends[0].local = true;
+        let catalog = catalog_with(
+            "a",
+            "web",
+            Ipv4Addr::new(127, 128, 0, 7),
+            &[
+                ("this-node", Ipv4Addr::LOCALHOST, 8080),
+                ("other-node", Ipv4Addr::new(127, 0, 0, 72), 8080),
+            ],
+        );
+        let entries = destination_entries(&[host_app], &catalog, &[]);
+        assert_eq!(
+            entries.get(&DestinationKey::new(Ipv4Addr::LOCALHOST, 8080)),
+            None
+        );
+        assert!(
+            entries.contains_key(&DestinationKey::new(Ipv4Addr::new(127, 0, 0, 72), 8080)),
+            "{entries:?}"
         );
     }
 

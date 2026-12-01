@@ -11175,6 +11175,143 @@ async fn adopted_instance_port_is_reserved() {
     assert!(agent.supervisor.port_allocator.is_allocated(30123).await);
 }
 
+/// A recorded host app instance, published on its own port 8080 (#2601).
+fn host_adoption_record(instance: &str, app: &str) -> crate::grill::records::InstanceRecord {
+    let mut record = adoption_record(instance, app, false);
+    record.oci_spec.host_process = true;
+    record.host_port = Some(8080);
+    record
+}
+
+/// #2601: two surviving replicas of one host app share its port after a
+/// restart, as they did before it, until the last one retires.
+#[tokio::test]
+async fn adopted_host_app_replicas_share_their_port() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let dir = tempfile::tempdir().unwrap();
+    agent.set_records_dir(dir.path().to_path_buf());
+    for instance in ["default__web-0", "default__web-1"] {
+        let mut record = host_adoption_record(instance, "web");
+        record.replica_index = u32::from(instance.ends_with('1'));
+        crate::grill::records::write_record(dir.path(), &record).unwrap();
+        grill.set_adopt_result(&InstanceId(instance.into()), true);
+    }
+    assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 2);
+    let allocator = agent.supervisor.port_allocator.clone();
+    agent
+        .supervisor
+        .retire_instance(&InstanceId("default__web-0".into()))
+        .await;
+    assert!(allocator.is_allocated(8080).await);
+    agent
+        .supervisor
+        .retire_instance(&InstanceId("default__web-1".into()))
+        .await;
+    assert!(!allocator.is_allocated(8080).await);
+}
+
+/// The launch spec of an instance awaiting startup retirement: a host
+/// app's or a container's.
+fn retiring_launch_spec(
+    instance: &str,
+    app: &str,
+    host_process: bool,
+) -> crate::grill::oci::OciSpec {
+    let mut spec = adoption_record(instance, app, false).oci_spec;
+    spec.host_process = host_process;
+    spec
+}
+
+/// A container waiting for its startup retirement keeps its published port
+/// until the retirement releases it. A host app's port is its declared one,
+/// which its app, another host app or Bun itself may hold by now, so a
+/// retiring host app holds nothing and disturbs no one's claim (#2601).
+#[tokio::test]
+async fn only_a_retiring_container_holds_its_port() {
+    let (agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    let allocator = agent.supervisor.port_allocator.clone();
+    allocator
+        .share(8080, &crate::meat::AppId::new("api", "default"))
+        .await
+        .unwrap();
+    // `default__api-g2-0` reads as generation 2 of `api`, but is replica 0
+    // of `api-g2`: whichever it is, it takes no claim and is refused none.
+    let spec = retiring_launch_spec("default__api-g2-0", "api-g2", true);
+    agent.hold_retiring_port(8080, &spec).await.unwrap();
+    allocator.release(8080).await.unwrap();
+    assert!(
+        !allocator.is_allocated(8080).await,
+        "a second claim was taken"
+    );
+
+    let db = retiring_launch_spec("default__db-0", "db", false);
+    agent.hold_retiring_port(30123, &db).await.unwrap();
+    assert!(allocator.is_allocated(30123).await);
+}
+
+/// Two different host apps recorded on one port can't both run: the one
+/// adopted second is stopped and retired, and Bun starts.
+#[tokio::test]
+async fn adoption_retires_a_second_host_app_on_the_same_port() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let dir = tempfile::tempdir().unwrap();
+    agent.set_records_dir(dir.path().to_path_buf());
+    for app in ["web", "api"] {
+        let record = host_adoption_record(&format!("default__{app}-0"), app);
+        crate::grill::records::write_record(dir.path(), &record).unwrap();
+        grill.set_adopt_result(&InstanceId(record.instance_id), true);
+    }
+    assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 1);
+    assert_eq!(agent.supervisor.list_instances().len(), 1);
+    assert_eq!(
+        crate::grill::records::load_records(dir.path())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A host app that survived a restart on a port Bun now serves on itself
+/// (ingress turned on at 80, say) can't keep it. It's stopped and retired
+/// with a reason, and Bun starts, instead of refusing to start at all.
+#[tokio::test]
+async fn adoption_retires_a_host_app_on_a_port_bun_now_serves() {
+    let (tx, rx) = mpsc::channel(8);
+    let grill = MockGrill::new();
+    let mut agent = BunAgent::new(
+        grill.clone(),
+        PortAllocator::new(30000, 31000).excluding([8080]),
+        rx,
+        CancellationToken::new(),
+    );
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    let dir = tempfile::tempdir().unwrap();
+    agent.set_records_dir(dir.path().to_path_buf());
+    let record = host_adoption_record("default__web-0", "web");
+    crate::grill::records::write_record(dir.path(), &record).unwrap();
+    grill.set_adopt_result(&InstanceId(record.instance_id), true);
+    assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 0);
+    assert!(agent.supervisor.list_instances().is_empty());
+    assert!(
+        crate::grill::records::load_records(dir.path())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        events
+            .read()
+            .await
+            .recent(10, None, None)
+            .iter()
+            .any(|event| event.message.contains("8080")),
+        "no event says why web-0 was stopped"
+    );
+    drop(tx);
+}
+
 #[tokio::test]
 async fn adoption_never_clobbers_a_tracked_instance() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
@@ -14859,4 +14996,25 @@ async fn deploy_history_spans_the_time_the_deploy_took() {
 
     shutdown.cancel();
     task.await.unwrap();
+}
+
+/// #2601: a host app's local backend is where the instance itself listens,
+/// 127.0.0.1 on the port it holds, decided from the instance and not from
+/// the app's spec. A rollout stores the new spec before its replacement
+/// starts, so a redeploy from a host app to an image app (or back) must not
+/// move the old instance's backend to the new version's port.
+#[tokio::test]
+async fn a_host_apps_local_backend_follows_the_instance_not_the_new_spec() {
+    let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    // The new version, an image app on another port, already deployed.
+    let next: AppSpec = toml::from_str("image = \"myapp:v2\"\nport = 9090\n").unwrap();
+    agent
+        .deployed_specs
+        .insert(("web".into(), "default".into()), next);
+    let web = crate::onion::service_id::ServiceId::new("default", "web");
+    let backend = agent.local_backend(&InstanceId("default__web-0".into()), &web, None, 8080, true);
+    assert_eq!(
+        (backend.node_ip, backend.host_port),
+        (std::net::Ipv4Addr::LOCALHOST, 8080)
+    );
 }

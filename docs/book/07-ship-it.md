@@ -493,7 +493,7 @@ The fix is one more condition in `DeployConfig::for_app`:
 
 ```rust
 let managed_volume = spec.volumes.iter().any(|volume| volume.source.is_none());
-let host_port = spec.port.is_some() && (spec.exec.is_some() || spec.script.is_some());
+let host_port = spec.port.is_some() && spec.runs_on_host();
 if managed_volume || host_port {
     cfg.strategy = DeployStrategy::Rolling;
     cfg.max_surge = 0;
@@ -502,6 +502,51 @@ if managed_volume || host_port {
 ```
 
 An image app is left alone: on runc each instance gets its own address and Bun allocates it a host port of its own, so v1 and v2 never compete for one. The `proc-rollout.toml` example had always asked for `max_surge = 0` by hand, with a comment explaining why. A rule everyone has to know is a rule Bun should apply. The tests are a unit test of `for_app` and an integration test that deploys `testapp` on a fixed port through a real `ProcessGrill`, redeploys it and checks that v2 now answers on that port.
+
+### Where the service points
+
+Fixing #2599 raised a question nobody had checked: when something *else* reaches a host app, through its service name or the ingress, which port does it land on? Bun gives every instance with a `port` a host port from the node's allocator (10000 to 32767 by default). For an image app that's the right answer, because runc maps the allocated port onto the container's `port`, and the backend Bun publishes is that mapping. A host app has no mapping. `ProcessGrill` never looks at `port_mapping`, the app isn't told the allocated number, and it listens on the `port` it was given. Bun published `127.0.0.1:<allocated>` all the same, so the ingress answered 502 and the eBPF connect hook sent a VIP's traffic to a port nobody listened on (#2601).
+
+The ingress tests had been working around it for months. Their harness pinned the allocator's range to exactly the port a stand-in listener held, with a comment calling the allocated port "a fiction unless the process really listens there". A fixture that has to explain why the real path can't be used is a bug report nobody filed.
+
+The two ways out were to tell the app its allocated port (a `PORT` variable, as Heroku does) or to publish the port the app already listens on. The first changes what every host app has to do, and a host binary the operator didn't write won't read our variable. So a host app's instance now claims its own `port`:
+
+```rust
+pub(crate) async fn claim_host_port(
+    &self,
+    spec: &AppSpec,
+    app: &crate::meat::AppId,
+) -> Result<Option<u16>, crate::grill::port::PortError> {
+    let Some(port) = spec.port else {
+        return Ok(None);
+    };
+    if spec.runs_on_host() {
+        self.port_allocator.share(port, app).await?;
+        return Ok(Some(port));
+    }
+    self.port_allocator.allocate().await.map(Some)
+}
+```
+
+`let ... else` is Rust's guard clause: bind the pattern or run the `else` block, which has to leave the function. The local backend and the report the leader builds the cluster catalogue from read the instance's `host_port` as it is, so they now agree with where the app listens without knowing what kind of app it is. Only the code that holds a port again after a restart has to know: adoption and startup retirement check the launch's `host_process` flag, because a host app's port is shared and a container's is its own. Both a fresh deploy and a rolling replacement go through `claim_host_port`, so they can't disagree.
+
+Why `share` and not `reserve`? The first version reserved the port outright, so a second claim failed with `port 8080 is already reserved`. That felt honest: two processes can't both listen on 8080. The cluster suite disagreed. Placement doesn't know a host app's port is a per-node resource, so it happily puts two replicas of one host app on a node. Refusing the second turned a replica that fails to bind (and says so) into an orchestrator retrying a deploy forever. The node isn't the place to fix a placement rule (#2611), so the allocator learned a second kind of hold: a shared port remembers which app holds it and counts that app's claims, stays out of `allocate`'s hands while any remain, and goes back to the pool when the last instance holding it retires.
+
+Sharing has limits, and a review of the first version found where. Two *different* host apps on one port are worse than two replicas of one: each one's service routes to whichever process won the bind, and its health check is answered by the other app. So `share` takes the owning `AppId`, and another app's claim is refused by name, `host app default/web already listens on port 8080 on this node`. A port Bun serves on itself (80, 443, 53, the registry's, the API's) is refused too, or a host app's service would take over the destinations of Bun's own listeners. And a port an image app was allocated can't be shared, because its DNAT rule would shadow the host app; that refusal now says "published for a container" instead of a bare "already reserved". The `excluded` set was already there for `allocate`; `share` had simply forgotten to look at it.
+
+A second review asked about the callers that *aren't* in the host's network namespace. A host app's local backend is `127.0.0.1:8080`, and that's right for the ingress and for other host apps. A container has a network namespace of its own. When it dials the host app's VIP, the connect hook prefers the healthy local backend and rewrites the connection to `127.0.0.1:8080`, which is the *container's* loopback. If the container happens to listen on 8080 itself, it quietly talks to itself; otherwise it gets `ECONNREFUSED`. The tests hadn't caught it, because they all dialled from the test process, in the host's namespace. A new eBPF test dials from a cgroup in a network namespace of its own, the way a container does, and fails.
+
+This isn't new with #2601: the allocated port was unreachable from a container too. We tried publishing a host app at an address of the node's own instead: its advertised address, or the containers' bridge gateway on a node that advertises loopback. A third review took that apart. The gateway only exists while some container's veth holds it, so on a node with no container running, the ingress timed out where `127.0.0.1` used to work. The node firewall's input chain drops traffic that arrives from a veth for ports inside the allocator's range. A backend already journalled before a restart kept its old address. And rootless runc's slirp network reaches the host differently again. No one published address serves a caller in the host's namespace and a caller in a container's. The fix that would is per-caller: the connect hook knows the caller's cgroup, so it could rewrite a host app's backend to `127.0.0.1` for host processes and to an address the caller can route to for containers.
+
+So the gap is known and open: #2617. Until it's fixed, a container that needs a host app on its own node can't use the service name. The ignored eBPF test is waiting for the fix.
+
+The isolation map is the other half of this. `destination_entries` writes a `DestinationKey` for every backend address, so the connect hook can refuse a caller from another namespace that dials a service's real address instead of its VIP. A key on `127.0.0.1:8080` owned by a host app in namespace `a` would make a container in namespace `b` get `EPERM` from its *own* `localhost:8080`, since the hook knows a caller only by its cgroup, not its network namespace. With a random allocated port that was rare; with everyone's favourite port it's common. So `destination_entries` claims nothing on `127.0.0.1`, for a host app's local backend or for the catalogue of a node that advertises loopback.
+
+That map protects less than it might look. For a host app, only the node address and port the catalogue names, `node_ip:8080`, is keyed. A container in another namespace can still reach the host app at the bridge gateway, and another host app can reach it at `127.0.0.1`, `0.0.0.0` or `::1`, because a host app listens on the node itself, and only one of its addresses is in the map. That was just as true before this change: a host app's real port was never keyed at all. Namespace isolation is a property of containers. A host app shares the node's network with everything on it, and the VIP's own check is the only one that holds for it.
+
+Restarts needed the same care. When Bun restarts, it adopts its surviving instances and holds their ports again, and a host app now holds its declared port, which may since have become someone else's: another host app that came up meanwhile, or one of Bun's own ports after an operator turned the ingress on at 80. The first version answered with an error from adoption, and Bun's startup failed on it, then failed again under systemd, in a loop. Now that instance is stopped and retired with an event that says which port and why, and Bun starts without it. Records load in instance-id order, so which of two clashing survivors keeps the port is the same on every start. An instance waiting for its startup retirement holds no port at all if it's a host app: it's on its way out, and its port was never the allocator's to hand out. That also retired a parser. The first version named the retiring instance's app by reading its id, and `default__api-g2-0` reads as generation 2 of `api` as easily as replica 0 of `api-g2`. A name that can't be parsed back reliably isn't an owner.
+
+The regression tests run `testapp` as a `script` app on a port outside the allocator's range. One asks for it by host name through a real ingress listener, one resolves the service and connects to the backend it names, and one, in the Linux eBPF suite, connects to the service's VIP from the host's network namespace and lets the kernel's connect hook pick the backend. All three failed before the change: the ingress with 879 consecutive 502s, the VIP with `Connection refused` for 20 seconds. The ingress harness lost its workaround in the same change.
 
 ### "Healthy" has to mean the app answered
 
