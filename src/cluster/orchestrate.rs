@@ -3190,25 +3190,25 @@ fn spawn_placement_reconciler_with_io_timeout(
                         }
                     }
                 };
+                // Every instance runs the version it ran before, so this
+                // node is converged on that again, and reports it.
                 if let Err(DeployWaitError::RolloutAborted {
-                    rolled_back,
-                    reason,
+                    rolled_back: true, ..
                 }) = &outcome
+                    && let Some(before @ AssignmentState::Applied { .. }) = &converged_before
                 {
-                    // Every instance runs the version it ran before, so this
-                    // node is converged on that again, and reports it.
-                    if *rolled_back
-                        && let Some(before @ AssignmentState::Applied { .. }) = &converged_before
-                    {
-                        let mut next = applied.clone();
-                        next.insert(key.clone(), before.clone());
-                        match persist_placements(checkpoint_path.as_deref(), &next).await {
-                            Ok(()) => applied = next,
-                            Err(error) => {
-                                crate::diag!("orchestrator: cannot record the rollback: {error}")
-                            }
+                    let mut next = applied.clone();
+                    next.insert(key.clone(), before.clone());
+                    match persist_placements(checkpoint_path.as_deref(), &next).await {
+                        Ok(()) => applied = next,
+                        Err(error) => {
+                            crate::diag!("orchestrator: cannot record the rollback: {error}")
                         }
                     }
+                }
+                let outcome =
+                    rollout_of_a_new_version(outcome, converged_before.as_ref(), &version);
+                if let Err(DeployWaitError::RolloutAborted { reason, .. }) = &outcome {
                     let report = crate::cluster::rollout::RolloutFailureReport {
                         app_name: key.0.clone(),
                         namespace: key.1.clone(),
@@ -3268,15 +3268,42 @@ fn spawn_placement_reconciler_with_io_timeout(
 /// in flight or halted, a newer version) stays as it is until the rollout
 /// reaches this node.
 fn held_assignment_applies(state: Option<&AssignmentState>, held: &AppSpec) -> bool {
-    match state {
-        None => true,
-        Some(AssignmentState::Pending) => false,
-        Some(AssignmentState::Applied { fingerprint }) => {
-            serde_json::from_str::<AppSpec>(fingerprint).is_ok_and(|ran| {
-                crate::meat::deploy_types::rollout_fingerprint(&ran)
-                    == crate::meat::deploy_types::rollout_fingerprint(held)
-            })
+    state.is_none()
+        || converged_on_version(state, &crate::meat::deploy_types::rollout_fingerprint(held))
+}
+
+/// Whether `state` says this node finished deploying the version whose
+/// [`rollout_fingerprint`](crate::meat::deploy_types::rollout_fingerprint)
+/// is `version`, at whatever share.
+fn converged_on_version(state: Option<&AssignmentState>, version: &str) -> bool {
+    matches!(state, Some(AssignmentState::Applied { fingerprint })
+        if serde_json::from_str::<AppSpec>(fingerprint)
+            .is_ok_and(|ran| crate::meat::deploy_types::rollout_fingerprint(&ran) == version))
+}
+
+/// A deploy's outcome with an aborted roll of the version this node had
+/// already converged on (`converged_before`) turned back into the error
+/// that stopped it (#2609).
+///
+/// A share that grows, on a node whose replicas can't take it in place,
+/// redeploys the version they already run. If that roll can't start, the
+/// node keeps what it ran: no new version was tried, so none failed, and
+/// the leader mustn't mark the app `RolloutFailed` and say it rolled back.
+/// The cause, most often the node's capacity refusal, is the outcome: the
+/// leader moves the replica that didn't fit, and the app reads
+/// "unschedulable: placed N of M replicas" if no node has room.
+fn rollout_of_a_new_version(
+    outcome: Result<(), DeployWaitError>,
+    converged_before: Option<&AssignmentState>,
+    version: &str,
+) -> Result<(), DeployWaitError> {
+    match outcome {
+        Err(DeployWaitError::RolloutAborted { reason, cause, .. })
+            if converged_on_version(converged_before, version) =>
+        {
+            Err(cause.map_or(DeployWaitError::Failed(reason), |cause| *cause))
         }
+        other => other,
     }
 }
 
@@ -3620,8 +3647,13 @@ enum DeployWaitError {
     WatcherLost(String),
     /// A rollout over running instances failed and was cleaned up:
     /// `rolled_back` when every instance runs the previous version again.
+    /// `cause` is the error that stopped it, when the node sent one first.
     #[error("{reason}")]
-    RolloutAborted { rolled_back: bool, reason: String },
+    RolloutAborted {
+        rolled_back: bool,
+        reason: String,
+        cause: Option<Box<DeployWaitError>>,
+    },
 }
 
 /// The kind of capacity refusal a deploy stream's error status names, if
@@ -3663,18 +3695,20 @@ async fn deploy_outcome(
             } => {
                 // The abort says what happened to the instances; the first
                 // error says why. The leader's mark needs both (#1111).
-                let reason = match failure {
-                    Some(
-                        DeployWaitError::Failed(cause)
-                        | DeployWaitError::CapacityRefused { message: cause, .. },
-                    ) => {
-                        format!("{cause}; {reason}")
-                    }
-                    _ => reason,
+                let cause = failure.take().filter(|cause| {
+                    matches!(
+                        cause,
+                        DeployWaitError::Failed(_) | DeployWaitError::CapacityRefused { .. }
+                    )
+                });
+                let reason = match &cause {
+                    Some(cause) => format!("{cause}; {reason}"),
+                    None => reason,
                 };
                 failure = Some(DeployWaitError::RolloutAborted {
                     rolled_back,
                     reason,
+                    cause: cause.map(Box::new),
                 });
             }
             ApplyEvent::Error {
@@ -5634,7 +5668,7 @@ image = "busybox:latest"
         drop(tx);
         assert!(matches!(
             deploy_outcome(rx, Duration::from_secs(5)).await,
-            Err(DeployWaitError::RolloutAborted { rolled_back: true, ref reason })
+            Err(DeployWaitError::RolloutAborted { rolled_back: true, ref reason, .. })
                 if reason.ends_with("rolled back — old instances preserved")
         ));
     }
@@ -5695,6 +5729,90 @@ image = "busybox:latest"
             Err(DeployWaitError::RolloutAborted { ref reason, .. })
                 if reason == "rolled back — old instances preserved"
         ));
+    }
+
+    /// The events a node sends when a roll of `web` can't reserve room for
+    /// its first replacement: the capacity refusal, then the abort.
+    async fn capacity_refused_roll() -> Result<(), DeployWaitError> {
+        let (tx, rx) = mpsc::channel(4);
+        for event in [
+            ApplyEvent::Error {
+                status: Some(crate::bun::CAPACITY_FULL_STATUS),
+                message: "node capacity cannot admit cpu=1000m mem=16Mi; \
+                          available cpu=500m mem=1314Mi"
+                    .into(),
+            },
+            ApplyEvent::RolloutAborted {
+                app: "web".into(),
+                rolled_back: true,
+                reason: "rolled back — old instances preserved".into(),
+            },
+            ApplyEvent::Error {
+                status: None,
+                message: "rolled back — old instances preserved".into(),
+            },
+        ] {
+            tx.send(event).await.unwrap();
+        }
+        drop(tx);
+        deploy_outcome(rx, Duration::from_secs(5)).await
+    }
+
+    fn web_spec(image: &str, replicas: u32) -> AppSpec {
+        toml::from_str(&format!("image = \"{image}\"\nreplicas = {replicas}\n")).unwrap()
+    }
+
+    fn applied_at(spec: &AppSpec) -> AssignmentState {
+        AssignmentState::Applied {
+            fingerprint: serde_json::to_string(spec).unwrap(),
+        }
+    }
+
+    /// #2609: a scale-up whose share this node couldn't fit redeployed the
+    /// version it already ran. Its abort isn't a failed rollout: nothing
+    /// new was rolled out, so nothing rolled back. The outcome is the
+    /// node's capacity refusal, which moves the replica elsewhere, and the
+    /// leader isn't told the spec failed (it used to read "RolloutFailed …
+    /// rolled back — old instances preserved" while 9 of 12 ran).
+    #[tokio::test]
+    async fn an_aborted_redeploy_of_the_version_the_node_ran_is_its_capacity_refusal() {
+        let before = applied_at(&web_spec("nginx:1", 3));
+        let version = crate::meat::deploy_types::rollout_fingerprint(&web_spec("nginx:1", 4));
+
+        let outcome =
+            rollout_of_a_new_version(capacity_refused_roll().await, Some(&before), &version);
+
+        let Err(DeployWaitError::CapacityRefused { kind, message }) = outcome else {
+            panic!("the capacity refusal must be the outcome: {outcome:?}");
+        };
+        assert_eq!(
+            kind,
+            crate::bun::execution_budget::CapacityRefusalKind::Full
+        );
+        assert_eq!(
+            message,
+            "node capacity cannot admit cpu=1000m mem=16Mi; available cpu=500m mem=1314Mi"
+        );
+    }
+
+    /// #2609: a new version's abort is still a failed rollout, with the
+    /// reason the leader marks it by.
+    #[tokio::test]
+    async fn an_aborted_rollout_of_a_new_version_stays_a_rollout_failure() {
+        let version = crate::meat::deploy_types::rollout_fingerprint(&web_spec("nginx:2", 3));
+        for before in [
+            Some(applied_at(&web_spec("nginx:1", 3))),
+            Some(AssignmentState::Pending),
+            None,
+        ] {
+            let outcome =
+                rollout_of_a_new_version(capacity_refused_roll().await, before.as_ref(), &version);
+            assert!(
+                matches!(&outcome, Err(DeployWaitError::RolloutAborted { reason, .. })
+                    if reason.ends_with("rolled back — old instances preserved")),
+                "{before:?}: {outcome:?}"
+            );
+        }
     }
 
     /// The reconciler waits long enough for a large share to roll and, if
