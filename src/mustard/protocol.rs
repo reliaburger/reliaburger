@@ -153,9 +153,6 @@ struct RetainedFloor {
     logged: bool,
 }
 
-/// An indirect probe this node is running for a peer: when `target`
-/// acknowledges our PING before `expires`, we forward the ACK to
-/// `requester`.
 /// Where a peer behind us stands in our table (#2442, #1413).
 #[derive(Debug, Clone, Copy)]
 struct PeerCursor {
@@ -163,11 +160,11 @@ struct PeerCursor {
     next: usize,
     /// When we last answered it with more than a window.
     served: Instant,
-    /// Whether that answer was a join page: a joiner part-way through our
-    /// table carries on paging to the end, however few members it lacks.
-    paging: bool,
 }
 
+/// An indirect probe this node is running for a peer: when `target`
+/// acknowledges our PING before `expires`, we forward the ACK to
+/// `requester`.
 #[derive(Debug, Clone)]
 struct PendingRelay {
     target: NodeId,
@@ -242,6 +239,27 @@ impl ImplausibleLog {
         self.unreported = 0;
         self.last_logged = Some(now);
     }
+}
+
+/// Record where `requester`'s next page or window starts and when it was
+/// served, forgetting the requester served longest ago if `cursors` is
+/// full: at most [`MAX_JOIN_CURSORS`] per map.
+fn remember_cursor(
+    cursors: &mut HashMap<NodeId, PeerCursor>,
+    requester: &NodeId,
+    next: usize,
+    now: Instant,
+) {
+    if cursors.len() >= MAX_JOIN_CURSORS && !cursors.contains_key(requester) {
+        let oldest = cursors
+            .iter()
+            .min_by_key(|(_, cursor)| cursor.served)
+            .map(|(node, _)| node.clone());
+        if let Some(oldest) = oldest {
+            cursors.remove(&oldest);
+        }
+    }
+    cursors.insert(requester.clone(), PeerCursor { next, served: now });
 }
 
 /// Sleep until `due`; with nothing due, never wake.
@@ -361,6 +379,14 @@ pub struct MustardNode<T: MustardTransport> {
     /// A peer whose table the last exchange showed to be larger than ours,
     /// and how many more exchanges we spend sweeping through it (#1413).
     sweep: Option<(SocketAddr, usize)>,
+    /// The peer the last sweep went to, and when it began. Another sweep of
+    /// that peer waits a whole `push_pull_interval`, so a gap that never
+    /// closes costs one sweep's budget per interval, not an exchange every
+    /// cycle.
+    last_sweep: Option<(SocketAddr, Instant)>,
+    /// The peer our last push-pull went to: only its datagrams can be the
+    /// reply (#1413).
+    awaiting_reply: Option<SocketAddr>,
     /// The peer of the last push-pull this node started, and how many
     /// members it knew then. While each exchange teaches it at least a
     /// window's worth of new members it is still joining: it syncs again
@@ -369,6 +395,10 @@ pub struct MustardNode<T: MustardTransport> {
     /// Per peer behind us: where its next page or window of our table
     /// starts, and when we last served it one.
     join_cursors: HashMap<NodeId, PeerCursor>,
+    /// Per peer catching up with us: where its next window starts, and when
+    /// we last answered it. Kept apart from `join_cursors`, so peers
+    /// catching up can't evict a joiner part-way through our table.
+    catch_up_cursors: HashMap<NodeId, PeerCursor>,
     /// Where the next outgoing window of the membership table starts, for
     /// tables larger than one exchange carries (`MAX_SYNC_ENTRIES`).
     sync_cursor: usize,
@@ -460,8 +490,11 @@ impl<T: MustardTransport> MustardNode<T> {
             next_push_pull: Instant::now(),
             last_push_pull_at: Instant::now(),
             sweep: None,
+            last_sweep: None,
+            awaiting_reply: None,
             last_push_pull: None,
             join_cursors: HashMap::new(),
+            catch_up_cursors: HashMap::new(),
             sync_cursor: 0,
             sequences: HashMap::new(),
             sequence_floors: HashMap::new(),
@@ -1584,9 +1617,7 @@ impl<T: MustardTransport> MustardNode<T> {
                     sender.send_if_modified(|synced| !std::mem::replace(synced, true));
                 }
                 self.merge_floors(&message.sender, floors, now);
-                if !*wants_reply {
-                    self.note_sync_reply(from, *known_members);
-                }
+                self.note_sync_datagram(from, *wants_reply, *known_members, now);
                 // The entries were merged above like any piggybacked update.
                 // Answer a request with our own table; never answer a reply,
                 // or two nodes would bounce their tables back and forth.
@@ -1773,27 +1804,71 @@ impl<T: MustardTransport> MustardNode<T> {
             self.membership_window()
         };
         self.last_push_pull = Some((address, self.membership.len()));
+        self.awaiting_reply = Some(address);
         self.send_membership(address, true, window, MAX_SYNC_DATAGRAMS)
             .await;
         true
     }
 
-    /// Note what a reply to our push-pull says about the size of its
-    /// sender's table. A peer that holds more members than we do has some
-    /// we lack, and they needn't be its newest; so we sweep its table, one
-    /// exchange per cycle with the same peer, for as many exchanges as it
-    /// takes to see all of it, and stop as soon as a reply shows we've
-    /// caught up (#1413).
-    fn note_sync_reply(&mut self, from: SocketAddr, known_members: u32) {
-        if self.last_push_pull.is_none_or(|(peer, _)| peer != from) {
+    /// Sort a `Sync` datagram from `from` into a reply to our last push-pull
+    /// or not, and note what a reply says (#1413).
+    ///
+    /// Nothing on the wire marks a reply: a request is a burst whose first
+    /// datagram wants a reply and whose others don't, like a reply's. So a
+    /// datagram counts as the reply only if it comes from the peer we last
+    /// asked and that peer hasn't sent a request of its own since; when it
+    /// has, the two bursts can't be told apart, and neither is read as a
+    /// reply until we ask again.
+    fn note_sync_datagram(
+        &mut self,
+        from: SocketAddr,
+        wants_reply: bool,
+        known_members: u32,
+        now: Instant,
+    ) {
+        let Some(peer) = self.awaiting_reply else {
+            return;
+        };
+        if peer != from {
             return;
         }
+        if wants_reply {
+            self.awaiting_reply = None;
+            return;
+        }
+        self.note_sync_reply(from, known_members, now);
+    }
+
+    /// Note what a reply to our push-pull says about its sender's table:
+    /// how many live members it holds. A peer that holds more than we do
+    /// has some we lack, and they needn't be its newest; so we sweep its
+    /// table, one exchange per cycle with the same peer, and stop as soon as
+    /// a reply shows we've caught up (#1413).
+    ///
+    /// Live counts, on both sides: a table also holds down members until
+    /// they're reaped, and an update can't introduce a member as down, so a
+    /// gap made of them never closes. And one budget per sweep, enough
+    /// exchanges for windows to cover the peer's table, with the next sweep
+    /// of the same peer a whole `push_pull_interval` later: a gap that can't
+    /// close (members we hold as dead at a higher incarnation, or a 0.3.4
+    /// peer that counts its down members) costs one sweep per exchange we
+    /// start, not an exchange every cycle. Another peer may start one
+    /// sooner: during a mass join every peer keeps learning members, and a
+    /// node that had to wait out the interval after each budget joined more
+    /// slowly.
+    fn note_sync_reply(&mut self, from: SocketAddr, known_members: u32, now: Instant) {
         let theirs = usize::try_from(known_members).unwrap_or(usize::MAX);
-        if theirs <= self.membership.len() {
+        if theirs <= self.membership.active_len() {
             self.sweep = None;
-        } else if self.sweep.is_none_or(|(peer, _)| peer != from) {
+            return;
+        }
+        let rested = self.last_sweep.is_none_or(|(peer, at)| {
+            peer != from || now.saturating_duration_since(at) >= self.config.push_pull_interval
+        });
+        if self.sweep.is_none() && rested {
             let exchanges = theirs.div_ceil(MAX_SYNC_ENTRIES).min(MAX_SWEEP_EXCHANGES);
             self.sweep = Some((from, exchanges));
+            self.last_sweep = Some((from, now));
         }
     }
 
@@ -1819,14 +1894,16 @@ impl<T: MustardTransport> MustardNode<T> {
         self.config.push_pull_interval / 5
     }
 
-    /// Answer a push-pull request from `requester`, which knows
-    /// `known_members` members:
+    /// Answer a push-pull request from `requester`, which holds
+    /// `known_members` live members (a 0.3.4 node counts its down ones too,
+    /// which only makes it look less behind). Compared with our live count:
     ///
     /// - a page of our whole table if it's joining (it knows more than a
-    ///   page fewer members than we hold live), paged through with a cursor
-    ///   (#2442);
-    /// - our newest members if it's behind by less than that, as many as it
-    ///   lacks plus a window, newest first (#1413);
+    ///   page fewer members than we hold live, or it's part-way through
+    ///   paging), paged through with a cursor (#2442);
+    /// - a catch-up answer if it's behind by less than that: our newest
+    ///   members, as many as it lacks, then the next window of our table
+    ///   from a cursor kept apart from the joiners' (#1413);
     /// - otherwise one anti-entropy window.
     ///
     /// A peer behind us is missing members, and the ones it's most likely
@@ -1847,15 +1924,19 @@ impl<T: MustardTransport> MustardNode<T> {
         let ours = self.membership.len();
         let live = self.membership.active_len();
         let known = usize::try_from(known_members).unwrap_or(usize::MAX);
-        let cursor = self.join_cursors.get(requester).copied();
-        let paging = cursor.is_some_and(|c| c.paging && c.next > 0 && c.next < ours);
+        let page_cursor = self.join_cursors.get(requester).copied();
+        let catch_up_cursor = self.catch_up_cursors.get(requester).copied();
+        // A joiner part-way through our table carries on paging to the end,
+        // however few members it lacks by then.
+        let paging = page_cursor.is_some_and(|c| c.next > 0 && c.next < ours);
         let joining = ours > MAX_SYNC_ENTRIES
             && (known.saturating_add(MAX_JOIN_SYNC_ENTRIES.min(ours / 2)) < live
                 || (paging && known.saturating_add(MAX_SYNC_ENTRIES) < live));
         let behind = ours > MAX_SYNC_ENTRIES && known < live;
-        let paced = cursor.is_some_and(|c| {
-            now.saturating_duration_since(c.served) < self.config.protocol_interval / 2
-        });
+        let paced = [page_cursor, catch_up_cursor]
+            .iter()
+            .flatten()
+            .any(|c| now.saturating_duration_since(c.served) < self.config.protocol_interval / 2);
         if !behind || paced {
             let window = self.membership_window();
             self.send_membership(to, false, window, MAX_SYNC_DATAGRAMS)
@@ -1863,11 +1944,11 @@ impl<T: MustardTransport> MustardNode<T> {
             return;
         }
         if !joining {
-            let start = cursor.map_or(0, |c| c.next);
+            let start = catch_up_cursor.map_or(0, |c| c.next);
             let (answer, next) = self.catch_up_answer(live - known, start);
             self.send_membership(to, false, answer, MAX_JOIN_SYNC_DATAGRAMS)
                 .await;
-            self.remember_join_cursor(requester, next, now, false);
+            remember_cursor(&mut self.catch_up_cursors, requester, next, now);
             return;
         }
         let mut entries: Vec<MembershipUpdate> = self
@@ -1881,7 +1962,7 @@ impl<T: MustardTransport> MustardNode<T> {
             })
             .collect();
         entries.sort_unstable_by(|a, b| a.node_id.cmp(&b.node_id));
-        let start = cursor.map_or(0, |c| c.next);
+        let start = page_cursor.map_or(0, |c| c.next);
         let start = if start >= entries.len() { 0 } else { start };
         let page: Vec<MembershipUpdate> = entries
             .into_iter()
@@ -1891,37 +1972,7 @@ impl<T: MustardTransport> MustardNode<T> {
         let sent = self
             .send_membership(to, false, page, MAX_JOIN_SYNC_DATAGRAMS)
             .await;
-        self.remember_join_cursor(requester, start + sent, now, true);
-    }
-
-    /// Record where `requester`'s next page starts and when it was served,
-    /// forgetting the requester served longest ago if the map is full.
-    fn remember_join_cursor(
-        &mut self,
-        requester: &NodeId,
-        next: usize,
-        now: Instant,
-        paging: bool,
-    ) {
-        if self.join_cursors.len() >= MAX_JOIN_CURSORS && !self.join_cursors.contains_key(requester)
-        {
-            let oldest = self
-                .join_cursors
-                .iter()
-                .min_by_key(|(_, cursor)| cursor.served)
-                .map(|(node, _)| node.clone());
-            if let Some(oldest) = oldest {
-                self.join_cursors.remove(&oldest);
-            }
-        }
-        self.join_cursors.insert(
-            requester.clone(),
-            PeerCursor {
-                next,
-                served: now,
-                paging,
-            },
-        );
+        remember_cursor(&mut self.join_cursors, requester, start + sent, now);
     }
 
     /// What a peer behind us by `missing` members gets (#1413): our newest
@@ -1991,7 +2042,9 @@ impl<T: MustardTransport> MustardNode<T> {
         entries: Vec<MembershipUpdate>,
         max_datagrams: usize,
     ) -> usize {
-        let known_members = u32::try_from(self.membership.len()).unwrap_or(u32::MAX);
+        // Live members only: a table also holds down ones until they're
+        // reaped, which a peer can't learn from us (#1413).
+        let known_members = u32::try_from(self.membership.active_len()).unwrap_or(u32::MAX);
         let mut syncs = self.sync_datagrams(entries, |entries, first| GossipPayload::Sync {
             entries,
             floors: vec![],
@@ -3696,6 +3749,10 @@ mod tests {
     /// anti-entropy interval.
     #[tokio::test]
     async fn a_joiner_pages_through_a_table_larger_than_a_join_page() {
+        // The joiner's probes of members it can't reach mustn't kill them:
+        // a joiner holding members dead would look behind the seed (#1413).
+        let mut joiner_config = fast_config();
+        joiner_config.suspicion_timeout = Duration::from_secs(60);
         let net = InMemoryNetwork::new();
         let joiner_transport = net.register(addr(1)).await;
         let seed_transport = net.register(addr(2)).await;
@@ -3714,7 +3771,7 @@ mod tests {
         let mut joiner = MustardNode::new(
             NodeId::new("joiner"),
             addr(1),
-            fast_config(),
+            joiner_config,
             joiner_transport,
         );
         joiner.add_seed(NodeId::new("seed"), addr(2));
@@ -3863,6 +3920,347 @@ mod tests {
             "still missing members after {cycles} cycles"
         );
         assert_eq!(behind.last_push_pull.map(|(peer, _)| peer), Some(addr(2)));
+    }
+
+    /// A node and a peer that share `shared` members, for the sweep tests:
+    /// slow timers, so nothing is suspected away or reaped mid-test, and
+    /// anti-entropy that is never due by the clock.
+    async fn sweep_pair(
+        shared: u16,
+    ) -> (
+        MustardNode<InMemoryTransport>,
+        MustardNode<InMemoryTransport>,
+    ) {
+        let net = InMemoryNetwork::new();
+        let behind_transport = net.register(addr(1)).await;
+        let peer_transport = net.register(addr(2)).await;
+        let mut config = fast_config();
+        config.suspicion_timeout = Duration::from_secs(600);
+        config.cleanup_timeout = Duration::from_secs(600);
+        config.push_pull_interval = Duration::from_secs(600);
+        let mut peer =
+            MustardNode::new(NodeId::new("peer"), addr(2), config.clone(), peer_transport);
+        let mut behind = MustardNode::new(NodeId::new("behind"), addr(1), config, behind_transport);
+        behind.add_seed(NodeId::new("peer"), addr(2));
+        peer.membership.add_node(
+            NodeId::new("behind"),
+            addr(1),
+            1,
+            BTreeMap::new(),
+            Instant::now(),
+        );
+        for i in 0..shared {
+            for node in [&mut peer, &mut behind] {
+                node.membership.add_node(
+                    NodeId::new(format!("m{i:04}")),
+                    addr(3000 + i),
+                    1,
+                    BTreeMap::new(),
+                    Instant::now(),
+                );
+            }
+        }
+        behind.last_push_pull = Some((addr(2), 0));
+        behind.next_push_pull = Instant::now() + Duration::from_secs(600);
+        (behind, peer)
+    }
+
+    /// Run `cycles` probe cycles of `behind` against `peer` after one
+    /// exchange with it, and count the exchanges `peer` answered.
+    async fn sweep_exchanges(
+        behind: &mut MustardNode<InMemoryTransport>,
+        peer: &mut MustardNode<InMemoryTransport>,
+        cycles: usize,
+    ) -> usize {
+        let (_, mut exchanges) = tokio::join!(
+            behind.push_pull(true),
+            serve(peer, Duration::from_millis(60))
+        );
+        serve(behind, Duration::from_millis(30)).await;
+        for _ in 0..cycles {
+            let ((), requests) = tokio::join!(
+                behind.run_one_cycle(),
+                serve(peer, Duration::from_millis(60))
+            );
+            exchanges += requests;
+            serve(behind, Duration::from_millis(30)).await;
+        }
+        exchanges
+    }
+
+    /// Review of #1413: both sides compared table sizes that count down
+    /// members, so a peer holding ten more `Dead` entries looked ten members
+    /// ahead for ever (an update can't introduce a member as down), and the
+    /// node swept it every cycle. Live counts on both sides: no sweep.
+    #[tokio::test]
+    async fn a_peer_ahead_only_in_down_members_draws_no_sweep() {
+        let (mut behind, mut peer) = sweep_pair(200).await;
+        for i in 0..10u16 {
+            let name = NodeId::new(format!("x{i}"));
+            peer.membership.add_node(
+                name.clone(),
+                addr(5000 + i),
+                1,
+                BTreeMap::new(),
+                Instant::now(),
+            );
+            peer.membership.declare_dead(&name);
+        }
+        let exchanges = sweep_exchanges(&mut behind, &mut peer, 20).await;
+        assert_eq!(exchanges, 1, "swept a peer that had nothing to teach");
+        assert!(behind.sweep.is_none());
+    }
+
+    /// Review of #1413: a gap that can't close (live members the node holds
+    /// as dead at a higher incarnation) re-armed the sweep with every reply.
+    /// A sweep gets one budget, and the next waits a whole anti-entropy
+    /// interval.
+    #[tokio::test]
+    async fn a_sweep_that_cannot_catch_up_stops_at_its_budget() {
+        let (mut behind, mut peer) = sweep_pair(200).await;
+        for i in 0..10u16 {
+            let name = NodeId::new(format!("x{i}"));
+            peer.membership.add_node(
+                name.clone(),
+                addr(5000 + i),
+                1,
+                BTreeMap::new(),
+                Instant::now(),
+            );
+            behind.membership.add_node(
+                name.clone(),
+                addr(5000 + i),
+                5,
+                BTreeMap::new(),
+                Instant::now(),
+            );
+            behind.membership.declare_dead(&name);
+        }
+        let budget = peer.membership.active_len().div_ceil(MAX_SYNC_ENTRIES);
+        let exchanges = sweep_exchanges(&mut behind, &mut peer, 20).await;
+        assert!(
+            exchanges <= budget + 1,
+            "{exchanges} exchanges for a budget of {budget}"
+        );
+        assert!(behind.sweep.is_none());
+    }
+
+    /// Review of #1413: a peer whose sweep is spent can't start another
+    /// until the interval has passed; a different peer can.
+    #[tokio::test]
+    async fn a_spent_sweep_rests_its_peer_but_not_others() {
+        let (mut behind, _peer) = sweep_pair(10).await;
+        let now = Instant::now();
+        behind.note_sync_reply(addr(2), 1_000, now);
+        assert!(behind.sweep.is_some_and(|(peer, _)| peer == addr(2)));
+        behind.sweep = None;
+        behind.note_sync_reply(addr(2), 1_000, now + Duration::from_secs(1));
+        assert!(behind.sweep.is_none(), "the same peer swept again at once");
+        behind.note_sync_reply(addr(3), 1_000, now + Duration::from_secs(1));
+        assert!(behind.sweep.is_some_and(|(peer, _)| peer == addr(3)));
+        behind.sweep = None;
+        let rested = now + behind.config.push_pull_interval;
+        behind.note_sync_reply(addr(2), 1_000, rested);
+        assert!(behind.sweep.is_some_and(|(peer, _)| peer == addr(2)));
+    }
+
+    /// Review of #1413: a 0.3.4 peer answers a join page whenever the
+    /// requester knows a window fewer members than its whole table, down
+    /// ones included, and says its whole table's size. A 0.3.5 node short
+    /// of its down members by more than a window draws a page per exchange;
+    /// the sweep's budget bounds how many, once per interval.
+    #[tokio::test]
+    async fn an_old_peer_paging_on_down_members_draws_a_bounded_sweep() {
+        let (mut behind, peer) = sweep_pair(200).await;
+        let peer_transport = peer.transport;
+        let mut table: Vec<MembershipUpdate> = (0..200u16)
+            .map(|i| MembershipUpdate {
+                node_id: NodeId::new(format!("m{i:04}")),
+                address: addr(3000 + i),
+                state: NodeState::Alive,
+                incarnation: 1,
+            })
+            .collect();
+        table.extend((0..100u16).map(|i| MembershipUpdate {
+            node_id: NodeId::new(format!("x{i:03}")),
+            address: addr(5000 + i),
+            state: NodeState::Dead,
+            incarnation: 1,
+        }));
+        let total = table.len() as u32 + 2;
+        let mut sequence = 0u64;
+        // The 0.3.4 rule: a page if the requester knows a window fewer than
+        // our whole table, else a window; every reply states the whole size.
+        let mut old_peer = async |duration: Duration| -> (usize, usize) {
+            let deadline = tokio::time::Instant::now() + duration;
+            let (mut requests, mut pages) = (0, 0);
+            while tokio::time::Instant::now() < deadline {
+                let Some((from, message)) = peer_transport.try_recv() else {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    continue;
+                };
+                let reply = |payload, sequence: u64| {
+                    let mut reply = GossipMessage::new(NodeId::new("peer"), 1, payload);
+                    reply.sequence = sequence;
+                    reply
+                };
+                match message.payload {
+                    GossipPayload::Ping { .. } => {
+                        sequence += 1;
+                        let ack = reply(
+                            GossipPayload::Ack {
+                                updates: vec![],
+                                relayed_for: None,
+                            },
+                            sequence,
+                        );
+                        peer_transport.send(from, &ack).await.unwrap();
+                    }
+                    GossipPayload::Sync {
+                        wants_reply: true,
+                        known_members,
+                        ..
+                    } => {
+                        requests += 1;
+                        let page = (known_members as usize + MAX_SYNC_ENTRIES) < total as usize;
+                        pages += usize::from(page);
+                        let count = if page {
+                            MAX_JOIN_SYNC_ENTRIES
+                        } else {
+                            MAX_SYNC_ENTRIES
+                        };
+                        for chunk in table
+                            .iter()
+                            .cycle()
+                            .take(count)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .chunks(MAX_PIGGYBACK_UPDATES)
+                        {
+                            sequence += 1;
+                            let sync = reply(
+                                GossipPayload::Sync {
+                                    entries: chunk.to_vec(),
+                                    floors: vec![],
+                                    wants_reply: false,
+                                    known_members: total,
+                                },
+                                sequence,
+                            );
+                            peer_transport.send(from, &sync).await.unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (requests, pages)
+        };
+        let (_, (mut requests, mut pages)) =
+            tokio::join!(behind.push_pull(true), old_peer(Duration::from_millis(60)));
+        serve(&mut behind, Duration::from_millis(30)).await;
+        for _ in 0..20 {
+            let ((), (r, p)) =
+                tokio::join!(behind.run_one_cycle(), old_peer(Duration::from_millis(60)));
+            requests += r;
+            pages += p;
+            serve(&mut behind, Duration::from_millis(30)).await;
+        }
+        let budget = (total as usize).div_ceil(MAX_SYNC_ENTRIES);
+        assert!(
+            requests <= budget + 1,
+            "{requests} requests ({pages} pages) for a budget of {budget}"
+        );
+    }
+
+    /// Review of #1413: after our request to a peer, the peer's own request
+    /// to us (a burst whose later datagrams don't want a reply either) must
+    /// not read as its reply and start a sweep.
+    #[tokio::test]
+    async fn a_peers_request_is_not_taken_for_its_reply() {
+        let (mut behind, _peer) = sweep_pair(10).await;
+        // We have just asked `peer`; what arrives next is its own request.
+        behind.awaiting_reply = Some(addr(2));
+        for (sequence, wants_reply) in [(1, true), (2, false)] {
+            let mut request = GossipMessage::new(
+                NodeId::new("peer"),
+                1,
+                GossipPayload::Sync {
+                    entries: vec![],
+                    floors: vec![],
+                    wants_reply,
+                    known_members: 1_000,
+                },
+            );
+            request.sequence = sequence;
+            behind.handle_message(addr(2), request).await;
+        }
+        assert!(behind.sweep.is_none(), "a request started a sweep");
+    }
+
+    /// Review of #1413: catch-up answers kept their cursors in the joiners'
+    /// 64 slots, so a busy responder evicted a joiner part-way through the
+    /// table and it started again from the first page.
+    #[tokio::test]
+    async fn catching_up_peers_do_not_evict_a_joiners_cursor() {
+        let net = InMemoryNetwork::new();
+        let seed_transport = net.register(addr(2)).await;
+        let joiner = net.register(addr(1)).await;
+        let mut seed =
+            MustardNode::new(NodeId::new("seed"), addr(2), fast_config(), seed_transport);
+        for i in 0..1200u16 {
+            seed.membership.add_node(
+                NodeId::new(format!("m{i:04}")),
+                addr(3000 + i),
+                1,
+                BTreeMap::new(),
+                Instant::now(),
+            );
+        }
+        let request = |sender: &str, known_members: u32| {
+            GossipMessage::new(
+                NodeId::new(sender),
+                1,
+                GossipPayload::Sync {
+                    entries: vec![],
+                    floors: vec![],
+                    wants_reply: true,
+                    known_members,
+                },
+            )
+        };
+        seed.handle_message(addr(1), request("joiner", 1)).await;
+        while joiner.try_recv().is_some() {}
+        let live = seed.membership.active_len() as u32;
+        for i in 0..(MAX_JOIN_CURSORS as u16 + 10) {
+            let name = format!("z{i:03}");
+            seed.membership.add_node(
+                NodeId::new(name.as_str()),
+                addr(9000 + i),
+                1,
+                BTreeMap::new(),
+                Instant::now(),
+            );
+            seed.handle_message(addr(9000 + i), request(&name, live - 3))
+                .await;
+        }
+        tokio::time::sleep(fast_config().protocol_interval).await;
+        seed.handle_message(addr(1), request("joiner", 513)).await;
+        let mut first = None;
+        while let Some((_, reply)) = joiner.try_recv() {
+            if first.is_none() {
+                first = reply.payload.updates().first().map(|u| u.node_id.0.clone());
+            }
+        }
+        let mut names: Vec<String> = seed
+            .membership
+            .iter()
+            .map(|m| m.node_id.0.clone())
+            .collect();
+        names.sort();
+        assert_eq!(
+            first.as_deref(),
+            Some(names[MAX_JOIN_SYNC_ENTRIES].as_str())
+        );
     }
 
     /// #1413: while members keep arriving, a node pulls again after a fifth
