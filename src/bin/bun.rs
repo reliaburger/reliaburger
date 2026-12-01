@@ -203,6 +203,21 @@ fn advertised_ip(config: &NodeConfig) -> Option<std::net::IpAddr> {
     })
 }
 
+/// The address rootful containers on this node use as their gateway, which
+/// is an address of the node's own; `None` without them.
+#[cfg(target_os = "linux")]
+fn container_gateway(runtime: &AnyGrill) -> Option<std::net::Ipv4Addr> {
+    runtime
+        .runc_runtime()
+        .and_then(|runc| runc.dns_gateway_address())
+}
+
+/// No rootful containers run off Linux: macOS runs them in a VM of its own.
+#[cfg(not(target_os = "linux"))]
+fn container_gateway(_runtime: &AnyGrill) -> Option<std::net::Ipv4Addr> {
+    None
+}
+
 /// Build cluster startup parameters from node config.
 ///
 /// Gossip binds/advertises on `advertise_address` (falling back to
@@ -1515,6 +1530,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // the service token exists).
     let mut orchestration = None;
     let mut upgrade_rejoin_rx = None;
+    // Where host apps are published (#2601), read before the runtime moves
+    // into the agent: containers reach the node at its advertised address,
+    // or at their gateway when it advertises loopback.
+    let host_app_address = reliaburger::bun::agent::host_app_backend_address(
+        advertised_ip(&config).unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        container_gateway(&runtime),
+    );
     let mut agent = if cli.cluster {
         let mut params = cluster_params_from_config(&config)?;
         registry_cluster_advertise = Some(params.gossip_addr.ip());
@@ -1685,6 +1707,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // policy and an operator's allowlist would be silently ignored — a
     // config deploy could run an arbitrary host binary through ProcessGrill.
     agent.set_process_config(config.process_workloads.clone());
+    agent.set_host_app_address(host_app_address);
     // `PROVIDER[...]` env values resolve only through the providers
     // `[secret_providers.*]` names (#1123).
     agent.set_secret_providers(reliaburger::sesame::secret_provider::SecretProviders::new(

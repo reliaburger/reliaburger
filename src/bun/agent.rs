@@ -111,6 +111,7 @@ mod resource_faults;
 mod restarts;
 mod retirement;
 mod routing;
+pub use routing::host_app_backend_address;
 mod runtime_inventory;
 mod scale_in_place;
 mod sidecars;
@@ -853,6 +854,10 @@ pub struct BunAgent<G: Grill> {
     /// snapshot so this node resolves services whose backends live elsewhere.
     /// Empty on a single node — the local map is then the whole picture.
     cluster_catalog: crate::onion::catalog::EndpointCatalog,
+    /// Where this node's host apps are published (#2601): an address of the
+    /// node's own that a container in its own network namespace can reach.
+    /// See [`host_app_backend_address`].
+    host_app_address: std::net::Ipv4Addr,
     /// Last confirmed catalogue generation; restart recovery must restore its durable fence.
     cluster_catalog_generation: Option<u64>,
     /// Publisher for service-map snapshots (DNS responder subscribes).
@@ -1205,6 +1210,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             workload_csr_client: None,
             producer_releases: std::collections::HashMap::new(),
             cluster_catalog: crate::onion::catalog::EndpointCatalog::new(),
+            host_app_address: std::net::Ipv4Addr::LOCALHOST,
             cluster_catalog_generation: None,
             service_map_tx: tokio::sync::watch::channel(
                 crate::onion::service_map::ServiceMap::new(),
@@ -1368,6 +1374,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             workload_csr_client: None,
             producer_releases: std::collections::HashMap::new(),
             cluster_catalog: crate::onion::catalog::EndpointCatalog::new(),
+            host_app_address: std::net::Ipv4Addr::LOCALHOST,
             cluster_catalog_generation: None,
             service_map_tx: tokio::sync::watch::channel(
                 crate::onion::service_map::ServiceMap::new(),
@@ -1501,6 +1508,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// Attach process-wide readiness and capability evidence.
     pub fn set_readiness_tracker(&mut self, readiness: crate::bun::readiness::ReadinessTracker) {
         self.readiness = Some(readiness);
+    }
+
+    /// Publish this node's host apps at `address` (#2601), which
+    /// [`host_app_backend_address`] chooses. Until it's set they're
+    /// published at 127.0.0.1, right only on a node with no containers.
+    pub fn set_host_app_address(&mut self, address: std::net::Ipv4Addr) {
+        self.host_app_address = address;
     }
 
     /// Attach the cluster event store used by the TUI and events API.

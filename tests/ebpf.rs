@@ -973,6 +973,159 @@ async fn a_host_apps_vip_reaches_the_port_it_listens_on() {
     shutdown.cancel();
 }
 
+/// A network namespace joined to the host by a veth pair, the way a
+/// container's is: the host side at `10.254.N.1/30`, the namespace side at
+/// `.2`, with its default route through the host. Deleted on drop.
+struct VethNamespace {
+    name: String,
+    host_address: Ipv4Addr,
+}
+
+impl VethNamespace {
+    fn new() -> Self {
+        let tag = std::process::id() % 10_000;
+        let name = format!("rbvip{tag}");
+        let (host_veth, peer) = (format!("rbh{tag}"), format!("rbn{tag}"));
+        let subnet = (std::process::id() % 250) as u8;
+        let host_address = Ipv4Addr::new(10, 254, subnet, 1);
+        let inside = Ipv4Addr::new(10, 254, subnet, 2);
+        // A namespace a killed run left behind; usually there's none.
+        let _ = std::process::Command::new("ip")
+            .args(["netns", "del", &name])
+            .stderr(std::process::Stdio::null())
+            .status();
+        let host_cidr = format!("{host_address}/30");
+        let inside_cidr = format!("{inside}/30");
+        let gateway = host_address.to_string();
+        let steps: [&[&str]; 9] = [
+            &["netns", "add", &name],
+            &[
+                "link", "add", &host_veth, "type", "veth", "peer", "name", &peer,
+            ],
+            &["link", "set", &peer, "netns", &name],
+            &["addr", "add", &host_cidr, "dev", &host_veth],
+            &["link", "set", &host_veth, "up"],
+            &["-n", &name, "addr", "add", &inside_cidr, "dev", &peer],
+            &["-n", &name, "link", "set", &peer, "up"],
+            &["-n", &name, "link", "set", "lo", "up"],
+            &["-n", &name, "route", "add", "default", "via", &gateway],
+        ];
+        for args in steps {
+            let status = std::process::Command::new("ip")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "ip {args:?} failed");
+        }
+        Self { name, host_address }
+    }
+}
+
+impl Drop for VethNamespace {
+    fn drop(&mut self) {
+        // Deleting the namespace deletes the peer, and the pair with it.
+        let _ = std::process::Command::new("ip")
+            .args(["netns", "del", &self.name])
+            .status();
+    }
+}
+
+/// #2601 review: a container dialling a same-node host app's VIP reaches
+/// the app. The connect hook prefers a local backend, and a host app's used
+/// to be 127.0.0.1, which from a container's own network namespace is the
+/// container's own loopback: the connection was refused, or talked to the
+/// container itself. This dials from a cgroup in a namespace of its own,
+/// as a container does; the test above dials from the host's namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_container_reaches_a_same_node_host_app_through_its_vip() {
+    use reliaburger::bun::agent::AgentCommand;
+    use reliaburger::config::Config;
+    use reliaburger::grill::port::PortAllocator;
+    use reliaburger::grill::process::ProcessGrill;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, mpsc};
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let namespace = VethNamespace::new();
+    let probe = ProbeCgroup::new("container-to-host-app");
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    let shutdown = CancellationToken::new();
+    let volumes = TestVolumes::new();
+    let mut agent = test_agent(
+        ProcessGrill::new(),
+        PortAllocator::new(41900, 42000),
+        cmd_rx,
+        shutdown.clone(),
+        volumes.path(),
+    );
+    // The node's address as the namespace sees it, which Bun picks at
+    // startup with `host_app_backend_address`.
+    agent.set_host_app_address(namespace.host_address);
+    let name = root_app_name("ns-vip", volumes.path());
+    let _cgroups = AppCgroups::new("default", &name);
+    agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let agent_task = tokio::spawn(async move { agent.run().await });
+    let _tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
+
+    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = Config::parse(&format!(
+        r#"
+        [app.{name}]
+        script = "exec timeout 60 {testapp} --mode healthy --port {port}"
+        port = {port}
+        env = {{ GREETING = "served-by-the-host-app" }}
+    "#,
+        testapp = env!("CARGO_BIN_EXE_testapp"),
+    ))
+    .unwrap();
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    cmd_tx
+        .send(AgentCommand::Deploy {
+            config,
+            events: ev_tx,
+        })
+        .await
+        .unwrap();
+    while ev_rx.recv().await.is_some() {}
+
+    let vip = VirtualIP::from_service_id(&ServiceId::new("default", name.as_str()));
+    // Join the probe cgroup first: `ip netns exec` mounts a fresh /sys.
+    let dial = format!(
+        "echo $$ > {cgroup}/cgroup.procs && exec ip netns exec {netns} bash -c \
+         'exec 3<>/dev/tcp/{vip}/{port}; printf \"GET /env/GREETING HTTP/1.0\\r\\n\\r\\n\" >&3; \
+         timeout 2 cat <&3'",
+        cgroup = probe.path.display(),
+        netns = namespace.name,
+        vip = vip.0,
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&dial)
+            .output()
+            .unwrap();
+        let reply = String::from_utf8_lossy(&output.stdout);
+        if reply.ends_with("served-by-the-host-app") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a container never reached the host app through its VIP on port {port}: \
+             {reply:?} {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    shutdown.cancel();
+}
+
 /// A `Drop` fault injected through the agent must land in the kernel
 /// `fault_connect_map` and refuse connections to the service VIP with
 /// EPERM — the eBPF fault path, driven end to end (P2). Before the fault

@@ -641,17 +641,26 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         host_port: u16,
         healthy: bool,
     ) -> crate::onion::types::BackendInstance {
+        let spec = self
+            .deployed_specs
+            .get(&(service.name.clone(), service.namespace.clone()));
         let port = if container_ip.is_some() {
-            self.deployed_specs
-                .get(&(service.name.clone(), service.namespace.clone()))
-                .and_then(|spec| spec.port)
-                .unwrap_or(host_port)
+            spec.and_then(|spec| spec.port).unwrap_or(host_port)
         } else {
             host_port
         };
+        // A host app listens on the node itself. 127.0.0.1 would be a
+        // container's own loopback, so it's published at an address of the
+        // node's (#2601). A container with no address of its own (rootless
+        // runc) is reached through its forward on the node's loopback.
+        let node_ip = match container_ip {
+            Some(address) => address,
+            None if spec.is_some_and(|spec| spec.runs_on_host()) => self.host_app_address,
+            None => std::net::Ipv4Addr::LOCALHOST,
+        };
         crate::onion::types::BackendInstance {
             instance_id: instance_id.0.clone(),
-            node_ip: container_ip.unwrap_or(std::net::Ipv4Addr::LOCALHOST),
+            node_ip,
             host_port: port,
             healthy,
             local: true,
@@ -926,5 +935,28 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         self.rebuild_routing_table().await;
         Ok(())
+    }
+}
+
+/// The address a node publishes its host apps at (#2601), from the address
+/// it advertises to the cluster and its containers' bridge gateway, if it
+/// runs rootful containers.
+///
+/// A host app listens on the node itself, and a container in its own
+/// network namespace can't reach it at 127.0.0.1: that's the container's own
+/// loopback. The node's advertised address works from everywhere, and it's
+/// where the cluster catalogue already sends other nodes. A node that
+/// advertises loopback (a single-node or quickstart cluster) is reached from
+/// its containers at their gateway instead. With neither, the node runs no
+/// containers, and 127.0.0.1 reaches every caller there is.
+pub fn host_app_backend_address(
+    advertised: std::net::IpAddr,
+    container_gateway: Option<std::net::Ipv4Addr>,
+) -> std::net::Ipv4Addr {
+    match advertised {
+        std::net::IpAddr::V4(address) if !address.is_loopback() && !address.is_unspecified() => {
+            address
+        }
+        _ => container_gateway.unwrap_or(std::net::Ipv4Addr::LOCALHOST),
     }
 }

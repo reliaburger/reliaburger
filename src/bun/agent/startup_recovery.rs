@@ -40,7 +40,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return Ok(true);
         }
         if let Some(port) = launch.spec.port_mapping {
-            self.hold_retiring_port(id, port.host_port, launch.spec.host_process)
+            self.hold_retiring_port(port.host_port, &launch.spec)
                 .await?;
         }
         self.startup_retirements.push_back(launch);
@@ -51,25 +51,25 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         Ok(true)
     }
 
-    /// Hold the port an instance awaiting startup retirement still
-    /// listens on, until its retirement releases it. A host app's port is
-    /// shared under its app (#2601), which the instance id names.
+    /// Hold the port a container awaiting startup retirement was published
+    /// on, until its retirement releases it, so the allocator can't hand it
+    /// to another container meanwhile.
+    ///
+    /// A host app's port is the one it declared, not one from the
+    /// allocator, and isn't held (#2601). Its app, or another host app, may
+    /// already share it, or Bun may serve on it itself by now; a claim
+    /// refused for either would stop Bun starting, and the instance is on
+    /// its way out anyway. While a host process lingers the allocator's own
+    /// probe of the host skips its port.
     pub(super) async fn hold_retiring_port(
         &self,
-        id: &InstanceId,
         port: u16,
-        host_process: bool,
+        spec: &crate::grill::oci::OciSpec,
     ) -> Result<(), BunError> {
-        let host_app = if host_process {
-            let identity = crate::grill::InstanceIdentity::parse(&id.0)
-                .ok_or_else(|| startup_refusal(format!("cannot name the app {id} belongs to")))?;
-            Some(crate::meat::AppId::new(identity.app, identity.namespace))
-        } else {
-            None
-        };
-        self.supervisor
-            .hold_surviving_port(port, host_app.as_ref())
-            .await?;
+        if spec.host_process {
+            return Ok(());
+        }
+        self.supervisor.hold_surviving_port(port, None).await?;
         Ok(())
     }
 
@@ -93,7 +93,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
             self.retire_instance_artifacts(&original.instance_id)
                 .await?;
-            if let Some(port) = original.spec.port_mapping {
+            // A host app's port was never held (`hold_retiring_port`).
+            if let Some(port) = original
+                .spec
+                .port_mapping
+                .filter(|_| !original.spec.host_process)
+            {
                 // LOOP-INLINE: in-memory lock, no I/O
                 self.supervisor
                     .port_allocator

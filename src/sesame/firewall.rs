@@ -250,12 +250,17 @@ pub fn isolation_plan(
 /// An address two owners claim at once (a stale catalogue meeting a reused
 /// port) becomes contested and denies every namespaced caller.
 ///
-/// Nothing is claimed on 127.0.0.1 (#2601). A host app is published there,
-/// and a single-node cluster's catalogue names the node there, but every
-/// network namespace has a 127.0.0.1 of its own and the connect hook goes
-/// by cgroup: a key would deny a container in another namespace its own
-/// `localhost` on that port. The VIP's own check and the key at the node's
-/// real address still isolate the service.
+/// Nothing is claimed on 127.0.0.1 (#2601). A node that advertises
+/// loopback has its catalogue entries there, but every network namespace
+/// has a 127.0.0.1 of its own and the connect hook goes by cgroup: a key
+/// would deny a container in another namespace its own `localhost` on that
+/// port.
+///
+/// For a host app this map keys only the node address and port it's
+/// published at. The app listens on all of the node's addresses, so other
+/// namespaces still reach it at 127.0.0.1, 0.0.0.0, ::1 or the bridge
+/// gateway, as they always could: the VIP's own check is the isolation a
+/// host app has.
 pub fn destination_entries(
     services: &[ServiceEntry],
     catalog: &crate::onion::catalog::EndpointCatalog,

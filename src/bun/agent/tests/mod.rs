@@ -11163,41 +11163,49 @@ async fn adopted_host_app_replicas_share_their_port() {
     assert!(!allocator.is_allocated(8080).await);
 }
 
-/// An instance waiting for its startup retirement keeps its port: a host
-/// app's shared under the app its id names, a container's alone. The
-/// retirement's release gives the shared port back with its last claim.
+/// The launch spec of an instance awaiting startup retirement: a host
+/// app's or a container's.
+fn retiring_launch_spec(
+    instance: &str,
+    app: &str,
+    host_process: bool,
+) -> crate::grill::oci::OciSpec {
+    let mut spec = adoption_record(instance, app, false).oci_spec;
+    spec.host_process = host_process;
+    spec
+}
+
+/// A container waiting for its startup retirement keeps its published port
+/// until the retirement releases it. A host app's port is its declared one,
+/// which its app, another host app or Bun itself may hold by now, so a
+/// retiring host app holds nothing and disturbs no one's claim (#2601).
 #[tokio::test]
-async fn a_retiring_instance_holds_its_port_by_kind() {
+async fn only_a_retiring_container_holds_its_port() {
     let (agent, _tx, _shutdown, _grill) = test_agent_with_grill();
-    for instance in ["default__web-0", "default__web-1"] {
-        agent
-            .hold_retiring_port(&InstanceId(instance.into()), 8080, true)
-            .await
-            .unwrap();
-    }
-    assert!(
-        agent
-            .hold_retiring_port(&InstanceId("default__api-0".into()), 8080, true)
-            .await
-            .is_err(),
-        "another host app took web's port"
-    );
-    agent
-        .hold_retiring_port(&InstanceId("default__db-0".into()), 30123, false)
+    let allocator = agent.supervisor.port_allocator.clone();
+    allocator
+        .share(8080, &crate::meat::AppId::new("api", "default"))
         .await
         .unwrap();
-    let allocator = agent.supervisor.port_allocator.clone();
+    // `default__api-g2-0` reads as generation 2 of `api`, but is replica 0
+    // of `api-g2`: whichever it is, it takes no claim and is refused none.
+    let spec = retiring_launch_spec("default__api-g2-0", "api-g2", true);
+    agent.hold_retiring_port(8080, &spec).await.unwrap();
     allocator.release(8080).await.unwrap();
-    assert!(allocator.is_allocated(8080).await);
-    allocator.release(8080).await.unwrap();
-    assert!(!allocator.is_allocated(8080).await);
+    assert!(
+        !allocator.is_allocated(8080).await,
+        "a second claim was taken"
+    );
+
+    let db = retiring_launch_spec("default__db-0", "db", false);
+    agent.hold_retiring_port(30123, &db).await.unwrap();
     assert!(allocator.is_allocated(30123).await);
 }
 
-/// Two different host apps recorded on one port can't both be adopted:
-/// the second is refused like any conflicting port, and its record kept.
+/// Two different host apps recorded on one port can't both run: the one
+/// adopted second is stopped and retired, and Bun starts.
 #[tokio::test]
-async fn adoption_refuses_a_second_host_app_on_the_same_port() {
+async fn adoption_retires_a_second_host_app_on_the_same_port() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
     let dir = tempfile::tempdir().unwrap();
     agent.set_records_dir(dir.path().to_path_buf());
@@ -11206,14 +11214,55 @@ async fn adoption_refuses_a_second_host_app_on_the_same_port() {
         crate::grill::records::write_record(dir.path(), &record).unwrap();
         grill.set_adopt_result(&InstanceId(record.instance_id), true);
     }
-    assert!(agent.adopt_recorded_instances().await.is_err());
+    assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 1);
     assert_eq!(agent.supervisor.list_instances().len(), 1);
     assert_eq!(
         crate::grill::records::load_records(dir.path())
             .unwrap()
             .len(),
-        2
+        1
     );
+}
+
+/// A host app that survived a restart on a port Bun now serves on itself
+/// (ingress turned on at 80, say) can't keep it. It's stopped and retired
+/// with a reason, and Bun starts, instead of refusing to start at all.
+#[tokio::test]
+async fn adoption_retires_a_host_app_on_a_port_bun_now_serves() {
+    let (tx, rx) = mpsc::channel(8);
+    let grill = MockGrill::new();
+    let mut agent = BunAgent::new(
+        grill.clone(),
+        PortAllocator::new(30000, 31000).excluding([8080]),
+        rx,
+        CancellationToken::new(),
+    );
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    let dir = tempfile::tempdir().unwrap();
+    agent.set_records_dir(dir.path().to_path_buf());
+    let record = host_adoption_record("default__web-0", "web");
+    crate::grill::records::write_record(dir.path(), &record).unwrap();
+    grill.set_adopt_result(&InstanceId(record.instance_id), true);
+    assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 0);
+    assert!(agent.supervisor.list_instances().is_empty());
+    assert!(
+        crate::grill::records::load_records(dir.path())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        events
+            .read()
+            .await
+            .recent(10, None, None)
+            .iter()
+            .any(|event| event.message.contains("8080")),
+        "no event says why web-0 was stopped"
+    );
+    drop(tx);
 }
 
 #[tokio::test]
@@ -14900,4 +14949,79 @@ async fn deploy_history_spans_the_time_the_deploy_took() {
 
     shutdown.cancel();
     task.await.unwrap();
+}
+
+/// #2601 review: a host app listens on the node itself, and a container in
+/// its own network namespace reaches the node only at an address of the
+/// node's, never at 127.0.0.1, which is the container's own loopback. Its
+/// local backend is published at the node's address.
+#[tokio::test]
+async fn a_host_apps_local_backend_is_the_node_address() {
+    let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    let spec: AppSpec = toml::from_str("script = \"exec my-server\"\nport = 8080\n").unwrap();
+    agent
+        .deployed_specs
+        .insert(("web".into(), "default".into()), spec);
+    let image: AppSpec = toml::from_str("image = \"myapp:v1\"\nport = 8080\n").unwrap();
+    agent
+        .deployed_specs
+        .insert(("db".into(), "default".into()), image);
+    let web = crate::onion::service_id::ServiceId::new("default", "web");
+    let db = crate::onion::service_id::ServiceId::new("default", "db");
+    let id = InstanceId("default__web-0".into());
+
+    // No address set: a node with no container networking, where every
+    // caller is on the node's own loopback.
+    let backend = agent.local_backend(&id, &web, None, 8080, true);
+    assert_eq!(
+        (backend.node_ip, backend.host_port),
+        (std::net::Ipv4Addr::LOCALHOST, 8080)
+    );
+
+    agent.set_host_app_address(std::net::Ipv4Addr::new(10, 0, 0, 5));
+    let backend = agent.local_backend(&id, &web, None, 8080, true);
+    assert_eq!(
+        (backend.node_ip, backend.host_port),
+        (std::net::Ipv4Addr::new(10, 0, 0, 5), 8080)
+    );
+    // A container with no address of its own (rootless runc) keeps its
+    // loopback forward: only host apps move.
+    let backend = agent.local_backend(&InstanceId("default__db-0".into()), &db, None, 30001, true);
+    assert_eq!(backend.node_ip, std::net::Ipv4Addr::LOCALHOST);
+}
+
+/// The address a host app is published at: the node's advertised address,
+/// unless that's loopback (a single-node or quickstart cluster), when
+/// containers reach the node at their bridge gateway; with neither, the
+/// node runs no containers and 127.0.0.1 reaches every caller.
+#[test]
+fn a_host_app_is_published_where_containers_can_reach_the_node() {
+    use std::net::{IpAddr, Ipv4Addr};
+    let gateway = Some(Ipv4Addr::new(10, 0, 0, 1));
+    let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        super::host_app_backend_address(lan, gateway),
+        Ipv4Addr::new(192, 168, 1, 20)
+    );
+    assert_eq!(
+        super::host_app_backend_address(lan, None),
+        Ipv4Addr::new(192, 168, 1, 20)
+    );
+    assert_eq!(
+        super::host_app_backend_address(loopback, gateway),
+        Ipv4Addr::new(10, 0, 0, 1)
+    );
+    assert_eq!(
+        super::host_app_backend_address(loopback, None),
+        Ipv4Addr::LOCALHOST
+    );
+    assert_eq!(
+        super::host_app_backend_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED), gateway),
+        Ipv4Addr::new(10, 0, 0, 1)
+    );
+    assert_eq!(
+        super::host_app_backend_address("::1".parse().unwrap(), None),
+        Ipv4Addr::LOCALHOST
+    );
 }
