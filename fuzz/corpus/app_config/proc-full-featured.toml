@@ -18,11 +18,14 @@
 # Deploy with:
 #   cargo run --bin relish -- apply examples/phase-1/proc-full-featured.toml
 
+# testapp listens on 8080 on the node itself, so a node runs one replica.
+# On a three-node cluster, `replicas = 3` puts one on each; replicas beyond
+# the nodes wait, and `relish status` says why.
 [app.myapp]
 exec = "target/debug/testapp"
 command = ["--mode", "healthy", "--port", "8080"]
 port = 8080
-replicas = 3
+replicas = 1
 
 [app.myapp.health]
 path = "/healthz"
