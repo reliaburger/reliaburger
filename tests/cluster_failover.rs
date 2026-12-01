@@ -684,10 +684,15 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
 /// `drain_timeout` before the kill, the way a real server finishing its
 /// requests does. That holds the rollout between "old instance stopping"
 /// and "new instance finalised" for longer than a report interval.
+///
+/// It's an image app, as the burger demo's `cheese` is: each container has
+/// its own address, so it rolls surge-first. A host app with a port shares
+/// the node's port and rolls stop-first (#2599).
 fn versioned_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
     toml::from_str(&format!(
         r#"
-        script = "trap '' TERM; while true; do sleep 0.2; done"
+        image = "cheese:{version}"
+        command = ["/bin/sh", "-c", "trap '' TERM; while true; do sleep 0.2; done"]
         replicas = 1
         port = {port}
         [env]
