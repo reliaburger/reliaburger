@@ -19,9 +19,10 @@ upgrade started (a one-node cluster, or the last node standing) has nobody to
 hear from, so it counts as rejoined once it leads its own council instead. A
 node that had peers at the start still needs one of them after the swap, so a
 node cut off mid-upgrade reverts rather than committing unseen. The node
-records which case it's in before the swap, so a one-node cluster still
-reverts when the binary it's leaving is 0.3.4 or older, which records
-nothing. Adopted
+records which case it's in before the swap, so a one-node cluster upgrades
+itself from 0.3.5 onwards. A one-node cluster on 0.3.4 should be reinstalled
+rather than upgraded: 0.3.4's upgrade marker lacks the sole-member note, so
+the upgrade rolls back. Adopted
 replicas stay on their node: while a restarted bun's subsystems are still in
 their first start, the leader keeps that node's placements and places nothing
 new there. (Up to 0.2.3, a bun restart in a multi-node cluster could move its

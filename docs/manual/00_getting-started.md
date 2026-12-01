@@ -132,9 +132,10 @@ node still holds back `reserved_memory` (512 MiB) for the OS and Bun. The
 tour's apps fit; a database won't. Builds still run on the node (the tour's
 took under a minute), and a build that runs out of memory is killed before
 Bun is. A setup can't change profile halfway: rerun it with the profile it
-started with. And a one-node cluster, lite or not, can't yet upgrade itself:
-the new Bun waits for a peer to confirm it rejoined, finds none, and goes
-back to the old version.
+started with. A one-node cluster, lite or not, upgrades itself from 0.3.5
+onwards. One on 0.3.4 should be reinstalled rather than upgraded: 0.3.4's
+upgrade marker doesn't note that the node is the only member, so the upgrade
+rolls back.
 
 Setup saves an admin credential for the cluster in `~/.reliaburger/context.json`
 (readable only by you), so every `relish` command on this machine reaches the
