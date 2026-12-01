@@ -1637,7 +1637,7 @@ enum ImageAction {
         #[arg(long)]
         all: bool,
         /// Channel to read instead of the published one.
-        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL)]
+        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL, value_parser = reliaburger::relish::image::parse_channel_url)]
         channel: String,
         /// Check the channel against this Ed25519 public key (PEM) instead
         /// of the release keys, such as a CI lab build's
@@ -1679,7 +1679,7 @@ enum OsAction {
     /// Each node's OS version, and the newest release.
     List {
         /// Channel to read instead of the published one.
-        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL)]
+        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL, value_parser = reliaburger::relish::image::parse_channel_url)]
         channel: String,
         /// Check the channel against this Ed25519 public key (PEM) instead
         /// of the release keys, such as a CI lab build's
@@ -1694,7 +1694,7 @@ enum OsAction {
         /// The version (default: the newest release).
         version: Option<String>,
         /// Channel the nodes read the release from.
-        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL)]
+        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL, value_parser = reliaburger::relish::image::parse_channel_url)]
         channel: String,
         /// Check the channel and the release's SHA256SUMS against this
         /// Ed25519 public key (PEM) instead of the release keys, such as a
@@ -4717,6 +4717,37 @@ mod tests {
             output: cli.output,
             token: cli.token,
         })
+    }
+
+    #[test]
+    fn an_empty_channel_is_refused_at_parse_time() {
+        // `--channel "$channel"` with the variable unset (#2604) printed
+        // "error: : builder error" once the request was built.
+        for args in [
+            &["relish", "os", "upgrade", "--channel", ""][..],
+            &["relish", "os", "list", "--channel", " "],
+            &["relish", "image", "download", "--channel", ""],
+        ] {
+            let error = match Cli::try_parse_from(args) {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("{args:?} parsed"),
+            };
+            assert!(error.contains("--channel"), "{error}");
+        }
+        assert!(Cli::try_parse_from(["relish", "os", "upgrade"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "relish",
+                "os",
+                "upgrade",
+                "--channel",
+                "http://192.168.105.2:8000/os-channel/os-channel.json"
+            ])
+            .is_ok()
+        );
+        // URL syntax is the HTTP client's to judge: the manual's snippets
+        // pass `--channel "$channel"`, which the doc-snippet test parses as is.
+        assert!(Cli::try_parse_from(["relish", "os", "list", "--channel", "$channel"]).is_ok());
     }
 
     #[test]

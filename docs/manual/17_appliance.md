@@ -89,6 +89,8 @@ It saves what an install needs. `--all` also fetches the pieces only OS
 updates use, the kernel image and the `/usr` images, for serving updates
 yourself. `--channel URL` reads another release channel than the published
 one, such as a CI lab build's, and `--key` names the public key that signs it.
+An empty `--channel` (an unset shell variable) is refused before relish
+fetches anything, here and in `relish os list` and `relish os upgrade`.
 
 ### A CI lab build
 
@@ -324,7 +326,9 @@ installer puts the disk first again by itself.
 
 If you leave the network first, it still works, only slower. With the netboot
 server running, an installed machine is told to boot its disk, which costs a
-few seconds. With the server off, the firmware tries every kind of network
+few seconds: its console says `this machine installed already, booting the
+next option`, and the firmware boots the disk straight after. (Before 0.3.5
+iPXE retried that answer every 5 seconds for about a minute and a half.) With the server off, the firmware tries every kind of network
 boot it has before it gives up and boots the disk, which can take minutes.
 
 ## Install
@@ -579,6 +583,8 @@ relish machines claim ~/home-cluster --create --name home \
   cluster ports before they've joined (those ports all need the cluster's
   certificates). Without it, only the machines listed here get through.
 - The machines become `home-1`, `home-2` and `home-3`, in the order given.
+  That's also each machine's host name, in its SSH prompt, its logs and
+  the DHCP leases your router shows.
 - The council, the machines that hold the cluster's state and vote on every
   change, grows to five voters. Five ride out two failures at once. Seven
   would ride out three, but every voter keeps the council's log and votes on
@@ -1085,6 +1091,14 @@ os status` shows the update as failed. When the node later reboots into the
 new version and that boot passes its checks, the failure clears, and
 `relish os resume` counts the node as done.
 
+A version whose tries ran out on a node, after a failed update, can be
+tried again on that node: `relish os resume`, or a new `relish os
+upgrade` to the same version. Staging removes the version's spent entry
+(`+0-2`) from the ESP first, so the retry gets two fresh tries. If the
+version still has no entry with tries left once it's staged, the node
+doesn't reboot, and `relish os status` says the version's entry `has no
+tries left, so systemd-boot wouldn't boot it`.
+
 A try that hangs and is reset, by the deadline, the watchdog or the power
 button, still leaves its journal on the disk, short of its last 10 seconds or so.
 On a lab image, read it over SSH on the next boot with `journalctl -b -1`.
@@ -1128,7 +1142,8 @@ or two later. While a node drains and updates it takes no new work, and
 If a node comes back on its old version, because the new one failed its boot
 check on both tries, or doesn't come back within 45 minutes, the rollout
 pauses and `relish os status` says which node and why. A download that
-stops delivering bytes for a minute (`download stalled for 60 s`), or a
+stops delivering bytes for a minute (`download stalled for 60 s, after N
+bytes in T s`, T counted from the request), or a
 `systemd-sysupdate` that runs past 20 minutes, fails the node's update with
 that reason, so the rollout pauses on it at once rather than after 45 minutes. `relish os resume`
 tries that node again; `relish os abort` stops, leaving each node on the

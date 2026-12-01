@@ -114,8 +114,11 @@ warning. A CI lab build uses it for its throwaway run key.
    30 seconds with `exit 1`, so the firmware moves on to the disk.
 3. `boot.ipxe` over TFTP chains to the HTTP one, carrying the machine's MAC,
    SMBIOS UUID and architecture.
-4. The HTTP `boot.ipxe` answers with either the install script or `exit 1`
-   (§2.4). The install script chains the installer UKI with
+4. The HTTP `boot.ipxe` answers with either the install script or a script
+   that sets `reliaburger-next` and exits 1 (§2.4). An iPXE `exit` ends only
+   the script it's in, so the embedded script checks that setting after its
+   chain fails, and exits to the firmware at once instead of retrying as if
+   no server had answered (#2603). The install script chains the installer UKI with
    `reliaburger.url=`, `reliaburger.ask=http://<server>/disk?mac=…&uuid=…&ticket=…`
    and `reliaburger.done=http://<server>/installed?mac=…&uuid=…&ticket=…`
    (only when the machine sent a MAC or UUID), `reliaburger.reinstall=1` for
@@ -156,7 +159,8 @@ passes the kernel command line, and with Secure Boot on a UKI ignores it.
 - `--for` doesn't cut an install off: when it's up, relish waits up to 20
   more minutes for installs that were sent the install script and haven't
   reported.
-- A recorded machine gets `exit 1` and boots its disk. With `--reinstall` it
+- A recorded machine gets `exit 1`, with `reliaburger-next` set, and boots
+  its disk on relish's first answer. With `--reinstall` it
   gets the installer once per run.
 - A machine whose wipe was declined this run gets a script that boots its
   disk.
@@ -408,6 +412,12 @@ moved away from, and nothing above the device can reach those. The real
 protection is that the seed lives on the disk only from the claim to the end
 of prepare.
 
+A prepared node is named after its node (#2604): `/etc/hostname` and the
+running kernel's host name take `node.name` from `node.toml`, instead of the
+image's `reliaburger`. Prepare does it when it writes `node.toml`, and bun
+on every start on an appliance, so nodes claimed earlier are renamed too. A
+name that isn't a DNS label, or a write that fails, leaves the old name.
+
 ### 3.6 The RBSEED stick
 
 Prepare waits up to 10 seconds for `/dev/disk/by-label/RBSEED`, mounts it
@@ -570,7 +580,10 @@ arriving on a download (there's no limit on a whole download), 1 MiB for
 `SHA256SUMS` and its signature, 20 minutes for `systemd-sysupdate` and 2 for
 the reboot command, whose child is killed when it runs over. The defaults are
 `StagingTimeouts`; tests shorten them. A `Failed` node pauses the rollout with
-its reason, and `resume` starts a fresh attempt.
+its reason, and `resume` starts a fresh attempt. The 60 s is time without a
+byte, reset by every chunk, not time since the download began; a stalled
+download's reason says how many bytes arrived and how long after the request
+(`download stalled for 60 s, after N bytes in T s`, #2418).
 
 The node's progress is in `/var/lib/reliaburger/os-update.json` (Idle,
 Staging, Rebooting, Failed) and in `/v1/version` as `os_version` and
@@ -701,6 +714,23 @@ One case gets less than it could: a fixed version staged over a node stuck
 out of tries, whose first try fails, is out of tries on its second, since
 the stuck entry is no fallback. It's never blessed and stays up as
 `Failed`, rather than having its health checked a second time.
+
+Staging gives a version whose tries ran out fresh ones (#2602). After a
+failed update its entry reads `+0-2`, which still matches
+`10-uki.transfer`, so systemd-sysupdate counts the version installed,
+writes nothing, and systemd-boot skips the entry: before the fix, the
+version could never be staged on that node again, and the reboot came back
+on the old version as if the new one had failed its checks. bun and
+`os-stage` now delete the target's entries with no tries left before they
+run sysupdate. The version is then incomplete rather than installed, and
+sysupdate repairs it: the `/usr` partitions it wrote before are kept ("No
+need to acquire"), and the UKI is written afresh, `+2-0`, from the files
+just checked. Deleting rather than renaming to `+2-0` means the UKI that
+boots is the one checked against the signed sums this time. After
+sysupdate, bun refuses to reboot unless the ESP has an entry of the target
+that's blessed or has tries left; the update then fails with the entry's
+name and "has no tries left". `image/tests/hung-check.sh --restage`
+checks it against the real sysupdate in QEMU.
 
 bun can also save `Failed` for a target the node then runs: the reboot
 command errored or ran past its 2 minutes after sysupdate had put the
