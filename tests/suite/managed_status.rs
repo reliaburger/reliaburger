@@ -80,6 +80,7 @@ async fn managed_status_fails_for_missing_stopped_and_unreachable_nodes() {
                 ingress_port: if port == 18080 { 18081 } else { 18080 },
                 ssh: Vec::new(),
                 registry_port: if port == 15050 { 15051 } else { 15050 },
+                profile: reliaburger::config::node::NodeProfile::Standard,
             },
         )
         .unwrap();
@@ -205,6 +206,7 @@ fn local_status_for_a_missing_cluster_says_so_once_and_exits_5() {
         ingress_port: 18080,
         ssh: Vec::new(),
         registry_port: 15050,
+        profile: reliaburger::config::node::NodeProfile::Standard,
     };
     drop(Operation::open(home.path(), &destroyed).unwrap());
     // `relish local destroy` leaves only the operation lock behind.

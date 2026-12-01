@@ -300,6 +300,7 @@ pub(super) async fn local_node_summary(
     };
     NodeSummary {
         version: running_version(state),
+        profile: state.static_capabilities.profile,
         council: local_council_view(state),
         apps,
         newest_log_unix_ms,

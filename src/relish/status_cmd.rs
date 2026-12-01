@@ -377,6 +377,7 @@ mod tests {
                 updates_sent: 19_870,
                 last_change_unix_ms: Some(NOW_MS - 240_000),
             }),
+            profiles: Vec::new(),
             versions: Section::complete(VersionsSection {
                 versions: vec![VersionCount {
                     version: "0.2.8".to_string(),

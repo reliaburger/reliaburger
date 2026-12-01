@@ -701,6 +701,7 @@ mod tests {
             ),
             council: SummarySection::missing(not_read()),
             gossip: SummarySection::missing(not_read()),
+            profiles: Vec::new(),
             versions: SummarySection::missing(not_read()),
             capacity: SummarySection::missing(not_read()),
             usage: SummarySection::missing(not_read()),
