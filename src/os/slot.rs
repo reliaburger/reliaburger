@@ -216,6 +216,88 @@ fn has_no_tries_left(name: &str) -> bool {
     digits(left) && done.is_none_or(digits) && left.bytes().all(|b| b == b'0')
 }
 
+/// The tries counter of `version`'s entry `name` (`2-0` in
+/// `reliaburger-os_<version>+2-0.efi`), if `name` is one of its counted
+/// entries.
+fn counter_of<'a>(name: &'a str, version: &str) -> Option<&'a str> {
+    let counter = name
+        .strip_prefix("reliaburger-os_")?
+        .strip_prefix(version)?
+        .strip_prefix('+')?
+        .strip_suffix(".efi")?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let valid = match counter.split_once('-') {
+        Some((left, done)) => digits(left) && digits(done),
+        None => digits(counter),
+    };
+    valid.then_some(counter)
+}
+
+/// `version`'s entries among the ESP's `names` that have no tries left
+/// (`+0-2`). systemd-boot skips them, while systemd-sysupdate counts the
+/// version installed and writes no fresh entry, so the version could never
+/// be staged again (#2602).
+pub fn spent_entries(names: &[String], version: &str) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| counter_of(name, version).is_some() && has_no_tries_left(name))
+        .cloned()
+        .collect()
+}
+
+/// Whether the ESP's `names` hold an entry of `version` systemd-boot
+/// would boot: blessed, or with tries left.
+pub fn has_bootable_entry(names: &[String], version: &str) -> bool {
+    let blessed = format!("reliaburger-os_{version}.efi");
+    names.iter().any(|name| {
+        *name == blessed || (counter_of(name, version).is_some() && !has_no_tries_left(name))
+    })
+}
+
+/// Remove `version`'s spent entries from the ESP's `EFI/Linux`, so
+/// systemd-sysupdate sees the version as incomplete and writes it a fresh
+/// entry, with fresh tries, from the files just checked. Its `/usr`
+/// partitions stay: sysupdate keeps a version it's installing, and its
+/// UKI pins them by their verity hash. Blocking: run it off the runtime.
+fn remove_spent_entries(directory: &Path, version: &str) -> Result<(), String> {
+    let names = esp_entries(directory)
+        .ok_or_else(|| format!("can't list the ESP's {}", directory.display()))?;
+    for name in spent_entries(&names, version) {
+        eprintln!(
+            "bun: os update: removing {name}: it has no tries left, so systemd-sysupdate \
+             wouldn't write {version} a fresh entry"
+        );
+        std::fs::remove_file(directory.join(&name)).map_err(|e| {
+            format!(
+                "{version}'s entry on the ESP, {name}, has no tries left, \
+                 and removing it failed: {e}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Refuse to reboot unless the ESP has an entry of `version` that
+/// systemd-boot would boot. Otherwise it would boot the running version
+/// again, and the update would look like a fallback from a version that
+/// never booted. Blocking: run it off the runtime.
+fn check_bootable(directory: &Path, version: &str) -> Result<(), String> {
+    let names = esp_entries(directory)
+        .ok_or_else(|| format!("can't list the ESP's {}", directory.display()))?;
+    if has_bootable_entry(&names, version) {
+        return Ok(());
+    }
+    match spent_entries(&names, version).first() {
+        Some(name) => Err(format!(
+            "{version}'s entry on the ESP, {name}, has no tries left, \
+             so systemd-boot wouldn't boot it; not rebooting"
+        )),
+        None => Err(format!(
+            "systemd-sysupdate left no entry for {version} on the ESP; not rebooting"
+        )),
+    }
+}
+
 /// The entries in the ESP's `EFI/Linux` directory, or `None` if it can't
 /// be listed.
 fn esp_entries(directory: &Path) -> Option<Vec<String>> {
@@ -592,13 +674,23 @@ impl OsSlot {
         tokio::task::spawn_blocking(move || promote_incoming(&staging, &incoming, &files))
             .await
             .map_err(|e| e.to_string())??;
+        let esp = self.paths.esp_entries.clone();
+        let target = version.clone();
+        tokio::task::spawn_blocking(move || remove_spent_entries(&esp, &target))
+            .await
+            .map_err(|e| e.to_string())??;
         eprintln!("bun: os update: {version} checked; running systemd-sysupdate");
         run(
             &self.paths.sysupdate,
             &[version.as_str()],
             timeouts.sysupdate,
         )
-        .await
+        .await?;
+        let esp = self.paths.esp_entries.clone();
+        let target = version.clone();
+        tokio::task::spawn_blocking(move || check_bootable(&esp, &target))
+            .await
+            .map_err(|e| e.to_string())?
     }
 }
 
@@ -1430,12 +1522,24 @@ mod tests {
                 "sh".to_string(),
             ]
         };
+        // Like systemd-sysupdate: a version with any entry on the ESP is
+        // installed already, and gets no fresh one.
+        let esp = dir.join("EFI-Linux");
+        std::fs::create_dir_all(&esp).unwrap();
+        let mut sysupdate = record("sysupdate");
+        sysupdate[2] = format!(
+            "{}; ls {esp} | grep -qF \"reliaburger-os_$1+\" || ls {esp} | grep -qxF \"reliaburger-os_$1.efi\" \
+             || touch \"{esp}/reliaburger-os_$1+2-0.efi\"",
+            sysupdate[2],
+            esp = esp.display()
+        );
         SlotPaths {
             state_file: dir.join("os-update.json"),
             staging: dir.join("staging"),
-            sysupdate: record("sysupdate"),
+            sysupdate,
             reboot: record("reboot"),
             boot_count: dir.join("LoaderBootCountPath"),
+            esp_entries: esp,
             boot_complete: vec!["true".into()],
             ..SlotPaths::default()
         }
@@ -1511,6 +1615,139 @@ mod tests {
         };
         let again = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.41.0".into()));
         assert!(matches!(again.state().await, OsUpdateState::Failed { .. }));
+    }
+
+    /// A version whose tries ran out (`+0-2`) is installed as far as
+    /// systemd-sysupdate is concerned, so it writes no fresh entry, and
+    /// systemd-boot skips the spent one. Staging removes it first, and
+    /// sysupdate repairs the version with a fresh entry and two tries
+    /// (#2602). Spent entries of other versions, and entries with tries
+    /// left, stay.
+    #[tokio::test]
+    async fn staging_a_version_whose_tries_ran_out_gives_it_fresh_tries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let files = release_files(version, pe_header(0x8664));
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let log = dir.path().join("commands.log");
+        let paths = recording_paths(dir.path());
+        let esp = paths.esp_entries.clone();
+        for name in [
+            "reliaburger-os_2026.41.0.efi",
+            "reliaburger-os_2026.42.0+0-2.efi",
+            "reliaburger-os_2026.42.0.1+0-2.efi",
+            "reliaburger-os_2026.40.0+0-2.efi",
+        ] {
+            std::fs::write(esp.join(name), b"").unwrap();
+        }
+        let slot = OsSlot::new(paths, "x86_64", vec![public], Some("2026.41.0".into()));
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        assert_eq!(
+            settled(&slot, &log).await,
+            OsUpdateState::Rebooting {
+                target: version.into()
+            }
+        );
+        let mut left = esp_entries(&esp).unwrap();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "reliaburger-os_2026.40.0+0-2.efi",
+                "reliaburger-os_2026.41.0.efi",
+                "reliaburger-os_2026.42.0+2-0.efi",
+                "reliaburger-os_2026.42.0.1+0-2.efi",
+            ]
+        );
+    }
+
+    /// If the target still has no entry with tries left once sysupdate is
+    /// done, systemd-boot would boot the old version again. The node
+    /// doesn't reboot, and says why, rather than reporting a fallback from
+    /// a version that never booted.
+    #[tokio::test]
+    async fn a_target_left_with_no_tries_is_not_rebooted_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let files = release_files(version, pe_header(0x8664));
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let log = dir.path().join("commands.log");
+        let mut paths = recording_paths(dir.path());
+        paths.sysupdate = vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "touch \"{}/reliaburger-os_$1+0-2.efi\"",
+                paths.esp_entries.display()
+            ),
+            "sh".into(),
+        ];
+        let slot = OsSlot::new(paths, "x86_64", vec![public], Some("2026.41.0".into()));
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        let state = settled(&slot, &log).await;
+        assert!(
+            matches!(&state, OsUpdateState::Failed { reason, .. }
+                if reason.contains("no tries left") && !reason.contains("boot checks")),
+            "{state:?}"
+        );
+        assert!(!log.exists(), "the node didn't reboot");
+
+        // And with no entry of the target at all.
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let mut paths = recording_paths(dir.path());
+        paths.sysupdate = vec!["true".into()];
+        let slot = OsSlot::new(paths, "x86_64", vec![public], Some("2026.41.0".into()));
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+        let state = settled(&slot, &dir.path().join("commands.log")).await;
+        assert!(
+            matches!(&state, OsUpdateState::Failed { reason, .. }
+                if reason.contains("no entry for 2026.42.0")),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn the_target_s_spent_entries_are_the_ones_with_no_tries_left() {
+        let on_esp = entries(&[
+            "reliaburger-os_2026.42.0+0-2.efi",
+            "reliaburger-os_2026.42.0+0.efi",
+            "reliaburger-os_2026.42.0+0-11.efi",
+            "reliaburger-os_2026.42.0+1-1.efi",
+            "reliaburger-os_2026.42.0.efi",
+            "reliaburger-os_2026.42.0.1+0-2.efi",
+            "reliaburger-os_2026.42.01+0-2.efi",
+            "reliaburger-os_2026.41.0+0-2.efi",
+            "reliaburger-os_2026.42.0+0-2.efi.tmp",
+        ]);
+        assert_eq!(
+            spent_entries(&on_esp, "2026.42.0"),
+            [
+                "reliaburger-os_2026.42.0+0-2.efi",
+                "reliaburger-os_2026.42.0+0.efi",
+                "reliaburger-os_2026.42.0+0-11.efi",
+            ]
+        );
+        for (names, bootable) in [
+            (vec!["reliaburger-os_2026.42.0+2-0.efi"], true),
+            (vec!["reliaburger-os_2026.42.0+1-1.efi"], true),
+            (vec!["reliaburger-os_2026.42.0.efi"], true),
+            (vec!["reliaburger-os_2026.42.0+0-2.efi"], false),
+            (vec!["reliaburger-os_2026.42.0.1+2-0.efi"], false),
+            (vec!["reliaburger-os_2026.41.0.efi"], false),
+            (vec![], false),
+        ] {
+            assert_eq!(
+                has_bootable_entry(&entries(&names), "2026.42.0"),
+                bootable,
+                "{names:?}"
+            );
+        }
     }
 
     /// The signed sums name no architecture, and both builds name their

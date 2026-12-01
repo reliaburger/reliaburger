@@ -1074,6 +1074,14 @@ os status` shows the update as failed. When the node later reboots into the
 new version and that boot passes its checks, the failure clears, and
 `relish os resume` counts the node as done.
 
+A version whose tries ran out on a node, after a failed update, can be
+tried again on that node: `relish os resume`, or a new `relish os
+upgrade` to the same version. Staging removes the version's spent entry
+(`+0-2`) from the ESP first, so the retry gets two fresh tries. If the
+version still has no entry with tries left once it's staged, the node
+doesn't reboot, and `relish os status` says the version's entry `has no
+tries left, so systemd-boot wouldn't boot it`.
+
 A try that hangs and is reset, by the deadline or by the power button,
 still leaves its journal on the disk, short of its last 10 seconds or so.
 On a lab image, read it over SSH on the next boot with `journalctl -b -1`.

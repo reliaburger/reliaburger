@@ -659,6 +659,17 @@ jobs:
           sudo apt-get install -y -qq mtools
           image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION"
 
+      - name: Staging a version again after its tries ran out (x86-64, KVM)
+        # A version whose entry is spent (+0-2) counts as installed to
+        # systemd-sysupdate, which writes it no fresh entry: os-stage must
+        # remove the spent one first, so the next version boots (#2602).
+        if: env.NEXT_VERSION != ''
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          image/tests/hung-check.sh "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.raw.zst" "$IMAGE_VERSION" \
+            --restage "$RUNNER_TEMP/next"
+
       - name: Failed boot check with no network link (x86-64, KVM)
         # A seeded node's counted boots fail their check: the check itself,
         # not the deadline, must reboot each try within 10 s of saying so,
