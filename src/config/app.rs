@@ -176,6 +176,13 @@ pub struct AppSpec {
 }
 
 impl AppSpec {
+    /// Whether this is a host app: an `exec` or `script` that runs on the
+    /// node itself, in the node's own network, rather than in a container.
+    /// It listens on its `port` there, with nothing mapped in front of it.
+    pub fn runs_on_host(&self) -> bool {
+        self.exec.is_some() || self.script.is_some()
+    }
+
     /// Whether this app needs a node that enforces network policy in the
     /// kernel: an egress allowlist, or `allow_from` grants across namespaces.
     /// Placement keeps such an app off nodes that would refuse it.

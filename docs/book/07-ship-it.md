@@ -493,7 +493,7 @@ The fix is one more condition in `DeployConfig::for_app`:
 
 ```rust
 let managed_volume = spec.volumes.iter().any(|volume| volume.source.is_none());
-let host_port = spec.port.is_some() && (spec.exec.is_some() || spec.script.is_some());
+let host_port = spec.port.is_some() && spec.runs_on_host();
 if managed_volume || host_port {
     cfg.strategy = DeployStrategy::Rolling;
     cfg.max_surge = 0;
@@ -502,6 +502,34 @@ if managed_volume || host_port {
 ```
 
 An image app is left alone: on runc each instance gets its own address and Bun allocates it a host port of its own, so v1 and v2 never compete for one. The `proc-rollout.toml` example had always asked for `max_surge = 0` by hand, with a comment explaining why. A rule everyone has to know is a rule Bun should apply. The tests are a unit test of `for_app` and an integration test that deploys `testapp` on a fixed port through a real `ProcessGrill`, redeploys it and checks that v2 now answers on that port.
+
+### Where the service points
+
+Fixing #2599 raised a question nobody had checked: when something *else* reaches a host app, through its service name or the ingress, which port does it land on? Bun gives every instance with a `port` a host port from the node's allocator (10000 to 32767 by default). For an image app that's the right answer, because runc maps the allocated port onto the container's `port`, and the backend Bun publishes is that mapping. A host app has no mapping. `ProcessGrill` never looks at `port_mapping`, the app isn't told the allocated number, and it listens on the `port` it was given. Bun published `127.0.0.1:<allocated>` all the same, so the ingress answered 502 and the eBPF connect hook sent a VIP's traffic to a port nobody listened on (#2601).
+
+The ingress tests had been working around it for months. Their harness pinned the allocator's range to exactly the port a stand-in listener held, with a comment calling the allocated port "a fiction unless the process really listens there". A fixture that has to explain why the real path can't be used is a bug report nobody filed.
+
+The two ways out were to tell the app its allocated port (a `PORT` variable, as Heroku does) or to publish the port the app already listens on. The first changes what every host app has to do, and a host binary the operator didn't write won't read our variable. So a host app's instance now claims its own `port`:
+
+```rust
+pub(crate) async fn claim_host_port(
+    &self,
+    spec: &AppSpec,
+) -> Result<Option<u16>, crate::grill::port::PortError> {
+    let Some(port) = spec.port else {
+        return Ok(None);
+    };
+    if spec.runs_on_host() {
+        self.port_allocator.reserve(port).await?;
+        return Ok(Some(port));
+    }
+    self.port_allocator.allocate().await.map(Some)
+}
+```
+
+`let ... else` is Rust's guard clause: bind the pattern or run the `else` block, which has to leave the function. Every consumer of the instance's `host_port` (the local backend, the report the leader builds the cluster catalogue from, adoption after a restart) now agrees with where the app listens, without any of them having to know what kind of app it is. Reserving the port, instead of just recording it, also keeps the allocator from handing it to an image app later, and makes a second replica on the same node fail at deploy with `port 8080 is already reserved`, instead of starting and exiting with "address in use" on every restart. Both a fresh deploy and a rolling replacement go through `claim_host_port`, so they can't disagree.
+
+The regression tests run `testapp` as a `script` app on a port outside the allocator's range. One asks for it by host name through a real ingress listener, one resolves the service and connects to the backend it names, and one, in the Linux eBPF suite, connects to the service's VIP and lets the kernel's connect hook pick the backend. All three failed before the change: the ingress with 879 consecutive 502s, the VIP with `Connection refused` for 20 seconds. The ingress harness lost its workaround in the same change.
 
 ### "Healthy" has to mean the app answered
 

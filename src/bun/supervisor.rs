@@ -841,21 +841,17 @@ impl<G: Grill> WorkloadSupervisor<G> {
             // Allocate a host port if the app declares one. On failure, release
             // every port already allocated in this pass before returning, so a
             // partial deploy leaks nothing.
-            let host_port = if spec.port.is_some() {
-                match self.port_allocator.allocate().await {
-                    Ok(port) => {
-                        allocated_ports.push(port);
-                        Some(port)
-                    }
-                    Err(e) => {
-                        for port in &allocated_ports {
-                            let _ = self.port_allocator.release(*port).await;
-                        }
-                        return Err(e.into());
-                    }
+            let host_port = match self.claim_host_port(spec).await {
+                Ok(port) => {
+                    allocated_ports.extend(port);
+                    port
                 }
-            } else {
-                None
+                Err(e) => {
+                    for port in &allocated_ports {
+                        let _ = self.port_allocator.release(*port).await;
+                    }
+                    return Err(e.into());
+                }
             };
 
             // `health.port` is enough; only a health check with no port at
@@ -910,6 +906,30 @@ impl<G: Grill> WorkloadSupervisor<G> {
 
         self.resource_leases.extend(leases);
         Ok(instance_ids)
+    }
+
+    /// Claim the port a new instance of `spec` is published on, or `None`
+    /// for an app without a `port`.
+    ///
+    /// An image app gets a fresh port from the allocator, which the runtime
+    /// maps onto the container's `port`. A host app (`exec` or `script`)
+    /// runs on the node itself and listens on its own `port`, and nothing
+    /// maps another port onto it, so that port is the one it's published on
+    /// (#2601). Reserving it keeps the allocator from handing it to an image
+    /// app, and refuses a second instance on this node, which couldn't bind
+    /// it anyway.
+    pub(crate) async fn claim_host_port(
+        &self,
+        spec: &AppSpec,
+    ) -> Result<Option<u16>, crate::grill::port::PortError> {
+        let Some(port) = spec.port else {
+            return Ok(None);
+        };
+        if spec.runs_on_host() {
+            self.port_allocator.reserve(port).await?;
+            return Ok(Some(port));
+        }
+        self.port_allocator.allocate().await.map(Some)
     }
 
     /// Cancel retries and move nonterminal instances towards observed shutdown.
@@ -2181,6 +2201,57 @@ mod tests {
             .await
             .expect("allowlisted interpreter should let a script deploy");
         assert_eq!(ids.len(), 1);
+    }
+
+    /// #2601: a host app listens on its own `port` on the node, with no port
+    /// mapping in front of it, so that's the port its instance is published
+    /// on, not one from the allocator's range. It's reserved, so the
+    /// allocator can't hand it to an image app.
+    #[tokio::test]
+    async fn host_app_is_published_on_its_own_port() {
+        let mut sup = supervisor_with_allowlist(vec![std::path::PathBuf::from(
+            crate::grill::process_workload::SCRIPT_INTERPRETER,
+        )]);
+        let mut spec = basic_app_spec(Some(8080));
+        spec.image = None;
+        spec.script = Some("exec my-server --port 8080".to_string());
+        let ids = sup
+            .deploy_app("web", "default", &spec, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(sup.get_instance(&ids[0]).unwrap().host_port, Some(8080));
+        assert!(sup.port_allocator.is_allocated(8080).await);
+
+        sup.retire_instance(&ids[0]).await;
+        assert!(!sup.port_allocator.is_allocated(8080).await);
+    }
+
+    /// Two instances of a host app on one node can't both listen on its
+    /// port. The second is refused at deploy, and the first one's
+    /// reservation is released with it, instead of a replica that exits
+    /// with "address in use" on every restart.
+    #[tokio::test]
+    async fn host_app_with_two_replicas_on_one_node_is_refused() {
+        let mut sup = supervisor_with_allowlist(vec![std::path::PathBuf::from(
+            crate::grill::process_workload::SCRIPT_INTERPRETER,
+        )]);
+        let mut spec = basic_app_spec(Some(8080));
+        spec.image = None;
+        spec.script = Some("exec my-server --port 8080".to_string());
+        spec.replicas = Replicas::Fixed(2);
+        let err = sup
+            .deploy_app("web", "default", &spec, Instant::now())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                BunError::Port(crate::grill::port::PortError::AlreadyReserved { port: 8080 })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(sup.list_instances().len(), 0);
+        assert!(!sup.port_allocator.is_allocated(8080).await);
     }
 
     #[tokio::test]

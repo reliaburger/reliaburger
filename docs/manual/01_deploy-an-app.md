@@ -21,8 +21,17 @@ binary in `[process_workloads] allowed_binaries`. An image app needs a
 container runtime: runc pulls `image` from a registry and runs it the way
 Kubernetes would (`command` replaces the image's entrypoint, `args` its default
 arguments). The process runtime (`bun --runtime process`) runs host apps only
-and refuses an image app with `needs a container runtime`. Try it from a
-source checkout, with Bun started from the repository root:
+and refuses an image app with `needs a container runtime`.
+
+A host app listens on its `port` on the node itself, and that's the address
+its service name, `relish resolve` and the ingress send traffic to. So a node
+runs at most one instance of it: a second replica placed on the same node is
+refused with `port 8080 is already reserved`, where it could never bind the
+port anyway. An image app gets a host port of its own from the node's range,
+mapped onto the container's `port`. Before 0.3.5 a host app's service pointed
+at a port from that range, where nothing listened (#2601).
+
+Try it from a source checkout, with Bun started from the repository root:
 
 ```sh
 bun --runtime process --config examples/node/process-runtime.toml
