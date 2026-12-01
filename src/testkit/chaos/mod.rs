@@ -48,6 +48,8 @@ pub enum RefusalReason {
     NonInteractiveConfirmation,
     #[error("interactive chaos requires confirmation")]
     InteractiveConfirmation,
+    #[error("chaos cancelled; confirmation was not exactly 'yes'")]
+    Cancelled,
     #[error("chaos suite needs the digest-pinned runc/Apple container workload")]
     NoHermeticWorkload,
 }

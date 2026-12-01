@@ -428,24 +428,37 @@ pub fn install_script(
     )
 }
 
+/// The iPXE setting a boot script sets to say "boot the next option now".
+///
+/// An `exit` in iPXE only ends the script it's in: the chain that ran it
+/// fails, and so does the one in `image/netboot/embed.ipxe` that chained
+/// [`chain_script`], which took that for a server that hadn't answered and
+/// retried every 5 s for about 1½ minutes (#2603). Settings are global, so
+/// embed.ipxe checks this one after a failed chain and exits to the firmware
+/// at once.
+pub const NEXT_OPTION_SETTING: &str = "reliaburger-next";
+
 /// The script for a machine that installed already.
 /// `exit 1` rather than `exit`: UEFI firmware may stop at its boot menu
 /// when a boot option returns success, but moves on after a failure.
 pub const EXIT_SCRIPT: &str = "#!ipxe\n\
 # relish netboot: nothing to install here.\n\
 echo reliaburger: this machine installed already, booting the next option\n\
+set reliaburger-next 1\n\
 exit 1\n";
 
 /// The script for a machine `--mac` doesn't list.
 pub const NOT_ALLOWED_SCRIPT: &str = "#!ipxe\n\
 # relish netboot: this machine is not on the --mac list.\n\
 echo reliaburger: not on the netboot server --mac list, booting the next option\n\
+set reliaburger-next 1\n\
 exit 1\n";
 
 /// The script for a machine whose disk the operator kept this session.
 pub const DECLINED_SCRIPT: &str = "#!ipxe\n\
 # relish netboot: the operator kept this machine's disk.\n\
 echo reliaburger: the operator declined to wipe this disk, booting the next option\n\
+set reliaburger-next 1\n\
 exit 1\n";
 
 #[cfg(test)]
@@ -817,6 +830,41 @@ mod tests {
         let reread = empty_record(dir.path());
         assert!(!reread.contains(&machine));
         assert!(reread.contains(&other));
+    }
+
+    /// A machine with nothing to install must leave iPXE at once, not
+    /// after embed.ipxe's retries (#2603). Its script sets the setting
+    /// before it exits, and embed.ipxe, built into the iPXE relish serves,
+    /// checks it after a failed chain and before it waits, then exits to
+    /// the firmware.
+    #[test]
+    fn machines_that_should_not_install_tell_embed_ipxe_to_boot_the_next_option() {
+        let set = format!("set {NEXT_OPTION_SETTING} 1\nexit 1\n");
+        for script in [EXIT_SCRIPT, NOT_ALLOWED_SCRIPT, DECLINED_SCRIPT] {
+            assert!(script.ends_with(&set), "{script}");
+        }
+        let embed = include_str!("../../../image/netboot/embed.ipxe");
+        let line = |text: &str| {
+            embed
+                .lines()
+                .position(|l| l == text)
+                .unwrap_or_else(|| panic!("embed.ipxe has no line {text:?}"))
+        };
+        let cleared = line(&format!("clear {NEXT_OPTION_SETTING}"));
+        let retry = line(":retry");
+        let chain = line("chain --autofree tftp://${server}/boot.ipxe || goto failed");
+        let failed = line(":failed");
+        let checked = line(&format!(
+            "isset ${{{NEXT_OPTION_SETTING}}} && goto next || echo -n"
+        ));
+        let wait = line(":wait");
+        let next = line(":next");
+        assert!(cleared < retry && chain < failed && failed < checked && checked < wait);
+        assert_eq!(
+            embed.lines().skip(next + 1).find(|l| !l.starts_with('#')),
+            Some("exit 1"),
+            "embed.ipxe's :next exits to the firmware with a failure"
+        );
     }
 
     #[test]
