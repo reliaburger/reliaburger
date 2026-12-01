@@ -250,14 +250,14 @@ pub fn isolation_plan(
 /// An address two owners claim at once (a stale catalogue meeting a reused
 /// port) becomes contested and denies every namespaced caller.
 ///
-/// Nothing is claimed on 127.0.0.1 (#2601). A node that advertises
-/// loopback has its catalogue entries there, but every network namespace
-/// has a 127.0.0.1 of its own and the connect hook goes by cgroup: a key
-/// would deny a container in another namespace its own `localhost` on that
-/// port.
+/// Nothing is claimed on 127.0.0.1 (#2601). A host app's local backend is
+/// there, and so are the catalogue entries of a node that advertises
+/// loopback, but every network namespace has a 127.0.0.1 of its own and the
+/// connect hook goes by cgroup: a key would deny a container in another
+/// namespace its own `localhost` on that port.
 ///
-/// For a host app this map keys only the node address and port it's
-/// published at. The app listens on all of the node's addresses, so other
+/// So for a host app this map keys only the node address and port the
+/// catalogue names. The app listens on the node itself, and other
 /// namespaces still reach it at 127.0.0.1, 0.0.0.0, ::1 or the bridge
 /// gateway, as they always could: the VIP's own check is the isolation a
 /// host app has.

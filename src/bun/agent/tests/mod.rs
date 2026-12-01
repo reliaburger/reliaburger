@@ -14951,77 +14951,23 @@ async fn deploy_history_spans_the_time_the_deploy_took() {
     task.await.unwrap();
 }
 
-/// #2601 review: a host app listens on the node itself, and a container in
-/// its own network namespace reaches the node only at an address of the
-/// node's, never at 127.0.0.1, which is the container's own loopback. Its
-/// local backend is published at the node's address.
+/// #2601: a host app's local backend is where the instance itself listens,
+/// 127.0.0.1 on the port it holds, decided from the instance and not from
+/// the app's spec. A rollout stores the new spec before its replacement
+/// starts, so a redeploy from a host app to an image app (or back) must not
+/// move the old instance's backend to the new version's port.
 #[tokio::test]
-async fn a_host_apps_local_backend_is_the_node_address() {
+async fn a_host_apps_local_backend_follows_the_instance_not_the_new_spec() {
     let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
-    let spec: AppSpec = toml::from_str("script = \"exec my-server\"\nport = 8080\n").unwrap();
+    // The new version, an image app on another port, already deployed.
+    let next: AppSpec = toml::from_str("image = \"myapp:v2\"\nport = 9090\n").unwrap();
     agent
         .deployed_specs
-        .insert(("web".into(), "default".into()), spec);
-    let image: AppSpec = toml::from_str("image = \"myapp:v1\"\nport = 8080\n").unwrap();
-    agent
-        .deployed_specs
-        .insert(("db".into(), "default".into()), image);
+        .insert(("web".into(), "default".into()), next);
     let web = crate::onion::service_id::ServiceId::new("default", "web");
-    let db = crate::onion::service_id::ServiceId::new("default", "db");
-    let id = InstanceId("default__web-0".into());
-
-    // No address set: a node with no container networking, where every
-    // caller is on the node's own loopback.
-    let backend = agent.local_backend(&id, &web, None, 8080, true);
+    let backend = agent.local_backend(&InstanceId("default__web-0".into()), &web, None, 8080, true);
     assert_eq!(
         (backend.node_ip, backend.host_port),
         (std::net::Ipv4Addr::LOCALHOST, 8080)
-    );
-
-    agent.set_host_app_address(std::net::Ipv4Addr::new(10, 0, 0, 5));
-    let backend = agent.local_backend(&id, &web, None, 8080, true);
-    assert_eq!(
-        (backend.node_ip, backend.host_port),
-        (std::net::Ipv4Addr::new(10, 0, 0, 5), 8080)
-    );
-    // A container with no address of its own (rootless runc) keeps its
-    // loopback forward: only host apps move.
-    let backend = agent.local_backend(&InstanceId("default__db-0".into()), &db, None, 30001, true);
-    assert_eq!(backend.node_ip, std::net::Ipv4Addr::LOCALHOST);
-}
-
-/// The address a host app is published at: the node's advertised address,
-/// unless that's loopback (a single-node or quickstart cluster), when
-/// containers reach the node at their bridge gateway; with neither, the
-/// node runs no containers and 127.0.0.1 reaches every caller.
-#[test]
-fn a_host_app_is_published_where_containers_can_reach_the_node() {
-    use std::net::{IpAddr, Ipv4Addr};
-    let gateway = Some(Ipv4Addr::new(10, 0, 0, 1));
-    let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
-    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    assert_eq!(
-        super::host_app_backend_address(lan, gateway),
-        Ipv4Addr::new(192, 168, 1, 20)
-    );
-    assert_eq!(
-        super::host_app_backend_address(lan, None),
-        Ipv4Addr::new(192, 168, 1, 20)
-    );
-    assert_eq!(
-        super::host_app_backend_address(loopback, gateway),
-        Ipv4Addr::new(10, 0, 0, 1)
-    );
-    assert_eq!(
-        super::host_app_backend_address(loopback, None),
-        Ipv4Addr::LOCALHOST
-    );
-    assert_eq!(
-        super::host_app_backend_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED), gateway),
-        Ipv4Addr::new(10, 0, 0, 1)
-    );
-    assert_eq!(
-        super::host_app_backend_address("::1".parse().unwrap(), None),
-        Ipv4Addr::LOCALHOST
     );
 }

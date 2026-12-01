@@ -4673,17 +4673,6 @@
           ]
         },
         {
-          "id": "legacy-ci-reliaburger-ebpf-a_container_reaches_a_same_node_host_app_through_its_vip",
-          "binary": "reliaburger::ebpf",
-          "test": "a_container_reaches_a_same_node_host_app_through_its_vip",
-          "requires": [
-            "linux-root-storage"
-          ],
-          "sources": [
-            "tests/ebpf.rs"
-          ]
-        },
-        {
           "id": "legacy-ci-reliaburger-ebpf-agent_drop_fault_refuses_vip_with_eperm",
           "binary": "reliaburger::ebpf",
           "test": "agent_drop_fault_refuses_vip_with_eperm",

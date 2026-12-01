@@ -23,13 +23,14 @@ Kubernetes would (`command` replaces the image's entrypoint, `args` its default
 arguments). The process runtime (`bun --runtime process`) runs host apps only
 and refuses an image app with `needs a container runtime`.
 
-A host app listens on its `port` on the node itself, at the node's
-advertised address (or, on a node that advertises `127.0.0.1`, its
-containers' gateway), and that's where its service name, `relish resolve`
-and the ingress send traffic. So a host app should listen on all interfaces
-(`0.0.0.0`), not only on loopback. Namespace isolation doesn't really cover a
-host app: other namespaces can still reach it at the node's other addresses,
-such as `127.0.0.1` or the gateway, as they always could. Only one
+A host app listens on its `port` on the node itself, and that's where its
+service name, `relish resolve` and the ingress send traffic: `127.0.0.1` on
+its own node, the node's address from others. A container on the same node
+can't reach a host app through its service name yet, because `127.0.0.1` in
+a container is the container's own (#2601). Namespace isolation doesn't
+really cover a host app: other namespaces can still reach it at the node's
+addresses, such as `127.0.0.1` or the containers' gateway, as they always
+could. Only one
 process on a node can listen there, so give a host app with a `port` no more
 replicas than you have nodes: placement doesn't know about the port yet
 (#2611), and a second replica on one node fails to bind it. A node refuses a

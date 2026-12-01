@@ -978,7 +978,6 @@ async fn a_host_apps_vip_reaches_the_port_it_listens_on() {
 /// `.2`, with its default route through the host. Deleted on drop.
 struct VethNamespace {
     name: String,
-    host_address: Ipv4Addr,
 }
 
 impl VethNamespace {
@@ -1017,7 +1016,7 @@ impl VethNamespace {
                 .unwrap();
             assert!(status.success(), "ip {args:?} failed");
         }
-        Self { name, host_address }
+        Self { name }
     }
 }
 
@@ -1030,14 +1029,16 @@ impl Drop for VethNamespace {
     }
 }
 
-/// #2601 review: a container dialling a same-node host app's VIP reaches
-/// the app. The connect hook prefers a local backend, and a host app's used
-/// to be 127.0.0.1, which from a container's own network namespace is the
-/// container's own loopback: the connection was refused, or talked to the
-/// container itself. This dials from a cgroup in a namespace of its own,
-/// as a container does; the test above dials from the host's namespace.
+/// A container dialling a same-node host app's VIP should reach the app.
+/// It doesn't yet. The connect hook prefers a local backend, and a host
+/// app's is 127.0.0.1, which from a container's own network namespace is
+/// the container's own loopback: the connection is refused, or talks to the
+/// container itself. This dials from a cgroup in a namespace of its own, as
+/// a container does; the test above dials from the host's namespace. No
+/// single published address serves both, so the fix is per-caller
+/// translation in the hook, tracked by its own issue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+#[ignore = "#2601 placeholder: a same-node container can't reach a host app through its VIP"]
 async fn a_container_reaches_a_same_node_host_app_through_its_vip() {
     use reliaburger::bun::agent::AgentCommand;
     use reliaburger::config::Config;
@@ -1059,9 +1060,6 @@ async fn a_container_reaches_a_same_node_host_app_through_its_vip() {
         shutdown.clone(),
         volumes.path(),
     );
-    // The node's address as the namespace sees it, which Bun picks at
-    // startup with `host_app_backend_address`.
-    agent.set_host_app_address(namespace.host_address);
     let name = root_app_name("ns-vip", volumes.path());
     let _cgroups = AppCgroups::new("default", &name);
     agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
