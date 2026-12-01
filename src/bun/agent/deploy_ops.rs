@@ -49,6 +49,15 @@ pub(super) enum DeployOp {
         spec: Box<AppSpec>,
         reply: oneshot::Sender<Option<super::scale_in_place::InPlaceChange>>,
     },
+    /// A rollout stopped partway with the new spec recorded: every
+    /// instance of the app but `current` still runs an older version
+    /// (#2610).
+    NoteOutdatedInstances {
+        app_name: String,
+        namespace: String,
+        current: Vec<InstanceId>,
+        reply: oneshot::Sender<()>,
+    },
     /// Create Pending instances for the replicas a scale-up adds.
     AddAppReplicas {
         app_name: String,
@@ -300,6 +309,7 @@ impl DeployOp {
             DeployOp::StoreDeployedSpec { .. } => "store_deployed_spec",
             DeployOp::ListExistingOwned { .. } => "list_existing_owned",
             DeployOp::ShareChangeInPlace { .. } => "share_change_in_place",
+            DeployOp::NoteOutdatedInstances { .. } => "note_outdated_instances",
             DeployOp::AddAppReplicas { .. } => "add_app_replicas",
             DeployOp::NextDeployGen { .. } => "next_deploy_gen",
             DeployOp::SupervisorDeployApp { .. } => "supervisor_deploy_app",
@@ -619,6 +629,24 @@ impl DeployOps {
                 reply,
             },
             None,
+        )
+        .await
+    }
+
+    pub(super) async fn note_outdated_instances(
+        &self,
+        app_name: &str,
+        namespace: &str,
+        current: &[InstanceId],
+    ) {
+        self.call(
+            |reply| DeployOp::NoteOutdatedInstances {
+                app_name: app_name.to_string(),
+                namespace: namespace.to_string(),
+                current: current.to_vec(),
+                reply,
+            },
+            (),
         )
         .await
     }
@@ -1360,7 +1388,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     .filter(|i| !self.deferred_retirements.contains(&i.id))
                     .map(|i| i.id.clone())
                     .collect();
-                let _ = reply.send(ids);
+                let _ = reply.send(by_ordinal(ids));
             }
             DeployOp::ShareChangeInPlace {
                 app_name,
@@ -1369,6 +1397,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 reply,
             } => {
                 let _ = reply.send(self.share_change_in_place(&app_name, &namespace, &spec));
+            }
+            DeployOp::NoteOutdatedInstances {
+                app_name,
+                namespace,
+                current,
+                reply,
+            } => {
+                self.note_outdated_instances(&app_name, &namespace, &current);
+                let _ = reply.send(());
             }
             DeployOp::AddAppReplicas {
                 app_name,
@@ -1826,6 +1863,20 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
         }
     }
+}
+
+/// `ids` in replica order, so a rollout retires the old replica of each
+/// ordinal it has just replaced. In the supervisor's map order, a roll that
+/// halted after one replacement could retire another ordinal's old replica
+/// and leave two replicas claiming the same ordinal (#2610).
+fn by_ordinal(mut ids: Vec<InstanceId>) -> Vec<InstanceId> {
+    ids.sort_by_cached_key(|id| {
+        (
+            crate::grill::InstanceIdentity::parse(&id.0).map(|identity| identity.ordinal),
+            id.0.clone(),
+        )
+    });
+    ids
 }
 
 #[cfg(test)]

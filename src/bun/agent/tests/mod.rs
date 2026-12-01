@@ -1072,6 +1072,106 @@ async fn a_halt_that_started_nothing_keeps_the_previous_spec_recorded() {
     );
 }
 
+/// An agent whose 1700m budget runs `web:v1` as replicas {0, 1}, and has
+/// just rolled `web:v2` (700m a replica) partway: the replacement for
+/// ordinal 0 came up healthy and the old 0 retired, then ordinal 1's
+/// replacement didn't fit and the roll halted (`auto_rollback = false`).
+/// So ordinal 0 runs v2 and ordinal 1 still runs v1 (#2610).
+async fn agent_with_a_partly_rolled_web() -> (TestAgent, MockGrill) {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    let budget = agent.execution_budget();
+    budget.set_capacity(crate::meat::Resources::new(1700, 1 << 30, 0));
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 2)).await);
+
+    let events = drain_deploy(&mut agent, halting_web_v2(2)).await;
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. }) if message.contains("halted")),
+        "{events:?}"
+    );
+    let images: Vec<String> = web_instances(&agent)
+        .into_iter()
+        .map(|(_, image)| image)
+        .collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+    assert!(images.contains(&"web:v1".to_string()), "{images:?}");
+    assert!(images.contains(&"web:v2".to_string()), "{images:?}");
+    // A refusal is pending, so an unchanged share would take the empty
+    // in-place change.
+    assert!(!reported_refusals(&mut agent).await.is_empty());
+    (agent, grill)
+}
+
+/// `web:v2` at 700m a replica, with rollback off so a refused roll halts.
+fn halting_web_v2(replicas: u32) -> Config {
+    Config::parse(&format!(
+        "[app.web]\nimage = 'web:v2'\nreplicas = {replicas}\ncpu = '700m'\nmemory = '64Mi'\n\
+         [app.web.deploy]\nauto_rollback = false\n"
+    ))
+    .unwrap()
+}
+
+/// #2610: a halt that kept a healthy replacement leaves the node running
+/// two versions while it records the new one. The retry of the new
+/// version, with room now, must roll ordinal 1 onto it. It used to find
+/// two running instances at the recorded share with a refusal pending,
+/// take the empty in-place change and complete while ordinal 1 ran v1.
+#[tokio::test]
+async fn the_retry_of_a_partly_halted_roll_rolls_the_replica_it_left_behind() {
+    let (mut agent, _grill) = agent_with_a_partly_rolled_web().await;
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(4000, 1 << 30, 0));
+
+    let events = drain_deploy(&mut agent, halting_web_v2(2)).await;
+
+    expect_complete(&events);
+    let instances = web_instances(&agent);
+    assert_eq!(instances.len(), 2, "{instances:?}");
+    assert!(
+        instances.iter().all(|(_, image)| image == "web:v2"),
+        "the retry completed with a replica on the old version: {instances:?}"
+    );
+}
+
+/// #2610: the same halt, and the leader then moves the refused ordinal
+/// off this node (#971). Only the v2 replica stays, so the share change
+/// retires ordinal 1 in place and leaves the healthy replacement alone.
+#[tokio::test]
+async fn a_partly_halted_roll_whose_refused_replica_moves_retires_it_in_place() {
+    let (mut agent, _grill) = agent_with_a_partly_rolled_web().await;
+    let kept: Vec<(String, String)> = web_instances(&agent)
+        .into_iter()
+        .filter(|(_, image)| image == "web:v2")
+        .collect();
+
+    let events = drain_deploy(&mut agent, halting_web_v2(1)).await;
+
+    expect_complete(&events);
+    assert_eq!(web_instances(&agent), kept, "the v2 replica was rolled");
+}
+
+/// #2610: the same halt, and the leader then grows this node's share. The
+/// added replica can't just start beside ordinal 1, which still runs v1:
+/// the deploy rolls, and every replica ends on v2.
+#[tokio::test]
+async fn a_partly_halted_roll_whose_share_grows_rolls_every_replica() {
+    let (mut agent, _grill) = agent_with_a_partly_rolled_web().await;
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(4000, 1 << 30, 0));
+
+    let events = drain_deploy(&mut agent, halting_web_v2(3)).await;
+
+    expect_complete(&events);
+    let instances = web_instances(&agent);
+    assert_eq!(instances.len(), 3, "{instances:?}");
+    assert!(
+        instances.iter().all(|(_, image)| image == "web:v2"),
+        "{instances:?}"
+    );
+}
+
 /// #967: a rolling replacement reserves its new instance from the budget
 /// before the old one leaves, so a full budget can refuse it too.
 #[tokio::test]
