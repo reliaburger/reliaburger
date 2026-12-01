@@ -1036,9 +1036,9 @@ impl Drop for VethNamespace {
 /// container itself. This dials from a cgroup in a namespace of its own, as
 /// a container does; the test above dials from the host's namespace. No
 /// single published address serves both, so the fix is per-caller
-/// translation in the hook, tracked by its own issue.
+/// translation in the hook (#2617).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "#2601 placeholder: a same-node container can't reach a host app through its VIP"]
+#[ignore = "#2617: a same-node container can't reach a host app through its VIP yet"]
 async fn a_container_reaches_a_same_node_host_app_through_its_vip() {
     use reliaburger::bun::agent::AgentCommand;
     use reliaburger::config::Config;

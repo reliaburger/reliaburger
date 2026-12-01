@@ -27,7 +27,7 @@ A host app listens on its `port` on the node itself, and that's where its
 service name, `relish resolve` and the ingress send traffic: `127.0.0.1` on
 its own node, the node's address from others. A container on the same node
 can't reach a host app through its service name yet, because `127.0.0.1` in
-a container is the container's own (#2601). Namespace isolation doesn't
+a container is the container's own (#2617). Namespace isolation doesn't
 really cover a host app: other namespaces can still reach it at the node's
 addresses, such as `127.0.0.1` or the containers' gateway, as they always
 could. Only one
