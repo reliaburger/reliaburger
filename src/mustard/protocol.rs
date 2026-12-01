@@ -80,9 +80,18 @@ const MAX_JOIN_SYNC_DATAGRAMS: usize = 64;
 /// Most entries in one page of a join sync.
 const MAX_JOIN_SYNC_ENTRIES: usize = MAX_PIGGYBACK_UPDATES * MAX_JOIN_SYNC_DATAGRAMS;
 
+/// Most exchanges a node spends sweeping one peer's table (#1413): enough
+/// for 64-entry windows over 10,000 members.
+const MAX_SWEEP_EXCHANGES: usize = 160;
+
 /// Most joining peers whose page cursor a node keeps. Past this the one
 /// served longest ago is forgotten, and restarts from the first page.
 const MAX_JOIN_CURSORS: usize = 64;
+
+/// Shortest gap between two membership publishes from [`MustardNode::run`]
+/// (#1413). Changes that arrive closer together go out in one publish, at
+/// most this late: well inside the suspicion timeout and the probe period.
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Shortest gap between two [`GossipPayload::Stale`] answers to one sender,
 /// so a stream of old datagrams draws one answer a second, not one each.
@@ -147,6 +156,18 @@ struct RetainedFloor {
 /// An indirect probe this node is running for a peer: when `target`
 /// acknowledges our PING before `expires`, we forward the ACK to
 /// `requester`.
+/// Where a peer behind us stands in our table (#2442, #1413).
+#[derive(Debug, Clone, Copy)]
+struct PeerCursor {
+    /// Where its next page or window starts, in name order.
+    next: usize,
+    /// When we last answered it with more than a window.
+    served: Instant,
+    /// Whether that answer was a join page: a joiner part-way through our
+    /// table carries on paging to the end, however few members it lacks.
+    paging: bool,
+}
+
 #[derive(Debug, Clone)]
 struct PendingRelay {
     target: NodeId,
@@ -223,40 +244,12 @@ impl ImplausibleLog {
     }
 }
 
-/// What a published membership snapshot is compared by.
-type MembershipDigest = (
-    NodeId,
-    NodeState,
-    u64,
-    bool,
-    bool,
-    SocketAddr,
-    BTreeMap<String, String>,
-);
-
-/// What a published snapshot changes by, sorted so the member table's
-/// hash order never looks like a change.
-///
-/// Labels and addresses change without a state or incarnation change (a node
-/// restarted with a new `[node.labels]`), so they're part of the digest too;
-/// otherwise that change is never published.
-fn membership_digest(snapshot: &[MembershipSnapshot]) -> Vec<MembershipDigest> {
-    let mut digest: Vec<MembershipDigest> = snapshot
-        .iter()
-        .map(|m| {
-            (
-                m.node_id.clone(),
-                m.state,
-                m.incarnation,
-                m.is_council,
-                m.is_leader,
-                m.address,
-                m.labels.clone(),
-            )
-        })
-        .collect();
-    digest.sort_by(|a, b| a.0.cmp(&b.0));
-    digest
+/// Sleep until `due`; with nothing due, never wake.
+async fn sleep_until_due(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// A participant in the Mustard gossip protocol.
@@ -286,11 +279,18 @@ pub struct MustardNode<T: MustardTransport> {
     /// included, until gossip reaps them. Reporting only: see
     /// [`MembershipTable::roster`].
     roster_watch: Option<watch::Sender<Vec<MembershipSnapshot>>>,
-    /// Digest of the last-published roster.
-    last_published_roster_digest: Vec<MembershipDigest>,
-    /// The membership table's version at the last publish, or `None` before
-    /// the first (#2439).
+    /// The membership table's roster version at the last roster publish,
+    /// or `None` before the first (#2439).
     last_published_version: Option<u64>,
+    /// The table's active version at the last snapshot publish (#1413).
+    last_published_active_version: Option<u64>,
+    /// Whether `run` paces its publishes (#1413). Set by `run`; a node
+    /// driven step by step publishes at once, as the tests expect.
+    pace_publishes: bool,
+    /// When `run` last published, to pace the next.
+    last_publish_at: Option<tokio::time::Instant>,
+    /// A directory change that a paced node hasn't published yet.
+    directory_dirty: bool,
     /// How many membership snapshots `publish_membership` has built.
     #[cfg(test)]
     snapshots_taken: usize,
@@ -299,9 +299,6 @@ pub struct MustardNode<T: MustardTransport> {
     /// Flips to `true` the first time a peer's membership table arrives in
     /// a `Sync` exchange: gossip has joined and synced (#694).
     synced_watch: Option<watch::Sender<bool>>,
-    /// Digest of the last-published membership. Used to publish on any content
-    /// change (state/incarnation/council/leader), not just a count change.
-    last_published_digest: Vec<MembershipDigest>,
     /// Whether this node has announced its own departure.
     ///
     /// Once it has, a `Left` about us echoing back off a peer is our own
@@ -359,14 +356,19 @@ pub struct MustardNode<T: MustardTransport> {
     /// When the next anti-entropy push-pull is due. Starts at creation, so
     /// the first cycle with a live peer syncs: that is the join sync.
     next_push_pull: Instant,
+    /// When the last anti-entropy exchange started.
+    last_push_pull_at: Instant,
+    /// A peer whose table the last exchange showed to be larger than ours,
+    /// and how many more exchanges we spend sweeping through it (#1413).
+    sweep: Option<(SocketAddr, usize)>,
     /// The peer of the last push-pull this node started, and how many
     /// members it knew then. While each exchange teaches it at least a
     /// window's worth of new members it is still joining: it syncs again
     /// on the next cycle, with the same peer, for that peer's next page.
     last_push_pull: Option<(SocketAddr, usize)>,
-    /// Per joining peer: where its next page of our table starts, and when
-    /// we last served it one.
-    join_cursors: HashMap<NodeId, (usize, Instant)>,
+    /// Per peer behind us: where its next page or window of our table
+    /// starts, and when we last served it one.
+    join_cursors: HashMap<NodeId, PeerCursor>,
     /// Where the next outgoing window of the membership table starts, for
     /// tables larger than one exchange carries (`MAX_SYNC_ENTRIES`).
     sync_cursor: usize,
@@ -432,13 +434,15 @@ impl<T: MustardTransport> MustardNode<T> {
             transport,
             membership_watch: None,
             roster_watch: None,
-            last_published_roster_digest: Vec::new(),
             last_published_version: None,
+            last_published_active_version: None,
+            pace_publishes: false,
+            last_publish_at: None,
+            directory_dirty: false,
             #[cfg(test)]
             snapshots_taken: 0,
             rejoin_watch: None,
             synced_watch: None,
-            last_published_digest: Vec::new(),
             left: false,
             seeds: Vec::new(),
             rejoin_contacts: VecDeque::new(),
@@ -454,6 +458,8 @@ impl<T: MustardTransport> MustardNode<T> {
             node_gate: crate::smoker::node_fault::NodeTransportGate::new(),
             rng: rand::make_rng(),
             next_push_pull: Instant::now(),
+            last_push_pull_at: Instant::now(),
+            sweep: None,
             last_push_pull: None,
             join_cursors: HashMap::new(),
             sync_cursor: 0,
@@ -844,9 +850,16 @@ impl<T: MustardTransport> MustardNode<T> {
         }
     }
 
-    fn publish_directory(&self) {
+    /// Publish the directory, or, under `run`'s pacing, mark it for the
+    /// next paced publish (#1413).
+    fn publish_directory(&mut self) {
+        if self.pace_publishes {
+            self.directory_dirty = true;
+            return;
+        }
         if let Some(tx) = &self.directory_watch {
-            let _ = tx.send(self.directory.clone());
+            drop(tx.send_replace(self.directory.clone()));
+            self.stats.record_directory_publish();
         }
     }
 
@@ -909,23 +922,22 @@ impl<T: MustardTransport> MustardNode<T> {
         self.roster_watch = Some(tx);
     }
 
-    /// Publish the current membership to the watch channel if its *content*
-    /// changed. Comparing a digest (not just the member count) means state
-    /// transitions like Alive→Suspect — which keep the count constant until the
-    /// reap — are published promptly to the council reconciler and `relish nodes`.
+    /// Publish the current membership to the watch channels if what they
+    /// show changed: the live members to the membership watch, every member
+    /// to the roster watch. State transitions like Alive→Suspect, which keep
+    /// the count constant until the reap, publish promptly to the council
+    /// reconciler and `relish nodes`.
     ///
-    /// `run` calls this after every probe tick and every received datagram,
-    /// so it returns straight away when neither the table's
-    /// [`version`](MembershipTable::version) nor the council roles changed
-    /// since the last call (#2439): before, each datagram cost two full
-    /// snapshots, two digests and two sorts, mostly to learn that nothing
-    /// had changed. Public so a benchmark can drive the same step.
+    /// The table counts its own changes ([`MembershipTable::version`] for
+    /// the roster, [`MembershipTable::active_version`] for the live view),
+    /// so this returns straight away when neither moved and the council
+    /// roles didn't change (#2439), and builds only the view that changed.
+    /// It used to build both views, then digest and sort them to compare
+    /// with the last publish: O(N log N) per publish, which per received
+    /// datagram during a mass join was most of a hollow fleet's CPU
+    /// (#1413). Public so a benchmark can drive the same step.
     pub fn publish_membership(&mut self) {
-        let roles_changed = self
-            .council_roles_rx
-            .as_ref()
-            .is_some_and(|rx| rx.has_changed().unwrap_or(false));
-        if !roles_changed && self.last_published_version == Some(self.membership.version()) {
+        if !self.membership_needs_publish() {
             return;
         }
         // Refresh council/leader flags from the latest Raft-derived roles before
@@ -940,32 +952,74 @@ impl<T: MustardTransport> MustardNode<T> {
         {
             self.membership.set_roles(&roles);
         }
-        self.last_published_version = Some(self.membership.version());
-        #[cfg(test)]
-        {
-            self.snapshots_taken += 1;
-        }
-        let snapshot = self.membership.snapshot();
-        let digest = membership_digest(&snapshot);
-        if digest != self.last_published_digest {
+        let active_version = self.membership.active_version();
+        if self.last_published_active_version != Some(active_version) {
+            self.last_published_active_version = Some(active_version);
             self.stats.record_change(super::stats::now_unix_ms());
             if let Some(tx) = &self.membership_watch {
-                let _ = tx.send(snapshot);
-            }
-            self.last_published_digest = digest;
-        }
-        if let Some(tx) = &self.roster_watch {
-            #[cfg(test)]
-            {
-                self.snapshots_taken += 1;
-            }
-            let roster = self.membership.roster();
-            let digest = membership_digest(&roster);
-            if digest != self.last_published_roster_digest {
-                let _ = tx.send(roster);
-                self.last_published_roster_digest = digest;
+                #[cfg(test)]
+                {
+                    self.snapshots_taken += 1;
+                }
+                // `send_replace` hands the old snapshot back, so it's freed
+                // here and not under the channel's lock, where every reader
+                // would wait for it.
+                drop(tx.send_replace(self.membership.snapshot()));
+                self.stats.record_membership_publish();
             }
         }
+        let version = self.membership.version();
+        if self.last_published_version != Some(version) {
+            self.last_published_version = Some(version);
+            if let Some(tx) = &self.roster_watch {
+                #[cfg(test)]
+                {
+                    self.snapshots_taken += 1;
+                }
+                drop(tx.send_replace(self.membership.roster()));
+            }
+        }
+    }
+
+    /// Whether [`Self::publish_membership`] has anything to publish.
+    fn membership_needs_publish(&self) -> bool {
+        let roles_changed = self
+            .council_roles_rx
+            .as_ref()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(false));
+        roles_changed
+            || self.last_published_version != Some(self.membership.version())
+            || self.last_published_active_version != Some(self.membership.active_version())
+    }
+
+    /// Publish the membership and any pending directory change, if there is
+    /// one, unless `run` published less than [`PUBLISH_INTERVAL`] ago: then
+    /// return when to publish instead (#1413).
+    ///
+    /// `run` used to publish after every datagram that changed the table.
+    /// A join sync arrives as a burst of up to 64 datagrams, each adding
+    /// members, and every publish costs O(N) here and again in each
+    /// subscriber (the council's membership filter, the report aggregator,
+    /// the reconcilers), so a node joining a cluster of N did O(N²) work.
+    /// Paced, it does O(N) per interval at most, whatever the datagram rate.
+    fn publish_paced(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        if !self.directory_dirty && !self.membership_needs_publish() {
+            return None;
+        }
+        if let Some(last) = self.last_publish_at
+            && now < last + PUBLISH_INTERVAL
+        {
+            return Some(last + PUBLISH_INTERVAL);
+        }
+        self.last_publish_at = Some(now);
+        self.publish_membership();
+        if std::mem::take(&mut self.directory_dirty)
+            && let Some(tx) = &self.directory_watch
+        {
+            drop(tx.send_replace(self.directory.clone()));
+            self.stats.record_directory_publish();
+        }
+        None
     }
 
     /// Add a seed node to bootstrap cluster discovery.
@@ -1023,6 +1077,9 @@ impl<T: MustardTransport> MustardNode<T> {
     /// rather than waiting for the suspicion timeout.
     pub async fn run(&mut self, shutdown: CancellationToken) {
         let mut interval = tokio::time::interval(self.config.protocol_interval);
+        self.pace_publishes = true;
+        // When a deferred publish is due, if one is.
+        let mut publish_due: Option<tokio::time::Instant> = None;
 
         loop {
             tokio::select! {
@@ -1032,15 +1089,15 @@ impl<T: MustardTransport> MustardNode<T> {
                 }
                 _ = interval.tick() => {
                     self.run_one_cycle().await;
-                    self.publish_membership();
                 }
                 msg = self.transport.recv() => {
                     if let Some((from, message)) = msg {
                         self.handle_message(from, message).await;
-                        self.publish_membership();
                     }
                 }
+                () = sleep_until_due(publish_due) => {}
             }
+            publish_due = self.publish_paced(tokio::time::Instant::now());
         }
     }
 
@@ -1075,8 +1132,24 @@ impl<T: MustardTransport> MustardNode<T> {
         let joining = self.last_push_pull.is_some_and(|(_, known)| {
             self.membership.len() >= known.saturating_add(MAX_SYNC_ENTRIES)
         });
-        if (joining || now >= self.next_push_pull) && self.push_pull(joining).await {
+        // News is flowing: members arrived since the last exchange. Pull
+        // again sooner, from a random peer, and push our newest (#1413).
+        let news = self.has_news();
+        let due = if news {
+            self.next_push_pull
+                .min(self.last_push_pull_at + self.news_push_pull_interval())
+        } else {
+            self.next_push_pull
+        };
+        let sweeping = self.sweep.is_some_and(|(_, left)| left > 0);
+        if (joining || sweeping || now >= due) && self.push_pull(joining || sweeping).await {
             self.next_push_pull = now + self.config.push_pull_interval;
+            self.last_push_pull_at = now;
+            if sweeping {
+                self.sweep = self
+                    .sweep
+                    .and_then(|(peer, left)| (left > 1).then_some((peer, left - 1)));
+            }
         }
 
         let target = self.pick_probe_target();
@@ -1129,6 +1202,7 @@ impl<T: MustardTransport> MustardNode<T> {
         // No ACK at all — mark as suspect, unless the gate closed while we
         // waited: then the silence is ours, not the target's.
         if !self.node_gate.is_quiesced() && self.membership.suspect(&target_id) {
+            self.stats.record_suspicion();
             self.dissemination.enqueue(
                 MembershipUpdate {
                     node_id: target_id.clone(),
@@ -1510,6 +1584,9 @@ impl<T: MustardTransport> MustardNode<T> {
                     sender.send_if_modified(|synced| !std::mem::replace(synced, true));
                 }
                 self.merge_floors(&message.sender, floors, now);
+                if !*wants_reply {
+                    self.note_sync_reply(from, *known_members);
+                }
                 // The entries were merged above like any piggybacked update.
                 // Answer a request with our own table; never answer a reply,
                 // or two nodes would bounce their tables back and forth.
@@ -1687,19 +1764,79 @@ impl<T: MustardTransport> MustardNode<T> {
         }) else {
             return false;
         };
+        // What we push: our newest members while news is flowing, so the
+        // peer learns them as we learn its (#1413); otherwise the next
+        // window of the table, the rotation that repairs anything missed.
+        let window = if self.has_news() {
+            self.newest_members(MAX_SYNC_ENTRIES)
+        } else {
+            self.membership_window()
+        };
         self.last_push_pull = Some((address, self.membership.len()));
-        let window = self.membership_window();
         self.send_membership(address, true, window, MAX_SYNC_DATAGRAMS)
             .await;
         true
     }
 
+    /// Note what a reply to our push-pull says about the size of its
+    /// sender's table. A peer that holds more members than we do has some
+    /// we lack, and they needn't be its newest; so we sweep its table, one
+    /// exchange per cycle with the same peer, for as many exchanges as it
+    /// takes to see all of it, and stop as soon as a reply shows we've
+    /// caught up (#1413).
+    fn note_sync_reply(&mut self, from: SocketAddr, known_members: u32) {
+        if self.last_push_pull.is_none_or(|(peer, _)| peer != from) {
+            return;
+        }
+        let theirs = usize::try_from(known_members).unwrap_or(usize::MAX);
+        if theirs <= self.membership.len() {
+            self.sweep = None;
+        } else if self.sweep.is_none_or(|(peer, _)| peer != from) {
+            let exchanges = theirs.div_ceil(MAX_SYNC_ENTRIES).min(MAX_SWEEP_EXCHANGES);
+            self.sweep = Some((from, exchanges));
+        }
+    }
+
+    /// Whether members arrived since the last anti-entropy exchange.
+    fn has_news(&self) -> bool {
+        self.last_push_pull
+            .is_some_and(|(_, known)| self.membership.len() > known)
+    }
+
+    /// How soon a node with news syncs again: a fifth of
+    /// `push_pull_interval`, 2 s by default (#1413).
+    ///
+    /// After a mass join every node is missing the members that joined
+    /// after it, and the rumours that carry them queue behind thousands of
+    /// others: a node relays each about once per pass through its queue,
+    /// so they spread one hop per pass, and the join took 140 s at 500
+    /// nodes and 250 s at 1,000. Anti-entropy at 10 s spread news little
+    /// faster. A node that is still learning members pulls five times as
+    /// often, and pushes what it learnt last, so the news travels by
+    /// exchange as well as by rumour; once a whole exchange interval brings
+    /// nothing new, it's back to every 10 s.
+    fn news_push_pull_interval(&self) -> Duration {
+        self.config.push_pull_interval / 5
+    }
+
     /// Answer a push-pull request from `requester`, which knows
-    /// `known_members` members: a page of our whole table if it's joining
-    /// (it knows more than a window fewer members than we do), otherwise one
-    /// anti-entropy window. A joiner gets at most one
-    /// page per half protocol period, so a peer repeating requests can't
-    /// turn one datagram into a page every time (#2442).
+    /// `known_members` members:
+    ///
+    /// - a page of our whole table if it's joining (it knows more than a
+    ///   page fewer members than we hold live), paged through with a cursor
+    ///   (#2442);
+    /// - our newest members if it's behind by less than that, as many as it
+    ///   lacks plus a window, newest first (#1413);
+    /// - otherwise one anti-entropy window.
+    ///
+    /// A peer behind us is missing members, and the ones it's most likely
+    /// missing are the newest: whatever joined after its last full sync.
+    /// A rotating window found those by chance, one window per exchange,
+    /// which after a mass join left the last members to be learnt waiting
+    /// minutes; and a page in name order started from the first names,
+    /// which a node that joined early already had. A requester gets at most
+    /// one page or newest-first answer per half protocol period, so a peer
+    /// repeating requests can't turn one datagram into a page every time.
     async fn answer_sync(
         &mut self,
         to: SocketAddr,
@@ -1708,15 +1845,29 @@ impl<T: MustardTransport> MustardNode<T> {
         now: Instant,
     ) {
         let ours = self.membership.len();
+        let live = self.membership.active_len();
         let known = usize::try_from(known_members).unwrap_or(usize::MAX);
-        let joining = ours > MAX_SYNC_ENTRIES && known.saturating_add(MAX_SYNC_ENTRIES) < ours;
-        let paced = self.join_cursors.get(requester).is_some_and(|(_, served)| {
-            now.saturating_duration_since(*served) < self.config.protocol_interval / 2
+        let cursor = self.join_cursors.get(requester).copied();
+        let paging = cursor.is_some_and(|c| c.paging && c.next > 0 && c.next < ours);
+        let joining = ours > MAX_SYNC_ENTRIES
+            && (known.saturating_add(MAX_JOIN_SYNC_ENTRIES.min(ours / 2)) < live
+                || (paging && known.saturating_add(MAX_SYNC_ENTRIES) < live));
+        let behind = ours > MAX_SYNC_ENTRIES && known < live;
+        let paced = cursor.is_some_and(|c| {
+            now.saturating_duration_since(c.served) < self.config.protocol_interval / 2
         });
-        if !joining || paced {
+        if !behind || paced {
             let window = self.membership_window();
             self.send_membership(to, false, window, MAX_SYNC_DATAGRAMS)
                 .await;
+            return;
+        }
+        if !joining {
+            let start = cursor.map_or(0, |c| c.next);
+            let (answer, next) = self.catch_up_answer(live - known, start);
+            self.send_membership(to, false, answer, MAX_JOIN_SYNC_DATAGRAMS)
+                .await;
+            self.remember_join_cursor(requester, next, now, false);
             return;
         }
         let mut entries: Vec<MembershipUpdate> = self
@@ -1730,10 +1881,7 @@ impl<T: MustardTransport> MustardNode<T> {
             })
             .collect();
         entries.sort_unstable_by(|a, b| a.node_id.cmp(&b.node_id));
-        let start = self
-            .join_cursors
-            .get(requester)
-            .map_or(0, |(cursor, _)| *cursor);
+        let start = cursor.map_or(0, |c| c.next);
         let start = if start >= entries.len() { 0 } else { start };
         let page: Vec<MembershipUpdate> = entries
             .into_iter()
@@ -1743,19 +1891,87 @@ impl<T: MustardTransport> MustardNode<T> {
         let sent = self
             .send_membership(to, false, page, MAX_JOIN_SYNC_DATAGRAMS)
             .await;
+        self.remember_join_cursor(requester, start + sent, now, true);
+    }
+
+    /// Record where `requester`'s next page starts and when it was served,
+    /// forgetting the requester served longest ago if the map is full.
+    fn remember_join_cursor(
+        &mut self,
+        requester: &NodeId,
+        next: usize,
+        now: Instant,
+        paging: bool,
+    ) {
         if self.join_cursors.len() >= MAX_JOIN_CURSORS && !self.join_cursors.contains_key(requester)
         {
             let oldest = self
                 .join_cursors
                 .iter()
-                .min_by_key(|(_, (_, served))| *served)
+                .min_by_key(|(_, cursor)| cursor.served)
                 .map(|(node, _)| node.clone());
             if let Some(oldest) = oldest {
                 self.join_cursors.remove(&oldest);
             }
         }
-        self.join_cursors
-            .insert(requester.clone(), (start + sent, now));
+        self.join_cursors.insert(
+            requester.clone(),
+            PeerCursor {
+                next,
+                served: now,
+                paging,
+            },
+        );
+    }
+
+    /// What a peer behind us by `missing` members gets (#1413): our newest
+    /// `missing` members, which are most likely the ones it lacks, then the
+    /// next 64 of our table in name order from `cursor`, which a peer that
+    /// lacks older members sweeps through exchange by exchange. Returns the
+    /// entries and where the requester's next window starts.
+    fn catch_up_answer(&self, missing: usize, cursor: usize) -> (Vec<MembershipUpdate>, usize) {
+        let newest = self.newest_members(missing.min(MAX_JOIN_SYNC_ENTRIES - MAX_SYNC_ENTRIES));
+        let mut table: Vec<&super::membership::NodeMembership> = self.membership.iter().collect();
+        table.sort_unstable_by(|a, b| a.node_id.cmp(&b.node_id));
+        let start = if cursor >= table.len() { 0 } else { cursor };
+        let window: Vec<MembershipUpdate> = table
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(MAX_SYNC_ENTRIES.min(table.len()))
+            .filter(|m| !newest.iter().any(|n| n.node_id == m.node_id))
+            .map(|m| MembershipUpdate {
+                node_id: m.node_id.clone(),
+                address: m.address,
+                state: m.state,
+                incarnation: m.incarnation,
+            })
+            .collect();
+        let next = (start + MAX_SYNC_ENTRIES) % table.len().max(1);
+        let mut answer = newest;
+        answer.extend(window);
+        (answer, next)
+    }
+
+    /// Up to `count` (and at most a page) of our members, the ones we first
+    /// saw most recently first (#1413).
+    fn newest_members(&self, count: usize) -> Vec<MembershipUpdate> {
+        let mut members: Vec<&super::membership::NodeMembership> = self.membership.iter().collect();
+        members.sort_unstable_by(|a, b| {
+            b.first_seen
+                .cmp(&a.first_seen)
+                .then_with(|| b.node_id.cmp(&a.node_id))
+        });
+        members
+            .into_iter()
+            .take(count.min(MAX_JOIN_SYNC_ENTRIES))
+            .map(|m| MembershipUpdate {
+                node_id: m.node_id.clone(),
+                address: m.address,
+                state: m.state,
+                incarnation: m.incarnation,
+            })
+            .collect()
     }
 
     /// Send our membership table to `target` as a burst of `Sync` datagrams,
@@ -2364,6 +2580,66 @@ mod tests {
             node.publish_membership();
         }
         assert_eq!(node.snapshots_taken - before, 0);
+    }
+
+    /// #1413: `run` published after every datagram that changed the table,
+    /// and a join page is 64 datagrams. Paced, changes closer together than
+    /// `PUBLISH_INTERVAL` go out in one publish, which still comes.
+    #[tokio::test]
+    async fn run_publishes_a_burst_of_changes_once_and_on_time() {
+        let net = InMemoryNetwork::new();
+        let t1 = net.register(addr(1)).await;
+        let mut node = MustardNode::new(NodeId::new("n1"), addr(1), fast_config(), t1);
+        let (tx, rx) = tokio::sync::watch::channel(Vec::new());
+        node.set_membership_watch(tx);
+        let (directory_tx, directory_rx) = watch::channel(NodeDirectory::default());
+        node.set_directory_watch(directory_tx);
+        node.pace_publishes = true;
+        let start = tokio::time::Instant::now();
+        assert_eq!(node.publish_paced(start), None);
+        let first = node.snapshots_taken;
+
+        let mut due = None;
+        for i in 0..64u16 {
+            node.membership.add_node(
+                NodeId::new(format!("m{i}")),
+                addr(1000 + i),
+                1,
+                BTreeMap::new(),
+                Instant::now(),
+            );
+            node.directory.observe(&DirectoryExtension {
+                node_id: NodeId::new(format!("m{i}")),
+                api_address: addr(2000 + i),
+                reporting_address: addr(3000 + i),
+                leader: None,
+                leader_age_ms: 0,
+                labels: BTreeMap::new(),
+                disk_pressured: false,
+                recovery_epoch: None,
+                recovery_id: None,
+                jobs: None,
+                hmac: [0u8; 32],
+            });
+            node.publish_directory();
+            due = node.publish_paced(start + Duration::from_millis(u64::from(i)));
+        }
+        assert_eq!(node.snapshots_taken, first, "published inside the interval");
+        assert_eq!(due, Some(start + PUBLISH_INTERVAL));
+        assert!(
+            !directory_rx
+                .borrow()
+                .endpoints
+                .contains_key(&NodeId::new("m0"))
+        );
+
+        assert_eq!(node.publish_paced(start + PUBLISH_INTERVAL), None);
+        assert_eq!(node.snapshots_taken, first + 1);
+        assert_eq!(rx.borrow().len(), 65);
+        assert_eq!(directory_rx.borrow().endpoints.len(), 64);
+        // Nothing changed since: nothing more to publish, nothing due.
+        assert_eq!(node.publish_paced(start + PUBLISH_INTERVAL * 3), None);
+        assert_eq!(node.snapshots_taken, first + 1);
     }
 
     /// The other side of skipping: whatever a snapshot shows still
@@ -3353,12 +3629,27 @@ mod tests {
         }
         assert!(state_of(&seed, "joiner").is_some());
 
-        // The next exchange waits for `push_pull_interval`.
-        let ((), requests) = tokio::join!(
+        // The join taught it members, so the next exchange comes after the
+        // news interval (#1413); that one teaches it nothing, and the one
+        // after waits for `push_pull_interval`.
+        // The peer it picks may be any member it now knows, so watch when
+        // its exchanges start rather than which peer answers.
+        let joined = joiner.last_push_pull_at;
+        tokio::time::sleep(joiner.news_push_pull_interval()).await;
+        let ((), _) = tokio::join!(
             joiner.run_one_cycle(),
             serve(&mut seed, Duration::from_millis(100))
         );
-        assert_eq!(requests, 0, "push-pull ran again before its interval");
+        let news = joiner.last_push_pull_at;
+        assert!(news > joined, "no exchange after news");
+        let ((), _) = tokio::join!(
+            joiner.run_one_cycle(),
+            serve(&mut seed, Duration::from_millis(100))
+        );
+        assert_eq!(
+            joiner.last_push_pull_at, news,
+            "push-pull ran again before its interval"
+        );
     }
 
     /// #2442: a joiner learnt at most one 64-entry window per exchange, one
@@ -3447,11 +3738,11 @@ mod tests {
         );
     }
 
-    /// A peer that already knows most of the table gets the ordinary
-    /// window, and a joiner asking again inside half a protocol period gets
-    /// the window too, so one request can't keep drawing whole pages.
+    /// A peer that knows every live member gets the ordinary window, and a
+    /// peer behind us asking again inside half a protocol period gets the
+    /// window too, so one request can't keep drawing whole pages.
     #[tokio::test]
-    async fn a_join_page_goes_only_to_a_joiner_and_is_paced() {
+    async fn a_join_page_goes_only_to_a_peer_behind_us_and_is_paced() {
         let net = InMemoryNetwork::new();
         let requester = net.register(addr(1)).await;
         let seed_transport = net.register(addr(2)).await;
@@ -3487,9 +3778,229 @@ mod tests {
             }
             entries
         };
-        assert_eq!(entries_for(&mut seed, 480).await, MAX_SYNC_ENTRIES);
+        // The asker counts as a member once the seed has heard from it.
+        seed.membership.add_node(
+            NodeId::new("asker"),
+            addr(1),
+            1,
+            BTreeMap::new(),
+            Instant::now(),
+        );
+        let live = seed.membership.active_len() as u32;
+        assert_eq!(entries_for(&mut seed, live).await, MAX_SYNC_ENTRIES);
         assert!(entries_for(&mut seed, 1).await > MAX_SYNC_ENTRIES);
         assert_eq!(entries_for(&mut seed, 1).await, MAX_SYNC_ENTRIES);
+        assert_eq!(entries_for(&mut seed, live - 20).await, MAX_SYNC_ENTRIES);
+    }
+
+    /// #1413: after a mass join the last few members took minutes to reach
+    /// the last few nodes. Those members needn't be a peer's newest, so a
+    /// node whose peer holds more members than it does sweeps the peer's
+    /// table, one exchange per cycle, until it has caught up.
+    #[tokio::test]
+    async fn a_node_missing_old_members_sweeps_a_larger_peers_table() {
+        let net = InMemoryNetwork::new();
+        let behind_transport = net.register(addr(1)).await;
+        let peer_transport = net.register(addr(2)).await;
+        let mut config = fast_config();
+        // Probes of the members below go unanswered; keep them in the table.
+        config.suspicion_timeout = Duration::from_secs(60);
+        config.cleanup_timeout = Duration::from_secs(60);
+        let mut peer =
+            MustardNode::new(NodeId::new("peer"), addr(2), config.clone(), peer_transport);
+        let mut behind = MustardNode::new(NodeId::new("behind"), addr(1), config, behind_transport);
+        behind.add_seed(NodeId::new("peer"), addr(2));
+        peer.membership.add_node(
+            NodeId::new("behind"),
+            addr(1),
+            1,
+            BTreeMap::new(),
+            Instant::now(),
+        );
+        let lost = ["m0000", "m0400", "m0800"];
+        for i in 0..1000u16 {
+            let name = format!("m{i:04}");
+            peer.membership.add_node(
+                NodeId::new(name.as_str()),
+                addr(3000 + i),
+                1,
+                BTreeMap::new(),
+                Instant::now(),
+            );
+            if !lost.contains(&name.as_str()) {
+                behind.membership.add_node(
+                    NodeId::new(name.as_str()),
+                    addr(3000 + i),
+                    1,
+                    BTreeMap::new(),
+                    Instant::now(),
+                );
+            }
+        }
+        // The first exchange goes to `peer`; the sweep keeps to it.
+        behind.last_push_pull = Some((addr(2), 0));
+        let (synced, _) = tokio::join!(
+            behind.push_pull(true),
+            serve(&mut peer, Duration::from_millis(60))
+        );
+        assert!(synced);
+        serve(&mut behind, Duration::from_millis(30)).await;
+        let knows_all = |node: &MustardNode<InMemoryTransport>| {
+            lost.iter()
+                .all(|name| node.membership.get(&NodeId::new(*name)).is_some())
+        };
+        let mut cycles = 0;
+        while !knows_all(&behind) && cycles < 20 {
+            tokio::join!(
+                behind.run_one_cycle(),
+                serve(&mut peer, Duration::from_millis(60))
+            );
+            serve(&mut behind, Duration::from_millis(30)).await;
+            cycles += 1;
+        }
+        assert!(
+            knows_all(&behind),
+            "still missing members after {cycles} cycles"
+        );
+        assert_eq!(behind.last_push_pull.map(|(peer, _)| peer), Some(addr(2)));
+    }
+
+    /// #1413: while members keep arriving, a node pulls again after a fifth
+    /// of the anti-entropy interval, and pushes its newest members; with
+    /// nothing new it waits the whole interval.
+    #[tokio::test]
+    async fn a_node_learning_members_syncs_sooner_and_pushes_its_newest() {
+        let net = InMemoryNetwork::new();
+        let transport = net.register(addr(1)).await;
+        let peer = net.register(addr(2)).await;
+        let mut config = fast_config();
+        // Long enough that the down members below aren't reaped mid-test.
+        config.cleanup_timeout = Duration::from_secs(60);
+        let mut node = MustardNode::new(NodeId::new("n1"), addr(1), config, transport);
+        node.membership.add_node(
+            NodeId::new("peer"),
+            addr(2),
+            1,
+            BTreeMap::new(),
+            Instant::now(),
+        );
+        // Down members, so `peer` is the only one to sync with, but enough
+        // of them that a rotating window can't carry the whole table.
+        for i in 0..100u16 {
+            let name = NodeId::new(format!("old{i:03}"));
+            node.membership.add_node(
+                name.clone(),
+                addr(3000 + i),
+                1,
+                BTreeMap::new(),
+                Instant::now(),
+            );
+            node.membership.declare_dead(&name);
+        }
+        let requests = |peer: &InMemoryTransport| {
+            let mut pushed = Vec::new();
+            let mut count = 0;
+            while let Some((_, message)) = peer.try_recv() {
+                if let GossipPayload::Sync {
+                    wants_reply,
+                    entries,
+                    ..
+                } = &message.payload
+                {
+                    count += usize::from(*wants_reply);
+                    pushed.extend(entries.iter().map(|entry| entry.node_id.0.clone()));
+                }
+            }
+            (count, pushed)
+        };
+        node.last_push_pull = Some((addr(2), node.membership.len()));
+        node.last_push_pull_at = Instant::now();
+        node.next_push_pull = Instant::now() + fast_config().push_pull_interval;
+
+        // Nothing new: no exchange before the interval.
+        tokio::time::sleep(node.news_push_pull_interval() + Duration::from_millis(20)).await;
+        assert!(!node.has_news());
+        node.run_one_cycle().await;
+        assert_eq!(requests(&peer).0, 0, "an exchange with no news");
+        // `peer` never answers probes; the cycle suspected it.
+        node.membership
+            .acknowledge(&NodeId::new("peer"), Instant::now());
+
+        // A member arrives: the next exchange is due a fifth of the way in,
+        // and pushes the newcomer.
+        // Sorted by name it's last, past the first rotating window; down,
+        // so `peer` stays the one to sync with.
+        node.membership.add_node(
+            NodeId::new("zz-new"),
+            addr(4000),
+            1,
+            BTreeMap::new(),
+            Instant::now(),
+        );
+        node.membership.declare_dead(&NodeId::new("zz-new"));
+        assert!(node.has_news());
+        node.run_one_cycle().await;
+        let (count, pushed) = requests(&peer);
+        assert_eq!(count, 1, "no early exchange with news");
+        assert!(pushed.contains(&"zz-new".to_string()), "pushed {pushed:?}");
+    }
+
+    /// #1413: after a mass join, a node that joined early lacks the members
+    /// that joined after it, and those are the ones its peers saw last. A
+    /// rotating window found them by chance, 64 entries every 10 s, and a
+    /// page in name order started from names it already had; so the last
+    /// few members took minutes to reach everyone. Behind by a few or by
+    /// hundreds, one exchange with a peer that has them now brings them.
+    #[tokio::test]
+    async fn a_member_behind_by_late_joiners_learns_them_in_one_exchange() {
+        for missing in [10u16, 100, 400] {
+            let net = InMemoryNetwork::new();
+            let behind_transport = net.register(addr(1)).await;
+            let peer_transport = net.register(addr(2)).await;
+            let mut peer =
+                MustardNode::new(NodeId::new("peer"), addr(2), fast_config(), peer_transport);
+            let mut behind = MustardNode::new(
+                NodeId::new("behind"),
+                addr(1),
+                fast_config(),
+                behind_transport,
+            );
+            behind.add_seed(NodeId::new("peer"), addr(2));
+            peer.membership.add_node(
+                NodeId::new("behind"),
+                addr(1),
+                1,
+                BTreeMap::new(),
+                Instant::now(),
+            );
+            // Members join in name order; `behind` heard of all but the
+            // last `missing` of them.
+            for i in 0..1000u16 {
+                let name = NodeId::new(format!("m{i:04}"));
+                let at = Instant::now();
+                peer.membership
+                    .add_node(name.clone(), addr(3000 + i), 1, BTreeMap::new(), at);
+                if i < 1000 - missing {
+                    behind
+                        .membership
+                        .add_node(name, addr(3000 + i), 1, BTreeMap::new(), at);
+                }
+            }
+            // Sync with `peer` itself, not a random member.
+            behind.last_push_pull = Some((addr(2), 0));
+            let (synced, requests) = tokio::join!(
+                behind.push_pull(true),
+                serve(&mut peer, Duration::from_millis(100))
+            );
+            assert!(synced);
+            assert_eq!(requests, 1);
+            serve(&mut behind, Duration::from_millis(50)).await;
+            assert_eq!(
+                behind.membership.active_len(),
+                peer.membership.active_len(),
+                "missing {missing}: one exchange left it behind"
+            );
+        }
     }
 
     // -- directory extension propagation (12b.2) ------------------------------

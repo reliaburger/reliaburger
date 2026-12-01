@@ -1521,6 +1521,11 @@ replicas elsewhere. The applies go out from a client in a third process
 runtime made its own client's timings seconds slower than the council's
 answers (#1412). The report's `fleet_runtime_lag` says how late a 50 ms sleep
 woke up in the fleet process, per phase, so a starved fleet shows up as one.
+`join_timeline` samples the join every 5 s: how many hollow nodes see everyone,
+the fewest peers any sees alive and in any state, and how many hold every
+member but some as down. `gossip_activity` gives membership and directory
+publishes per node per second, and suspicions per second, for each phase
+(#1413).
 `--ports LOW-HIGH` moves the hollow nodes' port range away from another
 process on a shared host. The script won't start a size while the host's load
 average is over 40, and the harness stops a run that crosses it. Nothing hollow

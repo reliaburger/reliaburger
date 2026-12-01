@@ -25,6 +25,12 @@ struct Counters {
     /// at the epoch. [`GossipStats::last_change_unix_ms`] turns it back
     /// into an `Option`.
     last_change_unix_ms: AtomicU64,
+    /// Snapshots published to the live-membership watch (#1413).
+    membership_publishes: AtomicU64,
+    /// Directories published to the directory watch (#1413).
+    directory_publishes: AtomicU64,
+    /// Probes this node gave up on and turned into a suspicion.
+    suspicions: AtomicU64,
 }
 
 impl GossipStats {
@@ -49,6 +55,42 @@ impl GossipStats {
         self.inner
             .last_change_unix_ms
             .store(unix_ms.max(1), Ordering::Relaxed);
+    }
+
+    /// Count one snapshot published to the live-membership watch.
+    pub fn record_membership_publish(&self) {
+        self.inner
+            .membership_publishes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one directory published to the directory watch.
+    pub fn record_directory_publish(&self) {
+        self.inner
+            .directory_publishes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one suspicion this node raised about a peer.
+    pub fn record_suspicion(&self) {
+        self.inner.suspicions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshots published to the live-membership watch since the node
+    /// started. Each costs O(N) here and in every subscriber, so the rate
+    /// is what a fleet measurement watches (#1413).
+    pub fn membership_publishes(&self) -> u64 {
+        self.inner.membership_publishes.load(Ordering::Relaxed)
+    }
+
+    /// Directories published to the directory watch since the node started.
+    pub fn directory_publishes(&self) -> u64 {
+        self.inner.directory_publishes.load(Ordering::Relaxed)
+    }
+
+    /// Suspicions this node has raised since it started.
+    pub fn suspicions(&self) -> u64 {
+        self.inner.suspicions.load(Ordering::Relaxed)
     }
 
     /// Membership updates received since the node started.

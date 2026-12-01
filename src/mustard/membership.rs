@@ -71,9 +71,12 @@ pub struct NodeMembership {
 /// targets.
 pub struct MembershipTable {
     members: HashMap<NodeId, NodeMembership>,
-    /// Bumped by every change to what a snapshot shows, so a publisher can
+    /// Bumped by every change to what a roster shows, so a publisher can
     /// skip rebuilding one when nothing changed (#2439).
     version: u64,
+    /// Bumped by every change to what a snapshot (the active members)
+    /// shows. A change only to a down member moves `version` alone (#1413).
+    active_version: u64,
 }
 
 impl MembershipTable {
@@ -82,6 +85,7 @@ impl MembershipTable {
         Self {
             members: HashMap::new(),
             version: 0,
+            active_version: 0,
         }
     }
 
@@ -96,8 +100,27 @@ impl MembershipTable {
         self.version
     }
 
+    /// As [`Self::version`], for what [`Self::snapshot`] shows: it rises
+    /// only when an active (not down) member changes, or one becomes or
+    /// stops being active. Equal active versions mean equal snapshots.
+    pub fn active_version(&self) -> u64 {
+        self.active_version
+    }
+
+    /// Record a change that a snapshot shows (and so the roster too).
     fn touch(&mut self) {
         self.version = self.version.wrapping_add(1);
+        self.active_version = self.active_version.wrapping_add(1);
+    }
+
+    /// Record a change to a member that was `was_active` and is now
+    /// `is_active`: only the roster sees it if both are false.
+    fn touch_member(&mut self, was_active: bool, is_active: bool) {
+        if was_active || is_active {
+            self.touch();
+        } else {
+            self.version = self.version.wrapping_add(1);
+        }
     }
 
     /// Add or update a node in the membership table.
@@ -143,7 +166,7 @@ impl MembershipTable {
                 moved
             };
             if changed {
-                self.touch();
+                self.touch_member(!old_state.is_down(), !new_state.is_down());
             }
             changed
         } else {
@@ -196,6 +219,7 @@ impl MembershipTable {
                 if m.state == NodeState::Left {
                     return false;
                 }
+                let was_active = !m.state.is_down();
                 let mut changed = m.address != address;
                 m.address = address;
                 if incarnation > m.incarnation {
@@ -207,8 +231,9 @@ impl MembershipTable {
                     changed = true;
                 }
                 m.last_ack = now;
+                let is_active = !m.state.is_down();
                 if changed {
-                    self.touch();
+                    self.touch_member(was_active, is_active);
                 }
                 false
             }
@@ -267,7 +292,7 @@ impl MembershipTable {
         let before = self.members.len();
         self.members.retain(|_, m| !m.state.is_down());
         if self.members.len() != before {
-            self.touch();
+            self.touch_member(false, false);
         }
     }
 
@@ -295,7 +320,7 @@ impl MembershipTable {
             }
         });
         if !reaped.is_empty() {
-            self.touch();
+            self.touch_member(false, false);
         }
         reaped
     }
@@ -310,11 +335,10 @@ impl MembershipTable {
     /// with it, so a hot path uses a narrower method instead
     /// ([`Self::set_labels`], [`Self::acknowledge`]).
     pub fn get_mut(&mut self, node_id: &NodeId) -> Option<&mut NodeMembership> {
-        let member = self.members.get_mut(node_id);
-        if member.is_some() {
-            self.version = self.version.wrapping_add(1);
+        if self.members.contains_key(node_id) {
+            self.touch();
         }
-        member
+        self.members.get_mut(node_id)
     }
 
     /// Set a member's labels. Returns `true` if they changed.
@@ -326,7 +350,8 @@ impl MembershipTable {
             return false;
         }
         member.labels = labels.clone();
-        self.touch();
+        let active = !member.state.is_down();
+        self.touch_member(active, active);
         true
     }
 
@@ -354,15 +379,18 @@ impl MembershipTable {
     /// reflect the real voter set and leader.
     pub fn set_roles(&mut self, roles: &CouncilRoles) {
         let mut changed = false;
+        let mut active_changed = false;
         for (id, member) in self.members.iter_mut() {
             let is_council = roles.council.contains(id);
             let is_leader = roles.leader.as_ref() == Some(id);
-            changed |= member.is_council != is_council || member.is_leader != is_leader;
+            let differs = member.is_council != is_council || member.is_leader != is_leader;
+            changed |= differs;
+            active_changed |= differs && !member.state.is_down();
             member.is_council = is_council;
             member.is_leader = is_leader;
         }
         if changed {
-            self.touch();
+            self.touch_member(active_changed, active_changed);
         }
     }
 
@@ -395,6 +423,11 @@ impl MembershipTable {
         self.members
             .values()
             .find(|m| m.is_leader && !m.state.is_down())
+    }
+
+    /// How many members are active: alive or suspect, not down.
+    pub fn active_len(&self) -> usize {
+        self.members.values().filter(|m| !m.state.is_down()).count()
     }
 
     /// Total number of entries in the table (all states).
@@ -1020,5 +1053,185 @@ mod tests {
             table.get(&NodeId::new("n1")).unwrap().state,
             NodeState::Alive,
         );
+    }
+
+    // -- versions against the snapshots they stand for (#1413) --------------
+
+    /// What a publisher compares: every field a snapshot shows, sorted by
+    /// node, as the digest the gossip node used to rebuild per publish.
+    type Shown = Vec<(
+        String,
+        NodeState,
+        u64,
+        bool,
+        bool,
+        SocketAddr,
+        BTreeMap<String, String>,
+    )>;
+
+    fn shown(members: Vec<MembershipSnapshot>) -> Shown {
+        let mut shown: Shown = members
+            .into_iter()
+            .map(|m| {
+                (
+                    m.node_id.0,
+                    m.state,
+                    m.incarnation,
+                    m.is_council,
+                    m.is_leader,
+                    m.address,
+                    m.labels,
+                )
+            })
+            .collect();
+        shown.sort_by(|a, b| a.0.cmp(&b.0));
+        shown
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Update(u8, u8, u64, u16),
+        Add(u8, u64, u16),
+        Suspect(u8),
+        Dead(u8),
+        ReapAll,
+        ReapExpired,
+        Labels(u8, u8),
+        Acknowledge(u8),
+        Roles(Vec<u8>, Option<u8>),
+        GetMut(u8),
+    }
+
+    fn op() -> impl proptest::strategy::Strategy<Value = Op> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (0u8..6, 0u8..4, 0u64..4, 0u16..2).prop_map(|(n, s, i, a)| Op::Update(n, s, i, a)),
+            (0u8..6, 0u64..4, 0u16..2).prop_map(|(n, i, a)| Op::Add(n, i, a)),
+            (0u8..6).prop_map(Op::Suspect),
+            (0u8..6).prop_map(Op::Dead),
+            Just(Op::ReapAll),
+            Just(Op::ReapExpired),
+            (0u8..6, 0u8..3).prop_map(|(n, l)| Op::Labels(n, l)),
+            (0u8..6).prop_map(Op::Acknowledge),
+            (
+                proptest::collection::vec(0u8..6, 0..3),
+                proptest::option::of(0u8..6)
+            )
+                .prop_map(|(c, l)| Op::Roles(c, l)),
+            (0u8..6).prop_map(Op::GetMut),
+        ]
+    }
+
+    fn name(n: u8) -> NodeId {
+        NodeId::new(format!("n{n}"))
+    }
+
+    fn apply(table: &mut MembershipTable, op: Op, at: Instant) {
+        match op {
+            Op::Update(n, state, incarnation, address) => {
+                let state = match state {
+                    0 => NodeState::Alive,
+                    1 => NodeState::Suspect,
+                    2 => NodeState::Dead,
+                    _ => NodeState::Left,
+                };
+                let update = MembershipUpdate {
+                    node_id: name(n),
+                    address: addr(9000 + address),
+                    state,
+                    incarnation,
+                };
+                table.apply_update(&update, at);
+            }
+            Op::Add(n, incarnation, address) => {
+                table.add_node(
+                    name(n),
+                    addr(9000 + address),
+                    incarnation,
+                    BTreeMap::new(),
+                    at,
+                );
+            }
+            Op::Suspect(n) => {
+                table.suspect(&name(n));
+            }
+            Op::Dead(n) => {
+                table.declare_dead(&name(n));
+            }
+            Op::ReapAll => table.reap_dead(),
+            Op::ReapExpired => {
+                table.reap_expired_dead(Duration::ZERO, at + Duration::from_secs(1));
+            }
+            Op::Labels(n, label) => {
+                let labels = BTreeMap::from([("zone".to_string(), format!("z{label}"))]);
+                table.set_labels(&name(n), &labels);
+            }
+            Op::Acknowledge(n) => {
+                table.acknowledge(&name(n), at);
+            }
+            Op::Roles(council, leader) => {
+                table.set_roles(&CouncilRoles {
+                    council: council.into_iter().map(name).collect(),
+                    leader: leader.map(name),
+                });
+            }
+            Op::GetMut(n) => {
+                table.get_mut(&name(n));
+            }
+        }
+    }
+
+    mod version_properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            /// An unchanged version means an unchanged roster, and an
+            /// unchanged active version an unchanged snapshot, through any
+            /// history of updates, joins, suspicions, deaths, reaps, labels
+            /// and roles. That is what lets the gossip node publish on a
+            /// version change instead of rebuilding and comparing digests.
+            #[test]
+            fn equal_versions_mean_equal_views(ops in proptest::collection::vec(op(), 1..60)) {
+                let at = Instant::now();
+                let mut table = MembershipTable::new();
+                let mut version = table.version();
+                let mut active_version = table.active_version();
+                let mut roster = shown(table.roster());
+                let mut snapshot = shown(table.snapshot());
+                for op in ops {
+                    apply(&mut table, op, at);
+                    let new_roster = shown(table.roster());
+                    let new_snapshot = shown(table.snapshot());
+                    if table.version() == version {
+                        prop_assert_eq!(&new_roster, &roster);
+                    }
+                    if table.active_version() == active_version {
+                        prop_assert_eq!(&new_snapshot, &snapshot);
+                    }
+                    // A snapshot change is always a roster change too.
+                    if table.active_version() != active_version {
+                        prop_assert_ne!(table.version(), version);
+                    }
+                    version = table.version();
+                    active_version = table.active_version();
+                    roster = new_roster;
+                    snapshot = new_snapshot;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_to_a_down_member_moves_only_the_roster_version() {
+        let mut table = MembershipTable::new();
+        table.add_node(NodeId::new("n1"), addr(9001), 1, BTreeMap::new(), now());
+        table.declare_dead(&NodeId::new("n1"));
+        let active = table.active_version();
+        let roster = table.version();
+        table.apply_update(&dead_update("n1", 5), now());
+        assert_eq!(table.active_version(), active);
+        assert_ne!(table.version(), roster);
     }
 }
