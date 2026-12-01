@@ -698,6 +698,36 @@ update of the journal file) every 10 s, about 8,640 a day; a busy
 multi-node cluster may log more than this one did, and the three-Wyse lab
 should measure it on eMMC.
 
+That timer alone doesn't keep a busy boot's journal. journald's timer sync
+(systemd 259) starts a thread to `fsync` the files, and the next line it
+writes cancels that thread if it hasn't started yet. The timer fires
+anywhere in a 250 ms window after it's due, and once due, any wake-up runs
+it: a line landing in the window wakes journald, the sync runs first (its
+priority is higher), and the line cancels it. A boot that logs steadily
+loses most of its timer syncs this way. With a heartbeat every 5 s and the
+10 s timer, a probe on the console of a hung QEMU boot saw the journal file
+go offline (synced) once, 14 s in, and never again before the reset at 85
+s; the disk took writes only at the kernel's writeback and Btrfs's 30 s
+commits. The earlier passes of `hung-check.sh --journal` (10 s lost) and
+the CI failure (20 s lost, x86-64, run 46571909140) were the commit's
+phase, not the architecture. So until the boot check's unit is `active` or
+`failed`, `reliaburger-journal-sync.service` (from `sysinit`, after
+`systemd-journal-flush`) sends journald `SIGRTMIN+1` every second, then
+once more and stops. journald handles that signal after every queued line,
+so only a line in the next instant can cancel its sync, and the next second
+asks again; with it the same probe saw a sync and a disk write every
+second, and the journal kept the heartbeat at 83 s of 84. Not
+`journalctl --sync`, which waits for the `fsync` but has journald log each
+request at info, onto the console; not a smaller `SyncIntervalSec=`, which
+loses the same race; not `boot-complete.target`, which only a counted boot
+pulls in. A check that never returns keeps the syncs going, and that's the
+boot whose journal matters. After the check, a reset of a node that logs
+steadily can still lose up to a Btrfs commit (about 30 s) of journal. The
+test's bound is 3 s with a heartbeat every second: a second between syncs,
+one more when a sync is dropped, one for a reset during an `fsync`. It
+catches the old behaviour only when no commit lands in the last 3 s before
+the reset, about nine runs in ten.
+
 The 150 s and the two tries are a trade between the two ways the check can
 be wrong, and on the 3040 three tries can't satisfy both. Too long, and a
 broken update falls back too slowly: each try costs the budget plus about

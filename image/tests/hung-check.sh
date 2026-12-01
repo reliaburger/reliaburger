@@ -37,11 +37,13 @@
 # bad stays up to be looked at, instead of rebooting in a loop.
 #
 # --journal hangs the first try, as with no mode, while a heartbeat writes
-# a line to the journal (and the console) every 5 s, then resets the VM 90
-# s in, as a power cycle would (#2583). On the next boot, a unit prints the
-# last heartbeat the previous boot's journal kept. It passes when that's
-# within 15 s of the last one the console showed: a boot that hangs early
-# leaves a record on the disk.
+# a line to the journal (and the console) every second, then resets the VM
+# 90 s in, as a power cycle would (#2583). On the next boot, a unit prints
+# the last heartbeat the previous boot's journal kept. It passes when that's
+# within 3 s of the last one the console showed: until the boot check
+# finishes, reliaburger-journal-sync has journald sync every second, a line
+# can wait two of those when journald drops one, and the reset can land
+# during the next fsync (image/tests/test_journald.py).
 #
 # --failing doesn't hang the check: it fails both tries by itself, as on a
 # seeded node whose bun never answers (an empty /etc/reliaburger/node.toml,
@@ -60,10 +62,11 @@
 # an update: it passes when the check reboots it, and the next boot is
 # old.efi's, uncounted.
 #
-# --from-checkout passes this checkout's boot check, deadline units and
-# journald settings as system credentials, for an image built before them:
-# the units as systemd.extra-unit.*, the script and the settings as
-# credentials the units import, with drop-ins that use them from there.
+# --from-checkout passes this checkout's boot check, deadline units, journal
+# sync and journald settings as system credentials, for an image built
+# before them: the units as systemd.extra-unit.*, the scripts and the
+# settings as credentials the units import, with drop-ins that use them from
+# there.
 # Needs qemu, mtools, zstd and python3; on Linux, /dev/kvm and OVMF.
 set -euo pipefail
 export MTOOLS_SKIP_CHECK=1
@@ -161,6 +164,13 @@ ImportCredential=reliaburger.journald.conf
 ExecStartPre=-/bin/sh -c 'mkdir -p /run/systemd/journald.conf.d && cp "$${CREDENTIALS_DIRECTORY}/reliaburger.journald.conf" /run/systemd/journald.conf.d/50-reliaburger.conf'
 EOF
     add "systemd.unit-dropin.systemd-journald.service~checkout" "$work/journald.conf"
+    add reliaburger.journal-sync "$extra/reliaburger/journal-sync"
+    add systemd.extra-unit.reliaburger-journal-sync.service "$units/reliaburger-journal-sync.service"
+    printf '[Service]\nImportCredential=reliaburger.journal-sync\nExecStart=\nExecStart=/bin/sh %%d/reliaburger.journal-sync\n' \
+        >"$work/journal-sync.conf"
+    add "systemd.unit-dropin.reliaburger-journal-sync.service~checkout" "$work/journal-sync.conf"
+    printf '[Unit]\nWants=reliaburger-journal-sync.service\n' >"$work/sysinit.conf"
+    add "systemd.unit-dropin.sysinit.target~reliaburger" "$work/sysinit.conf"
 fi
 
 if [ "$mode" = exhausted ]; then
@@ -192,14 +202,15 @@ add systemd.unit-dropin.reliaburger-boot-check.service "$work/check.conf"
 
 if [ "$mode" = journal ]; then
     # Info lines, which journald doesn't sync to the disk early by itself
-    # (it does for crit and worse).
+    # (it does for crit and worse). Every second, so the bound below can be
+    # as tight as the boot's syncs, also a second apart.
     cat >"$work/heartbeat.service" <<'EOF'
 [Unit]
 Description=hung-check heartbeat
 [Service]
 StandardOutput=journal+console
 SyslogIdentifier=heartbeat
-ExecStart=/bin/sh -c 'while :; do read -r up _ </proc/uptime; echo "hung-check: alive $${up%%.*}"; sleep 5; done'
+ExecStart=/bin/sh -c 'while :; do read -r up _ </proc/uptime; echo "hung-check: alive $${up%%.*}"; sleep 1; done'
 EOF
     cat >"$work/previous.service" <<'EOF'
 [Unit]
@@ -385,9 +396,9 @@ case "$mode" in
         kept=$(grep -a -o "hung-check: the previous boot journal ends at: .*" "$log" | tail -n 1 \
             | sed -n 's/.*hung-check: alive \([0-9]*\).*/\1/p')
         detail="the console's last heartbeat ${heard:-none} s in, the journal's ${kept:-none} s in"
-        if [ "$result" = pass ] && { [ -z "$heard" ] || [ -z "$kept" ] || [ "$kept" -lt $((heard - 15)) ]; }; then
+        if [ "$result" = pass ] && { [ -z "$heard" ] || [ -z "$kept" ] || [ "$kept" -lt $((heard - 3)) ]; }; then
             result=fail
-            detail="$detail, more than 15 s lost"
+            detail="$detail, more than 3 s lost"
         fi
         title="Journal of a hung boot after a reset"
         ;;
