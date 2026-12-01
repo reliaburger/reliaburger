@@ -1,7 +1,12 @@
 # DHCP on every wired link. Static addressing comes from the seed or the
 # claim later (research §4.5).
+#
+# A veth is Type=ether too, so Kind=!veth keeps networkd off Bun's container
+# veths, which Bun addresses and routes itself (#2620). A physical NIC has no
+# kind, and a list of only "!" globs passes it (systemd.network(5)).
 [Match]
 Type=ether
+Kind=!veth
 
 [Network]
 DHCP=yes

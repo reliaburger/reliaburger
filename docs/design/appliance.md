@@ -68,6 +68,18 @@ the mkosi configs, where only a `Profiles=lab` drop-in may name an SSH
 server. In CI it reads each built image's manifest, where a published build
 must list none and a lab build must list `openssh-server`.
 
+systemd-networkd brings the wired NIC up with DHCP, in the image and in the
+installer, from `/usr/lib/systemd/network/80-wired.network`. Static
+addressing comes later, from the seed or the claim. That file matches
+`Type=ether` and `Kind=!veth`: a veth is an Ethernet link too, and without
+the second line networkd configured every container's host-side `veth-*` and
+ran DHCP on the `vtc-*` peer until Bun moved it into the container, hundreds
+of journal lines a minute and a second manager on links Bun addresses and
+routes itself (#2620). A physical NIC has no kind, so it still matches.
+Bridges and WireGuard links aren't `Type=ether`, so no file matches them.
+`image/tests/test_networkd.py` holds every `.network` file in `image/` to
+this; on a booted node, `networkctl list` shows the veths `unmanaged`.
+
 ## 2. `relish netboot`
 
 ### 2.1 What it serves
