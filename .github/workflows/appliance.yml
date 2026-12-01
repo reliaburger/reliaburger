@@ -521,6 +521,16 @@ jobs:
             sleep 5
           done
           elapsed=$(( $(date +%s) - start ))
+          # Once the check has passed, reliaburger-journal-sync stops asking
+          # journald to sync every second (#2583), and says so.
+          booted="reliaburger: boot check finished, the journal syncs on journald's own timer again"
+          if [ "$result" = pass ]; then
+            result="pass, but the journal sync never stopped"
+            for _ in $(seq 12); do
+              if grep -q "$booted" "$log" 2>/dev/null; then result=pass; break; fi
+              sleep 5
+            done
+          fi
           kill "$qemu" 2>/dev/null || true
           echo "--- serial console ---"
           cat "$log" || true
