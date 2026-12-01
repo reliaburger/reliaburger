@@ -179,12 +179,9 @@ pub struct UdpMustardTransport {
 impl UdpMustardTransport {
     /// Bind a UDP socket to the given address.
     pub async fn bind(addr: SocketAddr) -> Result<Self, MustardError> {
-        let socket =
-            tokio::net::UdpSocket::bind(addr)
-                .await
-                .map_err(|e| MustardError::SendFailed {
-                    reason: format!("failed to bind UDP socket on {addr}: {e}"),
-                })?;
+        let socket = tokio::net::UdpSocket::bind(addr)
+            .await
+            .map_err(|error| MustardError::BindFailed { addr, error })?;
         Ok(Self {
             socket,
             blocklist: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
@@ -446,6 +443,30 @@ mod tests {
         t1.send(addr(2), &ping_msg("node-1")).await.unwrap();
         let result = tokio::time::timeout(std::time::Duration::from_millis(50), t2.recv()).await;
         assert!(result.is_err());
+    }
+
+    /// A caller tells a taken port from any other bind failure by its kind:
+    /// the test fixtures lease a fresh port block on `AddrInUse` (#2597).
+    #[tokio::test]
+    async fn binding_a_taken_port_reports_address_in_use() {
+        let holder = std::net::UdpSocket::bind(addr(0)).unwrap();
+        let taken = holder.local_addr().unwrap();
+        let Err(error) = UdpMustardTransport::bind(taken).await else {
+            panic!("bound a port another socket holds");
+        };
+        match &error {
+            MustardError::BindFailed { addr, error } => {
+                assert_eq!(*addr, taken);
+                assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+            }
+            other => panic!("expected BindFailed, got {other:?}"),
+        }
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("failed to bind UDP socket on {taken}: ")),
+            "{error}"
+        );
     }
 
     // --- gossip HMAC on the real UDP transport (ephemeral ports) ---

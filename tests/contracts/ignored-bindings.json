@@ -373,6 +373,18 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_node_whose_new_port_block_is_taken_starts_on_a_fresh_one",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_node_whose_new_port_block_is_taken_starts_on_a_fresh_one"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_node_whose_address_was_handed_out_keeps_its_block",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_node_whose_address_was_handed_out_keeps_its_block"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_context_whose_first_node_is_down_reaches_the_cluster_through_the_next",
     "binary": "reliaburger::cluster_failover",
     "test": "a_context_whose_first_node_is_down_reaches_the_cluster_through_the_next"

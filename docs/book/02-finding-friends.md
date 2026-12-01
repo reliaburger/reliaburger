@@ -390,6 +390,24 @@ pub async fn heal(&self) {
 
 Bidirectional by default. Call `partition(a, b)` and neither node can reach the other. Call `heal()` to restore connectivity. This will become essential in the chaos tests we write later.
 
+### When the port is taken by your own child
+
+The real transport, `UdpMustardTransport`, binds one UDP socket and uses it for both directions. Binding can fail, and for a long time it failed with a `SendFailed` whose message said "failed to bind". That read oddly, and worse, it threw away the operating system's error, so a caller couldn't tell a taken port from any other failure. Now there's a variant of its own:
+
+```rust
+#[error("failed to bind UDP socket on {addr}: {error}")]
+BindFailed {
+    addr: std::net::SocketAddr,
+    error: std::io::Error,
+},
+```
+
+Why `error` and not the more obvious `source`? `thiserror` treats a field named `source` specially: it becomes what the standard `Error::source()` method returns, the way Go's `errors.Unwrap` walks a wrapped error. Our message already prints the OS error, so anything that walks the chain, like `anyhow`'s `{:#}`, would print it twice. The project's rule is to print a cause or return it, never both (#2577), and a test scans every error type for it. The variant keeps the `std::io::Error` all the same, so the cluster runtime can read its `ErrorKind` when it wraps this up: a taken gossip port comes out as `AddrInUse`, as a taken Raft port already did.
+
+Who needed that? Our own test fixtures ([#2597](https://github.com/reliaburger/reliaburger/issues/2597)). A fixture leases a block of four ports, checks each is free by binding it and closing it again, and starts a node on them a moment later. On the Mac Studio, that node now and then found its gossip port taken, although nothing on the host bound it. The culprit was our own process. Linux creates a socket and marks it close-on-exec in one step (`SOCK_CLOEXEC`). macOS can't: Rust's standard library calls `socket()` and then sets the flag. A child that another thread spawns in between inherits the socket, keeps it across `exec`, and holds the port until it exits. In a test process, the node already running spawns `buildah --version` as its report worker starts, right when the next node's lease runs its check. A small program that spawns on one thread while another binds, closes and binds again saw the second bind fail with `EADDRINUSE` 459 times in 50,000 tries when it spawned `/usr/bin/true`, and 2,756 times when it spawned a program that doesn't exist, which is what `buildah` is on a Mac. Without the spawning thread it never failed.
+
+You can't stop another thread spawning, so the failover fixture copes with it instead. If a node's first start fails with `AddrInUse` and the test hasn't read the node's ports yet, the fixture leases a fresh block and starts again. A node whose address the test has already handed to a peer keeps its block and fails as before.
+
 ## The SWIM probe cycle
 
 With the transport in hand, we can now build the actual protocol driver: `MustardNode`.
