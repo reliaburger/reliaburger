@@ -917,9 +917,10 @@ impl<G: Grill> WorkloadSupervisor<G> {
     /// maps another port onto it, so that port is the one it's published on
     /// (#2601). Sharing it keeps the allocator from handing it to an image
     /// app, and refuses it to another host app or to a port Bun serves on.
-    /// Every instance of one host app on this node claims the same port:
-    /// placement doesn't know a host port is a per-node resource (#2611), so
-    /// a second replica here still starts, and fails to bind, as it always has.
+    /// Every instance of one host app on this node claims the same port.
+    /// Placement puts at most one instance of a host app on a node, and no
+    /// other host app on its port (#2611), but the claims are still counted,
+    /// so releasing one never frees a port another instance holds.
     pub(crate) async fn claim_host_port(
         &self,
         spec: &AppSpec,

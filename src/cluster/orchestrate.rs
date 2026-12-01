@@ -1702,6 +1702,8 @@ enum HomeWait {
     NotReady,
     /// The node is ready but short of room.
     NoRoom,
+    /// Another host app listens on the app's port there (#2611).
+    PortTaken,
 }
 
 impl std::fmt::Display for HomeWait {
@@ -1711,6 +1713,7 @@ impl std::fmt::Display for HomeWait {
             HomeWait::Unreported => "it hasn't reported fresh state",
             HomeWait::NotReady => "it isn't ready",
             HomeWait::NoRoom => "it has no room yet",
+            HomeWait::PortTaken => "another host app listens on its port there",
         })
     }
 }
@@ -1780,6 +1783,13 @@ impl VolumeHome<'_> {
             }
             if !node_can_run(node, spec, self.dns_required) {
                 return wait(HomeWait::NotReady);
+            }
+            // Another host app took its port there while it was away; its
+            // replica would only be refused (#2611).
+            if crate::meat::filter::host_port(spec)
+                .is_some_and(|port| self.cache.host_port_taken(node, port, Some(app_id)))
+            {
+                return wait(HomeWait::PortTaken);
             }
             let asked = demand.entry(node_id).or_default();
             *asked = asked.saturating_add(&resources);
@@ -11132,6 +11142,119 @@ mod scheduler_policy {
                 placed: 0,
                 wanted: 1,
                 reason: UnplacedReason::NoContainerRuntime,
+            })
+        );
+    }
+
+    /// A node that runs `script` host apps as well as containers.
+    fn host_node(name: &str) -> SchedulerNodeState {
+        let mut node = node(name, 4000);
+        node.capabilities.process = crate::meat::cluster_state::ProcessWorkloadCapability {
+            enabled: true,
+            allowed_binaries: vec!["/bin/sh".into()],
+        };
+        node
+    }
+
+    fn host_app(port: u16, replicas: u32) -> AppSpec {
+        let mut spec: AppSpec =
+            toml::from_str(&format!("script = \"serve\"\nport = {port}")).unwrap();
+        spec.replicas = Replicas::Fixed(replicas);
+        spec
+    }
+
+    /// #2611: a host app on three nodes loses one. Its replica can't go to
+    /// either survivor, which each listen on its port already, so it stays
+    /// pending with the reason, and the survivors keep theirs.
+    #[test]
+    fn a_host_apps_lost_replica_waits_rather_than_stack_on_a_survivor() {
+        let app = AppId::new("web", "default");
+        let spec = host_app(8080, 3);
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&spec, &["n1", "n2", "n3"]));
+        desired.apps.insert(app.clone(), spec);
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(host_node("n1"));
+        cache.set_node(host_node("n2"));
+        let members = PassMembers {
+            alive: names(&["n1", "n2"]),
+            ..Default::default()
+        };
+
+        let plan = plan_pass(
+            &mut cache,
+            &desired,
+            &members,
+            &mut QuotaLedger::default(),
+            false,
+        );
+
+        assert_eq!(
+            plan.unschedulable.get(&app),
+            Some(&Unschedulable {
+                placed: 2,
+                wanted: 3,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+        for decision in &plan.decisions {
+            let mut nodes = nodes_of(decision);
+            nodes.sort_unstable();
+            nodes.dedup();
+            assert_eq!(
+                nodes.len(),
+                decision.placements.len(),
+                "{:?}",
+                decision.placements
+            );
+        }
+    }
+
+    /// #2611: a host app committed on a node holds its port there for the
+    /// next pass, before the node has reported it running. A new host app
+    /// on the same port goes to the other node, and one more replica of it
+    /// has nowhere to go.
+    #[test]
+    fn a_committed_host_app_holds_its_port_against_a_new_one() {
+        let queue = AppId::new("queue", "default");
+        let queue_spec = host_app(6379, 1);
+        let cache_app = AppId::new("cache", "default");
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(queue.clone(), placed_on(&queue_spec, &["n1"]));
+        desired.apps.insert(queue.clone(), queue_spec);
+        desired.apps.insert(cache_app.clone(), host_app(6379, 2));
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(host_node("n1"));
+        cache.set_node(host_node("n2"));
+        let members = PassMembers {
+            alive: names(&["n1", "n2"]),
+            ..Default::default()
+        };
+
+        let plan = plan_pass(
+            &mut cache,
+            &desired,
+            &members,
+            &mut QuotaLedger::default(),
+            false,
+        );
+
+        let placed = plan
+            .decisions
+            .iter()
+            .find(|decision| decision.app_id == cache_app)
+            .expect("cache is placed");
+        assert_eq!(nodes_of(placed), ["n2"]);
+        assert_eq!(
+            plan.unschedulable.get(&cache_app),
+            Some(&Unschedulable {
+                placed: 1,
+                wanted: 2,
+                reason: UnplacedReason::HostPortTaken,
             })
         );
     }

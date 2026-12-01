@@ -10,7 +10,9 @@ use crate::config::app::AppSpec;
 use crate::config::types::Replicas;
 
 use super::cluster_state::ClusterStateCache;
-use super::filter::{WorkloadRequirements, filter_nodes, passes_filter, unplaced_reason};
+use super::filter::{
+    WorkloadRequirements, filter_nodes, host_port_free, passes_filter, unplaced_reason,
+};
 use super::score::score_nodes;
 use super::types::{AppId, Placement, Resources, SchedulingDecision, UnplacedReason};
 
@@ -120,7 +122,8 @@ pub struct Scheduler {
 /// it: the cache keeps every running allocation, so other applications can't
 /// spend that room, and it isn't copied to work this out (#2458). A copy the
 /// node runs without a committed placement (one on its way out) earns no
-/// credit.
+/// credit. For the same reason a host daemon set's own copies don't hold its
+/// port against it, though another host app's do (#2611).
 pub(crate) fn daemon_candidates(
     cluster: &ClusterStateCache,
     app_id: &AppId,
@@ -136,6 +139,7 @@ pub(crate) fn daemon_candidates(
                 None
             };
             passes_filter(requirements, node, credit)
+                && host_port_free(requirements, cluster, node, Some(app_id))
         })
         .map(|node| node.node_id.clone())
         .collect()
@@ -196,6 +200,10 @@ impl Scheduler {
     /// the nodes that can run it.
     pub fn place_app(&mut self, app_id: &AppId, spec: &AppSpec) -> Placed {
         let requirements = WorkloadRequirements::for_app(spec, self.require_dns);
+        // Its replicas hold its port as they're reserved, so the next one
+        // (or the next app in the pass) sees it taken (#2611).
+        self.cluster
+            .record_host_port(app_id, requirements.host_port);
         let preferred = spec
             .placement
             .as_ref()
@@ -552,6 +560,134 @@ mod tests {
         cluster.set_node(node_state("n2", 2000, 4096, BTreeMap::new()));
         cluster.set_node(node_state("n3", 2000, 4096, BTreeMap::new()));
         cluster
+    }
+
+    /// A node that runs host apps: `/bin/sh`, so `script` apps.
+    fn host_node(name: &str) -> SchedulerNodeState {
+        let mut node = node_state(name, 2000, 4096, BTreeMap::new());
+        node.capabilities.process = crate::meat::cluster_state::ProcessWorkloadCapability {
+            enabled: true,
+            allowed_binaries: vec!["/bin/sh".into()],
+        };
+        node
+    }
+
+    fn host_cluster(names: &[&str]) -> ClusterStateCache {
+        let mut cluster = ClusterStateCache::new();
+        for name in names {
+            cluster.set_node(host_node(name));
+        }
+        cluster
+    }
+
+    fn host_app(port: u16, replicas: Replicas) -> AppSpec {
+        let mut spec: AppSpec =
+            toml::from_str(&format!("script = \"serve\"\nport = {port}")).unwrap();
+        spec.replicas = replicas;
+        spec
+    }
+
+    /// #2611: a host app listens on the node's own port, so each node takes
+    /// one of its replicas. Three replicas on two nodes place two, and the
+    /// third stays pending with the reason, instead of stacking a second
+    /// instance that fails to bind.
+    #[test]
+    fn a_host_app_places_one_replica_per_node_and_leaves_the_rest_pending() {
+        let mut scheduler = Scheduler::new(host_cluster(&["n1", "n2"]));
+        let app = AppId::new("web", "default");
+
+        let placed = scheduler.place_app(&app, &host_app(8080, Replicas::Fixed(3)));
+
+        let nodes: HashSet<_> = placed
+            .decision
+            .placements
+            .iter()
+            .map(|p| p.node_id.0.as_str())
+            .collect();
+        assert_eq!(nodes, HashSet::from(["n1", "n2"]));
+        assert_eq!(
+            placed.unplaced,
+            Some(Unplaced {
+                missing: 1,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+        // Capacity admission asks the same question, all or nothing.
+        let mut admission = Scheduler::new(host_cluster(&["n1", "n2"]));
+        assert!(
+            admission
+                .schedule_app(&app, &host_app(8080, Replicas::Fixed(3)))
+                .is_err()
+        );
+    }
+
+    /// #2611: two different host apps on one port never share a node, and
+    /// a host app on another port isn't held back by either.
+    #[test]
+    fn two_host_apps_on_one_port_never_share_a_node() {
+        let mut scheduler = Scheduler::new(host_cluster(&["n1", "n2", "n3"]));
+        let first = scheduler.place_app(
+            &AppId::new("queue", "default"),
+            &host_app(6379, Replicas::Fixed(2)),
+        );
+        let second = scheduler.place_app(
+            &AppId::new("cache", "default"),
+            &host_app(6379, Replicas::Fixed(2)),
+        );
+        let other = scheduler.place_app(
+            &AppId::new("web", "default"),
+            &host_app(8080, Replicas::Fixed(3)),
+        );
+
+        let first_nodes: HashSet<_> = first
+            .decision
+            .placements
+            .iter()
+            .map(|p| &p.node_id)
+            .collect();
+        let second_nodes: HashSet<_> = second
+            .decision
+            .placements
+            .iter()
+            .map(|p| &p.node_id)
+            .collect();
+        assert_eq!(first_nodes.len(), 2);
+        assert_eq!(second_nodes.len(), 1);
+        assert!(first_nodes.is_disjoint(&second_nodes));
+        assert_eq!(
+            second.unplaced.map(|short| short.reason),
+            Some(UnplacedReason::HostPortTaken)
+        );
+        assert_eq!(other.decision.placements.len(), 3);
+        assert!(other.unplaced.is_none());
+    }
+
+    /// #2611: a host daemon set that already runs on every node is
+    /// re-planned onto all of them: its own copy is replaced, so it doesn't
+    /// hold the port against itself. Another host app on the port still does.
+    #[test]
+    fn a_host_daemon_set_keeps_the_nodes_it_runs_on() {
+        let app = AppId::new("agent", "system");
+        let spec = host_app(9100, Replicas::DaemonSet);
+        let mut cluster = host_cluster(&["n1", "n2", "n3"]);
+        cluster.record_host_port(&app, Some(9100));
+        for name in ["n1", "n2", "n3"] {
+            cluster.reserve(&NodeId::new(name), &app, &Resources::default());
+        }
+        let rival = AppId::new("exporter", "system");
+        cluster.record_host_port(&rival, Some(9100));
+        cluster.reserve(&NodeId::new("n3"), &rival, &Resources::default());
+
+        let placed = Scheduler::new(cluster).place_app(&app, &spec);
+
+        let mut nodes: Vec<_> = placed
+            .decision
+            .placements
+            .iter()
+            .map(|p| p.node_id.0.as_str())
+            .collect();
+        nodes.sort_unstable();
+        assert_eq!(nodes, ["n1", "n2"]);
     }
 
     #[test]
@@ -1696,6 +1832,81 @@ mod properties {
             let second = place_all(cluster(&shapes, &shuffled), &apps);
 
             prop_assert_eq!(first, second);
+        }
+
+        /// #2611: whatever host apps a pass places, no node ends up with
+        /// two instances that need one host port, and a host app whose port
+        /// no other app shares places one replica per node, as many as fit.
+        #[test]
+        fn no_node_holds_one_host_port_twice(
+            nodes in 1usize..8,
+            apps in prop::collection::vec((0u16..4, 1u32..8, any::<bool>()), 1..10),
+        ) {
+            use crate::cluster::orchestrate::{PassMembers, plan_pass};
+
+            let mut desired = crate::council::types::DesiredState::default();
+            for (index, (port, replicas, host)) in apps.iter().enumerate() {
+                let source = if *host {
+                    format!("script = \"serve\"\nport = {}", 8000 + port)
+                } else {
+                    format!("image = \"app:1\"\nport = {}", 8000 + port)
+                };
+                let mut spec: AppSpec = toml::from_str(&source).unwrap();
+                spec.replicas = Replicas::Fixed(*replicas);
+                desired.apps.insert(app_id(index), spec);
+            }
+            let mut cache = ClusterStateCache::new();
+            for index in 0..nodes {
+                let mut state = node(index, &NodeShape { cpu: 64_000, memory_mib: 65_536, used_percent: 0 });
+                state.capabilities.process = crate::meat::cluster_state::ProcessWorkloadCapability {
+                    enabled: true,
+                    allowed_binaries: vec!["/bin/sh".into()],
+                };
+                cache.set_node(state);
+            }
+            let members = PassMembers {
+                alive: cache.node_ids().into_iter().collect(),
+                ..Default::default()
+            };
+
+            let plan = plan_pass(
+                &mut cache,
+                &desired,
+                &members,
+                &mut crate::meat::quota::QuotaLedger::default(),
+                false,
+            );
+
+            let mut held: HashMap<(NodeId, u16), Vec<AppId>> = HashMap::new();
+            for decision in &plan.decisions {
+                let spec = &desired.apps[&decision.app_id];
+                let Some(port) = crate::meat::filter::host_port(spec) else {
+                    continue;
+                };
+                for placement in &decision.placements {
+                    held.entry((placement.node_id.clone(), port))
+                        .or_default()
+                        .push(decision.app_id.clone());
+                }
+            }
+            for ((node_id, port), holders) in &held {
+                prop_assert!(holders.len() == 1, "{} holds {} for {:?}", node_id, port, holders);
+            }
+            for (index, (port, replicas, host)) in apps.iter().enumerate() {
+                let shared = apps
+                    .iter()
+                    .enumerate()
+                    .any(|(other, (p, _, h))| other != index && *h && p == port);
+                if !*host || shared {
+                    continue;
+                }
+                let placed = plan
+                    .decisions
+                    .iter()
+                    .find(|decision| decision.app_id == app_id(index))
+                    .map_or(0, |decision| decision.placements.len());
+                prop_assert_eq!(placed, (*replicas as usize).min(nodes));
+            }
         }
 
         #[test]

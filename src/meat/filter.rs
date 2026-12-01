@@ -45,6 +45,10 @@ pub struct WorkloadRequirements {
     /// The app has sidecars, which join its network namespace: only a
     /// runtime that can share one may run it (#1120).
     pub requires_shared_network: bool,
+    /// The port a host app listens on, on the node itself (see
+    /// [`host_port`]): a node where any host app already holds it can't
+    /// take this replica (#2611). `None` for an image app.
+    pub host_port: Option<u16>,
 }
 
 impl WorkloadRequirements {
@@ -80,6 +84,7 @@ impl WorkloadRequirements {
                 .collect(),
             runtime_knobs: spec.runtime.clone().unwrap_or_default(),
             requires_shared_network: !spec.sidecar.is_empty(),
+            host_port: host_port(spec),
         }
     }
 }
@@ -98,6 +103,33 @@ pub fn host_binary(spec: &AppSpec) -> Option<&Path> {
             .as_ref()
             .map(|_| Path::new(crate::grill::process_workload::SCRIPT_INTERPRETER))
     })
+}
+
+/// The port a host app (`exec` or `script`) listens on, on the node itself:
+/// its `port`. Nothing maps another port onto a host app, so only one
+/// instance of one host app can hold that port on a node (#2611).
+///
+/// `None` for an image app. Its `port` is inside its container, and the
+/// node publishes it on a port its allocator picks, so any number of image
+/// apps, and replicas of one, can declare the same port on one node.
+pub fn host_port(spec: &AppSpec) -> Option<u16> {
+    spec.port.filter(|_| spec.runs_on_host())
+}
+
+/// Whether `node` still has the host port the workload listens on free:
+/// no host app's instance there holds it, counting what it runs, what's
+/// committed to it and what this pass has reserved. `replacing` is an app
+/// whose own instances don't count, because the new one replaces them (a
+/// daemon set's copy). True for a workload with no host port.
+pub fn host_port_free(
+    requirements: &WorkloadRequirements,
+    cluster: &ClusterStateCache,
+    node: &SchedulerNodeState,
+    replacing: Option<&super::types::AppId>,
+) -> bool {
+    requirements
+        .host_port
+        .is_none_or(|port| !cluster.host_port_taken(node, port, replacing))
 }
 
 /// The host binaries a process workload's init containers run: the first
@@ -163,14 +195,19 @@ fn runs_its_kind(node: &SchedulerNodeState, requirements: &WorkloadRequirements)
 /// 3. It runs containers if the workload is one, can enforce any security
 ///    capability the workload requires, and runs its host binary if it has
 ///    one.
-/// 4. It has sufficient allocatable resources after current allocations.
+/// 4. No host app there holds the port it listens on, if it's a host app
+///    (#2611): not another replica of it, not a different app.
+/// 5. It has sufficient allocatable resources after current allocations.
 pub fn filter_nodes(
     requirements: &WorkloadRequirements,
     cluster: &ClusterStateCache,
 ) -> Vec<NodeId> {
     cluster
         .nodes()
-        .filter(|node| passes_filter(requirements, node, None))
+        .filter(|node| {
+            passes_filter(requirements, node, None)
+                && host_port_free(requirements, cluster, node, None)
+        })
         .map(|node| node.node_id.clone())
         .collect()
 }
@@ -217,8 +254,18 @@ pub fn unplaced_reason(
     {
         return UnplacedReason::NoContainerRuntime;
     }
-    if !labelled.iter().any(|node| node_can_run(node, requirements)) {
+    let capable: Vec<&SchedulerNodeState> = labelled
+        .into_iter()
+        .filter(|node| node_can_run(node, requirements))
+        .collect();
+    if capable.is_empty() {
         return UnplacedReason::NoCapableNode;
+    }
+    if !capable
+        .iter()
+        .any(|node| host_port_free(requirements, cluster, node, None))
+    {
+        return UnplacedReason::HostPortTaken;
     }
     UnplacedReason::NoRoom
 }
@@ -319,6 +366,7 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                host_port: None,
             },
             &cluster,
         );
@@ -357,6 +405,7 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                host_port: None,
             },
             &cluster,
         );
@@ -382,6 +431,7 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                host_port: None,
             },
             &cluster,
         );
@@ -414,6 +464,7 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                host_port: None,
             },
             &cluster,
         );
@@ -454,6 +505,7 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                host_port: None,
             },
             &cluster,
         );
@@ -509,6 +561,7 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                host_port: None,
             },
             &cluster,
         );
@@ -868,6 +921,76 @@ mod tests {
             WorkloadRequirements::for_app(&container, false)
                 .host_binaries
                 .is_empty()
+        );
+    }
+
+    /// #2611: a host app listens on the node's own port, so a node already
+    /// running one host app on a port takes no other instance that needs it:
+    /// not another replica of the same app, not a different app. A host app
+    /// on another port, and an image app on any, still fit there.
+    #[test]
+    fn a_node_running_a_host_app_on_a_port_takes_no_other_instance_on_it() {
+        let mut cluster = ClusterStateCache::new();
+        cluster.set_node(running("a", true, &["/bin/sh"]));
+        cluster.set_node(running("b", true, &["/bin/sh"]));
+        let queue: AppSpec = toml::from_str("script = \"redis\"\nport = 6379").unwrap();
+        let queue_id = crate::meat::AppId::new("queue", "default");
+        cluster.record_host_port(&queue_id, host_port(&queue));
+        cluster.reserve(&NodeId::new("a"), &queue_id, &Resources::default());
+
+        let same = WorkloadRequirements::for_app(&queue, false);
+        assert_eq!(same.host_port, Some(6379));
+        assert_eq!(filter_nodes(&same, &cluster), vec![NodeId::new("b")]);
+
+        let rival: AppSpec = toml::from_str("exec = \"/bin/sh\"\nport = 6379").unwrap();
+        assert_eq!(
+            filter_nodes(&WorkloadRequirements::for_app(&rival, false), &cluster),
+            vec![NodeId::new("b")]
+        );
+
+        let elsewhere: AppSpec = toml::from_str("script = \"redis\"\nport = 6380").unwrap();
+        let mut both = filter_nodes(&WorkloadRequirements::for_app(&elsewhere, false), &cluster);
+        both.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(both, vec![NodeId::new("a"), NodeId::new("b")]);
+
+        // An image app's port is inside its container: the node publishes it
+        // on a port of its own choosing, so it never holds 6379 on the host.
+        let image: AppSpec = toml::from_str("image = \"redis:7\"\nport = 6379").unwrap();
+        let image_needs = WorkloadRequirements::for_app(&image, false);
+        assert_eq!(image_needs.host_port, None);
+        let mut both = filter_nodes(&image_needs, &cluster);
+        both.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(both, vec![NodeId::new("a"), NodeId::new("b")]);
+    }
+
+    /// #2611: with every node that could run it already holding its port,
+    /// a host app is unplaced for that reason. A node with the port free
+    /// but no room makes it `NoRoom`, the next constraint in order.
+    #[test]
+    fn a_host_app_whose_port_every_capable_node_holds_is_unplaced_for_it() {
+        let mut cluster = ClusterStateCache::new();
+        cluster.set_node(running("a", true, &["/bin/sh"]));
+        let web: AppSpec = toml::from_str("script = \"serve\"\nport = 8080").unwrap();
+        let web_id = crate::meat::AppId::new("web", "default");
+        cluster.record_host_port(&web_id, host_port(&web));
+        cluster.reserve(&NodeId::new("a"), &web_id, &Resources::default());
+        let needs = WorkloadRequirements::for_app(&web, false);
+
+        let reason = unplaced_reason(&needs, &cluster);
+        assert_eq!(reason, UnplacedReason::HostPortTaken);
+        assert_eq!(
+            reason.to_string(),
+            "every node that could run it already runs a host app on its port"
+        );
+
+        let mut full = running("full", true, &["/bin/sh"]);
+        full.allocated = full.allocatable;
+        cluster.set_node(full);
+        let mut needs_room = needs.clone();
+        needs_room.resources = Resources::new(100, 0, 0);
+        assert_eq!(
+            unplaced_reason(&needs_room, &cluster),
+            UnplacedReason::NoRoom
         );
     }
 }

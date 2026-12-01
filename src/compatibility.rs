@@ -339,13 +339,19 @@ pub struct Compatibility {
 /// The gossip directory extension carries the leader hint's age, so a hint
 /// nobody re-advertises expires (#2406).
 ///
+/// 0.3.5 (63/78): one bump for the whole release, made by its first wire or
+/// state change. Each later 0.3.5 change adds its line below this one.
+/// The `host_port_taken` unschedulable reason in council state
+/// (`DesiredState::unschedulable`) and in `RaftRequest::Unschedulable`: no
+/// node that could run a host app has its port free (#2611).
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 62,
-    state: 77,
+    protocol: 63,
+    state: 78,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.

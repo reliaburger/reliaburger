@@ -31,9 +31,13 @@ a container is the container's own (#2617). Namespace isolation doesn't
 really cover a host app: other namespaces can still reach it at the node's
 addresses, such as `127.0.0.1` or the containers' gateway, as they always
 could. Only one
-process on a node can listen there, so give a host app with a `port` no more
-replicas than you have nodes: placement doesn't know about the port yet
-(#2611), and a second replica on one node fails to bind it. A node refuses a
+process on a node can listen there, so placement puts at most one instance of
+a host app with a `port` on each node, and never two host apps with the same
+`port` on one node. A replica that has nowhere left to go waits, and `relish
+status` says why: `placed 2 of 3 replicas: every node that could run it
+already runs a host app on its port`. Give such an app no more replicas than
+you have nodes it can run on, or give each app its own port. An image app
+isn't limited this way: its `port` is inside its container. A node refuses a
 host app whose `port` another host app already uses there (`host app
 default/web already listens on port 8080 on this node`), one Bun serves on
 itself (its API, ingress, DNS, registry or cluster ports), or one already
@@ -443,8 +447,11 @@ App: web (namespace default)
 ```
 
 The reason is the first rule no node passes, in the order the scheduler checks
-them: no node is ready, no ready node has the app's `required` labels, none can
-enforce its egress or DNS needs or run its host binary, or none has room.
+them: no node is ready, no ready node has the app's `required` labels, none
+runs containers for an image app, none can enforce its egress or DNS needs or
+run its host binary, every one already runs a host app on the port a host app
+listens on (`every node that could run it already runs a host app on its
+port`), or none has room.
 `relish wtf` raises an `unschedulable` warning with the same reason, and the
 leader logs it and records a `placement` event once when it starts and once
 when it clears. Add a node, free some room, or relax the constraint, and the

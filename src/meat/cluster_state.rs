@@ -147,6 +147,9 @@ pub struct ClusterStateCache {
     /// What task attempts and executors hold on each node, already counted
     /// in its `allocated` total.
     job_reservations: HashMap<NodeId, Resources>,
+    /// The port each host app listens on, on its nodes (#2611). A node
+    /// running any instance of one of these apps holds that port.
+    host_ports: HashMap<AppId, u16>,
 }
 
 impl ClusterStateCache {
@@ -157,7 +160,31 @@ impl ClusterStateCache {
             accounted_instances: HashMap::new(),
             capacity_refusals: HashMap::new(),
             job_reservations: HashMap::new(),
+            host_ports: HashMap::new(),
         }
+    }
+
+    /// Record the port host app `app_id` listens on, or that it listens on
+    /// none (an image app, or a host app with no `port`).
+    pub fn record_host_port(&mut self, app_id: &AppId, port: Option<u16>) {
+        match port {
+            Some(port) => self.host_ports.insert(app_id.clone(), port),
+            None => self.host_ports.remove(app_id),
+        };
+    }
+
+    /// Whether a host app's instance on `node` holds `port`: one it runs,
+    /// one committed to it, or one reserved this pass. Instances of
+    /// `replacing` don't count.
+    pub fn host_port_taken(
+        &self,
+        node: &SchedulerNodeState,
+        port: u16,
+        replacing: Option<&AppId>,
+    ) -> bool {
+        node.app_replicas.iter().any(|(app, count)| {
+            *count > 0 && Some(app) != replacing && self.host_ports.get(app) == Some(&port)
+        })
     }
 
     /// Record what job work holds on `node_id`. The caller has already
