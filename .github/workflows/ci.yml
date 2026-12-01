@@ -486,6 +486,13 @@ jobs:
         with:
           shared-key: linux-debug
           save-if: false
+      - name: Give the build swap
+        # The nightly-signing step below builds the lib tests, which peak at
+        # about 15.6 GB, and a runner with no swap lost this job to it on
+        # 1 Dec (#2622). give-swap uses zram on a device-mapper root.
+        run: |
+          scripts/ci/give-swap 8388608 /
+          swapon --show
       - name: Doctests
         run: make test-doc
       # A train's nightly build trusts the nightly key instead of every
