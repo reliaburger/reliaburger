@@ -1425,6 +1425,69 @@ if matches!(obtained, Err(CredentialError::Unreachable(_)))
 
 `if ... && let Some(admin) = ...` is a *let chain*, new in Rust 2024: the pattern only binds if the condition before it holds, and the body runs only if both do. `rebuild_admin` reads the context again and goes through the same `connect` and `report_fallover` as every other command, inside `spawn_blocking` because the probe blocks. So the warning appears on stderr, which is safe for `relish mcp` since only stdout carries the protocol, and the node that answered is remembered. When no node answers, it returns `None` and the caller keeps the original unreachable error. The test starts two TLS stand-ins that make tokens, builds `Managed` while both are up, stops the first, and asks for a token: it must come from the second node, and the context must remember it.
 
+### Variables that outlive their cluster
+
+The 0.3.5 lab found the context's third trap (#2595), and this one wasn't in the code at all. A claim went well and printed `relish now talks to this cluster (node 1, https://10.77.0.11:9117)`. The next `relish nodes` said `401 invalid token`. The shell still exported `RELIABURGER_ENDPOINT`, `RELIABURGER_TOKEN` and `RELIABURGER_CA_CERT` from an earlier cluster, and the variables beat the context, as the reference says they do. relish had told the truth about the context it saved, and then ignored it. Unsetting the three fixed everything.
+
+Nothing there is a bug in the precedence rule: a variable is how a script or an MCP client points relish at a cluster, and it has to win. The bug was that relish knew, at the moment it saved the context, that it wasn't going to use it, and said nothing. So the fix is mostly about saying things. It lives in a new module, `relish::overrides`, whose core is a struct of three options:
+
+```rust
+pub struct Environment {
+    pub endpoint: Option<String>,
+    pub token: Option<String>,
+    pub ca_cert: Option<PathBuf>,
+}
+
+pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+```
+
+`from_process` is just `from_lookup(|name| std::env::var(name).ok())`. Tests pass a closure over a fixed list instead. The process's environment is shared by every test in the binary, and `std::env::set_var` is `unsafe` in Rust 2024 for exactly that reason: another thread may be reading it. Taking the lookup as a parameter means no test ever needs to touch it. `Environment` deliberately has no `Debug`, like `LocalContext`, so a stray `{:?}` can't print the token.
+
+The interesting method is `overriding(&self, context)`: the variables that are set *and* name something other than what the context holds. A `RELIABURGER_ENDPOINT` that is one of the context's nodes, the context's own token or its own CA file overrides nothing, so it isn't worth a warning. Endpoints are compared as URLs by `LocalContext::lists_endpoint`, so `https://10.77.0.12:9117/` is node 2 and not a stranger.
+
+That list feeds three messages. Every command that saves a context (`machines claim`, `cluster create --bare-metal`, `setup --quickstart`, `setup --ssh`, and `machines claim` adding nodes) warns on stderr, and puts the same line in `warnings` for `-o json`:
+
+```
+warning: RELIABURGER_ENDPOINT, RELIABURGER_TOKEN and RELIABURGER_CA_CERT are set in this shell and relish uses them in place of the context it just saved; run `unset RELIABURGER_ENDPOINT RELIABURGER_TOKEN RELIABURGER_CA_CERT` to use the new cluster
+```
+
+The list of names is built with a slice pattern:
+
+```rust
+match names.as_slice() {
+    [] => String::new(),
+    [only] => (*only).to_string(),
+    [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+}
+```
+
+`[rest @ .., last]` matches a slice of any length with at least one element, binds the last one to `last` and everything before it, as a slice, to `rest`. The arms are tried in order, so by the third one there are at least two. Go would index `names[len(names)-1]` and hope the length check above it is right; here the compiler checks that the three arms cover every length.
+
+A 401 is the second place. When the cluster refuses the token and variables override the context, `report` in the `relish` binary adds a line naming them as the likely cause, and `relish agent` puts the same text in the error's `hint`. To know which variables a *flag* beat (`--token` makes `RELIABURGER_TOKEN` irrelevant), `main` records the environment once, after the flags, in a `std::sync::OnceLock`, the same way it already recorded `--token` and `--endpoint`. A `OnceLock` is a cell that can be written once and read from any thread after that, without a lock on the read. `main` works out the hint there and then, context file and all, because the 401 often surfaces deep inside async code, and the blocking-call rule from chapter 15 won't let that code read a file (our first draft read the context at the moment of the error, and the rule listed fifteen async callers). It has a useful side effect too: a test process never calls `main`, so the cell stays empty and the hint is off, and the snapshot of a 401 envelope doesn't change with whatever the developer's shell exports. The third place is `relish wtf`, which gained an `environment` check. It reads this machine, not the cluster, so it isn't evidence `collect` gathers: `wtf` adds it to the report `diagnose` made, through `check_environment`, and only the CLI's `wtf` runs it. `relish status` and `relish agent upgrade-check` run the cluster checks without it, so a variable you exported on purpose doesn't turn their answers into warnings.
+
+The lab found a second problem in the same session. With only `RELIABURGER_ENDPOINT` set, relish sent no token at all, and the server's `missing authorization header` read like a server bug. The old rule was "an explicit endpoint doesn't borrow the context's credentials", and the reason for it is sound: the context's token is an admin token for one cluster, and sending it to whatever host a variable names would hand it to a stranger. But the rule was broader than the reason. Naming node 2 of the context's own cluster, say because node 1 is down and you want that node and no other, is still the cluster that issued the token. So `default_local` now asks the context first:
+
+```rust
+if let Some(context) = context.filter(|context| context.lists_endpoint(&endpoint)) {
+    return context
+        .client_at(&endpoint, resolve_token().as_deref(), resolve_ca_cert().as_deref())
+        .unwrap_or_else(|error| Self::unusable(&endpoint, None, error.to_string()));
+}
+```
+
+`Option::filter` keeps the `Some` only if the closure says yes, so the body runs only for a context that lists this endpoint. `client_at` builds the client with the context's token and CA unless the flags or variables give their own, and it doesn't probe: you picked the node. Any other endpoint keeps the old rule, and gets no token unless you give one.
+
+We considered failing up front instead, the moment an endpoint outside the context has no token. It's simpler to explain, and it's what the issue suggested. But a standalone node in its bootstrap window answers requests with no token, and the documented first run (`relish --endpoint http://127.0.0.1:9117 status`) depends on that. Failing before the request would break it for anyone who also had a context. Sending nothing is just as safe, since no token goes anywhere it shouldn't, so relish sends nothing, and when the cluster answers 401 the error says exactly what the up-front check would have:
+
+```
+error: API error (status 401): missing authorization header
+RELIABURGER_ENDPOINT is set but no token is: set RELIABURGER_TOKEN or unset RELIABURGER_ENDPOINT
+```
+
+`RELIABURGER_CA_CERT` also learned that an empty value means unset, as the other two did in #1695; it was the one variable still read with `var_os` and no blank check.
+
+The tests follow the layers. `overrides.rs` checks that blank variables count as unset, that the lab's three variables all override a context and that values naming what the context holds override nothing, that a flag takes its variable out, and the exact wording of the warning and both 401 hints. `bare_metal.rs` runs `adopt_at` with the lab's environment and checks the warning is in `warnings` and the JSON but not in the stdout report, and that a kept context gets none. `local_context.rs` checks `lists_endpoint` against a trailing slash, another port and `http://`, and that `client_at` refuses a node outside the context. `tests/suite/context_endpoints.rs` runs the real binary against TLS stand-ins: an endpoint naming the context's node 2 gets the token and CA and isn't probed; an endpoint outside the context gets a 401 from a stand-in that would have accepted the context's token, which proves none was sent, and the error says so; and a token left from another cluster is named in the 401, unless `--token` beat it.
+
 ## A screen with no login
 
 On the Wyse lab's first evening the monitor was the only view of a node that didn't need the laptop, and it showed five lines: name, cluster, address, MAC, and whether bun answered. When a node misbehaved, the next step was always the laptop. So the console grew into a dashboard (#2150), with six tabs: status, metrics, workloads, the cluster, versions and logs.

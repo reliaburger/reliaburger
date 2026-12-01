@@ -497,8 +497,13 @@ impl From<&RelishError> for AgentError {
                 // Status 0 is the client's own "couldn't parse the answer".
                 agent_error.status = (*status != 0).then_some(*status);
                 if code == ErrorCode::Unauthenticated {
+                    // Variables left from another cluster are the likelier
+                    // cause when they're set (#2595).
                     agent_error = agent_error.with_hint(
-                        "pass a token with --token or RELIABURGER_TOKEN; a read-only one is enough",
+                        crate::relish::client::auth_failure_hint().unwrap_or_else(|| {
+                            "pass a token with --token or RELIABURGER_TOKEN; a read-only one is enough"
+                                .to_string()
+                        }),
                     );
                 }
                 agent_error

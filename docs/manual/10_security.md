@@ -15,10 +15,47 @@ workload identity and signed images.
 4. `http://127.0.0.1:9117`, or `https://` when a CA certificate is set
 
 The token comes from `--token` or `RELIABURGER_TOKEN`, and the cluster CA from
-`--ca-cert` or `RELIABURGER_CA_CERT`. The saved context carries its own token
-and CA, but an explicit endpoint doesn't borrow them. Plain `http://` is
+`--ca-cert` or `RELIABURGER_CA_CERT`. A flag beats its variable, and either
+beats the saved context, which carries its own token and CA. Plain `http://` is
 allowed only to a loopback address, so a bearer token never crosses the network
 in the clear.
+
+### Variables and the saved context
+
+The variables override the context one setting at a time, and the context's
+token only ever goes to the context's own nodes:
+
+| You set | relish uses |
+|---------|-------------|
+| nothing | the context's nodes, token and CA |
+| `RELIABURGER_TOKEN` | the context's nodes and CA, with your token |
+| `RELIABURGER_CA_CERT` | the context's nodes and token, trusting your CA |
+| `RELIABURGER_ENDPOINT`, one of the context's nodes | that node only, with the context's token and CA unless you set those too |
+| `RELIABURGER_ENDPOINT`, any other node | that node, your token and CA, and no token if you set none |
+
+The last row sends no token rather than a token issued by another cluster.
+A cluster still in its bootstrap window answers that, and any other answers
+401, which relish explains:
+
+```text
+error: API error (status 401): missing authorization header
+RELIABURGER_ENDPOINT is set but no token is: set RELIABURGER_TOKEN or unset RELIABURGER_ENDPOINT
+```
+
+Exported variables outlive the cluster they named. When `relish machines
+claim`, `relish cluster create --bare-metal`, `relish setup --quickstart` or
+`relish setup --ssh` saves a context that variables override, it warns on
+stderr (and in `warnings` with `-o json`), naming each one:
+
+```text
+warning: RELIABURGER_ENDPOINT, RELIABURGER_TOKEN and RELIABURGER_CA_CERT are set in this shell and relish uses them in place of the context it just saved; run `unset RELIABURGER_ENDPOINT RELIABURGER_TOKEN RELIABURGER_CA_CERT` to use the new cluster
+```
+
+A 401 while variables override the context names them as the likely cause,
+in the error and in `relish agent`'s hint, and `relish wtf` reports them as
+an `environment-overrides-context` warning. A variable that names what the
+context already holds (one of its nodes, its token, its CA file) overrides
+nothing and isn't mentioned. An empty variable counts as unset.
 
 Over `https://`, `relish` accepts the server only if its certificate chains to
 that CA *and* is a cluster node's: it carries a node identity

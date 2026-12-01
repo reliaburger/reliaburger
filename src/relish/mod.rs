@@ -52,6 +52,7 @@ pub mod netboot;
 pub mod nodes_cmd;
 pub mod os;
 pub mod output;
+pub mod overrides;
 pub mod path_cmd;
 pub mod plan;
 pub mod policy_cmd;

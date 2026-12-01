@@ -658,6 +658,14 @@ pub async fn run(options: Options) -> Result<()> {
         Ok(unreachable) => {
             let context = root.join("context.json");
             let relish = crate::relish::install::invocation();
+            // BLOCKING-OK: relish CLI: a one-shot read of the context setup just saved
+            let warning = crate::relish::overrides::warning_after_saving(
+                &context,
+                &crate::relish::overrides::Environment::from_process(),
+            );
+            if let Some(warning) = &warning {
+                eprintln!("warning: {warning}");
+            }
             let report = SetupReport::servers(ServerFacts {
                 operation: &operation,
                 timings: &timings,
@@ -667,7 +675,8 @@ pub async fn run(options: Options) -> Result<()> {
                 unreachable,
                 relish: &relish,
                 root_backup: bootstrap.root_backup.clone(),
-            });
+            })
+            .with_override_warning(warning, options.output);
             output::print_output(&report, options.output)?;
             Ok(())
         }

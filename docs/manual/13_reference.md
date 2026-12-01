@@ -13,7 +13,10 @@ The flags, variables, files and ports you'll reach for. `relish help COMMAND`
 | `-o`, `--output FORMAT` | | `human` (default), `json` or `yaml`; every command takes it except the nine interactive ones ([machine output](#machine-output)) |
 
 A flag beats its variable. With neither, `relish` uses the saved context,
-then `http://127.0.0.1:9117`. A context that lists several nodes asks the
+then `http://127.0.0.1:9117`. Each variable overrides only its own setting,
+and an endpoint that names one of the context's nodes still gets the
+context's token and CA; any other endpoint never does ([variables and the
+saved context](10_security.md#variables-and-the-saved-context)). A context that lists several nodes asks the
 one that last answered, then the rest in order, passing over any that
 don't accept a connection within 1.5 seconds ([the appliance
 chapter](17_appliance.md#claim-them) shows it).
@@ -164,7 +167,7 @@ report always carries everything (see [diagnostics](07_diagnostics.md#three-ways
 | Variable | Read by | Meaning |
 |----------|---------|---------|
 | `RELIABURGER_HOME` | relish, installer | local state directory (absolute; default `~/.reliaburger`) |
-| `RELIABURGER_ENDPOINT`, `RELIABURGER_TOKEN`, `RELIABURGER_CA_CERT` | relish | see above |
+| `RELIABURGER_ENDPOINT`, `RELIABURGER_TOKEN`, `RELIABURGER_CA_CERT` | relish | see above; empty counts as unset, and commands that save a context warn when these override it |
 | `RELIABURGER_VERSION`, `RELIABURGER_RELEASE_BASE_URL` | installer | release to install, and where from |
 | `RELIABURGER_NO_MODIFY_PATH` | installer | `1` leaves your shell config alone |
 

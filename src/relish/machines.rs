@@ -785,6 +785,7 @@ pub async fn run_claim(options: &ClaimOptions) -> Result<(), RelishError> {
             match bare_metal::adopt(created, &options.directory) {
                 Ok(context) => {
                     print!("{context}");
+                    context.print_warnings();
                     // Only node 1 can answer for a new cluster.
                     let node_one_started = created
                         .fleet

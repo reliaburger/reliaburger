@@ -667,6 +667,11 @@ It replaced the context for bare-metal/lab, which no longer worked: /Users/you/l
 ```
 
 `relish cluster create --bare-metal` and `relish setup` do the same.
+Variables beat the context, so if `RELIABURGER_ENDPOINT`,
+`RELIABURGER_TOKEN` or `RELIABURGER_CA_CERT` is still exported from
+another cluster, the claim warns and names them: `unset` them to use the
+new cluster ([variables and the saved
+context](10_security.md#variables-and-the-saved-context)).
 
 The context lists every machine's API, node 1 first, so relish keeps
 working when a node is down. Pull node 1's power and the next command

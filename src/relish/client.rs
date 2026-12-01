@@ -726,6 +726,24 @@ fn http_client(
 /// The `--endpoint` CLI override, set once from `main` before dispatch.
 static CLI_ENDPOINT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
+/// Whether the `--endpoint` flag itself was given, rather than
+/// `RELIABURGER_ENDPOINT`, which [`CLI_ENDPOINT`] doesn't tell apart.
+static CLI_ENDPOINT_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// What the `RELIABURGER_*` variables this command runs with (less any a
+/// flag beats) do to the saved context, worked out once from `main` by
+/// [`record_environment`] (#2595). Reading it never touches a file, so
+/// async code can ask. A test process never records it, so what a test's
+/// shell exports can't change what the code under test says.
+struct RecordedEnvironment {
+    /// The variables that override the saved context.
+    overrides: super::overrides::ContextOverrides,
+    /// What to add to a 401.
+    auth_hint: Option<String>,
+}
+
+static ENVIRONMENT: std::sync::OnceLock<RecordedEnvironment> = std::sync::OnceLock::new();
+
 /// The token `relish mcp` made for itself from an admin context (#1730),
 /// read-only or, with `--propose`, a deployer agent one, sent in place of
 /// the context's own token. A `std` lock, not a tokio one, because
@@ -795,6 +813,7 @@ pub fn set_cli_ca_cert(path: Option<std::path::PathBuf>) {
 /// `RELIABURGER_ENDPOINT` when the flag is absent. Remote plaintext and
 /// credential-bearing URLs are rejected before a bearer token can be sent.
 pub fn set_cli_endpoint(endpoint: Option<String>) -> Result<(), EndpointError> {
+    let _ = CLI_ENDPOINT_FLAG.set(endpoint.is_some());
     let endpoint = pick_endpoint(Some(&endpoint), std::env::var("RELIABURGER_ENDPOINT").ok());
     if let Some(ref value) = endpoint {
         validate_endpoint(value)?;
@@ -803,12 +822,73 @@ pub fn set_cli_endpoint(endpoint: Option<String>) -> Result<(), EndpointError> {
     Ok(())
 }
 
-/// Resolve the CA cert path: `--ca-cert` flag, else `RELIABURGER_CA_CERT`.
+/// Resolve the CA cert path: `--ca-cert` flag, else `RELIABURGER_CA_CERT`
+/// unless it's blank, as for the endpoint and token (#1695).
 fn resolve_ca_cert() -> Option<std::path::PathBuf> {
     match CLI_CA_CERT.get() {
         Some(Some(p)) => Some(p.clone()),
-        _ => std::env::var_os("RELIABURGER_CA_CERT").map(std::path::PathBuf::from),
+        _ => unless_blank(std::env::var("RELIABURGER_CA_CERT").ok()).map(std::path::PathBuf::from),
     }
+}
+
+/// Record the `RELIABURGER_*` variables for [`auth_failure_hint`] and
+/// [`context_overrides`]. Call once, in `main`, after the `set_cli_*`
+/// functions, so a variable its flag beats is left out. It reads the saved
+/// context.
+pub fn record_environment() {
+    use super::overrides::{ContextOverrides, Environment, Variable};
+    let mut environment = Environment::from_process();
+    if CLI_ENDPOINT_FLAG.get().copied().unwrap_or(false) {
+        environment = environment.without(Variable::Endpoint);
+    }
+    if matches!(CLI_TOKEN.get(), Some(Some(_))) {
+        environment = environment.without(Variable::Token);
+    }
+    if matches!(CLI_CA_CERT.get(), Some(Some(_))) {
+        environment = environment.without(Variable::CaCert);
+    }
+    let context = saved_context();
+    // With no context, every variable set is a suspect for a 401.
+    let suspects = match &context {
+        Some(context) => environment.overriding(context),
+        None => environment.set(),
+    };
+    let auth_hint = super::overrides::auth_hint(&suspects, token_origin() != TokenOrigin::Absent);
+    let overrides = ContextOverrides {
+        has_context: context.is_some(),
+        variables: if context.is_some() {
+            suspects
+        } else {
+            Vec::new()
+        },
+    };
+    let _ = ENVIRONMENT.set(RecordedEnvironment {
+        overrides,
+        auth_hint,
+    });
+}
+
+/// The saved context, when there is one relish can read.
+fn saved_context() -> Option<super::local_context::LocalContext> {
+    super::local_context::default_path()
+        .and_then(|path| super::local_context::LocalContext::load(&path))
+        .ok()
+        .flatten()
+}
+
+/// What to add to a 401 from the cluster: the `RELIABURGER_*` variables
+/// that override the saved context (all those set, when there's none), named
+/// as the likely cause (#2595). `None` when none are, or in a process that
+/// never called [`record_environment`].
+pub fn auth_failure_hint() -> Option<String> {
+    ENVIRONMENT.get()?.auth_hint.clone()
+}
+
+/// Which `RELIABURGER_*` variables override the saved context, for
+/// `relish wtf`. `None` in a process that never called
+/// [`record_environment`].
+pub fn context_overrides() -> Option<super::overrides::ContextOverrides> {
+    Some(ENVIRONMENT.get()?.overrides.clone())
 }
 
 /// Resolve the auth token: the `--token` flag takes precedence over the
@@ -852,19 +932,18 @@ pub enum TokenOrigin {
 /// Where the token [`BunClient::default_local`] sends comes from.
 ///
 /// It reads the flags, the environment and the local context file, and never
-/// the network. An explicit `--endpoint` bypasses the context's
-/// credentials, so with no explicit token there's no token at all.
+/// the network. An explicit `--endpoint` gets the context's token only when
+/// it names one of the context's nodes (#2595), so with no explicit token
+/// any other endpoint gets no token at all.
 pub fn token_origin() -> TokenOrigin {
     if explicit_token().is_some() {
         return TokenOrigin::Explicit;
     }
-    if endpoint_overridden() {
-        return TokenOrigin::Absent;
-    }
-    let context = super::local_context::default_path()
-        .and_then(|path| super::local_context::LocalContext::load(&path));
-    match context {
-        Ok(Some(_)) => TokenOrigin::ContextAdmin,
+    match (saved_context(), resolve_endpoint()) {
+        (Some(context), Some(endpoint)) if context.lists_endpoint(&endpoint) => {
+            TokenOrigin::ContextAdmin
+        }
+        (Some(_), None) => TokenOrigin::ContextAdmin,
         _ => TokenOrigin::Absent,
     }
 }
@@ -1076,6 +1155,11 @@ impl BunClient {
         &self.base_url
     }
 
+    /// Whether this client sends a bearer token with each request.
+    pub fn sends_token(&self) -> bool {
+        self.token.is_some()
+    }
+
     /// The cluster CA this client pins, PEM, when it has one. `relish gym
     /// run` hands it to the solver, which never gets the user's token.
     pub fn ca_pem(&self) -> Option<&[u8]> {
@@ -1271,11 +1355,25 @@ impl BunClient {
 
     /// Create a client pointing at the default local agent. Uses HTTPS when a
     /// cluster CA cert is configured (`--ca-cert` / `RELIABURGER_CA_CERT`). An
-    /// explicit `--endpoint` / `RELIABURGER_ENDPOINT` replaces the whole URL
-    /// and bypasses saved context credentials. Otherwise a managed context takes
-    /// precedence over the ordinary localhost default.
+    /// explicit `--endpoint` / `RELIABURGER_ENDPOINT` replaces the whole URL.
+    /// When it names one of the saved context's nodes, the context's token
+    /// and CA go with it, unless a flag or variable gives its own; any other
+    /// endpoint never gets them, so a token only goes to the cluster that
+    /// issued it (#2595). Otherwise a managed context takes precedence over
+    /// the ordinary localhost default.
     pub fn default_local() -> Self {
         if let Some(endpoint) = resolve_endpoint() {
+            // BLOCKING-OK: relish CLI: a one-shot read of the local context before the command does anything long-lived; the agent commands, which `relish mcp` serves, call it off the runtime through `BunClient::local`
+            let context = saved_context();
+            if let Some(context) = context.filter(|context| context.lists_endpoint(&endpoint)) {
+                return context
+                    .client_at(
+                        &endpoint,
+                        resolve_token().as_deref(),
+                        resolve_ca_cert().as_deref(),
+                    )
+                    .unwrap_or_else(|error| Self::unusable(&endpoint, None, error.to_string()));
+            }
             let client = Self::new(&endpoint);
             // An explicit endpoint picks the node; the managed context's host
             // forwards still describe how this host reaches the cluster's

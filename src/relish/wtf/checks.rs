@@ -180,6 +180,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "security",
     },
     CheckKind {
+        id: "environment",
+        findings: &["environment-overrides-context"],
+        sources: &[],
+        tests: "Compares RELIABURGER_ENDPOINT, RELIABURGER_TOKEN and RELIABURGER_CA_CERT with \
+                relish's saved context. One that is set and differs from it (an endpoint \
+                outside the context's nodes, another token or another CA file) is a \
+                warning: every command uses it in place of the context. It reads this \
+                machine, not the cluster, so only `relish wtf` runs it.",
+        docs: "10_security.md#how-relish-connects",
+        manual: "security",
+    },
+    CheckKind {
         id: "namespace-isolation",
         findings: &["namespace-isolation"],
         sources: &["isolation"],
