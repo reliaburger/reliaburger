@@ -22,6 +22,10 @@ The hardware it's built for is the Dell Wyse 3040, netbooted from a Mac.
 The exit test took three of them from power-on to a working three-node
 cluster in about 25 minutes
 ([the Wyse lab record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md)).
+On the same three units, eight hours of the job benchmark ran 31 million
+jobs with no failures, with Bun at 176–261 MiB and more than half of each
+node's memory free
+([the record, with charts](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-01-wyse-3040-jobs-throughput/README.md)).
 Other firmware may still have surprises; "What's missing" lists the ones
 we know of.
 
