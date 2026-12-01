@@ -748,6 +748,74 @@ async fn a_volume_app_is_refused_for_want_of_a_container_runtime() {
     }
 }
 
+/// #2599: a host app listens on its `port` on the node itself. The default
+/// surge-first rollout started v2 while v1 still held the port, v2 exited
+/// with "Address already in use", and the health wait, asking that port,
+/// heard v1. A host app with a port rolls stop-first, so v2 gets the port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_replica_host_app_with_a_fixed_port_redeploys() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    // The pre-stop hook holds the old instance (and its port) for a second
+    // once its retirement starts, so a replacement started beside it is
+    // sure to find the port taken.
+    let version = |version: &str| {
+        Config::parse(&format!(
+            r#"
+            [app.web]
+            script = "exec {testapp} --mode healthy --port {port}"
+            port = {port}
+            env = {{ VERSION = "{version}" }}
+            pre_stop = ["/bin/sh", "-c", "sleep 1"]
+
+            [app.web.health]
+            path = "/healthz"
+            interval = 1
+            timeout = 1
+
+            [app.web.deploy]
+            health_timeout = "20s"
+            drain_timeout = "0s"
+        "#,
+            testapp = env!("CARGO_BIN_EXE_testapp"),
+        ))
+        .unwrap()
+    };
+    let served = || async {
+        let reply = reqwest::get(format!("http://127.0.0.1:{port}/env/VERSION"))
+            .await
+            .ok()?;
+        reply.text().await.ok()
+    };
+    let harness = TestHarness::start().await;
+
+    harness.client.apply(&version("v1")).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while served().await.as_deref() != Some("v1") {
+        assert!(tokio::time::Instant::now() < deadline, "v1 never served");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    harness
+        .client
+        .apply(&version("v2"))
+        .await
+        .expect("the redeploy of a one-replica app with a fixed port failed");
+    assert_eq!(
+        served().await.as_deref(),
+        Some("v2"),
+        "the deploy finished without v2 serving on its port"
+    );
+    let statuses = harness.client.status().await.unwrap();
+    assert_eq!(statuses.len(), 1, "one replica, one instance: {statuses:?}");
+    assert_eq!(
+        statuses[0].restart_count, 0,
+        "v2 failed to start beside v1 and was restarted: {statuses:?}"
+    );
+}
+
 /// X3 regression: `relish rollback` used to only print advice. The
 /// server now redeploys the previous successful spec, and the deploy
 /// history carries the spec needed to do so.
