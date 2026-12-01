@@ -40,10 +40,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return Ok(true);
         }
         if let Some(port) = launch.spec.port_mapping {
-            self.supervisor
-                .port_allocator
-                .reserve(port.host_port)
-                .await?;
+            if launch.spec.host_process {
+                // A host app's port is its own, shared by its instances (#2601).
+                self.supervisor.port_allocator.share(port.host_port).await?;
+            } else {
+                self.supervisor
+                    .port_allocator
+                    .reserve(port.host_port)
+                    .await?;
+            }
         }
         self.startup_retirements.push_back(launch);
         self.startup_cleanup_pending = true;

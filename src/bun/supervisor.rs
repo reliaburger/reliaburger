@@ -915,9 +915,10 @@ impl<G: Grill> WorkloadSupervisor<G> {
     /// maps onto the container's `port`. A host app (`exec` or `script`)
     /// runs on the node itself and listens on its own `port`, and nothing
     /// maps another port onto it, so that port is the one it's published on
-    /// (#2601). Reserving it keeps the allocator from handing it to an image
-    /// app, and refuses a second instance on this node, which couldn't bind
-    /// it anyway.
+    /// (#2601). Sharing it keeps the allocator from handing it to an image
+    /// app. Every instance of a host app on this node claims the same port:
+    /// placement doesn't know a host port is a per-node resource, so a second
+    /// replica here still starts, and fails to bind, as it always has.
     pub(crate) async fn claim_host_port(
         &self,
         spec: &AppSpec,
@@ -926,7 +927,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
             return Ok(None);
         };
         if spec.runs_on_host() {
-            self.port_allocator.reserve(port).await?;
+            self.port_allocator.share(port).await?;
             return Ok(Some(port));
         }
         self.port_allocator.allocate().await.map(Some)
@@ -2226,12 +2227,10 @@ mod tests {
         assert!(!sup.port_allocator.is_allocated(8080).await);
     }
 
-    /// Two instances of a host app on one node can't both listen on its
-    /// port. The second is refused at deploy, and the first one's
-    /// reservation is released with it, instead of a replica that exits
-    /// with "address in use" on every restart.
+    /// Every instance of a host app on this node is published on the one
+    /// port, and the port stays held until the last of them retires.
     #[tokio::test]
-    async fn host_app_with_two_replicas_on_one_node_is_refused() {
+    async fn host_app_replicas_share_their_port_until_the_last_retires() {
         let mut sup = supervisor_with_allowlist(vec![std::path::PathBuf::from(
             crate::grill::process_workload::SCRIPT_INTERPRETER,
         )]);
@@ -2239,18 +2238,16 @@ mod tests {
         spec.image = None;
         spec.script = Some("exec my-server --port 8080".to_string());
         spec.replicas = Replicas::Fixed(2);
-        let err = sup
+        let ids = sup
             .deploy_app("web", "default", &spec, Instant::now())
             .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                BunError::Port(crate::grill::port::PortError::AlreadyReserved { port: 8080 })
-            ),
-            "{err:?}"
-        );
-        assert_eq!(sup.list_instances().len(), 0);
+            .unwrap();
+        for id in &ids {
+            assert_eq!(sup.get_instance(id).unwrap().host_port, Some(8080));
+        }
+        sup.retire_instance(&ids[0]).await;
+        assert!(sup.port_allocator.is_allocated(8080).await);
+        sup.retire_instance(&ids[1]).await;
         assert!(!sup.port_allocator.is_allocated(8080).await);
     }
 

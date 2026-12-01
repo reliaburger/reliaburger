@@ -520,14 +520,16 @@ pub(crate) async fn claim_host_port(
         return Ok(None);
     };
     if spec.runs_on_host() {
-        self.port_allocator.reserve(port).await?;
+        self.port_allocator.share(port).await?;
         return Ok(Some(port));
     }
     self.port_allocator.allocate().await.map(Some)
 }
 ```
 
-`let ... else` is Rust's guard clause: bind the pattern or run the `else` block, which has to leave the function. Every consumer of the instance's `host_port` (the local backend, the report the leader builds the cluster catalogue from, adoption after a restart) now agrees with where the app listens, without any of them having to know what kind of app it is. Reserving the port, instead of just recording it, also keeps the allocator from handing it to an image app later, and makes a second replica on the same node fail at deploy with `port 8080 is already reserved`, instead of starting and exiting with "address in use" on every restart. Both a fresh deploy and a rolling replacement go through `claim_host_port`, so they can't disagree.
+`let ... else` is Rust's guard clause: bind the pattern or run the `else` block, which has to leave the function. Every consumer of the instance's `host_port` (the local backend, the report the leader builds the cluster catalogue from, adoption after a restart) now agrees with where the app listens, without any of them having to know what kind of app it is. Both a fresh deploy and a rolling replacement go through `claim_host_port`, so they can't disagree.
+
+Why `share` and not `reserve`? The first version reserved the port outright, so a second claim failed with `port 8080 is already reserved`. That felt honest: two processes can't both listen on 8080. The cluster suite disagreed. Placement doesn't know a host app's port is a per-node resource, so it happily puts two replicas of one on a node, or two different host apps that both say `port = 6379`. Refusing the second turned a replica that fails to bind (and says so) into an orchestrator retrying a deploy forever. The node isn't the place to fix a placement rule, so the allocator learned a second kind of hold: a shared port counts its claims, stays out of `allocate`'s hands while any remain, and goes back to the pool when the last instance holding it retires. An exclusive port, the kind an image app is allocated, still can't be shared, since its DNAT rule would shadow the host app. Teaching placement to keep host apps with one port apart is its own change.
 
 The regression tests run `testapp` as a `script` app on a port outside the allocator's range. One asks for it by host name through a real ingress listener, one resolves the service and connects to the backend it names, and one, in the Linux eBPF suite, connects to the service's VIP and lets the kernel's connect hook pick the backend. All three failed before the change: the ingress with 879 consecutive 502s, the VIP with `Connection refused` for 20 seconds. The ingress harness lost its workaround in the same change.
 

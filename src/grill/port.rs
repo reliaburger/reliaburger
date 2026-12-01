@@ -3,7 +3,7 @@
 /// Allocates ports from a configurable range using random selection.
 /// Thread-safe via `tokio::sync::Mutex` so it can be shared across
 /// async tasks without blocking the runtime.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rand::RngExt;
@@ -18,13 +18,31 @@ use tokio::sync::Mutex;
 pub struct PortAllocator {
     range_start: u16,
     range_end: u16,
-    allocated: Arc<Mutex<HashSet<u16>>>,
+    allocated: Arc<Mutex<Holds>>,
     /// Skip ports a host process already listens on. Always on outside
     /// test fixtures.
     probe_host: bool,
     /// Ports the node itself serves on, never handed out even before
     /// they're listening.
     excluded: Arc<HashSet<u16>>,
+}
+
+/// The ports in use on this node, and who holds them.
+#[derive(Debug, Default)]
+struct Holds {
+    /// Allocated or reserved for one instance alone.
+    exclusive: HashSet<u16>,
+    /// Ports host apps listen on, with how many instances on this node
+    /// claim each (#2601). The node can't stop two host apps listening on
+    /// one port, so it doesn't pretend to; it only keeps the allocator off
+    /// them.
+    shared: HashMap<u16, usize>,
+}
+
+impl Holds {
+    fn contains(&self, port: u16) -> bool {
+        self.exclusive.contains(&port) || self.shared.contains_key(&port)
+    }
 }
 
 /// Errors from port allocation operations.
@@ -46,7 +64,7 @@ impl PortAllocator {
         Self {
             range_start,
             range_end,
-            allocated: Arc::new(Mutex::new(HashSet::new())),
+            allocated: Arc::new(Mutex::new(Holds::default())),
             probe_host: true,
             excluded: Arc::new(HashSet::new()),
         }
@@ -89,9 +107,17 @@ impl PortAllocator {
         // counting those against the cap made `allocate` report the pool
         // exhausted while in-range ports were still free.
         let range = self.range_start..self.range_end;
+        // `exclusive` and `shared` never hold the same port.
         let in_range = allocated
-            .union(&self.excluded)
-            .filter(|p| range.contains(p))
+            .exclusive
+            .iter()
+            .chain(allocated.shared.keys())
+            .chain(
+                self.excluded
+                    .iter()
+                    .filter(|port| !allocated.contains(**port)),
+            )
+            .filter(|port| range.contains(port))
             .count();
         if in_range >= self.total_ports() {
             return Err(PortError::Exhausted {
@@ -106,11 +132,11 @@ impl PortAllocator {
         let first = rng.random_range(0..self.total_ports());
         for offset in 0..self.total_ports() {
             let port = self.range_start + ((first + offset) % self.total_ports()) as u16;
-            if !allocated.contains(&port)
+            if !allocated.contains(port)
                 && !self.excluded.contains(&port)
                 && (!self.probe_host || host_port_is_free(port))
             {
-                allocated.insert(port);
+                allocated.exclusive.insert(port);
                 return Ok(port);
             }
         }
@@ -126,33 +152,55 @@ impl PortAllocator {
     /// allocations. Reserving an already-reserved port is an error.
     pub async fn reserve(&self, port: u16) -> Result<(), PortError> {
         let mut allocated = self.allocated.lock().await;
-        if allocated.insert(port) {
-            Ok(())
-        } else {
-            Err(PortError::AlreadyReserved { port })
+        if allocated.contains(port) {
+            return Err(PortError::AlreadyReserved { port });
         }
+        allocated.exclusive.insert(port);
+        Ok(())
     }
 
-    /// Release a previously allocated port back to the pool.
+    /// Claim the port a host app listens on (#2601). Several instances may
+    /// claim one port, and it stays out of [`allocate`](Self::allocate)'s
+    /// hands until each has released it. A port allocated or reserved for
+    /// one instance alone can't be shared: an image app's published port
+    /// would shadow the host app.
+    pub async fn share(&self, port: u16) -> Result<(), PortError> {
+        let mut allocated = self.allocated.lock().await;
+        if allocated.exclusive.contains(&port) {
+            return Err(PortError::AlreadyReserved { port });
+        }
+        *allocated.shared.entry(port).or_default() += 1;
+        Ok(())
+    }
+
+    /// Release a previously allocated, reserved or shared port. A shared
+    /// port goes back to the pool once its last claim is released.
     pub async fn release(&self, port: u16) -> Result<(), PortError> {
         let mut allocated = self.allocated.lock().await;
-        if allocated.remove(&port) {
+        if let Some(claims) = allocated.shared.get_mut(&port) {
+            *claims -= 1;
+            if *claims == 0 {
+                allocated.shared.remove(&port);
+            }
+            return Ok(());
+        }
+        if allocated.exclusive.remove(&port) {
             Ok(())
         } else {
             Err(PortError::NotAllocated { port })
         }
     }
 
-    /// Check if a port is currently allocated.
+    /// Check if a port is currently allocated, reserved or shared.
     pub async fn is_allocated(&self, port: u16) -> bool {
         let allocated = self.allocated.lock().await;
-        allocated.contains(&port)
+        allocated.contains(port)
     }
 
-    /// Number of currently allocated ports.
+    /// Number of ports currently held, a shared one counted once.
     pub async fn allocated_count(&self) -> usize {
         let allocated = self.allocated.lock().await;
-        allocated.len()
+        allocated.exclusive.len() + allocated.shared.len()
     }
 
     /// Total number of ports in the range. `0` for an empty/inverted range
@@ -306,6 +354,40 @@ mod tests {
 
         alloc.release(p1).await.unwrap();
         assert_eq!(alloc.allocated_count().await, 1);
+    }
+
+    /// #2601: host apps share the port they listen on. It stays out of the
+    /// allocator's hands until the last claim on it is released.
+    #[tokio::test]
+    async fn a_shared_port_is_held_until_its_last_claim_is_released() {
+        let alloc = PortAllocator::new(10000, 10001).without_host_probe();
+        alloc.share(10000).await.unwrap();
+        alloc.share(10000).await.unwrap();
+        assert_eq!(alloc.allocated_count().await, 1);
+        assert!(alloc.allocate().await.is_err(), "the only port is shared");
+
+        alloc.release(10000).await.unwrap();
+        assert!(alloc.is_allocated(10000).await);
+        alloc.release(10000).await.unwrap();
+        assert!(!alloc.is_allocated(10000).await);
+        assert_eq!(alloc.allocate().await.unwrap(), 10000);
+    }
+
+    /// A port one instance holds alone can't be shared, nor a shared one
+    /// reserved: an image app's published port would shadow a host app.
+    #[tokio::test]
+    async fn exclusive_and_shared_ports_exclude_each_other() {
+        let alloc = PortAllocator::new(10000, 10010).without_host_probe();
+        let port = alloc.allocate().await.unwrap();
+        assert!(matches!(
+            alloc.share(port).await,
+            Err(PortError::AlreadyReserved { .. })
+        ));
+        alloc.share(20000).await.unwrap();
+        assert!(matches!(
+            alloc.reserve(20000).await,
+            Err(PortError::AlreadyReserved { port: 20000 })
+        ));
     }
 
     #[tokio::test]
