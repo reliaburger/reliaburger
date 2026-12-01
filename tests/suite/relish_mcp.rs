@@ -50,7 +50,7 @@ fn relish(home: &std::path::Path) -> tokio::process::Command {
 }
 
 struct McpProcess {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
@@ -68,7 +68,7 @@ impl McpProcess {
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut process = McpProcess {
-            _child: child,
+            child,
             stdin,
             stdout,
             next_id: 1,
@@ -88,6 +88,24 @@ impl McpProcess {
             .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .await;
         process
+    }
+
+    /// Hang up as a client does, and wait for `relish mcp` to exit.
+    ///
+    /// The child shares the test's stderr, so it must be gone before the
+    /// test returns: `kill_on_drop` only sends the signal and doesn't wait,
+    /// and a child still exiting when the test process ends holds that pipe
+    /// open, which nextest reports as leaked handles (#2616).
+    async fn close(self) {
+        let McpProcess {
+            mut child, stdin, ..
+        } = self;
+        drop(stdin);
+        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .expect("relish mcp exits once the client hangs up")
+            .unwrap();
+        assert!(status.success(), "relish mcp exited with {status}");
     }
 
     async fn send(&mut self, message: Value) {
@@ -169,6 +187,8 @@ async fn no_tool_sends_the_cluster_anything_but_a_read() {
             "{name} answers with an envelope: {answer}"
         );
     }
+
+    mcp.close().await;
 
     let requests = requests.lock().await.clone();
     assert!(
