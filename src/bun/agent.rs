@@ -964,11 +964,15 @@ pub struct BunAgent<G: Grill> {
     /// deploy backs off for minutes between attempts, and the refusal must
     /// not lapse in between (#967).
     capacity_refusals: std::collections::HashMap<(String, String), Vec<u32>>,
-    /// Instances still running an older version than their app's recorded
-    /// spec, because a rollout stopped partway and kept its healthy
-    /// replacements beside them (#2610). A share change never keeps one in
-    /// place: the deploy rolls it. An entry goes once its instance has.
-    outdated_instances: std::collections::HashSet<InstanceId>,
+    /// Per app, keyed by (app_name, namespace): the instances still running
+    /// another version than the app's recorded spec, because a rollout
+    /// stopped partway and kept its healthy replacements beside them, or
+    /// because their adoption records say so after a restart (#2610). A
+    /// share change never keeps one in place: the deploy rolls it. An app's
+    /// marks go when a rollout or a fresh deploy completes and when the app
+    /// is stopped or retired here, so a reused instance id starts clean.
+    outdated_instances:
+        std::collections::HashMap<(String, String), std::collections::HashSet<InstanceId>>,
     /// The app versions this node's placement reconciler last finished
     /// deploying, as it last told the agent. State reports carry them so the
     /// leader can release a rollout node by node (#692).
@@ -1252,7 +1256,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             netns_paths: std::collections::HashMap::new(),
             deployed_specs: std::collections::HashMap::new(),
             capacity_refusals: std::collections::HashMap::new(),
-            outdated_instances: std::collections::HashSet::new(),
+            outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
             next_deploy_gen: 1,
             log_tx: None,
@@ -1427,7 +1431,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             netns_paths: std::collections::HashMap::new(),
             deployed_specs: std::collections::HashMap::new(),
             capacity_refusals: std::collections::HashMap::new(),
-            outdated_instances: std::collections::HashSet::new(),
+            outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
             next_deploy_gen: 1,
             log_tx: None,

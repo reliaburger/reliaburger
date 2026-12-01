@@ -1469,6 +1469,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     .deploy_app(&app_name, &namespace, &spec, now)
                     .await;
                 self.note_admission(&app_name, &namespace, spec.replica_ordinals(), &result);
+                // A fresh deploy runs no old instance, though its ids may be
+                // ones an earlier deploy used.
+                if result.is_ok() {
+                    self.forget_outdated_instances(&app_name, &namespace);
+                }
                 let _ = reply.send(result);
             }
             DeployOp::RegisterServiceApp {
@@ -1793,6 +1798,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         new_specs, now, started_at,
                     )
                     .await;
+                // Every old instance has retired: what runs is the new spec.
+                if result.is_ok() {
+                    self.forget_outdated_instances(&app_name, &namespace);
+                }
                 let _ = reply.send(result);
             }
             DeployOp::PublishNewBackend {

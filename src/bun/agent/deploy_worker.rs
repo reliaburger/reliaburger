@@ -338,6 +338,8 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     .restore_stopped_routing(app_name, namespace, spec)
                     .await
                 {
+                    self.record_previous_spec(app_name, namespace, previous.as_ref())
+                        .await;
                     let _ = events
                         .send(ApplyEvent::Error {
                             status: None,
@@ -1041,6 +1043,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         let deploy_gen = match self.ops.next_deploy_gen(app_name).await {
             Ok(generation) => generation,
             Err(error) => {
+                // Nothing started or retired: the old instances still run
+                // the previous spec (#2610).
+                self.record_previous_spec(app_name, namespace, previous)
+                    .await;
                 let _ = events
                     .send(ApplyEvent::Error {
                         status: None,
@@ -1645,6 +1651,26 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             .await;
     }
 
+    /// Record `previous` as the spec this node runs again: a rollout that
+    /// stored its new spec stopped before it started or retired anything.
+    async fn record_previous_spec(
+        &self,
+        app_name: &str,
+        namespace: &str,
+        previous: Option<&AppSpec>,
+    ) {
+        if let Some(previous) = previous
+            && let Err(error) = self
+                .ops
+                .store_deployed_spec(app_name, namespace, previous)
+                .await
+        {
+            crate::diag!(
+                "deploy: could not record {namespace}/{app_name}'s previous spec: {error}"
+            );
+        }
+    }
+
     /// A rollout of `spec` stopped partway and left it recorded, with only
     /// `current` launched from it: the instances it hadn't replaced still
     /// run `previous`. Unless that is the same version at another share,
@@ -1958,6 +1984,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         let deploy_gen = match self.ops.next_deploy_gen(app_name).await {
             Ok(generation) => generation,
             Err(error) => {
+                // Nothing started or retired: the old instances still run
+                // the previous spec (#2610).
+                self.record_previous_spec(app_name, namespace, previous)
+                    .await;
                 let _ = events
                     .send(ApplyEvent::Error {
                         status: None,

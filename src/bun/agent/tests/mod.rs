@@ -1078,7 +1078,13 @@ async fn a_halt_that_started_nothing_keeps_the_previous_spec_recorded() {
 /// replacement didn't fit and the roll halted (`auto_rollback = false`).
 /// So ordinal 0 runs v2 and ordinal 1 still runs v1 (#2610).
 async fn agent_with_a_partly_rolled_web() -> (TestAgent, MockGrill) {
-    let (mut agent, _, _, grill) = test_agent_with_grill();
+    let (agent, _, _, grill) = test_agent_with_grill();
+    partly_roll_web(agent, grill).await
+}
+
+/// [`agent_with_a_partly_rolled_web`], with `agent` and `grill` set up by
+/// the caller (adoption records, say).
+async fn partly_roll_web(mut agent: TestAgent, grill: MockGrill) -> (TestAgent, MockGrill) {
     grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
     let budget = agent.execution_budget();
     budget.set_capacity(crate::meat::Resources::new(1700, 1 << 30, 0));
@@ -1169,6 +1175,111 @@ async fn a_partly_halted_roll_whose_share_grows_rolls_every_replica() {
     assert!(
         instances.iter().all(|(_, image)| image == "web:v2"),
         "{instances:?}"
+    );
+}
+
+/// #2610 review: the outdated marks live in memory, so a restarted Bun
+/// rebuilds them from its adoption records. Each instance's record holds
+/// the spec it was launched from, so after the partial halt and a
+/// restart, ordinal 1's record still says v1. A grown share must then
+/// roll it, not add ordinal 2 beside it in place.
+#[tokio::test]
+async fn after_a_restart_a_partly_halted_roll_whose_share_grows_still_rolls() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    let (agent, _grill) = partly_roll_web(agent, grill).await;
+    let ids: Vec<String> = web_instances(&agent)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    drop(agent);
+
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records);
+    for id in &ids {
+        grill.set_adopt_result(&InstanceId(id.clone()), true);
+    }
+    restarted
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(4000, 1 << 30, 0));
+    assert_eq!(restarted.adopt_recorded_instances().await.unwrap(), 2);
+
+    let events = drain_deploy(&mut restarted, halting_web_v2(3)).await;
+
+    expect_complete(&events);
+    let instances = web_instances(&restarted);
+    assert_eq!(instances.len(), 3, "{instances:?}");
+    assert!(
+        instances.iter().all(|(_, image)| image == "web:v2"),
+        "a replica the halt left on v1 was kept in place: {instances:?}"
+    );
+}
+
+/// #2610 review: a retired app's marks go with it. A fresh deploy reuses
+/// the ids `{ns}__{app}-{ordinal}`, and a mark left on `default__web-1`
+/// would make a later share change roll replicas that all run the
+/// recorded spec.
+#[tokio::test]
+async fn a_fresh_deploy_after_a_retirement_does_not_inherit_outdated_marks() {
+    let (mut agent, _grill) = agent_with_a_partly_rolled_web().await;
+    agent.retire_workload("web", "default").await.unwrap();
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(4000, 1 << 30, 0));
+    expect_complete(&drain_deploy(&mut agent, halting_web_v2(2)).await);
+    let before = live_web_ids(&agent);
+    assert!(
+        before.contains(&"default__web-1".to_string()),
+        "the fresh deploy reuses the id: {before:?}"
+    );
+
+    let events = drain_deploy(&mut agent, halting_web_v2(3)).await;
+
+    expect_complete(&events);
+    assert!(
+        events.iter().any(|event| matches!(event,
+            ApplyEvent::Progress { message } if message.contains("beside the running ones"))),
+        "the grown share must add in place: {events:?}"
+    );
+    let after = live_web_ids(&agent);
+    assert!(
+        before.iter().all(|id| after.contains(id)),
+        "a replica running the recorded spec was rolled: {before:?} -> {after:?}"
+    );
+}
+
+/// #2610 review: a rollout that stored its new spec and then stopped before
+/// starting or retiring anything (here its generation counter is spent)
+/// leaves only the old instances, so the node records the previous spec
+/// again.
+#[tokio::test]
+async fn a_rollout_that_stops_before_starting_keeps_the_previous_spec_recorded() {
+    let (mut agent, _, _, _grill) = test_agent_with_grill();
+    let web = |image: &str| {
+        Config::parse(&format!("[app.web]\nimage = '{image}'\nreplicas = 2\n")).unwrap()
+    };
+    expect_complete(&drain_deploy(&mut agent, web("web:v1")).await);
+    agent.next_deploy_gen = u64::MAX;
+
+    let events = drain_deploy(&mut agent, web("web:v2")).await;
+
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. }) if message.contains("generation")),
+        "{events:?}"
+    );
+    let key = ("web".to_string(), "default".to_string());
+    assert_eq!(
+        agent
+            .deployed_specs
+            .get(&key)
+            .and_then(|spec| spec.image.clone()),
+        Some("web:v1".to_string()),
+        "the node records the spec it runs"
     );
 }
 

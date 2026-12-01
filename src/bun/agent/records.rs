@@ -668,6 +668,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .map(|record| (record.instance_id.clone(), record))
             .collect();
         let mut sidecar_adoption = SidecarAdoption::default();
+        // What each adopted instance was launched from, checked against its
+        // app's recorded spec once every record is in (#2610).
+        let mut adopted_launches = Vec::new();
         for record in records {
             if stale.contains(&record.instance_id) {
                 continue;
@@ -816,6 +819,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 sidecar_adoption.adopted.extend(outcome.adopted);
                 sidecar_adoption.retired.extend(outcome.retired);
             }
+            adopted_launches.push((
+                instance_id.clone(),
+                record.app_spec.clone(),
+                record.image.clone(),
+            ));
             if let Some(spec) = record.app_spec {
                 self.deployed_specs.insert(key, spec);
             }
@@ -825,6 +833,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             adopted_count += 1;
         }
 
+        self.mark_outdated_adoptions(&adopted_launches);
         self.finish_sidecar_adoption(sidecar_directory, &kept_sidecars, &sidecar_adoption)
             .await?;
         if adopted_count > 0 {

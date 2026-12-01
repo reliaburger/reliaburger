@@ -427,6 +427,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         for id in &instances {
             self.sidecars.cancel_relaunches(id);
         }
+        // A later deploy starts or rolls these replicas afresh, and a fresh
+        // deploy reuses their ids (#2610).
+        self.forget_outdated_instances(app_name, namespace);
 
         Ok(AppStop {
             instances,
