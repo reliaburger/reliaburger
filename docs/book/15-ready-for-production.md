@@ -9873,6 +9873,38 @@ be closed before the candidate runs, because Linux won't exec a file
 that's open for writing, so a close that happens "later, somewhere else"
 would turn into `ETXTBSY`. It carries a `BLOCKING-OK` tag saying so.
 
+"Later, somewhere else" bit the snapshot spool too, more quietly
+(#2600). A drop through the wrapper is detached: `spawn_blocking` queues
+the drop and the caller carries on without its `JoinHandle`. So
+`export_snapshot` could return while its spool file still existed, and
+on a loaded host the test that checks the spool is empty afterwards
+found one file left. The test was right to ask. The sweep exports one
+snapshot after another, and each export sizes its spool quota from the
+filesystem's free space, which a previous archive of gigabytes still
+held. So the wrapper gained `drop_and_wait`, an `async fn` that takes
+`self` by value, sends the value to the blocking pool and awaits that
+task:
+
+```rust
+pub async fn drop_and_wait(self) {
+    let mut this = ManuallyDrop::new(self);
+    // SAFETY: `this` is never dropped, so this is the only take.
+    let value = unsafe { ManuallyDrop::take(&mut this.value) };
+    // ... no runtime: drop in place and return
+    let _ = tokio::task::spawn_blocking(move || drop(value)).await;
+}
+```
+
+Taking the value out needs the same trick as `drop`, plus one more
+step. A method that takes `self` would run `Drop` on it when it returns,
+and that `Drop` would take the value a second time. Wrapping `self` in
+its own `ManuallyDrop` switches that drop off. `export_snapshot` now
+runs the upload, manifest and receipt in `publish_spooled`, which
+borrows the spool, and whatever that returns, it awaits
+`spooled.drop_and_wait()` before returning. The only path left to the
+detached drop is a cancelled export, whose future is dropped mid-await,
+and the next sweep's `clear_spool` covers that.
+
 The rule learnt two things. It now flags opening a `tokio::fs::File` in
 async code, awaited or not, since the await only covers the open. And it
 flags synchronous reads on a handle the code already holds:
