@@ -188,17 +188,34 @@ itself.
 **Credit and evidence.** The features page could list the machines a
 report has passed on, with links. That's a question below.
 
-## Decisions for the maintainer
+## Decisions
 
-1. **Root for netboot.** If macOS needs root after all, is a sudoers rule
-   for the installed `relish netboot` acceptable? Default: no, the
-   maintainer starts netboot, and the run script waits for it.
-2. **Plugs.** Buy three local-API smart plugs (about £40), shared with the
-   power-cut plan's hardware tier. Optionally a capture stick (about £15).
-3. **`--trust-lan` in the isolated lab** as the run script's default there.
-   Default: yes.
-4. **Outside hardware reports on the features page.** Default: a "Tested on"
-   list on the appliance row, each entry linking its report.
+The maintainer took every default on 2 December 2026:
+
+1. **Root for netboot:** no sudoers rule. The maintainer starts `relish
+   netboot`, and the run script waits for it.
+2. **Plugs:** yes, three local-API plugs, shared with the power-cut plan's
+   hardware tier, and a capture stick. The choice, from Amazon UK:
+   - **Shelly Plus Plug UK** (SNPL-00112UK), about £22 each. It has Shelly's
+     Gen2 RPC over plain HTTP with no cloud
+     (`/rpc/Switch.Set?id=0&on=false`, and `/rpc/Switch.GetStatus?id=0`
+     for the state and watts), a built-in power meter, and setup through
+     its own access point and web page, with no app
+     ([API](https://shelly-api-docs.shelly.cloud/gen2/ComponentsAndServices/Switch),
+     [device](https://kb.shelly.cloud/knowledge-base/shelly-plus-plug-uk)).
+   - The runner-up is LocalBytes' UK plug pre-flashed with Tasmota, about
+     £15 each, with `/cm?cmnd=Power%20Off`
+     ([commands](https://tasmota.github.io/docs/Commands/)).
+   - TP-Link's Tapo and Kasa, Meross, Tuya and Matter plugs all need a
+     cloud account or a controller for local control, so they're out.
+   - Both plugs are 2.4 GHz Wi-Fi only. They join the Mac's home Wi-Fi,
+     not the wired lab switch, and the Mac reaches them there.
+   - The capture stick is a UGREEN HDMI to USB-C UVC capture card, about
+     £15, read with `ffmpeg -f avfoundation`.
+3. **`--trust-lan` in the isolated lab:** yes, as the run script's default
+   there.
+4. **Outside hardware reports:** a "Tested on" list on the features page's
+   appliance row, each entry linking its report.
 
 ## Order
 
@@ -220,7 +237,7 @@ There are no dates, as for the releases.
 ## Done when
 
 - One Wyse lab runs from netboot to a drafted record, and the maintainer's
-  part is approving it, starting netboot (unless decision 1 removes that)
+  part is approving it, starting netboot (which decision 1 keeps)
   and reading the record.
 - Someone outside the project has run the script on their own machines and
   sent a hardware report.
