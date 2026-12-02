@@ -747,12 +747,14 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
     assert!(ready, "no leader elected");
     tokio::time::sleep(Duration::from_secs(3)).await;
 
+    // Host apps, so each needs a port of its own: two can't share one on a
+    // node (#2601).
     let config = reliaburger::config::Config::parse(
         r#"
         [app.backend]
         script = "exec sleep 600"
         replicas = 2
-        port = 9898
+        port = 9899
 
         [app.frontend]
         script = "exec sleep 600"
@@ -1214,6 +1216,242 @@ async fn restarting_bun_on_a_volume_apps_node_never_moves_the_app() {
             );
         }
     }
+
+    root.cancel();
+    for node in nodes.iter().flatten() {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
+/// Live `web` instances per node, by node name.
+async fn live_web_per_node(nodes: &[&Node]) -> std::collections::BTreeMap<String, u32> {
+    let mut per_node = std::collections::BTreeMap::new();
+    for node in nodes {
+        if let Ok(statuses) = node.client.status().await {
+            let live = statuses
+                .iter()
+                .filter(|s| {
+                    s.app_name == "web"
+                        && !matches!(s.state.as_str(), "stopped" | "stopping" | "failed")
+                })
+                .count();
+            if live > 0 {
+                per_node.insert(node.name.clone(), u32::try_from(live).unwrap());
+            }
+        }
+    }
+    per_node
+}
+
+/// The pids of `node`'s running `web` replicas.
+async fn web_pids(node: &Node) -> Vec<u32> {
+    node.client
+        .status()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.app_name == "web" && s.state == "running")
+        .filter_map(|s| s.pid)
+        .collect()
+}
+
+/// #2608: the Wyse lab ran `systemctl restart reliaburger` on the leader,
+/// the seedless node that bootstrapped the cluster, while it ran half of a
+/// six-replica app. Its Bun stopped them, as a graceful stop does, and was
+/// back five seconds later. The report said nothing brought them back for
+/// three and a half minutes while `relish status` said HEALTHY.
+///
+/// Here, as in the lab's other runs, a new leader is elected while the
+/// restarted node is still Left in gossip, so it re-places that node's
+/// replicas on the others. The replicas must come back within the window,
+/// the committed placements must name exactly the nodes that run them, and
+/// the summary `relish status` reads must count every replica. This passed
+/// every run: the lab's run 1 most likely went the same way, onto wyse-2,
+/// with the evidence lost when wyse-2 restarted (events live in memory).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn restarting_bun_on_the_leader_brings_its_replicas_back() {
+    let root = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let ports = [("lr1", base), ("lr2", base + 4), ("lr3", base + 8)];
+    let tokens: Vec<CancellationToken> = (0..3).map(|_| root.child_token()).collect();
+    let mut nodes: Vec<Option<Node>> = Vec::new();
+    for (index, (name, port)) in ports.iter().enumerate() {
+        let seeds = if index == 0 {
+            vec![]
+        } else {
+            vec![local(ports[0].1)]
+        };
+        nodes.push(Some(
+            start_labelled_node(name, *port, seeds, &tokens[index], &[]).await,
+        ));
+    }
+    let leader_index = {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        let ready = wait_until(Duration::from_secs(30), || {
+            live.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await;
+        assert!(ready, "no leader elected");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        live.iter()
+            .position(|n| *n.thinks_leader.borrow())
+            .expect("a leader")
+    };
+    let (leader_name, leader_port) = ports[leader_index];
+
+    let config = reliaburger::config::Config::parse(
+        r#"
+        [app.web]
+        script = "while true; do echo tick from $$; sleep 0.3; done"
+        replicas = 6
+    "#,
+    )
+    .unwrap();
+    {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut last_apply: Option<tokio::time::Instant> = None;
+        while running_web_instances(&live).await < 6 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "web never ran six replicas"
+            );
+            if last_apply.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(15), live[0].client.apply(&config))
+                        .await;
+                last_apply = Some(tokio::time::Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let before = {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        live_web_per_node(&live).await
+    };
+    assert!(
+        before.contains_key(leader_name),
+        "the leader {leader_name} runs no replica to lose: {before:?}"
+    );
+
+    // The lab's council had three voters for hours. Losing the leader of
+    // a council still growing to three can leave the survivors without a
+    // quorum, which is another test's business.
+    {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        let settled = wait_until(Duration::from_secs(60), || {
+            council_membership_settled(&live, 3)
+        })
+        .await;
+        assert!(settled, "the council never settled on three voters");
+    }
+    let old_pids = web_pids(nodes[leader_index].as_ref().unwrap()).await;
+    // `systemctl restart reliaburger`: SIGTERM stops the node's workloads,
+    // and the service manager starts it again on the same data directory.
+    let stopped = nodes[leader_index].take().unwrap();
+    tokens[leader_index].cancel();
+    if let Some(council) = &stopped.handle.council {
+        council.shutdown().await.ok();
+    }
+    drop(stopped);
+    let survivors: Vec<u32> = old_pids
+        .iter()
+        .copied()
+        .filter(|pid| nix::sys::signal::kill(nix::unistd::Pid::from_raw(*pid as i32), None).is_ok())
+        .collect();
+    assert!(
+        survivors.is_empty(),
+        "{leader_name}'s stop left replicas {survivors:?} of {old_pids:?} running"
+    );
+    // wyse-1's Bun took five seconds to stop and was serving again ten
+    // seconds after the restart began, by when wyse-2 led.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    {
+        let others: Vec<&Node> = nodes.iter().flatten().collect();
+        let elected = wait_until(Duration::from_secs(30), || {
+            others.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await;
+        assert!(elected, "no new leader after {leader_name} stopped");
+    }
+    // The bootstrap node has no seeds, as wyse-1 had none.
+    let seeds = if leader_index == 0 {
+        vec![]
+    } else {
+        vec![local(ports[0].1)]
+    };
+    nodes[leader_index] = Some(
+        restart_labelled_node(leader_name, leader_port, seeds, &root.child_token(), &[]).await,
+    );
+
+    // Every other restart in the lab was back to six within about thirty
+    // seconds; give it three times that.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        let running = running_web_instances(&live).await;
+        if running == 6 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "web ran {running} of six replicas 90 s after {leader_name} restarted: {:?}",
+            live_web_per_node(&live).await
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let after = {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        live_web_per_node(&live).await
+    };
+    let new_leader: Vec<String> = nodes
+        .iter()
+        .flatten()
+        .filter(|n| *n.thinks_leader.borrow())
+        .map(|n| n.name.clone())
+        .collect();
+    eprintln!(
+        "#2608: web ran {before:?} before {leader_name} restarted, {after:?} after; leader now {new_leader:?}"
+    );
+
+    // Settled, the committed placements name exactly the nodes that run the
+    // replicas, and the summary counts what runs.
+    let live: Vec<&Node> = nodes.iter().flatten().collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let running = live_web_per_node(&live).await;
+        let mut agreed = None;
+        for node in &live {
+            let Ok(apps) = node.client.desired_apps().await else {
+                continue;
+            };
+            let Some(web) = apps.into_iter().find(|app| app.app == "web") else {
+                continue;
+            };
+            agreed = Some((web.placements == running, web.placements));
+            break;
+        }
+        if let Some((true, _)) = agreed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "placements {agreed:?} never matched what runs: {running:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let summary = live[0].client.cluster_summary().await.unwrap();
+    let apps = summary.apps.value.expect("the summary counts apps");
+    assert_eq!(apps.running, apps.total, "{apps:?}");
+    let instances = summary
+        .instances
+        .value
+        .expect("the summary counts instances");
+    assert_eq!((instances.running, instances.desired), (6, 6));
 
     root.cancel();
     for node in nodes.iter().flatten() {
@@ -4997,15 +5235,17 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
     let poll = Duration::from_millis(250);
 
     // Three rounds, each a fresh service, so one lucky catalogue timing
-    // can't pass the test alone.
+    // can't pass the test alone. Each round's queue is a host app on its
+    // own port: two host apps can't share one on a node (#2601).
     for round in 0..3 {
         let queue = format!("queue{round}");
+        let port = 6379 + round;
         let (_file, source) = manifest(&format!(
             r#"
             [app.{queue}]
             script = "exec sleep 600"
             replicas = 2
-            port = 6379
+            port = {port}
 
             [app.worker{round}]
             script = "exec sleep 600"

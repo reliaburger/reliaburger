@@ -45,6 +45,25 @@ impl<T: Send + 'static> DropOffRuntime<T> {
             value: ManuallyDrop::new(value),
         }
     }
+
+    /// Drop the value on the blocking pool and wait until it's gone. A plain
+    /// drop is detached, so its effects (a temporary file unlinked, its
+    /// space freed) land some time later; a caller that relies on those
+    /// effects next waits for them here instead (#2600).
+    pub async fn drop_and_wait(self) {
+        // Wrapped so that `self`'s own `Drop` never runs and can't take the
+        // value a second time.
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is never dropped, so this is the only take.
+        let value = unsafe { ManuallyDrop::take(&mut this.value) };
+        if tokio::runtime::Handle::try_current().is_err() {
+            drop(value);
+            return;
+        }
+        // A panicking drop is the value's own bug; the value is gone either
+        // way, so the caller has nothing to do with the error.
+        let _ = tokio::task::spawn_blocking(move || drop(value)).await;
+    }
 }
 
 impl<T: Send + 'static> Drop for DropOffRuntime<T> {
@@ -216,6 +235,22 @@ mod tests {
         let thread = tokio::task::spawn_blocking(move || dropped_on.recv().unwrap())
             .await
             .unwrap();
+        assert_ne!(thread, std::thread::current().id());
+    }
+
+    /// `drop_and_wait` returns only once the value is gone, and the drop
+    /// ran on the blocking pool. The drop holds its thread for 50 ms, so a
+    /// detached hand-off would return long before it finished.
+    #[tokio::test]
+    async fn drop_and_wait_returns_after_the_value_is_dropped_off_the_worker() {
+        let (sender, dropped_on) = std::sync::mpsc::channel();
+        DropOffRuntime::new(SlowClose {
+            stall: Duration::from_millis(50),
+            dropped_on: sender,
+        })
+        .drop_and_wait()
+        .await;
+        let thread = dropped_on.try_recv().unwrap();
         assert_ne!(thread, std::thread::current().id());
     }
 

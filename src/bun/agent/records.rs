@@ -563,6 +563,44 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     ///
     /// App backoff starts fresh; normal reconciliation rebuilds cluster
     /// routing.
+    /// Hold the port a surviving instance was published on, or retire it.
+    ///
+    /// A container's port came from the allocator, and a clash means the
+    /// records disagree, so adoption stops. A host app's port is the one it
+    /// declared, and since it last ran another host app may hold it here,
+    /// or Bun may serve on it itself (ingress turned on at 80, say). That
+    /// instance can't keep running beside them: it's stopped and retired
+    /// with an event saying why, and Bun starts without it (#2601).
+    /// Answers whether the instance holds its port and adoption goes on.
+    async fn hold_adopted_port(
+        &mut self,
+        id: &InstanceId,
+        record: &crate::grill::records::InstanceRecord,
+        port: u16,
+    ) -> Result<bool, BunError> {
+        if !record.oci_spec.host_process {
+            self.supervisor.hold_surviving_port(port, None).await?;
+            return Ok(true);
+        }
+        let app = crate::meat::AppId::new(&record.app_name, &record.namespace);
+        let Err(refused) = self.supervisor.hold_surviving_port(port, Some(&app)).await else {
+            return Ok(true);
+        };
+        let reason = format!("instance {id} cannot keep port {port}: {refused}; stopping it");
+        crate::diag!("bun: {reason}");
+        kill_runtime_instance(self.supervisor.grill(), id, self.stop_confirmation_timeout).await?;
+        self.retire_instance_artifacts_fully(id).await?;
+        self.record_event(
+            crate::bun::events::EventKind::Deploy,
+            crate::bun::events::EventSeverity::Warning,
+            Some(record.app_name.clone()),
+            Some(record.namespace.clone()),
+            reason,
+        )
+        .await;
+        Ok(false)
+    }
+
     pub async fn adopt_recorded_instances(&mut self) -> Result<usize, BunError> {
         let Some(dir) = self.records_dir.clone() else {
             return Ok(0);
@@ -700,6 +738,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 continue;
             }
 
+            // The surviving instance still holds its port.
+            if let Some(port) = record.host_port
+                && !self.hold_adopted_port(&runtime_id, &record, port).await?
+            {
+                continue;
+            }
+
             if let Err(error) = self.restore_live_egress(&runtime_id, &record).await {
                 // Adoption has proved this is our surviving runtime. Do not
                 // publish it as Running without confirmed policy ownership.
@@ -716,11 +761,6 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             // process left on this instance before publishing it (#699).
             self.release_leftover_faults(&runtime_id, &record.oci_spec)
                 .await;
-
-            // The surviving instance still holds its port.
-            if let Some(port) = record.host_port {
-                self.supervisor.port_allocator.reserve(port).await?;
-            }
 
             // Rebuild the health check from the recorded app spec.
             let health_config = record

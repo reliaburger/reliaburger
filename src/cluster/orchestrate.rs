@@ -2920,6 +2920,7 @@ pub fn spawn_placement_reconciler(
         state_dir,
         RECONCILE_IO_TIMEOUT,
         retire_timeout(RECONCILE_IO_TIMEOUT, stop_confirmation_timeout),
+        super::deploy_backoff::DeployBackoff::default(),
     )
 }
 
@@ -2939,6 +2940,10 @@ fn spawn_placement_reconciler_with_io_timeout(
     state_dir: Option<std::path::PathBuf>,
     io_timeout: Duration,
     retire_timeout: Duration,
+    // A deploy that fails (an image whose process exits at once, say)
+    // waits before the same specification is tried again, instead of
+    // being redeployed on every poll.
+    mut backoff: super::deploy_backoff::DeployBackoff,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let client = cluster_http.client().clone();
@@ -2968,10 +2973,6 @@ fn spawn_placement_reconciler_with_io_timeout(
         };
         let mut checkpoint_verified = false;
         let mut receipt_cursor = 0usize;
-        // A deploy that fails (an image whose process exits at once, say)
-        // waits before the same specification is tried again, instead of
-        // being redeployed on every poll.
-        let mut backoff = super::deploy_backoff::DeployBackoff::default();
         // Placements already reported as waiting for their allocation, so
         // the wait is logged once rather than every poll.
         let mut awaiting: HashSet<(String, String)> = HashSet::new();
@@ -3190,25 +3191,43 @@ fn spawn_placement_reconciler_with_io_timeout(
                         }
                     }
                 };
-                if let Err(DeployWaitError::RolloutAborted {
-                    rolled_back,
-                    reason,
-                }) = &outcome
-                {
-                    // Every instance runs the version it ran before, so this
-                    // node is converged on that again, and reports it.
-                    if *rolled_back
-                        && let Some(before @ AssignmentState::Applied { .. }) = &converged_before
-                    {
-                        let mut next = applied.clone();
-                        next.insert(key.clone(), before.clone());
-                        match persist_placements(checkpoint_path.as_deref(), &next).await {
-                            Ok(()) => applied = next,
-                            Err(error) => {
-                                crate::diag!("orchestrator: cannot record the rollback: {error}")
-                            }
+                let rolled_back = matches!(
+                    &outcome,
+                    Err(DeployWaitError::RolloutAborted {
+                        rolled_back: true,
+                        ..
+                    })
+                );
+                let aborted = matches!(&outcome, Err(DeployWaitError::RolloutAborted { .. }));
+                let outcome =
+                    rollout_of_a_new_version(outcome, converged_before.as_ref(), &version);
+                let kept_version =
+                    aborted && !matches!(&outcome, Err(DeployWaitError::RolloutAborted { .. }));
+                // A rollback leaves the instances this node had converged on,
+                // so it's converged on that again, and reports it. A refused
+                // roll of the converged version that halted runs that version
+                // too, but maybe not that share: a halt keeps the healthy
+                // replacements beside the old instances. Its entry names the
+                // version without a share, so the next assignment redeploys
+                // and retires any leftover, held or not (#2609).
+                let restored = match &converged_before {
+                    Some(before @ AssignmentState::Applied { .. }) if rolled_back => {
+                        Some(before.clone())
+                    }
+                    Some(before) if kept_version => version_without_share(before),
+                    _ => None,
+                };
+                if let Some(restored) = restored {
+                    let mut next = applied.clone();
+                    next.insert(key.clone(), restored);
+                    match persist_placements(checkpoint_path.as_deref(), &next).await {
+                        Ok(()) => applied = next,
+                        Err(error) => {
+                            crate::diag!("orchestrator: cannot record the rollback: {error}")
                         }
                     }
+                }
+                if let Err(DeployWaitError::RolloutAborted { reason, .. }) = &outcome {
                     let report = crate::cluster::rollout::RolloutFailureReport {
                         app_name: key.0.clone(),
                         namespace: key.1.clone(),
@@ -3268,15 +3287,67 @@ fn spawn_placement_reconciler_with_io_timeout(
 /// in flight or halted, a newer version) stays as it is until the rollout
 /// reaches this node.
 fn held_assignment_applies(state: Option<&AssignmentState>, held: &AppSpec) -> bool {
-    match state {
-        None => true,
-        Some(AssignmentState::Pending) => false,
-        Some(AssignmentState::Applied { fingerprint }) => {
-            serde_json::from_str::<AppSpec>(fingerprint).is_ok_and(|ran| {
-                crate::meat::deploy_types::rollout_fingerprint(&ran)
-                    == crate::meat::deploy_types::rollout_fingerprint(held)
-            })
+    state.is_none()
+        || converged_on_version(state, &crate::meat::deploy_types::rollout_fingerprint(held))
+}
+
+/// Whether `state` says this node finished deploying the version whose
+/// [`rollout_fingerprint`](crate::meat::deploy_types::rollout_fingerprint)
+/// is `version`, at whatever share.
+fn converged_on_version(state: Option<&AssignmentState>, version: &str) -> bool {
+    matches!(state, Some(AssignmentState::Applied { fingerprint })
+        if serde_json::from_str::<AppSpec>(fingerprint)
+            .is_ok_and(|ran| crate::meat::deploy_types::rollout_fingerprint(&ran) == version))
+}
+
+/// `state`'s version with its share set aside: the entry for a node that
+/// runs that version at a share the reconciler can't name, after a halt
+/// kept replacements beside the old instances (#2609).
+///
+/// An assignment always names its ordinals, so it never matches this entry
+/// and deploys again. `held_assignment_applies` and the convergence report
+/// read only the version, so a held assignment still deploys and the node
+/// still reports the version it runs.
+fn version_without_share(state: &AssignmentState) -> Option<AssignmentState> {
+    let AssignmentState::Applied { fingerprint } = state else {
+        return None;
+    };
+    let mut spec = serde_json::from_str::<AppSpec>(fingerprint).ok()?;
+    spec.ordinals = None;
+    Some(AssignmentState::Applied {
+        fingerprint: serde_json::to_string(&spec).ok()?,
+    })
+}
+
+/// A deploy's outcome with a roll of the version this node had already
+/// converged on (`converged_before`), aborted because the node had no room,
+/// turned back into that capacity refusal (#2609).
+///
+/// A share that grows, on a node whose replicas can't take it in place,
+/// redeploys the version they already run. If the node can't fit the roll,
+/// it keeps what it ran: the version didn't fail, and the leader mustn't
+/// mark the app `RolloutFailed` and say it rolled back. The refusal is the
+/// outcome: the leader moves the replica that didn't fit, and the app reads
+/// "unschedulable: placed N of M replicas" if no node has room.
+///
+/// Any other abort stays a rollout failure, even of the converged version.
+/// A version that starts crash-looping can't be taken in place either, and
+/// its roll's failed health check is real news: without the mark, the
+/// leader would keep handing the broken version to empty nodes.
+fn rollout_of_a_new_version(
+    outcome: Result<(), DeployWaitError>,
+    converged_before: Option<&AssignmentState>,
+    version: &str,
+) -> Result<(), DeployWaitError> {
+    match outcome {
+        Err(DeployWaitError::RolloutAborted {
+            cause: Some(cause), ..
+        }) if matches!(*cause, DeployWaitError::CapacityRefused { .. })
+            && converged_on_version(converged_before, version) =>
+        {
+            Err(*cause)
         }
+        other => other,
     }
 }
 
@@ -3620,8 +3691,13 @@ enum DeployWaitError {
     WatcherLost(String),
     /// A rollout over running instances failed and was cleaned up:
     /// `rolled_back` when every instance runs the previous version again.
+    /// `cause` is the error that stopped it, when the node sent one first.
     #[error("{reason}")]
-    RolloutAborted { rolled_back: bool, reason: String },
+    RolloutAborted {
+        rolled_back: bool,
+        reason: String,
+        cause: Option<Box<DeployWaitError>>,
+    },
 }
 
 /// The kind of capacity refusal a deploy stream's error status names, if
@@ -3663,18 +3739,20 @@ async fn deploy_outcome(
             } => {
                 // The abort says what happened to the instances; the first
                 // error says why. The leader's mark needs both (#1111).
-                let reason = match failure {
-                    Some(
-                        DeployWaitError::Failed(cause)
-                        | DeployWaitError::CapacityRefused { message: cause, .. },
-                    ) => {
-                        format!("{cause}; {reason}")
-                    }
-                    _ => reason,
+                let cause = failure.take().filter(|cause| {
+                    matches!(
+                        cause,
+                        DeployWaitError::Failed(_) | DeployWaitError::CapacityRefused { .. }
+                    )
+                });
+                let reason = match &cause {
+                    Some(cause) => format!("{cause}; {reason}"),
+                    None => reason,
                 };
                 failure = Some(DeployWaitError::RolloutAborted {
                     rolled_back,
                     reason,
+                    cause: cause.map(Box::new),
                 });
             }
             ApplyEvent::Error {
@@ -3770,6 +3848,22 @@ mod tests {
         commands: mpsc::Sender<AgentCommand>,
         retire_timeout: Duration,
     ) -> tokio::task::JoinHandle<()> {
+        reconciler_with_backoff(
+            address,
+            directory,
+            commands,
+            retire_timeout,
+            crate::cluster::deploy_backoff::DeployBackoff::default(),
+        )
+    }
+
+    fn reconciler_with_backoff(
+        address: std::net::SocketAddr,
+        directory: &std::path::Path,
+        commands: mpsc::Sender<AgentCommand>,
+        retire_timeout: Duration,
+        backoff: crate::cluster::deploy_backoff::DeployBackoff,
+    ) -> tokio::task::JoinHandle<()> {
         let (_, metrics_rx) = watch::channel(openraft::RaftMetrics::new_initial(1));
         let (_, directory_rx) = watch::channel(crate::mustard::directory::NodeDirectory {
             leader: Some(crate::mustard::message::LeaderHint {
@@ -3797,6 +3891,7 @@ mod tests {
             Some(directory.to_path_buf()),
             Duration::from_secs(2),
             retire_timeout,
+            backoff,
         )
     }
 
@@ -3939,6 +4034,8 @@ mod tests {
     struct ScriptedLeader {
         assignments: Arc<std::sync::Mutex<NodeAssignments>>,
         acknowledgements: Arc<std::sync::atomic::AtomicUsize>,
+        /// Every `/v1/rollouts/failed` report a node posted.
+        rollout_failures: Arc<std::sync::atomic::AtomicUsize>,
         address: std::net::SocketAddr,
         server: tokio::task::JoinHandle<()>,
     }
@@ -3949,7 +4046,16 @@ mod tests {
             let acknowledgements = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let served = assignments.clone();
             let counted = acknowledgements.clone();
+            let rollout_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reported = rollout_failures.clone();
             let router = axum::Router::new()
+                .route(
+                    "/v1/rollouts/failed",
+                    axum::routing::post(move || {
+                        reported.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        async { axum::http::StatusCode::NO_CONTENT }
+                    }),
+                )
                 .route(
                     "/v1/placements/worker",
                     axum::routing::get(move || {
@@ -3970,6 +4076,7 @@ mod tests {
             Self {
                 assignments,
                 acknowledgements,
+                rollout_failures,
                 address,
                 server,
             }
@@ -4021,6 +4128,343 @@ mod tests {
     }
 
     const SLOW_APP: &str = "[app.slow]\nimage = \"app:v1\"\ncommand = [\"sleep\", \"60\"]";
+
+    const SCALED_WEB: &str = "[app.web]\nimage = \"app:v1\"\ncommand = [\"sleep\", \"60\"]";
+
+    /// How the node's roll of the grown share ends after its refusal, as
+    /// `abort_rollout` reports it.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum RefusedRoll {
+        /// The first replacement was refused and the old instances are all
+        /// there is: rolled back, or a halt that started nothing.
+        NothingStarted { rolled_back: bool },
+        /// One replacement came up healthy before the next was refused, and
+        /// the halt (`auto_rollback = false`) keeps it beside the old one.
+        OneHealthyKept,
+    }
+
+    impl RefusedRoll {
+        fn events(self) -> Vec<ApplyEvent> {
+            let mut events = Vec::new();
+            if self == Self::OneHealthyKept {
+                events.push(ApplyEvent::Progress {
+                    message: "default__web-g1-0 healthy ✓".into(),
+                });
+            }
+            events.push(ApplyEvent::Error {
+                status: Some(crate::bun::CAPACITY_YIELDING_STATUS),
+                message: "node capacity cannot admit cpu=1000m mem=16Mi; \
+                          available cpu=500m mem=1314Mi"
+                    .into(),
+            });
+            let (rolled_back, reason) = match self {
+                Self::NothingStarted { rolled_back: true } => {
+                    (true, "rolled back — old instances preserved")
+                }
+                Self::NothingStarted { rolled_back: false } => (
+                    false,
+                    "deploy halted: 0 healthy new instance(s) left running; \
+                     0 old instance(s) already retired",
+                ),
+                Self::OneHealthyKept => (
+                    false,
+                    "deploy halted: 1 healthy new instance(s) left running; \
+                     0 old instance(s) already retired",
+                ),
+            };
+            events.push(ApplyEvent::RolloutAborted {
+                app: "web".into(),
+                rolled_back,
+                reason: reason.into(),
+            });
+            events.push(ApplyEvent::Error {
+                status: None,
+                message: reason.into(),
+            });
+            events
+        }
+    }
+
+    /// What the reconciler saw of a scale-up its node refused for room.
+    struct RefusedScaleUp {
+        /// The checkpoint's entry for `web` once the first deploy settled.
+        settled: Option<AssignmentState>,
+        /// Whether the same deploy was tried again within the capacity
+        /// retry, well before the ordinary backoff would allow.
+        retried_at_capacity_pace: bool,
+        /// Whether, once the leader gave the share back to ordinal 0 alone,
+        /// the node deployed it.
+        redeployed_the_old_share: bool,
+        rollout_failures: usize,
+    }
+
+    /// `web`'s share of ordinal 0 alone, the share this node converged on.
+    fn converged_web_share() -> (AppSpec, AssignmentState) {
+        let mut share = spec_from_toml(SCALED_WEB);
+        share.replicas = Replicas::Fixed(1);
+        share.ordinals = Some(vec![0]);
+        let converged = AssignmentState::Applied {
+            fingerprint: serde_json::to_string(&share).unwrap(),
+        };
+        (share, converged)
+    }
+
+    /// #2609: `web` ran ordinal 0 here, converged. The leader grows the
+    /// share to ordinals 0 and 1 of the same version, the node can't take
+    /// it in place, and its roll is refused for room (job work is making
+    /// some, so the capacity retry is five seconds). Then the leader gives
+    /// the share back to ordinal 0 alone.
+    async fn refused_scale_up(held: bool, roll: RefusedRoll) -> RefusedScaleUp {
+        let spec = spec_from_toml(SCALED_WEB);
+        let assignment = |ordinals: Vec<u32>| NodeAssignments {
+            apps: vec![NodeAssignment {
+                held,
+                name: "web".into(),
+                namespace: "default".into(),
+                ordinals,
+                spec: spec.clone(),
+            }],
+            ..Default::default()
+        };
+        let leader = ScriptedLeader::serve(assignment(vec![0, 1])).await;
+        let (_, converged) = converged_web_share();
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
+        let key = ("web".to_string(), "default".to_string());
+        crate::cluster::applied::save(
+            &checkpoint,
+            &[(key.clone(), converged.clone())].into_iter().collect(),
+        )
+        .unwrap();
+        let (commands, mut received) = mpsc::channel(8);
+        // An ordinary failure would wait a minute; a capacity refusal by a
+        // node making room retries after `CAPACITY_RETRY`.
+        let reconciler = reconciler_with_backoff(
+            leader.address,
+            root.path(),
+            commands,
+            Duration::from_secs(2),
+            crate::cluster::deploy_backoff::DeployBackoff::new(
+                Duration::from_secs(60),
+                Duration::from_secs(600),
+            ),
+        );
+        let running = crate::bun::agent::InstanceStatus {
+            id: "default__web-0".into(),
+            app_name: "web".into(),
+            namespace: "default".into(),
+            state: "running".into(),
+            restart_count: 0,
+            host_port: None,
+            exit_code: None,
+            pid: Some(42),
+            runtime_unknown: false,
+            status_age_ms: None,
+            age_seconds: None,
+            image: None,
+            data_on_node: false,
+            sidecars: Vec::new(),
+            reason: None,
+        };
+        // The ordinals of every deploy the node was asked for.
+        let deploys = Arc::new(std::sync::Mutex::new(Vec::<Vec<u32>>::new()));
+        let recorded = deploys.clone();
+        let agent = tokio::spawn(async move {
+            while let Some(command) = received.recv().await {
+                let command = match command {
+                    AgentCommand::Status { response } => {
+                        let _ = response.send(vec![running.clone()]);
+                        continue;
+                    }
+                    AgentCommand::AdoptedPlacementMatches { response, .. } => {
+                        let _ = response.send(false);
+                        continue;
+                    }
+                    other => other,
+                };
+                let Some(AgentCommand::Deploy { config, events }) = answer_housekeeping(command)
+                else {
+                    continue;
+                };
+                let ordinals = config
+                    .app
+                    .values()
+                    .next()
+                    .and_then(|spec| spec.ordinals.clone())
+                    .unwrap_or_default();
+                recorded.lock().unwrap().push(ordinals);
+                for event in roll.events() {
+                    let _ = events.send(event).await;
+                }
+            }
+        });
+        let deployed = |count: usize| {
+            let deploys = deploys.clone();
+            async move {
+                while deploys.lock().unwrap().len() < count {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        tokio::time::timeout(RECONCILE_INTERVAL * 3, deployed(1))
+            .await
+            .expect("the scale-up never deployed");
+        // The deploy settles once its stream closes.
+        let settled = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let entry = crate::cluster::applied::load(&checkpoint)
+                    .unwrap()
+                    .get(&key)
+                    .cloned();
+                if !matches!(entry, Some(AssignmentState::Pending)) {
+                    return entry;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or(Some(AssignmentState::Pending));
+        let retried_at_capacity_pace = tokio::time::timeout(
+            crate::cluster::deploy_backoff::CAPACITY_RETRY + RECONCILE_INTERVAL * 3,
+            deployed(2),
+        )
+        .await
+        .is_ok();
+        // Let the retry settle, then give the share back.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        leader.assign(assignment(vec![0]));
+        let redeployed_the_old_share = tokio::time::timeout(RECONCILE_INTERVAL * 3, async {
+            while !deploys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ordinals| ordinals == &[0])
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok();
+        reconciler.abort();
+        let _ = reconciler.await;
+        agent.abort();
+        leader.server.abort();
+        RefusedScaleUp {
+            settled,
+            retried_at_capacity_pace,
+            redeployed_the_old_share,
+            rollout_failures: leader
+                .rollout_failures
+                .load(std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+
+    /// The version `web` runs, as the checkpoint entry `state` records it.
+    fn recorded_version(state: Option<&AssignmentState>) -> Option<String> {
+        let Some(AssignmentState::Applied { fingerprint }) = state else {
+            return None;
+        };
+        let spec = serde_json::from_str::<AppSpec>(fingerprint).ok()?;
+        Some(crate::meat::deploy_types::rollout_fingerprint(&spec))
+    }
+
+    /// Assert what the reconciler did with a refused scale-up of the
+    /// converged version: no rollout failure posted, the node converged on
+    /// that version again, and the retry at the capacity pace. Returns what
+    /// it saw.
+    async fn assert_refused_scale_up_is_retried_not_reported(
+        held: bool,
+        roll: RefusedRoll,
+    ) -> RefusedScaleUp {
+        let (share, _) = converged_web_share();
+        let seen = refused_scale_up(held, roll).await;
+        assert_eq!(seen.rollout_failures, 0, "reported a rollout failure");
+        assert_eq!(
+            recorded_version(seen.settled.as_ref()),
+            Some(crate::meat::deploy_types::rollout_fingerprint(&share)),
+            "not converged on the version again: {:?}",
+            seen.settled
+        );
+        assert!(
+            seen.retried_at_capacity_pace,
+            "not retried at the capacity pace"
+        );
+        seen
+    }
+
+    /// #2609 review: the reconciler itself, not just the helper. A refused
+    /// scale-up of the converged version that rolled back posts no rollout
+    /// failure, leaves the node converged on its old share and retries at
+    /// the capacity pace. Given the old share back, it has nothing to do.
+    #[tokio::test]
+    async fn a_refused_scale_up_that_rolled_back_is_retried_not_reported() {
+        let seen = assert_refused_scale_up_is_retried_not_reported(
+            false,
+            RefusedRoll::NothingStarted { rolled_back: true },
+        )
+        .await;
+        assert_eq!(seen.settled, Some(converged_web_share().1));
+        assert!(!seen.redeployed_the_old_share, "redeployed what it ran");
+    }
+
+    /// #2609 review: a halted abort (`auto_rollback = false`, or a restore
+    /// that failed) of the converged version is no rollout failure either.
+    /// It used to stay pending, and the retry of a pending entry reported
+    /// the failure the first attempt didn't. The reconciler can't tell from
+    /// a halt what the node kept, so the entry names the version without a
+    /// share: no assignment matches it, and the old share redeploys.
+    #[tokio::test]
+    async fn a_refused_scale_up_that_halted_is_retried_not_reported() {
+        let seen = assert_refused_scale_up_is_retried_not_reported(
+            false,
+            RefusedRoll::NothingStarted { rolled_back: false },
+        )
+        .await;
+        assert!(
+            seen.redeployed_the_old_share,
+            "the old share never redeployed"
+        );
+    }
+
+    /// #2609 re-review: a halt can keep a healthy replacement beside the
+    /// old instance. Recording the old share as converged meant the leader
+    /// giving that share back matched the record, and the leftover replica
+    /// was never retired. The node must deploy the old share again.
+    #[tokio::test]
+    async fn a_halt_that_kept_a_replacement_redeploys_the_old_share() {
+        let seen =
+            assert_refused_scale_up_is_retried_not_reported(false, RefusedRoll::OneHealthyKept)
+                .await;
+        assert_ne!(seen.settled, Some(converged_web_share().1));
+        assert!(
+            seen.redeployed_the_old_share,
+            "the leftover replacement would never retire"
+        );
+    }
+
+    /// #2609 review: a held assignment retries only from a converged entry,
+    /// so a pending one would never be tried again.
+    #[tokio::test]
+    async fn a_held_refused_scale_up_that_rolled_back_is_retried_not_reported() {
+        assert_refused_scale_up_is_retried_not_reported(
+            true,
+            RefusedRoll::NothingStarted { rolled_back: true },
+        )
+        .await;
+    }
+
+    /// #2609 review: as above, for held assignments whose abort halted,
+    /// with or without a replacement kept.
+    #[tokio::test]
+    async fn a_held_refused_scale_up_that_halted_is_retried_not_reported() {
+        for roll in [
+            RefusedRoll::NothingStarted { rolled_back: false },
+            RefusedRoll::OneHealthyKept,
+        ] {
+            let seen = assert_refused_scale_up_is_retried_not_reported(true, roll).await;
+            assert!(seen.redeployed_the_old_share, "{roll:?}");
+        }
+    }
 
     /// V02 (#251 follow-up): a placement that had left this node waited for
     /// every deploy of the same cycle, each allowed five minutes, before it
@@ -5634,7 +6078,7 @@ image = "busybox:latest"
         drop(tx);
         assert!(matches!(
             deploy_outcome(rx, Duration::from_secs(5)).await,
-            Err(DeployWaitError::RolloutAborted { rolled_back: true, ref reason })
+            Err(DeployWaitError::RolloutAborted { rolled_back: true, ref reason, .. })
                 if reason.ends_with("rolled back — old instances preserved")
         ));
     }
@@ -5695,6 +6139,134 @@ image = "busybox:latest"
             Err(DeployWaitError::RolloutAborted { ref reason, .. })
                 if reason == "rolled back — old instances preserved"
         ));
+    }
+
+    /// The events a node sends when a roll of `web` can't reserve room for
+    /// its first replacement: the capacity refusal, then the abort.
+    async fn capacity_refused_roll() -> Result<(), DeployWaitError> {
+        let (tx, rx) = mpsc::channel(4);
+        for event in [
+            ApplyEvent::Error {
+                status: Some(crate::bun::CAPACITY_FULL_STATUS),
+                message: "node capacity cannot admit cpu=1000m mem=16Mi; \
+                          available cpu=500m mem=1314Mi"
+                    .into(),
+            },
+            ApplyEvent::RolloutAborted {
+                app: "web".into(),
+                rolled_back: true,
+                reason: "rolled back — old instances preserved".into(),
+            },
+            ApplyEvent::Error {
+                status: None,
+                message: "rolled back — old instances preserved".into(),
+            },
+        ] {
+            tx.send(event).await.unwrap();
+        }
+        drop(tx);
+        deploy_outcome(rx, Duration::from_secs(5)).await
+    }
+
+    fn web_spec(image: &str, replicas: u32) -> AppSpec {
+        toml::from_str(&format!("image = \"{image}\"\nreplicas = {replicas}\n")).unwrap()
+    }
+
+    fn applied_at(spec: &AppSpec) -> AssignmentState {
+        AssignmentState::Applied {
+            fingerprint: serde_json::to_string(spec).unwrap(),
+        }
+    }
+
+    /// #2609: a scale-up whose share this node couldn't fit redeployed the
+    /// version it already ran. Its abort isn't a failed rollout: nothing
+    /// new was rolled out, so nothing rolled back. The outcome is the
+    /// node's capacity refusal, which moves the replica elsewhere, and the
+    /// leader isn't told the spec failed (it used to read "RolloutFailed …
+    /// rolled back — old instances preserved" while 9 of 12 ran).
+    #[tokio::test]
+    async fn an_aborted_redeploy_of_the_version_the_node_ran_is_its_capacity_refusal() {
+        let before = applied_at(&web_spec("nginx:1", 3));
+        let version = crate::meat::deploy_types::rollout_fingerprint(&web_spec("nginx:1", 4));
+
+        let outcome =
+            rollout_of_a_new_version(capacity_refused_roll().await, Some(&before), &version);
+
+        let Err(DeployWaitError::CapacityRefused { kind, message }) = outcome else {
+            panic!("the capacity refusal must be the outcome: {outcome:?}");
+        };
+        assert_eq!(
+            kind,
+            crate::bun::execution_budget::CapacityRefusalKind::Full
+        );
+        assert_eq!(
+            message,
+            "node capacity cannot admit cpu=1000m mem=16Mi; available cpu=500m mem=1314Mi"
+        );
+    }
+
+    /// The events of a roll of `web` whose replacement failed for a reason
+    /// other than room (`first`, when the node sent one), then the abort.
+    async fn roll_aborted_after(first: Option<&str>) -> Result<(), DeployWaitError> {
+        let (tx, rx) = mpsc::channel(4);
+        if let Some(message) = first {
+            tx.send(ApplyEvent::Error {
+                status: None,
+                message: message.into(),
+            })
+            .await
+            .unwrap();
+        }
+        tx.send(ApplyEvent::RolloutAborted {
+            app: "web".into(),
+            rolled_back: true,
+            reason: "rolled back — old instances preserved".into(),
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        deploy_outcome(rx, Duration::from_secs(5)).await
+    }
+
+    /// #2609 review: only a capacity refusal makes a roll of the converged
+    /// version no rollout. A converged version that starts crash-looping
+    /// can't be taken in place either, and its roll's failed health check
+    /// is a real rollout failure: swallowing it would let the leader keep
+    /// handing the broken version to empty nodes. An abort with no cause
+    /// says nothing about room, so it stays a failure too.
+    #[tokio::test]
+    async fn an_aborted_redeploy_of_the_converged_version_for_another_cause_is_still_reported() {
+        let before = applied_at(&web_spec("nginx:1", 3));
+        let version = crate::meat::deploy_types::rollout_fingerprint(&web_spec("nginx:1", 4));
+        for first in [Some("default__web-g2-0 failed its health check"), None] {
+            let outcome =
+                rollout_of_a_new_version(roll_aborted_after(first).await, Some(&before), &version);
+            assert!(
+                matches!(&outcome, Err(DeployWaitError::RolloutAborted { reason, .. })
+                    if reason.ends_with("rolled back — old instances preserved")),
+                "{first:?}: {outcome:?}"
+            );
+        }
+    }
+
+    /// #2609: a new version's abort is still a failed rollout, with the
+    /// reason the leader marks it by.
+    #[tokio::test]
+    async fn an_aborted_rollout_of_a_new_version_stays_a_rollout_failure() {
+        let version = crate::meat::deploy_types::rollout_fingerprint(&web_spec("nginx:2", 3));
+        for before in [
+            Some(applied_at(&web_spec("nginx:1", 3))),
+            Some(AssignmentState::Pending),
+            None,
+        ] {
+            let outcome =
+                rollout_of_a_new_version(capacity_refused_roll().await, before.as_ref(), &version);
+            assert!(
+                matches!(&outcome, Err(DeployWaitError::RolloutAborted { reason, .. })
+                    if reason.ends_with("rolled back — old instances preserved")),
+                "{before:?}: {outcome:?}"
+            );
+        }
     }
 
     /// The reconciler waits long enough for a large share to roll and, if

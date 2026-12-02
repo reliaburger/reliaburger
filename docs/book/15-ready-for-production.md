@@ -775,6 +775,23 @@ lowest free memory in any of the 117 was 0.7 GiB, and the kernel killed nothing 
 tests' own memory-limited cgroups. No 26.04 snapshot has fired yet, because no passing run
 reached minute 36. So the job is required again.
 
+The crate kept growing, and "no swap at all" stopped being enough. On 1 December the 26.04
+job failed three times in one day, each time within five minutes of starting: the kernel killed the
+one rustc building the lib tests at 15.2 GB resident, on a 15.7 GB runner with `/` on the
+snapshot. Runners with swap built the same commits and paged 0.8 to 2.6 GB out at that peak.
+We measured that rustc in a Lima VM with CI's toolchain and flags. It peaked at 15.6 GB with
+four jobs, and the obvious knobs barely moved it: two jobs gave 14.8 GB, one job 14.1 GB at
+80 seconds more, no debug info at all 14.9 GB, and 64 or 1,024 codegen units 14.9 and 15.4
+GB. Most of that memory is the compiler's picture of the whole crate, built before code
+generation starts, so cutting the code into more or fewer pieces doesn't shrink it. The host
+needed swap that never touches the snapshot. That's zram: a block device in memory that
+compresses whatever is written to it, so a page swapped out costs a fraction of its size and
+no disk write at all. Some 24.04 runners on the snapshot already came with 3 GiB of it, and
+used it. Now `give-swap` sets up zram wherever `/` is on device-mapper, installing the kernel
+module if the image leaves it out, at a higher priority than any swap file. In the VM, cut
+down with reserved huge pages to 14.7 GB, the build was killed at 14.3 GB without it, just
+as in CI, and passed with it in 4 minutes 39 seconds, with 1.7 GB in zram at the peak.
+
 Coverage finds unvisited code. It does not tell us whether an assertion is useful, whether a
 webhook test accidentally exercised startup, or whether a five-second performance limit is
 portable. The audit found all three in a suite with lots of coverage. Read the uncovered
@@ -9872,6 +9889,38 @@ One file is deliberately left alone. An upgrade candidate's handle must
 be closed before the candidate runs, because Linux won't exec a file
 that's open for writing, so a close that happens "later, somewhere else"
 would turn into `ETXTBSY`. It carries a `BLOCKING-OK` tag saying so.
+
+"Later, somewhere else" bit the snapshot spool too, more quietly
+(#2600). A drop through the wrapper is detached: `spawn_blocking` queues
+the drop and the caller carries on without its `JoinHandle`. So
+`export_snapshot` could return while its spool file still existed, and
+on a loaded host the test that checks the spool is empty afterwards
+found one file left. The test was right to ask. The sweep exports one
+snapshot after another, and each export sizes its spool quota from the
+filesystem's free space, which a previous archive of gigabytes still
+held. So the wrapper gained `drop_and_wait`, an `async fn` that takes
+`self` by value, sends the value to the blocking pool and awaits that
+task:
+
+```rust
+pub async fn drop_and_wait(self) {
+    let mut this = ManuallyDrop::new(self);
+    // SAFETY: `this` is never dropped, so this is the only take.
+    let value = unsafe { ManuallyDrop::take(&mut this.value) };
+    // ... no runtime: drop in place and return
+    let _ = tokio::task::spawn_blocking(move || drop(value)).await;
+}
+```
+
+Taking the value out needs the same trick as `drop`, plus one more
+step. A method that takes `self` would run `Drop` on it when it returns,
+and that `Drop` would take the value a second time. Wrapping `self` in
+its own `ManuallyDrop` switches that drop off. `export_snapshot` now
+runs the upload, manifest and receipt in `publish_spooled`, which
+borrows the spool, and whatever that returns, it awaits
+`spooled.drop_and_wait()` before returning. The only path left to the
+detached drop is a cancelled export, whose future is dropped mid-await,
+and the next sweep's `clear_spool` covers that.
 
 The rule learnt two things. It now flags opening a `tokio::fs::File` in
 async code, awaited or not, since the await only covers the open. And it

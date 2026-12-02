@@ -175,6 +175,7 @@ pub fn remove_record(records_dir: &Path, instance_id: &str) -> std::io::Result<(
 
 /// Load all ownership records, refusing unreadable or malformed state.
 /// A missing directory represents a fresh node; other failures never imply absence.
+/// Records come back in instance-id order.
 pub fn load_records(records_dir: &Path) -> std::io::Result<Vec<InstanceRecord>> {
     let contextual = |path: &Path, error: std::io::Error| {
         std::io::Error::new(
@@ -244,6 +245,8 @@ pub fn load_records(records_dir: &Path) -> std::io::Result<Vec<InstanceRecord>> 
         }
         records.push(record);
     }
+    // The directory's order is the filesystem's; adoption's isn't (#2601).
+    records.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
     Ok(records)
 }
 
@@ -471,6 +474,33 @@ mod tests {
 
         let loaded = load_records(dir.path()).unwrap();
         assert_eq!(loaded, vec![original]);
+    }
+
+    /// Records load in instance-id order, not the directory's, so what
+    /// adoption does when two survivors clash (which one keeps a host app's
+    /// port, say) is the same on every start and every filesystem.
+    #[test]
+    fn records_load_in_instance_id_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = [
+            "default__web-0",
+            "default__api-0",
+            "default__zeta-1",
+            "a__x-0",
+        ];
+        for id in ids {
+            let mut record = record(4242, 1000);
+            record.instance_id = id.to_string();
+            write_record(dir.path(), &record).unwrap();
+        }
+        let loaded: Vec<_> = load_records(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|record| record.instance_id)
+            .collect();
+        let mut sorted: Vec<_> = ids.iter().map(|id| id.to_string()).collect();
+        sorted.sort();
+        assert_eq!(loaded, sorted);
     }
 
     /// #2336: a sidecar record carries its crash-loop state, and the format

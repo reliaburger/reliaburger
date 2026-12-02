@@ -3,7 +3,7 @@
 /// Allocates ports from a configurable range using random selection.
 /// Thread-safe via `tokio::sync::Mutex` so it can be shared across
 /// async tasks without blocking the runtime.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rand::RngExt;
@@ -18,13 +18,36 @@ use tokio::sync::Mutex;
 pub struct PortAllocator {
     range_start: u16,
     range_end: u16,
-    allocated: Arc<Mutex<HashSet<u16>>>,
+    allocated: Arc<Mutex<Holds>>,
     /// Skip ports a host process already listens on. Always on outside
     /// test fixtures.
     probe_host: bool,
     /// Ports the node itself serves on, never handed out even before
     /// they're listening.
     excluded: Arc<HashSet<u16>>,
+}
+
+/// The ports in use on this node, and who holds them.
+#[derive(Debug, Default)]
+struct Holds {
+    /// Allocated or reserved for one instance alone.
+    exclusive: HashSet<u16>,
+    /// Ports host apps listen on, each with the app listening there and
+    /// how many of its instances on this node claim it (#2601).
+    shared: HashMap<u16, SharedPort>,
+}
+
+/// A port one host app's instances share.
+#[derive(Debug)]
+struct SharedPort {
+    owner: crate::meat::AppId,
+    claims: usize,
+}
+
+impl Holds {
+    fn contains(&self, port: u16) -> bool {
+        self.exclusive.contains(&port) || self.shared.contains_key(&port)
+    }
 }
 
 /// Errors from port allocation operations.
@@ -38,6 +61,18 @@ pub enum PortError {
 
     #[error("port {port} is already reserved")]
     AlreadyReserved { port: u16 },
+
+    #[error("port {port} is already published for a container on this node")]
+    ContainerPort { port: u16 },
+
+    #[error("host app {owner} already listens on port {port} on this node")]
+    HostAppPort {
+        port: u16,
+        owner: crate::meat::AppId,
+    },
+
+    #[error("port {port} is one Bun serves on itself (API, ingress, DNS, registry or cluster)")]
+    NodePort { port: u16 },
 }
 
 impl PortAllocator {
@@ -46,7 +81,7 @@ impl PortAllocator {
         Self {
             range_start,
             range_end,
-            allocated: Arc::new(Mutex::new(HashSet::new())),
+            allocated: Arc::new(Mutex::new(Holds::default())),
             probe_host: true,
             excluded: Arc::new(HashSet::new()),
         }
@@ -89,9 +124,17 @@ impl PortAllocator {
         // counting those against the cap made `allocate` report the pool
         // exhausted while in-range ports were still free.
         let range = self.range_start..self.range_end;
+        // `exclusive` and `shared` never hold the same port.
         let in_range = allocated
-            .union(&self.excluded)
-            .filter(|p| range.contains(p))
+            .exclusive
+            .iter()
+            .chain(allocated.shared.keys())
+            .chain(
+                self.excluded
+                    .iter()
+                    .filter(|port| !allocated.contains(**port)),
+            )
+            .filter(|port| range.contains(port))
             .count();
         if in_range >= self.total_ports() {
             return Err(PortError::Exhausted {
@@ -106,11 +149,11 @@ impl PortAllocator {
         let first = rng.random_range(0..self.total_ports());
         for offset in 0..self.total_ports() {
             let port = self.range_start + ((first + offset) % self.total_ports()) as u16;
-            if !allocated.contains(&port)
+            if !allocated.contains(port)
                 && !self.excluded.contains(&port)
                 && (!self.probe_host || host_port_is_free(port))
             {
-                allocated.insert(port);
+                allocated.exclusive.insert(port);
                 return Ok(port);
             }
         }
@@ -126,33 +169,77 @@ impl PortAllocator {
     /// allocations. Reserving an already-reserved port is an error.
     pub async fn reserve(&self, port: u16) -> Result<(), PortError> {
         let mut allocated = self.allocated.lock().await;
-        if allocated.insert(port) {
-            Ok(())
-        } else {
-            Err(PortError::AlreadyReserved { port })
+        if allocated.contains(port) {
+            return Err(PortError::AlreadyReserved { port });
+        }
+        allocated.exclusive.insert(port);
+        Ok(())
+    }
+
+    /// Claim the port host app `owner` listens on (#2601). Its instances
+    /// may all claim it, and it stays out of [`allocate`](Self::allocate)'s
+    /// hands until each has released it. Refused when Bun serves on the
+    /// port itself, when a container's port is published there (its DNAT
+    /// would shadow the host app), or when another host app listens there
+    /// (the two would answer each other's traffic and health checks).
+    pub async fn share(&self, port: u16, owner: &crate::meat::AppId) -> Result<(), PortError> {
+        if self.excluded.contains(&port) {
+            return Err(PortError::NodePort { port });
+        }
+        let mut allocated = self.allocated.lock().await;
+        if allocated.exclusive.contains(&port) {
+            return Err(PortError::ContainerPort { port });
+        }
+        match allocated.shared.get_mut(&port) {
+            Some(shared) if shared.owner != *owner => Err(PortError::HostAppPort {
+                port,
+                owner: shared.owner.clone(),
+            }),
+            Some(shared) => {
+                shared.claims += 1;
+                Ok(())
+            }
+            None => {
+                allocated.shared.insert(
+                    port,
+                    SharedPort {
+                        owner: owner.clone(),
+                        claims: 1,
+                    },
+                );
+                Ok(())
+            }
         }
     }
 
-    /// Release a previously allocated port back to the pool.
+    /// Release a previously allocated, reserved or shared port. A shared
+    /// port goes back to the pool once its last claim is released.
     pub async fn release(&self, port: u16) -> Result<(), PortError> {
         let mut allocated = self.allocated.lock().await;
-        if allocated.remove(&port) {
+        if let Some(shared) = allocated.shared.get_mut(&port) {
+            shared.claims -= 1;
+            if shared.claims == 0 {
+                allocated.shared.remove(&port);
+            }
+            return Ok(());
+        }
+        if allocated.exclusive.remove(&port) {
             Ok(())
         } else {
             Err(PortError::NotAllocated { port })
         }
     }
 
-    /// Check if a port is currently allocated.
+    /// Check if a port is currently allocated, reserved or shared.
     pub async fn is_allocated(&self, port: u16) -> bool {
         let allocated = self.allocated.lock().await;
-        allocated.contains(&port)
+        allocated.contains(port)
     }
 
-    /// Number of currently allocated ports.
+    /// Number of ports currently held, a shared one counted once.
     pub async fn allocated_count(&self) -> usize {
         let allocated = self.allocated.lock().await;
-        allocated.len()
+        allocated.exclusive.len() + allocated.shared.len()
     }
 
     /// Total number of ports in the range. `0` for an empty/inverted range
@@ -306,6 +393,78 @@ mod tests {
 
         alloc.release(p1).await.unwrap();
         assert_eq!(alloc.allocated_count().await, 1);
+    }
+
+    fn app(name: &str) -> crate::meat::AppId {
+        crate::meat::AppId::new(name, "default")
+    }
+
+    /// #2601: a host app's instances share the port it listens on. It stays
+    /// out of the allocator's hands until the last claim is released.
+    #[tokio::test]
+    async fn a_shared_port_is_held_until_its_last_claim_is_released() {
+        let alloc = PortAllocator::new(10000, 10001).without_host_probe();
+        alloc.share(10000, &app("web")).await.unwrap();
+        alloc.share(10000, &app("web")).await.unwrap();
+        assert_eq!(alloc.allocated_count().await, 1);
+        assert!(alloc.allocate().await.is_err(), "the only port is shared");
+
+        alloc.release(10000).await.unwrap();
+        assert!(alloc.is_allocated(10000).await);
+        alloc.release(10000).await.unwrap();
+        assert!(!alloc.is_allocated(10000).await);
+        assert_eq!(alloc.allocate().await.unwrap(), 10000);
+    }
+
+    /// Two different host apps on one port would answer each other's
+    /// traffic and health checks, so the second is refused, by name.
+    #[tokio::test]
+    async fn a_port_another_host_app_listens_on_is_refused() {
+        let alloc = PortAllocator::new(10000, 10010).without_host_probe();
+        alloc.share(8080, &app("web")).await.unwrap();
+        let refused = alloc.share(8080, &app("api")).await.unwrap_err();
+        assert!(
+            matches!(&refused, PortError::HostAppPort { port: 8080, owner } if *owner == app("web")),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("default/web"), "{refused}");
+        // The refusal took no claim: one release frees the port.
+        alloc.release(8080).await.unwrap();
+        assert!(!alloc.is_allocated(8080).await);
+    }
+
+    /// Bun's own listeners (API, ingress, DNS, registry, cluster) are never
+    /// a host app's: its service would take over their destinations.
+    #[tokio::test]
+    async fn a_port_bun_serves_on_is_never_shared() {
+        let alloc = PortAllocator::new(10000, 10010)
+            .without_host_probe()
+            .excluding([80, 9117]);
+        let refused = alloc.share(80, &app("web")).await.unwrap_err();
+        assert!(
+            matches!(refused, PortError::NodePort { port: 80 }),
+            "{refused:?}"
+        );
+        assert!(!alloc.is_allocated(80).await);
+    }
+
+    /// A port published for a container can't be shared, nor a shared one
+    /// reserved: the container's DNAT would shadow the host app.
+    #[tokio::test]
+    async fn container_and_host_app_ports_exclude_each_other() {
+        let alloc = PortAllocator::new(10000, 10010).without_host_probe();
+        let port = alloc.allocate().await.unwrap();
+        let refused = alloc.share(port, &app("web")).await.unwrap_err();
+        assert!(
+            matches!(refused, PortError::ContainerPort { .. }),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("container"), "{refused}");
+        alloc.share(20000, &app("web")).await.unwrap();
+        assert!(matches!(
+            alloc.reserve(20000).await,
+            Err(PortError::AlreadyReserved { port: 20000 })
+        ));
     }
 
     #[tokio::test]

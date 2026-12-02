@@ -40,9 +40,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return Ok(true);
         }
         if let Some(port) = launch.spec.port_mapping {
-            self.supervisor
-                .port_allocator
-                .reserve(port.host_port)
+            self.hold_retiring_port(port.host_port, &launch.spec)
                 .await?;
         }
         self.startup_retirements.push_back(launch);
@@ -51,6 +49,28 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             readiness.register("discovery:startup-cleanup", true).await;
         }
         Ok(true)
+    }
+
+    /// Hold the port a container awaiting startup retirement was published
+    /// on, until its retirement releases it, so the allocator can't hand it
+    /// to another container meanwhile.
+    ///
+    /// A host app's port is the one it declared, not one from the
+    /// allocator, and isn't held (#2601). Its app, or another host app, may
+    /// already share it, or Bun may serve on it itself by now; a claim
+    /// refused for either would stop Bun starting, and the instance is on
+    /// its way out anyway. While a host process lingers the allocator's own
+    /// probe of the host skips its port.
+    pub(super) async fn hold_retiring_port(
+        &self,
+        port: u16,
+        spec: &crate::grill::oci::OciSpec,
+    ) -> Result<(), BunError> {
+        if spec.host_process {
+            return Ok(());
+        }
+        self.supervisor.hold_surviving_port(port, None).await?;
+        Ok(())
     }
 
     pub(super) async fn drive_startup_retirements(&mut self) {
@@ -73,7 +93,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
             self.retire_instance_artifacts(&original.instance_id)
                 .await?;
-            if let Some(port) = original.spec.port_mapping {
+            // A host app's port was never held (`hold_retiring_port`).
+            if let Some(port) = original
+                .spec
+                .port_mapping
+                .filter(|_| !original.spec.host_process)
+            {
                 // LOOP-INLINE: in-memory lock, no I/O
                 self.supervisor
                     .port_allocator

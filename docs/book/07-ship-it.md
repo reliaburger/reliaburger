@@ -493,7 +493,7 @@ The fix is one more condition in `DeployConfig::for_app`:
 
 ```rust
 let managed_volume = spec.volumes.iter().any(|volume| volume.source.is_none());
-let host_port = spec.port.is_some() && (spec.exec.is_some() || spec.script.is_some());
+let host_port = spec.port.is_some() && spec.runs_on_host();
 if managed_volume || host_port {
     cfg.strategy = DeployStrategy::Rolling;
     cfg.max_surge = 0;
@@ -502,6 +502,51 @@ if managed_volume || host_port {
 ```
 
 An image app is left alone: on runc each instance gets its own address and Bun allocates it a host port of its own, so v1 and v2 never compete for one. The `proc-rollout.toml` example had always asked for `max_surge = 0` by hand, with a comment explaining why. A rule everyone has to know is a rule Bun should apply. The tests are a unit test of `for_app` and an integration test that deploys `testapp` on a fixed port through a real `ProcessGrill`, redeploys it and checks that v2 now answers on that port.
+
+### Where the service points
+
+Fixing #2599 raised a question nobody had checked: when something *else* reaches a host app, through its service name or the ingress, which port does it land on? Bun gives every instance with a `port` a host port from the node's allocator (10000 to 32767 by default). For an image app that's the right answer, because runc maps the allocated port onto the container's `port`, and the backend Bun publishes is that mapping. A host app has no mapping. `ProcessGrill` never looks at `port_mapping`, the app isn't told the allocated number, and it listens on the `port` it was given. Bun published `127.0.0.1:<allocated>` all the same, so the ingress answered 502 and the eBPF connect hook sent a VIP's traffic to a port nobody listened on (#2601).
+
+The ingress tests had been working around it for months. Their harness pinned the allocator's range to exactly the port a stand-in listener held, with a comment calling the allocated port "a fiction unless the process really listens there". A fixture that has to explain why the real path can't be used is a bug report nobody filed.
+
+The two ways out were to tell the app its allocated port (a `PORT` variable, as Heroku does) or to publish the port the app already listens on. The first changes what every host app has to do, and a host binary the operator didn't write won't read our variable. So a host app's instance now claims its own `port`:
+
+```rust
+pub(crate) async fn claim_host_port(
+    &self,
+    spec: &AppSpec,
+    app: &crate::meat::AppId,
+) -> Result<Option<u16>, crate::grill::port::PortError> {
+    let Some(port) = spec.port else {
+        return Ok(None);
+    };
+    if spec.runs_on_host() {
+        self.port_allocator.share(port, app).await?;
+        return Ok(Some(port));
+    }
+    self.port_allocator.allocate().await.map(Some)
+}
+```
+
+`let ... else` is Rust's guard clause: bind the pattern or run the `else` block, which has to leave the function. The local backend and the report the leader builds the cluster catalogue from read the instance's `host_port` as it is, so they now agree with where the app listens without knowing what kind of app it is. Only the code that holds a port again after a restart has to know: adoption and startup retirement check the launch's `host_process` flag, because a host app's port is shared and a container's is its own. Both a fresh deploy and a rolling replacement go through `claim_host_port`, so they can't disagree.
+
+Why `share` and not `reserve`? The first version reserved the port outright, so a second claim failed with `port 8080 is already reserved`. That felt honest: two processes can't both listen on 8080. The cluster suite disagreed. Placement doesn't know a host app's port is a per-node resource, so it happily puts two replicas of one host app on a node. Refusing the second turned a replica that fails to bind (and says so) into an orchestrator retrying a deploy forever. The node isn't the place to fix a placement rule (#2611), so the allocator learned a second kind of hold: a shared port remembers which app holds it and counts that app's claims, stays out of `allocate`'s hands while any remain, and goes back to the pool when the last instance holding it retires.
+
+Sharing has limits, and a review of the first version found where. Two *different* host apps on one port are worse than two replicas of one: each one's service routes to whichever process won the bind, and its health check is answered by the other app. So `share` takes the owning `AppId`, and another app's claim is refused by name, `host app default/web already listens on port 8080 on this node`. A port Bun serves on itself (80, 443, 53, the registry's, the API's) is refused too, or a host app's service would take over the destinations of Bun's own listeners. And a port an image app was allocated can't be shared, because its DNAT rule would shadow the host app; that refusal now says "published for a container" instead of a bare "already reserved". The `excluded` set was already there for `allocate`; `share` had simply forgotten to look at it.
+
+A second review asked about the callers that *aren't* in the host's network namespace. A host app's local backend is `127.0.0.1:8080`, and that's right for the ingress and for other host apps. A container has a network namespace of its own. When it dials the host app's VIP, the connect hook prefers the healthy local backend and rewrites the connection to `127.0.0.1:8080`, which is the *container's* loopback. If the container happens to listen on 8080 itself, it quietly talks to itself; otherwise it gets `ECONNREFUSED`. The tests hadn't caught it, because they all dialled from the test process, in the host's namespace. A new eBPF test dials from a cgroup in a network namespace of its own, the way a container does, and fails.
+
+This isn't new with #2601: the allocated port was unreachable from a container too. We tried publishing a host app at an address of the node's own instead: its advertised address, or the containers' bridge gateway on a node that advertises loopback. A third review took that apart. The gateway only exists while some container's veth holds it, so on a node with no container running, the ingress timed out where `127.0.0.1` used to work. The node firewall's input chain drops traffic that arrives from a veth for ports inside the allocator's range. A backend already journalled before a restart kept its old address. And rootless runc's slirp network reaches the host differently again. No one published address serves a caller in the host's namespace and a caller in a container's. The fix that would is per-caller: the connect hook knows the caller's cgroup, so it could rewrite a host app's backend to `127.0.0.1` for host processes and to an address the caller can route to for containers.
+
+So the gap is known and open: #2617. Until it's fixed, a container that needs a host app on its own node can't use the service name. The ignored eBPF test is waiting for the fix.
+
+The isolation map is the other half of this. `destination_entries` writes a `DestinationKey` for every backend address, so the connect hook can refuse a caller from another namespace that dials a service's real address instead of its VIP. A key on `127.0.0.1:8080` owned by a host app in namespace `a` would make a container in namespace `b` get `EPERM` from its *own* `localhost:8080`, since the hook knows a caller only by its cgroup, not its network namespace. With a random allocated port that was rare; with everyone's favourite port it's common. So `destination_entries` claims nothing on `127.0.0.1`, for a host app's local backend or for the catalogue of a node that advertises loopback.
+
+That map protects less than it might look. For a host app, only the node address and port the catalogue names, `node_ip:8080`, is keyed. A container in another namespace can still reach the host app at the bridge gateway, and another host app can reach it at `127.0.0.1`, `0.0.0.0` or `::1`, because a host app listens on the node itself, and only one of its addresses is in the map. That was just as true before this change: a host app's real port was never keyed at all. Namespace isolation is a property of containers. A host app shares the node's network with everything on it, and the VIP's own check is the only one that holds for it.
+
+Restarts needed the same care. When Bun restarts, it adopts its surviving instances and holds their ports again, and a host app now holds its declared port, which may since have become someone else's: another host app that came up meanwhile, or one of Bun's own ports after an operator turned the ingress on at 80. The first version answered with an error from adoption, and Bun's startup failed on it, then failed again under systemd, in a loop. Now that instance is stopped and retired with an event that says which port and why, and Bun starts without it. Records load in instance-id order, so which of two clashing survivors keeps the port is the same on every start. An instance waiting for its startup retirement holds no port at all if it's a host app: it's on its way out, and its port was never the allocator's to hand out. That also retired a parser. The first version named the retiring instance's app by reading its id, and `default__api-g2-0` reads as generation 2 of `api` as easily as replica 0 of `api-g2`. A name that can't be parsed back reliably isn't an owner.
+
+The regression tests run `testapp` as a `script` app on a port outside the allocator's range. One asks for it by host name through a real ingress listener, one resolves the service and connects to the backend it names, and one, in the Linux eBPF suite, connects to the service's VIP from the host's network namespace and lets the kernel's connect hook pick the backend. All three failed before the change: the ingress with 879 consecutive 502s, the VIP with `Connection refused` for 20 seconds. The ingress harness lost its workaround in the same change.
 
 ### "Healthy" has to mean the app answered
 
@@ -1904,6 +1949,37 @@ The first half asks "is this the same version?" by copying the old spec, overwri
 What if it stops partway, say a replica left and then the arriving one was refused for capacity? The node no longer runs its previous share, so recording that would be a lie, and the retry would see too few instances and roll. It records the previous share minus the replicas that already left, and the retry starts only what's missing. A version change still takes the old road: `a_moved_share_with_a_new_version_still_rolls` moves a share and changes the image in the same deploy, and every replica comes back as a new generation.
 
 The soak taught us one more thing. When a rollout did abort, the node told the leader `rolled back — old instances preserved`, which says what happened to the instances but not why. The real cause, "node capacity cannot admit cpu=100m mem=32Mi", was in the error event just before the abort, and the reconciler dropped it. Now `deploy_outcome` puts the first error in front of the abort's own reason, so the `RolloutFailed` mark and `relish wtf` say why a rollout failed as well as what it left behind.
+
+That fix had a blind spot, which the Wyse lab found in 0.3.5 (#2609). nginx ran six replicas at one CPU each, and `relish scale nginx --replicas 12` placed nine. That part was right: three replicas had no node with a free CPU. But `relish apps --unhealthy` said `RolloutFailed on wyse-1: node capacity cannot admit cpu=1000m …; rolled back — old instances preserved`. Nothing had rolled back. The nine placed replicas, three of them new, kept serving. What had happened was smaller. wyse-1's share changed, its replicas couldn't take the change in place, so it rolled the version they already ran, and the first replacement didn't fit. The node aborted and told the leader, and the leader marked the version. The released-spec refusal above didn't catch it, because a version that runs nine of twelve replicas has never finished rolling out everywhere.
+
+The node knows better than the leader here. Its reconciler remembers what it had converged on before the deploy, and if that's the same version (the same `rollout_fingerprint`, at whatever share) and the node simply had no room, the roll was no rollout. So `deploy_outcome` now keeps the error that stopped a roll beside the abort, as a `cause: Option<Box<DeployWaitError>>`. The `Box` is there because the enum contains itself. An enum value is as big as its largest variant, so a variant holding a `DeployWaitError` directly would need infinite size, and the compiler refuses it. A `Box` is a pointer to a heap allocation, so the variant stores one pointer, much like a `*DeployWaitError` field in Go. Then `rollout_of_a_new_version` turns such an abort back into its capacity refusal:
+
+```rust
+match outcome {
+    Err(DeployWaitError::RolloutAborted {
+        cause: Some(cause), ..
+    }) if matches!(*cause, DeployWaitError::CapacityRefused { .. })
+        && converged_on_version(converged_before, version) =>
+    {
+        Err(*cause)
+    }
+    other => other,
+}
+```
+
+The pattern only matches an abort whose `cause` is `Some`, and binds the box inside it to `cause`. The `if` after the pattern is a match guard: the arm matches only when the pattern fits and the condition holds, and everything else falls through to `other` untouched. `*cause` looks inside the box in the guard, and in the arm's body it moves the error back out. The outcome is now the node's capacity refusal, so the reconciler retries at the capacity pace, the leader hears about the replica that didn't fit and moves it, and nobody marks a version that never failed. When no node has room, the app reports what the scheduler knows, `unschedulable: placed 9 of 12 replicas: …`.
+
+The first version of this fix matched every abort of the converged version, whatever its cause, and a review caught why that's wrong. A converged version can start crash-looping. Its replicas then aren't all running, so the node can't take a share change in place and rolls instead, and the roll's replacement fails its health check. That *is* news: a version that no longer passes its own health check. Swallowing it would leave the leader handing the broken version to every empty node. So only a capacity refusal is let off, and a failed health check, or an abort that names no cause at all, is still reported.
+
+The same review found a second gap. Only a rollback put the node's entry back to "converged". An abort can also halt: with `auto_rollback = false`, or when the old capacity can't be brought back, the healthy replacements stay beside the old instances. The entry then stayed `Pending`, and two things went wrong. A held assignment (one the rollout hasn't reached yet) deploys only from a converged entry, so it never tried again. Any other one did try again, but now `converged_before` said `Pending`, so its abort looked like a new version's and was reported: #2609 all over again.
+
+The first answer restored the old entry after a halt too, and a second review caught what that hid. The version is right: the deploy was of the version the node had converged on, so the old instances and every replacement the halt kept run it. The share may not be. If one replacement came up before the next was refused, the node runs the old replicas plus that one. When the leader then gives the node its old share back, the assignment matches the restored entry exactly, and the reconciler, which skips anything it has already converged on, never deploys again to retire the leftover. And the reconciler can't see from a halt what the node kept.
+
+So the entry after a halt now names the version and sets the share aside. `version_without_share` keeps the spec but clears its `ordinals`. Every assignment names its ordinals, so none ever matches that entry, and the next one always deploys. Everything that asks only "which version does this node run?" still gets the right answer: `held_assignment_applies` lets a held assignment through, and the convergence report tells the leader the version. A rollback still restores the old entry exactly, since then the node runs exactly its old share.
+
+That left one case where the node's own record was wrong. A halt that started nothing and retired nothing leaves exactly the old instances, but Bun went on recording the new spec as the one it runs, because only a rollback put the previous spec back. That was a bug of its own, not just #2609's. Halt a new version with `auto_rollback = false` because the node is full, then apply it again once there's room. The node found the new spec "already running" with a capacity refusal pending, took the empty in-place change, and completed, while every instance still ran the old version. `abort_rollout` now records the previous spec for that halt too, and `a_halt_that_started_nothing_keeps_the_previous_spec_recorded` checks both halves.
+
+`an_aborted_rollout_of_a_new_version_stays_a_rollout_failure` keeps the mark for a new version, on a node that ran an older one, one whose last deploy is still pending, and one that ran nothing. `an_aborted_redeploy_of_the_converged_version_for_another_cause_is_still_reported` keeps it for a failed health check and for an abort with no cause. Five tests then run the reconciler itself against a stand-in leader and agent. The node's share grows from one replica to two, and the agent refuses the roll for room. It rolls back, or halts having started nothing, or halts keeping one healthy replacement, each with the reason and events the real worker sends, held or not. In every case the leader receives no failure report, the checkpoint records the version again, and the deploy is retried within the five-second capacity retry rather than the minute an ordinary failure waits in the test. Then the leader gives the node its old share back. After a rollback the node has nothing to do, and after a halt it deploys the old share and so retires whatever the halt left behind. The halted cases failed before each fix.
 
 ### Tests
 

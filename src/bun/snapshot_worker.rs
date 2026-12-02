@@ -402,8 +402,26 @@ async fn export_snapshot(
     .map_err(|e| format!("archive task: {e}"))?
     .map(crate::off_runtime_drop::DropOffRuntime::new)?;
 
+    let published = publish_spooled(volumes_dir, uploader, meta, &spooled, cancel).await;
+    // Waited for, not left to a detached drop: the next export reads the
+    // spool's free space for its quota, and a caller sees an empty spool
+    // once this returns (#2600). A cancelled export still drops the spool
+    // off the runtime, through the wrapper's own `Drop`.
+    spooled.drop_and_wait().await;
+    published
+}
+
+/// Upload a spooled archive, publish its manifest and record the receipt:
+/// the part of [`export_snapshot`] that runs while the spool exists.
+async fn publish_spooled(
+    volumes_dir: &Path,
+    uploader: &SnapshotUploader,
+    meta: &SnapshotMeta,
+    spooled: &SpooledArchive,
+    cancel: &CancellationToken,
+) -> Result<UploadStats, String> {
     let archive = uploader.archive_key(meta, &spooled.sha256);
-    let stats = upload_archive(uploader, &archive, &spooled, cancel).await?;
+    let stats = upload_archive(uploader, &archive, spooled, cancel).await?;
 
     let manifest_key = uploader.manifest_key(meta, &spooled.sha256);
     let manifest = ArchiveManifest {

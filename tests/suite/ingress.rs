@@ -40,28 +40,16 @@ struct IngressHarness {
 }
 
 impl IngressHarness {
+    /// A host app's backend is the `port` it listens on (#2601), so the
+    /// fixtures' stand-in listeners are reached whatever the allocator's
+    /// range; nothing here is published on an allocated port.
     async fn start() -> Self {
-        Self::start_with_port_range(42000, 43000).await
-    }
-
-    /// Start with the allocator pinned to exactly one port.
-    ///
-    /// ProcessGrill runs the process directly on the host: there is no
-    /// port mapping, so the "allocated host port" the agent registers
-    /// as the backend address is a fiction unless the process really
-    /// listens there. Pinning the allocator to the TestApp's port makes
-    /// the registered backend genuinely reachable.
-    async fn start_reaching(test_app_port: u16) -> Self {
-        Self::start_with_port_range(test_app_port, test_app_port + 1).await
-    }
-
-    async fn start_with_port_range(range_start: u16, range_end: u16) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let shutdown = CancellationToken::new();
 
         let grill = ProcessGrill::new();
-        // The test app already listens on the port the "container" gets.
-        let port_allocator = PortAllocator::new(range_start, range_end).without_host_probe();
+        // A stand-in listener already holds each app's port.
+        let port_allocator = PortAllocator::new(42000, 43000).without_host_probe();
         let mut agent = BunAgent::new(grill, port_allocator, cmd_rx, shutdown.clone());
         let volumes = tempfile::tempdir().unwrap();
         agent.set_volumes_dir(volumes.path().to_path_buf());
@@ -196,7 +184,7 @@ async fn wait_for_status(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_routes_request_to_healthy_backend() {
     let test_app = TestApp::start(TestAppMode::Healthy).await.unwrap();
-    let harness = IngressHarness::start_reaching(test_app.port()).await;
+    let harness = IngressHarness::start().await;
 
     let config = Config::parse(&format!(
         r#"
@@ -220,6 +208,45 @@ async fn ingress_routes_request_to_healthy_backend() {
     test_app.shutdown();
 }
 
+/// #2601: a host app (`exec` or `script`) runs on the node itself and
+/// listens on its own `port`; nothing maps a port from Bun's allocator onto
+/// it. The ingress must forward to that port. The allocator's range here
+/// (42000-43000) doesn't hold the app's port, so a backend published on an
+/// allocated port would answer 502 and the app's own reply never arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingress_reaches_a_host_app_on_the_port_it_listens_on() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let harness = IngressHarness::start().await;
+
+    let config = Config::parse(&format!(
+        r#"
+        [app.web]
+        script = "exec {testapp} --mode healthy --port {port}"
+        port = {port}
+        env = {{ GREETING = "served-by-the-host-app" }}
+
+        [app.web.ingress]
+        host = "web.test"
+    "#,
+        testapp = env!("CARGO_BIN_EXE_testapp"),
+    ))
+    .unwrap();
+    harness.client.apply(&config).await.unwrap();
+
+    let http_client = reqwest::Client::new();
+    let response = wait_for_status(
+        &http_client,
+        &harness.http_url("/env/GREETING"),
+        "web.test",
+        200,
+    )
+    .await;
+    assert_eq!(response.text().await.unwrap(), "served-by-the-host-app");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_returns_404_for_unknown_host() {
     let harness = IngressHarness::start().await;
@@ -236,12 +263,11 @@ async fn ingress_returns_404_for_unknown_host() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_returns_502_when_backend_unreachable() {
-    // ProcessGrill registers the allocated host port as the backend, not the
-    // app's `port`, so the allocator is pinned to port 1. A port drawn from
-    // 42000-43000 sits inside Linux's ephemeral range (32768-60999), and a
-    // parallel test's listener there answered for the "dead" backend (#2156).
-    // Port 1 is below every ephemeral range and refuses at once (#1844).
-    let harness = IngressHarness::start_reaching(REFUSED_PORT).await;
+    // A host app's backend is its own `port` (#2601). An ephemeral port
+    // could be a parallel test's listener, which answered for the "dead"
+    // backend (#2156). Port 1 is below every ephemeral range and refuses at
+    // once (#1844).
+    let harness = IngressHarness::start().await;
 
     // The route exists, the forward fails.
     let config = Config::parse(&format!(
@@ -265,7 +291,7 @@ async fn ingress_returns_502_when_backend_unreachable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_rate_limit_returns_429_with_retry_after() {
     let test_app = TestApp::start(TestAppMode::Healthy).await.unwrap();
-    let harness = IngressHarness::start_reaching(test_app.port()).await;
+    let harness = IngressHarness::start().await;
 
     let config = Config::parse(&format!(
         r#"
@@ -347,7 +373,7 @@ async fn ingress_reframes_chunked_backend_response() {
         }
     });
 
-    let harness = IngressHarness::start_reaching(port).await;
+    let harness = IngressHarness::start().await;
     let config = Config::parse(&format!(
         r#"
         [app.chunk]
@@ -395,7 +421,7 @@ async fn ingress_proxies_websocket_handshake_and_bytes() {
         }
     });
 
-    let harness = IngressHarness::start_reaching(port).await;
+    let harness = IngressHarness::start().await;
     let config = Config::parse(&format!(
         r#"
         [app.ws]
@@ -475,7 +501,7 @@ async fn ingress_relays_a_refused_websocket_upgrade() {
         }
     });
 
-    let harness = IngressHarness::start_reaching(port).await;
+    let harness = IngressHarness::start().await;
     let config = Config::parse(&format!(
         r#"
         [app.ws]
@@ -538,7 +564,7 @@ async fn ingress_relays_a_refused_websocket_upgrade() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_serves_https_with_self_signed_cert() {
     let test_app = TestApp::start(TestAppMode::Healthy).await.unwrap();
-    let harness = IngressHarness::start_reaching(test_app.port()).await;
+    let harness = IngressHarness::start().await;
 
     let config = Config::parse(&format!(
         r#"
@@ -578,7 +604,7 @@ async fn ingress_serves_https_with_self_signed_cert() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_routes_http2_requests_by_authority() {
     let test_app = TestApp::start(TestAppMode::Healthy).await.unwrap();
-    let harness = IngressHarness::start_reaching(test_app.port()).await;
+    let harness = IngressHarness::start().await;
 
     let config = Config::parse(&format!(
         r#"
@@ -629,7 +655,7 @@ async fn ingress_routes_http2_requests_by_authority() {
 /// listener routes it.
 async fn harness_with_secure_route() -> (TestApp, IngressHarness) {
     let test_app = TestApp::start(TestAppMode::Healthy).await.unwrap();
-    let harness = IngressHarness::start_reaching(test_app.port()).await;
+    let harness = IngressHarness::start().await;
     let config = Config::parse(&format!(
         r#"
         [app.secure]

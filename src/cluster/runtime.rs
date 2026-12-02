@@ -269,7 +269,15 @@ pub async fn start(
         .map(crate::sesame::mtls::gossip_hmac::derive_gossip_key);
     let transport = UdpMustardTransport::bind(params.gossip_addr)
         .await
-        .map_err(|e| std::io::Error::other(format!("gossip bind failed: {e}")))?
+        .map_err(|error| {
+            // Keep the OS error's kind: a taken port is `AddrInUse`, as a
+            // Raft bind failure already is.
+            let kind = match &error {
+                crate::mustard::MustardError::BindFailed { error, .. } => error.kind(),
+                _ => std::io::ErrorKind::Other,
+            };
+            std::io::Error::new(kind, format!("gossip bind failed: {error}"))
+        })?
         .with_key(gossip_key)
         .with_node_gate(node_gate.clone());
     // Grab the gossip blocklist before the transport moves into the

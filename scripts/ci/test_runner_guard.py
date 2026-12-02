@@ -562,7 +562,17 @@ class GiveSwapTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(calls, "")
 
-    def test_it_never_puts_swap_on_a_device_mapper_disk(self):
+    def zram_tools(self, host, modprobe_fails_until_installed=False):
+        installed = host.root / "modules-extra-installed"
+        if modprobe_fails_until_installed:
+            host.write_tool("modprobe", f'echo "modprobe $*" >> "{host.root}/swap-calls"\n[ -e "{installed}" ]\n')
+        else:
+            host.write_tool("modprobe", f'echo "modprobe $*" >> "{host.root}/swap-calls"\n')
+        host.write_tool("apt-get", f'echo "apt-get $*" >> "{host.root}/swap-calls"\ntouch "{installed}"\n')
+        host.write_tool("uname", 'echo 7.0.0-1004-azure\n')
+        host.write_tool("zramctl", f'echo "zramctl $*" >> "{host.root}/swap-calls"\necho /dev/zram0\n')
+
+    def test_it_never_puts_a_swap_file_on_a_device_mapper_disk(self):
         # 20 Nov 2026 (run 44648854969): a 26.04 runner whose / was
         # /dev/mapper/cow-root, a dm-snapshot, got an 8 GiB swap file there.
         # When the build paged, writeback waited on the snapshot's copy-on-
@@ -571,10 +581,53 @@ class GiveSwapTests(unittest.TestCase):
         for source in ("/dev/mapper/cow-root", "/dev/dm-0"):
             with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
                 host = self.host(directory, source, 0)
+                self.zram_tools(host)
                 result, calls = self.give(host, "8388608", "/")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(calls, "")
+                self.assertNotIn("fallocate", calls)
+                self.assertNotIn("ci-swapfile", calls)
                 self.assertIn(f"no swap file: / is on {source}, a device-mapper device", result.stdout)
+
+    def test_on_a_device_mapper_disk_it_swaps_to_compressed_memory_instead(self):
+        # 1 Dec 2026 (#2622): with no swap at all, the lib tests' one rustc
+        # reached 15 GB on a cow-root runner and the kernel killed it, three
+        # times in a day. zram pages out to compressed memory, never to the
+        # snapshot, and outranks any swap the image has.
+        with tempfile.TemporaryDirectory() as directory:
+            host = self.host(directory, "/dev/mapper/cow-root", 0)
+            self.zram_tools(host)
+            result, calls = self.give(host, "8388608", "/")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls, "modprobe zram\n"
+                                    "zramctl --find --size 8388608K --algorithm zstd\n"
+                                    "mkswap /dev/zram0\n"
+                                    "swapon --priority 100 /dev/zram0\n")
+            self.assertIn("swap: added 8388608 kB of zram on /dev/zram0", result.stdout)
+
+    def test_it_installs_the_zram_module_when_the_kernel_lacks_it(self):
+        # Ubuntu ships zram.ko in linux-modules-extra, which a runner image
+        # may leave out.
+        with tempfile.TemporaryDirectory() as directory:
+            host = self.host(directory, "/dev/mapper/cow-root", 0)
+            self.zram_tools(host, modprobe_fails_until_installed=True)
+            result, calls = self.give(host, "8388608", "/")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls.splitlines()[:3], [
+                "modprobe zram",
+                "apt-get install -y -qq linux-modules-extra-7.0.0-1004-azure",
+                "modprobe zram"])
+            self.assertIn("swapon --priority 100 /dev/zram0", calls)
+
+    def test_without_zram_it_goes_on_with_no_swap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            host = self.host(directory, "/dev/mapper/cow-root", 0)
+            self.zram_tools(host)
+            host.write_tool("modprobe", "exit 1\n")
+            host.write_tool("apt-get", "exit 100\n")
+            result, calls = self.give(host, "8388608", "/")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("swapon", calls)
+            self.assertIn("no zram either", result.stdout)
 
     def test_it_refuses_to_run_without_its_arguments(self):
         result = subprocess.run([str(GIVE_SWAP), "8388608"], capture_output=True, text=True)

@@ -604,8 +604,8 @@ build for one).
 Both privileged Linux jobs guard their hosted runner the way the 26.04 job
 learned to (#1943). The runner's own processes run at `oom_score_adj` -1000
 (`scripts/ci/protect-runner`) and every heavy step goes back under
-`choom -n 0`; swap is topped up to 8 GiB, never on device-mapper
-(`scripts/ci/give-swap`); and `scripts/ci/watch-runner` samples disk, memory,
+`choom -n 0`; swap is topped up to 8 GiB, with a swap file, or with zram
+where `/` is on device-mapper (`scripts/ci/give-swap`, #2622); and `scripts/ci/watch-runner` samples disk, memory,
 swap and memory stall every 5 s, stopping the build or the tests at a disk or
 memory floor or a held stall. Every heavy step has its own limit inside the
 job's, so a hang fails one step and the reports still run. The watcher writes
@@ -2145,6 +2145,17 @@ each other's ports, so every port a fixture picks comes from one place,
   nextest is the end of the test. They used to drop it as they returned, so
   another test could lease the same port before this test's Bun bound it
   ([#2261](https://github.com/reliaburger/reliaburger/issues/2261)).
+- On macOS a lease's own free-port check can leave its port taken. The check
+  binds each port and closes it, but macOS has no `SOCK_CLOEXEC`: std
+  creates a socket, then marks it close-on-exec, and a child another thread
+  spawns in between keeps the socket, bound, until it exits. In-process
+  cluster nodes spawn children (the report worker's `buildah --version`
+  probe as it starts), so the next node's bind found its port in use
+  ([#2597](https://github.com/reliaburger/reliaburger/issues/2597)).
+  `cluster_failover`'s fixture leases a fresh block when a node's first
+  start fails with `AddrInUse` and the test hasn't read that node's ports
+  yet; `try_start_wired_node` and `is_port_taken` in
+  `tests/support/cluster.rs` let another fixture do the same.
 - A port a test's workload serves on is leased the same way.
   `tests/self_upgrade.rs` used fixed ports 46011–46071, inside Linux's
   ephemeral range; `deploy_testapp` now leases one.

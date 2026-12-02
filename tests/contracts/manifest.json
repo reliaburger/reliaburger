@@ -4662,6 +4662,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-a_host_apps_vip_reaches_the_port_it_listens_on",
+          "binary": "reliaburger::ebpf",
+          "test": "a_host_apps_vip_reaches_the_port_it_listens_on",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-agent_drop_fault_refuses_vip_with_eperm",
           "binary": "reliaburger::ebpf",
           "test": "agent_drop_fault_refuses_vip_with_eperm",
@@ -6119,6 +6130,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-restarting_bun_on_the_leader_brings_its_replicas_back",
+          "binary": "reliaburger::placement",
+          "test": "restarting_bun_on_the_leader_brings_its_replicas_back",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-autoscaler_scales_up_on_high_metric",
           "binary": "reliaburger::placement",
           "test": "autoscaler_scales_up_on_high_metric",
@@ -6364,6 +6386,28 @@
           "id": "legacy-ci-reliaburger-cluster_failover-a_lease_history_through_a_leader_partition_is_linearizable",
           "binary": "reliaburger::cluster_failover",
           "test": "a_lease_history_through_a_leader_partition_is_linearizable",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-cluster_failover-a_node_whose_new_port_block_is_taken_starts_on_a_fresh_one",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_node_whose_new_port_block_is_taken_starts_on_a_fresh_one",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-cluster_failover-a_node_whose_address_was_handed_out_keeps_its_block",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_node_whose_address_was_handed_out_keeps_its_block",
           "requires": [
             "cluster-tests"
           ],
