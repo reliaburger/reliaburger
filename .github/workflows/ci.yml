@@ -1118,6 +1118,13 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang libbpf-dev llvm
+      - name: Give the build swap
+        # make test-s3 builds the lib tests, which peak at about 15.6 GB; this
+        # job's runner was terminated mid-compile in wave 9's and wave 10's
+        # merge-queue runs on 1 and 2 Dec (#2622).
+        run: |
+          scripts/ci/give-swap 8388608 /
+          swapon --show
       - name: Export logs and round-trip a council backup through SeaweedFS
         run: make test-s3
 
