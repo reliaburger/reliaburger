@@ -6207,6 +6207,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-a_host_apps_port_holds_one_instance_per_node",
+          "binary": "reliaburger::placement",
+          "test": "a_host_apps_port_holds_one_instance_per_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-a_killed_worker_has_its_replica_rescheduled_on_the_survivors",
           "binary": "reliaburger::placement",
           "test": "a_killed_worker_has_its_replica_rescheduled_on_the_survivors",

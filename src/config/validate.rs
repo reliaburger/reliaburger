@@ -3232,6 +3232,25 @@ exec = "/usr/bin/python3""#,
         }
     }
 
+    /// #2611: host-port placement moves a replica that can't hold its port
+    /// where it is, and returns a managed-volume app to its home without a
+    /// port check. Both are safe only because a host app with a port can't
+    /// have a managed volume: if this refusal goes, a moved replica would
+    /// start on an empty volume, and one returned home could stack on the
+    /// port.
+    #[test]
+    fn a_host_app_with_a_port_cannot_have_a_managed_volume() {
+        for kind in [
+            "exec = \"/usr/bin/redis-server\"",
+            "script = \"redis-server\"",
+        ] {
+            assert_app_refused(
+                &format!("{kind}\nport = 6379\n[[app.web.volumes]]\npath = \"/data\""),
+                "volumes",
+            );
+        }
+    }
+
     #[test]
     fn process_app_with_config_file_is_refused() {
         for kind in ["exec = \"/usr/bin/python3\"", "script = \"echo hi\""] {

@@ -2493,7 +2493,7 @@ There's no `Result` here, because a short placement isn't an error the caller ca
 
 `schedule_fixed` builds `placements` and `choices` with `Vec::new()`, not `Vec::with_capacity(replica_count)`. Pre-sizing a vector is a fine habit when the length is known and small, but here the length is a number someone typed, and a million replicas on three nodes would reserve room for a million placements to hold the few that fit. The vectors grow as replicas are placed, so the memory follows what happened rather than what was asked for ([#2368](https://github.com/reliaburger/reliaburger/issues/2368)).
 
-`UnplacedReason` is an enum of the hard constraints in filter order: no ready node, no node with the labels, no node that runs containers for an image app, no node that can enforce the app's needs or run its binary, no room. `unplaced_reason` walks the nodes once per constraint and stops at the first that nobody passes, so "no node in zone east" isn't misreported as "no room" just because the east nodes don't exist.
+`UnplacedReason` is an enum of the hard constraints in filter order: no ready node, no node with the labels, no node that runs containers for an image app, no node that can enforce the app's needs or run its binary, no node with a host app's port free (the next section), no room. `unplaced_reason` walks the nodes once per constraint and stops at the first that nobody passes, so "no node in zone east" isn't misreported as "no room" just because the east nodes don't exist.
 
 The pass keeps every replica that found a node, reservations and all, so the apps planned after it see the room it took. It records `Unschedulable { placed, wanted, reason }` per short app, and the leader writes the set to the council the same way it writes quota blocks: `RaftRequest::Unschedulable`, only when the set changes. `relish status` prints `web (namespace default) is unschedulable: placed 2 of 3 replicas: no node that can run it has room`, `relish inspect` adds an `Unplaced:` line, and `relish wtf` raises an `unschedulable` warning.
 
@@ -2510,6 +2510,53 @@ The `check_quota` function is straightforward: for each limit that's set, check 
 The scheduler doesn't query gossip or the reporting tree directly. Instead, it maintains a `ClusterStateCache` with one `SchedulerNodeState` per node. This cache holds the allocatable resources, current allocations, labels, readiness status, and set of running apps. After each placement, the cache is updated immediately, so the next placement sees the correct available resources.
 
 This is a critical design choice. If the scheduler placed 3 replicas without updating the cache between placements, all three might land on the same node (it would appear to have the most free resources each time). The iterative update prevents this.
+
+### A port is a per-node resource
+
+CPU and memory aren't the only things a node runs out of. A host app (an `exec` or `script` app, which runs on the node itself rather than in a container) listens on its `port` in the node's own network, and only one process on a node can bind 8080. Since #2601 that port is where its service and the ingress send traffic, and the node holds it for the app in its port allocator. The scheduler didn't know any of that until 0.3.5 (#2611). Lose one node of three under a three-replica host app, and the leader put the lost replica on a survivor that already ran one. With a real server the newcomer failed to bind and restarted in a loop. A *different* host app on the same port fared worse: the node refused it by name, and the leader tried the same node again on every pass. Our own cluster suite had been doing this for months without noticing, because its fixtures ran `sleep`, which binds nothing.
+
+The fix is one more requirement and one more question for the filter. `WorkloadRequirements` gains `host_port`, filled in by a function that says which apps have one:
+
+```rust
+pub fn host_port(spec: &AppSpec) -> Option<u16> {
+    spec.port.filter(|_| spec.runs_on_host())
+}
+```
+
+`Option::filter` keeps the value only when the closure says yes, so this reads "the port, if it's a host app". The closure ignores its argument, the port, hence the `_`.
+
+An image app returns `None`, and that was a decision rather than an oversight. Its `port` is inside its container. The node publishes it on a host port its allocator picks from 10000 to 32767, a different one per instance, so three replicas of an image app on port 8080 can share a node happily. Nothing an image app declares ever binds a fixed port on the host, so there's nothing for placement to count.
+
+Which nodes hold a port? The cache already counts each app's replicas per node, from three sources: what the node reports running, what the council has committed to it, and what this pass has reserved so far. All three matter. Counting only reports would let two apps placed a second apart both pick the same node before either had started. So the cache learns each host app's port once per pass, and a node holds port N if any app with replicas there listens on N:
+
+```rust
+pub fn host_port_taken(
+    &self,
+    node: &SchedulerNodeState,
+    port: u16,
+    replacing: Option<&AppId>,
+) -> bool {
+    node.app_replicas.iter().any(|(app, count)| {
+        *count > 0 && Some(app) != replacing && self.host_ports.get(app) == Some(&port)
+    })
+}
+```
+
+`Some(app) != replacing` compares two `Option<&AppId>` values: Rust derives equality for `Option` whenever its contents have it, so this is true when `replacing` is `None` or names a different app. Nothing is copied to make the comparison; both sides are borrows.
+
+A fixed-size app passes `None`: its own replica on a node holds the port as firmly as anyone else's, which is exactly what keeps a second replica off. A daemon set passes its own id. Its copy on a node is being replaced, not joined, so it mustn't block itself, the same reasoning that credits back a daemon's room (#433). Its rival on the same port still blocks it.
+
+The leader's pass then needs no special case. The cache is shared across apps, so a host app placed early in a pass holds its port against an app placed later in the same pass. A replica with nowhere to go is left pending, like any other shortfall, with a reason of its own, `HostPortTaken`: `placed 2 of 3 replicas: every node that could run it already has its port taken`. That reason is a new variant in council state, so 0.3.5 bumps the cluster's protocol and state numbers, and a 0.3.5 node won't join an older cluster.
+
+A review of that first version found the rule only ran when a replica was placed. Nothing checked it again for replicas already committed, and a spec change can break it without moving anything. Give an image app with two replicas on one node an `exec` and a port. Give a portless host app a port. Move host app `cache` onto the port `queue` already holds on their shared node. Every one of those placements still "held" by the old test, which asks whether the node is alive, ready, capable and roomy. The node then refused or failed to bind the newcomer forever, and since that's not a capacity refusal, nothing ever moved it.
+
+So the leader's pass now asks a second question of a host app's committed placements, `host_port_collisions`, both when it decides whether the app has converged and when it picks which placements to keep. A placement collides if a lower ordinal of the same app is on the same node, or if another app holds the port there. "Holds" needs a tie-break that can't flip, or two apps would take turns evicting each other. The node's own report decides first: each running instance reports the host port it holds, and the cache now keeps that as `reported_ports`. Whoever the node says holds the port keeps it. Before any report (both apps freshly committed), the first app by id keeps it, which is arbitrary but the same on every pass and every leader. A colliding placement isn't kept, and it isn't left "stranded" either: the usual rule that a replica with nowhere to go stays where it was assumes it could still be running there, and this one can't.
+
+Doesn't moving a replica risk leaving its data behind? An app with a managed volume keeps its data on the node it ran on, and the scheduler never moves it to a node that would start it on an empty volume (#423). A second review worried that a colliding volume replica would be moved anyway, and for a while we kept such replicas waiting at home instead. A third review asked whether the case could happen at all, and it can't: validation refuses `volumes` on an `exec` or `script` app (#701), because the process runtime never mounts anything, so no host app has a managed volume to leave behind. We took the waiting code out again. A test, `a_host_app_with_a_port_cannot_have_a_managed_volume`, now pins the refusal the scheduler relies on, so whoever lifts it finds out what else has to change. Code for a case that can't happen still has to be read, tested and kept true, and here it would have needed a per-replica home in council state to be right.
+
+The reported ports fixed a smaller gap too. A deleted app, or one that changed its port, vanished from the cache's port map at once, but its instance holds the old port until the node stops it, and placing into that window earned a refusal and a retry. Counting what nodes report closes it, and it catches a port the node published for a container as well, which a host app couldn't take either. That widened the reason's wording to `every node that could run it already has its port taken`.
+
+Fixing the scheduler broke two cluster tests, which was the point. `losing_the_leader_node_places_only_its_replica_on_the_survivors` and `a_killed_worker_has_its_replica_rescheduled_on_the_survivors` both ran a three-replica host app on port 8080 and asserted it came back to three replicas on two nodes. That's the bug, written down as a requirement. Their subject is rescheduling, not ports, so their `web` lost its `port` and kept its spread. A new test, `a_host_apps_port_holds_one_instance_per_node`, does the opposite: `testapp`, a real HTTP server, as a host app pinned by label to one node, with two replicas and then a second app on the same port. One replica runs and keeps answering on the port; the other replica and the rival app wait with `host_port_taken`, and no second process ever tries to bind. The unit tests cover the filter, the reason's order (a node with the port free but no room still says "no room"), the daemon set, and a property test that runs random mixes of host and image apps over a pass and checks that no node ever ends up with two instances needing one host port.
 
 ## Wiring it all together
 

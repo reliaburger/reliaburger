@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "scenario": "jobs-containers",
+  "started_at": "2026-12-01T11:13:03Z",
+  "requested_seconds": 3600,
+  "concurrency": 27,
+  "cpu_request_millicores": 25,
+  "cpu_limit_millicores": 1000,
+  "memory_bytes": 33554432,
+  "receipt_chunk_size": 1,
+  "image": "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028",
+  "executable": null,
+  "executable_sha256": null,
+  "measurement_boundary": "configured cluster; concurrency is per node; unique accepted outcomes received before the monotonic cutoff; submission and cold executor/image startup are included; 10m/8Mi helper reservation for shared/host; remote host executable hash is unknown; compare on the same node and byte-identical BusyBox",
+  "unique_accepted_successes": 7499,
+  "verified_successes": 0,
+  "terminal_failures": 0,
+  "accepted_retries": 0,
+  "post_cutoff_drained": 0,
+  "batch_ids": [
+    43
+  ],
+  "active_submissions": [
+    43
+  ],
+  "drain_proofs": [
+    {
+      "batch_id": 43,
+      "done": true,
+      "held": 0,
+      "active_commands": 0
+    }
+  ],
+  "last_accepted_sample_seconds": 3599.67301125,
+  "submission_names": [
+    "bench-jobs-b2c983379ef4817e758652743dcad7a9"
+  ],
+  "measurement_complete": true,
+  "interrupted": false,
+  "cleanup_verified": true,
+  "cleanup_failed_submissions": [],
+  "error": null,
+  "elapsed_including_drain_seconds": 3621.372425125,
+  "successes_per_second": 2.0830555555555557,
+  "extrapolated_runs_per_day": 179976.0,
+  "daily_projection": "extrapolation from this window; not an observed daily total",
+  "qualified_100m_per_day": false,
+  "per_node": {
+    "tolerance_percent": 20,
+    "balanced": true,
+    "nodes": [
+      {
+        "node": "wyse-1",
+        "slots": 27,
+        "successes": 2593,
+        "successes_per_second": 0.7202777777777778,
+        "share_percent": 34.568724170110656,
+        "fair_share_percent": 33.33333333333333,
+        "over_fair_share": false,
+        "counters_restarted": false
+      },
+      {
+        "node": "wyse-2",
+        "slots": 27,
+        "successes": 2311,
+        "successes_per_second": 0.6419444444444444,
+        "share_percent": 30.80922543660845,
+        "fair_share_percent": 33.33333333333333,
+        "over_fair_share": false,
+        "counters_restarted": false
+      },
+      {
+        "node": "wyse-3",
+        "slots": 27,
+        "successes": 2597,
+        "successes_per_second": 0.7213888888888889,
+        "share_percent": 34.622050393280894,
+        "fair_share_percent": 33.33333333333333,
+        "over_fair_share": false,
+        "counters_restarted": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,402 @@
+### 2026-12-01T08:40:36Z [laptop] jobs throughput on the Wyse cluster (maintainer: 'rerun the jobs throughput test on real hardware, ~8h today'). Scale nginx to 1 to free CPU.
+  app nginx: committed to the cluster
+scaled nginx to 1 replica; `relish apps nginx` shows them start or stop
+applying the app's file again puts back the file's count
+NODE                 ADDRESS                STATE            COUNCIL  LEADER  VERSION      CPU   MEM  DISK  ALLOCATED
+wyse-1               10.77.0.11:9443        alive            yes      yes     v0.3.5        6%   25%    6%  cpu 0% mem 0%
+wyse-2               10.77.0.12:9443        alive            yes      -       v0.3.5       25%   27%    6%  cpu 0% mem 0%
+wyse-3               10.77.0.13:9443        alive            yes      -       v0.3.5       20%   26%    6%  cpu 57% mem 2%
+### 2026-12-01T08:40:56Z sanity: jobs-containers 30 s from the Mac
+jobs-containers: 30 seconds, concurrency 27 per node; submission and cold startup are inside the window; positive drain follows it
+1.2s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+6.2s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+11.4s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+16.4s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+21.6s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+26.9s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+jobs-containers: 1 unique accepted successes in 30 seconds (0.0/s)
+0 failures, 0 retries; cleanup verified
+2.9k runs/day extrapolated — not an observed daily total
+per node (successes each node reported; fair share by slots, +20% allowed): UNBALANCED
+  wyse-1        0.0/s    0.0% of successes, fair  33.3%, 27 slots
+  wyse-2        0.0/s    0.0% of successes, fair  33.3%, 27 slots
+  wyse-3        0.0/s  100.0% of successes, fair  33.3%, 27 slots  OVER FAIR SHARE
+### 2026-12-01T08:41:41Z sanity 2: jobs-containers 60 s (image now pulled)
+jobs-containers: 60 seconds, concurrency 27 per node; submission and cold startup are inside the window; positive drain follows it
+0.1s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+5.7s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+10.9s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+15.9s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+21.2s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+26.3s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+31.4s: 1 unique accepted successes, 0 failures, 0 retries; 0.0/s
+36.6s: 67 unique accepted successes, 0 failures, 0 retries; 1.8/s
+41.8s: 81 unique accepted successes, 0 failures, 0 retries; 1.9/s
+46.9s: 81 unique accepted successes, 0 failures, 0 retries; 1.7/s
+52.1s: 81 unique accepted successes, 0 failures, 0 retries; 1.6/s
+57.4s: 81 unique accepted successes, 0 failures, 0 retries; 1.4/s
+jobs-containers: 81 unique accepted successes in 60 seconds (1.4/s)
+0 failures, 0 retries; cleanup verified
+116.6k runs/day extrapolated — not an observed daily total
+per node (successes each node reported; fair share by slots, +20% allowed): balanced
+  wyse-1        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+  wyse-2        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+  wyse-3        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+### 2026-12-01T08:43:32Z jobs-vm-baseline 60 s on wyse-3 (relish 0.3.4 linux-x86_64, verified SHA256SUMS)
+jobs-vm-baseline: 60 seconds, concurrency 27 locally; image/executable preparation precedes the window; positive drain follows it
+preparing the pinned BusyBox image in the local cache; excluded from the raw window
+0.0s: 1 raw successful exits within the window; 0 failures
+5.0s: 4664 raw successful exits within the window; 0 failures
+10.0s: 9310 raw successful exits within the window; 0 failures
+15.0s: 13965 raw successful exits within the window; 0 failures
+20.0s: 18619 raw successful exits within the window; 0 failures
+25.1s: 23299 raw successful exits within the window; 0 failures
+30.1s: 27928 raw successful exits within the window; 0 failures
+35.1s: 32603 raw successful exits within the window; 0 failures
+40.1s: 37295 raw successful exits within the window; 0 failures
+45.1s: 41965 raw successful exits within the window; 0 failures
+50.1s: 46648 raw successful exits within the window; 0 failures
+55.1s: 51290 raw successful exits within the window; 0 failures
+jobs-vm-baseline: 55940 raw successful exits in 60 seconds (932.3/s)
+0 failures, 0 retries; cleanup verified
+80.6M runs/day extrapolated — not an observed daily total
+### 2026-12-01T08:44:38Z jobs-shared-containers 60 s from the Mac
+jobs-shared-containers: 60 seconds, concurrency 27 per node; submission and cold startup are inside the window; positive drain follows it
+0.1s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+5.3s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+10.5s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+15.6s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+20.7s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+25.8s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+30.8s: 1000 unique accepted successes, 0 failures, 0 retries; 32.4/s
+35.8s: 7000 unique accepted successes, 0 failures, 0 retries; 195.4/s
+41.1s: 15000 unique accepted successes, 0 failures, 0 retries; 365.3/s
+46.1s: 22000 unique accepted successes, 0 failures, 0 retries; 477.1/s
+51.1s: 29000 unique accepted successes, 0 failures, 0 retries; 567.2/s
+56.1s: 35000 unique accepted successes, 0 failures, 0 retries; 623.5/s
+jobs-shared-containers: 41000 unique accepted successes in 60 seconds (683.3/s)
+0 failures, 0 retries; cleanup verified
+59M runs/day extrapolated — not an observed daily total
+per node (successes each node reported; fair share by slots, +20% allowed): balanced
+  wyse-1      224.1/s   31.6% of successes, fair  32.9%, 24 slots
+  wyse-2      257.2/s   36.3% of successes, fair  34.2%, 25 slots
+  wyse-3      228.0/s   32.1% of successes, fair  32.9%, 24 slots
+### 2026-12-01T08:46:08Z host-processes setup per node: busybox copy to /var/lib/reliaburger/cast/busybox, node.toml [process_workloads] allowed_binaries + mount_isolation=false (backup node.toml.pre-jobs), drop-in ExecStart --runtime mixed; one node at a time
+bash: line 5: python3: command not found
+bash: line 5: python3: command not found
+bash: line 5: python3: command not found
+== 10.77.0.13
+[process_workloads]
+allowed_binaries = ["/var/lib/reliaburger/cast/busybox"]
+mount_isolation = false
+active
+/var/lib/reliaburger/bin/bun --cluster --runtime mixed --config /etc/reliaburger/node.toml --listen 0.0.0.0:9117 
+== 10.77.0.12
+[process_workloads]
+allowed_binaries = ["/var/lib/reliaburger/cast/busybox"]
+mount_isolation = false
+active
+/var/lib/reliaburger/bin/bun --cluster --runtime mixed --config /etc/reliaburger/node.toml --listen 0.0.0.0:9117 
+== 10.77.0.11
+[process_workloads]
+allowed_binaries = ["/var/lib/reliaburger/cast/busybox"]
+mount_isolation = false
+active
+/var/lib/reliaburger/bin/bun --cluster --runtime mixed --config /etc/reliaburger/node.toml --listen 0.0.0.0:9117 
+### 2026-12-01T08:49:18Z jobs-host-processes 60 s from the Mac, --exec /var/lib/reliaburger/cast/busybox
+jobs-host-processes: 60 seconds, concurrency 27 per node; submission and cold startup are inside the window; positive drain follows it
+0.2s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+5.2s: 3000 unique accepted successes, 0 failures, 0 retries; 578.5/s
+10.4s: 12000 unique accepted successes, 0 failures, 0 retries; 1159.2/s
+15.4s: 21000 unique accepted successes, 0 failures, 0 retries; 1361.8/s
+20.6s: 30000 unique accepted successes, 0 failures, 0 retries; 1458.3/s
+25.7s: 39000 unique accepted successes, 0 failures, 0 retries; 1517.4/s
+30.8s: 48000 unique accepted successes, 0 failures, 0 retries; 1558.1/s
+35.9s: 59000 unique accepted successes, 0 failures, 0 retries; 1642.8/s
+41.0s: 68000 unique accepted successes, 0 failures, 0 retries; 1656.7/s
+46.1s: 76000 unique accepted successes, 0 failures, 0 retries; 1647.2/s
+51.2s: 86000 unique accepted successes, 0 failures, 0 retries; 1678.3/s
+56.4s: 95000 unique accepted successes, 0 failures, 0 retries; 1683.6/s
+jobs-host-processes: 103000 unique accepted successes in 60 seconds (1716.7/s)
+0 failures, 0 retries; cleanup verified
+148.3M runs/day extrapolated — not an observed daily total
+per node (successes each node reported; fair share by slots, +20% allowed): balanced
+  wyse-1      574.9/s   33.1% of successes, fair  33.3%, 27 slots
+  wyse-2      589.3/s   33.9% of successes, fair  33.3%, 27 slots
+  wyse-3      574.2/s   33.0% of successes, fair  33.3%, 27 slots
+### 2026-12-01T08:50:43Z [jobs-8h] begin; ends 2026-12-01T16:50:43Z
+08:50:43 10.77.0.11 memavail_kb=1403936 bun_rss_kb=213280 sectors_w=19693440 root_use=7 load="17.46 11.47 6.76"
+08:50:44 10.77.0.12 memavail_kb=1353912 bun_rss_kb=214092 sectors_w=5786488 root_use=7 load="18.58 11.67 6.60"
+08:50:44 10.77.0.13 memavail_kb=1467384 bun_rss_kb=152812 sectors_w=19717280 root_use=7 load="16.86 12.32 7.43"
+### 2026-12-01T08:50:45Z [jobs-8h] start jobs-vm-baseline 60s -> results/jobs/r1-vm-baseline.json
+55.1s: 51951 raw successful exits within the window; 0 failures
+jobs-vm-baseline: 56626 raw successful exits in 60 seconds (943.8/s)
+0 failures, 0 retries; cleanup verified
+81.5M runs/day extrapolated — not an observed daily total
+08:51:46 10.77.0.11 memavail_kb=1403844 bun_rss_kb=213444 sectors_w=19700000 root_use=7 load="5.96 9.24 6.31"
+08:51:47 10.77.0.12 memavail_kb=1360172 bun_rss_kb=214204 sectors_w=5793680 root_use=7 load="6.44 9.44 6.17"
+08:51:47 10.77.0.13 memavail_kb=1453520 bun_rss_kb=152884 sectors_w=19722688 root_use=7 load="19.36 14.03 8.34"
+### 2026-12-01T08:51:47Z [jobs-8h] start jobs-containers 60s -> results/jobs/r1-containers.json
+56.4s: 84 unique accepted successes, 0 failures, 0 retries; 1.5/s
+jobs-containers: 84 unique accepted successes in 60 seconds (1.4/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1        0.5/s   32.1% of successes, fair  33.3%, 27 slots
+  wyse-2        0.5/s   35.7% of successes, fair  33.3%, 27 slots
+  wyse-3        0.5/s   32.1% of successes, fair  33.3%, 27 slots
+08:53:01 10.77.0.11 memavail_kb=1368524 bun_rss_kb=234112 sectors_w=20976368 root_use=7 load="25.40 14.94 8.55"
+08:53:01 10.77.0.12 memavail_kb=1310312 bun_rss_kb=228624 sectors_w=7386368 root_use=7 load="22.13 13.88 7.99"
+08:53:01 10.77.0.13 memavail_kb=1388488 bun_rss_kb=218080 sectors_w=20991616 root_use=7 load="29.84 18.63 10.39"
+### 2026-12-01T08:53:02Z [jobs-8h] start jobs-shared-containers 60s -> results/jobs/r1-shared-containers.json
+56.7s: 34000 unique accepted successes, 0 failures, 0 retries; 599.6/s
+jobs-shared-containers: 39000 unique accepted successes in 60 seconds (650.0/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      222.1/s   32.7% of successes, fair  33.3%, 24 slots
+  wyse-2      240.6/s   35.4% of successes, fair  33.3%, 24 slots
+  wyse-3      217.1/s   31.9% of successes, fair  33.3%, 24 slots
+08:54:09 10.77.0.11 memavail_kb=1326028 bun_rss_kb=235636 sectors_w=21791600 root_use=7 load="30.42 18.46 10.20"
+08:54:09 10.77.0.12 memavail_kb=1303476 bun_rss_kb=229632 sectors_w=8204968 root_use=7 load="29.34 18.07 9.89"
+08:54:10 10.77.0.13 memavail_kb=1358888 bun_rss_kb=220576 sectors_w=21828744 root_use=7 load="28.89 21.08 11.87"
+### 2026-12-01T08:54:10Z [jobs-8h] start jobs-host-processes 60s -> results/jobs/r1-host-processes.json
+56.4s: 96000 unique accepted successes, 0 failures, 0 retries; 1702.5/s
+jobs-host-processes: 100000 unique accepted successes in 60 seconds (1666.7/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      567.0/s   33.0% of successes, fair  33.3%, 27 slots
+  wyse-2      582.0/s   33.9% of successes, fair  33.3%, 27 slots
+  wyse-3      567.3/s   33.1% of successes, fair  33.3%, 27 slots
+08:55:12 10.77.0.11 memavail_kb=1390580 bun_rss_kb=235732 sectors_w=22157840 root_use=7 load="34.47 21.72 11.87"
+08:55:12 10.77.0.12 memavail_kb=1312740 bun_rss_kb=243188 sectors_w=8554472 root_use=7 load="35.84 21.99 11.75"
+08:55:13 10.77.0.13 memavail_kb=1383436 bun_rss_kb=220792 sectors_w=22191376 root_use=7 load="34.72 24.25 13.54"
+### 2026-12-01T08:55:14Z [jobs-8h] start jobs-vm-baseline 60s -> results/jobs/r2-vm-baseline.json
+55.1s: 51563 raw successful exits within the window; 0 failures
+jobs-vm-baseline: 56222 raw successful exits in 60 seconds (937.0/s)
+0 failures, 0 retries; cleanup verified
+81M runs/day extrapolated — not an observed daily total
+08:56:15 10.77.0.11 memavail_kb=1385528 bun_rss_kb=235044 sectors_w=22164896 root_use=7 load="11.87 17.52 11.08"
+08:56:15 10.77.0.12 memavail_kb=1319548 bun_rss_kb=243216 sectors_w=8560024 root_use=7 load="12.14 17.70 10.96"
+08:56:16 10.77.0.13 memavail_kb=1389424 bun_rss_kb=219872 sectors_w=22198176 root_use=7 load="25.91 23.48 13.99"
+### 2026-12-01T08:56:16Z [jobs-8h] start jobs-containers 60s -> results/jobs/r2-containers.json
+57.4s: 81 unique accepted successes, 0 failures, 0 retries; 1.4/s
+jobs-containers: 81 unique accepted successes in 60 seconds (1.4/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+  wyse-2        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+  wyse-3        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+08:57:25 10.77.0.11 memavail_kb=1331676 bun_rss_kb=235568 sectors_w=23441632 root_use=7 load="26.61 21.10 12.81"
+08:57:25 10.77.0.12 memavail_kb=1273576 bun_rss_kb=244096 sectors_w=9825816 root_use=7 load="26.39 21.29 12.72"
+08:57:26 10.77.0.13 memavail_kb=1361576 bun_rss_kb=220696 sectors_w=23511088 root_use=7 load="31.52 26.05 15.59"
+### 2026-12-01T08:57:26Z [jobs-8h] start jobs-shared-containers 60s -> results/jobs/r2-shared-containers.json
+57.2s: 35000 unique accepted successes, 0 failures, 0 retries; 612.0/s
+jobs-shared-containers: 40000 unique accepted successes in 60 seconds (666.7/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      225.8/s   32.9% of successes, fair  32.9%, 24 slots
+  wyse-2      238.1/s   34.7% of successes, fair  32.9%, 24 slots
+  wyse-3      222.3/s   32.4% of successes, fair  34.2%, 25 slots
+08:58:33 10.77.0.11 memavail_kb=1336688 bun_rss_kb=235568 sectors_w=24257776 root_use=7 load="31.38 23.57 14.22"
+08:58:33 10.77.0.12 memavail_kb=1320760 bun_rss_kb=204848 sectors_w=10646112 root_use=7 load="32.60 24.11 14.28"
+08:58:34 10.77.0.13 memavail_kb=1358772 bun_rss_kb=223008 sectors_w=24366408 root_use=7 load="31.46 27.19 16.70"
+### 2026-12-01T08:58:34Z [jobs-8h] start jobs-host-processes 60s -> results/jobs/r2-host-processes.json
+56.6s: 95000 unique accepted successes, 0 failures, 0 retries; 1679.6/s
+jobs-host-processes: 100000 unique accepted successes in 60 seconds (1666.7/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      565.1/s   33.0% of successes, fair  33.3%, 27 slots
+  wyse-2      580.8/s   33.9% of successes, fair  33.3%, 27 slots
+  wyse-3      567.7/s   33.1% of successes, fair  33.3%, 27 slots
+08:59:36 10.77.0.11 memavail_kb=1358388 bun_rss_kb=235356 sectors_w=24610328 root_use=7 load="32.16 25.43 15.51"
+08:59:36 10.77.0.12 memavail_kb=1304240 bun_rss_kb=248956 sectors_w=10999904 root_use=7 load="32.52 25.73 15.50"
+08:59:37 10.77.0.13 memavail_kb=1392504 bun_rss_kb=223160 sectors_w=24724480 root_use=7 load="35.35 28.90 17.99"
+### 2026-12-01T08:59:38Z [jobs-8h] start jobs-vm-baseline 60s -> results/jobs/r3-vm-baseline.json
+55.1s: 51516 raw successful exits within the window; 0 failures
+jobs-vm-baseline: 56144 raw successful exits in 60 seconds (935.7/s)
+0 failures, 0 retries; cleanup verified
+80.8M runs/day extrapolated — not an observed daily total
+09:00:39 10.77.0.11 memavail_kb=1378180 bun_rss_kb=234764 sectors_w=24616000 root_use=7 load="12.29 20.91 14.57"
+09:00:39 10.77.0.12 memavail_kb=1316560 bun_rss_kb=249104 sectors_w=11007304 root_use=7 load="11.18 20.74 14.47"
+09:00:40 10.77.0.13 memavail_kb=1380712 bun_rss_kb=222660 sectors_w=24731432 root_use=7 load="24.56 27.22 18.16"
+### 2026-12-01T09:00:40Z [jobs-8h] start jobs-containers 60s -> results/jobs/r3-containers.json
+56.9s: 81 unique accepted successes, 0 failures, 0 retries; 1.4/s
+jobs-containers: 81 unique accepted successes in 60 seconds (1.4/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+  wyse-2        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+  wyse-3        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+09:01:49 10.77.0.11 memavail_kb=1330800 bun_rss_kb=235312 sectors_w=25888760 root_use=7 load="27.34 23.48 15.91"
+09:01:49 10.77.0.12 memavail_kb=1261436 bun_rss_kb=249968 sectors_w=12291080 root_use=7 load="26.71 23.46 15.83"
+09:01:50 10.77.0.13 memavail_kb=1363400 bun_rss_kb=223044 sectors_w=25989368 root_use=7 load="31.06 28.94 19.44"
+### 2026-12-01T09:01:50Z [jobs-8h] start jobs-shared-containers 60s -> results/jobs/r3-shared-containers.json
+57.0s: 34000 unique accepted successes, 0 failures, 0 retries; 596.9/s
+jobs-shared-containers: 40000 unique accepted successes in 60 seconds (666.7/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      223.6/s   32.8% of successes, fair  34.2%, 25 slots
+  wyse-2      235.3/s   34.5% of successes, fair  32.9%, 24 slots
+  wyse-3      222.4/s   32.6% of successes, fair  32.9%, 24 slots
+09:02:57 10.77.0.11 memavail_kb=1331840 bun_rss_kb=235696 sectors_w=26690336 root_use=7 load="31.24 25.44 17.14"
+09:02:57 10.77.0.12 memavail_kb=1259964 bun_rss_kb=249992 sectors_w=13136072 root_use=7 load="32.88 25.84 17.20"
+09:02:57 10.77.0.13 memavail_kb=1343256 bun_rss_kb=227928 sectors_w=26827960 root_use=7 load="31.10 29.47 20.27"
+### 2026-12-01T09:02:58Z [jobs-8h] start jobs-host-processes 60s -> results/jobs/r3-host-processes.json
+56.9s: 94000 unique accepted successes, 0 failures, 0 retries; 1653.3/s
+jobs-host-processes: 100000 unique accepted successes in 60 seconds (1666.7/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      561.5/s   32.9% of successes, fair  33.3%, 27 slots
+  wyse-2      582.1/s   34.1% of successes, fair  33.3%, 27 slots
+  wyse-3      562.8/s   33.0% of successes, fair  33.3%, 27 slots
+09:04:00 10.77.0.11 memavail_kb=1378252 bun_rss_kb=235804 sectors_w=27059120 root_use=7 load="33.20 27.43 18.41"
+09:04:00 10.77.0.12 memavail_kb=1312888 bun_rss_kb=250016 sectors_w=13495640 root_use=7 load="33.11 27.52 18.38"
+09:04:01 10.77.0.13 memavail_kb=1384020 bun_rss_kb=228040 sectors_w=27183576 root_use=7 load="33.04 30.52 21.27"
+### 2026-12-01T09:04:02Z [jobs-8h] start jobs-vm-baseline 60s -> results/jobs/r4-vm-baseline.json
+55.1s: 51498 raw successful exits within the window; 0 failures
+jobs-vm-baseline: 56154 raw successful exits in 60 seconds (935.9/s)
+0 failures, 0 retries; cleanup verified
+80.9M runs/day extrapolated — not an observed daily total
+09:05:03 10.77.0.11 memavail_kb=1387676 bun_rss_kb=234960 sectors_w=27066224 root_use=7 load="12.19 22.44 17.25"
+09:05:03 10.77.0.12 memavail_kb=1320872 bun_rss_kb=253500 sectors_w=13506024 root_use=7 load="12.21 22.52 17.23"
+09:05:04 10.77.0.13 memavail_kb=1377196 bun_rss_kb=227500 sectors_w=27189872 root_use=7 load="23.86 28.37 21.15"
+### 2026-12-01T09:05:04Z [jobs-8h] start jobs-containers 60s -> results/jobs/r4-containers.json
+57.3s: 81 unique accepted successes, 0 failures, 0 retries; 1.4/s
+jobs-containers: 81 unique accepted successes in 60 seconds (1.4/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+  wyse-2        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+  wyse-3        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+09:06:13 10.77.0.11 memavail_kb=1348144 bun_rss_kb=235608 sectors_w=28338088 root_use=7 load="28.78 25.22 18.59"
+09:06:13 10.77.0.12 memavail_kb=1278196 bun_rss_kb=254000 sectors_w=14848304 root_use=7 load="27.40 24.92 18.45"
+09:06:14 10.77.0.13 memavail_kb=1379652 bun_rss_kb=228056 sectors_w=28460488 root_use=7 load="35.77 30.82 22.48"
+### 2026-12-01T09:06:14Z [jobs-8h] start jobs-shared-containers 60s -> results/jobs/r4-shared-containers.json
+57.3s: 37000 unique accepted successes, 0 failures, 0 retries; 646.1/s
+jobs-shared-containers: 40000 unique accepted successes in 60 seconds (666.7/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      224.7/s   32.7% of successes, fair  32.9%, 24 slots
+  wyse-2      236.3/s   34.4% of successes, fair  34.2%, 25 slots
+  wyse-3      226.4/s   32.9% of successes, fair  32.9%, 24 slots
+09:07:21 10.77.0.11 memavail_kb=1326036 bun_rss_kb=235608 sectors_w=29142088 root_use=7 load="31.54 27.07 19.73"
+09:07:21 10.77.0.12 memavail_kb=1265256 bun_rss_kb=254020 sectors_w=15690512 root_use=7 load="26.58 25.48 19.13"
+09:07:22 10.77.0.13 memavail_kb=1340332 bun_rss_kb=220620 sectors_w=29272376 root_use=7 load="34.49 31.41 23.29"
+### 2026-12-01T09:07:22Z [jobs-8h] start jobs-host-processes 60s -> results/jobs/r4-host-processes.json
+57.2s: 95000 unique accepted successes, 0 failures, 0 retries; 1660.5/s
+jobs-host-processes: 100000 unique accepted successes in 60 seconds (1666.7/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      566.1/s   33.1% of successes, fair  33.3%, 27 slots
+  wyse-2      580.8/s   33.9% of successes, fair  33.3%, 27 slots
+  wyse-3      564.2/s   33.0% of successes, fair  33.3%, 27 slots
+09:08:23 10.77.0.11 memavail_kb=1369560 bun_rss_kb=236148 sectors_w=29506472 root_use=7 load="34.70 28.85 20.80"
+09:08:24 10.77.0.12 memavail_kb=1337104 bun_rss_kb=211708 sectors_w=16046608 root_use=7 load="33.85 27.76 20.31"
+09:08:24 10.77.0.13 memavail_kb=1383556 bun_rss_kb=224336 sectors_w=29633976 root_use=7 load="33.90 32.02 24.06"
+### 2026-12-01T09:08:26Z [jobs-8h] start jobs-vm-baseline 60s -> results/jobs/r5-vm-baseline.json
+55.1s: 51413 raw successful exits within the window; 0 failures
+jobs-vm-baseline: 56049 raw successful exits in 60 seconds (934.1/s)
+0 failures, 0 retries; cleanup verified
+80.7M runs/day extrapolated — not an observed daily total
+09:09:27 10.77.0.11 memavail_kb=1401340 bun_rss_kb=227012 sectors_w=29513416 root_use=7 load="11.80 23.22 19.40"
+09:09:27 10.77.0.12 memavail_kb=1317340 bun_rss_kb=248600 sectors_w=16055144 root_use=7 load="11.68 22.40 18.96"
+09:09:28 10.77.0.13 memavail_kb=1373128 bun_rss_kb=224648 sectors_w=29641440 root_use=7 load="25.60 29.96 23.84"
+### 2026-12-01T09:09:28Z [jobs-8h] start jobs-containers 60s -> results/jobs/r5-containers.json
+57.1s: 81 unique accepted successes, 0 failures, 0 retries; 1.4/s
+jobs-containers: 81 unique accepted successes in 60 seconds (1.4/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+  wyse-2        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+  wyse-3        0.5/s   33.3% of successes, fair  33.3%, 27 slots
+09:10:37 10.77.0.11 memavail_kb=1357236 bun_rss_kb=233604 sectors_w=30756048 root_use=7 load="29.28 26.12 20.69"
+09:10:37 10.77.0.12 memavail_kb=1266660 bun_rss_kb=254476 sectors_w=17366120 root_use=7 load="28.48 25.43 20.28"
+09:10:38 10.77.0.13 memavail_kb=1353444 bun_rss_kb=226192 sectors_w=30896056 root_use=7 load="34.17 31.66 24.88"
+### 2026-12-01T09:10:38Z [jobs-8h] start jobs-shared-containers 60s -> results/jobs/r5-shared-containers.json
+57.4s: 37000 unique accepted successes, 0 failures, 0 retries; 644.1/s
+jobs-shared-containers: 39000 unique accepted successes in 60 seconds (650.0/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      222.5/s   32.7% of successes, fair  34.2%, 25 slots
+  wyse-2      233.9/s   34.4% of successes, fair  32.9%, 24 slots
+  wyse-3      223.6/s   32.9% of successes, fair  32.9%, 24 slots
+09:11:45 10.77.0.11 memavail_kb=1318452 bun_rss_kb=234032 sectors_w=31578152 root_use=7 load="29.72 27.13 21.44"
+09:11:45 10.77.0.12 memavail_kb=1259896 bun_rss_kb=254556 sectors_w=18208400 root_use=7 load="30.63 26.95 21.19"
+09:11:46 10.77.0.13 memavail_kb=1345636 bun_rss_kb=226940 sectors_w=31692880 root_use=7 load="31.22 31.47 25.32"
+### 2026-12-01T09:11:46Z [jobs-8h] start jobs-host-processes 60s -> results/jobs/r5-host-processes.json
+56.8s: 96000 unique accepted successes, 0 failures, 0 retries; 1690.6/s
+jobs-host-processes: 100000 unique accepted successes in 60 seconds (1666.7/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      565.8/s   33.1% of successes, fair  33.3%, 27 slots
+  wyse-2      583.0/s   34.1% of successes, fair  33.3%, 27 slots
+  wyse-3      562.6/s   32.9% of successes, fair  33.3%, 27 slots
+09:12:48 10.77.0.11 memavail_kb=1360560 bun_rss_kb=234516 sectors_w=31948696 root_use=7 load="35.16 29.17 22.51"
+09:12:48 10.77.0.12 memavail_kb=1300168 bun_rss_kb=254612 sectors_w=18558024 root_use=7 load="35.89 29.17 22.32"
+09:12:49 10.77.0.13 memavail_kb=1365996 bun_rss_kb=231280 sectors_w=32060912 root_use=7 load="36.69 32.91 26.19"
+### 2026-12-01T09:12:49Z [jobs-8h] part 1 done; part 2: 1-hour windows
+### 2026-12-01T09:12:50Z [jobs-8h] start jobs-host-processes 3600s -> results/jobs/w1-host-processes-3600s.json
+3594.9s: 6373000 unique accepted successes, 0 failures, 0 retries; 1772.8/s
+jobs-host-processes: 6382000 unique accepted successes in 3600 seconds (1772.8/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      589.3/s   33.2% of successes, fair  33.3%, 27 slots
+  wyse-2      596.0/s   33.6% of successes, fair  33.3%, 27 slots
+  wyse-3      587.9/s   33.2% of successes, fair  33.3%, 27 slots
+10:12:52 10.77.0.11 memavail_kb=1371648 bun_rss_kb=226504 sectors_w=48290888 root_use=7 load="38.00 38.77 38.41"
+10:12:52 10.77.0.12 memavail_kb=1315700 bun_rss_kb=239804 sectors_w=34866456 root_use=8 load="38.04 38.87 38.43"
+10:12:53 10.77.0.13 memavail_kb=1372064 bun_rss_kb=226196 sectors_w=48505864 root_use=7 load="39.38 38.27 37.71"
+### 2026-12-01T10:12:54Z [jobs-8h] start jobs-shared-containers 3600s -> results/jobs/w2-shared-containers-3600s.json
+3595.2s: 4666000 unique accepted successes, 0 failures, 0 retries; 1297.8/s
+jobs-shared-containers: 4673000 unique accepted successes in 3600 seconds (1298.1/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      439.8/s   33.9% of successes, fair  33.3%, 27 slots
+  wyse-2      419.4/s   32.3% of successes, fair  33.3%, 27 slots
+  wyse-3      439.2/s   33.8% of successes, fair  33.3%, 27 slots
+11:13:01 10.77.0.11 memavail_kb=1342224 bun_rss_kb=227984 sectors_w=63862768 root_use=7 load="35.10 34.91 34.77"
+11:13:01 10.77.0.12 memavail_kb=1276624 bun_rss_kb=248856 sectors_w=50123584 root_use=8 load="30.82 33.44 34.52"
+11:13:02 10.77.0.13 memavail_kb=1348348 bun_rss_kb=223640 sectors_w=64185920 root_use=7 load="32.22 33.92 34.48"
+### 2026-12-01T11:13:03Z [jobs-8h] start jobs-containers 3600s -> results/jobs/w3-containers-3600s.json
+3596.3s: 7495 unique accepted successes, 0 failures, 0 retries; 2.1/s
+jobs-containers: 7499 unique accepted successes in 3600 seconds (2.1/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1        0.7/s   34.6% of successes, fair  33.3%, 27 slots
+  wyse-2        0.6/s   30.8% of successes, fair  33.3%, 27 slots
+  wyse-3        0.7/s   34.6% of successes, fair  33.3%, 27 slots
+12:13:25 10.77.0.11 memavail_kb=1350860 bun_rss_kb=237660 sectors_w=133433400 root_use=7 load="30.08 34.53 35.61"
+12:13:25 10.77.0.12 memavail_kb=1307364 bun_rss_kb=252236 sectors_w=114544480 root_use=7 load="30.41 35.49 36.27"
+12:13:26 10.77.0.13 memavail_kb=1360908 bun_rss_kb=236704 sectors_w=133730360 root_use=7 load="33.10 34.87 35.13"
+### 2026-12-01T12:13:27Z [jobs-8h] start jobs-host-processes 3600s -> results/jobs/w4-host-processes-3600s.json
+3598.1s: 6126000 unique accepted successes, 0 failures, 0 retries; 1702.6/s
+jobs-host-processes: 6129000 unique accepted successes in 3600 seconds (1702.5/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      588.6/s   34.6% of successes, fair  33.3%, 27 slots
+  wyse-2      527.2/s   31.0% of successes, fair  33.3%, 27 slots
+  wyse-3      587.4/s   34.5% of successes, fair  33.3%, 27 slots
+13:13:29 10.77.0.11 memavail_kb=1370748 bun_rss_kb=234124 sectors_w=149604296 root_use=7 load="38.47 38.89 38.83"
+13:13:29 10.77.0.12 memavail_kb=1301820 bun_rss_kb=248904 sectors_w=129912456 root_use=8 load="34.20 36.90 38.34"
+13:13:30 10.77.0.13 memavail_kb=1378488 bun_rss_kb=226876 sectors_w=149977704 root_use=7 load="37.82 38.64 38.96"
+### 2026-12-01T13:13:31Z [jobs-8h] start jobs-shared-containers 3600s -> results/jobs/w5-shared-containers-3600s.json
+3597.3s: 4631000 unique accepted successes, 0 failures, 0 retries; 1287.4/s
+jobs-shared-containers: 4635000 unique accepted successes in 3600 seconds (1287.5/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      440.1/s   34.2% of successes, fair  33.3%, 27 slots
+  wyse-2      408.5/s   31.7% of successes, fair  33.3%, 27 slots
+  wyse-3      439.4/s   34.1% of successes, fair  33.3%, 27 slots
+14:13:38 10.77.0.11 memavail_kb=1337624 bun_rss_kb=235004 sectors_w=165030472 root_use=7 load="34.70 34.60 34.60"
+14:13:38 10.77.0.12 memavail_kb=1258564 bun_rss_kb=249024 sectors_w=144942208 root_use=8 load="30.61 33.20 33.88"
+14:13:39 10.77.0.13 memavail_kb=1345996 bun_rss_kb=226288 sectors_w=165438472 root_use=7 load="30.76 34.01 34.46"
+### 2026-12-01T14:13:40Z [jobs-8h] start jobs-containers 3600s -> results/jobs/w6-containers-3600s.json
+3566.5s: 7368 unique accepted successes, 0 failures, 0 retries; 2.1/s
+jobs-containers: 7374 unique accepted successes in 3600 seconds (2.0/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1        0.7/s   34.9% of successes, fair  33.3%, 27 slots
+  wyse-2        0.6/s   30.2% of successes, fair  33.3%, 27 slots
+  wyse-3        0.7/s   34.9% of successes, fair  33.3%, 27 slots
+15:13:32 10.77.0.11 memavail_kb=1348348 bun_rss_kb=244104 sectors_w=234502288 root_use=7 load="30.45 34.77 36.15"
+15:13:32 10.77.0.12 memavail_kb=1272644 bun_rss_kb=258724 sectors_w=207892720 root_use=7 load="31.56 35.43 35.75"
+15:13:33 10.77.0.13 memavail_kb=1378088 bun_rss_kb=231692 sectors_w=234855040 root_use=7 load="29.11 34.37 35.44"
+### 2026-12-01T15:13:34Z [jobs-8h] start jobs-host-processes 3600s -> results/jobs/w7-host-processes-3600s.json
+3599.9s: 6131000 unique accepted successes, 0 failures, 0 retries; 1703.1/s
+jobs-host-processes: 6131000 unique accepted successes in 3600 seconds (1703.1/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      588.0/s   34.5% of successes, fair  33.3%, 27 slots
+  wyse-2      528.5/s   31.0% of successes, fair  33.3%, 27 slots
+  wyse-3      587.1/s   34.5% of successes, fair  33.3%, 27 slots
+16:13:36 10.77.0.11 memavail_kb=1368952 bun_rss_kb=235416 sectors_w=250076248 root_use=7 load="35.06 36.95 37.94"
+16:13:36 10.77.0.12 memavail_kb=1311628 bun_rss_kb=250744 sectors_w=223112544 root_use=8 load="37.08 38.21 38.40"
+16:13:37 10.77.0.13 memavail_kb=1375356 bun_rss_kb=225456 sectors_w=250438952 root_use=7 load="38.10 38.29 38.47"
+### 2026-12-01T16:13:38Z [jobs-8h] start jobs-shared-containers 2106s -> results/jobs/w8-shared-containers-2106s.json
+2103.5s: 2691000 unique accepted successes, 0 failures, 0 retries; 1279.3/s
+jobs-shared-containers: 2694000 unique accepted successes in 2106 seconds (1279.2/s)
+0 failures, 0 retries; cleanup verified
+  wyse-1      436.9/s   34.1% of successes, fair  33.3%, 27 slots
+  wyse-2      406.7/s   31.8% of successes, fair  33.3%, 27 slots
+  wyse-3      436.4/s   34.1% of successes, fair  33.3%, 27 slots
+16:48:51 10.77.0.11 memavail_kb=1352416 bun_rss_kb=204840 sectors_w=259221432 root_use=7 load="31.24 34.22 34.82"
+16:48:51 10.77.0.12 memavail_kb=1273336 bun_rss_kb=229084 sectors_w=232401792 root_use=7 load="30.78 33.17 34.07"
+16:48:52 10.77.0.13 memavail_kb=1356364 bun_rss_kb=222760 sectors_w=259396304 root_use=7 load="33.31 34.54 35.05"
+### 2026-12-01T16:48:52Z [jobs-8h] done

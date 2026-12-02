@@ -977,6 +977,43 @@ Seven things to check before you start the fresh cluster:
   the 0.3.4 cluster runs
   ([#2452](https://github.com/reliaburger/reliaburger/issues/2452)).
 
+### Upgrading from 0.3.4
+
+0.3.5 can't roll onto a 0.3.4 cluster, which speaks protocol 62 and state
+format 77. Council state and the Raft request that records why an app can't
+be placed carry a new reason, `host_port_taken`
+([#2611](https://github.com/reliaburger/reliaburger/issues/2611)), which a
+0.3.4 node can't read; the full list is in `src/compatibility.rs`. The
+release makes one bump for all its changes, at its first wire or state
+change: the protocol moved from 62 to 63 and the state format from 77 to 78.
+Nodes refuse 62/77 peers and data directories, and a 0.3.4 leader refuses
+`relish upgrade start v0.3.5` before it records a run.
+
+The move is a fresh cluster, as [from 0.2.0](#upgrading-from-020), with the
+same steps and the same losses.
+
+Three things to check before you start the fresh cluster:
+
+- **One-node clusters.** They're reinstalled too. From 0.3.5 a one-node
+  cluster can upgrade itself
+  ([#2607](https://github.com/reliaburger/reliaburger/issues/2607)), but
+  only onto a later release with the same formats; a 0.3.4 one couldn't
+  have anyway, because 0.3.4's upgrade marker doesn't note that the node is
+  the only member.
+- **Appliance clusters.** Reinstall the machines on the 0.3.5 OS image with
+  `relish netboot` and `relish machines claim`. Don't run `relish os
+  upgrade` from a 0.3.4 image: 0.3.5's `relish` refuses the rollout because
+  the image's Bun speaks other formats, but 0.3.4's `relish` and Bun don't
+  check
+  ([#2566](https://github.com/reliaburger/reliaburger/issues/2566)).
+- **Host apps on a fixed port.** Placement now puts at most one instance of
+  a host app (`exec` or `script`) with a `port` on each node, and never two
+  host apps on one port there
+  ([#2611](https://github.com/reliaburger/reliaburger/issues/2611)). A host
+  app that asked for more replicas than it has nodes places one per node;
+  the rest wait with `host_port_taken`. Lower `replicas`, or give each app
+  its own port, before you apply it to the new cluster.
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub

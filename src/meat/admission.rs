@@ -29,7 +29,14 @@ pub fn app_requests(spec: &AppSpec) -> Resources {
 
 /// Reserve every committed placement using exact reported ordinals.
 /// A partial request credits only that amount, never the whole placement.
+/// Every app's host port is recorded too, so a node committed to a host
+/// app holds its port against the pass (#2611). What nodes report holding
+/// is recorded with their reports, so an instance whose app was deleted or
+/// changed its port still holds the old one until it stops.
 pub fn reserve_commitments(cache: &mut ClusterStateCache, desired: &DesiredState) {
+    for (app, spec) in &desired.apps {
+        cache.record_host_port(app, crate::meat::filter::host_port(spec));
+    }
     for (app, placements) in &desired.scheduling {
         for placement in placements {
             cache.reserve_committed_instance(
