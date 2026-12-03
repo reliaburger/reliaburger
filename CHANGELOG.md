@@ -11,9 +11,9 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
-## [Unreleased] - 0.3.5
+## [0.3.5] - 2026-12-03
 
-Not released yet: this is what the train carries.
+Proof: agent-guided setup and teardown over SSH, the gym as a benchmark any agent can run against Reliaburger and k3s, a worked-examples gallery, a lite profile for 1 GiB machines, and the Wyse lab's exit test. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5), [release log](docs/release-log.md#035-proof).
 
 ### Upgrading
 
@@ -65,6 +65,10 @@ Not released yet: this is what the train carries.
 - Placement knows a host app (`exec` or `script`) holds its `port` on the node. It no longer puts a second replica of a host app on a node that already runs one, where it failed to bind and restarted in a loop, or a different host app on a port another one holds there. A replica with nowhere to go waits with the reason `host_port_taken` (`every node that could run it already has its port taken`), and a placement a spec change left stacked on a port is moved or retired. Image apps are unaffected: the node publishes their port on a host port it picks. `examples/phase-1/proc-multi-app.toml` and `proc-full-featured.toml` now run one replica of their host app ([#2611](https://github.com/reliaburger/reliaburger/issues/2611)).
 - The appliance's systemd-networkd no longer manages container veths. Its `80-wired.network`, in the image and the installer, matched `Type=ether`, which a veth is too, so it configured every host-side `veth-*` and ran DHCP on each `vtc-*` peer until Bun moved it into the container: 762 networkd lines in 45 s of jobs on one Wyse 3040, and DHCP errors as the peer left. It now also matches `Kind=!veth`, so only physical NICs get DHCP ([#2620](https://github.com/reliaburger/reliaburger/issues/2620)).
 - Tests: `runc_roles` and `self_upgrade` find process owners with `pkill` and `pgrep` in the C locale, since on macOS they gave up at the first command line on the host that wasn't valid UTF-8 ([#2598](https://github.com/reliaburger/reliaburger/issues/2598)). `test_ports` checks that its lease range lies below the host's ephemeral ports, and `lima_forwards.py` refuses a VM that forwards guest wildcard binds into it. On macOS a child process could inherit a socket from the test's port check and hold the port, so `cluster_failover` leases a fresh block for a node whose gossip port is taken, if the test hasn't handed out its address yet ([#2597](https://github.com/reliaburger/reliaburger/issues/2597)). `owned_task_arrays` checks a retired executor only once its slot is back, since the pool may already have forgotten it ([#2612](https://github.com/reliaburger/reliaburger/issues/2612)). The `relish mcp` test hangs up and waits for `relish mcp` to exit before it returns, so nextest no longer reports a passing test as leaking ([#2616](https://github.com/reliaburger/reliaburger/issues/2616)).
+
+### Known issues
+
+- A thread that runs the agent loop can still block on the disk: a file close that runs on a Tokio worker, or a page fault while the filesystem journal is busy, holds up the runtime, so a deadline-bounded agent-loop turn runs past its deadline. Each jobs soak of the release gate had one such turn, of 1,061 ms and 1,221 ms against the 1 s budget ([#2565](https://github.com/reliaburger/reliaburger/issues/2565)).
 
 ## [0.3.4] - 2026-11-30
 
