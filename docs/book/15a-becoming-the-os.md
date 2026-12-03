@@ -519,6 +519,8 @@ let reinstall = state.reinstall
 
 `same_machine` is the rule the declined list already used: the same MAC or the same UUID, and two machines that say nothing about themselves are never the same. It now lives on `BootClient`, and the declined list and the reinstall list both call it.
 
+The log lines lagged behind, and the Wyse lab noticed (#2624): with `--reinstall` on, a machine that had already reinstalled in this run was logged as `exit (installed already; --reinstall to install again)`, advice to pass the flag that was already passed. The `AlreadyInstalled` arm of the `match` now has a guard, `BootDecision::AlreadyInstalled if state.reinstall =>`, ahead of the plain arm. A match guard is an extra `if` on a pattern: the arm runs only when the pattern matches *and* the condition holds, otherwise Rust tries the next arm, so the two wordings sit side by side and the compiler still checks that every `BootDecision` is handled. Under `--reinstall` the line is now `exit (reinstalled already in this run)`, and the "installed" line says it gets exit "for the rest of this run", not "from now on".
+
 #### Why a machine can't approve its own wipe
 
 Look at what each endpoint accepts. `POST /disk` takes lsblk output and returns a random ticket. It never returns a decision, and nothing in the body is a decision: the only thing a report can influence is whether the disk looks blank. `GET /disk/<ticket>` reads. There's no `PUT`, no `POST` to a ticket, no `?answer=yes`, and a test sends all four write methods to a ticket and expects `405 Method Not Allowed`. The decision comes from exactly two places: a line typed on the terminal's stdin, or the `--wipe` list on the command line. Neither is reachable over the network.
