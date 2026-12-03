@@ -215,7 +215,7 @@ install over them again. Their disks then hold Reliaburger OS, which counts
 as a used disk: each one waits for your yes, or for its `--wipe`. Each
 machine reinstalls once per run, so a machine whose firmware tries the
 network first boots its new install afterwards rather than installing
-again.
+again. The log says so: `exit (reinstalled already in this run)`.
 
 ### Serving from a Mac
 

@@ -190,6 +190,13 @@ async fn boot_script(
                 )
             }
         }
+        // Under `--reinstall`, a machine only gets here once it has
+        // installed in this run, so the hint to pass the flag would be wrong
+        // (#2624).
+        BootDecision::AlreadyInstalled if state.reinstall => (
+            EXIT_SCRIPT.to_string(),
+            "exit (reinstalled already in this run)".to_string(),
+        ),
         BootDecision::AlreadyInstalled => (
             EXIT_SCRIPT.to_string(),
             "exit (installed already; --reinstall to install again)".to_string(),
@@ -470,6 +477,9 @@ async fn remember(state: Arc<HttpState>, client: BootClient) {
     }
     let result = state.installed.lock().await.remember(&client, now);
     match result {
+        Ok(true) if state.reinstall => (state.log)(format!(
+            "http: {client} installed; it gets exit for the rest of this run"
+        )),
         Ok(true) => (state.log)(format!(
             "http: {client} installed; it gets exit from now on (--reinstall to install again)"
         )),
@@ -921,6 +931,55 @@ mod tests {
         let lines = f.lines.lock().unwrap().join("\n");
         assert!(
             lines.contains("installed again; it gets exit for the rest of this run"),
+            "{lines}"
+        );
+        // #2624: `--reinstall` is what's running, so the exit line can't
+        // tell the reader to pass it.
+        assert!(
+            lines.contains("exit (reinstalled already in this run)"),
+            "{lines}"
+        );
+        assert!(!lines.contains("--reinstall to install again"), "{lines}");
+    }
+
+    /// #2624: a machine new to the record, installed under `--reinstall`,
+    /// gets the same wording as one installed again.
+    #[tokio::test]
+    async fn reinstall_logs_a_first_install_as_this_run_only() {
+        let f = fixture_with(vec![], true);
+        let ticket = install_ticket(&f.state, MAC).await;
+        assert_eq!(
+            installed(&f.state, &format!("mac={MAC}&ticket={ticket}")).await,
+            StatusCode::OK
+        );
+        let (_, _, _, script) = get_path(&f.state, &boot_uri(MAC)).await;
+        assert_eq!(script, EXIT_SCRIPT.as_bytes());
+        let lines = f.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains("installed; it gets exit for the rest of this run"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("exit (reinstalled already in this run)"),
+            "{lines}"
+        );
+        assert!(!lines.contains("--reinstall to install again"), "{lines}");
+    }
+
+    /// Without `--reinstall`, the hint to pass it stays.
+    #[tokio::test]
+    async fn without_reinstall_an_installed_machine_is_told_how_to_install_again() {
+        let f = fixture_with(vec![], false);
+        let ticket = install_ticket(&f.state, MAC).await;
+        assert_eq!(
+            installed(&f.state, &format!("mac={MAC}&ticket={ticket}")).await,
+            StatusCode::OK
+        );
+        let (_, _, _, script) = get_path(&f.state, &boot_uri(MAC)).await;
+        assert_eq!(script, EXIT_SCRIPT.as_bytes());
+        let lines = f.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains("exit (installed already; --reinstall to install again)"),
             "{lines}"
         );
     }
