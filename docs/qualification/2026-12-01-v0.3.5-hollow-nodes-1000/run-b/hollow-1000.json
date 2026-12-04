@@ -1,0 +1,257 @@
+{
+  "plan": {
+    "hollow_nodes": 1000,
+    "council_members": 3,
+    "start_parallelism": 25,
+    "report_interval_secs": 5,
+    "steady_secs": 60,
+    "churn_fraction": 0.1
+  },
+  "host": "Apple M5 Max, 18 logical CPUs",
+  "started_at_unix": 1796098988,
+  "start_all_ms": 71653,
+  "gossip_converged_ms": 32657,
+  "council_sees_all_ms": 277,
+  "nodes_seeing_everyone": 1000,
+  "peers_seen_min": 1002,
+  "peers_seen_median": 1002,
+  "council_voters": 3,
+  "hollow_voters": 0,
+  "replicas": 1000,
+  "apply_ms": 16,
+  "first_replica_ms": 1590,
+  "all_replicas_ms": 13298,
+  "small_applies": {
+    "count": 20,
+    "errors": 0,
+    "p50": 23.641,
+    "p90": 41.582,
+    "p99": 77.856,
+    "max": 77.856
+  },
+  "raft_commit": [
+    {
+      "phase": "council-alone",
+      "latency": {
+        "count": 9,
+        "errors": 0,
+        "p50": 33.646,
+        "p90": 61.149,
+        "p99": 61.149,
+        "max": 61.149
+      }
+    },
+    {
+      "phase": "join",
+      "latency": {
+        "count": 102,
+        "errors": 0,
+        "p50": 26.424,
+        "p90": 42.729,
+        "p99": 79.39,
+        "max": 106.584
+      }
+    },
+    {
+      "phase": "deploy",
+      "latency": {
+        "count": 18,
+        "errors": 0,
+        "p50": 38.102,
+        "p90": 56.777,
+        "p99": 158.159,
+        "max": 158.159
+      }
+    },
+    {
+      "phase": "steady",
+      "latency": {
+        "count": 58,
+        "errors": 0,
+        "p50": 27.446,
+        "p90": 47.023,
+        "p99": 56.854,
+        "max": 56.854
+      }
+    },
+    {
+      "phase": "churn",
+      "latency": {
+        "count": 52,
+        "errors": 0,
+        "p50": 32.189,
+        "p90": 51.338,
+        "p99": 69.13,
+        "max": 69.13
+      }
+    }
+  ],
+  "fleet_runtime_lag": [
+    {
+      "phase": "council-alone",
+      "probes": 191,
+      "late_ms_total": 410.0018709999998,
+      "late_ms_max": 3.9777500000000003
+    },
+    {
+      "phase": "join",
+      "probes": 2028,
+      "late_ms_total": 3206.7307989999968,
+      "late_ms_max": 76.24541699999999
+    },
+    {
+      "phase": "deploy",
+      "probes": 198,
+      "late_ms_total": 9077.930379000003,
+      "late_ms_max": 607.370334
+    },
+    {
+      "phase": "steady",
+      "probes": 1138,
+      "late_ms_total": 3108.677551000002,
+      "late_ms_max": 172.798291
+    },
+    {
+      "phase": "churn",
+      "probes": 891,
+      "late_ms_total": 9023.906003999999,
+      "late_ms_max": 733.4773329999999
+    }
+  ],
+  "join_timeline": [
+    {
+      "at_ms": 0,
+      "converged": 0,
+      "alive_min": 0,
+      "known_min": 0,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 5070,
+      "converged": 132,
+      "alive_min": 159,
+      "known_min": 159,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 10155,
+      "converged": 501,
+      "alive_min": 908,
+      "known_min": 908,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 15189,
+      "converged": 817,
+      "alive_min": 995,
+      "known_min": 995,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 20223,
+      "converged": 928,
+      "alive_min": 997,
+      "known_min": 997,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 25010,
+      "converged": 979,
+      "alive_min": 999,
+      "known_min": 999,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 30092,
+      "converged": 998,
+      "alive_min": 1001,
+      "known_min": 1001,
+      "holding_down": 0
+    }
+  ],
+  "gossip_activity": [
+    {
+      "phase": "join",
+      "seconds": 32.924623875,
+      "membership_publishes_per_node_s": 3.1772268803177024,
+      "directory_publishes_per_node_s": 3.0280072561648965,
+      "suspicions_per_s": 0.0
+    },
+    {
+      "phase": "deploy",
+      "seconds": 18.987445792,
+      "membership_publishes_per_node_s": 2.435661989854649,
+      "directory_publishes_per_node_s": 2.1781760671267016,
+      "suspicions_per_s": 72.15293805221677
+    },
+    {
+      "phase": "steady",
+      "seconds": 60.0053375,
+      "membership_publishes_per_node_s": 3.2115643045920708,
+      "directory_publishes_per_node_s": 2.1185115407441875,
+      "suspicions_per_s": 0.0
+    },
+    {
+      "phase": "churn",
+      "seconds": 53.566375583,
+      "membership_publishes_per_node_s": 1.3878855754353865,
+      "directory_publishes_per_node_s": 0.8344787100769636,
+      "suspicions_per_s": 60.560378870014986
+    }
+  ],
+  "resources": [
+    {
+      "phase": "council-alone",
+      "seconds": 9.096058791,
+      "council_cpu_percent": 0.8795017912500208,
+      "council_rss_mb_max": 46.546875,
+      "fleet_cpu_percent": 0.10993772390625256,
+      "fleet_rss_mb_max": 16.125,
+      "load_average_max": 11.15
+    },
+    {
+      "phase": "join",
+      "seconds": 103.667313875,
+      "council_cpu_percent": 24.019142648977986,
+      "council_rss_mb_max": 1154.703125,
+      "fleet_cpu_percent": 134.65189246469225,
+      "fleet_rss_mb_max": 5717.8125,
+      "load_average_max": 10.11
+    },
+    {
+      "phase": "deploy",
+      "seconds": 18.358816833,
+      "council_cpu_percent": 47.225265543341905,
+      "council_rss_mb_max": 1183.90625,
+      "fleet_cpu_percent": 268.8626421244933,
+      "fleet_rss_mb_max": 6992.265625,
+      "load_average_max": 6.16
+    },
+    {
+      "phase": "steady",
+      "seconds": 58.688352667,
+      "council_cpu_percent": 57.268603517812885,
+      "council_rss_mb_max": 1202.015625,
+      "fleet_cpu_percent": 376.5483097709453,
+      "fleet_rss_mb_max": 9018.46875,
+      "load_average_max": 12.72
+    },
+    {
+      "phase": "churn",
+      "seconds": 52.482364167,
+      "council_cpu_percent": 53.217876982687244,
+      "council_rss_mb_max": 1224.0625,
+      "fleet_cpu_percent": 318.64037120711737,
+      "fleet_rss_mb_max": 10002.28125,
+      "load_average_max": 18.85
+    }
+  ],
+  "churn": {
+    "stopped_nodes": 100,
+    "replicas_lost": 122,
+    "detected_ms": 45295,
+    "rescheduled_ms": 46508,
+    "rejoined_ms": 7057
+  },
+  "stopped": null
+}

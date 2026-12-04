@@ -48,6 +48,7 @@
 .features-page .feature-table th[scope="row"] { min-width: 260px; font-weight: 400; background: none; }
 .features-page .feature-table td:nth-child(4) { min-width: 220px; }
 .features-page .status-table th[scope="row"] { background: none; min-width: 110px; }
+.features-page .feature-table .evidence { margin: .5rem 0 0; }
 .badge { display: inline-block; padding: 2px 8px; border: 1px solid currentColor; border-radius: 3px; font-family: var(--mono); font-size: .78rem; white-space: nowrap; }
 .badge-ready { color: #1f6b3a; }
 .badge-beta { color: #7a5a00; }

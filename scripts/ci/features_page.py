@@ -37,6 +37,8 @@ import tomllib
 REPO = Path(__file__).resolve().parents[2]
 SOURCE = "docs/features.toml"
 PAGE = "docs/website/features.html"
+INSTALLER = "docs/website/install.sh"
+REVIEWS = "docs/qualification/"
 REPOSITORY = "reliaburger/reliaburger"
 GITHUB = f"https://github.com/{REPOSITORY}"
 
@@ -57,7 +59,7 @@ STATUSES = {
     "planned": ("Planned", "Not built yet. The row names its milestone and issue."),
 }
 
-TOP_KEYS = {"release", "released", "reviewed", "milestones", "group"}
+TOP_KEYS = {"release", "released", "reviewed", "review", "milestones", "group"}
 GROUP_KEYS = {"id", "title", "feature"}
 FEATURE_REQUIRED = {"name", "status", "summary", "docs", "evidence", "issues", "restrictions"}
 FEATURE_OPTIONAL = {"since", "milestone", "needs_maintainer"}
@@ -100,6 +102,9 @@ class Catalogue:
     reviewed: str
     milestones: dict
     groups: list
+    # The review's record under docs/qualification/; check_review says
+    # what's wrong when it's missing.
+    review: str | None = None
 
     def features(self):
         return [feature for group in self.groups for feature in group.features]
@@ -131,6 +136,8 @@ def load(text):
     reviewed = _string(data, "reviewed", "top level")
     for key, value in (("released", released), ("reviewed", reviewed)):
         _expect(_date(value) is not None, f"{key} {value!r} isn't a date like 7 November 2026")
+    review = data.get("review")
+    _expect(review is None or isinstance(review, str), "top level: `review` must be a string")
     milestones = data.get("milestones")
     _expect(isinstance(milestones, dict) and milestones, "`[milestones]` is missing")
     for title, number in milestones.items():
@@ -138,7 +145,7 @@ def load(text):
     groups = data.get("group")
     _expect(isinstance(groups, list) and groups, "there are no `[[group]]` tables")
     seen_groups, seen_rows = set(), set()
-    catalogue = Catalogue(release, released, reviewed, milestones, [])
+    catalogue = Catalogue(release, released, reviewed, milestones, [], review)
     for index, table in enumerate(groups):
         where = f"group {index + 1}"
         unknown = set(table) - GROUP_KEYS
@@ -238,6 +245,56 @@ def check_versions(catalogue):
                 f"{feature.group}: {feature.name!r} says since {feature.since}, after {catalogue.release}"
             )
     return problems
+
+
+def check_review(catalogue, repo):
+    """`reviewed` is the date of a real review, so it needs the review's
+    record: a file under docs/qualification/ whose name starts with that date
+    (2026-12-04-features-review.md). Moving `reviewed` alone, as releases
+    used to, fails here (#2552)."""
+    record = catalogue.review
+    if not record:
+        return [f"`review` is missing: name the review's record under {REVIEWS}"]
+    if not record.startswith(REVIEWS):
+        return [f"review record {record} isn't under {REVIEWS}"]
+    if not (repo / record).is_file():
+        return [f"review record {record} doesn't exist"]
+    try:
+        dated = datetime.strptime(Path(record).name[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return [f"review record {record} must be named YYYY-MM-DD-..., the review's date"]
+    if dated != _date(catalogue.reviewed):
+        return [
+            f"reviewed says {catalogue.reviewed} but the review record {record} "
+            f"is dated {dated.day} {dated.strftime('%B %Y')}; a review moves both"
+        ]
+    return []
+
+
+def installer_release(repo):
+    """The release `install.sh` installs by default, such as `0.3.5`, or None."""
+    path = repo / INSTALLER
+    if not path.is_file():
+        return None
+    parts = path.read_text(encoding="utf-8").split("${RELIABURGER_VERSION:-", 1)
+    if len(parts) < 2:
+        return None
+    return parts[1].split("}", 1)[0].removeprefix("v")
+
+
+def check_installer(catalogue, repo):
+    """The page describes the release the public installer installs, so a
+    promotion that moves the installer fails until the catalogue follows
+    (#2552)."""
+    installed = installer_release(repo)
+    if installed is None:
+        return [f"{INSTALLER} has no ${{RELIABURGER_VERSION:-...}} default"]
+    if installed != catalogue.release:
+        return [
+            f"release {catalogue.release!r} isn't {installed!r}, the release {INSTALLER} installs; "
+            "review the rows against it, then move `release`, `released` and `reviewed`"
+        ]
+    return []
 
 
 # --- Markdown headings and their anchors -------------------------------------
@@ -361,6 +418,9 @@ def render_row(catalogue, feature, repo):
     else:
         when = html.escape(feature.since)
     restrictions = inline(feature.restrictions) if feature.restrictions else "None listed"
+    # The evidence sits under the restrictions, so a reader can check what a
+    # status rests on without opening the TOML.
+    evidence = f'<p class="evidence"><strong>Evidence:</strong> {inline(feature.evidence)}</p>'
     issues = ", ".join(issue_link(n) for n in feature.issues) if feature.issues else "None open"
     docs = " · ".join(doc_link(catalogue, d, repo) for d in feature.docs)
     return (
@@ -368,7 +428,7 @@ def render_row(catalogue, feature, repo):
         f'<th scope="row"><strong>{inline(feature.name)}.</strong> {inline(feature.summary)}</th>'
         f'<td><span class="badge badge-{feature.status}">{label}</span></td>'
         f"<td>{when}</td>"
-        f"<td>{restrictions}</td>"
+        f"<td>{restrictions}{evidence}</td>"
         f"<td>{issues}</td>"
         f"<td>{docs}</td>"
         "</tr>"
@@ -403,6 +463,12 @@ def render(catalogue, repo=REPO):
     contents = "".join(f'<a href="#{group.id}">{html.escape(group.title)}</a>' for group in catalogue.groups)
     groups = "".join(render_group(catalogue, group, repo) for group in catalogue.groups)
     source = f"{GITHUB}/blob/main/{SOURCE}"
+    reviewed = f"Reviewed on {html.escape(catalogue.reviewed)}"
+    if catalogue.review:
+        record = html.escape(f"{GITHUB}/blob/main/{catalogue.review}")
+        reviewed += f': <a href="{record}">review record</a>.'
+    else:
+        reviewed += "."
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -424,7 +490,7 @@ def render(catalogue, repo=REPO):
     </header>
     <!-- Generated from {SOURCE} by `make features-page`: edit the TOML, not this file. -->
     <main id="main" class="comparison-page features-page">
-      <div class="comparison-intro"><div class="eyebrow">FEATURE STATUS · {release}</div><h1>What's ready, and what isn't.</h1><p class="lede">Every feature of Reliaburger {release}, released on {html.escape(catalogue.released)}: how far along it is, what it doesn't do yet, and the open issues against it. Search the page for the thing you need.</p></div>
+      <div class="comparison-intro"><div class="eyebrow">FEATURE STATUS · {release}</div><h1>What's ready, and what isn't.</h1><p class="lede">Every feature of Reliaburger {release}, released on {html.escape(catalogue.released)}: how far along it is, what it doesn't do yet, and the open issues against it. Search the page for the thing you need.</p><p class="evidence">{reviewed}</p></div>
       <div class="comparison-note"><p>Before 1.0.0, all of it is for home labs and dev clusters, not production. 1.0.0 has no date yet. Until then, an upgrade can mean starting a fresh cluster.</p></div>
       <section id="statuses"><h2>What the statuses mean <a class="permalink" href="#statuses" aria-label="Link to what the statuses mean">#</a></h2>
         <div class="table-wrap"><table class="status-table"><thead><tr><th scope="col">Status</th><th scope="col">What it means</th></tr></thead><tbody>{meanings}</tbody></table></div>
@@ -524,7 +590,12 @@ def check(repo=REPO):
         catalogue = load((repo / SOURCE).read_text(encoding="utf-8"))
     except SchemaError as error:
         return [f"{SOURCE}: {error}"]
-    problems = check_versions(catalogue) + check_docs(catalogue, repo)
+    problems = (
+        check_versions(catalogue)
+        + check_review(catalogue, repo)
+        + check_installer(catalogue, repo)
+        + check_docs(catalogue, repo)
+    )
     if problems:
         return problems
     page = repo / PAGE

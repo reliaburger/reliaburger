@@ -1,6 +1,6 @@
 <!-- Generated from docs/website/compare/k3s.html by `make agent-docs`: edit the page, not this file. -->
 
-PROJECT COMPARISON · 15 OCTOBER 2026
+PROJECT COMPARISON · CHECKED AGAINST RELIABURGER 0.2.2
 
 # Reliaburger and k3s
 

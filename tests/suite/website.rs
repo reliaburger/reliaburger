@@ -968,6 +968,168 @@ fn comparison_pages_only_claim_the_installed_release_when_they_describe_it() {
     );
 }
 
+// --- Stale pages fail the suite (#2552) --------------------------------------
+
+/// Every comparison page under `docs/website/compare/`, sorted.
+fn comparison_pages() -> Vec<PathBuf> {
+    let directory = repository().join("docs/website/compare");
+    let mut pages: Vec<PathBuf> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "html")
+        })
+        .collect();
+    pages.sort();
+    assert!(!pages.is_empty(), "no comparison pages found");
+    pages
+}
+
+/// The release a comparison page says it was last checked against, from its
+/// one visible "Checked against Reliaburger X.Y.Z" line.
+fn checked_against(page: &str) -> Result<(u64, u64, u64), String> {
+    const LINE: &str = "checked against reliaburger ";
+    let text = decode(&strip_tags(page)).to_lowercase();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let found: Vec<&str> = text
+        .match_indices(LINE)
+        .map(|(at, _)| &text[at + LINE.len()..])
+        .collect();
+    match found.as_slice() {
+        [rest] => versions_named(rest.split(' ').next().unwrap_or(""))
+            .first()
+            .copied()
+            .ok_or_else(|| "its \"Checked against Reliaburger\" line names no version".to_string()),
+        [] => Err("it has no \"Checked against Reliaburger X.Y.Z\" line".into()),
+        _ => Err(format!(
+            "it has {} \"Checked against Reliaburger\" lines",
+            found.len()
+        )),
+    }
+}
+
+/// Every Reliaburger release a page links or pins: a `/releases/tag/`,
+/// `/releases/download/`, `/tree/` or `/blob/` link to one of our tags, and a
+/// `RELIABURGER_VERSION=` install pin.
+fn tagged_versions(page: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for prefix in [
+        "github.com/reliaburger/reliaburger/releases/tag/v",
+        "github.com/reliaburger/reliaburger/releases/download/v",
+        "github.com/reliaburger/reliaburger/tree/v",
+        "github.com/reliaburger/reliaburger/blob/v",
+        "RELIABURGER_VERSION=v",
+    ] {
+        for (at, _) in page.match_indices(prefix) {
+            let rest = &page[at + prefix.len()..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(rest.len());
+            found.push(rest[..end].trim_end_matches('.').to_string());
+        }
+    }
+    found
+}
+
+/// More than one minor version behind: 0.2.x against 0.3.y is fine, 0.2.x
+/// against 0.4.0 isn't, and so is anything from an older major.
+fn more_than_one_minor_behind(checked: (u64, u64, u64), installed: (u64, u64, u64)) -> bool {
+    checked.0 < installed.0 || (checked.0 == installed.0 && checked.1 + 1 < installed.1)
+}
+
+#[test]
+fn a_release_more_than_one_minor_behind_is_stale() {
+    assert!(!more_than_one_minor_behind((0, 3, 5), (0, 3, 5)));
+    assert!(!more_than_one_minor_behind((0, 2, 2), (0, 3, 5)));
+    assert!(more_than_one_minor_behind((0, 2, 2), (0, 4, 0)));
+    assert!(more_than_one_minor_behind((0, 9, 0), (1, 0, 0)));
+}
+
+#[test]
+fn a_comparison_page_states_the_release_it_was_checked_against_once() {
+    assert_eq!(
+        checked_against("<p>Checked against <b>Reliaburger</b>\n 0.2.2.</p>"),
+        Ok((0, 2, 2))
+    );
+    assert!(checked_against("<p>Reliaburger 0.2.2</p>").is_err());
+    assert!(
+        checked_against("Checked against Reliaburger 0.2.2. Checked against Reliaburger 0.3.0")
+            .is_err()
+    );
+}
+
+#[test]
+fn tagged_links_and_install_pins_are_read_but_other_projects_tags_are_not() {
+    let page = r#"<a href="https://github.com/reliaburger/reliaburger/blob/v0.2.2/README.md">x</a>
+        <a href="https://github.com/reliaburger/reliaburger/releases/tag/v0.3.0">0.3.0</a>.
+        <code>RELIABURGER_VERSION=v0.2.2 sh</code>
+        <a href="https://github.com/hashicorp/nomad/releases/tag/v2.0.7">nomad</a>
+        <a href="https://github.com/reliaburger/reliaburger/blob/main/CHANGELOG.md">log</a>"#;
+    assert_eq!(tagged_versions(page), ["0.3.0", "0.2.2", "0.2.2"]);
+}
+
+/// Each comparison page says which release it was last checked against, and
+/// that release is at most one minor version behind the one the installer
+/// installs (maintainer decision, 28 November 2026: re-checking every page
+/// at every release costs too much). Its links to tagged sources and its
+/// install pins name that same release, so a reader who follows them reads
+/// what the page describes (#2552).
+#[test]
+fn comparison_pages_were_checked_against_a_release_at_most_one_minor_behind() {
+    let default = installer_default();
+    let installed = versions_named(default.trim_start_matches('v'))[0];
+    let mut wrong = Vec::new();
+    for path in comparison_pages() {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let page = std::fs::read_to_string(&path).unwrap();
+        let checked = match checked_against(&page) {
+            Ok(checked) => checked,
+            Err(problem) => {
+                wrong.push(format!("{name}: {problem}"));
+                continue;
+            }
+        };
+        let stated = format!("{}.{}.{}", checked.0, checked.1, checked.2);
+        if more_than_one_minor_behind(checked, installed) {
+            wrong.push(format!(
+                "{name}: checked against {stated}, more than one minor behind {default}; re-check it"
+            ));
+        }
+        for linked in tagged_versions(&page) {
+            if linked != stated {
+                wrong.push(format!(
+                    "{name}: links or pins {linked}, but says it was checked against {stated}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "stale comparison pages:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// The whitepaper's version line names the release the installer installs,
+/// so the paper doesn't present an old release as the current design (#2552).
+#[test]
+fn the_whitepaper_names_the_installed_release() {
+    let default = installer_default();
+    let version = default.trim_start_matches('v');
+    let paper = read("docs/whitepaper.md");
+    let line = paper
+        .lines()
+        .find(|line| line.starts_with("**Version "))
+        .expect("docs/whitepaper.md has no **Version …** line");
+    assert!(
+        line.starts_with(&format!("**Version {version}, ")),
+        "the whitepaper says {line:?}; the installer installs {version}"
+    );
+}
+
+// --- End of the stale-page tests (#2552) ---------------------------------------
+
 /// Every command snippet gets a copy button from the page's script, so
 /// without JavaScript there's no dead button, just selectable text (#280).
 #[test]
@@ -1956,6 +2118,120 @@ fn the_evidence_band_links_every_number() {
             }
         }
     }
+}
+
+/// The blocks of `page` (paragraphs, headings, table cells and the evidence
+/// band's entries) whose text contains `needle`, each with its tags still on.
+fn blocks_containing<'a>(page: &'a str, needle: &str) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    for (open, close) in [
+        ("<p", "</p>"),
+        ("<h2", "</h2>"),
+        ("<td", "</td>"),
+        ("<div><dt>", "</div>"),
+    ] {
+        for (at, _) in page.match_indices(open) {
+            // `<p` also matches `<path` and `<pre`.
+            let next = page[at + open.len()..].chars().next();
+            if !open.ends_with('>') && !matches!(next, Some('>' | ' ')) {
+                continue;
+            }
+            let Some(end) = page[at..].find(close) else {
+                continue;
+            };
+            let block = &page[at..at + end];
+            if decode(&strip_tags(block)).contains(needle) {
+                blocks.push(block);
+            }
+        }
+    }
+    blocks
+}
+
+/// Claims carry the caveats other pages of ours state (#2550). The site's
+/// strength is that its claims can be checked, so a claim the whitepaper or
+/// the features page qualifies says so here too, in a few words with a link
+/// to the full statement:
+///
+/// - the day run's tasks were no-op host jobs, which do no work (whitepaper
+///   §5.2, and the day run's record);
+/// - every fault needs an operator opt-in on each node and `--acknowledge`
+///   (the features page's chaos rows, the manual's chaos chapter);
+/// - host jobs have no isolation (the features page's "Host jobs" row).
+#[test]
+fn homepage_claims_carry_their_caveats() {
+    let page = read("docs/website/index.html");
+    let words = |block: &str| {
+        decode(&strip_tags(block))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let day_run = blocks_containing(&page, "2,649,391,295");
+    assert!(
+        day_run.len() >= 3,
+        "the band, the jobs heading and its paragraph quote the day run"
+    );
+    for block in &day_run {
+        let text = words(block);
+        assert!(
+            text.contains("no-op"),
+            "the day run's count should say its tasks were no-ops: {text:?}"
+        );
+    }
+    let whitepaper =
+        "https://github.com/reliaburger/reliaburger/blob/main/docs/whitepaper.md#52-job";
+    let record = format!(
+        "https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/{DAY_RUN_RECORD}.md"
+    );
+    for block in day_run.iter().filter(|block| !block.starts_with("<h2")) {
+        assert!(
+            block.contains(whitepaper) || block.contains(&record),
+            "the day run's count should link the full statement: {}",
+            words(block)
+        );
+    }
+    assert!(
+        day_run
+            .iter()
+            .any(|block| block.contains(whitepaper) && words(block).contains("do no work")),
+        "beside the count, say the tasks do no work and link the whitepaper"
+    );
+
+    let section = why_section(&page);
+    let slide = |id: &str| {
+        why_slides(section)
+            .into_iter()
+            .find(|slide| slide.starts_with(&format!(" id=\"{id}\"")))
+            .unwrap_or_else(|| panic!("no #{id} slide"))
+    };
+    let chaos = slide("why-chaos");
+    let text = words(chaos);
+    assert!(
+        text.contains("opt in") && text.contains("--acknowledge"),
+        "the chaos difference should say each node opts in and every fault needs --acknowledge: {text:?}"
+    );
+    assert!(
+        chaos.contains("docs/manual/05_chaos.md#") || chaos.contains("features#chaos"),
+        "the chaos difference should link where the opt-in is stated in full"
+    );
+
+    let jobs = slide("why-jobs");
+    assert!(
+        words(jobs).contains("no isolation"),
+        "the jobs difference should say host commands have no isolation: {:?}",
+        words(jobs)
+    );
+    let start = page.find("<section id=\"job-throughput\"").unwrap();
+    let throughput = &page[start..start + page[start..].find("</section>").unwrap()];
+    let intro = blocks_containing(throughput, "straight on the host");
+    assert_eq!(intro.len(), 1, "the jobs section's intro offers host jobs");
+    assert!(
+        words(intro[0]).contains("no isolation"),
+        "the jobs section's intro should say host jobs have no isolation: {:?}",
+        words(intro[0])
+    );
 }
 
 /// The first difference (#1731): Reliaburger was built for AI agents from the

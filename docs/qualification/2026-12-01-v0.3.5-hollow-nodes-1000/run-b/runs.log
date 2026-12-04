@@ -1,0 +1,6 @@
+04:20:27 start 500
+04:23:08 end 500 exit 0
+500 refused=0
+04:23:08 start 1000
+04:27:47 end 1000 exit 0
+1000 refused=927

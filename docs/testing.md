@@ -1532,7 +1532,7 @@ publishes per node per second, and suspicions per second, for each phase
 process on a shared host. The script won't start a size while the host's load
 average is over 40, and the harness stops a run that crosses it. Nothing hollow
 is in the library or the release binary: it lives under `tests/`. Records are
-in [`qualification/`](qualification/) ([first run](qualification/2026-10-28-hollow-nodes.md)).
+in [`qualification/`](qualification/) ([first run](qualification/2026-10-28-hollow-nodes.md), [1,000 nodes after the 0.3.5 fixes](qualification/2026-12-01-v0.3.5-hollow-nodes-1000.md)).
 
 ## An agent gym
 
