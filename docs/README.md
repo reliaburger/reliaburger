@@ -306,10 +306,10 @@ Rust listing whose types aren't in the tree carries a sketch label.
   are Alpha, measured on simulated nodes only. The
   [hollow-node record](qualification/2026-10-28-hollow-nodes.md) found the
   leader refusing report connections from 500 nodes up, fixed in 0.3.4
-  ([#1411](https://github.com/reliaburger/reliaburger/issues/1411)). From
-  0.3.5 gossip at 1,000 nodes settles in about 33 s
-  ([#1413](https://github.com/reliaburger/reliaburger/issues/1413)) and small
-  applies take about 30 ms at the median
+  ([#1411](https://github.com/reliaburger/reliaburger/issues/1411)). On
+  train builds of 0.3.5 (1 December 2026), gossip at 1,000 nodes settled in
+  about 33 s ([#1413](https://github.com/reliaburger/reliaburger/issues/1413))
+  and small applies took 24 to 37 ms at the median
   ([#1412](https://github.com/reliaburger/reliaburger/issues/1412)), but the
   leader's quorum round before every write keeps the tail slow
   ([#2633](https://github.com/reliaburger/reliaburger/issues/2633);
