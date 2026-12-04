@@ -37,6 +37,8 @@ import tomllib
 REPO = Path(__file__).resolve().parents[2]
 SOURCE = "docs/features.toml"
 PAGE = "docs/website/features.html"
+INSTALLER = "docs/website/install.sh"
+REVIEWS = "docs/qualification/"
 REPOSITORY = "reliaburger/reliaburger"
 GITHUB = f"https://github.com/{REPOSITORY}"
 
@@ -100,6 +102,9 @@ class Catalogue:
     reviewed: str
     milestones: dict
     groups: list
+    # The review's record under docs/qualification/; check_review says
+    # what's wrong when it's missing.
+    review: str | None = None
 
     def features(self):
         return [feature for group in self.groups for feature in group.features]
@@ -131,6 +136,8 @@ def load(text):
     reviewed = _string(data, "reviewed", "top level")
     for key, value in (("released", released), ("reviewed", reviewed)):
         _expect(_date(value) is not None, f"{key} {value!r} isn't a date like 7 November 2026")
+    review = data.get("review")
+    _expect(review is None or isinstance(review, str), "top level: `review` must be a string")
     milestones = data.get("milestones")
     _expect(isinstance(milestones, dict) and milestones, "`[milestones]` is missing")
     for title, number in milestones.items():
@@ -138,7 +145,7 @@ def load(text):
     groups = data.get("group")
     _expect(isinstance(groups, list) and groups, "there are no `[[group]]` tables")
     seen_groups, seen_rows = set(), set()
-    catalogue = Catalogue(release, released, reviewed, milestones, [])
+    catalogue = Catalogue(release, released, reviewed, milestones, [], review)
     for index, table in enumerate(groups):
         where = f"group {index + 1}"
         unknown = set(table) - GROUP_KEYS
@@ -238,6 +245,56 @@ def check_versions(catalogue):
                 f"{feature.group}: {feature.name!r} says since {feature.since}, after {catalogue.release}"
             )
     return problems
+
+
+def check_review(catalogue, repo):
+    """`reviewed` is the date of a real review, so it needs the review's
+    record: a file under docs/qualification/ whose name starts with that date
+    (2026-12-04-features-review.md). Moving `reviewed` alone, as releases
+    used to, fails here (#2552)."""
+    record = catalogue.review
+    if not record:
+        return [f"`review` is missing: name the review's record under {REVIEWS}"]
+    if not record.startswith(REVIEWS):
+        return [f"review record {record} isn't under {REVIEWS}"]
+    if not (repo / record).is_file():
+        return [f"review record {record} doesn't exist"]
+    try:
+        dated = datetime.strptime(Path(record).name[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return [f"review record {record} must be named YYYY-MM-DD-..., the review's date"]
+    if dated != _date(catalogue.reviewed):
+        return [
+            f"reviewed says {catalogue.reviewed} but the review record {record} "
+            f"is dated {dated.day} {dated.strftime('%B %Y')}; a review moves both"
+        ]
+    return []
+
+
+def installer_release(repo):
+    """The release `install.sh` installs by default, such as `0.3.5`, or None."""
+    path = repo / INSTALLER
+    if not path.is_file():
+        return None
+    parts = path.read_text(encoding="utf-8").split("${RELIABURGER_VERSION:-", 1)
+    if len(parts) < 2:
+        return None
+    return parts[1].split("}", 1)[0].removeprefix("v")
+
+
+def check_installer(catalogue, repo):
+    """The page describes the release the public installer installs, so a
+    promotion that moves the installer fails until the catalogue follows
+    (#2552)."""
+    installed = installer_release(repo)
+    if installed is None:
+        return [f"{INSTALLER} has no ${{RELIABURGER_VERSION:-...}} default"]
+    if installed != catalogue.release:
+        return [
+            f"release {catalogue.release!r} isn't {installed!r}, the release {INSTALLER} installs; "
+            "review the rows against it, then move `release`, `released` and `reviewed`"
+        ]
+    return []
 
 
 # --- Markdown headings and their anchors -------------------------------------
@@ -524,7 +581,12 @@ def check(repo=REPO):
         catalogue = load((repo / SOURCE).read_text(encoding="utf-8"))
     except SchemaError as error:
         return [f"{SOURCE}: {error}"]
-    problems = check_versions(catalogue) + check_docs(catalogue, repo)
+    problems = (
+        check_versions(catalogue)
+        + check_review(catalogue, repo)
+        + check_installer(catalogue, repo)
+        + check_docs(catalogue, repo)
+    )
     if problems:
         return problems
     page = repo / PAGE

@@ -1,6 +1,6 @@
 <!-- Generated from docs/website/compare/docker-compose.html by `make agent-docs`: edit the page, not this file. -->
 
-LOCAL DEVELOPMENT / DOCKER COMPOSE
+LOCAL DEVELOPMENT / DOCKER COMPOSE · CHECKED AGAINST RELIABURGER 0.2.2
 
 # Reliaburger and Docker Compose
 

@@ -2424,17 +2424,48 @@ the real `curl … | sh` install against it on every host we advertise.
     default, the release log's newest entry isn't this release, or a chart
     isn't a byte-for-byte copy of this release's record.
 
-    Update [`features.toml`](features.toml) to the release: its `release`,
-    `released` and `reviewed` lines, the status of every row the release
-    moved, the `since` version of each new feature, and the known issues it
-    ships with (from the release closure record). Planned rows that shipped
-    get a status and a `since`. Then run `make features-page` and
+    Update [`features.toml`](features.toml) to the release: its `release`
+    and `released` lines, the status of every row the release moved, the
+    `since` version of each new feature, and the known issues it ships with
+    (from the release closure record). Planned rows that shipped get a
+    status and a `since`. Then run `make features-page` and
     `make agent-docs` for the page and its Markdown copy, and
     `python3 scripts/ci/features_page.py check-issues` to find rows that
     still link a closed issue; the nightly
     [`features.yml`](../.github/workflows/features.yml) fails until they're
-    fixed. `scripts/ci/test_features_page.py` fails while the TOML names a
-    release other than the bootstrap's default.
+    fixed.
+
+    `reviewed` and `review` change only with a real review: someone re-reads
+    every row against the release, fixes what's wrong, and writes the
+    review's record in `docs/qualification/`, named for its date
+    (`2026-12-04-features-review.md`). `reviewed` is that date and `review`
+    the record's path. Never move them along with `released`: that's how
+    the page came to promise a review nobody did
+    ([#2552](https://github.com/reliaburger/reliaburger/issues/2552)).
+    `python3 scripts/ci/features_page.py check` (run by
+    `make test-ci-scripts`) fails when `release` isn't the bootstrap's
+    default, when `reviewed` is earlier than `released`, when `review` is
+    missing or names no file, and when the record's date isn't `reviewed`.
+    So once `release` moves, this PR fails until the review is done: do it
+    here, in the post-release docs PR, not later. The rows are mostly read
+    already, from the code-freeze pass below; the review confirms them
+    against the release and records it.
+
+    Check the [comparison pages](website/compare/) and the
+    [whitepaper](whitepaper.md). Each comparison page says at the top
+    which release it was last checked against ("Checked against Reliaburger
+    0.2.2"), and its links to our tags and its `RELIABURGER_VERSION` pins
+    name that release. A page may fall one minor version behind the
+    installer's default, no more (maintainer decision, 28 November 2026:
+    re-checking every page at every release costs too much): when this
+    release is a minor one, re-check each page that would otherwise fall
+    two behind, against this release, and move its line and its links
+    together. Only a page whose Reliaburger claims were actually re-read
+    gets the new release. The whitepaper's `**Version X.Y.Z, Month YYYY**`
+    line names this release. `tests/suite/website.rs` fails on a page more
+    than one minor behind, on a tag link or pin that isn't the page's
+    release, and on a whitepaper version that isn't the installer's
+    default.
 
     Don't leave those rows for after the release. At code freeze, run
     `python3 scripts/ci/features_page.py check-issues` and

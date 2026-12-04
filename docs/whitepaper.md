@@ -2,7 +2,7 @@
 
 **A whitepaper on the design, architecture, and vision for Reliaburger, a radically simplified container orchestration platform written in Rust.**
 
-**Version 0.3.0, November 2026**
+**Version 0.3.5, December 2026**
 
 ---
 
