@@ -1329,16 +1329,18 @@ class PortableLinuxRunnerTests(unittest.TestCase):
         command = " ".join(re.sub(r"\\\n", " ", self.steps[self.producer()].split("run: |", 1)[1]).split())
         self.assertTrue(command.startswith("choom -n 0 -- python3 scripts/ci/workflow_adapter.py produce "), command)
 
-    def test_swap_is_topped_up_only_on_a_separate_scratch_disk_never_on_root(self):
+    def test_swap_is_topped_up_on_the_scratch_disk_or_else_on_root(self):
         swap = self.step("scripts/ci/give-swap")
         self.assertLess(swap, self.producer())
         self.assertNotIn("if: always()", self.steps[swap])
-        # A swap file on / spent 5 GB of the disk that ran out (run
-        # 44293229949). On 24.04 /mnt is on /dev/root, so the step adds
-        # nothing there. give-swap also refuses a device-mapper disk.
-        self.assertIn("if ! mountpoint -q /mnt; then", self.steps[swap])
+        # A swap file on / once spent 5 GB of a disk that ran out (run
+        # 44293229949), so the step kept to /mnt. On 24.04 /mnt is on /,
+        # which left 3 GiB of swap, and the job lost its runner four times
+        # on 3 Dec 2026 with / still 34 GB free (#2622). Now /mnt when it
+        # is separate, else /; give-swap uses zram on device-mapper.
+        self.assertIn("if mountpoint -q /mnt; then", self.steps[swap])
         self.assertIn("scripts/ci/give-swap 8388608 /mnt", self.steps[swap])
-        self.assertNotIn("give-swap 8388608 /\n", self.steps[swap])
+        self.assertIn("scripts/ci/give-swap 8388608 /\n", self.steps[swap])
 
     def test_headroom_is_watched_from_before_the_run_and_reported_and_kept_after_it(self):
         watch = self.step('scripts/ci/watch-runner "$RUNNER_TEMP/runner-pids"')
