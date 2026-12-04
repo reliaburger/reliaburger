@@ -1,0 +1,7 @@
+start 2026-11-30T13:56:35Z as miko uid=501 commit=51bbd2162c82f60fc433aa85c2e564684949f638
+kernel.apparmor_restrict_unprivileged_userns = 0
+cargo test --no-run --features ebpf --lib
+cargo test --no-run --features ebpf
+  = note: collect2: fatal error: ld terminated with signal 9 [Killed]
+error: could not compile `reliaburger` (test "build") due to 1 previous error
+exit=2 end 2026-11-30T14:05:54Z
