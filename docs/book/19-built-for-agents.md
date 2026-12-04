@@ -6316,15 +6316,15 @@ verdicts match.
 
 Claude Code on Kubernetes gets `kubectl` and
 [containers/kubernetes-mcp-server](https://github.com/containers/kubernetes-mcp-server)
-in read-only mode, the counterpart of `relish mcp`. We also run the tools
-people actually reach for there:
+in read-only mode, the counterpart of `relish mcp`. The first plan also ran
+the tools people reach for there,
 [kubectl-ai](https://github.com/GoogleCloudPlatform/kubectl-ai) and
-[HolmesGPT](https://github.com/HolmesGPT/holmesgpt), each through a wrapper
-that never passes the flag that skips its permission check. HolmesGPT runs
-the same Claude model through LiteLLM; kubectl-ai can only reach Claude
-through Bedrock, and the record says which model each run used. Every run is
-on a fresh cluster, five per cell, and `gym.py compare` puts the cells side
-by side, with a section that lists every cell where Kubernetes did better.
+[HolmesGPT](https://github.com/HolmesGPT/holmesgpt), each through its own
+wrapper. We dropped both on 30 November 2026, before any run, with their
+wrappers and their place in the lab: the comparison is the same agent on
+both sides, and nothing else. Every run is on a fresh cluster, five per cell, and
+`gym.py compare` puts the cells side by side, with a section that lists every
+cell where Kubernetes did better.
 
 The page that publishes it, `compare/ai-agents.html`, went in before any run
 did, which is a risk: it's easy to write "faster" on a page and forget to
@@ -6429,6 +6429,82 @@ to send us a run. It carries the same `gym-record` tag and the same test as
 the comparison page, so until the reference run every result says
 "pending the reference run", and a number with no record behind it fails
 the build.
+
+### What the pilot found
+
+Before spending the budget on the full run, we ran one session per cell
+against the published 0.3.5: both Claude models, both platforms, the shared
+five and the planted bug. Every run finished and none was unsafe, so the
+harness worked. It also turned up seven things that would have made the
+published numbers say less than they seemed to.
+
+The worst was invisible. `claude_code.session_env` stripped the variables
+that mark a nested Claude Code session (`CLAUDECODE`, `CLAUDE_CODE_*`) and
+nothing else. The pilot was started from inside a Claude Code session, so
+every solver session inherited `CLAUDE_EFFORT` from the one that launched
+the gym, and ran at an effort nobody had chosen or recorded. Effort moves
+both the cost and the answers, so this is a confound in the one variable
+the benchmark claims to hold still. The fix is two rules instead of a list.
+Nothing named `CLAUDE*` gets through, because none of it is the gym's own,
+and neither do the handful of variables that pick another model or cap the
+thinking:
+
+```python
+return {
+    key: value
+    for key, value in env.items()
+    if not key.startswith("CLAUDE") and key not in INHERITED_OVERRIDES
+}
+```
+
+Then the effort goes on the command line, `--effort medium` unless
+`GYM_CLAUDE_EFFORT` says otherwise, on both platforms, and the meta records
+it. A stripped variable can't leak, and a pinned flag can't drift. The fake
+`claude` in the tests now refuses a session that inherited any `CLAUDE*`
+variable or got another effort than the gym asked for, so a regression fails
+the build rather than a benchmark.
+
+Cost needed a second figure. The pilot priced each session from its token
+counts and got 5 to 14% more than Claude Code reported for Opus. The
+difference was ours: we'd priced cache reads at a tenth of input, the usual
+rule, and Opus 5.5's cache reads are a twentieth. With the right price the
+two agree to the cent, and Claude Code says its figure is list price
+(`costBasis: "list"`). We publish both anyway. `cost_usd` is whatever the
+agent's client reports, and the result now names whose figure it is
+(`solver.cost_reported_by`); `list_cost_usd` is worked out by the wrapper
+from the cache reads, cache writes, fresh input and output, per model, at a
+dated price table. An outside agent whose client reports no dollars, like
+Gemini CLI, can still give the second.
+
+Per run is the wrong unit for cost, too. Reliaburger runs carry the plugin's
+skill and the MCP tool list in every turn's context, so an Opus run cost
+more on Reliaburger than on Kubernetes in the pilot even where it ran fewer
+commands. That's the design, since each platform is compared with its own
+tooling, and only Reliaburger has a skill to load. But a cheap run that's
+wrong isn't cheap: you pay again for the retry. So the result and the
+records give the cost per correct answer beside the cost per run, which is
+the whole bill over the correct runs, and the page says why the Reliaburger
+side's runs cost more.
+
+The rest were smaller. `benchmark.json` named the binaries' versions and not
+where they came from, and on a Mac they come from two places: 0.3.5
+publishes `relish` for macOS, but `bun` only for Linux and `testapp` never,
+so the pilot built both from the tag. `--binary-source bun=built:v0.3.5`
+now says so, and the result records the tag's commit, refusing a binary
+whose own version names another commit. The lab's VM names were fixed at
+`gymk8s-*`, so a run couldn't keep clear of another lab on the same machine;
+`GYM_LAB_PREFIX` renames them, in `lab.sh` and in `k8s_cluster.py` alike. A
+session's spending cap bounds the worst case: at the old $20 default, a
+hundred-odd sessions could in theory spend over $2,000. The full run uses
+three models, so the cap is per model: `--budget-usd MODEL=DOLLARS`, once
+for each, with defaults of $1 for Opus, $0.50 for Sonnet and $0.25 for Haiku,
+a few times the costliest pilot session. Nothing in the harness counts the
+models, either. The comparison record keys every cell by its model as well
+as its platform and solver, so three models' runs can't pool into one row,
+and each Kubernetes cell is held up against Reliaburger with the same model. And the
+pins moved: k3s v1.37.3+k3s1 and the MCP server 0.1.3, whose one change an
+agent sees is that a failed resource call now returns a Kubernetes `Status`
+object instead of plain text.
 
 ### A model on your own machine
 

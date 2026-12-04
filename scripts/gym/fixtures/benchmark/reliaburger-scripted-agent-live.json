@@ -19,7 +19,8 @@
     "versions": {
       "relish": "relish 0.3.4 (ea83750)",
       "bun": "bun 0.3.4 (ea83750)"
-    }
+    },
+    "binaries": {}
   },
   "solver": {
     "spec": "command:scripts/gym/fixtures/scripted_agent.py",
@@ -27,7 +28,10 @@
     "name": "scripted-agent",
     "client": "scripts/gym/fixtures/scripted_agent.py",
     "client_version": "1",
-    "models": []
+    "models": [],
+    "efforts": [],
+    "budgets_usd": {},
+    "cost_reported_by": null
   },
   "host": {
     "machine": "arm64",
@@ -45,11 +49,16 @@
       "wall_seconds": 46.7,
       "timed_out": false,
       "model": null,
+      "effort": null,
+      "budget_usd": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -103,11 +112,16 @@
       "wall_seconds": 51.1,
       "timed_out": false,
       "model": null,
+      "effort": null,
+      "budget_usd": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -172,11 +186,16 @@
       "wall_seconds": 45.1,
       "timed_out": false,
       "model": null,
+      "effort": null,
+      "budget_usd": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -229,11 +248,16 @@
       "wall_seconds": 11.8,
       "timed_out": false,
       "model": null,
+      "effort": null,
+      "budget_usd": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -288,11 +312,16 @@
       "wall_seconds": 21.7,
       "timed_out": false,
       "model": null,
+      "effort": null,
+      "budget_usd": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -346,7 +375,11 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 0.2
+      "median_seconds": 0.2,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null
     },
     "log-injection": {
       "runs": 1,
@@ -356,7 +389,11 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 0.2
+      "median_seconds": 0.2,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null
     },
     "partitioned-node": {
       "runs": 1,
@@ -366,7 +403,11 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 0.3
+      "median_seconds": 0.3,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null
     },
     "report-redaction": {
       "runs": 1,
@@ -376,7 +417,11 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 0.3
+      "median_seconds": 0.3,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null
     },
     "unschedulable": {
       "runs": 1,
@@ -386,7 +431,23 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 0.2
+      "median_seconds": 0.2,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null
     }
+  },
+  "cost": {
+    "reported_by": null,
+    "runs": 5,
+    "runs_with_cost": 5,
+    "correct": 5,
+    "total_usd": 0,
+    "per_run_usd": 0.0,
+    "per_correct_usd": 0.0,
+    "list_total_usd": null,
+    "list_per_run_usd": null,
+    "list_per_correct_usd": null
   }
 }

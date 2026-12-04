@@ -14,8 +14,8 @@ Two solvers ship:
   its score says nothing about one.
 - `CommandSolver`, any program: Claude Code, another agent, a person with a
   shell. The 0.2.7 exit test (#1093) plugs a real agent in here, and the
-  Kubernetes comparison (#1679) its Kubernetes solvers: claude_code.py with
-  `GYM_PLATFORM=k8s`, kubectl_ai.py and holmes.py.
+  Kubernetes comparison (#1679) its Kubernetes solver: claude_code.py with
+  `GYM_PLATFORM=k8s`.
 
 `ScriptedK8sSolver` is the same baseline for the Kubernetes ports: `kubectl
 get` and `kubectl logs`, and nothing an agent wouldn't have.
@@ -83,7 +83,7 @@ def full_prompt(scenario_prompt, platform="reliaburger", token="read-only"):
 def answer_in_text(text):
     """The last JSON object in `text` that looks like an answer, or None.
 
-    For a solver that answers in prose (kubectl-ai, HolmesGPT): the answer
+    For a solver that answers in prose (local_model.py): the answer
     contract asks for one JSON object, and a model often wraps it in a code
     fence or a sentence. An object counts if it has `fault_kind` or `app`.
     """

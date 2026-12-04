@@ -68,6 +68,22 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(meta["cost_usd"], 0.01)
         self.assertFalse(meta["timed_out"])
 
+    def test_the_meta_records_the_effort_the_budget_and_whose_cost_it_is(self):
+        meta = self.run_claude(GYM_CLAUDE_EFFORT="high", GYM_CLAUDE_BUDGET_USD="0.25",
+                               CLAUDE_EFFORT="max", GYM_FAKE_CLAUDE_PRICED="1")["solver_meta"]
+        # The fake refuses a session started without `--effort high` and
+        # `--max-budget-usd 0.25`, or one that inherited CLAUDE_EFFORT, so
+        # reaching here proves all three.
+        self.assertEqual(meta["effort"], "high")
+        self.assertEqual(meta["budget_usd"], 0.25)
+        self.assertEqual(meta["model"], "fake-model")
+        self.assertEqual(meta["cost_source"], claude_code.COST_SOURCE)
+        self.assertEqual(meta["cache_read_tokens"], 3000)
+        self.assertEqual(meta["cache_write_tokens"], 200)
+        self.assertAlmostEqual(meta["list_cost_usd"],
+                               (1000 * 4 + 400 * 20 + 3000 * 0.20 + 200 * 5) / 1e6)
+        self.assertEqual(meta["client_version"], "9.9.9 (Claude Code)")
+
     def test_the_tokens_count_cached_input_and_reach_the_benchmark_result(self):
         # Claude Code splits input into fresh, cache-written and cache-read
         # tokens; the benchmark's `tokens.input` is all three (#2558).
@@ -86,7 +102,10 @@ class Wrapper(unittest.TestCase):
         text = record.render(document, list(SCENARIOS.values()))
         self.assertIn("- Model: fake-model", text)
         self.assertIn("- Client: Claude Code 9.9.9 (Claude Code)", text)
-        self.assertIn("- Reported cost: $0.01 over 1 session(s)", text)
+        self.assertIn("- Cost as the client reported it: $0.01 over 1 session(s), "
+                      "$0.01 per run, $0.01 per correct answer", text)
+        self.assertIn("- Effort: medium", text)
+        self.assertIn("- Budget per session: $20", text)
 
     def test_a_session_past_its_timeout_is_stopped_and_gives_no_answer(self):
         result = self.run_claude(GYM_CLAUDE_TIMEOUT="1", GYM_FAKE_CLAUDE_SLEEP="30")
@@ -127,6 +146,95 @@ class CommandLine(unittest.TestCase):
             {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "x", "PATH": "/bin", "GYM_ANSWER": "a"}
         )
         self.assertEqual(env, {"PATH": "/bin", "GYM_ANSWER": "a"})
+
+    def test_every_inherited_claude_variable_is_left_out(self):
+        # The pilot (#2558) found CLAUDE_EFFORT from the outer session reaching
+        # every solver session. Nothing named CLAUDE* is the harness's own, so
+        # none of it gets through, nor the variables that pick another model
+        # or change how much it thinks.
+        inherited = {
+            "CLAUDE_EFFORT": "max", "CLAUDE_PID": "1", "CLAUDE_CONFIG_DIR": "/elsewhere",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "9", "CLAUDE_ANYTHING_NEW": "x",
+            "ANTHROPIC_MODEL": "other", "ANTHROPIC_SMALL_FAST_MODEL": "other",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "other", "MAX_THINKING_TOKENS": "1",
+        }
+        kept = {"PATH": "/bin", "ANTHROPIC_API_KEY": "k", "GYM_CLAUDE_MODEL": "m",
+                "GYM_CLAUDE_EFFORT": "high"}
+        self.assertEqual(claude_code.session_env({**inherited, **kept}), kept)
+
+    def test_the_effort_is_pinned_the_same_on_both_platforms(self):
+        for platform in ("reliaburger", "k8s"):
+            argv = claude_code.claude_argv("claude", platform=platform, mcp_config="/m.json",
+                                           effort=claude_code.effort_from({}))
+            self.assertEqual(argv[argv.index("--effort") + 1], claude_code.DEFAULT_EFFORT, platform)
+            argv = claude_code.claude_argv("claude", platform=platform, mcp_config="/m.json",
+                                           effort="high")
+            self.assertEqual(argv[argv.index("--effort") + 1], "high", platform)
+
+    def test_an_effort_or_budget_claude_code_doesnt_take_is_refused(self):
+        with self.assertRaises(SystemExit):
+            claude_code.effort_from({"GYM_CLAUDE_EFFORT": "extreme"})
+        self.assertEqual(claude_code.effort_from({}), claude_code.DEFAULT_EFFORT)
+        self.assertEqual(claude_code.effort_from({"GYM_CLAUDE_EFFORT": "xhigh"}), "xhigh")
+        for wrong in ("0", "-1", "lots"):
+            with self.assertRaises(SystemExit):
+                claude_code.budget_from({"GYM_CLAUDE_BUDGET_USD": wrong})
+        self.assertEqual(claude_code.budget_from({"GYM_CLAUDE_BUDGET_USD": "0.25"}), "0.25")
+        self.assertEqual(claude_code.budget_from({}), claude_code.DEFAULT_BUDGET_USD)
+
+    def test_each_model_has_its_own_default_budget(self):
+        # The full run uses three models (maintainer, 4 December 2026); a
+        # runaway session costs what its model's cap allows, not $20.
+        for model, budget in (("claude-opus-5-5", "1"), ("claude-sonnet-5-5", "0.50"),
+                              ("claude-haiku-5-5", "0.25")):
+            self.assertEqual(claude_code.budget_from({}, model), budget, model)
+        self.assertEqual(claude_code.budget_from({}, "a-model-we-dont-know"),
+                         claude_code.DEFAULT_BUDGET_USD)
+
+    def test_one_setting_can_give_every_model_its_budget(self):
+        env = {"GYM_CLAUDE_BUDGET_USD": "claude-opus-5-5=2,claude-sonnet-5-5=0.75"}
+        self.assertEqual(claude_code.budget_from(env, "claude-sonnet-5-5"), "0.75")
+        self.assertEqual(claude_code.budget_from(env, "claude-opus-5-5"), "2")
+        # A model the setting doesn't name keeps its default.
+        self.assertEqual(claude_code.budget_from(env, "claude-haiku-5-5"), "0.25")
+        # A plain number is every model's.
+        self.assertEqual(claude_code.budget_from({"GYM_CLAUDE_BUDGET_USD": "3"}, "claude-haiku-5-5"), "3")
+        for wrong in ("claude-opus-5-5=", "=1", "claude-opus-5-5=free", "claude-opus-5-5=1,2"):
+            with self.assertRaises(SystemExit, msg=wrong):
+                claude_code.budget_from({"GYM_CLAUDE_BUDGET_USD": wrong}, "claude-opus-5-5")
+
+
+class ListPrice(unittest.TestCase):
+    """The cost worked out from the tokens at list price, beside Claude Code's own figure."""
+
+    USAGE = {"inputTokens": 1000, "outputTokens": 2000, "cacheReadInputTokens": 100000,
+             "cacheCreationInputTokens": 30000, "cacheCreationEphemeral5mInputTokens": 20000,
+             "cacheCreationEphemeral1hInputTokens": 10000}
+
+    def test_each_kind_of_token_is_priced_at_its_own_rate(self):
+        # Opus 5.5: $4 in, $20 out, cache reads $0.20, 5-minute cache writes
+        # $5 and 1-hour writes $8, per million tokens.
+        cost = claude_code.list_cost({"claude-opus-5-5": self.USAGE})
+        expected = (1000 * 4 + 2000 * 20 + 100000 * 0.20 + 20000 * 5 + 10000 * 8) / 1e6
+        self.assertAlmostEqual(cost, expected)
+
+    def test_a_cache_write_with_no_split_is_priced_as_a_five_minute_write(self):
+        usage = {"inputTokens": 0, "outputTokens": 0, "cacheReadInputTokens": 0,
+                 "cacheCreationInputTokens": 1000000}
+        self.assertAlmostEqual(claude_code.list_cost({"claude-haiku-5-5": usage}), 0.125)
+
+    def test_a_model_with_no_list_price_here_gives_no_figure(self):
+        self.assertIsNone(claude_code.list_cost({"claude-opus-5-5": self.USAGE, "mystery": self.USAGE}))
+        self.assertIsNone(claude_code.list_cost({}))
+
+    def test_the_pilots_opus_session_prices_to_what_claude_code_reported(self):
+        # The pilot's k8s unschedulable run with Opus (4 December 2026):
+        # Claude Code said $0.0805172. The pilot's own arithmetic priced cache
+        # reads at a tenth of input ($0.40) and came out 15% higher.
+        usage = {"inputTokens": 10, "outputTokens": 1415, "cacheReadInputTokens": 58736,
+                 "cacheCreationInputTokens": 8086, "cacheCreationEphemeral5mInputTokens": 8086,
+                 "cacheCreationEphemeral1hInputTokens": 0}
+        self.assertAlmostEqual(claude_code.list_cost({"claude-opus-5-5": usage}), 0.0805172, places=5)
 
 
 FAKE_MCP_SERVER = '''
