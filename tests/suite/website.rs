@@ -1000,7 +1000,7 @@ fn checked_against(page: &str) -> Result<(u64, u64, u64), String> {
         [rest] => versions_named(rest.split(' ').next().unwrap_or(""))
             .first()
             .copied()
-            .ok_or_else(|| format!("its \"Checked against Reliaburger\" line names no version")),
+            .ok_or_else(|| "its \"Checked against Reliaburger\" line names no version".to_string()),
         [] => Err("it has no \"Checked against Reliaburger X.Y.Z\" line".into()),
         _ => Err(format!(
             "it has {} \"Checked against Reliaburger\" lines",
