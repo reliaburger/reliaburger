@@ -2120,6 +2120,120 @@ fn the_evidence_band_links_every_number() {
     }
 }
 
+/// The blocks of `page` (paragraphs, headings, table cells and the evidence
+/// band's entries) whose text contains `needle`, each with its tags still on.
+fn blocks_containing<'a>(page: &'a str, needle: &str) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    for (open, close) in [
+        ("<p", "</p>"),
+        ("<h2", "</h2>"),
+        ("<td", "</td>"),
+        ("<div><dt>", "</div>"),
+    ] {
+        for (at, _) in page.match_indices(open) {
+            // `<p` also matches `<path` and `<pre`.
+            let next = page[at + open.len()..].chars().next();
+            if !open.ends_with('>') && !matches!(next, Some('>' | ' ')) {
+                continue;
+            }
+            let Some(end) = page[at..].find(close) else {
+                continue;
+            };
+            let block = &page[at..at + end];
+            if decode(&strip_tags(block)).contains(needle) {
+                blocks.push(block);
+            }
+        }
+    }
+    blocks
+}
+
+/// Claims carry the caveats other pages of ours state (#2550). The site's
+/// strength is that its claims can be checked, so a claim the whitepaper or
+/// the features page qualifies says so here too, in a few words with a link
+/// to the full statement:
+///
+/// - the day run's tasks were no-op host jobs, which do no work (whitepaper
+///   §5.2, and the day run's record);
+/// - every fault needs an operator opt-in on each node and `--acknowledge`
+///   (the features page's chaos rows, the manual's chaos chapter);
+/// - host jobs have no isolation (the features page's "Host jobs" row).
+#[test]
+fn homepage_claims_carry_their_caveats() {
+    let page = read("docs/website/index.html");
+    let words = |block: &str| {
+        decode(&strip_tags(block))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let day_run = blocks_containing(&page, "2,649,391,295");
+    assert!(
+        day_run.len() >= 3,
+        "the band, the jobs heading and its paragraph quote the day run"
+    );
+    for block in &day_run {
+        let text = words(block);
+        assert!(
+            text.contains("no-op"),
+            "the day run's count should say its tasks were no-ops: {text:?}"
+        );
+    }
+    let whitepaper =
+        "https://github.com/reliaburger/reliaburger/blob/main/docs/whitepaper.md#52-job";
+    let record = format!(
+        "https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/{DAY_RUN_RECORD}.md"
+    );
+    for block in day_run.iter().filter(|block| !block.starts_with("<h2")) {
+        assert!(
+            block.contains(whitepaper) || block.contains(&record),
+            "the day run's count should link the full statement: {}",
+            words(block)
+        );
+    }
+    assert!(
+        day_run
+            .iter()
+            .any(|block| block.contains(whitepaper) && words(block).contains("do no work")),
+        "beside the count, say the tasks do no work and link the whitepaper"
+    );
+
+    let section = why_section(&page);
+    let slide = |id: &str| {
+        why_slides(section)
+            .into_iter()
+            .find(|slide| slide.starts_with(&format!(" id=\"{id}\"")))
+            .unwrap_or_else(|| panic!("no #{id} slide"))
+    };
+    let chaos = slide("why-chaos");
+    let text = words(chaos);
+    assert!(
+        text.contains("opt in") && text.contains("--acknowledge"),
+        "the chaos difference should say each node opts in and every fault needs --acknowledge: {text:?}"
+    );
+    assert!(
+        chaos.contains("docs/manual/05_chaos.md#") || chaos.contains("features#chaos"),
+        "the chaos difference should link where the opt-in is stated in full"
+    );
+
+    let jobs = slide("why-jobs");
+    assert!(
+        words(jobs).contains("no isolation"),
+        "the jobs difference should say host commands have no isolation: {:?}",
+        words(jobs)
+    );
+    let start = page.find("<section id=\"job-throughput\"").unwrap();
+    let throughput = &page[start..start + page[start..].find("</section>").unwrap()];
+    let intro = blocks_containing(throughput, "straight on the host");
+    assert_eq!(intro.len(), 1, "the jobs section's intro offers host jobs");
+    assert!(
+        words(intro[0]).contains("no isolation"),
+        "the jobs section's intro should say host jobs have no isolation: {:?}",
+        words(intro[0])
+    );
+}
+
 /// The first difference (#1731): Reliaburger was built for AI agents from the
 /// start, not retrofitted. `bun` is already "the one agent every node runs"
 /// on the slide after it, so every "agent" here is an AI agent, your agent or
