@@ -6994,6 +6994,62 @@ image = "web:v1"
         );
     }
 
+    /// The leader compares the catalogue it builds with the committed one
+    /// every tick, and publishes when they differ. Reports arrive in a
+    /// `HashMap`, so the nodes come out in a different order on every
+    /// build; an idle cluster's unchanged catalogue then compared unequal,
+    /// was republished about 16 times a minute, and every node rewrote and
+    /// fsynced `discovery.json` for each (#2636). However the reports are
+    /// ordered, the same backends build the same catalogue.
+    #[test]
+    fn an_unchanged_catalogue_is_not_republished_whatever_order_the_reports_arrive_in() {
+        let nodes: Vec<String> = (0..16).map(|index| format!("node-{index:02}")).collect();
+        let members: Vec<MembershipSnapshot> = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, name)| member(name, 5000 + index as u16))
+            .collect();
+        let mut desired = crate::council::types::DesiredState::default();
+        desired.apps.insert(
+            crate::meat::types::AppId::new("api", "default"),
+            spec_from_toml("[app.api]\nimage = \"x:1\"\nport = 3000\n"),
+        );
+        // Each build gets a fresh `HashMap`, as each tick's aggregated
+        // reports do, and each node lists its two instances in turn order.
+        let reports_in = |reversed: bool| {
+            let mut reports = AggregatedState::default();
+            for (index, name) in nodes.iter().enumerate() {
+                let mut node_report = report(4000, 100);
+                let port = 30000 + 2 * index as u16;
+                node_report.running_apps = vec![
+                    running_app("default", "api", port, true),
+                    running_app("default", "api", port + 1, true),
+                ];
+                if reversed {
+                    node_report.running_apps.reverse();
+                }
+                reports.reports.insert(NodeId::new(name), node_report);
+            }
+            reports
+        };
+
+        let first = build_endpoint_catalog(&members, &reports_in(false), &desired).unwrap();
+        desired.endpoint_catalog = first.clone().into();
+        for build in 0..20 {
+            let next =
+                build_endpoint_catalog(&members, &reports_in(build % 2 == 1), &desired).unwrap();
+            assert_eq!(
+                next, first,
+                "build {build} reordered an unchanged catalogue"
+            );
+            assert_eq!(
+                endpoint_publication(&desired, next),
+                None,
+                "build {build} republished an unchanged catalogue"
+            );
+        }
+    }
+
     /// Every node enforces a target's `allow_from` for its own callers, so
     /// the catalogue carries it from the spec, and a changed list changes
     /// the catalogue (#2216). An empty list asks for nothing, like none.
