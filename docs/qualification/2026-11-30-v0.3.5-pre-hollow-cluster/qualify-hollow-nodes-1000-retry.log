@@ -1,0 +1,13 @@
+Mon 30 Nov 2026 14:32:58 UTC
+14:32  up 25 days, 16:58, 3 users, load averages: 3.55 7.46 7.76
+    Finished `hollow` profile [optimized] target(s) in 0.28s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+  Executable tests/hollow_nodes.rs (/Users/miko/github/rb-wt/target-pos-evidence/hollow/deps/hollow_nodes-3d9bd977bcea2289)
+qualify-hollow-nodes: 1000 hollow nodes
+qualify-hollow-nodes: 1000 hollow nodes: 6038 report admissions refused
+| nodes | gossip converged | council sees all | all replicas | council CPU (steady) | council RSS (steady) | fleet RSS (steady) | Raft commit p50/p99 (steady) | apply p50/p99 | dead detected | rescheduled | outcome |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1000 | 262.9 s | 0.3 s | 15.1 s | 77% | 1280 MB | 17581 MB | 20/46 ms | 1465/2145 ms | 59.1 s | 62.3 s | complete |
+exit=0
+Mon 30 Nov 2026 15:04:45 UTC

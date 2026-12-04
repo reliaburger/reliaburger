@@ -1,0 +1,18 @@
+docker 29.1.3 (daemon 29.1.3)
+podman version 4.9.3
+skopeo version 1.13.3
+crane 0.22.1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.24s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+────────────
+ Nextest run ID 9e5308d4-15b9-4429-9ba0-f91c03719ca6 with nextest profile: default
+    Starting 6 tests across 1 binary (768 tests skipped)
+────────────
+     Summary [   1.186s] 6 tests run: 6 passed, 768 skipped
+        PASS [   0.025s] (1/6) reliaburger::suite registry_standard_clients::docker_refuses_a_registry_signed_by_another_ca
+        PASS [   0.180s] (2/6) reliaburger::suite registry_standard_clients::crane_pulls_layers_back_with_ca_verification
+        PASS [   0.237s] (3/6) reliaburger::suite registry_standard_clients::docker_push_with_a_scoped_token_outside_its_namespace_is_denied
+        PASS [   0.360s] (4/6) reliaburger::suite registry_standard_clients::skopeo_copies_between_repositories_over_verified_tls
+        PASS [   0.386s] (5/6) reliaburger::suite registry_standard_clients::docker_logs_in_pushes_and_pulls_layers_over_verified_tls
+        PASS [   1.184s] (6/6) reliaburger::suite registry_standard_clients::podman_logs_in_pushes_and_pulls_layers_over_verified_tls

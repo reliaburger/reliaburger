@@ -100,6 +100,13 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(features_page.SchemaError, "at least one path"):
             catalogue(broken('docs = ["guide.md#install-it"]', "docs = []"))
 
+    def test_the_review_record_key_is_accepted(self):
+        # `review` names the review's record in docs/qualification/ (#2548).
+        text = broken('reviewed = "7 November 2026"\n', 'reviewed = "7 November 2026"\nreview = "record.md"\n')
+        self.assertEqual(catalogue(text).release, "0.2.7")
+        with self.assertRaisesRegex(features_page.SchemaError, "unknown top-level keys"):
+            catalogue(broken('reviewed = "7 November 2026"\n', 'reviewed = "7 November 2026"\nreviewer = "me"\n'))
+
     def test_unknown_keys_are_refused(self):
         with self.assertRaisesRegex(features_page.SchemaError, "unknown keys"):
             catalogue(broken('since = "0.1.0"\n', 'since = "0.1.0"\nowner = "me"\n'))

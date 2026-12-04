@@ -1,0 +1,144 @@
+{
+  "plan": {
+    "hollow_nodes": 1000,
+    "council_members": 3,
+    "start_parallelism": 25,
+    "report_interval_secs": 5,
+    "steady_secs": 60,
+    "churn_fraction": 0.1
+  },
+  "host": "Apple M5 Max, 18 logical CPUs",
+  "started_at_unix": 1796050554,
+  "start_all_ms": 36806,
+  "gossip_converged_ms": 262856,
+  "council_sees_all_ms": 279,
+  "nodes_seeing_everyone": 1000,
+  "peers_seen_min": 1002,
+  "peers_seen_median": 1002,
+  "council_voters": 3,
+  "hollow_voters": 0,
+  "replicas": 1000,
+  "apply_ms": 25,
+  "first_replica_ms": 2231,
+  "all_replicas_ms": 15148,
+  "small_applies": {
+    "count": 20,
+    "errors": 0,
+    "p50": 1465.182959,
+    "p90": 1791.3835410000002,
+    "p99": 2144.516333,
+    "max": 2144.516333
+  },
+  "raft_commit": [
+    {
+      "phase": "council-alone",
+      "latency": {
+        "count": 9,
+        "errors": 0,
+        "p50": 18.921,
+        "p90": 61.462,
+        "p99": 61.462,
+        "max": 61.462
+      }
+    },
+    {
+      "phase": "join",
+      "latency": {
+        "count": 294,
+        "errors": 0,
+        "p50": 18.843,
+        "p90": 28.386,
+        "p99": 45.329,
+        "max": 55.904
+      }
+    },
+    {
+      "phase": "deploy",
+      "latency": {
+        "count": 68,
+        "errors": 0,
+        "p50": 20.337,
+        "p90": 44.965,
+        "p99": 85.603,
+        "max": 85.603
+      }
+    },
+    {
+      "phase": "steady",
+      "latency": {
+        "count": 59,
+        "errors": 0,
+        "p50": 20.381,
+        "p90": 28.935,
+        "p99": 45.764,
+        "max": 45.764
+      }
+    },
+    {
+      "phase": "churn",
+      "latency": {
+        "count": 70,
+        "errors": 0,
+        "p50": 20.018,
+        "p90": 30.707,
+        "p99": 72.368,
+        "max": 72.368
+      }
+    }
+  ],
+  "resources": [
+    {
+      "phase": "council-alone",
+      "seconds": 9.100601333,
+      "council_cpu_percent": 0.7691799413976153,
+      "council_rss_mb_max": 45.859375,
+      "fleet_cpu_percent": 0.109882848771088,
+      "fleet_rss_mb_max": 15.875,
+      "load_average_max": 1.5
+    },
+    {
+      "phase": "join",
+      "seconds": 298.925880833,
+      "council_cpu_percent": 42.8166338904271,
+      "council_rss_mb_max": 1191.875,
+      "fleet_cpu_percent": 349.81581289851323,
+      "fleet_rss_mb_max": 13543.0,
+      "load_average_max": 5.77
+    },
+    {
+      "phase": "deploy",
+      "seconds": 68.925358208,
+      "council_cpu_percent": 81.66805579759256,
+      "council_rss_mb_max": 1272.328125,
+      "fleet_cpu_percent": 889.614527863028,
+      "fleet_rss_mb_max": 15861.3125,
+      "load_average_max": 19.14
+    },
+    {
+      "phase": "steady",
+      "seconds": 59.204843625,
+      "council_cpu_percent": 77.05450636598991,
+      "council_rss_mb_max": 1280.40625,
+      "fleet_cpu_percent": 730.8354747808019,
+      "fleet_rss_mb_max": 17581.3125,
+      "load_average_max": 19.14
+    },
+    {
+      "phase": "churn",
+      "seconds": 70.380961167,
+      "council_cpu_percent": 69.09539056252831,
+      "council_rss_mb_max": 1294.96875,
+      "fleet_cpu_percent": 531.5784180785251,
+      "fleet_rss_mb_max": 18692.890625,
+      "load_average_max": 12.6
+    }
+  ],
+  "churn": {
+    "stopped_nodes": 100,
+    "replicas_lost": 122,
+    "detected_ms": 59103,
+    "rescheduled_ms": 62324,
+    "rejoined_ms": 9544
+  },
+  "stopped": null
+}
