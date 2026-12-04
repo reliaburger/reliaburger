@@ -70,6 +70,19 @@ pub fn asset_url(channel_url: &str, tag: &str, file: &str) -> Result<String, Rel
     Ok(format!("{base}/{tag}/{file}"))
 }
 
+/// A `--channel` URL. An empty one, from an unset shell variable, is
+/// refused here rather than by the HTTP client, which said only "builder
+/// error" (#2604).
+pub fn parse_channel_url(url: &str) -> Result<String, String> {
+    if url.trim().is_empty() {
+        return Err(
+            "the channel URL is empty (an unset shell variable?); leave --channel out for the published channel"
+                .to_string(),
+        );
+    }
+    Ok(url.to_string())
+}
+
 /// An architecture `--arch` names, by its directory name (`x86_64` or
 /// `aarch64`).
 pub fn parse_arch(name: &str) -> Result<Arch, String> {
@@ -235,6 +248,37 @@ impl ChannelTrust {
             None => "the release key".to_string(),
             Some(path) => format!("the key in {}, not a release key", path.display()),
         }
+    }
+
+    /// Only `keys`, as if `--key` had named one.
+    #[cfg(test)]
+    pub(crate) fn from_keys(keys: Vec<PublicKey>) -> Self {
+        Self {
+            keys,
+            operator_key: Some(PathBuf::from("test-key.pem")),
+        }
+    }
+
+    /// Parse a release's `SHA256SUMS` (`name`) only if `signature` is one
+    /// of these keys' over exactly `bytes`.
+    pub fn verify_sums(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        signature: &[u8],
+    ) -> Result<Vec<SumsEntry>, RelishError> {
+        crate::os::signed_sums(name, bytes, signature, &self.keys).map_err(|error| {
+            match (&error, &self.operator_key) {
+                (OsError::SumsSignature { .. }, Some(path)) => failed(&format!(
+                    "{name}'s signature doesn't match the key in {}",
+                    path.display()
+                )),
+                (OsError::SumsSignature { .. }, None) => failed(&format!(
+                    "{error} (a CI lab build? pass --key with that build's signing key)"
+                )),
+                _ => failed(&error.to_string()),
+            }
+        })
     }
 
     /// Parse `bytes` only if `signature` is one of these keys' over them.
@@ -431,6 +475,41 @@ pub(crate) async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>
         .to_vec())
 }
 
+/// Fetch `url` whole, refusing a body larger than `limit` bytes: for the
+/// small signed files a check reads, where a host that sends far more is
+/// wrong, and holding it all in memory would be too.
+pub(crate) async fn fetch_capped(
+    client: &reqwest::Client,
+    url: &str,
+    limit: usize,
+) -> Result<Vec<u8>, RelishError> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| request_failed(url, &e))?;
+    if !response.status().is_success() {
+        return Err(failed(&format!("{url}: {}", response.status())));
+    }
+    let too_large = || failed(&format!("{url}: larger than {limit} bytes"));
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| request_failed(url, &e))?;
+        if body.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Stream `url` to a temporary file beside `path`, then rename it.
 async fn stream_to(client: &reqwest::Client, url: &str, path: &Path) -> Result<u64, RelishError> {
     let response = client
@@ -520,7 +599,7 @@ pub fn write(image: &Path, device: &Path, confirmed: bool) -> Result<Written, Re
 }
 
 fn failed(message: &str) -> RelishError {
-    RelishError::InitFailed(message.to_string())
+    RelishError::Image(message.to_string())
 }
 
 #[cfg(test)]

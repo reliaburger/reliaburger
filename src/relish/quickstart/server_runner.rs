@@ -60,6 +60,8 @@ pub struct Options {
     pub development_binaries: Option<PathBuf>,
     /// HTTPS directory of unchanged signed release candidate assets.
     pub release_mirror: Option<String>,
+    /// What every node is sized for: `lite` for 1 GiB machines (#2561).
+    pub profile: crate::config::node::NodeProfile,
     /// Lines for people, or the [`SetupReport`] as JSON or YAML with the
     /// progress on standard error.
     pub output: OutputFormat,
@@ -104,13 +106,16 @@ fn server_files(
 }
 
 /// What every machine reported, or everything wrong with them.
-fn judge(reports: &[(SshTarget, Result<Facts>, bool)]) -> Result<()> {
+fn judge(
+    reports: &[(SshTarget, Result<Facts>, bool)],
+    profile: crate::config::node::NodeProfile,
+) -> Result<()> {
     let mut problems = Vec::new();
     for (target, facts, resuming) in reports {
         match facts {
             Ok(facts) => problems.extend(
                 facts
-                    .problems(*resuming)
+                    .problems(*resuming, profile)
                     .into_iter()
                     .map(|problem| format!("{target} {problem}")),
             ),
@@ -245,6 +250,7 @@ async fn configure(
                 (index > 0).then_some(setup.peers[0]),
                 &setup.peers,
                 setup.operator,
+                setup.spec.profile,
             )?;
             let config_path = setup.directory.join(format!("{}.toml", node.name));
             tokio::fs::write(&config_path, config).await?;
@@ -353,7 +359,7 @@ async fn prepare(
         .zip(&operation.state.nodes)
         .map(|((target, facts), node)| (target.clone(), facts, node.phase != NodePhase::Planned))
         .collect();
-    step.record(judge(&reports))?;
+    step.record(judge(&reports, spec.profile))?;
     let facts: Vec<Facts> = reports
         .into_iter()
         .map(|(_, facts, _)| facts)
@@ -638,6 +644,7 @@ pub async fn run(options: Options) -> Result<()> {
         ingress_port: options.ingress_port,
         registry_port: 15050,
         ssh: options.targets.clone(),
+        profile: options.profile,
     };
     let (mut operation, bootstrap, _setup_lock) = open_operation(&root, spec).await?;
     let ssh = Ssh::new(COMMAND_DEADLINE);
@@ -658,6 +665,14 @@ pub async fn run(options: Options) -> Result<()> {
         Ok(unreachable) => {
             let context = root.join("context.json");
             let relish = crate::relish::install::invocation();
+            // BLOCKING-OK: relish CLI: a one-shot read of the context setup just saved
+            let warning = crate::relish::overrides::warning_after_saving(
+                &context,
+                &crate::relish::overrides::Environment::from_process(),
+            );
+            if let Some(warning) = &warning {
+                eprintln!("warning: {warning}");
+            }
             let report = SetupReport::servers(ServerFacts {
                 operation: &operation,
                 timings: &timings,
@@ -667,7 +682,8 @@ pub async fn run(options: Options) -> Result<()> {
                 unreachable,
                 relish: &relish,
                 root_backup: bootstrap.root_backup.clone(),
-            });
+            })
+            .with_override_warning(warning, options.output);
             output::print_output(&report, options.output)?;
             Ok(())
         }
@@ -748,14 +764,17 @@ mod tests {
     #[test]
     fn every_problem_on_every_machine_is_reported_at_once() {
         let target = |text: &str| -> SshTarget { text.parse().unwrap() };
-        let error = judge(&[
-            (target("u@a"), Ok(Facts::parse("sudo=yes")), false),
-            (
-                target("u@b"),
-                Err(anyhow::anyhow!("u@b: no route to host")),
-                false,
-            ),
-        ])
+        let error = judge(
+            &[
+                (target("u@a"), Ok(Facts::parse("sudo=yes")), false),
+                (
+                    target("u@b"),
+                    Err(anyhow::anyhow!("u@b: no route to host")),
+                    false,
+                ),
+            ],
+            crate::config::node::NodeProfile::Standard,
+        )
         .unwrap_err()
         .to_string();
         assert!(error.contains("nothing was changed"), "{error}");
@@ -889,6 +908,7 @@ exit 0
                 ingress_port: 18080,
                 development_binaries: Some(self.fake.path().join("bin")),
                 release_mirror: None,
+                profile: crate::config::node::NodeProfile::Standard,
                 output: OutputFormat::Human,
             }
         }
@@ -903,6 +923,7 @@ exit 0
                 ingress_port: options.ingress_port,
                 registry_port: 15050,
                 ssh: options.targets,
+                profile: options.profile,
             }
         }
 

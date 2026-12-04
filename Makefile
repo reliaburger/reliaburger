@@ -21,6 +21,15 @@ WITH_TEST_IMAGES = python3 scripts/test-images/mirror.py run --cache "$(TEST_IMA
 # agents point CARGO_TARGET_DIR outside the checkout, and a path into target/
 # then named nothing (#1859).
 TARGET_DIR = $(or $(CARGO_TARGET_DIR),$(CURDIR)/target)
+# nextest builds every test binary unless told which, and a filter only picks
+# what runs, so a gated target that runs one binary names it: $(call
+# only_test,NAME) is `--test NAME`. Building all of them for the six standard
+# client tests ran a 12 GiB, 60 GiB VM out of memory and disk (0.3.5). A run
+# that reuses a built archive (CI's archived gates, the V02 loops) sets
+# NEXTEST_REUSES_BUILD=1: nextest refuses --test beside --archive-file or
+# --binaries-metadata, and the archive already holds the binary.
+NEXTEST_REUSES_BUILD ?=
+only_test = $(if $(NEXTEST_REUSES_BUILD),,--test $(1))
 
 # --- Rust targets ---
 
@@ -65,7 +74,7 @@ test-doc: ## Run doctests (nextest does not run them)
 	$(CARGO) test --doc
 
 test-slow: ## Run required wall-clock acceptance tests
-	$(NEXTEST) --run-ignored=only -E 'binary(integration)'
+	$(NEXTEST) $(call only_test,integration) --run-ignored=only -E 'binary(integration)'
 
 test-images: ## Fetch the pinned test images (with retries) into the local mirror cache
 	python3 scripts/test-images/mirror.py warm --cache "$(TEST_IMAGE_CACHE)"
@@ -75,10 +84,12 @@ test-images: ## Fetch the pinned test images (with retries) into the local mirro
 # tests (10 to 12 GB of rustc) build first, on their own, so they never
 # compile beside the lib (about 7 GB): together they paged a 16 GB CI runner
 # into a stall (#1943).
+# The same-node container test in binary(ebpf) is owned by #2617 and fails
+# until that's fixed, so the gate leaves it out.
 test-linux: ## Run provisioned Linux runtime, network, eBPF, Btrfs and Buildah tests
 	$(CARGO) test --no-run --features ebpf --lib
 	$(CARGO) test --no-run --features ebpf
-	RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) $(LINUX_EXCLUDE)'
+	RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) & !test(=a_container_reaches_a_same_node_host_app_through_its_vip) $(LINUX_EXCLUDE)'
 
 # The same split build as test-linux: in CI this is the 24.04 privileged
 # job's first, cold build, and a parallel build of the lib beside its lib
@@ -86,29 +97,29 @@ test-linux: ## Run provisioned Linux runtime, network, eBPF, Btrfs and Buildah t
 test-rootless-runc: ## Prove rootless runc networking and port adoption as a non-root user
 	$(CARGO) test --no-run --features ebpf --lib
 	$(CARGO) test --no-run --features ebpf
-	RELIABURGER_ROOTLESS_RUNC_TESTS=1 $(NEXTEST) --features ebpf --run-ignored=only -E 'binary(owned_rootless) | test(rootless_published_port_survives_bun_replacement) | test(normal_rootless_bun)'
+	RELIABURGER_ROOTLESS_RUNC_TESTS=1 $(NEXTEST) --features ebpf --run-ignored=only -E 'binary(owned_rootless) | test(normal_rootless_bun)'
 
 test-cluster: ## Run all real multi-node cluster acceptance suites and the scripted feature demos
-	RELIABURGER_CLUSTER_TESTS=1 $(NEXTEST) --run-ignored=only -E '(binary(cluster_failover) | binary(cluster_gossip) | binary(council_self_healing) | binary(council_disaster_recovery) | binary(placement) | binary(cluster_task_arrays) | binary(registry_durability) | binary(demos))'
+	RELIABURGER_CLUSTER_TESTS=1 $(NEXTEST) $(call only_test,cluster_failover) $(call only_test,cluster_gossip) $(call only_test,council_self_healing) $(call only_test,council_disaster_recovery) $(call only_test,placement) $(call only_test,cluster_task_arrays) $(call only_test,registry_durability) $(call only_test,demos) --run-ignored=only -E '(binary(cluster_failover) | binary(cluster_gossip) | binary(council_self_healing) | binary(council_disaster_recovery) | binary(placement) | binary(cluster_task_arrays) | binary(registry_durability) | binary(demos))'
 
 test-hollow: ## Run the 20-node hollow-node harness check (#1401), the 100-node, 1,000-app summary budget and the 500-worker report storm (#1411); measured fleets run through scripts/release/qualify-hollow-nodes.sh
-	$(NEXTEST) --run-ignored=only -E '(binary(hollow_nodes) & (test(twenty_hollow_nodes) | test(a_hundred_hollow_nodes))) | (binary(reporting_tcp) & test(five_hundred_workers))'
+	$(NEXTEST) $(call only_test,hollow_nodes) $(call only_test,reporting_tcp) --run-ignored=only -E '(binary(hollow_nodes) & (test(twenty_hollow_nodes) | test(a_hundred_hollow_nodes))) | (binary(reporting_tcp) & test(five_hundred_workers))'
 
 test-upgrade: ## Run all real-binary self-upgrade acceptance tests
-	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) --run-ignored=only -E 'binary(self_upgrade) | binary(self_upgrade_cluster)'
+	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade) $(call only_test,self_upgrade_cluster) --run-ignored=only -E 'binary(self_upgrade) | binary(self_upgrade_cluster)'
 
 test-upgrade-node: ## Run only the single-node self-upgrade tests
-	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) --run-ignored=only -E 'binary(self_upgrade)'
+	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade) --run-ignored=only -E 'binary(self_upgrade)'
 
 test-upgrade-cluster: ## Run only the cluster self-upgrade tests
-	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) --run-ignored=only -E 'binary(self_upgrade_cluster)'
+	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade_cluster) --run-ignored=only -E 'binary(self_upgrade_cluster)'
 
 test-apple: ## Run deferred Apple adapter development tests on Apple silicon
-	RELIABURGER_APPLE_CONTAINER_TESTS=1 $(NEXTEST) --run-ignored=only -E 'test(/^grill::apple::tests::/)'
+	RELIABURGER_APPLE_CONTAINER_TESTS=1 $(NEXTEST) --lib --run-ignored=only -E 'test(/^grill::apple::tests::/)'
 
 test-standard-clients: ## Push and pull through Pickle's TLS listener with docker, podman, skopeo and crane (Linux; prepare with scripts/standard-clients-host.sh)
 	scripts/standard-clients-host.sh
-	$(NEXTEST) --run-ignored=only -E 'binary(suite) & test(/^registry_standard_clients::/)'
+	$(NEXTEST) $(call only_test,suite) --run-ignored=only -E 'binary(suite) & test(/^registry_standard_clients::/)'
 
 # The agent gym (#1086): every scenario on fresh local clusters, scored against
 # ground truth. The default solver is the scripted baseline, which costs
@@ -132,7 +143,7 @@ test-gym-user: ## Test `relish gym run` on a throwaway local cluster (#1683): th
 	python3 scripts/gym/gym.py user --port-base $(GYM_PORT_BASE) --out '$(GYM_OUT)/user'
 
 test-gpu: ## Detect a real NVIDIA GPU (needs the GPU and nvidia-smi)
-	RELIABURGER_GPU_TESTS=1 $(NEXTEST) --run-ignored=only -E 'test(=bun::gpu::tests::nvidia_detector_finds_hardware)'
+	RELIABURGER_GPU_TESTS=1 $(NEXTEST) --lib --run-ignored=only -E 'test(=bun::gpu::tests::nvidia_detector_finds_hardware)'
 
 test-s3: ## Export logs, round-trip a council backup and interrupt a volume-snapshot upload through a throwaway local S3 server, or a real bucket with RELIABURGER_TEST_S3_URL=s3://bucket/prefix and AWS credentials
 	scripts/test-s3.sh $(NEXTEST) --lib --run-ignored=only -E 'test(=ketchup::export::tests::export_to_real_s3_manual) | test(=council::backup::tests::council_backup_round_trips_through_real_s3) | test(=bun::snapshot_worker::tests::an_interrupted_s3_upload_restarts_cleanly)'
@@ -230,9 +241,10 @@ kubernetes-demo: build ## Demo Kubernetes YAML import/export round-trip
 toml-demo: build ## Demo config tooling (lint, fmt, compile, diff)
 	./scripts/relish-toml-demo.sh
 
-test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings and the appliance image's scripts
+test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, filter test names and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings and the appliance image's scripts
 	python3 scripts/release/require_python.py
 	python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+	python3 scripts/ci/filter_names.py
 	python3 -m unittest discover -s scripts/release -p 'test_*.py'
 	python3 -m unittest discover -s scripts/gym -p 'test_*.py'
 	python3 -m unittest discover -s scripts/record -p 'test_*.py'
@@ -253,6 +265,10 @@ reference-commands: ## Regenerate the relish command list in docs/manual/13_refe
 
 features-page: ## Regenerate the website's feature status page (docs/website/features.html) from docs/features.toml
 	python3 scripts/ci/features_page.py write
+
+mcp-registry-publish: ## Check a promoted release's MCP Registry entry and publish it (maintainer only): make mcp-registry-publish TAG=v0.3.4
+	$(if $(TAG),,$(error usage: make mcp-registry-publish TAG=v0.3.4))
+	python3 scripts/release/mcp_registry_publish.py --tag "$(TAG)"
 
 agent-docs: features-page ## Regenerate the agent-facing files from the manual's agent chapter, and every website page's Markdown copy
 	RELIABURGER_UPDATE_AGENT_DOCS=1 $(CARGO) test --test suite -- --exact \

@@ -5,8 +5,10 @@ use super::{
     security,
     state::{ClusterState, Operation},
 };
+use crate::relish::agent::{AgentError, BuildInfo, CommandName, Envelope};
 use crate::relish::local_context::{self, LocalContext};
 use crate::relish::output::{OutputFormat, print_output};
+use crate::relish::{CommandOutcome, RelishError};
 use anyhow::{Context, Result, bail};
 use std::time::Duration;
 
@@ -380,7 +382,7 @@ impl std::fmt::Display for LocalChanges {
 /// Remove a destroyed cluster's files: everything in its directory but the
 /// operation lock, and the identity that opened its root backup, which
 /// lives in another directory (#709). The cluster and its root go together.
-fn forget_cluster_files(
+pub(super) fn forget_cluster_files(
     directory: &std::path::Path,
     identity: Option<&std::path::Path>,
 ) -> Result<()> {
@@ -401,6 +403,78 @@ fn forget_cluster_files(
         } else {
             std::fs::remove_file(entry.path())?;
         }
+    }
+    Ok(())
+}
+
+/// Run `relish local ACTION` as the command line does: an outcome, or the
+/// error to print, which [`failure_exit_code`] says how to exit with.
+///
+/// With `-o json` or `yaml`, any action on a cluster that doesn't exist is
+/// an agent envelope on stdout with the code `not_found`, so a script or an
+/// agent can tell "no such cluster" from "a cluster that isn't ready", and
+/// finds on stdout why it exited 5.
+pub async fn run_command(
+    action: Action,
+    name: &str,
+    node: Option<&str>,
+    confirmed: bool,
+    output: OutputFormat,
+) -> Result<CommandOutcome, RelishError> {
+    let Err(error) = run(action, name, node, confirmed, output).await else {
+        return Ok(CommandOutcome::Clean);
+    };
+    let error = classify(&error);
+    if output == OutputFormat::Human || !matches!(error, RelishError::LocalClusterNotFound { .. }) {
+        return Err(error);
+    }
+    let command = match action {
+        Action::Status => CommandName::LocalStatus,
+        Action::Start => CommandName::LocalStart,
+        Action::Stop => CommandName::LocalStop,
+        Action::Destroy => CommandName::LocalDestroy,
+    };
+    let envelope = Envelope::<()>::failed(command, BuildInfo::current(), AgentError::from(&error));
+    print_envelope(&envelope, output)?;
+    Ok(CommandOutcome::Exited(envelope.exit_status().code()))
+}
+
+/// The exit code for a `relish local` failure: `5` for a cluster that
+/// doesn't exist, as `not_found` exits in the agent envelope, `1` for the
+/// rest.
+pub fn failure_exit_code(error: &RelishError) -> u8 {
+    match error {
+        RelishError::LocalClusterNotFound { .. } => {
+            AgentError::from(error).code.exit_status().code()
+        }
+        _ => 1,
+    }
+}
+
+/// The [`RelishError`] for a lifecycle failure. A missing cluster keeps its
+/// own variant; anything else is its whole chain on one line.
+fn classify(error: &anyhow::Error) -> RelishError {
+    if let Some(RelishError::LocalClusterNotFound { name, others }) =
+        error.downcast_ref::<RelishError>()
+    {
+        return RelishError::LocalClusterNotFound {
+            name: name.clone(),
+            others: others.clone(),
+        };
+    }
+    RelishError::Local(format!("{error:#}"))
+}
+
+fn print_envelope(envelope: &Envelope<()>, output: OutputFormat) -> Result<(), RelishError> {
+    match output {
+        OutputFormat::Yaml => print!(
+            "{}",
+            yaml_serde::to_string(envelope).map_err(RelishError::SerialiseYaml)?
+        ),
+        _ => println!(
+            "{}",
+            serde_json::to_string_pretty(envelope).map_err(RelishError::SerialiseJson)?
+        ),
     }
     Ok(())
 }
@@ -563,6 +637,7 @@ mod tests {
             ingress_port: 18080,
             registry_port: 15050,
             ssh: vec!["u@a".parse().unwrap()],
+            profile: crate::config::node::NodeProfile::Standard,
         };
         let error = refuse_ssh_cluster(&spec).unwrap_err().to_string();
         assert!(error.contains("only manages VMs"), "{error}");
@@ -684,6 +759,30 @@ fi
     }
 
     #[test]
+    fn a_missing_cluster_keeps_its_own_error_and_exits_5() {
+        let missing = anyhow::Error::from(RelishError::LocalClusterNotFound {
+            name: "laptop".into(),
+            others: Vec::new(),
+        });
+        let error = classify(&missing);
+        assert!(
+            matches!(error, RelishError::LocalClusterNotFound { .. }),
+            "{error:?}"
+        );
+        assert_eq!(failure_exit_code(&error), 5);
+    }
+
+    #[test]
+    fn other_lifecycle_failures_print_their_chain_once_and_exit_1() {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        let failure = anyhow::Error::from(RelishError::from(missing)).context("reading state");
+        let error = classify(&failure);
+        // No "cluster initialisation failed" in front, and the cause once.
+        assert_eq!(error.to_string(), "reading state: no such file");
+        assert_eq!(failure_exit_code(&error), 1);
+    }
+
+    #[test]
     fn local_changes_as_json_name_the_action_and_each_node() {
         let mut changes = LocalChanges::new("laptop", Action::Start, false);
         changes.record("rb-laptop-1", NodeResult::Started);
@@ -742,6 +841,7 @@ fi
                 ingress_port: 18080,
                 registry_port: 15050,
                 ssh: Vec::new(),
+                profile: crate::config::node::NodeProfile::Standard,
             },
         )
         .unwrap()

@@ -13,6 +13,9 @@
  *    this node once the lease has lapsed
  * 5. Rewrites the destination address and port
  *
+ * A policy refusal (lease, fault, isolation) fails connect() with EPERM. A
+ * VIP with no healthy backend yet fails it with ECONNREFUSED (#2570).
+ *
  * A non-VIP destination is never rewritten, but namespace isolation still
  * applies when destination_map says a workload owns it (a backend's real
  * address, a published host port, a container address), and then the
@@ -317,13 +320,27 @@ struct {
 
 /* ---------- VIP routing ------------------------------------------------- */
 
+/* What route_vip decided about a connect to a VIP. */
+enum route_verdict {
+    /* Rewrite to the backend route_vip chose. */
+    ROUTE_BACKEND,
+    /* Policy refuses it (a lapsed view lease, a Smoker fault, namespace
+     * isolation): the hook returns 0 and the caller sees EPERM. */
+    ROUTE_DENY,
+    /* Nothing to route to yet: no backend, or none healthy. A TCP caller
+     * sees ECONNREFUSED, as from a port with nothing listening (#2570); a
+     * UDP caller is denied (see REFUSE_IP4_BE). */
+    ROUTE_REFUSE,
+};
+
 /* Route a connect to a VIP (both arguments in network byte order): apply
  * the view lease, any Smoker fault, namespace isolation and backend
- * selection. Returns the chosen backend, or NULL to deny (EPERM). Shared by
- * connect4 and by connect6 for a v4-mapped VIP, so a dual-stack socket
- * (the JVM's and .NET's default) gets the same rewrite and the same
+ * selection. Sets *chosen to the backend when it returns ROUTE_BACKEND.
+ * Shared by connect4 and by connect6 for a v4-mapped VIP, so a dual-stack
+ * socket (the JVM's and .NET's default) gets the same rewrite and the same
  * policy (#2460). */
-static __always_inline struct backend_endpoint *route_vip(__u32 vip_be, __u16 port_be)
+static __always_inline enum route_verdict route_vip(__u32 vip_be, __u16 port_be,
+                                                    struct backend_endpoint **chosen)
 {
     /* --- View lease: a lapsed cluster view routes only to this node --- */
     int local_only = 0;
@@ -371,7 +388,7 @@ static __always_inline struct backend_endpoint *route_vip(__u32 vip_be, __u16 po
 
                 if (fval->action == FAULT_ACTION_PARTITION) {
                     /* Block this connection entirely */
-                    return NULL;  /* deny -> EPERM */
+                    return ROUTE_DENY;
                 }
 
                 if (fval->action == FAULT_ACTION_DROP) {
@@ -379,7 +396,7 @@ static __always_inline struct backend_endpoint *route_vip(__u32 vip_be, __u16 po
                     __u32 rand = bpf_get_prandom_u32();
                     __u8 roll = rand % 100;
                     if (roll < fval->probability)
-                        return NULL;  /* deny -> EPERM */
+                        return ROUTE_DENY;
                 }
 
                 /* FAULT_ACTION_DELAY is handled in sock_ops or tc netem,
@@ -398,19 +415,31 @@ no_fault:
     };
 
     struct backend_value *val = bpf_map_lookup_elem(&backend_map, &key);
-    if (!val || val->count == 0)
-        return NULL;  /* deny -> EPERM: no backends registered */
+    /* No service holds this VIP and port, so there's no owner to check
+     * isolation against. A caller bound to a namespace is denied, as it
+     * would be for another namespace's service: refusing it instead would
+     * tell another namespace's caller which port that service declares,
+     * since the declared one is denied. Only a caller outside every
+     * namespace, which isolation never limits, is refused. */
+    if (!val)
+        return source_namespace(bpf_get_current_cgroup_id()) ? ROUTE_DENY : ROUTE_REFUSE;
 
     /* --- Firewall: namespace isolation. App-specific source bindings take
      * precedence over the inherited /reliaburger/<namespace> binding, which
-     * is installed before any delegated descendant can start. --- */
+     * is installed before any delegated descendant can start. Checked before
+     * the backend count, so another namespace can't tell an empty service
+     * from a full one. --- */
     if (isolation_denies(bpf_get_current_cgroup_id(), val->namespace_id, val->app_id))
-        return NULL;  /* deny -> EPERM: cross-namespace denied */
+        return ROUTE_DENY;  /* cross-namespace denied */
+
+    if (val->count == 0)
+        return ROUTE_REFUSE;  /* registered, no backend yet */
 
     /* --- Backend selection: round-robin among healthy (and, once the
      * lease has lapsed, local) backends --- */
     __u64 selected_idx = 0;
     int found = 0;
+    int any_healthy = 0;
 
     /* Try up to count times to find a healthy backend.
      * We increment rr_index non-atomically. BPF map lookups return
@@ -438,8 +467,10 @@ no_fault:
         asm volatile("" : "+r"(slot));
         slot &= MAX_BACKENDS - 1;
 
-        if (val->backends[slot].healthy == 1 &&
-            (!local_only || val->backends[slot].local == 1)) {
+        if (val->backends[slot].healthy != 1)
+            continue;
+        any_healthy = 1;
+        if (!local_only || val->backends[slot].local == 1) {
             selected_idx = slot;
             found = 1;
             val->rr_index = rr + i + 1;
@@ -447,12 +478,33 @@ no_fault:
         }
     }
 
+    /* Healthy backends the lapsed lease rules out are a policy refusal;
+     * no healthy backend at all is nothing to route to yet. */
     if (!found)
-        return NULL;  /* deny -> EPERM: no healthy (or, lapsed, local) backends */
+        return any_healthy ? ROUTE_DENY : ROUTE_REFUSE;
 
     asm volatile("" : "+r"(selected_idx));
-    return &val->backends[selected_idx & (MAX_BACKENDS - 1)];
+    *chosen = &val->backends[selected_idx & (MAX_BACKENDS - 1)];
+    return ROUTE_BACKEND;
 }
+
+/* Where a refused connect goes: port 0 on loopback. No socket can listen
+ * on port 0 (binding it picks an ephemeral port instead), so the kernel
+ * answers the SYN with a reset and connect() fails with ECONNREFUSED.
+ * bpf_set_retval() could set that errno directly, but it needs Linux 5.18
+ * and Onion supports 5.8. */
+#define REFUSE_IP4_BE   bpf_htonl(0x7F000001)  /* 127.0.0.1 */
+#define REFUSE_PORT_BE  0
+
+/* Only a stream socket can be refused that way. A UDP connect() to port 0
+ * succeeds, its sends succeed too, and the port-unreachable only reaches a
+ * later recv(), so a fire-and-forget client would lose every datagram
+ * without an error. Anything but a stream socket is denied instead, which
+ * fails at connect(). */
+#ifndef SOCK_STREAM
+#define SOCK_STREAM 1
+#endif
+
 
 /* ---------- Connect hook ------------------------------------------------ */
 
@@ -480,15 +532,24 @@ int onion_connect(struct bpf_sock_addr *ctx)
         return 1;  /* pass through (no enforcement or allowed) */
     }
 
-    struct backend_endpoint *be = route_vip(ctx->user_ip4, ctx->user_port);
-    if (!be)
+    struct backend_endpoint *be = NULL;
+    switch (route_vip(ctx->user_ip4, ctx->user_port, &be)) {
+    case ROUTE_BACKEND:
+        if (!be)
+            return 0;
+        /* Rewrite destination to the selected backend */
+        ctx->user_ip4  = be->host_ip;
+        ctx->user_port = be->host_port;
+        return 1;  /* proceed with connect() to the rewritten address */
+    case ROUTE_REFUSE:
+        if (ctx->type != SOCK_STREAM)
+            return 0;  /* UDP: EPERM at connect(), not sends into nothing */
+        ctx->user_ip4  = REFUSE_IP4_BE;
+        ctx->user_port = REFUSE_PORT_BE;
+        return 1;  /* connect() fails with ECONNREFUSED */
+    default:
         return 0;  /* deny -> EPERM */
-
-    /* Rewrite destination to the selected backend */
-    ctx->user_ip4  = be->host_ip;
-    ctx->user_port = be->host_port;
-
-    return 1;  /* proceed with connect() to the rewritten address */
+    }
 }
 
 /* ---------- Connect6 hook ------------------------------------------------ */
@@ -508,14 +569,26 @@ int onion_connect6(struct bpf_sock_addr *ctx)
     __u64 cg = bpf_get_current_cgroup_id();
     __u32 v4 = mapped_ipv4(ctx);
     if (v4 && (bpf_ntohl(v4) & VIP_MASK) == VIP_PREFIX) {
-        struct backend_endpoint *be = route_vip(v4, ctx->user_port);
-        if (!be)
+        struct backend_endpoint *be = NULL;
+        switch (route_vip(v4, ctx->user_port, &be)) {
+        case ROUTE_BACKEND:
+            if (!be)
+                return 0;
+            /* user_ip6 is read and written in 32-bit words; the verifier
+             * refuses narrower access. */
+            ctx->user_ip6[3] = be->host_ip;
+            ctx->user_port   = be->host_port;
+            return 1;
+        case ROUTE_REFUSE:
+            if (ctx->type != SOCK_STREAM)
+                return 0;  /* as connect4 denies a UDP connect */
+            /* ::ffff:127.0.0.1 port 0, as connect4 refuses. */
+            ctx->user_ip6[3] = REFUSE_IP4_BE;
+            ctx->user_port   = REFUSE_PORT_BE;
+            return 1;
+        default:
             return 0;  /* deny -> EPERM */
-        /* user_ip6 is read and written in 32-bit words; the verifier
-         * refuses narrower access. */
-        ctx->user_ip6[3] = be->host_ip;
-        ctx->user_port   = be->host_port;
-        return 1;
+        }
     }
     if (v4 && real_destination_denied(cg, v4, ctx->user_port))
         return 0;

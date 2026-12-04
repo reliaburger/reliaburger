@@ -10,6 +10,7 @@ follows it.
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import unittest
 
@@ -250,6 +251,73 @@ class MakefilePrebuilds(unittest.TestCase):
         commands = [line.strip() for line in script.splitlines() if line.strip().startswith("cargo ")]
         self.assertFalse([line for line in commands if line.startswith("cargo build")])
         self.assertTrue(any("--no-run" in line and "--test identity_demo" in line for line in commands))
+
+
+def dry_run(target, *variables):
+    """The commands `make -n target` prints, one per line."""
+    result = subprocess.run(["make", "-n", target, *variables], cwd=ROOT,
+                            capture_output=True, text=True, check=True)
+    return result.stdout.splitlines()
+
+
+def nextest_line(target, *variables):
+    """The one nextest command a target runs, split into words."""
+    lines = [line for line in dry_run(target, *variables) if "nextest run" in line]
+    assert len(lines) == 1, (target, lines)
+    return shlex.split(lines[0])
+
+
+def tests_named(words):
+    """The test binaries a command's `--test NAME` flags build."""
+    return {words[i + 1] for i, word in enumerate(words[:-1]) if word == "--test"}
+
+
+class MakefileBuildScope(unittest.TestCase):
+    """A gated target builds only the test binaries its filter can select.
+
+    nextest builds every test target unless it is told which, and the filter
+    only chooses what runs. `make test-standard-clients` built all of them to
+    run one, which ran a 12 GiB, 60 GiB VM out of memory and disk (0.3.5).
+    """
+
+    # Each target and the binaries its filter selects, by name.
+    SCOPED = {
+        "test-slow": {"integration"},
+        "test-upgrade": {"self_upgrade", "self_upgrade_cluster"},
+        "test-upgrade-node": {"self_upgrade"},
+        "test-upgrade-cluster": {"self_upgrade_cluster"},
+        "test-standard-clients": {"suite"},
+        "test-cluster": {"cluster_failover", "cluster_gossip", "council_self_healing",
+                         "council_disaster_recovery", "placement", "cluster_task_arrays",
+                         "registry_durability", "demos"},
+        "test-hollow": {"hollow_nodes", "reporting_tcp"},
+    }
+    # Targets whose filter selects library tests only.
+    LIBRARY_ONLY = ("test-apple", "test-gpu", "test-s3")
+
+    def test_each_scoped_target_builds_exactly_the_binaries_its_filter_selects(self):
+        for target, binaries in self.SCOPED.items():
+            with self.subTest(target=target):
+                words = nextest_line(target)
+                self.assertEqual(tests_named(words), binaries)
+                selected = set(re.findall(r"binary\(([\w-]+)\)", words[words.index("-E") + 1]))
+                self.assertEqual(selected, binaries)
+
+    def test_a_run_that_reuses_a_build_names_no_build_target(self):
+        # nextest refuses --test beside --archive-file or --binaries-metadata,
+        # and the archive already holds the binaries (CI, the V02 loops).
+        for target in self.SCOPED:
+            with self.subTest(target=target):
+                words = nextest_line(target, "NEXTEST_REUSES_BUILD=1")
+                self.assertEqual(tests_named(words), set())
+                self.assertIn("-E", words)
+
+    def test_library_only_targets_build_only_the_library_tests(self):
+        for target in self.LIBRARY_ONLY:
+            with self.subTest(target=target):
+                words = nextest_line(target)
+                self.assertIn("--lib", words)
+                self.assertEqual(tests_named(words), set())
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ use super::oci_pull::retry_registry_read;
 use super::whiteout::{self, LayerEntries, LayerEntry};
 
 mod gc;
-pub use gc::{CollectionProblem, ImageStoreStatus, RootfsGcReport};
+pub use gc::{CollectionProblem, ImageStoreStatus, RootfsGcReport, UnpackedSizes};
 
 /// A parsed OCI image reference.
 ///
@@ -63,8 +63,10 @@ pub enum ImageError {
     InvalidConfig { digest: String, reason: String },
 
     #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 }
+
+crate::error_chain::cause_from!(ImageError::Io(std::io::Error),);
 
 impl ImageReference {
     /// Parse an image reference string into its components.
@@ -580,7 +582,7 @@ impl ImageStore {
                 if let Err(cleanup) = std::fs::remove_dir_all(&target)
                     && cleanup.kind() != std::io::ErrorKind::NotFound
                 {
-                    eprintln!(
+                    crate::diag!(
                         "warning: could not remove partial image tree {}: {cleanup}",
                         target.display()
                     );
@@ -669,7 +671,7 @@ impl ImageStore {
         let live = match live {
             Ok(live) => live,
             Err(error) => {
-                eprintln!("warning: image collection skipped: {error}");
+                crate::diag!("warning: image collection skipped: {error}");
                 self.unpacking
                     .status
                     .record(Some(CollectionProblem::Refused), now);
@@ -682,7 +684,7 @@ impl ImageStore {
                 Some(report)
             }
             Err(error) => {
-                eprintln!("warning: image collection failed: {error}");
+                crate::diag!("warning: image collection failed: {error}");
                 self.unpacking
                     .status
                     .record(Some(CollectionProblem::Failed), now);
@@ -881,7 +883,7 @@ impl ImageStore {
                 }
                 Ok(None) => {}
                 Err(reason) => {
-                    eprintln!(
+                    crate::diag!(
                         "warning: pull-through cache failed for {image}: {reason} — \
                          falling back to a direct pull"
                     );
@@ -896,10 +898,11 @@ impl ImageStore {
             Some(mirror) => match self.fetch_external(&image_ref, &mirror).await {
                 Ok(fetched) => fetched,
                 Err(reason) => {
-                    eprintln!(
+                    crate::diag!(
                         "warning: mirror {} failed for {image}: {reason} — \
                          falling back to {}",
-                        mirror.registry, image_ref.registry
+                        mirror.registry,
+                        image_ref.registry
                     );
                     self.fetch_external(&image_ref, &image_ref).await?
                 }
@@ -1061,7 +1064,7 @@ impl ImageStore {
         match super::oci_pull::verify(&bytes, digest, size) {
             Ok(()) => Some(bytes),
             Err(error) => {
-                eprintln!(
+                crate::diag!(
                     "warning: ignoring local image metadata {}: {error}",
                     path.display()
                 );
@@ -1203,11 +1206,11 @@ impl ImageStore {
                     Err(error) => Err(error.into()),
                 };
                 if let Err(error) = stored {
-                    eprintln!("warning: could not keep pin metadata {digest}: {error}");
+                    crate::diag!("warning: could not keep pin metadata {digest}: {error}");
                 }
             }
             if let Err(error) = self.store_metadata(&blobs.config_digest, bytes).await {
-                eprintln!("warning: could not keep pin metadata for {image_ref:?}: {error}");
+                crate::diag!("warning: could not keep pin metadata for {image_ref:?}: {error}");
             }
         }
         Ok(PulledImage { rootfs, config })
@@ -1414,7 +1417,7 @@ pub fn unpack_layers_with_owner(
                     continue;
                 }
                 LayerEntry::Unsafe => {
-                    eprintln!(
+                    crate::diag!(
                         "image: skipping whiteout with unsafe path {}",
                         path.display()
                     );
@@ -1956,7 +1959,121 @@ mod tests {
         store.unpack_to(vec![layer_c], tagged).await.unwrap();
 
         let sizes = store.status().unpacked_sizes().await.unwrap();
-        assert_eq!(sizes, HashMap::from([(digest, 12)]));
+        let rows: Vec<_> = sizes.by_digest.keys().cloned().collect();
+        assert_eq!(rows, vec![digest.clone()]);
+        // Allocated blocks, so each small file takes at least its bytes,
+        // and the two generations are summed. The tagged one has no row to
+        // join, so it counts only towards the node's total.
+        assert!(sizes.by_digest[&digest] >= 12, "{sizes:?}");
+        assert!(sizes.total > sizes.by_digest[&digest], "{sizes:?}");
+    }
+
+    /// A busybox-like layer: one binary and many applet names, each a hard
+    /// link to it.
+    fn hard_linked_layer(root: &Path, digest: &str, binary: &[u8], links: usize) -> PathBuf {
+        let layer = root.join("blobs").join(digest).join("data");
+        std::fs::create_dir_all(layer.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(&layer).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(binary.len() as u64);
+        header.set_mode(0o755);
+        header.set_entry_type(tar::EntryType::Regular);
+        tar.append_data(&mut header, "bin/busybox", binary).unwrap();
+        for applet in 0..links {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_entry_type(tar::EntryType::Link);
+            tar.append_link(&mut header, format!("bin/applet-{applet}"), "bin/busybox")
+                .unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        layer
+    }
+
+    /// #2576: busybox's applets are hard links to one binary. `relish
+    /// images` showed a 1.9 MB busybox as 457.6 MB unpacked, because every
+    /// link counted the binary again. The recorded size counts each inode
+    /// once.
+    #[tokio::test]
+    async fn a_hard_linked_binary_is_counted_once_in_the_unpacked_size() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let binary: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+        let layer = hard_linked_layer(tmp.path(), "aaaa", &binary, 300);
+        let store = ImageStore::new(tmp.path().join("store"));
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let tag_root = tmp
+            .path()
+            .join("store/rootfs/docker.io/library/busybox")
+            .join(digest.replace(':', "%3A"));
+        let generation = store.unpack_to(vec![layer], tag_root).await.unwrap();
+        let links = std::fs::metadata(generation.join("bin/busybox"))
+            .unwrap()
+            .nlink();
+        assert_eq!(links, 301, "the unpack makes real hard links");
+
+        let sizes = store.status().unpacked_sizes().await.unwrap();
+        let size = sizes.by_digest[&digest];
+        assert!(size >= 1 << 20, "the binary counts once: {size}");
+        assert!(size < 2 << 20, "and only once: {size}");
+    }
+
+    /// #2576: markers from before 0.3.5 stay readable, as published
+    /// generations. Before 0.3.4 a marker was the word alone; 0.3.4's size
+    /// counted a hard-linked file once per name, so it isn't trusted
+    /// either. Such a generation is measured the first time sizes are
+    /// read, once per process, so a node upgraded in place doesn't report
+    /// its images as taking nothing. Its marker isn't rewritten: a
+    /// collection pass may be removing the generation meanwhile, and a
+    /// marker written after that would publish a tree that's gone.
+    #[tokio::test]
+    async fn older_markers_are_measured_once_when_sizes_are_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(tmp.path().join("store"));
+        let repository = tmp.path().join("store/rootfs/docker.io/acme/web");
+        let digests = [
+            format!("sha256:{}", "e".repeat(64)),
+            format!("sha256:{}", "f".repeat(64)),
+        ];
+        let markers: [&[u8]; 2] = [b"complete\n", b"complete\n457600000\n"];
+        let mut generations = Vec::new();
+        for (digest, marker) in digests.iter().zip(markers) {
+            let generation = repository
+                .join(digest.replace(':', "%3A"))
+                .join("gen-0123456789abcdef");
+            std::fs::create_dir_all(generation.join("bin")).unwrap();
+            std::fs::write(generation.join("bin/app"), vec![7u8; 256 << 10]).unwrap();
+            std::fs::write(generation.with_extension("complete"), marker).unwrap();
+            generations.push(generation);
+        }
+        // A tree with no marker is a partial unpack, not an image.
+        std::fs::create_dir_all(repository.join("v1/gen-fedcba9876543210")).unwrap();
+
+        let sizes = store.status().unpacked_sizes().await.unwrap();
+        assert!(sizes.unknown.is_empty(), "{sizes:?}");
+        for digest in &digests {
+            let size = sizes.by_digest[digest];
+            assert!(size >= 256 << 10, "{digest}: the tree is measured: {size}");
+            assert!(
+                size < 1 << 20,
+                "{digest}: not 0.3.4's recorded size: {size}"
+            );
+        }
+        assert_eq!(sizes.total, sizes.by_digest.values().sum::<u64>());
+        assert_eq!(
+            std::fs::read(generations[0].with_extension("complete")).unwrap(),
+            b"complete\n",
+            "the marker is left as it was"
+        );
+
+        // Measured once: a file added since doesn't count, and a second
+        // handle on the store shares what the first measured.
+        std::fs::write(generations[0].join("bin/more"), vec![7u8; 1 << 20]).unwrap();
+        let again = store.status().unpacked_sizes().await.unwrap();
+        assert_eq!(again, sizes);
     }
 
     /// #2524: `relish wtf` says when a node's image collection can't run.

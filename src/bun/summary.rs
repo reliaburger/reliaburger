@@ -195,6 +195,10 @@ pub struct ClusterSummary {
     pub gossip: Section<GossipSection>,
     /// Which build each node runs.
     pub versions: Section<VersionsSection>,
+    /// What each node is sized for (`[resources] profile`, #2561), the
+    /// most common first, among the nodes that answered.
+    #[serde(default)]
+    pub profiles: Vec<ProfileCount>,
     /// What the scheduler has committed: requests, not measured load.
     pub capacity: Section<CapacitySection>,
     /// Measured load, from the metrics pipeline.
@@ -281,6 +285,10 @@ pub struct GossipSection {
     pub members: u32,
     /// Membership updates the answering node has received since it started.
     pub updates_received: u64,
+    /// Membership updates the answering node has sent since it started.
+    /// A 0.3.4 node doesn't report it, and then it reads as 0.
+    #[serde(default)]
+    pub updates_sent: u64,
     /// When the answering node last saw a member join, change state or
     /// leave, Unix milliseconds. `None` before the first change.
     pub last_change_unix_ms: Option<u64>,
@@ -302,6 +310,17 @@ pub struct VersionCount {
     pub version: String,
     /// Nodes running it.
     pub nodes: u32,
+}
+
+/// How many nodes run one profile, and what it changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProfileCount {
+    /// `standard` or `lite`.
+    pub profile: crate::config::node::NodeProfile,
+    /// Nodes running it.
+    pub nodes: u32,
+    /// What it changes from a standard node; empty for standard.
+    pub changes: Vec<String>,
 }
 
 /// What the scheduler has committed: the sums of requests, from the
@@ -714,6 +733,9 @@ pub struct NodeSummary {
     pub node: String,
     /// Its build version.
     pub version: String,
+    /// What it's sized for (#2561); a node that doesn't say is standard.
+    #[serde(default)]
+    pub profile: crate::config::node::NodeProfile,
     /// Its own view of the council.
     pub council: NodeCouncilView,
     /// Its instances, counted per app.
@@ -880,6 +902,8 @@ pub struct Visibility {
 pub struct GossipCounters {
     /// Updates received since the node started.
     pub updates_received: u64,
+    /// Updates sent since the node started.
+    pub updates_sent: u64,
     /// The last membership change, Unix milliseconds.
     pub last_change_unix_ms: Option<u64>,
 }
@@ -923,6 +947,7 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
             (Ok(members), Some(counters)) => Section::complete(GossipSection {
                 members: count(members.len()),
                 updates_received: counters.updates_received,
+                updates_sent: counters.updates_sent,
                 last_change_unix_ms: counters.last_change_unix_ms,
             }),
             (Err(error), _) => Section::missing(format!("gossip membership: {error}")),
@@ -943,6 +968,7 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
             }
             section
         },
+        profiles: profile_counts(shares),
         capacity: if visibility.scoped {
             Section::not_visible("capacity")
         } else {
@@ -1149,6 +1175,29 @@ fn version_counts(shares: &[NodeSummary]) -> Vec<VersionCount> {
             .then_with(|| a.version.cmp(&b.version))
     });
     versions
+}
+
+fn profile_counts(shares: &[NodeSummary]) -> Vec<ProfileCount> {
+    let mut counts: std::collections::BTreeMap<crate::config::node::NodeProfile, u32> =
+        Default::default();
+    for share in shares {
+        *counts.entry(share.profile).or_default() += 1;
+    }
+    let mut profiles: Vec<ProfileCount> = counts
+        .into_iter()
+        .map(|(profile, nodes)| ProfileCount {
+            profile,
+            nodes,
+            changes: profile.changes().iter().map(|c| c.to_string()).collect(),
+        })
+        .collect();
+    // The most common first; on a tie, lite first, since it's the news.
+    profiles.sort_by(|a, b| {
+        b.nodes
+            .cmp(&a.nodes)
+            .then_with(|| b.profile.cmp(&a.profile))
+    });
+    profiles
 }
 
 fn capacity_section(capacity: &ClusterCapacity) -> Section<CapacitySection> {
@@ -1571,6 +1620,18 @@ mod tests {
     }
 
     #[test]
+    fn a_0_3_4_summary_without_updates_sent_still_parses() {
+        // relish is usually upgraded before the cluster, so 0.3.5 relish
+        // reads a 0.3.4 node's summary, which has no `updates_sent`.
+        let mut json = serde_json::to_value(assemble(&healthy())).unwrap();
+        let gossip = json["gossip"]["value"].as_object_mut().unwrap();
+        assert!(gossip.remove("updates_sent").is_some());
+        let back: ClusterSummary = serde_json::from_value(json).unwrap();
+        let gossip = back.gossip.value.unwrap();
+        assert_eq!((gossip.updates_received, gossip.updates_sent), (42, 0));
+    }
+
+    #[test]
     fn capacity_adds_up_every_reporting_node_gpus_included() {
         let node = |name: &str, gpu_allocated: u32, gpu_total: u32| NodeCapacity {
             node: name.to_string(),
@@ -1655,6 +1716,7 @@ mod tests {
         NodeSummary {
             node: name.to_string(),
             version: "0.2.8".to_string(),
+            profile: crate::config::node::NodeProfile::Standard,
             council: NodeCouncilView {
                 leader: Some("node-1".to_string()),
                 term: 7,
@@ -1763,6 +1825,7 @@ mod tests {
             ]),
             gossip: Some(GossipCounters {
                 updates_received: 42,
+                updates_sent: 57,
                 last_change_unix_ms: Some(NOW_MS - 240_000),
             }),
             shares: ["node-1", "node-2", "node-3"]
@@ -1794,6 +1857,50 @@ mod tests {
         ]
     }
 
+    /// #2561: each node's profile is counted, and `relish status` shows a
+    /// profile line only when some node isn't standard.
+    #[test]
+    fn profiles_are_counted_and_only_a_lite_node_gets_a_status_line() {
+        use crate::config::node::NodeProfile;
+        let summary = assemble(&healthy());
+        assert_eq!(
+            summary.profiles,
+            vec![ProfileCount {
+                profile: NodeProfile::Standard,
+                nodes: 3,
+                changes: Vec::new(),
+            }]
+        );
+        let lines = super::verdict::section_lines(&summary);
+        assert!(lines.iter().all(|line| line.section != "profile"));
+
+        let mut inputs = healthy();
+        inputs.shares[1].profile = NodeProfile::Lite;
+        inputs.shares[2].profile = NodeProfile::Lite;
+        let summary = assemble(&inputs);
+        assert_eq!(summary.profiles[0].profile, NodeProfile::Lite);
+        assert_eq!(summary.profiles[0].nodes, 2);
+        assert!(!summary.profiles[0].changes.is_empty());
+        assert_eq!(summary.profiles[1].profile, NodeProfile::Standard);
+        let lines = super::verdict::section_lines(&summary);
+        let line = lines.iter().find(|line| line.section == "profile").unwrap();
+        assert!(
+            line.text.starts_with("lite on 2 nodes, standard on 1"),
+            "{}",
+            line.text
+        );
+        assert!(line.text.contains("metrics buffer"), "{}", line.text);
+    }
+
+    /// A share from a node that doesn't report a profile is a standard one.
+    #[test]
+    fn a_share_without_a_profile_is_standard() {
+        let mut value = serde_json::to_value(share("node-1", &[])).unwrap();
+        value.as_object_mut().unwrap().remove("profile");
+        let parsed: NodeSummary = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.profile, crate::config::node::NodeProfile::Standard);
+    }
+
     #[test]
     fn a_healthy_cluster_is_complete_everywhere() {
         let summary = assemble(&healthy());
@@ -1810,7 +1917,10 @@ mod tests {
         assert_eq!((council.voters, council.voters_answering), (3, 3));
         assert!(council.quorum_ok);
         let gossip = summary.gossip.value.unwrap();
-        assert_eq!((gossip.members, gossip.updates_received), (3, 42));
+        assert_eq!(
+            (gossip.members, gossip.updates_received, gossip.updates_sent),
+            (3, 42, 57)
+        );
         let versions = summary.versions.value.unwrap();
         assert_eq!(
             versions.versions,

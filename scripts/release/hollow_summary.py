@@ -42,6 +42,13 @@ def pair(latency):
     return f"{latency['p50']:.0f}/{latency['p99']:.0f} ms"
 
 
+def lag(entry):
+    """`max / total ms` of a phase's runtime lag, or "not measured"."""
+    if not entry or not entry.get("probes"):
+        return NOT_MEASURED
+    return f"{entry['late_ms_max']:.0f} / {entry['late_ms_total']:.0f} ms"
+
+
 def row(report):
     """One report's table cells, keyed by column."""
     steady = phase(report.get("resources", []), "steady")
@@ -62,6 +69,7 @@ def row(report):
         "fleet RSS (steady)": (f"{steady['fleet_rss_mb_max']:.0f} MB" if steady else NOT_MEASURED),
         "Raft commit p50/p99 (steady)": pair(commit["latency"] if commit else None),
         "apply p50/p99": pair(report.get("small_applies")),
+        "fleet lag max/total (deploy)": lag(phase(report.get("fleet_runtime_lag", []), "deploy")),
         "dead detected": seconds(churn["detected_ms"]) if churn else NOT_MEASURED,
         "rescheduled": seconds(churn["rescheduled_ms"]) if churn else NOT_MEASURED,
         "outcome": outcome,

@@ -165,7 +165,11 @@ explains that a later export may repeat them.
 
 Every node collects its own system metrics and each workload's CPU and memory
 every 10 seconds (`[metrics] collection_interval_secs`), and keeps them for 7
-days (`[metrics] retention_days`).
+days (`[metrics] retention_days`). The node holds new samples in memory and
+saves them to disk every ten minutes, sooner when a lot have piled up, and
+on a clean stop. Queries read the unsaved samples too, so nothing is hidden
+from them, but a crash or a power cut loses up to the last ten minutes. The
+council's cluster summaries are saved the same way.
 The TUI and the web dashboard (Brioche) chart live CPU and memory. The CLI
 `relish top` is a one-shot table of every workload on every node: node, app,
 namespace, state, PID, restarts, and the latest CPU and memory sample each

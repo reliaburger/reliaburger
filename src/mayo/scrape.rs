@@ -384,9 +384,12 @@ pub async fn scrape_app_targets(
                 1.0
             }
             Err(error) => {
-                eprintln!(
+                crate::diag!(
                     "mayo: scraping {}/{} instance {} at {}: {error}",
-                    target.namespace, target.app, target.instance, target.url
+                    target.namespace,
+                    target.app,
+                    target.instance,
+                    target.url
                 );
                 summary.failed += 1;
                 0.0

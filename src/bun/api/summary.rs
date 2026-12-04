@@ -91,6 +91,7 @@ pub(super) async fn gather_cluster_summary(
         members,
         gossip: gossip.map(|stats| GossipCounters {
             updates_received: stats.updates_received(),
+            updates_sent: stats.updates_sent(),
             last_change_unix_ms: stats.last_change_unix_ms(),
         }),
         shares,
@@ -299,6 +300,7 @@ pub(super) async fn local_node_summary(
     };
     NodeSummary {
         version: running_version(state),
+        profile: state.static_capabilities.profile,
         council: local_council_view(state),
         apps,
         newest_log_unix_ms,

@@ -138,7 +138,7 @@ pub(super) async fn os_boot_logs_set_handler(
     }
     let warning = crate::os::netlog::apply_now(&paths, target).await;
     if let Some(warning) = &warning {
-        eprintln!("bun: boot logs: {warning}");
+        crate::diag!("bun: boot logs: {warning}");
     }
     Json(serde_json::json!({ "target": target, "warning": warning })).into_response()
 }

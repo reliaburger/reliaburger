@@ -66,7 +66,7 @@ pub async fn expire_leases_once(
         };
         for receipt in receipts {
             if !receipt.written().await {
-                eprintln!("bun: a lease.expired audit record is not on disk");
+                crate::diag!("bun: a lease.expired audit record is not on disk");
             }
         }
     }
@@ -109,7 +109,7 @@ pub fn spawn_lease_reaper(
             }
             let now = crate::testkit::lease::now_unix_millis();
             if let Err(error) = expire_leases_once(&council, events.as_ref(), &node, now).await {
-                eprintln!("bun: agent lease expiry deferred: {error}");
+                crate::diag!("bun: agent lease expiry deferred: {error}");
             }
         }
     })

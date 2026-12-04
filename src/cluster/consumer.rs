@@ -102,7 +102,9 @@ pub async fn discharge_lapsed_consumers(
         .await;
         match written {
             Ok(Ok(CouncilResponse::Refused { reason })) => {
-                eprintln!("scheduler: discharge of endpoint consumer {node_id} refused: {reason}");
+                crate::diag!(
+                    "scheduler: discharge of endpoint consumer {node_id} refused: {reason}"
+                );
                 council
                     .consumer_contacts()
                     .lock()
@@ -110,7 +112,7 @@ pub async fn discharge_lapsed_consumers(
                     .finish_discharge(&node_id);
             }
             Ok(Ok(_)) => {
-                eprintln!(
+                crate::diag!(
                     "scheduler: endpoint consumer {node_id} silent past its view lease; \
                      its withdrawal receipts are no longer awaited"
                 );

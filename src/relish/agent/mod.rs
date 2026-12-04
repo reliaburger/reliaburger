@@ -392,6 +392,15 @@ pub fn data_schema(command: CommandName) -> Option<Value> {
         CommandName::Proposals => Some(schema_of::<propose::ProposalsData>()),
         CommandName::Status => Some(schema_of::<crate::relish::status_cmd::StatusData>()),
         CommandName::Apply => Some(schema_of::<crate::relish::apply_wait::ApplyWaitData>()),
+        CommandName::SetupRemove => Some(schema_of::<
+            crate::relish::quickstart::server_removal::RemoveData,
+        >()),
+        // Only their failure is an envelope; status answers with the plain
+        // status, and the others with their human lines.
+        CommandName::LocalStatus
+        | CommandName::LocalStart
+        | CommandName::LocalStop
+        | CommandName::LocalDestroy => None,
     }
 }
 
@@ -701,6 +710,7 @@ mod tests {
                 "undo",
                 "status",
                 "apply",
+                "setup remove",
             ]
         );
         let envelope = &value["data"]["envelope"];

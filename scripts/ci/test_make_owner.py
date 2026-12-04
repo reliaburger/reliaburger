@@ -273,6 +273,19 @@ class MakeOwner(unittest.TestCase):
         self.assertFalse((self.root / 'tests.tar.zst').exists())
         self.assertEqual(self.evidence(), {('reliaburger', 'pickle::tests::bounded')})
 
+    def test_an_archived_owner_tells_make_it_reuses_a_build(self):
+        # Make then leaves out the --test flags nextest refuses beside the
+        # extracted build's metadata.
+        self.archived()
+        self.assertEqual(self.execute(), 0)
+        command = next(cmd for cmd, _ in self.calls if cmd[0] == 'make')
+        self.assertIn('NEXTEST_REUSES_BUILD=1', command)
+
+    def test_an_owner_that_builds_its_own_tests_scopes_them(self):
+        self.assertEqual(self.execute(), 0)
+        command = next(cmd for cmd, _ in self.calls if cmd[0] == 'make')
+        self.assertFalse([word for word in command if word.startswith('NEXTEST_REUSES_BUILD')])
+
     def test_metadata_changed_after_extraction_refuses_before_discovery(self):
         self.archived()
         (self.root / w.ARCHIVE_METADATA[0]).write_text('another build')

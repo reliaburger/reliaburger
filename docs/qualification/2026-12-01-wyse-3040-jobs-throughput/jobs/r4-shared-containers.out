@@ -1,0 +1,20 @@
+jobs-shared-containers: 60 seconds, concurrency 27 per node; submission and cold startup are inside the window; positive drain follows it
+0.2s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+5.4s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+10.4s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+15.7s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+20.8s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+26.2s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+31.3s: 2000 unique accepted successes, 0 failures, 0 retries; 63.8/s
+36.5s: 9000 unique accepted successes, 0 failures, 0 retries; 246.8/s
+41.6s: 15000 unique accepted successes, 0 failures, 0 retries; 360.4/s
+46.9s: 22000 unique accepted successes, 0 failures, 0 retries; 469.1/s
+52.1s: 28000 unique accepted successes, 0 failures, 0 retries; 537.7/s
+57.3s: 37000 unique accepted successes, 0 failures, 0 retries; 646.1/s
+jobs-shared-containers: 40000 unique accepted successes in 60 seconds (666.7/s)
+0 failures, 0 retries; cleanup verified
+57.6M runs/day extrapolated — not an observed daily total
+per node (successes each node reported; fair share by slots, +20% allowed): balanced
+  wyse-1      224.7/s   32.7% of successes, fair  32.9%, 24 slots
+  wyse-2      236.3/s   34.4% of successes, fair  34.2%, 25 slots
+  wyse-3      226.4/s   32.9% of successes, fair  32.9%, 24 slots

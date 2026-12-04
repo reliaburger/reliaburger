@@ -684,7 +684,7 @@ async fn read_source(
             Ok(batches)
         }
         Err(error) => {
-            eprintln!(
+            crate::diag!(
                 "mayo: skipping unreadable {} file {described}: {error}",
                 plan.kind
             );

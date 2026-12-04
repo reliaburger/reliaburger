@@ -522,8 +522,10 @@ pub enum DatagramError {
     IncompatibleState,
     /// The bytes aren't a postcard-encoded [`GossipMessage`].
     #[error("malformed datagram: {0}")]
-    Decode(#[from] postcard::Error),
+    Decode(postcard::Error),
 }
+
+crate::error_chain::cause_from!(DatagramError::Decode(postcard::Error),);
 
 /// Decode a supported datagram, rejecting protocol/state mismatches.
 /// An absent or malformed directory extension does not invalidate the

@@ -1,0 +1,282 @@
+//! Values whose drop must not run on a tokio worker (#2565).
+//!
+//! Closing a file is a system call, and usually a cheap one. It isn't cheap
+//! when it's the last close of a file someone has already unlinked: the
+//! kernel then frees the inode there and then, and on ext4 that waits for
+//! the journal. Under a busy disk that can take a second. A
+//! `tokio::fs::File` runs its reads and writes on the blocking pool, but
+//! not its close: dropped while idle, it closes on whatever thread drops
+//! it, which in async code is a runtime worker. If that worker was the one
+//! driving tokio's timers, every `timeout` in the process fires late, the
+//! agent loop's turn deadline included. That is how 0.3.4's jobs final got
+//! a 1,073 ms turn against a 500 ms deadline.
+//!
+//! [`DropOffRuntime`] wraps such a value and, when it's dropped inside a
+//! runtime, hands it to the blocking pool to be dropped there instead,
+//! the way `ScopedDir` hands off its `remove_dir_all` (#1871). The opening
+//! helpers ([`open`], [`create`], [`open_with`], [`from_std`]) are what
+//! async code uses instead of `tokio::fs::File::open` and friends; the
+//! blocking-call rule flags those (`src/blocking_rule.rs`).
+
+use std::io;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
+use std::path::Path;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
+
+/// A value dropped on the blocking pool when it's dropped inside a tokio
+/// runtime, and in place outside one, where there is no worker to stall.
+/// It derefs to the value, and reads, writes and seeks through it when the
+/// value does.
+#[derive(Debug)]
+pub struct DropOffRuntime<T: Send + 'static> {
+    // `ManuallyDrop` so that `Drop` can move the value out of `&mut self`
+    // and into the blocking pool's closure.
+    value: ManuallyDrop<T>,
+}
+
+impl<T: Send + 'static> DropOffRuntime<T> {
+    /// Wrap `value`.
+    pub fn new(value: T) -> Self {
+        Self {
+            value: ManuallyDrop::new(value),
+        }
+    }
+
+    /// Drop the value on the blocking pool and wait until it's gone. A plain
+    /// drop is detached, so its effects (a temporary file unlinked, its
+    /// space freed) land some time later; a caller that relies on those
+    /// effects next waits for them here instead (#2600).
+    pub async fn drop_and_wait(self) {
+        // Wrapped so that `self`'s own `Drop` never runs and can't take the
+        // value a second time.
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is never dropped, so this is the only take.
+        let value = unsafe { ManuallyDrop::take(&mut this.value) };
+        if tokio::runtime::Handle::try_current().is_err() {
+            drop(value);
+            return;
+        }
+        // A panicking drop is the value's own bug; the value is gone either
+        // way, so the caller has nothing to do with the error.
+        let _ = tokio::task::spawn_blocking(move || drop(value)).await;
+    }
+}
+
+impl<T: Send + 'static> Drop for DropOffRuntime<T> {
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs once, and nothing reads `self.value` after
+        // this; it is the only place the value is taken out.
+        let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        match tokio::runtime::Handle::try_current() {
+            // The task is detached: nothing waits for a close, and a
+            // runtime shutting down still runs blocking tasks it has queued.
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || drop(value));
+            }
+            Err(_) => drop(value),
+        }
+    }
+}
+
+impl<T: Send + 'static> Deref for DropOffRuntime<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T: Send + 'static> DerefMut for DropOffRuntime<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
+// The I/O traits pass straight through. `T: Unpin` (a `tokio::fs::File`
+// is) means pinning the wrapper pins nothing that cares, so the inner value
+// can be re-pinned with `Pin::new` on each call.
+impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for DropOffRuntime<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().value).poll_read(context, buffer)
+    }
+}
+
+impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for DropOffRuntime<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.get_mut().value).poll_write(context, buffer)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().value).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().value).poll_shutdown(context)
+    }
+}
+
+impl<T: AsyncSeek + Unpin + Send + 'static> AsyncSeek for DropOffRuntime<T> {
+    fn start_seek(self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
+        Pin::new(&mut *self.get_mut().value).start_seek(position)
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Pin::new(&mut *self.get_mut().value).poll_complete(context)
+    }
+}
+
+/// A file opened for async I/O whose close runs on the blocking pool.
+pub type OffRuntimeFile = DropOffRuntime<tokio::fs::File>;
+
+/// `tokio::fs::File::open`, closed off the runtime.
+pub async fn open(path: impl AsRef<Path>) -> io::Result<OffRuntimeFile> {
+    // BLOCKING-OK: wrapped at once, so the close runs on the blocking pool
+    let file = tokio::fs::File::open(path).await?;
+    Ok(DropOffRuntime::new(file))
+}
+
+/// `tokio::fs::File::create`, closed off the runtime.
+pub async fn create(path: impl AsRef<Path>) -> io::Result<OffRuntimeFile> {
+    // BLOCKING-OK: wrapped at once, so the close runs on the blocking pool
+    let file = tokio::fs::File::create(path).await?;
+    Ok(DropOffRuntime::new(file))
+}
+
+/// `options.open(path)`, closed off the runtime.
+pub async fn open_with(
+    options: &tokio::fs::OpenOptions,
+    path: impl AsRef<Path>,
+) -> io::Result<OffRuntimeFile> {
+    let file = options.open(path).await?;
+    Ok(DropOffRuntime::new(file))
+}
+
+/// `tokio::fs::File::from_std`, closed off the runtime.
+pub fn from_std(file: std::fs::File) -> OffRuntimeFile {
+    // BLOCKING-OK: wrapped at once, so the close runs on the blocking pool
+    DropOffRuntime::new(tokio::fs::File::from_std(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+    /// Reports the thread that drops it, after holding that thread for
+    /// `stall`, the way a close waiting on the ext4 journal does.
+    struct SlowClose {
+        stall: Duration,
+        dropped_on: std::sync::mpsc::Sender<std::thread::ThreadId>,
+    }
+
+    impl Drop for SlowClose {
+        fn drop(&mut self) {
+            std::thread::sleep(self.stall);
+            let _ = self.dropped_on.send(std::thread::current().id());
+        }
+    }
+
+    #[test]
+    fn dropped_in_async_code_it_is_dropped_off_the_worker() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (sender, dropped_on) = std::sync::mpsc::channel();
+        let worker = runtime.block_on(async {
+            tokio::spawn(async move {
+                drop(DropOffRuntime::new(SlowClose {
+                    stall: Duration::ZERO,
+                    dropped_on: sender,
+                }));
+                std::thread::current().id()
+            })
+            .await
+            .unwrap()
+        });
+        let thread = dropped_on.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(thread, worker);
+    }
+
+    /// The 0.3.4 slow turn in miniature: a close that waits 600 ms must not
+    /// hold the only runtime thread, so a 20 ms timer on it still fires on
+    /// time. Dropped in place, the timer fired after the whole close.
+    #[tokio::test]
+    async fn a_slow_close_does_not_hold_the_runtime_thread() {
+        let (sender, dropped_on) = std::sync::mpsc::channel();
+        let timer = tokio::spawn(async {
+            let started = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            started.elapsed()
+        });
+        tokio::task::yield_now().await;
+        drop(DropOffRuntime::new(SlowClose {
+            stall: Duration::from_millis(600),
+            dropped_on: sender,
+        }));
+        let fired_after = timer.await.unwrap();
+        assert!(
+            fired_after < Duration::from_millis(400),
+            "a 20 ms timer fired after {fired_after:?}"
+        );
+        let thread = tokio::task::spawn_blocking(move || dropped_on.recv().unwrap())
+            .await
+            .unwrap();
+        assert_ne!(thread, std::thread::current().id());
+    }
+
+    /// `drop_and_wait` returns only once the value is gone, and the drop
+    /// ran on the blocking pool. The drop holds its thread for 50 ms, so a
+    /// detached hand-off would return long before it finished.
+    #[tokio::test]
+    async fn drop_and_wait_returns_after_the_value_is_dropped_off_the_worker() {
+        let (sender, dropped_on) = std::sync::mpsc::channel();
+        DropOffRuntime::new(SlowClose {
+            stall: Duration::from_millis(50),
+            dropped_on: sender,
+        })
+        .drop_and_wait()
+        .await;
+        let thread = dropped_on.try_recv().unwrap();
+        assert_ne!(thread, std::thread::current().id());
+    }
+
+    #[test]
+    fn dropped_outside_a_runtime_it_is_dropped_in_place() {
+        let (sender, dropped_on) = std::sync::mpsc::channel();
+        drop(DropOffRuntime::new(SlowClose {
+            stall: Duration::ZERO,
+            dropped_on: sender,
+        }));
+        assert_eq!(dropped_on.try_recv().unwrap(), std::thread::current().id());
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_file_reads_writes_and_seeks_like_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("x");
+        let mut file = create(&path).await.unwrap();
+        file.write_all(b"hello, world").await.unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+        let mut file = open(&path).await.unwrap();
+        file.seek(io::SeekFrom::Start(7)).await.unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).await.unwrap();
+        assert_eq!(text, "world");
+        assert_eq!(file.metadata().await.unwrap().len(), 12);
+    }
+}

@@ -22,6 +22,10 @@ The hardware it's built for is the Dell Wyse 3040, netbooted from a Mac.
 The exit test took three of them from power-on to a working three-node
 cluster in about 25 minutes
 ([the Wyse lab record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md)).
+On the same three units, eight hours of the job benchmark ran 31 million
+jobs with no failures, with Bun at 176–261 MiB and more than half of each
+node's memory free
+([the record, with charts](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-01-wyse-3040-jobs-throughput/README.md)).
 Other firmware may still have surprises; "What's missing" lists the ones
 we know of.
 
@@ -89,6 +93,8 @@ It saves what an install needs. `--all` also fetches the pieces only OS
 updates use, the kernel image and the `/usr` images, for serving updates
 yourself. `--channel URL` reads another release channel than the published
 one, such as a CI lab build's, and `--key` names the public key that signs it.
+An empty `--channel` (an unset shell variable) is refused before relish
+fetches anything, here and in `relish os list` and `relish os upgrade`.
 
 ### A CI lab build
 
@@ -324,7 +330,9 @@ installer puts the disk first again by itself.
 
 If you leave the network first, it still works, only slower. With the netboot
 server running, an installed machine is told to boot its disk, which costs a
-few seconds. With the server off, the firmware tries every kind of network
+few seconds: its console says `this machine installed already, booting the
+next option`, and the firmware boots the disk straight after. (Before 0.3.5
+iPXE retried that answer every 5 seconds for about a minute and a half.) With the server off, the firmware tries every kind of network
 boot it has before it gives up and boots the disk, which can take minutes.
 
 ## Install
@@ -579,6 +587,8 @@ relish machines claim ~/home-cluster --create --name home \
   cluster ports before they've joined (those ports all need the cluster's
   certificates). Without it, only the machines listed here get through.
 - The machines become `home-1`, `home-2` and `home-3`, in the order given.
+  That's also each machine's host name, in its SSH prompt, its logs and
+  the DHCP leases your router shows.
 - The council, the machines that hold the cluster's state and vote on every
   change, grows to five voters. Five ride out two failures at once. Seven
   would ride out three, but every voter keeps the council's log and votes on
@@ -667,6 +677,11 @@ It replaced the context for bare-metal/lab, which no longer worked: /Users/you/l
 ```
 
 `relish cluster create --bare-metal` and `relish setup` do the same.
+Variables beat the context, so if `RELIABURGER_ENDPOINT`,
+`RELIABURGER_TOKEN` or `RELIABURGER_CA_CERT` is still exported from
+another cluster, the claim warns and names them: `unset` them to use the
+new cluster ([variables and the saved
+context](10_security.md#variables-and-the-saved-context)).
 
 The context lists every machine's API, node 1 first, so relish keeps
 working when a node is down. Pull node 1's power and the next command
@@ -861,7 +876,7 @@ shows secrets, tokens or environment variables.
 | 1 Status | who the machine is, then `relish status`'s lines and `wtf`'s counts, the ones that need attention first | the machine, bun's summary, `wtf` every five minutes |
 | 2 Metrics | CPU, memory, the data partition and the network, with four minutes of history | the machine |
 | 3 Workloads | the instances on this node: state, restarts, CPU and memory | bun (`/v1/top`) |
-| 4 Cluster | gossip's members and Raft's leader, term and quorum, then every node's role, applied and log index and lag | bun's summary and every node's council view |
+| 4 Cluster | gossip's members, the membership updates this node has received and sent, and its last change; Raft's leader, term and quorum, then every node's role, applied and log index and lag | bun's summary and every node's council view |
 | 5 Versions | the OS image, kernel, bun, runc, systemd and Buildah | the machine |
 | 6 Logs | the journal of `reliaburger` and `reliaburger-boot-check` | `journalctl` |
 
@@ -1046,10 +1061,51 @@ and the node has a network address. If either is missing 150 seconds after
 the kernel starts, the try fails, and after the second the node goes back to
 the previous version by itself. The check doesn't wait for the network to
 come up, so a node whose network never comes up on the new version falls
-back too, rather than staying cut off. On a Wyse 3040, two tries should
-fall back in about 8 minutes 20 seconds. The lab timed the older three-try
-check at 10 min 28 s and 11 min 38 s; the two-try check's run on the
-Wyses is still to come.
+back too, rather than staying cut off. And if a try hasn't passed its check
+180 seconds after the kernel started, because the check itself is stuck,
+the node forces a reboot, which uses the try up all the same; the console
+says `counted boot not complete 180 s after the kernel started`. A failed
+try reboots at once, without stopping its services one by one: the version
+has already failed. It waits at most 10 seconds for its disks to sync, so a
+disk that has stopped answering can't hold it up either. If the kernel
+itself or systemd hangs, so that nothing can reboot, the machine's hardware
+watchdog resets it within 20 seconds, which uses the try up too. The image
+arms the watchdog on every boot, on a machine that has one: the Wyse 3040's
+Intel chipset timer, and most Intel mini PCs'. A machine without one runs
+as before, and only the deadline covers it. On a Wyse 3040, two tries
+should fall back in about 8 and a half minutes, two stuck ones in about 9
+minutes 20, and two that hang just before the deadline in just under 10.
+The lab timed the older three-try check at 10 min 28 s and 11 min 38 s; the
+two-try check's run on the Wyses is still to come.
+
+If there's no other version to go back to, because both are bad, the node
+doesn't reboot in a loop. It boots the version with no tries left, the
+console and the journal say `is out of tries`, and the node stays up so you
+can look at it; `relish os status` shows the update as failed and the
+rollout pauses. Roll out a fixed version to move it on. While the old
+version is still on the disk, the node uses every try the update was given,
+so a node updating from an image that gave three tries (0.3.0 to 0.3.2) gets
+all three. During the rollout from 0.3.4 itself, the leader still runs 0.3.4
+until last, and a 0.3.4 leader counts a node that is out of tries as done:
+if a node says `is out of tries` on its console, run `relish os abort`
+before the next node takes the update.
+
+If a node's reboot failed after the update was already installed, `relish
+os status` shows the update as failed. When the node later reboots into the
+new version and that boot passes its checks, the failure clears, and
+`relish os resume` counts the node as done.
+
+A version whose tries ran out on a node, after a failed update, can be
+tried again on that node: `relish os resume`, or a new `relish os
+upgrade` to the same version. Staging removes the version's spent entry
+(`+0-2`) from the ESP first, so the retry gets two fresh tries. If the
+version still has no entry with tries left once it's staged, the node
+doesn't reboot, and `relish os status` says the version's entry `has no
+tries left, so systemd-boot wouldn't boot it`.
+
+A try that hangs and is reset, by the deadline, the watchdog or the power
+button, still leaves its journal on the disk, short of its last 10 seconds or so.
+On a lab image, read it over SSH on the next boot with `journalctl -b -1`.
 
 bun does this across the cluster, one node at a time. See what each node runs
 and what the newest release is:
@@ -1090,7 +1146,8 @@ or two later. While a node drains and updates it takes no new work, and
 If a node comes back on its old version, because the new one failed its boot
 check on both tries, or doesn't come back within 45 minutes, the rollout
 pauses and `relish os status` says which node and why. A download that
-stops delivering bytes for a minute (`download stalled for 60 s`), or a
+stops delivering bytes for a minute (`download stalled for 60 s, after N
+bytes in T s`, T counted from the request), or a
 `systemd-sysupdate` that runs past 20 minutes, fails the node's update with
 that reason, so the rollout pauses on it at once rather than after 45 minutes. `relish os resume`
 tries that node again; `relish os abort` stops, leaving each node on the
@@ -1104,6 +1161,40 @@ on different versions.
 
 A bun upgrade and an OS rollout never run at once: both restart nodes, so
 each refuses to start while the other is under way.
+
+### An OS update can't change the cluster's formats
+
+Each OS image carries its own bun, and that bun speaks one pair of cluster
+formats (protocol and state). Before 1.0, a node refuses peers and state
+of any other pair, so a rollout to an image whose bun speaks other formats
+would strand the first node it updated. `relish os upgrade` checks first.
+Each release's signed `SHA256SUMS` lists a small file,
+`reliaburger-os_<version>.compatibility.json`, holding what its bun answers
+to `bun --compatibility`. relish reads it for every architecture your
+nodes run and compares it with the formats the cluster reports:
+
+```
+error: format failed: OS 2026.48.0's bun changes the cluster formats (protocol 61 -> 62,
+state 76 -> 77), so it needs a fresh cluster, not `relish os upgrade`; install
+it on a fresh cluster instead: `relish netboot` and `relish machines claim`
+(see https://github.com/reliaburger/reliaburger/blob/main/docs/releasing.md#compatibility-before-100)
+```
+
+The check gives up after two minutes, refuses a release file over 1 MiB,
+and asks again when the cluster answers 503 during a leader election, so a
+slow or misbehaving release host fails the command instead of holding it.
+
+A release that lists no such file, which is every release built before
+0.3.5, is refused the same way. Unknown can't count as "the same" when
+any difference needs a fresh cluster, and no flag overrides it. Each node
+checks again before it downloads an image, against its own bun, so a
+rollout started some other way stops at its first node: that node reports
+the refusal, and the rollout pauses on it with nothing staged.
+
+To move to such an image, start a fresh cluster on it. Back up what you
+need, then reinstall the machines with `relish netboot` and
+`relish machines claim`, as in "Serve them", "Install" and "Claim them"
+above.
 
 ### What happens to `/etc`
 
@@ -1147,9 +1238,10 @@ relish os status
 ```
 
 `relish os list` then shows the next version as the newest release, and
-`relish os upgrade` rolls it out. The nodes fetch the release from beside
-that channel and check it against the key their own image carries, which for
-a CI build is the same run's key.
+`relish os upgrade` rolls it out. relish checks the release's `SHA256SUMS`
+against the same key, for its bun's cluster formats. The nodes fetch the
+release from beside that channel and check it against the key their own
+image carries, which for a CI build is the same run's key.
 
 `--key` replaces the release keys rather than adding to them, and only for
 that one command: relish says so on stderr each time, and names the key file
@@ -1157,11 +1249,11 @@ in the line that reports the check. It's never stored, and nothing on the
 nodes changes. Without it, relish checks a channel against the release keys
 it carries and nothing else, and refuses a lab channel with a pointer to
 `--key`. `relish image download` takes the same option. `relish os upgrade`
-refuses `--key` with a version you name, because it doesn't read the channel
-then:
+takes it with a version you name too: it reads no channel then, but it
+still checks that release's signed `SHA256SUMS`:
 
 ```sh
-relish os upgrade 2026.41.8 --channel "$channel"
+relish os upgrade 2026.41.8 --channel "$channel" --key next/lab-signing-key.pub.pem
 ```
 
 To check the channel by hand, it's signed like a published one:
@@ -1185,8 +1277,8 @@ ssh root@<node> /usr/lib/reliaburger/os-stage \
 ssh root@<node> systemctl reboot
 ```
 
-`relish os upgrade 2026.41.9 --channel "$channel"` works too (a named
-version, so no `--key`), but the leader picks the node, and the rollout
+`relish os upgrade 2026.41.9 --channel "$channel" --key
+next/lab-signing-key.pub.pem` works too, but the leader picks the node, and the rollout
 pauses once it falls back. Either way, it's a test: don't roll it
 across a cluster you care about.
 
@@ -1208,6 +1300,10 @@ across a cluster you care about.
 - **No emulation for builds.** A multi-platform build's `RUN` steps for
   the other architecture can't run on an appliance. Cross-compile, or build
   for your nodes' architecture only ("Where builds run", above).
+- **An OS update can't cross a change of cluster formats.** An image whose
+  bun speaks other formats than the cluster, or a release from before 0.3.5
+  that doesn't say, needs a fresh cluster ("An OS update can't change the
+  cluster's formats", above).
 - **Two machines can't roll a bun upgrade or an OS update.** Both are in
   the council, and taking one down would leave the other without a majority,
   so `relish upgrade start` and `relish os upgrade` refuse. Use three or more.

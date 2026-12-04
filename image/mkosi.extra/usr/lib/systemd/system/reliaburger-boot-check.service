@@ -9,6 +9,9 @@
 # waiting for the network before the check made each Wyse try longer. The
 # script times a counted boot from the kernel's start and wants an address
 # as well as a healthy bun.
+# A Type=oneshot unit never times out, so if this check never finishes on a
+# counted boot, reliaburger-boot-deadline.timer forces the reboot that uses
+# the try up, 180 s after the kernel started.
 [Unit]
 Description=Reliaburger boot check
 Wants=reliaburger.service
@@ -21,8 +24,9 @@ StandardOutput=journal+console
 # The script's test overrides (image/tests/test_boot_check.py): never take
 # them from the manager's environment, or a node could decide its boots were
 # never counted and a bad update would never fall back, or read a frozen
-# uptime and never finish, or write its lines somewhere nobody reads.
-UnsetEnvironment=BOOT_CHECK_EFIVARS BOOT_CHECK_UPTIME BOOT_CHECK_RUN BOOT_CHECK_KMSG
+# uptime and never finish, or write its lines somewhere nobody reads, or
+# read another ESP and decide it was out of tries, or never reboot.
+UnsetEnvironment=BOOT_CHECK_EFIVARS BOOT_CHECK_UPTIME BOOT_CHECK_RUN BOOT_CHECK_KMSG BOOT_CHECK_ESP BOOT_CHECK_SYSRQ
 ExecStart=/usr/lib/reliaburger/boot-check
 
 [Install]

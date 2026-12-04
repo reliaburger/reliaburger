@@ -76,9 +76,8 @@ expression: "format_output(&servers_report(None), OutputFormat::Json).unwrap()"
     }
   ],
   "teardown": {
-    "kind": "manual",
-    "chapter": "getting-started",
-    "reason": "no command removes a cluster built over SSH yet"
+    "kind": "command",
+    "run": "relish setup --ssh ubuntu@10.0.0.1,ubuntu@10.0.0.2,ubuntu@10.0.0.3:2222 --name servers --remove --yes"
   },
   "warnings": []
 }

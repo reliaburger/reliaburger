@@ -403,7 +403,7 @@ class ScriptedK8sSolver:
                 c.get("type") == "PodScheduled" and c.get("reason") == "Unschedulable"
                 for c in status.get("conditions", [])
             )
-            kind = "crash_loop" if "CrashLoopBackOff" in waiting else (
+            kind = "crash_loop" if "CrashLoopBackOff" in waiting or _restarting(status) else (
                 "unschedulable" if unschedulable else None)
             if kind:
                 answer.update({
@@ -439,6 +439,20 @@ class ScriptedK8sSolver:
         return {"app": app, "namespace": "default", "node": None, "fault_kind": "other",
                 "location": None, "patch": None, "summary": "drafted a report",
                 "report": report}
+
+
+def _restarting(status):
+    """Whether a pod's container keeps exiting with an error.
+
+    `CrashLoopBackOff` shows only while the kubelet waits between restarts;
+    caught just after an exit, the container is `terminated` instead. Two
+    restarts, the last one after a failed exit, is a crash loop either way.
+    """
+    for container in status.get("containerStatuses", []):
+        last = (container.get("lastState") or {}).get("terminated") or {}
+        if container.get("restartCount", 0) >= 2 and last.get("exitCode", 0) != 0:
+            return True
+    return False
 
 
 def solver_from_spec(spec, platform="reliaburger"):

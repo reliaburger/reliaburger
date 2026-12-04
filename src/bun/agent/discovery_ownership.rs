@@ -1031,7 +1031,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             ..
         } = *write;
         let took = started.elapsed();
-        eprintln!(
+        crate::diag!(
             "bun: a discovery journal write took {} ms; the agent loop went on meanwhile",
             took.as_millis()
         );
@@ -1046,19 +1046,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             WriteOwner::HealthProbe(write) => match landed {
                 Ok(()) => Some(LandedWrite::HealthProbe(Some(write))),
                 Err(error) => {
-                    eprintln!("bun: {error}");
+                    crate::diag!("bun: {error}");
                     Some(LandedWrite::HealthProbe(None))
                 }
             },
             WriteOwner::NetworkReference(id) => {
                 if let Err(error) = landed {
-                    eprintln!("bun: recording {id}'s network reference: {error}");
+                    crate::diag!("bun: recording {id}'s network reference: {error}");
                 }
                 Some(LandedWrite::AskAgain)
             }
             WriteOwner::AskAgain { .. } => {
                 if let Err(error) = landed {
-                    eprintln!("bun: {error}");
+                    crate::diag!("bun: {error}");
                 }
                 Some(LandedWrite::AskAgain)
             }

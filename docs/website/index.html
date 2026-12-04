@@ -56,7 +56,7 @@ fetch https://reliaburger.com/agents
 claude ▸ where should the cluster run?
 you ▸ This computer.
 $ relish setup --quickstart
-<span class="comment"># three nodes, healthy, 131 seconds later</span></span>
+<span class="comment"># three nodes, healthy, 81 seconds later</span></span>
               <span class="poster-play"><span class="poster-button" aria-hidden="true"></span>
                 <span class="poster-closed">Watch an agent do it</span><span class="poster-open">Hide the recording</span>
                 <span class="poster-note">a real Claude Code session, from that line to a three-node cluster</span></span>
@@ -69,9 +69,9 @@ $ relish setup --quickstart
             <figcaption>
               <span class="recording-chapters" role="group" aria-label="Setup recording chapters" hidden></span>
               <span>A real session: Claude Code with a shell, an empty <code>RELIABURGER_HOME</code> and
-                the line above, on a MacBook Pro, against the published 0.3.2. It read the
-                playbook and the installer, asked where, built three VMs in 131 seconds and then
-                ran the whole tour. Recorded by
+                the line above, on a Mac Studio, against the published 0.3.4. It read the
+                playbook and the installer, asked where, built three VMs in 81 seconds and then
+                ran the tour, leaving the agent's proposal for you to approve. Recorded by
                 <a href="https://github.com/reliaburger/reliaburger/blob/main/scripts/record/recording.py">scripts/record/recording.py</a>.
                 Still stretches are cut to two seconds, and each slow step says how long it
                 really took.</span>
@@ -1685,6 +1685,14 @@ relish setup --quickstart</code></pre>
             <span class="filetype">CURRENT STATE</span>
             <h3><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/roadmap.md">Roadmap &amp; backlog <span aria-hidden="true">↗</span></a></h3>
             <p>What’s implemented, what 0.3.4 leaves out and what’s next.</p>
+          </article>
+          <article class="reading-item" id="examples">
+            <span class="filetype">WORKED EXAMPLES</span>
+            <h3><a href="./examples/">Examples <span aria-hidden="true">↗</span></a></h3>
+            <p>A <a href="./examples/web-app-with-postgres">web app with Postgres</a>, a <a href="./examples/worker-with-a-queue">worker with a queue</a>,
+              a <a href="./examples/cron-job">cron job</a>, a <a href="./examples/static-site">static site</a>, an
+              <a href="./examples/from-kubernetes">app from Kubernetes YAML</a> and a <a href="./examples/batch-array">batch array</a>:
+              whole configs, commands and output, each one tested.</p>
           </article>
           <article class="reading-item" id="compare">
             <span class="filetype">ALTERNATIVES</span>

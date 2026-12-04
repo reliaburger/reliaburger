@@ -83,7 +83,7 @@ impl NodeConfig {
         let content = std::fs::read_to_string(path).map_err(|source| {
             super::error::ConfigError::ReadFile {
                 path: path.to_path_buf(),
-                source,
+                cause: source,
             }
         })?;
         Self::parse(&content)
@@ -886,6 +886,11 @@ pub struct ResourcesSection {
     pub reserved_memory: String,
     /// Enable GPU auto-detection via NVML.
     pub gpu_enabled: bool,
+    /// How much this node is sized for: `standard`, or `lite` for a node
+    /// with 1 GiB of memory (#2561). Left out of a rendered config when it's
+    /// the default.
+    #[serde(skip_serializing_if = "NodeProfile::is_standard")]
+    pub profile: NodeProfile,
 }
 
 impl Default for ResourcesSection {
@@ -894,9 +899,96 @@ impl Default for ResourcesSection {
             reserved_cpu: "500m".to_string(),
             reserved_memory: "512Mi".to_string(),
             gpu_enabled: true,
+            profile: NodeProfile::Standard,
         }
     }
 }
+
+/// What a node is sized for (`[resources] profile`).
+///
+/// One switch on the same binary and cluster formats: `relish setup
+/// --profile lite` writes it, and Bun reads it for the few things that have
+/// no key of their own. It's per node, so a cluster can mix them.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeProfile {
+    /// A node with 2 GiB of memory or more.
+    #[default]
+    Standard,
+    /// A node with 1 GiB of memory: coarse metrics and a smaller metrics
+    /// buffer.
+    Lite,
+}
+
+impl NodeProfile {
+    /// Whether this is the default profile.
+    pub fn is_standard(&self) -> bool {
+        *self == NodeProfile::Standard
+    }
+
+    /// The name used in config files and on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            NodeProfile::Standard => "standard",
+            NodeProfile::Lite => "lite",
+        }
+    }
+
+    /// What this profile changes from a standard node, one short phrase
+    /// each, for `relish status` and the agent context. Empty for standard.
+    pub fn changes(self) -> &'static [&'static str] {
+        match self {
+            NodeProfile::Standard => &[],
+            NodeProfile::Lite => &[LITE_METRICS_BUFFER_CHANGE],
+        }
+    }
+
+    /// Buffered metric rows that bring a flush forward.
+    pub fn metrics_flush_rows(self) -> usize {
+        match self {
+            NodeProfile::Standard => crate::mayo::flush_schedule::METRICS_FLUSH_ROWS,
+            NodeProfile::Lite => LITE_METRICS_FLUSH_ROWS,
+        }
+    }
+
+    /// The most unflushed metric rows kept before the oldest are shed.
+    pub fn metrics_max_pending_rows(self) -> usize {
+        match self {
+            NodeProfile::Standard => crate::mayo::store::MAX_PENDING_METRIC_ROWS,
+            NodeProfile::Lite => LITE_METRICS_MAX_PENDING_ROWS,
+        }
+    }
+}
+
+impl std::fmt::Display for NodeProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A lite node flushes its metrics buffer at 10,000 rows (about 2 MB)
+/// rather than 50,000.
+pub const LITE_METRICS_FLUSH_ROWS: usize = 10_000;
+
+/// A lite node keeps at most 100,000 unflushed metric rows (about 20 MB)
+/// rather than 1,000,000, so a disk that refuses writes can't grow Bun by
+/// 200 MB.
+pub const LITE_METRICS_MAX_PENDING_ROWS: usize = 100_000;
+
+const LITE_METRICS_BUFFER_CHANGE: &str =
+    "metrics buffer flushed at 10,000 rows and capped at 100,000";
 
 /// Network configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1938,6 +2030,28 @@ mod tests {
         assert!(!nc.resources.gpu_enabled);
         assert_eq!(nc.network.advertise_address.as_deref(), Some("10.0.1.5"));
         assert_eq!(nc.network.port_range.start, 20000);
+    }
+
+    #[test]
+    fn profile_defaults_to_standard_and_parses_lite() {
+        assert_eq!(
+            NodeConfig::parse("").unwrap().resources.profile,
+            NodeProfile::Standard
+        );
+        let lite = NodeConfig::parse("[resources]\nprofile = \"lite\"\n").unwrap();
+        assert_eq!(lite.resources.profile, NodeProfile::Lite);
+        assert!(NodeConfig::parse("[resources]\nprofile = \"tiny\"\n").is_err());
+    }
+
+    #[test]
+    fn a_standard_profile_is_left_out_of_a_rendered_config() {
+        let rendered = toml::to_string(&NodeConfig::default()).unwrap();
+        assert!(!rendered.contains("profile"), "{rendered}");
+        let mut config = NodeConfig::default();
+        config.resources.profile = NodeProfile::Lite;
+        let rendered = toml::to_string(&config).unwrap();
+        assert!(rendered.contains("profile = \"lite\""), "{rendered}");
+        assert_eq!(NodeConfig::parse(&rendered).unwrap(), config);
     }
 
     #[test]

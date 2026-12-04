@@ -462,6 +462,17 @@ mod tests {
             matches!(second, Err(HostPathRefusal::StillResolving { .. })),
             "{second:?}"
         );
+        // The source is claimed before `spawn_blocking` queues the first
+        // check, so on a loaded host its thread may not have run, and
+        // counted itself, yet (#2615). Wait for it, bounded, instead of
+        // reading the count once.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while policy.checks_started() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first check's thread never started");
         assert_eq!(policy.checks_started(), 1);
 
         // Once the first thread returns, the source can be checked again.
@@ -473,6 +484,37 @@ mod tests {
         .await
         .expect("the stalled check never released its source");
         assert_eq!(policy.checks_started(), 2);
+    }
+
+    /// #2615: a source is claimed before its check's thread runs. If the
+    /// blocking pool drops the check without running it, as a runtime that
+    /// is shutting down does, the claim goes with the closure, so the
+    /// source isn't left "still resolving" for good.
+    #[test]
+    fn a_check_the_blocking_pool_never_runs_releases_its_source() {
+        let root = tempfile::tempdir().unwrap();
+        let policy = policy(&[root.path()], &root.path().join("volumes"));
+        let sources = vec![root.path().join("import")];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        drop(runtime);
+
+        // The runtime is gone, so `spawn_blocking` drops the closure,
+        // claim and all, without running it.
+        let dropped = handle.block_on(policy.approve_sources_off_runtime(&sources));
+        assert!(
+            matches!(dropped, Err(HostPathRefusal::CheckFailed { .. })),
+            "{dropped:?}"
+        );
+        assert_eq!(policy.checks_started(), 0);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(policy.approve_sources_off_runtime(&sources))
+            .unwrap();
+        assert_eq!(policy.checks_started(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

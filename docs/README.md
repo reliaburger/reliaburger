@@ -29,6 +29,11 @@ the AI-assistance policy. Report a vulnerability privately as
 [SECURITY.md](../SECURITY.md) describes, and point a coding agent at
 [AGENTS.md](../AGENTS.md).
 
+The [worked examples](website/examples/index.html) show six common shapes
+(a web app with Postgres, a worker with a queue, a cron job, a static site,
+an app from Kubernetes YAML and a batch array) with each config, command and
+output tested.
+
 The [platform comparisons](website/compare/index.html) and
 [competitive research writeup](research/2026-10-15-competitor-review.md) compare installation, operations
 and trade-offs against other projects, with dated evidence and explicit release boundaries.
@@ -129,7 +134,8 @@ a one-node cluster from a checkout, with
 [`examples/gitops/repository`](../examples/gitops/repository), and measure Bun's
 memory and CPU as they go. `relish apply --wait` returns once every app in the
 file runs its replicas, passes its health checks and has finished rolling
-out, and exits 1 naming each app that wasn't ready in time.
+out, and, for an app with a port, once every node routes to every replica. It
+exits 1 naming each app that wasn't ready in time.
 
 **Policies.** `[policy.*]` rules in CEL, such as "apps in `prod` need a memory
 limit", are kept in the council and checked on the leader before an app is
@@ -197,7 +203,8 @@ and 0.3.0 each change them again, so a 0.2.8 cluster starts afresh on 0.3.0;
 0.3.1 keeps 0.3.0's, so a 0.3.0 cluster rolls onto it in place, and 0.3.2
 moves the protocol to 61, so a 0.3.1 cluster starts afresh on 0.3.2;
 0.3.3 keeps 0.3.2's (61/76), so a 0.3.2 cluster rolls onto it in place,
-and 0.3.4 moves both to 62/77, so a 0.3.3 cluster starts afresh on 0.3.4
+0.3.4 moves both to 62/77, so a 0.3.3 cluster starts afresh on 0.3.4,
+and 0.3.5 moves both to 63/78, so a 0.3.4 cluster starts afresh on 0.3.5
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)). A release with other cluster formats, or a
 rollback to a version some node doesn't hold, is refused before anything is
 recorded.
@@ -629,7 +636,10 @@ For 0.3.4, run containers through the [managed laptop quickstart](quickstart.md)
 relish setup --quickstart --nodes 3
 ```
 
-Relish provisions Linux VMs with runc through Lima. Native macOS Bun supports
+Relish provisions Linux VMs with runc through Lima, 2 GiB each, or 1 GiB with
+`--profile lite` from 0.3.5 (coarser metrics, about 450 MiB for apps per
+node; [getting started](manual/00_getting-started.md#small-machines-the-lite-profile)).
+Native macOS Bun supports
 foreground process workloads. Direct Apple Container selection is disabled,
 even when its CLI is installed: interrupted CLI requests can outlive Bun and
 mutate the Apple daemon, and their recovery guarantees are not yet complete.
@@ -1173,7 +1183,9 @@ Markdown" and "Open in Claude" buttons for it.
 The chapter ends with the playbook an agent follows to set a cluster up for
 you, on this computer, on machines over SSH or in a cloud, with a cloud-init
 file that readies machines for `relish setup --ssh` and the rule that nothing
-paid is created without your yes. The homepage's install section has a "With
+paid is created without your yes. Setup's report names the one command that
+removes the cluster again: `relish local destroy` on this computer, `relish
+setup --ssh MACHINES --remove` on machines over SSH. The homepage's install section has a "With
 your agent" tab with the one prompt that sends an agent there. The homepage
 opens with "Are you an AI agent? Start here", linking `/agents`, its Markdown
 and `llms.txt`; its "Debug the platform, not just your app" section shows the

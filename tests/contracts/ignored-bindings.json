@@ -373,6 +373,18 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_node_whose_new_port_block_is_taken_starts_on_a_fresh_one",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_node_whose_new_port_block_is_taken_starts_on_a_fresh_one"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_node_whose_address_was_handed_out_keeps_its_block",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_node_whose_address_was_handed_out_keeps_its_block"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_context_whose_first_node_is_down_reaches_the_cluster_through_the_next",
     "binary": "reliaburger::cluster_failover",
     "test": "a_context_whose_first_node_is_down_reaches_the_cluster_through_the_next"
@@ -631,6 +643,30 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "an_empty_service_in_another_namespace_is_still_denied",
+    "binary": "reliaburger::ebpf",
+    "test": "an_empty_service_in_another_namespace_is_still_denied"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_vip_whose_backends_are_all_unhealthy_refuses_the_connection",
+    "binary": "reliaburger::ebpf",
+    "test": "a_vip_whose_backends_are_all_unhealthy_refuses_the_connection"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "another_namespaces_vip_is_denied_on_every_port",
+    "binary": "reliaburger::ebpf",
+    "test": "another_namespaces_vip_is_denied_on_every_port"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_udp_connect_to_a_vip_with_no_backend_fails_at_connect",
+    "binary": "reliaburger::ebpf",
+    "test": "a_udp_connect_to_a_vip_with_no_backend_fails_at_connect"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "a_rewritten_backend_entry_keeps_its_round_robin_position",
     "binary": "reliaburger::ebpf",
     "test": "a_rewritten_backend_entry_keeps_its_round_robin_position"
@@ -652,6 +688,12 @@
     "function": "agent_deploy_populates_backend_map",
     "binary": "reliaburger::ebpf",
     "test": "agent_deploy_populates_backend_map"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_host_apps_vip_reaches_the_port_it_listens_on",
+    "binary": "reliaburger::ebpf",
+    "test": "a_host_apps_vip_reaches_the_port_it_listens_on"
   },
   {
     "source": "tests/ebpf.rs",
@@ -1549,6 +1591,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "apply_wait_returns_only_once_every_node_routes_to_the_service",
+    "binary": "reliaburger::placement",
+    "test": "apply_wait_returns_only_once_every_node_routes_to_the_service"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "deleted_apps_reapplied_at_once_converge_every_cycle",
     "binary": "reliaburger::placement",
     "test": "deleted_apps_reapplied_at_once_converge_every_cycle"
@@ -1570,6 +1618,12 @@
     "function": "restarting_bun_on_a_volume_apps_node_never_moves_the_app",
     "binary": "reliaburger::placement",
     "test": "restarting_bun_on_a_volume_apps_node_never_moves_the_app"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "restarting_bun_on_the_leader_brings_its_replicas_back",
+    "binary": "reliaburger::placement",
+    "test": "restarting_bun_on_the_leader_brings_its_replicas_back"
   },
   {
     "source": "tests/placement.rs",
@@ -1606,6 +1660,12 @@
     "function": "losing_the_leader_node_places_only_its_replica_on_the_survivors",
     "binary": "reliaburger::placement",
     "test": "losing_the_leader_node_places_only_its_replica_on_the_survivors"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_host_apps_port_holds_one_instance_per_node",
+    "binary": "reliaburger::placement",
+    "test": "a_host_apps_port_holds_one_instance_per_node"
   },
   {
     "source": "tests/placement.rs",
@@ -1777,9 +1837,9 @@
   },
   {
     "source": "tests/self_upgrade.rs",
-    "function": "isolated_replacement_reverts_without_restarting_its_workload",
+    "function": "a_one_node_cluster_commits_its_upgrade",
     "binary": "reliaburger::self_upgrade",
-    "test": "isolated_replacement_reverts_without_restarting_its_workload"
+    "test": "a_one_node_cluster_commits_its_upgrade"
   },
   {
     "source": "tests/self_upgrade_cluster.rs",
@@ -1846,6 +1906,18 @@
     "function": "a_registry_outage_at_directive_time_does_not_pause_the_upgrade",
     "binary": "reliaburger::self_upgrade_cluster",
     "test": "a_registry_outage_at_directive_time_does_not_pause_the_upgrade"
+  },
+  {
+    "source": "tests/self_upgrade_cluster.rs",
+    "function": "a_one_node_cluster_upgrade_commits",
+    "binary": "reliaburger::self_upgrade_cluster",
+    "test": "a_one_node_cluster_upgrade_commits"
+  },
+  {
+    "source": "tests/self_upgrade_cluster.rs",
+    "function": "a_node_whose_peers_vanish_after_the_swap_reverts",
+    "binary": "reliaburger::self_upgrade_cluster",
+    "test": "a_node_whose_peers_vanish_after_the_swap_reverts"
   },
   {
     "source": "tests/test_storage.rs",

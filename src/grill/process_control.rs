@@ -699,7 +699,7 @@ impl ProcessControl {
             })
             .await
             .unwrap_or_else(|error| format!("report failed: {error}"));
-            eprintln!(
+            crate::diag!(
                 "bun: exec through owner {id} has had no answer for {} s: {report}",
                 EXEC_REPORT_AFTER.as_secs()
             );
@@ -709,6 +709,7 @@ impl ProcessControl {
         tokio::time::timeout(OWNER_SOCKET_EXEC_TIMEOUT, async {
             let socket = deliver_exec_request(&path, &request).await?;
             let mut bytes = Vec::new();
+            // BLOCKING-OK: tokio's `read_until` on a socket, a future that `report_if_slow` awaits
             report_if_slow(
                 tokio::io::BufReader::new(socket)
                     .take(process_owner::exec::RESPONSE_LIMIT + 1)

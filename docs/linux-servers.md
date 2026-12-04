@@ -10,7 +10,9 @@ runtimes you've already got on them.
 
 From 0.2.6, `relish setup --ssh user@host,user@host,...` does
 everything in this guide from your laptop, so read this one when you want to
-choose each step yourself, or need to know what that command does.
+choose each step yourself, or need to know what that command does. From
+0.3.5 the same command with `--remove` takes such a cluster off its machines
+again.
 
 If you want an automated, disposable local cluster on macOS or Linux using
 managed Lima VMs instead, see the [quickstart guide](quickstart.md).

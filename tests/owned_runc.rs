@@ -1592,7 +1592,7 @@ fn pause_live(pids: &[u32]) -> Vec<u32> {
         .filter(|pid| match pause_process(*pid as i32) {
             Ok(()) => true,
             Err(ProcessFaultError::SignalFailed {
-                source: nix::errno::Errno::ESRCH,
+                cause: nix::errno::Errno::ESRCH,
                 ..
             }) => false,
             Err(error) => panic!("cannot pause {pid}: {error}"),

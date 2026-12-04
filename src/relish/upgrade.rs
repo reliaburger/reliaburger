@@ -75,7 +75,7 @@ pub struct NodePlatform {
 /// build at all, and from an x86_64 admin box it would push the wrong
 /// architecture to arm64 nodes. Other nodes answer through the connected
 /// node's relay, which reaches them even when relish can't.
-async fn node_platforms(
+pub(crate) async fn node_platforms(
     client: &BunClient,
     topology: &Topology,
 ) -> Result<Vec<NodePlatform>, RelishError> {
@@ -144,19 +144,13 @@ pub fn artefacts_for_nodes<'a>(
 /// cluster: nodes refuse peers and state of another generation, so a
 /// rolling upgrade across the change can never finish.
 pub fn format_change(running: Option<Compatibility>, release: &Release) -> Option<String> {
-    let (running, target) = (running?, release.compatibility?);
-    (running != target).then(|| {
-        format!(
-            "{} changes the cluster formats (protocol {} -> {}, state {} -> {}), so it needs \
-             a fresh cluster, not `relish upgrade start`; see {}",
-            release.version,
-            running.protocol,
-            target.protocol,
-            running.state,
-            target.state,
-            crate::compatibility::POLICY_URL
-        )
-    })
+    let jump = crate::upgrade::compatibility::format_jump(running?, release.compatibility?)?;
+    Some(format!(
+        "{} changes the cluster formats ({jump}), so it needs a fresh cluster, not \
+         `relish upgrade start`; see {}",
+        release.version,
+        crate::compatibility::POLICY_URL
+    ))
 }
 
 /// `relish upgrade check`: compare what the nodes run with the latest release.

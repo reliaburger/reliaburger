@@ -549,13 +549,13 @@ impl<G: Grill + Clone> OwnedRunner<G> {
                 .filter(|id| ours(id))
                 .collect(),
             Err(error) => {
-                eprintln!("bun: executor metadata sweep: inventory unavailable: {error}");
+                crate::diag!("bun: executor metadata sweep: inventory unavailable: {error}");
                 Vec::new()
             }
         };
         match self.runtime.unlaunched_metadata().await {
             Ok(ids) => candidates.extend(ids),
-            Err(error) => eprintln!("bun: executor metadata sweep: routes unavailable: {error}"),
+            Err(error) => crate::diag!("bun: executor metadata sweep: routes unavailable: {error}"),
         }
         let mut forgotten = 0;
         for id in candidates {
@@ -583,16 +583,16 @@ impl<G: Grill + Clone> OwnedRunner<G> {
                 {
                     Ok(0) => {}
                     Ok(removed) => {
-                        eprintln!("bun: removed {removed} vacant executor slot cgroup(s)");
+                        crate::diag!("bun: removed {removed} vacant executor slot cgroup(s)");
                     }
                     Err(error) => {
-                        eprintln!("bun: executor cgroup sweep stopped: {error}");
+                        crate::diag!("bun: executor cgroup sweep stopped: {error}");
                     }
                 }
             }
             Ok(None) => {}
             Err(error) => {
-                eprintln!("bun: executor cgroup sweep: inventory unavailable: {error}");
+                crate::diag!("bun: executor cgroup sweep: inventory unavailable: {error}");
             }
         }
         forgotten
@@ -1216,7 +1216,7 @@ impl<G: Grill + Clone + 'static> TaskRunner for OwnedRunner<G> {
                     if let Err(error) = self.runtime.kill(&id).await
                         && cleanup_round.is_multiple_of(600)
                     {
-                        eprintln!(
+                        crate::diag!(
                             "batch retirement failed for {id}: {error}; capacity remains held"
                         );
                     }
@@ -1238,7 +1238,9 @@ impl<G: Grill + Clone + 'static> TaskRunner for OwnedRunner<G> {
             && let Some(stem) = self.runtime.log_stem(&id).await
         {
             for suffix in ["stdout", "stderr"] {
-                if let Ok(mut file) = tokio::fs::File::open(stem.with_extension(suffix)).await {
+                if let Ok(mut file) =
+                    crate::off_runtime_drop::open(stem.with_extension(suffix)).await
+                {
                     let mut head = vec![0; OUTPUT_KEEP_BYTES];
                     if let Ok(n) = file.read(&mut head).await {
                         output.push(&head[..n]);
@@ -1290,7 +1292,7 @@ impl<G: Grill + Clone + 'static> TaskRunner for OwnedRunner<G> {
         // so its journal and routing files own nothing. Keeping them would
         // leave a slot's worth per namespace that ever ran a job (#678).
         if let Err(error) = self.runtime.forget_retired(&id).await {
-            eprintln!("batch executor {id}: metadata kept: {error}");
+            crate::diag!("batch executor {id}: metadata kept: {error}");
         }
         self.return_slot(slot);
         Attempt {
@@ -1310,7 +1312,7 @@ async fn remove_unused_task_cgroup(cgroup: &std::path::Path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         // The startup sweep removes any empty slot group left behind.
-        Err(error) => eprintln!("batch task cgroup {} kept: {error}", cgroup.display()),
+        Err(error) => crate::diag!("batch task cgroup {} kept: {error}", cgroup.display()),
     }
 }
 

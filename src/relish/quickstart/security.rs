@@ -343,6 +343,7 @@ mod tests {
                 ingress_port: 18080,
                 registry_port: 15050,
                 ssh: Vec::new(),
+                profile: crate::config::node::NodeProfile::Standard,
             },
         )
         .unwrap()

@@ -26,8 +26,10 @@
 #
 # Process apps share the host's ports: two instances of this one can't both
 # listen on 8080. So it rolls stop-first (max_surge = 0, max_unavailable = 1),
-# with a moment of downtime per step. Containers get their own addresses;
-# container-rollout.toml rolls with no downtime.
+# with a moment of downtime per step. Bun rolls every host app with a port
+# that way, whatever its [deploy] table says; the table below just spells it
+# out. Containers get their own addresses; container-rollout.toml rolls with
+# no downtime.
 
 [app.web]
 exec = "target/debug/testapp"

@@ -538,11 +538,11 @@ pub enum NetnsCommandError {
     #[error("instance {instance} has no network namespace")]
     NoNamespace { instance: String },
     /// The command could not be started.
-    #[error("failed to run {program} in {instance}'s network namespace: {source}")]
+    #[error("failed to run {program} in {instance}'s network namespace: {cause}")]
     Spawn {
         instance: String,
         program: String,
-        source: std::io::Error,
+        cause: std::io::Error,
     },
     /// The command ran and failed.
     #[error("{program} in {instance}'s network namespace failed: {stderr}")]
@@ -597,7 +597,7 @@ pub async fn run_in_instance_netns(
     .map_err(|source| NetnsCommandError::Spawn {
         instance: instance_id.to_string(),
         program: program.to_string(),
-        source,
+        cause: source,
     })?;
     if !output.status.success() {
         return Err(failed_command_error(

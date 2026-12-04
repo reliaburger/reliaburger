@@ -52,6 +52,7 @@ pub mod netboot;
 pub mod nodes_cmd;
 pub mod os;
 pub mod output;
+pub mod overrides;
 pub mod path_cmd;
 pub mod plan;
 pub mod policy_cmd;
@@ -219,11 +220,11 @@ fn attempt_lines(attempts: &[EndpointAttempt]) -> String {
 #[derive(Debug, thiserror::Error)]
 pub enum RelishError {
     /// Configuration parse or validation failure.
-    #[error("{0}")]
+    #[error(transparent)]
     Config(#[from] ConfigError),
 
     /// The embedded source bundle couldn't be read or extracted.
-    #[error("{0}")]
+    #[error(transparent)]
     SourceBundle(#[from] source_bundle::SourceBundleError),
 
     /// JSON serialisation failure.
@@ -334,6 +335,16 @@ pub enum RelishError {
     #[error("API error (status {status}): {body}")]
     ApiError { status: u16, body: String },
 
+    /// `relish test --chaos` refused to touch the cluster: a policy that
+    /// doesn't allow it, a cluster that can't take it, or a run nobody
+    /// confirmed. It never reached the API, so it has no status (#2604).
+    #[error("{0}")]
+    ChaosRefused(crate::testkit::chaos::RefusalReason),
+
+    /// `relish test` couldn't start a run with these settings.
+    #[error("{0}")]
+    TestRun(crate::testkit::runner::RunError),
+
     /// The cluster's policies refused the apply, or would (#1117).
     #[error("the cluster's policies refuse this apply:\n  {}", denials.join("\n  "))]
     PolicyDenied {
@@ -367,9 +378,50 @@ pub enum RelishError {
     #[error("dev cluster {name:?} already exists — destroy it first with `relish dev destroy`")]
     DevClusterAlreadyExists { name: String },
 
+    /// `relish local` named a cluster this machine doesn't have: it was
+    /// never created, or `relish local destroy` removed it (#2577).
+    #[error("{}", local_cluster_not_found(name, others))]
+    LocalClusterNotFound {
+        /// The name asked for.
+        name: String,
+        /// The local clusters this machine does have, by name.
+        others: Vec<String>,
+    },
+
+    /// A `relish local` action failed.
+    #[error("{0}")]
+    Local(String),
+
+    /// `relish setup --ssh MACHINES --remove` failed or wasn't confirmed.
+    #[error("{0}")]
+    SetupRemove(String),
+
     /// Cluster init (PKI generation) failed.
     #[error("cluster initialisation failed: {0}")]
     InitFailed(String),
+
+    /// `relish image` couldn't fetch, check or write an OS image, or a
+    /// release file it reads (a download error, a bad signature, a file
+    /// past its size cap).
+    #[error("{0}")]
+    Image(String),
+
+    /// A `relish os` command failed: the cluster's answer didn't parse, a
+    /// node it named isn't there, or a settings file couldn't be read.
+    #[error("{0}")]
+    Os(String),
+
+    /// `relish machines` couldn't find, compare or claim a machine, or send
+    /// it its seed.
+    #[error("{0}")]
+    Machines(String),
+
+    /// A bare-metal cluster couldn't be created or grown from the laptop
+    /// (`relish cluster create --bare-metal`, `relish image seed`): a bad
+    /// machine list, a fleet directory that already holds a cluster, a seed
+    /// relish didn't write.
+    #[error("{0}")]
+    BareMetal(String),
 
     /// A new bare-metal cluster's master-key backup can't be confirmed:
     /// no `--yes` and no terminal to ask at.
@@ -396,7 +448,7 @@ pub enum RelishError {
     ManifestFetch { url: String, reason: String },
 
     /// IO error.
-    #[error("{0}")]
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 
     /// `relish sign` was given an image the Pickle registry doesn't hold.
@@ -416,11 +468,11 @@ pub enum RelishError {
     RegistryUnavailable,
 
     /// Image signing key error (generation, parsing, signing).
-    #[error("{0}")]
+    #[error(transparent)]
     ImageSigning(#[from] crate::pickle::signing::SigningError),
 
     /// Upgrade tooling error (key generation, signing).
-    #[error("{0}")]
+    #[error(transparent)]
     Upgrade(#[from] crate::upgrade::error::UpgradeError),
 
     /// Joining the cluster failed (token rejected, member unreachable,
@@ -438,28 +490,51 @@ pub enum RelishError {
     Scenario(String),
 
     /// `relish uninstall` refused or could not remove something.
-    #[error("{0}")]
+    #[error(transparent)]
     Uninstall(#[from] uninstall::UninstallError),
 
     /// `relish netboot` refused to start or failed.
-    #[error("{0}")]
+    #[error(transparent)]
     Netboot(#[from] netboot::NetbootError),
 
     /// `relish manual CHAPTER` named no single chapter.
-    #[error("{0}")]
+    #[error(transparent)]
     Manual(#[from] manual::ManualError),
 
     /// A root CA backup couldn't be built, sealed, opened or verified.
-    #[error("{0}")]
+    #[error(transparent)]
     RootBackup(#[from] crate::sesame::root_backup::RootBackupError),
 
     /// The root couldn't sign the council's intermediate CSR (F04 R4).
-    #[error("{0}")]
+    #[error(transparent)]
     CertificateAuthority(#[from] crate::sesame::ca::CaError),
 
     /// The master key or security state `relish init` wrote couldn't be read.
-    #[error("{0}")]
+    #[error(transparent)]
     SecurityFiles(#[from] crate::sesame::bootstrap::BootstrapError),
+}
+
+/// The command that creates the local cluster `name`.
+pub fn local_cluster_create_command(name: &str) -> String {
+    if name == "laptop" {
+        "relish setup --quickstart".to_string()
+    } else {
+        format!("relish setup --quickstart --name {name}")
+    }
+}
+
+/// One line saying there's no local cluster `name`, the ones there are, and
+/// how to create it.
+fn local_cluster_not_found(name: &str, others: &[String]) -> String {
+    let others = if others.is_empty() {
+        String::new()
+    } else {
+        format!(" (this machine has: {})", others.join(", "))
+    };
+    format!(
+        "no local cluster named {name:?}{others}; create it with `{}`",
+        local_cluster_create_command(name)
+    )
 }
 
 #[cfg(test)]
@@ -489,5 +564,16 @@ mod tests {
             refusal(FullScreen::Source),
             "relish source needs a terminal, and stdin or stdout isn't one; `relish agent source` searches and prints the source"
         );
+    }
+
+    /// A wrapped error says its cause once (#2577). With a message of
+    /// `"{0}"` and `#[from]`, the variant both printed the inner error and
+    /// returned it as its source, so `{:#}` and anyhow's `Caused by:` said
+    /// "No such file or directory" twice.
+    #[test]
+    fn a_wrapped_error_names_its_cause_once() {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        let chain = format!("{:#}", anyhow::Error::from(RelishError::from(missing)));
+        assert_eq!(chain, "no such file");
     }
 }

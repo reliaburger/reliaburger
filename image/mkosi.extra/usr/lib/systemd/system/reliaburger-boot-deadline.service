@@ -1,0 +1,29 @@
+# Started by reliaburger-boot-deadline.timer, which says why. If
+# boot-complete.target isn't active (the boot check hasn't passed), force a
+# reboot: systemd-boot has already taken this try off, so the reset uses it
+# up, and after the last one it boots the previous version.
+#
+# Not on a boot that's out of tries (#2581): systemd-boot boots an entry
+# with none left when there's no other, so a reboot would only boot it
+# again, every three minutes. The check has marked that boot failed, and
+# the node stays up.
+#
+# The reboot is immediate: the disks are synced, then systemctl reboots
+# the kernel itself (--force --force), as the check does after a failed
+# try (#2143). By now the boot has failed, and a shutdown may be what's
+# stuck: an orderly one stops each unit in turn, and even --force gives
+# every process 90 s after SIGTERM, with this timer already stopped.
+#
+# The boot check's script, so the two read a boot's count the same way
+# (image/tests/test_boot_deadline.py).
+[Unit]
+Description=Reboot a counted boot that hasn't completed
+ConditionPathExists=/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+
+[Service]
+Type=oneshot
+StandardOutput=journal+console
+# As reliaburger-boot-check.service: the script's test overrides never come
+# from the manager's environment.
+UnsetEnvironment=BOOT_CHECK_EFIVARS BOOT_CHECK_UPTIME BOOT_CHECK_RUN BOOT_CHECK_KMSG BOOT_CHECK_ESP BOOT_CHECK_SYSRQ
+ExecStart=/usr/lib/reliaburger/boot-check deadline

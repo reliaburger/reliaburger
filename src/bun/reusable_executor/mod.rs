@@ -69,17 +69,26 @@ pub(crate) enum ExecutorError {
     Unavailable(&'static str),
     #[cfg(any(target_os = "linux", test))]
     #[error("cannot encode executor configuration: {0}")]
-    Encoding(#[from] serde_json::Error),
+    Encoding(serde_json::Error),
     #[cfg(any(target_os = "linux", test))]
     #[error("executor I/O: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[cfg(any(target_os = "linux", test))]
     #[error("executor runtime: {0}")]
-    Runtime(#[from] crate::grill::GrillError),
+    Runtime(crate::grill::GrillError),
     #[cfg(any(target_os = "linux", test))]
     #[error("executor protocol: {0}")]
     Protocol(String),
 }
+
+crate::error_chain::cause_from!(
+    #[cfg(any(target_os = "linux", test))]
+    ExecutorError::Encoding(serde_json::Error),
+    #[cfg(any(target_os = "linux", test))]
+    ExecutorError::Io(std::io::Error),
+    #[cfg(any(target_os = "linux", test))]
+    ExecutorError::Runtime(crate::grill::GrillError),
+);
 
 #[cfg(any(target_os = "linux", test))]
 impl ExecutorError {

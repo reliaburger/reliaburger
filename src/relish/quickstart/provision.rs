@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 
-use crate::config::node::NodeConfig;
+use crate::config::node::{NodeConfig, NodeProfile};
 use anyhow::{Result, bail};
 
 /// Generate an isolated VM using an already verified local Ubuntu image.
@@ -12,6 +12,7 @@ pub fn vm_config(
     api_port: u16,
     ingress_port: Option<u16>,
     registry_port: Option<u16>,
+    profile: NodeProfile,
 ) -> Result<String> {
     if !matches!(arch, "aarch64" | "x86_64") {
         bail!("unsupported VM architecture");
@@ -33,13 +34,13 @@ pub fn vm_config(
         "vmType": if cfg!(target_os="macos") {"vz"} else {"qemu"},
         "arch":arch,
         "images":[{"location":image,"arch":arch}],
-        "cpus":2,"memory":"2GiB","disk":"10GiB",
+        "cpus":2,"memory":vm_memory(profile),"disk":"10GiB",
         "mounts":[],
         "containerd":{"system":false,"user":false},
         "networks":[{"lima":"user-v2"}],
         "portForwards":forwards,
         "provision":[{"mode":"system","script": format!(
-            "#!/bin/bash\nset -eu\nexport DEBIAN_FRONTEND=noninteractive\n{}{}{}{}{}",
+            "#!/bin/bash\nset -eu\nexport DEBIAN_FRONTEND=noninteractive\n{}{}{}{}{}{}",
             // Lima changes the user manager during first boot. Reconnect logind
             // after that transition so subsequent PAM sessions do not stall.
             // A graceful stop sometimes spins until systemd's 90 s stop
@@ -49,10 +50,37 @@ pub fn vm_config(
             ONE_CLOCK_SOURCE,
             NO_AUTOMATIC_UPDATES,
             install_missing_packages(&super::artifacts::guest_image_pins()?.packages)?,
+            match profile {
+                NodeProfile::Standard => "",
+                NodeProfile::Lite => LITE_CONNTRACK_TABLE,
+            },
             "install -d -m 700 /etc/reliaburger\n")
         }]
     });
     Ok(yaml_serde::to_string(&value)?)
+}
+
+/// Shell that gives a lite VM a 65,536-entry connection-tracking table.
+///
+/// The kernel sizes the table from memory: 7,680 entries on a 1 GiB VM, half
+/// a 2 GiB one's. On one lite node the tour's apps hold about 6,000
+/// connections in `TIME_WAIT` (two minutes each), and with Bun's own and DNS
+/// traffic the table filled and the kernel dropped packets (#2561). A full
+/// table costs about 20 MB of kernel memory. The module usually loads later,
+/// when Bun sets up its firewall and container networking, so the module
+/// option sets the size then; the `sysctl` covers a module already loaded.
+const LITE_CONNTRACK_TABLE: &str = "echo 'options nf_conntrack hashsize=65536' | tee /etc/modprobe.d/reliaburger-conntrack.conf >/dev/null\n\
+     if [ -e /proc/sys/net/netfilter/nf_conntrack_max ]; then\n  \
+     echo 65536 | tee /sys/module/nf_conntrack/parameters/hashsize >/dev/null || true\n  \
+     sysctl -qw net.netfilter.nf_conntrack_max=65536\n\
+     fi\n";
+
+/// A quickstart VM's memory: 2 GiB, or 1 GiB on the lite profile (#2561).
+fn vm_memory(profile: NodeProfile) -> &'static str {
+    match profile {
+        NodeProfile::Standard => "2GiB",
+        NodeProfile::Lite => "1GiB",
+    }
 }
 
 /// Shell that leaves the guest's wall clock to Lima's guest agent alone.
@@ -121,8 +149,9 @@ pub fn node_config(
     address: Ipv4Addr,
     seed: Option<Ipv4Addr>,
     peers: &[Ipv4Addr],
+    profile: NodeProfile,
 ) -> Result<String> {
-    let mut config = base_config(cluster, name, address, seed, peers)?;
+    let mut config = base_config(cluster, name, address, seed, peers, profile)?;
     // A laptop VM has a 10 GiB disk; the node default assumes a server's.
     config.images.build_cache_max_bytes = LAPTOP_BUILD_CACHE_MAX_BYTES;
     config.testing = laptop_test_policy();
@@ -141,8 +170,9 @@ pub fn server_node_config(
     seed: Option<Ipv4Addr>,
     peers: &[Ipv4Addr],
     operator: Option<Ipv4Addr>,
+    profile: NodeProfile,
 ) -> Result<String> {
-    let mut config = base_config(cluster, name, address, seed, peers)?;
+    let mut config = base_config(cluster, name, address, seed, peers, profile)?;
     config.security.operator_cidrs = operator.iter().map(|ip| format!("{ip}/32")).collect();
     Ok(toml::to_string_pretty(&config)?)
 }
@@ -153,8 +183,15 @@ fn base_config(
     address: Ipv4Addr,
     seed: Option<Ipv4Addr>,
     peers: &[Ipv4Addr],
+    profile: NodeProfile,
 ) -> Result<NodeConfig> {
     let mut config = NodeConfig::default();
+    config.resources.profile = profile;
+    if profile == NodeProfile::Lite {
+        // A sixth of the samples and scrapes of the default ten seconds.
+        config.metrics.collection_interval_secs = LITE_METRICS_INTERVAL_SECS;
+        config.metrics.app_scrape_interval_secs = LITE_METRICS_INTERVAL_SECS;
+    }
     config.node.name = Some(name.to_owned());
     config.cluster.name = cluster.to_owned();
     config.cluster.validate()?;
@@ -174,6 +211,9 @@ fn base_config(
     config.ingress.enabled = true;
     Ok(config)
 }
+
+/// How often a lite node samples itself and scrapes its apps (#2561).
+pub const LITE_METRICS_INTERVAL_SECS: u64 = 60;
 
 /// The Buildah base-image cache a quickstart node keeps between builds:
 /// room for the tour's Go image (about 880 MiB on disk) and a second base
@@ -226,6 +266,7 @@ pub const SERVICE: &str = "[Unit]\nDescription=Reliaburger node\nAfter=network-o
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::node::NodeProfile::{Lite, Standard};
 
     #[test]
     fn service_restarts_leave_durable_owners_running() {
@@ -259,6 +300,7 @@ mod tests {
             19117,
             Some(18080),
             Some(15050),
+            Standard,
         )
         .unwrap();
         let value: yaml_serde::Value = yaml_serde::from_str(&yaml).unwrap();
@@ -279,9 +321,103 @@ mod tests {
         assert_eq!(value["networks"][0]["lima"], "user-v2");
     }
 
+    /// #2561: a lite VM is half the size of a standard one.
+    #[test]
+    fn a_lite_vm_has_1_gib_and_a_standard_one_2() {
+        let memory = |profile| {
+            let yaml = vm_config(
+                "/private/cache/ubuntu.img",
+                "aarch64",
+                19117,
+                None,
+                None,
+                profile,
+            )
+            .unwrap();
+            let value: yaml_serde::Value = yaml_serde::from_str(&yaml).unwrap();
+            (
+                value["memory"].as_str().unwrap().to_string(),
+                value["cpus"].as_u64().unwrap(),
+            )
+        };
+        assert_eq!(memory(Standard), ("2GiB".to_string(), 2));
+        assert_eq!(memory(Lite), ("1GiB".to_string(), 2));
+    }
+
+    /// #2561: a 1 GiB VM gets half a 2 GiB one's connection-tracking table
+    /// (7,680 entries), and the tour's traffic filled it on one lite node:
+    /// the kernel dropped packets. A lite VM raises it; a standard one
+    /// keeps the kernel's default.
+    #[test]
+    fn a_lite_vm_raises_the_connection_tracking_table() {
+        let script = |profile| {
+            let yaml = vm_config(
+                "/private/cache/ubuntu.img",
+                "aarch64",
+                19117,
+                None,
+                None,
+                profile,
+            )
+            .unwrap();
+            let value: yaml_serde::Value = yaml_serde::from_str(&yaml).unwrap();
+            value["provision"][0]["script"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let lite = script(Lite);
+        assert!(
+            lite.contains("options nf_conntrack hashsize=65536"),
+            "{lite}"
+        );
+        assert!(
+            lite.contains("net.netfilter.nf_conntrack_max=65536"),
+            "{lite}"
+        );
+        assert!(!script(Standard).contains("nf_conntrack"));
+    }
+
+    /// #2561: a lite node's config names the profile and samples metrics
+    /// once a minute; a standard one says neither, on either setup path.
+    #[test]
+    fn a_lite_node_config_names_its_profile_and_samples_metrics_once_a_minute() {
+        use crate::config::node::{MetricsSection, NodeConfig, NodeProfile};
+        let address = "192.168.104.2".parse().unwrap();
+        let laptop = |profile| node_config("laptop", "rb-1", address, None, &[], profile).unwrap();
+        let server = |profile| {
+            server_node_config("servers", "rb-1", address, None, &[], None, profile).unwrap()
+        };
+        for text in [laptop(Lite), server(Lite)] {
+            assert!(text.contains("profile = \"lite\""), "{text}");
+            let node = NodeConfig::parse(&text).unwrap();
+            assert_eq!(node.resources.profile, NodeProfile::Lite);
+            assert_eq!(node.metrics.collection_interval_secs, 60);
+            assert_eq!(node.metrics.app_scrape_interval_secs, 60);
+            // The reservation stays: the OS and Bun need it on any node.
+            assert_eq!(node.resources.reserved_memory, "512Mi");
+        }
+        for text in [laptop(Standard), server(Standard)] {
+            assert!(!text.contains("profile"), "{text}");
+            let node = NodeConfig::parse(&text).unwrap();
+            assert_eq!(
+                node.metrics.collection_interval_secs,
+                MetricsSection::default().collection_interval_secs
+            );
+        }
+    }
+
     #[test]
     fn provisioning_never_waits_for_a_graceful_logind_stop() {
-        let yaml = vm_config("/private/cache/ubuntu.img", "aarch64", 19117, None, None).unwrap();
+        let yaml = vm_config(
+            "/private/cache/ubuntu.img",
+            "aarch64",
+            19117,
+            None,
+            None,
+            Standard,
+        )
+        .unwrap();
         let value: yaml_serde::Value = yaml_serde::from_str(&yaml).unwrap();
         let script = value["provision"][0]["script"].as_str().unwrap();
         let kill = script
@@ -313,7 +449,15 @@ mod tests {
     /// out nextest's limit behind another process's large binary (#762).
     #[cfg(unix)]
     fn run_provisioning(missing: Option<&str>) -> Provisioned {
-        let yaml = vm_config("/private/cache/guest.qcow2", "aarch64", 19117, None, None).unwrap();
+        let yaml = vm_config(
+            "/private/cache/guest.qcow2",
+            "aarch64",
+            19117,
+            None,
+            None,
+            Standard,
+        )
+        .unwrap();
         let value: yaml_serde::Value = yaml_serde::from_str(&yaml).unwrap();
         let script = value["provision"][0]["script"].as_str().unwrap();
         let logs = tempfile::tempdir().unwrap();
@@ -403,7 +547,15 @@ mod tests {
             ),
             "{calls:?}"
         );
-        let yaml = vm_config("/private/cache/guest.qcow2", "aarch64", 19117, None, None).unwrap();
+        let yaml = vm_config(
+            "/private/cache/guest.qcow2",
+            "aarch64",
+            19117,
+            None,
+            None,
+            Standard,
+        )
+        .unwrap();
         let mask = yaml.find("systemctl mask apt-daily.timer").unwrap();
         assert!(mask < yaml.find("apt-get update").unwrap());
     }
@@ -442,6 +594,7 @@ mod tests {
             "192.168.104.2".parse().unwrap(),
             None,
             &["192.168.104.3".parse().unwrap()],
+            Standard,
         )
         .unwrap();
         let node: crate::config::node::NodeConfig = toml::from_str(&first).unwrap();
@@ -463,6 +616,7 @@ mod tests {
             "192.168.104.3".parse().unwrap(),
             Some("192.168.104.2".parse().unwrap()),
             &["192.168.104.2".parse().unwrap()],
+            Standard,
         )
         .unwrap();
         let node: crate::config::node::NodeConfig = toml::from_str(&peer).unwrap();
@@ -481,6 +635,7 @@ mod tests {
             "192.168.104.2".parse().unwrap(),
             None,
             &[],
+            Standard,
         )
         .unwrap();
         assert!(text.contains("[testing]"), "{text}");

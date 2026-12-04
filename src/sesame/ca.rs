@@ -26,8 +26,10 @@ pub enum CaError {
     #[error("failed to sign CSR: {0}")]
     SignFailed(String),
     #[error("crypto error: {0}")]
-    Crypto(#[from] crypto::CryptoError),
+    Crypto(crypto::CryptoError),
 }
+
+crate::error_chain::cause_from!(CaError::Crypto(crypto::CryptoError),);
 
 /// Duration constants for certificate lifetimes.
 const ROOT_CA_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600); // 10 years

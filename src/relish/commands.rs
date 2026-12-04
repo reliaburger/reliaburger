@@ -3181,8 +3181,10 @@ pub async fn images(output: OutputFormat) -> Result<(), RelishError> {
             status: 0,
             body: format!("failed to parse images response: {e}"),
         })?;
-    let unpacked: std::collections::HashMap<String, u64> =
-        serde_json::from_value(result["unpacked"].clone()).unwrap_or_default();
+    let unpacked = UnpackedOnNode {
+        bytes: serde_json::from_value(result["unpacked"].clone()).unwrap_or_default(),
+        unknown: serde_json::from_value(result["unpacked_unknown"].clone()).unwrap_or_default(),
+    };
     print!("{}", format_images_table(&images, &unpacked));
     Ok(())
 }
@@ -3191,11 +3193,12 @@ pub async fn images(output: OutputFormat) -> Result<(), RelishError> {
 /// multi-platform image's platforms in its PLATFORMS column and `-` for
 /// LAYERS (each platform has its own; `--output json` lists them).
 /// UNPACKED is what the image's unpacked copies take on the node that
-/// answered, from `unpacked` (keyed by digest), or `-` where it has none
-/// (#2524).
+/// answered (#2524): `none` where that node hasn't unpacked it, `unknown`
+/// where it did before sizes were recorded and couldn't measure them
+/// (#2576), and a `+` after the size when only some copies have one.
 pub fn format_images_table(
     images: &[crate::pickle::types::ImageSummary],
-    unpacked: &std::collections::HashMap<String, u64>,
+    unpacked: &UnpackedOnNode,
 ) -> String {
     if images.is_empty() {
         return "no images in local registry\n".to_string();
@@ -3233,12 +3236,45 @@ pub fn format_images_table(
     out
 }
 
+/// What the answering node's unpacked images take, as `/v1/images`
+/// reports it: bytes per digest, and the digests it unpacked before it
+/// recorded sizes.
+#[derive(Debug, Clone, Default)]
+pub struct UnpackedOnNode {
+    /// Bytes per image or platform digest.
+    pub bytes: std::collections::HashMap<String, u64>,
+    /// Digests with a copy of unknown size. One can be in `bytes` too,
+    /// for its copies whose size is known.
+    pub unknown: std::collections::HashSet<String>,
+}
+
+impl UnpackedOnNode {
+    /// The UNPACKED cell for `image`: its own digest's copies plus any of
+    /// its platforms', pinned on their own.
+    fn cell(&self, image: &crate::pickle::types::ImageSummary) -> String {
+        let digests: Vec<&String> = std::iter::once(&image.digest)
+            .chain(image.platforms.iter().map(|platform| &platform.digest))
+            .collect();
+        let known: Vec<u64> = digests
+            .iter()
+            .filter_map(|digest| self.bytes.get(*digest).copied())
+            .collect();
+        let some_unknown = digests.iter().any(|digest| self.unknown.contains(*digest));
+        if !known.is_empty() {
+            // Some copies have no size: what's known is a lower bound.
+            let suffix = if some_unknown { "+" } else { "" };
+            format!("{}{suffix}", format_image_size(known.iter().sum()))
+        } else if some_unknown {
+            "unknown".to_string()
+        } else {
+            "none".to_string()
+        }
+    }
+}
+
 /// One `relish images` row: repository, tags, platforms, layers, size and
 /// unpacked size on the answering node.
-fn image_row(
-    image: &crate::pickle::types::ImageSummary,
-    unpacked: &std::collections::HashMap<String, u64>,
-) -> [String; 6] {
+fn image_row(image: &crate::pickle::types::ImageSummary, unpacked: &UnpackedOnNode) -> [String; 6] {
     let tags = image.tags.iter().cloned().collect::<Vec<_>>().join(", ");
     let tags = if tags.is_empty() {
         "<none>".to_string()
@@ -3261,9 +3297,7 @@ fn image_row(
         platforms,
         layers,
         format_image_size(image.total_size),
-        unpacked
-            .get(&image.digest)
-            .map_or_else(|| "-".to_string(), |bytes| format_image_size(*bytes)),
+        unpacked.cell(image),
     ]
 }
 
@@ -6935,10 +6969,7 @@ spec:
     fn images_table_shows_a_multi_platform_image_on_one_row_with_its_platforms() {
         let mut images = registry_listing();
         images.push(multi_platform_summary());
-        insta::assert_snapshot!(format_images_table(
-            &images,
-            &std::collections::HashMap::new()
-        ));
+        insta::assert_snapshot!(format_images_table(&images, &UnpackedOnNode::default()));
     }
 
     #[test]
@@ -6950,16 +6981,13 @@ spec:
             &["7.2-alpine"],
         ));
         images.push(multi_platform_summary());
-        insta::assert_snapshot!(format_images_table(
-            &images,
-            &std::collections::HashMap::new()
-        ));
+        insta::assert_snapshot!(format_images_table(&images, &UnpackedOnNode::default()));
     }
 
     #[test]
     fn images_table_says_so_when_the_registry_is_empty() {
         assert_eq!(
-            format_images_table(&[], &std::collections::HashMap::new()),
+            format_images_table(&[], &UnpackedOnNode::default()),
             "no images in local registry\n"
         );
     }
@@ -6969,12 +6997,51 @@ spec:
     #[test]
     fn images_table_shows_the_unpacked_size_on_this_node() {
         let images = registry_listing();
-        let unpacked = std::collections::HashMap::from([(images[0].digest.clone(), 48_200_000)]);
+        let unpacked = UnpackedOnNode {
+            bytes: std::collections::HashMap::from([(images[0].digest.clone(), 48_200_000)]),
+            ..UnpackedOnNode::default()
+        };
         let table = format_images_table(&images, &unpacked);
         let mut lines = table.lines();
         assert!(lines.next().unwrap().ends_with("UNPACKED"), "{table}");
         assert!(lines.next().unwrap().ends_with("48.2 MB"), "{table}");
-        assert!(lines.all(|line| line.ends_with('-')), "{table}");
+        assert!(lines.all(|line| line.ends_with("none")), "{table}");
+    }
+
+    /// #2576: the tour's burger showed `-`: it was built and pushed, and no
+    /// node had unpacked it yet. The column says `none` for that, and
+    /// `unknown` for a copy unpacked before 0.3.4 recorded sizes. An app
+    /// pinned to one platform's digest counts towards the image's row.
+    #[test]
+    fn images_table_says_why_an_image_has_no_unpacked_size() {
+        let mut images = registry_listing();
+        images.push(multi_platform_summary());
+        let unpacked = UnpackedOnNode {
+            bytes: std::collections::HashMap::from([(BURGER_ARM64.to_string(), 3_100_000)]),
+            unknown: std::collections::HashSet::from([images[0].digest.clone()]),
+        };
+        let table = format_images_table(&images, &unpacked);
+        let cells: Vec<&str> = table
+            .lines()
+            .skip(1)
+            .map(|line| line.rsplit("  ").next().unwrap().trim())
+            .collect();
+        assert_eq!(cells, ["unknown", "none", "none", "3.1 MB"], "{table}");
+    }
+
+    /// #2576 review: a digest can have one generation of known size and
+    /// one of unknown size, and `/v1/images` lists it under both. The
+    /// known bytes are then only part of it, and the cell says so: `+`.
+    #[test]
+    fn images_table_marks_a_size_that_leaves_some_copies_out() {
+        let images = vec![multi_platform_summary()];
+        let unpacked = UnpackedOnNode {
+            bytes: std::collections::HashMap::from([(BURGER_ARM64.to_string(), 3_100_000)]),
+            unknown: std::collections::HashSet::from([BURGER_ARM64.to_string()]),
+        };
+        let table = format_images_table(&images, &unpacked);
+        let cell = table.lines().nth(1).unwrap().rsplit("  ").next().unwrap();
+        assert_eq!(cell.trim(), "3.1 MB+", "{table}");
     }
 
     #[test]

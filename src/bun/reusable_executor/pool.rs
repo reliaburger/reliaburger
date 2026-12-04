@@ -530,7 +530,7 @@ impl<G: Grill + Clone + 'static> ReusablePool<G> {
             // a job leaves them behind (#678). A failure only leaves metadata
             // for the startup sweep; it never holds capacity.
             if let Err(error) = self.lifecycle.forget_retired(&context.id).await {
-                eprintln!("executor {}: metadata kept: {error}", context.id.0);
+                crate::diag!("executor {}: metadata kept: {error}", context.id.0);
             }
             true
         })
@@ -586,7 +586,7 @@ impl<G: Grill + Clone + 'static> ReusablePool<G> {
                     Ok(()) => true,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
                     Err(error) => {
-                        eprintln!(
+                        crate::diag!(
                             "executor {}: cannot remove {}: {error}",
                             id.0,
                             path.display()
@@ -755,6 +755,7 @@ impl<G: Grill + Clone + 'static> ReusablePool<G> {
         tokio::fs::remove_file(&socket).await?;
         context.socket_path = None;
         let native = connection.into_std()?;
+        // BLOCKING-OK: a directory's descriptor, made std at once; closing it never frees an inode
         let task = tokio::fs::File::open(context.base.join("task"))
             .await?
             .into_std()
@@ -984,6 +985,7 @@ impl<G: Grill + Clone + 'static> ReusablePool<G> {
         }
         tokio::fs::remove_file(context.directory.join("control")).await?;
         let native = connection.into_std()?;
+        // BLOCKING-OK: a directory's descriptor, made std at once; closing it never frees an inode
         let task = tokio::fs::File::open(context.base.join("task"))
             .await?
             .into_std()
@@ -1218,7 +1220,7 @@ impl<G: Grill + Clone + 'static> ReusablePool<G> {
             // run it without running it twice. Only a positively retired
             // executor frees its slot for that (#759).
             if startup_attempt < STARTUP_ATTEMPTS && error.is_transient() {
-                eprintln!(
+                crate::diag!(
                     "executor {}: start failed, retrying on a fresh executor: {error}",
                     checkout
                         .context
@@ -1490,7 +1492,7 @@ fn vacate(slot: &mut Slot, context: Option<Context>) {
 /// Leave a busy slot's executor for the eviction loop to retire. Its
 /// reservation stays charged until it does.
 fn quarantine(slot: &mut Slot, context: Context, budget: Duration) {
-    eprintln!(
+    crate::diag!(
         "executor {} did not retire within {budget:?}; its slot and reservation stay quarantined until it does",
         context.id.0
     );

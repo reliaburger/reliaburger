@@ -131,10 +131,53 @@ class RegistryEntryJobTests(unittest.TestCase):
         self.assertIn("python3 scripts/release/mcp_registry.py --record published/candidate.json", self.registry)
         self.assertIn('--qualified-digest "$QUALIFIED_DIGEST"', self.registry)
 
-    def test_the_entry_is_kept_for_the_maintainer_and_never_published(self):
-        # Publishing needs a GitHub login to the organisation (#1695).
+    def test_the_entry_job_keeps_the_entry_and_publishes_nothing_itself(self):
+        # It holds no OIDC token; the publish job after it does (#1695).
         self.assertIn("actions/upload-artifact@", self.registry)
-        self.assertNotIn("mcp-publisher publish", self.registry.replace("`mcp-publisher publish`", ""))
+        self.assertNotIn("mcp-publisher", self.registry)
+        self.assertNotIn("id-token", self.registry)
+
+
+class RegistryPublishJobTests(unittest.TestCase):
+    """Promotion publishes the checked entry to the MCP Registry with GitHub OIDC (#1695).
+
+    `mcp-publisher login github` can't prove an organisation role, so the
+    `io.github.reliaburger` namespace is published from Actions, whose OIDC
+    token names the repository's owner.
+    """
+
+    def setUp(self):
+        self.text = WORKFLOW.read_text()
+        self.publish = job(self.text, "mcp-registry-publish")
+
+    def test_it_runs_on_main_after_the_entry_with_only_an_oidc_token(self):
+        self.assertIn("needs: mcp-registry-entry", self.publish)
+        self.assertIn("if: github.ref == 'refs/heads/main'", self.publish)
+        self.assertRegex(self.publish, r"\n    permissions:\n      contents: read\n      id-token: write\n")
+        self.assertNotIn("contents: write", self.publish)
+        self.assertNotIn("secrets.", self.publish)
+        self.assertNotIn("environment:", self.publish)
+        # No other job may mint an OIDC token.
+        self.assertEqual(self.text.count("id-token: write"), 1)
+
+    def test_it_installs_a_pinned_mcp_publisher_and_checks_its_digest(self):
+        version = re.search(r"MCP_PUBLISHER_VERSION: (v\d+\.\d+\.\d+)\n", self.publish)
+        digest = re.search(r"MCP_PUBLISHER_SHA256: ([0-9a-f]{64})\n", self.publish)
+        self.assertIsNotNone(version)
+        self.assertIsNotNone(digest)
+        self.assertIn("releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz", self.publish)
+        self.assertIn("sha256sum --check", self.publish)
+        self.assertNotIn("releases/latest", self.publish)
+        install = self.publish.index("sha256sum --check")
+        self.assertLess(install, self.publish.index("tar "))
+
+    def test_it_publishes_the_promoted_entry_through_the_checks(self):
+        self.assertIn("actions/download-artifact@", self.publish)
+        self.assertIn("name: mcp-registry-server-json", self.publish)
+        self.assertIn("python3 scripts/release/mcp_registry_publish.py", self.publish)
+        for argument in ('--tag "$RELEASE_TAG"', "--entry registry/server.json", "--login github-oidc"):
+            self.assertIn(argument, self.publish)
+        self.assertNotIn("mcp-publisher publish", self.publish)
 
 
 if __name__ == "__main__":

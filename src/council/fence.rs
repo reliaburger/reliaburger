@@ -431,13 +431,16 @@ impl RecoveryFence {
         let bytes = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
         let staging = file.with_extension("json.tmp");
         tokio::fs::write(&staging, bytes).await?;
-        let staged = tokio::fs::File::open(&staging).await?;
+        let staged = crate::off_runtime_drop::open(&staging).await?;
         staged.sync_all().await?;
         tokio::fs::rename(&staging, file).await?;
         // The rename is only durable once the directory entry is: without
         // this a power cut can bring back a node that forgot its fence.
         if let Some(directory) = file.parent() {
-            tokio::fs::File::open(directory).await?.sync_all().await?;
+            crate::off_runtime_drop::open(directory)
+                .await?
+                .sync_all()
+                .await?;
         }
         Ok(())
     }

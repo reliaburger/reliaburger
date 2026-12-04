@@ -57,7 +57,7 @@ fn homepage_commands() -> Vec<String> {
     commands
 }
 
-fn strip_tags(html: &str) -> String {
+pub(crate) fn strip_tags(html: &str) -> String {
     let mut text = String::new();
     let mut in_tag = false;
     for character in html.chars() {
@@ -71,7 +71,7 @@ fn strip_tags(html: &str) -> String {
     text
 }
 
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
@@ -112,7 +112,7 @@ fn relish_lines(commands: &[String]) -> Vec<String> {
 
 /// A command line split into words as a shell would for the commands the
 /// site shows: on whitespace, with a double-quoted string as one word.
-fn shell_words(command: &str) -> Vec<String> {
+pub(crate) fn shell_words(command: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quoted = false;
@@ -133,7 +133,7 @@ fn shell_words(command: &str) -> Vec<String> {
     words
 }
 
-fn parses(command: &str) -> Result<(), String> {
+pub(crate) fn parses(command: &str) -> Result<(), String> {
     let arguments: Vec<String> = shell_words(command).into_iter().skip(1).collect();
     let output = Command::new(env!("CARGO_BIN_EXE_relish"))
         .args(&arguments)
@@ -1178,7 +1178,7 @@ fn installer_default() -> String {
         .to_string()
 }
 
-fn released_cli() -> reliaburger::relish::released_cli::ReleasedCli {
+pub(crate) fn released_cli() -> reliaburger::relish::released_cli::ReleasedCli {
     reliaburger::relish::released_cli::ReleasedCli::parse(&read(RELEASED_CLI)).unwrap()
 }
 

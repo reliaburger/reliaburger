@@ -357,6 +357,30 @@ pub struct WiredNode {
 
 /// Start one fully wired node: the same subsystems `bun --cluster` runs.
 pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
+    let name = options.name.clone();
+    try_start_wired_node(options)
+        .await
+        .unwrap_or_else(|error| panic!("cannot start wired node {name}: {error}"))
+}
+
+/// Whether a node failed to start only because a port in its block was
+/// taken. The node hasn't started, so a fixture whose node no one has been
+/// told about yet may lease a fresh block and try again.
+///
+/// On macOS a port can be taken by our own process's children. There's no
+/// `SOCK_CLOEXEC`, so a socket is inheritable from `socket()` until std
+/// marks it close-on-exec, and a child another thread spawns in that gap
+/// (a node's `buildah --version` probe, say) keeps it for its lifetime. A
+/// lease's free-port check binds and closes every port in its block, so
+/// such a child can hold a just-leased port when the node binds it (#2597).
+pub fn is_port_taken(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AddrInUse
+}
+
+/// [`start_wired_node`], returning the error when the cluster runtime fails
+/// to start. Gossip binds first, so a taken gossip port fails before
+/// anything runs; a later failure cancels what the runtime had started.
+pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<WiredNode> {
     let WiredNodeOptions {
         name,
         gossip_port,
@@ -437,8 +461,7 @@ pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
         },
         shutdown.clone(),
     )
-    .await
-    .unwrap();
+    .await?;
 
     let council = handle.council.clone().expect("cluster mode has a council");
     let membership_rx = handle.membership_rx.clone();
@@ -779,7 +802,7 @@ pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
         }
     }));
 
-    WiredNode {
+    Ok(WiredNode {
         raft_id: raft_id_from_name(&name),
         name,
         api_port,
@@ -800,7 +823,7 @@ pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
         agent_shutdown,
         _runtime: cluster_runtime,
         _tasks: TestTasks::new(shutdown, tasks),
-    }
+    })
 }
 
 /// The chunks of task array `batch_id` whose accepted report came from

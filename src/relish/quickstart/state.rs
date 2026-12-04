@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::node::NodeProfile;
 use crate::file_lock::FileLock;
 use crate::relish::RelishError;
 use crate::upgrade::BinaryVersion;
@@ -32,6 +33,10 @@ pub struct ClusterSpec {
     /// Existing machines to build on over SSH; empty for managed VMs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh: Vec<super::ssh::SshTarget>,
+    /// What every node is sized for (#2561); a state file that names none
+    /// is a standard cluster.
+    #[serde(default, skip_serializing_if = "NodeProfile::is_standard")]
+    pub profile: NodeProfile,
 }
 
 impl ClusterSpec {
@@ -176,6 +181,20 @@ impl Operation {
 
     /// Lock an existing operation for lifecycle commands without changing its version.
     pub fn load(root: &Path, name: &str) -> Result<Self, RelishError> {
+        validate_name(name)?;
+        // A destroyed cluster keeps its directory and lock file, so the
+        // state file is what says the cluster exists (#2577).
+        if !root
+            .join("clusters")
+            .join(name)
+            .join("state.json")
+            .is_file()
+        {
+            return Err(RelishError::LocalClusterNotFound {
+                name: name.to_string(),
+                others: cluster_names(root),
+            });
+        }
         let (directory, lock) = lock_directory(root, name, false)?;
         let state = read_state(&directory.join("state.json"))?;
         if state.spec.name != name {
@@ -285,6 +304,11 @@ fn spec_mismatch(saved: &ClusterSpec, requested: &ClusterSpec) -> String {
         names.join(",")
     };
     compare("machines", machines(saved), machines(requested));
+    compare(
+        "profile",
+        saved.profile.to_string(),
+        requested.profile.to_string(),
+    );
     format!(
         "existing cluster parameters differ ({}); resume with the original parameters",
         changes.join("; ")
@@ -317,6 +341,21 @@ fn validate_name(name: &str) -> Result<(), RelishError> {
     }
     .validate()
     .map_err(|error| failed(&error.to_string()))
+}
+
+/// The local clusters under `root`, by name: the directories that hold a
+/// saved state. Unreadable entries are left out; this only feeds a message.
+fn cluster_names(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root.join("clusters")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().join("state.json").is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
 }
 
 fn lock_directory(
@@ -424,6 +463,66 @@ mod tests {
         );
     }
 
+    /// #2561: the profile is one of the cluster's saved choices. A resume
+    /// with another one is refused, naming it, and a state file that names
+    /// none is a standard cluster.
+    #[test]
+    fn a_resume_must_keep_the_profile() {
+        use crate::config::node::NodeProfile;
+        let root = tempfile::tempdir().unwrap();
+        let lite = ClusterSpec {
+            profile: NodeProfile::Lite,
+            ..spec()
+        };
+        drop(Operation::open(root.path(), &lite).unwrap());
+        let error = Operation::open(root.path(), &spec())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("profile: saved lite, requested standard"),
+            "{error}"
+        );
+        assert!(Operation::open(root.path(), &lite).is_ok());
+        let saved = serde_json::to_string(&lite).unwrap();
+        assert!(saved.contains("\"profile\":\"lite\""), "{saved}");
+        let standard = serde_json::to_string(&spec()).unwrap();
+        assert!(!standard.contains("profile"), "{standard}");
+        let parsed: ClusterSpec = serde_json::from_str(&standard).unwrap();
+        assert_eq!(parsed.profile, NodeProfile::Standard);
+    }
+
+    #[test]
+    fn loading_a_cluster_that_was_never_created_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        let error = Operation::load(root.path(), "laptop").err().unwrap();
+        assert!(
+            matches!(&error, RelishError::LocalClusterNotFound { name, others }
+                if name == "laptop" && others.is_empty()),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "no local cluster named \"laptop\"; create it with `relish setup --quickstart`"
+        );
+    }
+
+    #[test]
+    fn loading_a_destroyed_cluster_says_it_is_gone_and_names_the_others() {
+        let root = tempfile::tempdir().unwrap();
+        drop(Operation::open(root.path(), &spec()).unwrap());
+        let mut other = spec();
+        other.name = "dev".into();
+        drop(Operation::open(root.path(), &other).unwrap());
+        // `relish local destroy` leaves only the lock file behind.
+        std::fs::remove_file(root.path().join("clusters/local/state.json")).unwrap();
+        let error = Operation::load(root.path(), "local").err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "no local cluster named \"local\" (this machine has: dev); create it with `relish setup --quickstart --name local`"
+        );
+    }
+
     #[test]
     fn a_vm_clusters_saved_state_has_no_machines_in_it() {
         let saved = serde_json::to_string(&spec()).unwrap();
@@ -454,6 +553,7 @@ mod tests {
             ingress_port: 18080,
             registry_port: 15050,
             ssh: Vec::new(),
+            profile: crate::config::node::NodeProfile::Standard,
         }
     }
 

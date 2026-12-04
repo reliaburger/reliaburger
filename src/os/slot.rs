@@ -3,7 +3,9 @@
 //!
 //! The node fetches the target release's `SHA256SUMS` and its signature
 //! from the release beside the channel (`…/os-<version>-<arch>/`), checks
-//! the signature against the release keys, downloads the UKI and the two
+//! the signature against the release keys, refuses a release whose bun
+//! speaks other cluster formats than this one's (or doesn't say which, as
+//! the release's `.compatibility.json` would, #2566), downloads the UKI and the two
 //! `/usr` images into a root-only staging directory, checking each against
 //! `SHA256SUMS`, and lets `systemd-sysupdate` copy them into the spare slot
 //! and onto the ESP. Then it reboots. systemd-boot gives the new version
@@ -21,8 +23,10 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use super::rollout::{OsDirective, OsUpdateState};
-use super::{OsError, SumsEntry, check_asset, signed_sums};
-use crate::upgrade::signing::PublicKey;
+use super::{
+    OsError, SumsEntry, check_asset, format_refusal, formats_file, image_formats, signed_sums,
+};
+use crate::upgrade::signing::{PublicKey, sha256_hex};
 
 /// Where the appliance's sysupdate definitions live: only an appliance has
 /// them, so they're also how bun knows it's running on one.
@@ -130,25 +134,204 @@ pub fn pe_architecture(head: &[u8]) -> Result<&'static str, String> {
     }
 }
 
+/// How systemd-boot counted this boot, from its `LoaderBootCountPath` EFI
+/// variable and the entries beside it on the ESP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootCount {
+    /// Not counted: the entry has been blessed, or never had a counter.
+    Uncounted,
+    /// A try of an entry with tries left, or the last try with another
+    /// entry to fall back to: an update on trial.
+    Trial,
+    /// An entry with no tries left, and no other entry systemd-boot could
+    /// have booted instead. It boots one then, and counts it too (#2581).
+    /// The boot check marks such a boot failed and doesn't reboot, since a
+    /// reboot would only boot it again.
+    OutOfTries,
+}
+
+impl BootCount {
+    /// Reads the variable's contents as efivarfs shows them (four bytes of
+    /// attributes, then the renamed entry's path in UTF-16), or `None` when
+    /// it isn't set, with the names in the ESP's `EFI/Linux`, or `None`
+    /// when they can't be listed.
+    ///
+    /// A boot is out of tries when its entry has none left (`+0-N`) and no
+    /// other entry is blessed or has tries left: systemd-boot sorts
+    /// entries with none left last, so it boots this one only then. It
+    /// doesn't depend on how many tries this image gives an update, since
+    /// the version that staged the entry chose them (0.3.0 to 0.3.2 gave
+    /// three, so their third try reads `+0-3`), and the last try reads
+    /// `+0-2` like an entry with none left. A count that can't be read, or
+    /// an ESP that can't be listed, is a [`BootCount::Trial`], as the boot
+    /// check takes it: a failed try then reboots, and systemd-boot falls
+    /// back if it can.
+    pub fn from_variable(contents: Option<&[u8]>, esp_entries: Option<&[String]>) -> Self {
+        let Some(contents) = contents else {
+            return Self::Uncounted;
+        };
+        let units: Vec<u16> = contents
+            .get(4..)
+            .unwrap_or_default()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let path = String::from_utf16_lossy(&units);
+        let path = path.trim_end_matches('\0');
+        let booted = path.rsplit('\\').next().unwrap_or(path);
+        if !has_no_tries_left(booted) {
+            return Self::Trial;
+        }
+        let Some(entries) = esp_entries else {
+            return Self::Trial;
+        };
+        let another = entries
+            .iter()
+            .any(|name| name != booted && name.ends_with(".efi") && !has_no_tries_left(name));
+        if another {
+            Self::Trial
+        } else {
+            Self::OutOfTries
+        }
+    }
+}
+
+/// Whether an entry's file name says it has no tries left: `+0` or
+/// `+0-<done>` before `.efi`, read from the last `+` as systemd-boot reads
+/// its counter.
+fn has_no_tries_left(name: &str) -> bool {
+    let Some((_, counter)) = name
+        .strip_suffix(".efi")
+        .and_then(|stem| stem.rsplit_once('+'))
+    else {
+        return false;
+    };
+    let (left, done) = match counter.split_once('-') {
+        Some((left, done)) => (left, Some(done)),
+        None => (counter, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(left) && done.is_none_or(digits) && left.bytes().all(|b| b == b'0')
+}
+
+/// The tries counter of `version`'s entry `name` (`2-0` in
+/// `reliaburger-os_<version>+2-0.efi`), if `name` is one of its counted
+/// entries.
+fn counter_of<'a>(name: &'a str, version: &str) -> Option<&'a str> {
+    let counter = name
+        .strip_prefix("reliaburger-os_")?
+        .strip_prefix(version)?
+        .strip_prefix('+')?
+        .strip_suffix(".efi")?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let valid = match counter.split_once('-') {
+        Some((left, done)) => digits(left) && digits(done),
+        None => digits(counter),
+    };
+    valid.then_some(counter)
+}
+
+/// `version`'s entries among the ESP's `names` that have no tries left
+/// (`+0-2`). systemd-boot skips them, while systemd-sysupdate counts the
+/// version installed and writes no fresh entry, so the version could never
+/// be staged again (#2602).
+pub fn spent_entries(names: &[String], version: &str) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| counter_of(name, version).is_some() && has_no_tries_left(name))
+        .cloned()
+        .collect()
+}
+
+/// Whether the ESP's `names` hold an entry of `version` systemd-boot
+/// would boot: blessed, or with tries left.
+pub fn has_bootable_entry(names: &[String], version: &str) -> bool {
+    let blessed = format!("reliaburger-os_{version}.efi");
+    names.iter().any(|name| {
+        *name == blessed || (counter_of(name, version).is_some() && !has_no_tries_left(name))
+    })
+}
+
+/// Remove `version`'s spent entries from the ESP's `EFI/Linux`, so
+/// systemd-sysupdate sees the version as incomplete and writes it a fresh
+/// entry, with fresh tries, from the files just checked. Its `/usr`
+/// partitions stay: sysupdate keeps a version it's installing, and its
+/// UKI pins them by their verity hash. Blocking: run it off the runtime.
+fn remove_spent_entries(directory: &Path, version: &str) -> Result<(), String> {
+    let names = esp_entries(directory)
+        .ok_or_else(|| format!("can't list the ESP's {}", directory.display()))?;
+    for name in spent_entries(&names, version) {
+        crate::diag!(
+            "bun: os update: removing {name}: it has no tries left, so systemd-sysupdate \
+             wouldn't write {version} a fresh entry"
+        );
+        std::fs::remove_file(directory.join(&name)).map_err(|e| {
+            format!(
+                "{version}'s entry on the ESP, {name}, has no tries left, \
+                 and removing it failed: {e}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Refuse to reboot unless the ESP has an entry of `version` that
+/// systemd-boot would boot. Otherwise it would boot the running version
+/// again, and the update would look like a fallback from a version that
+/// never booted. Blocking: run it off the runtime.
+fn check_bootable(directory: &Path, version: &str) -> Result<(), String> {
+    let names = esp_entries(directory)
+        .ok_or_else(|| format!("can't list the ESP's {}", directory.display()))?;
+    if has_bootable_entry(&names, version) {
+        return Ok(());
+    }
+    match spent_entries(&names, version).first() {
+        Some(name) => Err(format!(
+            "{version}'s entry on the ESP, {name}, has no tries left, \
+             so systemd-boot wouldn't boot it; not rebooting"
+        )),
+        None => Err(format!(
+            "systemd-sysupdate left no entry for {version} on the ESP; not rebooting"
+        )),
+    }
+}
+
+/// The entries in the ESP's `EFI/Linux` directory, or `None` if it can't
+/// be listed.
+fn esp_entries(directory: &Path) -> Option<Vec<String>> {
+    let names = std::fs::read_dir(directory)
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    Some(names)
+}
+
 /// What the saved state means once the node is up again on `running`: a
 /// reboot into the target that left us on another version was a fallback.
 ///
-/// `counted` says this boot started as a counted one: systemd-boot booted an
-/// entry with tries left. (It sets `LoaderBootCountPath` at boot, and the
-/// variable stays for the whole boot, blessed or not.) bun starts before the
-/// boot check passes, so a counted boot of the target can still fail and
-/// fall back. It keeps `Rebooting`, so that a fallback reads as one on the
-/// next start, until [`OsSlot`] sees this boot blessed or a later boot of
-/// the target isn't counted.
-pub fn after_boot(saved: OsUpdateState, running: Option<&str>, counted: bool) -> OsUpdateState {
+/// `count` says how systemd-boot counted this boot. (It sets
+/// `LoaderBootCountPath` at boot, and the variable stays for the whole
+/// boot, blessed or not.) bun starts before the boot check passes, so a
+/// trial boot of the target can still fail and fall back. It keeps
+/// `Rebooting`, so that a fallback reads as one on the next start, until
+/// [`OsSlot`] sees this boot blessed or a later boot of the target isn't
+/// counted. A boot of the target with no tries left has failed: there was
+/// nothing to fall back to.
+pub fn after_boot(saved: OsUpdateState, running: Option<&str>, count: BootCount) -> OsUpdateState {
     match saved {
-        OsUpdateState::Rebooting { target } if running == Some(target.as_str()) => {
-            if counted {
-                OsUpdateState::Rebooting { target }
-            } else {
-                OsUpdateState::Idle
-            }
-        }
+        OsUpdateState::Rebooting { target } if running == Some(target.as_str()) => match count {
+            BootCount::Trial => OsUpdateState::Rebooting { target },
+            BootCount::Uncounted => OsUpdateState::Idle,
+            BootCount::OutOfTries => OsUpdateState::Failed {
+                reason: format!(
+                    "{target} failed its boot checks and is out of tries, but systemd-boot \
+                     had no other version to boot, so the node runs it on a failed boot"
+                ),
+                target,
+            },
+        },
         OsUpdateState::Rebooting { target } => OsUpdateState::Failed {
             reason: format!(
                 "booted {} instead: {target} failed its boot checks, so systemd-boot fell back",
@@ -160,6 +343,14 @@ pub fn after_boot(saved: OsUpdateState, running: Option<&str>, counted: bool) ->
             target,
             reason: "bun restarted while staging the update".to_string(),
         },
+        // Saved when the reboot command failed or bun restarted, after
+        // sysupdate had put the target on the ESP: a later reboot booted
+        // it after all. That boot is judged as any boot of a staged
+        // target, so a stale failure doesn't outlive a blessed boot and
+        // pause every resumed rollout.
+        OsUpdateState::Failed { target, .. } if running == Some(target.as_str()) => {
+            after_boot(OsUpdateState::Rebooting { target }, running, count)
+        }
         other => other,
     }
 }
@@ -187,9 +378,12 @@ pub struct SlotPaths {
     /// The reboot, as argv.
     pub reboot: Vec<String>,
     /// systemd-boot's `LoaderBootCountPath` EFI variable: present for the
-    /// whole of a boot that started counted (with tries left), even once
-    /// it's blessed.
+    /// whole of a boot that started counted, even once it's blessed, and
+    /// on one with no tries left too ([`BootCount`]).
     pub boot_count: PathBuf,
+    /// The ESP's `EFI/Linux`, where systemd-boot found the entries it
+    /// could boot.
+    pub esp_entries: PathBuf,
     /// Succeeds once this boot is blessed (`boot-complete.target` reached),
     /// as argv.
     pub boot_complete: Vec<String>,
@@ -238,6 +432,8 @@ impl Default for SlotPaths {
             boot_count: PathBuf::from(
                 "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f",
             ),
+            // systemd-gpt-auto-generator mounts the ESP at /boot.
+            esp_entries: PathBuf::from("/boot/EFI/Linux"),
             boot_complete: vec![
                 "systemctl".into(),
                 "is-active".into(),
@@ -279,7 +475,7 @@ impl OsSlot {
         {
             Ok(key) if !keys.contains(&key) => keys.push(key),
             Ok(_) => {}
-            Err(error) => eprintln!("bun: OS updates: {IMAGE_KEY}: {error}"),
+            Err(error) => crate::diag!("bun: OS updates: {IMAGE_KEY}: {error}"),
         }
         let running = image_version(&std::fs::read_to_string("/usr/lib/os-release").ok()?);
         Some(Self::new(
@@ -301,7 +497,11 @@ impl OsSlot {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let saved = after_boot(saved, running.as_deref(), paths.boot_count.exists());
+        let count = BootCount::from_variable(
+            std::fs::read(&paths.boot_count).ok().as_deref(),
+            esp_entries(&paths.esp_entries).as_deref(),
+        );
+        let saved = after_boot(saved, running.as_deref(), count);
         let _ = save(&paths.state_file, &saved);
         // On a trial boot of the target, `Rebooting` stays on disk for the
         // next start to judge, but the reboot is done: nothing is under way.
@@ -342,7 +542,7 @@ impl OsSlot {
         }
         *trial = false;
         if let Err(error) = save_off_runtime(&self.paths.state_file, &OsUpdateState::Idle).await {
-            eprintln!("bun: os update: saving its state: {error}");
+            crate::diag!("bun: os update: saving its state: {error}");
         }
         false
     }
@@ -410,10 +610,10 @@ impl OsSlot {
         let rebooting = matches!(next, OsUpdateState::Rebooting { .. });
         *self.state.lock().await = next.clone();
         if let Err(error) = save_off_runtime(&self.paths.state_file, &next).await {
-            eprintln!("bun: os update: saving its state: {error}");
+            crate::diag!("bun: os update: saving its state: {error}");
         }
         if rebooting {
-            eprintln!("bun: os update: {target} staged; rebooting into it");
+            crate::diag!("bun: os update: {target} staged; rebooting into it");
             if let Err(error) = run(&self.paths.reboot, &[], self.paths.timeouts.reboot).await {
                 let failed = OsUpdateState::Failed {
                     target,
@@ -430,27 +630,28 @@ impl OsSlot {
         let version = &directive.version;
         let url = |file: &str| asset_url(&directive.channel_url, version, &self.arch, file);
         let timeouts = self.paths.timeouts;
-        // No total timeout: a gigabyte over a slow link takes many minutes.
-        // `read_timeout` is reqwest's idle timeout between reads.
-        let client = crate::http_client::builder()
-            .user_agent("bun")
-            .connect_timeout(timeouts.connect)
-            .read_timeout(timeouts.idle)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = staging_client(&timeouts)?;
         let sums_name = format!("reliaburger-os_{version}.SHA256SUMS");
         let sums = fetch(&client, &url(&sums_name)?, timeouts.idle).await?;
         let signature = fetch(&client, &url(&format!("{sums_name}.sig"))?, timeouts.idle).await?;
         let entries = signed_sums(&sums_name, &sums, &signature, &self.keys)
             .map_err(|e: OsError| e.to_string())?;
         let files = wanted(&entries, version)?;
+        self.check_formats(
+            &client,
+            &entries,
+            &sums_name,
+            version,
+            &url(&formats_file(version))?,
+        )
+        .await?;
 
         let staging = self.paths.staging.clone();
         let incoming = tokio::task::spawn_blocking(move || empty_incoming(&staging))
             .await
             .map_err(|e| e.to_string())??;
         for file in &files {
-            eprintln!("bun: os update: fetching {file}");
+            crate::diag!("bun: os update: fetching {file}");
             let digest =
                 download(&client, &url(file)?, &incoming.join(file), timeouts.idle).await?;
             check_asset(&entries, &sums_name, file, &digest).map_err(|e| e.to_string())?;
@@ -466,22 +667,59 @@ impl OsSlot {
         tokio::task::spawn_blocking(move || promote_incoming(&staging, &incoming, &files))
             .await
             .map_err(|e| e.to_string())??;
-        eprintln!("bun: os update: {version} checked; running systemd-sysupdate");
+        let esp = self.paths.esp_entries.clone();
+        let target = version.clone();
+        tokio::task::spawn_blocking(move || remove_spent_entries(&esp, &target))
+            .await
+            .map_err(|e| e.to_string())??;
+        crate::diag!("bun: os update: {version} checked; running systemd-sysupdate");
         run(
             &self.paths.sysupdate,
             &[version.as_str()],
             timeouts.sysupdate,
         )
-        .await
+        .await?;
+        let esp = self.paths.esp_entries.clone();
+        let target = version.clone();
+        tokio::task::spawn_blocking(move || check_bootable(&esp, &target))
+            .await
+            .map_err(|e| e.to_string())?
     }
 }
 
 impl OsSlot {
+    /// Refuse a release whose bun speaks other cluster formats than this
+    /// one, or doesn't say which (#2566), before any image is downloaded.
+    /// `relish os upgrade` checks the same first; this holds when that's
+    /// bypassed, and it's the only check against this node's own bun.
+    async fn check_formats(
+        &self,
+        client: &reqwest::Client,
+        entries: &[SumsEntry],
+        sums_name: &str,
+        version: &str,
+        url: &str,
+    ) -> Result<(), String> {
+        let name = formats_file(version);
+        let image = if entries.iter().any(|entry| entry.name == name) {
+            let bytes = fetch(client, url, self.paths.timeouts.idle).await?;
+            check_asset(entries, sums_name, &name, &sha256_hex(&bytes))
+                .map_err(|e| e.to_string())?;
+            Some(image_formats(&bytes).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        match format_refusal(version, Some(crate::compatibility::CURRENT), image) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
     /// Refuse a UKI built for another architecture than this node's.
     async fn check_architecture(&self, uki: &Path) -> Result<(), String> {
         use tokio::io::AsyncReadExt;
         let mut head = Vec::new();
-        tokio::fs::File::open(uki)
+        crate::off_runtime_drop::open(uki)
             .await
             .map_err(|e| format!("{}: {e}", uki.display()))?
             .take(PE_HEAD_BYTES)
@@ -497,6 +735,18 @@ impl OsSlot {
         }
         Ok(())
     }
+}
+
+/// The HTTP client staging downloads with. No total timeout: a gigabyte
+/// over a slow link takes many minutes. `read_timeout` is reqwest's idle
+/// timeout between reads.
+fn staging_client(timeouts: &StagingTimeouts) -> Result<reqwest::Client, String> {
+    crate::http_client::builder()
+        .user_agent("bun")
+        .connect_timeout(timeouts.connect)
+        .read_timeout(timeouts.idle)
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 /// Make the private staging directory and an empty `.incoming` inside it,
@@ -580,30 +830,54 @@ async fn run(argv: &[String], extra: &[&str], limit: std::time::Duration) -> Res
     }
 }
 
+/// How far a download got: what a stall reports, so its timing can be
+/// checked against the log (#2418).
+struct Progress {
+    started: std::time::Instant,
+    received: u64,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            received: 0,
+        }
+    }
+
+    fn stalled(&self, url: &str, idle: std::time::Duration) -> String {
+        format!(
+            "{url}: download stalled for {} s, after {} bytes in {:.0} s",
+            idle.as_secs_f32(),
+            self.received,
+            self.started.elapsed().as_secs_f32()
+        )
+    }
+}
+
 /// The next chunk of a download, or an error once none has arrived for
-/// `idle`. The client's own read timeout should fire first; this holds the
-/// bound whatever the client does.
+/// `idle`: time without a byte, not since the download began. The
+/// client's own read timeout, reset by every read, should fire first; this
+/// holds the bound whatever the client does.
 async fn next_chunk<S, Chunk>(
     stream: &mut S,
     url: &str,
     idle: std::time::Duration,
+    progress: &mut Progress,
 ) -> Result<Option<Chunk>, String>
 where
     S: futures_util::Stream<Item = reqwest::Result<Chunk>> + Unpin,
+    Chunk: AsRef<[u8]>,
 {
     match tokio::time::timeout(idle, stream.next()).await {
-        Err(_) => Err(format!(
-            "{url}: download stalled for {} s",
-            idle.as_secs_f32()
-        )),
+        Err(_) => Err(progress.stalled(url, idle)),
         Ok(None) => Ok(None),
-        Ok(Some(chunk)) => chunk.map(Some).map_err(|e| {
-            if e.is_timeout() {
-                format!("{url}: download stalled for {} s", idle.as_secs_f32())
-            } else {
-                format!("{url}: {e}")
-            }
-        }),
+        Ok(Some(Ok(chunk))) => {
+            progress.received += chunk.as_ref().len() as u64;
+            Ok(Some(chunk))
+        }
+        Ok(Some(Err(e))) if e.is_timeout() => Err(progress.stalled(url, idle)),
+        Ok(Some(Err(e))) => Err(format!("{url}: {e}")),
     }
 }
 
@@ -613,6 +887,7 @@ async fn fetch(
     url: &str,
     idle: std::time::Duration,
 ) -> Result<Vec<u8>, String> {
+    let mut progress = Progress::new();
     let response = client
         .get(url)
         .send()
@@ -623,7 +898,7 @@ async fn fetch(
     }
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = next_chunk(&mut stream, url, idle).await? {
+    while let Some(chunk) = next_chunk(&mut stream, url, idle, &mut progress).await? {
         if body.len() + chunk.len() > MAX_FETCH_BYTES {
             return Err(format!("{url}: larger than {MAX_FETCH_BYTES} bytes"));
         }
@@ -639,6 +914,7 @@ async fn download(
     path: &Path,
     idle: std::time::Duration,
 ) -> Result<String, String> {
+    let mut progress = Progress::new();
     let response = client
         .get(url)
         .send()
@@ -647,12 +923,12 @@ async fn download(
     if !response.status().is_success() {
         return Err(format!("{url}: {}", response.status()));
     }
-    let mut file = tokio::fs::File::create(path)
+    let mut file = crate::off_runtime_drop::create(path)
         .await
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = next_chunk(&mut stream, url, idle).await? {
+    while let Some(chunk) = next_chunk(&mut stream, url, idle, &mut progress).await? {
         hasher.update(&chunk);
         file.write_all(&chunk)
             .await
@@ -765,23 +1041,23 @@ mod tests {
             target: "2026.42.0".into(),
         };
         assert_eq!(
-            after_boot(rebooting.clone(), Some("2026.42.0"), false),
+            after_boot(rebooting.clone(), Some("2026.42.0"), BootCount::Uncounted),
             OsUpdateState::Idle
         );
         assert!(matches!(
-            after_boot(rebooting, Some("2026.41.0"), false),
+            after_boot(rebooting, Some("2026.41.0"), BootCount::Uncounted),
             OsUpdateState::Failed { reason, .. } if reason.starts_with("booted 2026.41.0 instead")
         ));
         assert!(matches!(
             after_boot(
                 OsUpdateState::Staging { target: "x".into() },
                 Some("y"),
-                false
+                BootCount::Uncounted
             ),
             OsUpdateState::Failed { .. }
         ));
         assert_eq!(
-            after_boot(OsUpdateState::Idle, Some("y"), false),
+            after_boot(OsUpdateState::Idle, Some("y"), BootCount::Uncounted),
             OsUpdateState::Idle
         );
     }
@@ -794,19 +1070,287 @@ mod tests {
         let rebooting = OsUpdateState::Rebooting {
             target: "2026.42.0".into(),
         };
-        let on_trial = after_boot(rebooting.clone(), Some("2026.42.0"), true);
+        let on_trial = after_boot(rebooting.clone(), Some("2026.42.0"), BootCount::Trial);
         assert_eq!(on_trial, rebooting, "a counted boot isn't blessed yet");
         // bun restarts within the trial: still on trial.
-        let on_trial = after_boot(on_trial, Some("2026.42.0"), true);
+        let on_trial = after_boot(on_trial, Some("2026.42.0"), BootCount::Trial);
         assert!(matches!(
-            after_boot(on_trial.clone(), Some("2026.41.0"), false),
+            after_boot(on_trial.clone(), Some("2026.41.0"), BootCount::Uncounted),
             OsUpdateState::Failed { target, .. } if target == "2026.42.0"
         ));
         // Blessed: the next boot of the target isn't counted.
         assert_eq!(
-            after_boot(on_trial, Some("2026.42.0"), false),
+            after_boot(on_trial, Some("2026.42.0"), BootCount::Uncounted),
             OsUpdateState::Idle
         );
+    }
+
+    /// `LoaderBootCountPath` as efivarfs shows it: four bytes of
+    /// attributes, then the entry's path in UTF-16, NUL-terminated.
+    fn boot_count_variable(entry: &str) -> Vec<u8> {
+        let mut bytes = vec![6, 0, 0, 0];
+        for unit in format!("\\EFI\\Linux\\{entry}\0").encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// What systemd-boot found on the ESP's `EFI/Linux` at this boot.
+    fn entries(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// A boot is out of tries when its entry has none left and the ESP
+    /// has no other entry systemd-boot could have booted instead: a
+    /// blessed one, or one with tries left. The last try reads `+0-2`, and
+    /// with the previous version still there it's a real try (#2581).
+    #[test]
+    fn a_boot_is_out_of_tries_only_when_systemd_boot_had_nothing_else() {
+        let previous = "reliaburger-os_2026.48.0.efi";
+        for (entry, others, expected) in [
+            ("reliaburger-os_2026.49.0+1-1.efi", vec![], BootCount::Trial),
+            (
+                "reliaburger-os_2026.49.0+0-2.efi",
+                vec![previous],
+                BootCount::Trial,
+            ),
+            (
+                "reliaburger-os_2026.49.0+0-2.efi",
+                vec![],
+                BootCount::OutOfTries,
+            ),
+            (
+                "reliaburger-os_2026.49.0+0-3.efi",
+                vec![],
+                BootCount::OutOfTries,
+            ),
+            (
+                "reliaburger-os_2026.49.0+0-11.efi",
+                vec![],
+                BootCount::OutOfTries,
+            ),
+            ("rb+0-3.efi", vec![], BootCount::OutOfTries),
+            // The other entry has used up its tries too: both versions bad.
+            (
+                "reliaburger-os_2026.49.0+0-3.efi",
+                vec!["reliaburger-os_2026.48.0+0-2.efi"],
+                BootCount::OutOfTries,
+            ),
+            (
+                "reliaburger-os_2026.49.0+0-3.efi",
+                vec!["reliaburger-os_2026.48.0+0.efi"],
+                BootCount::OutOfTries,
+            ),
+            // Another with tries left, or blessed, is what systemd-boot
+            // picks next.
+            (
+                "reliaburger-os_2026.49.0+0-3.efi",
+                vec!["reliaburger-os_2026.50.0+1-1.efi"],
+                BootCount::Trial,
+            ),
+            (
+                "reliaburger-os_2026.49.0+0-3.efi",
+                vec![previous],
+                BootCount::Trial,
+            ),
+        ] {
+            let mut on_esp = entries(&others);
+            on_esp.push(entry.to_string());
+            assert_eq!(
+                BootCount::from_variable(Some(&boot_count_variable(entry)), Some(&on_esp)),
+                expected,
+                "{entry} beside {others:?}"
+            );
+        }
+        assert_eq!(
+            BootCount::from_variable(None, Some(&[])),
+            BootCount::Uncounted
+        );
+    }
+
+    /// A node that updates from 0.3.0–0.3.2 gets the tries that version's
+    /// `10-uki.transfer` gave (`TriesLeft=3`), not this image's: its third
+    /// try reads `+0-3`. With the old version still on the ESP that's a
+    /// real try, which falls back if it fails. And an entry staged with
+    /// more tries than this image gives, with nothing beside it, is out of
+    /// tries once it has none left, however many it had.
+    #[test]
+    fn the_count_doesnt_depend_on_the_tries_this_image_gives() {
+        let old = "reliaburger-os_2026.47.0.efi";
+        let third_try = "reliaburger-os_2026.50.0+0-3.efi";
+        assert_eq!(
+            BootCount::from_variable(
+                Some(&boot_count_variable(third_try)),
+                Some(&entries(&[old, third_try]))
+            ),
+            BootCount::Trial
+        );
+        for entry in [
+            "reliaburger-os_2026.50.0+0-5.efi",
+            "reliaburger-os_2026.50.0+0-6.efi",
+        ] {
+            assert_eq!(
+                BootCount::from_variable(
+                    Some(&boot_count_variable(entry)),
+                    Some(&entries(&[entry]))
+                ),
+                BootCount::OutOfTries,
+                "{entry}"
+            );
+        }
+    }
+
+    /// Falling back is the safe side: a count bun can't read is a trial,
+    /// as the boot check takes it, and so is a boot with no tries left
+    /// when bun can't list the ESP to see what else systemd-boot had.
+    #[test]
+    fn a_count_that_can_t_be_read_is_a_trial() {
+        let lone = entries(&["rb+0-3.efi"]);
+        for bytes in [
+            Vec::new(),
+            vec![6, 0, 0, 0],
+            vec![6, 0, 0, 0, 0xd8],
+            boot_count_variable("rb.efi"),
+            boot_count_variable("rb+0-x.efi"),
+        ] {
+            assert_eq!(
+                BootCount::from_variable(Some(&bytes), Some(&lone)),
+                BootCount::Trial,
+                "{bytes:?}"
+            );
+        }
+        assert_eq!(
+            BootCount::from_variable(Some(&boot_count_variable("rb+0-3.efi")), None),
+            BootCount::Trial
+        );
+    }
+
+    /// Both versions bad, or the target the only one on the ESP:
+    /// systemd-boot boots it with no tries left, and the boot check marks
+    /// the boot failed instead of rebooting. bun says the update failed,
+    /// rather than holding it on trial for a blessing that never comes.
+    #[test]
+    fn a_target_booted_with_no_tries_left_failed() {
+        let rebooting = OsUpdateState::Rebooting {
+            target: "2026.42.0".into(),
+        };
+        let state = after_boot(rebooting, Some("2026.42.0"), BootCount::OutOfTries);
+        assert!(
+            matches!(
+                &state,
+                OsUpdateState::Failed { target, reason }
+                    if target == "2026.42.0" && reason.contains("out of tries")
+            ),
+            "{state:?}"
+        );
+        // Every boot after that is out of tries too, and stays failed.
+        assert_eq!(
+            after_boot(state.clone(), Some("2026.42.0"), BootCount::OutOfTries),
+            state
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slot_booted_with_no_tries_left_is_not_on_trial() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("os-update.json");
+        let boot_count = dir.path().join("LoaderBootCountPath");
+        let rebooting = OsUpdateState::Rebooting {
+            target: "2026.42.0".into(),
+        };
+        std::fs::write(&state_file, serde_json::to_vec(&rebooting).unwrap()).unwrap();
+        std::fs::write(
+            &boot_count,
+            boot_count_variable("reliaburger-os_2026.42.0+0-3.efi"),
+        )
+        .unwrap();
+        // The ESP has nothing else for systemd-boot to boot.
+        let esp_entries = dir.path().join("EFI-Linux");
+        std::fs::create_dir(&esp_entries).unwrap();
+        std::fs::write(esp_entries.join("reliaburger-os_2026.42.0+0-3.efi"), b"").unwrap();
+        let paths = SlotPaths {
+            state_file: state_file.clone(),
+            boot_count,
+            esp_entries,
+            boot_complete: vec!["false".into()],
+            ..SlotPaths::default()
+        };
+        let slot = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.42.0".into()));
+        assert!(!slot.on_trial().await);
+        assert!(matches!(
+            slot.state().await,
+            OsUpdateState::Failed { target, .. } if target == "2026.42.0"
+        ));
+        let saved: OsUpdateState =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert!(matches!(saved, OsUpdateState::Failed { .. }), "{saved:?}");
+    }
+
+    /// A node can save `Failed` for a target it then runs: the reboot
+    /// command errored or ran past its timeout after sysupdate had put the
+    /// target on the ESP, or bun restarted once sysupdate had installed it.
+    /// The next boot of the target is a trial like any other. Once a boot
+    /// of it is blessed (the next one isn't counted), the stale failure
+    /// goes, or every `relish os resume` would pause on it again.
+    #[test]
+    fn a_target_running_blessed_clears_a_stale_failure() {
+        let failed = OsUpdateState::Failed {
+            target: "2026.42.0".into(),
+            reason: "rebooting: timed out".into(),
+        };
+        assert_eq!(
+            after_boot(failed.clone(), Some("2026.42.0"), BootCount::Uncounted),
+            OsUpdateState::Idle
+        );
+        // On its trial boot it's on trial, as after any staged reboot.
+        assert_eq!(
+            after_boot(failed.clone(), Some("2026.42.0"), BootCount::Trial),
+            OsUpdateState::Rebooting {
+                target: "2026.42.0".into()
+            }
+        );
+        // With no tries left it has failed, for its own reason.
+        assert!(matches!(
+            after_boot(failed.clone(), Some("2026.42.0"), BootCount::OutOfTries),
+            OsUpdateState::Failed { reason, .. } if reason.contains("out of tries")
+        ));
+        // On another version, the failure stands.
+        assert_eq!(
+            after_boot(failed.clone(), Some("2026.41.0"), BootCount::Uncounted),
+            failed
+        );
+    }
+
+    /// The same through [`OsSlot::new`] and [`OsSlot::begin`]: a resumed
+    /// rollout directs the node to the version it runs, and the node
+    /// reports nothing failed.
+    #[tokio::test]
+    async fn a_slot_running_its_failed_target_blessed_reports_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("os-update.json");
+        let failed = OsUpdateState::Failed {
+            target: "2026.42.0".into(),
+            reason: "bun restarted while staging the update".into(),
+        };
+        std::fs::write(&state_file, serde_json::to_vec(&failed).unwrap()).unwrap();
+        let paths = SlotPaths {
+            state_file: state_file.clone(),
+            boot_count: dir.path().join("LoaderBootCountPath"),
+            boot_complete: vec!["true".into()],
+            ..SlotPaths::default()
+        };
+        let slot = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.42.0".into()));
+        let directive = OsDirective {
+            rollout_id: "r1-retry".into(),
+            version: "2026.42.0".into(),
+            channel_url: "https://example/os-channel/os-channel.json".into(),
+        };
+        assert_eq!(slot.begin(&directive).await.unwrap(), Begun::Running);
+        assert_eq!(slot.state().await, OsUpdateState::Idle);
+        assert!(!slot.on_trial().await);
+        let saved: OsUpdateState =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(saved, OsUpdateState::Idle);
     }
 
     /// The same through [`OsSlot::new`]: on the trial boot the node reports
@@ -925,7 +1469,9 @@ mod tests {
         bytes
     }
 
-    /// The three files of release `version`, with `uki` as its UKI.
+    /// The files of release `version`, with `uki` as its UKI: the three
+    /// sysupdate takes, then the formats file saying its bun speaks this
+    /// build's formats.
     fn release_files(version: &str, uki: Vec<u8>) -> Vec<(String, Vec<u8>)> {
         vec![
             (format!("reliaburger-os_{version}.efi"), uki),
@@ -936,6 +1482,10 @@ mod tests {
             (
                 format!("reliaburger-os_{version}.usr-verity.2c3d.raw.zst"),
                 b"verity".to_vec(),
+            ),
+            (
+                crate::os::formats_file(version),
+                serde_json::to_vec(&crate::compatibility::CURRENT).unwrap(),
             ),
         ]
     }
@@ -1003,12 +1553,24 @@ mod tests {
                 "sh".to_string(),
             ]
         };
+        // Like systemd-sysupdate: a version with any entry on the ESP is
+        // installed already, and gets no fresh one.
+        let esp = dir.join("EFI-Linux");
+        std::fs::create_dir_all(&esp).unwrap();
+        let mut sysupdate = record("sysupdate");
+        sysupdate[2] = format!(
+            "{}; ls {esp} | grep -qF \"reliaburger-os_$1+\" || ls {esp} | grep -qxF \"reliaburger-os_$1.efi\" \
+             || touch \"{esp}/reliaburger-os_$1+2-0.efi\"",
+            sysupdate[2],
+            esp = esp.display()
+        );
         SlotPaths {
             state_file: dir.join("os-update.json"),
             staging: dir.join("staging"),
-            sysupdate: record("sysupdate"),
+            sysupdate,
             reboot: record("reboot"),
             boot_count: dir.join("LoaderBootCountPath"),
+            esp_entries: esp,
             boot_complete: vec!["true".into()],
             ..SlotPaths::default()
         }
@@ -1070,7 +1632,7 @@ mod tests {
             std::fs::read_to_string(&log).unwrap(),
             format!("sysupdate {version}\nreboot\n")
         );
-        for (name, bytes) in &files {
+        for (name, bytes) in &files[..3] {
             assert_eq!(
                 &std::fs::read(dir.path().join("staging").join(name)).unwrap(),
                 bytes
@@ -1084,6 +1646,139 @@ mod tests {
         };
         let again = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.41.0".into()));
         assert!(matches!(again.state().await, OsUpdateState::Failed { .. }));
+    }
+
+    /// A version whose tries ran out (`+0-2`) is installed as far as
+    /// systemd-sysupdate is concerned, so it writes no fresh entry, and
+    /// systemd-boot skips the spent one. Staging removes it first, and
+    /// sysupdate repairs the version with a fresh entry and two tries
+    /// (#2602). Spent entries of other versions, and entries with tries
+    /// left, stay.
+    #[tokio::test]
+    async fn staging_a_version_whose_tries_ran_out_gives_it_fresh_tries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let files = release_files(version, pe_header(0x8664));
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let log = dir.path().join("commands.log");
+        let paths = recording_paths(dir.path());
+        let esp = paths.esp_entries.clone();
+        for name in [
+            "reliaburger-os_2026.41.0.efi",
+            "reliaburger-os_2026.42.0+0-2.efi",
+            "reliaburger-os_2026.42.0.1+0-2.efi",
+            "reliaburger-os_2026.40.0+0-2.efi",
+        ] {
+            std::fs::write(esp.join(name), b"").unwrap();
+        }
+        let slot = OsSlot::new(paths, "x86_64", vec![public], Some("2026.41.0".into()));
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        assert_eq!(
+            settled(&slot, &log).await,
+            OsUpdateState::Rebooting {
+                target: version.into()
+            }
+        );
+        let mut left = esp_entries(&esp).unwrap();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "reliaburger-os_2026.40.0+0-2.efi",
+                "reliaburger-os_2026.41.0.efi",
+                "reliaburger-os_2026.42.0+2-0.efi",
+                "reliaburger-os_2026.42.0.1+0-2.efi",
+            ]
+        );
+    }
+
+    /// If the target still has no entry with tries left once sysupdate is
+    /// done, systemd-boot would boot the old version again. The node
+    /// doesn't reboot, and says why, rather than reporting a fallback from
+    /// a version that never booted.
+    #[tokio::test]
+    async fn a_target_left_with_no_tries_is_not_rebooted_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let files = release_files(version, pe_header(0x8664));
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let log = dir.path().join("commands.log");
+        let mut paths = recording_paths(dir.path());
+        paths.sysupdate = vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "touch \"{}/reliaburger-os_$1+0-2.efi\"",
+                paths.esp_entries.display()
+            ),
+            "sh".into(),
+        ];
+        let slot = OsSlot::new(paths, "x86_64", vec![public], Some("2026.41.0".into()));
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        let state = settled(&slot, &log).await;
+        assert!(
+            matches!(&state, OsUpdateState::Failed { reason, .. }
+                if reason.contains("no tries left") && !reason.contains("boot checks")),
+            "{state:?}"
+        );
+        assert!(!log.exists(), "the node didn't reboot");
+
+        // And with no entry of the target at all.
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let mut paths = recording_paths(dir.path());
+        paths.sysupdate = vec!["true".into()];
+        let slot = OsSlot::new(paths, "x86_64", vec![public], Some("2026.41.0".into()));
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+        let state = settled(&slot, &dir.path().join("commands.log")).await;
+        assert!(
+            matches!(&state, OsUpdateState::Failed { reason, .. }
+                if reason.contains("no entry for 2026.42.0")),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn the_target_s_spent_entries_are_the_ones_with_no_tries_left() {
+        let on_esp = entries(&[
+            "reliaburger-os_2026.42.0+0-2.efi",
+            "reliaburger-os_2026.42.0+0.efi",
+            "reliaburger-os_2026.42.0+0-11.efi",
+            "reliaburger-os_2026.42.0+1-1.efi",
+            "reliaburger-os_2026.42.0.efi",
+            "reliaburger-os_2026.42.0.1+0-2.efi",
+            "reliaburger-os_2026.42.01+0-2.efi",
+            "reliaburger-os_2026.41.0+0-2.efi",
+            "reliaburger-os_2026.42.0+0-2.efi.tmp",
+        ]);
+        assert_eq!(
+            spent_entries(&on_esp, "2026.42.0"),
+            [
+                "reliaburger-os_2026.42.0+0-2.efi",
+                "reliaburger-os_2026.42.0+0.efi",
+                "reliaburger-os_2026.42.0+0-11.efi",
+            ]
+        );
+        for (names, bootable) in [
+            (vec!["reliaburger-os_2026.42.0+2-0.efi"], true),
+            (vec!["reliaburger-os_2026.42.0+1-1.efi"], true),
+            (vec!["reliaburger-os_2026.42.0.efi"], true),
+            (vec!["reliaburger-os_2026.42.0+0-2.efi"], false),
+            (vec!["reliaburger-os_2026.42.0.1+2-0.efi"], false),
+            (vec!["reliaburger-os_2026.41.0.efi"], false),
+            (vec![], false),
+        ] {
+            assert_eq!(
+                has_bootable_entry(&entries(&names), "2026.42.0"),
+                bootable,
+                "{names:?}"
+            );
+        }
     }
 
     /// The signed sums name no architecture, and both builds name their
@@ -1114,6 +1809,77 @@ mod tests {
         assert!(!log.exists(), "neither sysupdate nor the reboot ran");
     }
 
+    /// An OS image whose bun speaks other cluster formats would come back
+    /// refusing its own state and its peers (#2566). The node checks before
+    /// it downloads an image, so nothing is half-applied, and the rollout
+    /// sees the update fail with both pairs named.
+    #[tokio::test]
+    async fn a_release_whose_bun_changes_the_cluster_formats_is_never_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let mut files = release_files(version, pe_header(0x8664));
+        let current = crate::compatibility::CURRENT;
+        files[3].1 = format!(
+            "{{\"protocol\":{},\"state\":{},\"version\":\"9.9.9\"}}",
+            current.protocol + 1,
+            current.state + 1
+        )
+        .into_bytes();
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let log = dir.path().join("commands.log");
+        let slot = OsSlot::new(
+            recording_paths(dir.path()),
+            "x86_64",
+            vec![public],
+            Some("2026.41.0".into()),
+        );
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        let state = settled(&slot, &log).await;
+        let protocol = format!("protocol {} -> {}", current.protocol, current.protocol + 1);
+        let state_jump = format!("state {} -> {}", current.state, current.state + 1);
+        assert!(
+            matches!(&state, OsUpdateState::Failed { reason, .. }
+                if reason.contains(&protocol) && reason.contains(&state_jump)
+                    && reason.contains("relish netboot")),
+            "{state:?}"
+        );
+        assert!(!log.exists(), "neither sysupdate nor the reboot ran");
+        assert!(
+            !dir.path().join("staging").join(&files[0].0).exists(),
+            "no image was staged"
+        );
+    }
+
+    /// Every release built before 0.3.5 lists no formats file. Unknown
+    /// isn't "the same" before 1.0, so the node refuses it.
+    #[tokio::test]
+    async fn a_release_that_doesnt_say_its_cluster_formats_is_never_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let mut files = release_files(version, pe_header(0x8664));
+        files.truncate(3);
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let log = dir.path().join("commands.log");
+        let slot = OsSlot::new(
+            recording_paths(dir.path()),
+            "x86_64",
+            vec![public],
+            Some("2026.41.0".into()),
+        );
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        let state = settled(&slot, &log).await;
+        assert!(
+            matches!(&state, OsUpdateState::Failed { reason, .. }
+                if reason.contains("compatibility.json")),
+            "{state:?}"
+        );
+        assert!(!log.exists(), "neither sysupdate nor the reboot ran");
+    }
+
     /// A connection that stops delivering bytes without closing (a
     /// middlebox dropped the flow) used to leave the node in `Staging` for
     /// good, answering every retry with "in progress".
@@ -1137,6 +1903,68 @@ mod tests {
             "{state:?}"
         );
         assert!(!log.exists(), "neither sysupdate nor the reboot ran");
+    }
+
+    /// The idle timeout is time without a byte, not time since the
+    /// download began. In the 0.3.5 lab, "download stalled for 60 s"
+    /// showed about 10 s after the server froze, 16 s after the fetch
+    /// began, which looked like neither (#2418). A server that sends a
+    /// chunk every 300 ms for longer than the idle timeout, then stops,
+    /// must be read to its last chunk, and called stalled only an idle
+    /// timeout after it.
+    #[tokio::test]
+    async fn the_stall_timer_counts_from_the_last_byte_not_the_start() {
+        const CHUNKS: u64 = 8;
+        const GAP: std::time::Duration = std::time::Duration::from_millis(300);
+        let idle = std::time::Duration::from_secs(1);
+        let app = axum::Router::new().route(
+            "/trickle",
+            axum::routing::get(|| async {
+                let trickle = futures_util::stream::unfold(0u64, |sent| async move {
+                    if sent == CHUNKS {
+                        return None;
+                    }
+                    if sent > 0 {
+                        tokio::time::sleep(GAP).await;
+                    }
+                    Some((
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'x'; 1000])),
+                        sent + 1,
+                    ))
+                });
+                axum::body::Body::from_stream(trickle.chain(futures_util::stream::pending()))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let timeouts = StagingTimeouts {
+            idle,
+            ..StagingTimeouts::default()
+        };
+        let client = staging_client(&timeouts).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let error = download(
+            &client,
+            &format!("http://{address}/trickle"),
+            &dir.path().join("image"),
+            idle,
+        )
+        .await
+        .unwrap_err();
+        let took = started.elapsed();
+        let trickled = GAP * (CHUNKS as u32 - 1);
+        assert!(
+            took >= trickled + idle - std::time::Duration::from_millis(100),
+            "called stalled {took:?} in, while bytes still came for {trickled:?}: {error}"
+        );
+        assert!(took < trickled + idle * 3, "{took:?}");
+        assert!(error.contains("stalled for 1 s"), "{error}");
+        assert!(
+            error.contains(&format!("after {} bytes", CHUNKS * 1000)),
+            "every chunk sent before the stall was read: {error}"
+        );
     }
 
     #[tokio::test]
@@ -1208,6 +2036,7 @@ mod tests {
             sysupdate: vec!["false".into()],
             reboot: vec!["false".into()],
             boot_count: dir.path().join("LoaderBootCountPath"),
+            esp_entries: dir.path().join("EFI-Linux"),
             boot_complete: vec!["true".into()],
             timeouts: StagingTimeouts::default(),
         };

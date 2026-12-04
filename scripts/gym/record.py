@@ -28,7 +28,9 @@ def _tokens(runs, summary, titles):
     metas = {}
     for run in runs:
         meta = run.get("solver_meta") or {}
-        if "score" in run and isinstance(meta.get("prompt_tokens"), int):
+        # The table is about the context window, which only local_model.py
+        # reports; Claude Code's tokens are in benchmark.json.
+        if "score" in run and isinstance(meta.get("peak_prompt_tokens"), int):
             metas.setdefault(run["scenario"], []).append(meta)
     if not metas:
         return []

@@ -21,7 +21,9 @@ pub mod cluster;
 pub mod compatibility;
 pub mod config;
 pub mod council;
+pub mod diag;
 pub(crate) mod durable;
+pub mod error_chain;
 pub mod file_lock;
 pub mod firewall;
 // Fuzz target bodies (#1398): the crate's own tests and the `fuzz/` crate only.
@@ -42,6 +44,7 @@ pub mod mustard;
 pub(crate) mod object_storage;
 #[cfg(test)]
 pub(crate) mod off_runtime;
+pub mod off_runtime_drop;
 pub mod onion;
 pub mod os;
 pub mod pickle;

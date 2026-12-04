@@ -116,7 +116,7 @@ async fn probe_buildah(program: &Path, deadline: Duration) -> bool {
         Ok(Ok(out)) => out.status.success(),
         Ok(Err(_)) => false,
         Err(_) => {
-            eprintln!(
+            crate::diag!(
                 "report worker: {} --version timed out after {}s; reporting has_buildah = false",
                 program.display(),
                 deadline.as_secs_f32()
@@ -238,7 +238,7 @@ impl<T: ReportingTransport> ReportWorker<T> {
                         Err(_) => {
                             watch_open = false;
                             if !self.shutdown.is_cancelled() {
-                                eprintln!(
+                                crate::diag!(
                                     "report worker: leader-target channel closed; \
                                      reporting to the last known target"
                                 );
@@ -305,7 +305,7 @@ impl<T: ReportingTransport> ReportWorker<T> {
             }
             None => match self.recent_observation() {
                 Some(observed) => {
-                    eprintln!(
+                    crate::diag!(
                         "report worker: agent loop did not answer within {}s; \
                          re-sending the state it observed {}s ago",
                         SNAPSHOT_DEADLINE.as_secs(),
@@ -314,7 +314,7 @@ impl<T: ReportingTransport> ReportWorker<T> {
                     (observed.snapshot.clone(), observed.observed_wall)
                 }
                 None => {
-                    eprintln!(
+                    crate::diag!(
                         "report worker: snapshot collection failed or timed out, \
                          and no recent observation to re-send"
                     );
@@ -343,7 +343,7 @@ impl<T: ReportingTransport> ReportWorker<T> {
         }
         for message in messages {
             if let Err(error) = self.transport.send(parent, &message).await {
-                eprintln!(
+                crate::diag!(
                     "report worker: admission at {parent} failed; next tick collects fresh state: {error}"
                 );
             }

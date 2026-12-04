@@ -80,7 +80,9 @@ pub const APP_QUERY_ROW_LIMIT: usize = 10_000;
 /// Most rows one unfiltered `/v1/metrics?name=*` query returns from one node.
 pub const ALL_QUERY_ROW_LIMIT: usize = 10_000;
 
-const MAX_PENDING_METRIC_ROWS: usize = 1_000_000;
+/// The most unflushed metric rows a standard node keeps before shedding the
+/// oldest.
+pub const MAX_PENDING_METRIC_ROWS: usize = 1_000_000;
 
 /// How long one metrics or rollup query may run before it is refused
 /// (#2382). Under the cross-node fan-out's ten-second wait, so a node
@@ -198,7 +200,7 @@ pub(crate) fn write_batch_parquet(
             Err(error) if directory_sync_unsupported(&error) => {}
             Err(error) => {
                 if let Err(removal) = std::fs::remove_file(path) {
-                    eprintln!(
+                    crate::diag!(
                         "mayo: cannot remove unconfirmed {}: {removal}",
                         path.display()
                     );
@@ -248,7 +250,7 @@ fn remove_interrupted_flushes(data_dir: &Path) {
             continue;
         }
         if let Err(error) = std::fs::remove_file(entry.path()) {
-            eprintln!(
+            crate::diag!(
                 "mayo: cannot remove interrupted flush {}: {error}",
                 entry.path().display()
             );
@@ -380,6 +382,9 @@ pub struct PendingFlush {
     writing: Arc<tokio::sync::Mutex<()>>,
     completed: Arc<std::sync::atomic::AtomicBool>,
     foreign_collision: Arc<std::sync::atomic::AtomicBool>,
+    /// The store's flag: a flush has synced its directory's entry in the
+    /// parent, so later flushes needn't, unless they create the directory.
+    directory_confirmed: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     test_gate: Option<Arc<MayoWriteGate>>,
     #[cfg(test)]
@@ -601,12 +606,16 @@ fn local_mayo_parent_entries(
 
 // Confirm each new ancestor before descent. An existing directory reconfirms
 // its immediate parent entry because an earlier failed mkdir may have left it
-// visible. Recursion stops at the first existing directory; unrelated existing
-// filesystem ancestry is not scanned or synchronized.
+// visible, unless this store has already `confirmed` its directory chain.
+// Recursion stops at the first existing directory; unrelated existing
+// filesystem ancestry is not scanned or synchronized. Returns whether any
+// directory was created.
 fn prepare_local_mayo_directory(
     directory: &Path,
+    confirmed: bool,
     #[cfg(test)] fault: Option<&MayoCreationConfirmationFault>,
-) -> Result<(), MayoError> {
+) -> Result<bool, MayoError> {
+    let mut created = false;
     match std::fs::metadata(directory) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
@@ -622,6 +631,7 @@ fn prepare_local_mayo_directory(
             {
                 prepare_local_mayo_directory(
                     parent,
+                    confirmed,
                     #[cfg(test)]
                     fault,
                 )?;
@@ -634,8 +644,12 @@ fn prepare_local_mayo_directory(
             {
                 return Err(MayoError::Io(error));
             }
+            created = true;
         }
         Err(error) => return Err(MayoError::Io(error)),
+    }
+    if confirmed && !created {
+        return Ok(false);
     }
     if let Some(parent) = directory.parent() {
         let parent = if parent.as_os_str().is_empty() {
@@ -651,7 +665,7 @@ fn prepare_local_mayo_directory(
             .and_then(|file| file.sync_all())
             .map_err(MayoError::Io)?;
     }
-    Ok(())
+    Ok(created)
 }
 
 fn write_owned_local_mayo(
@@ -668,11 +682,23 @@ fn write_owned_local_mayo(
     // Freeze the owned creation chain BEFORE preparing directories. A failed parent
     // sync must retain this inventory even though those directories now exist.
     let parent_entries = local_mayo_parent_entries(pending, data_dir)?;
-    prepare_local_mayo_directory(
+    // Once a flush has confirmed the directory chain, later ones sync only
+    // the file and the directory, unless the directory had to be created
+    // again: the parent syncs were half of every flush's fsyncs (#2587).
+    let confirmed = pending
+        .directory_confirmed
+        .load(std::sync::atomic::Ordering::Acquire);
+    let created = prepare_local_mayo_directory(
         data_dir,
+        confirmed,
         #[cfg(test)]
         pending.creation_confirmation_fault.as_deref(),
     )?;
+    let parent_entries = if !confirmed || created {
+        parent_entries
+    } else {
+        Vec::new()
+    };
     let mut temporary = tempfile::Builder::new()
         .prefix(PENDING_PREFIX)
         .tempfile_in(data_dir)
@@ -738,6 +764,9 @@ fn write_owned_local_mayo(
             .and_then(|directory| directory.sync_all())
             .map_err(MayoError::Io)?;
     }
+    pending
+        .directory_confirmed
+        .store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
@@ -922,6 +951,10 @@ pub struct MayoStore {
     /// Each Parquet file's time range, so a query skips the files outside
     /// its window without reading their footers (#2425).
     index: SourceIndex,
+    /// Whether a flush of this store has synced the local directory's entry
+    /// in its parent (#2587). Starts false, so a new Bun confirms a
+    /// directory an earlier one may have created and crashed before syncing.
+    directory_confirmed: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     test_gate: Option<Arc<MayoWriteGate>>,
     /// The most unflushed rows (buffer plus a pending flush) kept before
@@ -949,6 +982,7 @@ impl MayoStore {
             flush_counter,
             latest_node: std::collections::BTreeMap::new(),
             index: SourceIndex::default(),
+            directory_confirmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             test_gate: None,
             max_pending_rows: MAX_PENDING_METRIC_ROWS,
@@ -979,6 +1013,7 @@ impl MayoStore {
             flush_counter,
             latest_node: std::collections::BTreeMap::new(),
             index: SourceIndex::default(),
+            directory_confirmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             test_gate: None,
             max_pending_rows: MAX_PENDING_METRIC_ROWS,
@@ -1044,6 +1079,13 @@ impl MayoStore {
         // Drop the oldest. `pop_front` on a `VecDeque` is O(1); the `Vec`
         // this used to be moved every remaining row on each shed (#2450).
         while self.buffer.len() > available && self.buffer.pop_front().is_some() {}
+    }
+
+    /// Keep at most `rows` unflushed rows (buffer plus a pending flush),
+    /// shedding the oldest beyond that. Opening a store sets
+    /// [`MAX_PENDING_METRIC_ROWS`]; a lite node sets fewer (#2561).
+    pub fn set_max_pending_rows(&mut self, rows: usize) {
+        self.max_pending_rows = rows;
     }
 
     /// The newest sample of the node-level metric `name` (such as
@@ -1194,6 +1236,7 @@ impl MayoStore {
             writing: Arc::new(tokio::sync::Mutex::new(())),
             completed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             foreign_collision: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            directory_confirmed: self.directory_confirmed.clone(),
             #[cfg(test)]
             test_gate: self.test_gate.clone(),
             #[cfg(test)]
@@ -2092,6 +2135,20 @@ mod tests {
             store.insert(&MetricKey::simple("m"), Sample::at(timestamp, 1.0));
         }
         assert_eq!(store.buffer_len(), 1_000);
+    }
+
+    /// #2561: a lite node keeps a tenth of a standard node's unflushed rows.
+    #[tokio::test]
+    async fn a_lite_node_sheds_the_oldest_rows_at_its_smaller_cap() {
+        use crate::config::node::NodeProfile;
+        let (mut store, _dir) = test_store();
+        store.set_max_pending_rows(NodeProfile::Lite.metrics_max_pending_rows());
+        let cap = NodeProfile::Lite.metrics_max_pending_rows() as u64;
+        for timestamp in 1..=cap + 10 {
+            store.insert(&MetricKey::simple("m"), Sample::at(timestamp, 1.0));
+        }
+        assert_eq!(store.buffer_len() as u64, cap);
+        assert!(cap * 10 <= NodeProfile::Standard.metrics_max_pending_rows() as u64);
     }
 
     /// #2450: what shedding drops is the oldest, never the newest.
@@ -3986,6 +4043,44 @@ mod tests {
         assert!(gate.parent_sync_visits.load(Ordering::Acquire) > failed_visits);
         assert_eq!(reopened.buffer_len(), 0);
         assert_mayo_values(&MayoStore::new(directory), &[11.0, 22.0]).await;
+    }
+
+    /// A store confirms its directory's entry in the parent once, on its
+    /// first flush, and again only if it has to create the directory anew.
+    /// Syncing the parent on every flush was two of a flush's four fsyncs
+    /// (#2587).
+    #[tokio::test]
+    async fn the_parent_directory_is_synced_only_when_the_metrics_directory_is_new() {
+        use std::sync::atomic::Ordering;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("metrics");
+        let gate = Arc::new(MayoWriteGate::new(MayoWriteStage::BeforePublication));
+        gate.release();
+        let mut store = MayoStore::new(directory.clone());
+        store.test_gate = Some(gate.clone());
+
+        store.insert(&MetricKey::simple("cpu"), Sample::at(100, 1.0));
+        store.flush().await.unwrap();
+        let first = gate.parent_sync_visits.load(Ordering::Acquire);
+        assert!(first > 0, "the first flush must confirm the new directory");
+
+        for timestamp in 101..104 {
+            store.insert(&MetricKey::simple("cpu"), Sample::at(timestamp, 1.0));
+            store.flush().await.unwrap();
+        }
+        assert_eq!(
+            gate.parent_sync_visits.load(Ordering::Acquire),
+            first,
+            "a flush into a confirmed directory synced its parent"
+        );
+
+        // The directory goes away under the store and comes back with the
+        // next flush, so its new entry is confirmed again.
+        std::fs::remove_dir_all(&directory).unwrap();
+        store.insert(&MetricKey::simple("cpu"), Sample::at(104, 1.0));
+        store.flush().await.unwrap();
+        assert!(gate.parent_sync_visits.load(Ordering::Acquire) > first);
+        assert_mayo_values(&store, &[1.0]).await;
     }
 
     fn mayo_creation_confirmation_fixture(

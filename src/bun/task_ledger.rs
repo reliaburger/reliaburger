@@ -34,6 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::task_executor::{TaskFinal, TaskRecord};
 use crate::meat::index_set::IndexRangeSet;
 use crate::meat::task_array::{ChunkId, TaskArraySpec};
+use crate::off_runtime_drop::DropOffRuntime;
 
 /// Identifies the file format.
 pub const MAGIC: &[u8; 8] = b"RBTASKL2";
@@ -53,7 +54,7 @@ const NO_EXIT_CODE: i32 = i32::MIN;
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
     #[error("ledger I/O failed: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[error("{path} isn't a task ledger (bad magic)")]
     BadMagic { path: PathBuf },
     #[error("ledger block at byte {offset} is corrupt and isn't the last block")]
@@ -63,6 +64,8 @@ pub enum LedgerError {
     #[error("the ledger writer has stopped")]
     WriterStopped,
 }
+
+crate::error_chain::cause_from!(LedgerError::Io(std::io::Error),);
 
 /// When buffered records must be written and fsynced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,18 +402,23 @@ impl LedgerHandle {
     }
 }
 
+/// A ledger writer's task. It hands back the ledger, wrapped so that its
+/// files close on the blocking pool wherever it's dropped (#2565): the
+/// array's directory may be gone by then, and the last close of an
+/// unlinked file waits on the filesystem journal. A dropped `JoinHandle`
+/// leaves the output to be dropped by the task itself, on a worker.
+pub type WriterTask = tokio::task::JoinHandle<Result<DropOffRuntime<Ledger>, LedgerError>>;
+
 /// Start the group-commit writer for `ledger`. Appends from every chunk
 /// share its fsyncs. The writer stops when every handle is dropped, after
 /// flushing what it holds, and returns the ledger.
-pub fn spawn_writer(
-    ledger: Ledger,
-    policy: GroupCommit,
-) -> (
-    LedgerHandle,
-    tokio::task::JoinHandle<Result<Ledger, LedgerError>>,
-) {
+pub fn spawn_writer(ledger: Ledger, policy: GroupCommit) -> (LedgerHandle, WriterTask) {
     let (requests, receiver) = mpsc::channel(1024);
-    let task = tokio::spawn(run_writer(ledger, policy, receiver));
+    let task = tokio::spawn(async move {
+        run_writer(ledger, policy, receiver)
+            .await
+            .map(DropOffRuntime::new)
+    });
     (LedgerHandle { requests }, task)
 }
 
@@ -473,7 +481,10 @@ async fn commit(
     for waiter in waiting.drain(..) {
         let _ = waiter.send(result.clone());
     }
-    result.map_err(|reason| LedgerError::Io(std::io::Error::other(reason)))?;
+    if let Err(reason) = result {
+        drop(DropOffRuntime::new(ledger));
+        return Err(LedgerError::Io(std::io::Error::other(reason)));
+    }
     Ok(ledger)
 }
 

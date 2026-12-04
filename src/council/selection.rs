@@ -242,6 +242,94 @@ pub fn select_council_candidates(
         .collect()
 }
 
+/// The earliest moment after `now` at which a member becomes old enough
+/// for [`select_council_candidates`], or `None` if no member is waiting
+/// to. Until then, the same inputs give the same answer.
+fn next_eligibility(
+    members: &[MembershipSnapshot],
+    config: &CouncilSelectionConfig,
+    now: Instant,
+) -> Option<Instant> {
+    members
+        .iter()
+        .filter(|m| m.state == NodeState::Alive)
+        .map(|m| m.first_seen + config.min_node_age)
+        .filter(|eligible| *eligible > now)
+        .min()
+}
+
+/// What a cached candidate list was computed from.
+#[derive(Debug, Clone, PartialEq)]
+struct CandidateInputs {
+    generation: u64,
+    current_council: Vec<NodeId>,
+    target_size: usize,
+    min_node_age: Duration,
+    max_cpu_usage_fraction: f64,
+    max_memory_usage_fraction: f64,
+    zone_label_key: String,
+    min_council_size: usize,
+    max_council_size: usize,
+}
+
+/// [`select_council_candidates`], computed again only when its answer can
+/// change (#1413).
+///
+/// The council reconciler asks for candidates every tick, and the answer
+/// sorts the whole membership: O(N log N) a tick, for a list that changes
+/// only when the membership does. The caller names the members' content
+/// with a `generation` that changes whenever the members do; the cache
+/// keeps the last answer until the generation, the council, the target
+/// size or the config changes, or until the next member grows old enough
+/// to be eligible, the one input that moves with the clock alone.
+#[derive(Debug, Default)]
+pub struct CandidateCache {
+    inputs: Option<CandidateInputs>,
+    candidates: Vec<NodeId>,
+    valid_until: Option<Instant>,
+    computed: u64,
+}
+
+impl CandidateCache {
+    /// The candidates [`select_council_candidates`] would return for these
+    /// inputs. `generation` must change whenever `members` does.
+    pub fn select(
+        &mut self,
+        generation: u64,
+        members: &[MembershipSnapshot],
+        current_council: &[NodeId],
+        target_size: usize,
+        config: &CouncilSelectionConfig,
+        now: Instant,
+    ) -> Vec<NodeId> {
+        let inputs = CandidateInputs {
+            generation,
+            current_council: current_council.to_vec(),
+            target_size,
+            min_node_age: config.min_node_age,
+            max_cpu_usage_fraction: config.max_cpu_usage_fraction,
+            max_memory_usage_fraction: config.max_memory_usage_fraction,
+            zone_label_key: config.zone_label_key.clone(),
+            min_council_size: config.min_council_size,
+            max_council_size: config.max_council_size,
+        };
+        let expired = self.valid_until.is_some_and(|until| now >= until);
+        if self.inputs.as_ref() != Some(&inputs) || expired {
+            self.candidates =
+                select_council_candidates(members, current_council, target_size, config, now);
+            self.valid_until = next_eligibility(members, config, now);
+            self.inputs = Some(inputs);
+            self.computed += 1;
+        }
+        self.candidates.clone()
+    }
+
+    /// How many times this cache has run the full selection.
+    pub fn computations(&self) -> u64 {
+        self.computed
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Council self-healing: health tracking and the replacement planner
 // ---------------------------------------------------------------------------
@@ -1999,6 +2087,167 @@ mod tests {
         let t2 = t0 + Duration::from_secs(10);
         let health = tracker.observe(&present, &BTreeSet::from([7]), t2);
         assert_eq!(health.get(&7), Some(&MemberHealth::Alive { since: t0 }));
+    }
+
+    // -------------------------------------------------------------------
+    // Candidate cache (#1413)
+    // -------------------------------------------------------------------
+
+    /// A step in a membership history, for the cache's property test.
+    #[derive(Debug, Clone)]
+    enum CacheStep {
+        /// Only the clock moves, by this many seconds.
+        Wait(u64),
+        /// A member changes state; the generation moves.
+        SetState(usize, u8),
+        /// A member joins, this many seconds old; the generation moves.
+        Join(u64, Option<u8>),
+        /// A member is reaped; the generation moves.
+        Reap(usize),
+        /// The current council becomes these members.
+        Council(Vec<usize>),
+        /// The target size changes.
+        Target(usize),
+    }
+
+    fn cache_step() -> impl proptest::strategy::Strategy<Value = CacheStep> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (0u64..400).prop_map(CacheStep::Wait),
+            (0usize..32, 0u8..4).prop_map(|(i, s)| CacheStep::SetState(i, s)),
+            (0u64..900, proptest::option::of(0u8..3)).prop_map(|(a, z)| CacheStep::Join(a, z)),
+            (0usize..32).prop_map(CacheStep::Reap),
+            proptest::collection::vec(0usize..32, 0..5).prop_map(CacheStep::Council),
+            (1usize..9).prop_map(CacheStep::Target),
+        ]
+    }
+
+    mod candidate_cache_properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            /// One long-lived cache answers every tick as a fresh
+            /// selection does, through joins, state changes, reaps,
+            /// council changes and a clock that crosses members'
+            /// eligibility age with nothing else changing.
+            #[test]
+            fn cache_answers_as_a_fresh_selection_does(
+                steps in proptest::collection::vec(cache_step(), 1..80),
+            ) {
+                let config = CouncilSelectionConfig::default();
+                let start = Instant::now() + Duration::from_secs(3600);
+                let mut now = start;
+                let mut members: Vec<MembershipSnapshot> = Vec::new();
+                let mut council: Vec<NodeId> = Vec::new();
+                let mut target = 5;
+                let mut generation = 0u64;
+                let mut joined = 0u16;
+                let mut cache = CandidateCache::default();
+                for step in steps {
+                    match step {
+                        CacheStep::Wait(secs) => now += Duration::from_secs(secs),
+                        CacheStep::SetState(i, s) => {
+                            let len = members.len().max(1);
+                            if let Some(m) = members.get_mut(i % len) {
+                                m.state = match s {
+                                    0 => NodeState::Alive,
+                                    1 => NodeState::Suspect,
+                                    2 => NodeState::Dead,
+                                    _ => NodeState::Left,
+                                };
+                                generation += 1;
+                            }
+                        }
+                        CacheStep::Join(age, zone) => {
+                            joined += 1;
+                            let zone = zone.map(|z| format!("z{z}"));
+                            add_node(
+                                &mut members,
+                                &format!("n{joined:03}"),
+                                joined,
+                                now,
+                                Duration::from_secs(age),
+                                zone.as_deref(),
+                                None,
+                            );
+                            generation += 1;
+                        }
+                        CacheStep::Reap(i) => {
+                            if !members.is_empty() {
+                                let i = i % members.len();
+                                members.remove(i);
+                                generation += 1;
+                            }
+                        }
+                        CacheStep::Council(indices) => {
+                            council = indices
+                                .iter()
+                                .filter_map(|i| members.get(*i).map(|m| m.node_id.clone()))
+                                .collect();
+                        }
+                        CacheStep::Target(size) => target = size,
+                    }
+                    let cached = cache.select(generation, &members, &council, target, &config, now);
+                    let fresh = select_council_candidates(&members, &council, target, &config, now);
+                    prop_assert_eq!(cached, fresh);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_selects_once_while_nothing_changes() {
+        let now = Instant::now();
+        let mut members = Vec::new();
+        for i in 0..100u16 {
+            add_node(
+                &mut members,
+                &format!("n{i}"),
+                i,
+                now,
+                Duration::from_secs(3600),
+                None,
+                None,
+            );
+        }
+        let config = default_config();
+        let mut cache = CandidateCache::default();
+        for tick in 0..50u64 {
+            let at = now + Duration::from_secs(2 * tick);
+            cache.select(7, &members, &[], 5, &config, at);
+        }
+        assert_eq!(cache.computations(), 1);
+        cache.select(8, &members, &[], 5, &config, now);
+        assert_eq!(cache.computations(), 2);
+    }
+
+    #[test]
+    fn cache_selects_again_when_a_member_comes_of_age() {
+        let now = Instant::now();
+        let config = default_config();
+        let mut members = Vec::new();
+        add_node(&mut members, "old", 1, now, config.min_node_age, None, None);
+        add_node(
+            &mut members,
+            "young",
+            2,
+            now,
+            config.min_node_age / 2,
+            None,
+            None,
+        );
+        let mut cache = CandidateCache::default();
+        assert_eq!(
+            cache.select(1, &members, &[], 5, &config, now),
+            vec![NodeId::new("old")]
+        );
+        let later = now + config.min_node_age / 2;
+        assert_eq!(
+            cache.select(1, &members, &[], 5, &config, later),
+            vec![NodeId::new("old"), NodeId::new("young")]
+        );
     }
 
     // -------------------------------------------------------------------

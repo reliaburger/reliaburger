@@ -631,7 +631,9 @@ migration and no feature gate
   Kubernetes, and a worked-examples gallery. The features review in the
   Positioning milestone settles its scope, and the Wyse lab's exit test
   ([#407](https://github.com/reliaburger/reliaburger/issues/407)) runs in
-  it. Next.
+  it. 0.3.5 moves the wire protocol from 62 to 63 and the state format from
+  77 to 78, so a 0.3.4 cluster starts afresh
+  ([upgrading from 0.3.4](releasing.md#upgrading-from-034)). Next.
 - [ ] **Positioning**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/38)).
   Docs only, with no versioned release: everything ships by merging to

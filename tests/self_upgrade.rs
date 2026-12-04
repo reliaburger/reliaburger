@@ -142,8 +142,8 @@ retain_versions = 3
         .unwrap();
 
         if cluster {
-            // A real cluster-mode process with no reachable peer. Local API
-            // health must not allow its replacement to commit an upgrade.
+            // A one-node cluster: a real cluster-mode process, with its own
+            // council and no seed to join.
             use std::io::Write;
             let ports = bun_process::reserve_port_block_lease(3);
             writeln!(std::fs::OpenOptions::new().append(true).open(&config_path).unwrap(),
@@ -474,8 +474,13 @@ impl Drop for RealNodeHarness {
 
 /// Pids of processes whose command line names `root` (the process owners,
 /// whose `--directory` lives under the harness's data directory).
+///
+/// In the C locale: in a UTF-8 one, macOS's `pgrep -f` stops with "illegal
+/// byte sequence" at any process whose command line isn't valid UTF-8, and
+/// would find nothing to reap (#2598).
 fn processes_under(root: &Path) -> Vec<u32> {
     let Ok(output) = std::process::Command::new("pgrep")
+        .env("LC_ALL", "C")
         .arg("-f")
         .arg(root)
         .output()
@@ -1052,31 +1057,37 @@ async fn same_version_upgrade_never_swaps_silently() {
 
 #[tokio::test]
 #[ignore = "requires RELIABURGER_UPGRADE_TESTS=1 and real bun processes; run with make test-upgrade-node"]
-async fn isolated_replacement_reverts_without_restarting_its_workload() {
+async fn a_one_node_cluster_commits_its_upgrade() {
+    // #2607: the replacement waited for a gossip acknowledgement no peer
+    // could send, and reverted. This test used to assert that revert,
+    // which is why nothing caught it. A node alone when the upgrade starts
+    // proves itself by leading its own council instead; the partition case
+    // (peers there at the start, gone after the swap) still reverts, in
+    // tests/self_upgrade_cluster.rs.
     assert!(upgrade_tests_enabled());
     let _serial = SERIAL.lock().await;
     let mut harness = RealNodeHarness::start_with_cluster(true).await;
-    harness.deploy_testapp("rejoin").await;
-    let pid = harness.workload_pid("rejoin").await;
+    harness.deploy_testapp("alone").await;
+    let pid = harness.workload_pid("alone").await;
     assert_eq!(
         harness
-            .post_upgrade(&harness.directive("v0.2.0", "no-rejoin"))
+            .post_upgrade(&harness.directive("v0.2.0", "alone-1"))
             .await,
         202
     );
     harness.wait_for_version("v0.2.0").await;
-    harness.wait_healthy().await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(
-        harness.data_dir.join("upgrade/marker.json").exists(),
-        "local health and boot grace must not commit without a peer"
-    );
-    harness.wait_for_version("v0.1.0").await;
     harness.wait_upgrade_settled().await;
-    assert_eq!(harness.workload_pid("rejoin").await, pid);
+
+    assert_eq!(harness.version().await.as_deref(), Some("v0.2.0"));
     assert_eq!(
         std::fs::read_link(harness.bin_dir.join("bun")).unwrap(),
-        Path::new("bun-v0.1.0")
+        Path::new("bun-v0.2.0"),
+        "the upgrade reverted instead of committing"
     );
+    // Past the five-second rejoin deadline: a commit, not a pending revert.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(harness.version().await.as_deref(), Some("v0.2.0"));
+    assert!(!harness.data_dir.join("upgrade/marker.json").exists());
+    assert_eq!(harness.workload_pid("alone").await, pid);
     harness.shutdown().await;
 }

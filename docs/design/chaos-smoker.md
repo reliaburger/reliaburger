@@ -662,7 +662,7 @@ if (fval->action == FAULT_ACTION_DROP) {
     __u32 rand = bpf_get_prandom_u32();
     __u8 roll = rand % 100;
     if (roll < fval->probability)
-        return NULL;  /* deny -> EPERM */
+        return ROUTE_DENY;  /* the hook returns 0 -> EPERM */
 }
 ```
 

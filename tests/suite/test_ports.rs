@@ -173,3 +173,46 @@ fn a_bun_started_by_the_shared_helpers_uses_the_test_workload_ports() {
     // Bun bound its API with the edited config, so the edit loads.
     drop(bun);
 }
+
+/// The first port this host hands out for `bind(0)` and outgoing
+/// connections: Linux's `ip_local_port_range`, or macOS's `portrange`
+/// sysctls (the default range and the "high" one some sockets ask for).
+fn first_ephemeral_port() -> u16 {
+    if cfg!(target_os = "linux") {
+        let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+        return range.split_whitespace().next().unwrap().parse().unwrap();
+    }
+    [
+        "net.inet.ip.portrange.first",
+        "net.inet.ip.portrange.hifirst",
+    ]
+    .into_iter()
+    .map(|name| {
+        let output = std::process::Command::new("sysctl")
+            .args(["-n", name])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "sysctl {name} failed");
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap()
+    })
+    .min()
+    .unwrap()
+}
+
+/// No port in the lease range can be an ephemeral port on this host, so an
+/// unrelated process's `bind(0)` or outgoing connection never holds a
+/// leased port. #2597 lost a leased gossip port to an unleased UDP bind;
+/// this rules out the ephemeral allocator as the binder, on the host the
+/// suite runs on rather than on the defaults (Linux 32768, macOS 49152).
+#[test]
+fn the_lease_range_lies_below_this_hosts_ephemeral_ports() {
+    let first = first_ephemeral_port();
+    assert!(
+        TEST_PORTS.end <= first,
+        "this host's ephemeral ports start at {first}, inside the lease range {TEST_PORTS:?}"
+    );
+    assert!(TEST_WORKLOAD_PORTS.end <= first);
+}

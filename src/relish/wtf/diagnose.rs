@@ -59,7 +59,64 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_deploys(inputs, &mut report);
     check_alerts(inputs, &mut report);
     check_cpu_throttling(inputs, &mut report);
+    finish(&mut report);
+    report
+}
 
+/// The `environment` check (#2595): whether `RELIABURGER_*` variables
+/// override relish's saved context, so every command talks to what they
+/// name. It reads this machine, not the cluster, so `relish wtf` adds it to
+/// the report [`diagnose`] made, rather than collecting it as evidence.
+pub fn check_environment(
+    report: &mut WtfReport,
+    overrides: &crate::relish::overrides::ContextOverrides,
+) {
+    use crate::relish::overrides::{names, unset_command};
+    let variables = &overrides.variables;
+    if variables.is_empty() {
+        let description = if overrides.has_context {
+            "no RELIABURGER_* variable overrides the saved context"
+        } else {
+            "there is no saved context, so the flags and RELIABURGER_* variables choose the cluster"
+        };
+        report.ok.push(WtfOk {
+            id: "environment".to_string(),
+            description: description.to_string(),
+        });
+    } else {
+        report.warnings.push(WtfFinding {
+            id: "environment-overrides-context".to_string(),
+            title: format!(
+                "{} {} relish's saved context",
+                names(variables),
+                if variables.len() == 1 {
+                    "overrides"
+                } else {
+                    "override"
+                }
+            ),
+            details: variables
+                .iter()
+                .map(|variable| {
+                    format!(
+                        "{} is set and differs from the context, so relish uses it instead",
+                        variable.name()
+                    )
+                })
+                .collect(),
+            suggestion: format!(
+                "if they're left from another cluster, run `{}`",
+                unset_command(variables)
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: "relish".to_string(),
+        });
+    }
+    finish(report);
+}
+
+/// Sort the report's rows and count them.
+fn finish(report: &mut WtfReport) {
     report.critical.sort_by(finding_order);
     report.warnings.sort_by(finding_order);
     report
@@ -72,7 +129,6 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         unknown_count: report.unknown.len(),
         ok_count: report.ok.len(),
     };
-    report
 }
 
 fn finding_order(left: &WtfFinding, right: &WtfFinding) -> std::cmp::Ordering {
@@ -1960,6 +2016,62 @@ fn with_caveat(description: &str, caveat: Option<&str>) -> String {
 
 #[cfg(test)]
 pub(super) mod tests {
+
+    fn overrides(
+        has_context: bool,
+        variables: Vec<crate::relish::overrides::Variable>,
+    ) -> crate::relish::overrides::ContextOverrides {
+        crate::relish::overrides::ContextOverrides {
+            has_context,
+            variables,
+        }
+    }
+
+    #[test]
+    fn variables_overriding_the_context_are_a_warning_naming_each() {
+        use crate::relish::overrides::Variable;
+        let mut report = diagnose(&healthy_inputs());
+        let warnings = report.summary.warning_count;
+        check_environment(
+            &mut report,
+            &overrides(true, vec![Variable::Endpoint, Variable::Token]),
+        );
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "environment-overrides-context")
+            .unwrap();
+        assert_eq!(
+            finding.title,
+            "RELIABURGER_ENDPOINT and RELIABURGER_TOKEN override relish's saved context"
+        );
+        assert_eq!(finding.details.len(), 2);
+        assert!(
+            finding
+                .suggestion
+                .contains("unset RELIABURGER_ENDPOINT RELIABURGER_TOKEN"),
+            "{}",
+            finding.suggestion
+        );
+        assert_eq!(report.summary.warning_count, warnings + 1);
+    }
+
+    #[test]
+    fn no_overriding_variable_is_an_ok_environment_row() {
+        let mut report = diagnose(&healthy_inputs());
+        let oks = report.summary.ok_count;
+        check_environment(&mut report, &overrides(true, Vec::new()));
+        assert!(report.ok.iter().any(|ok| ok.id == "environment"));
+        assert_eq!(report.summary.ok_count, oks + 1);
+        let mut none = diagnose(&healthy_inputs());
+        check_environment(&mut none, &overrides(false, Vec::new()));
+        let row = none.ok.iter().find(|ok| ok.id == "environment").unwrap();
+        assert!(
+            row.description.contains("no saved context"),
+            "{}",
+            row.description
+        );
+    }
     use super::*;
     use crate::council::backup::{BackupProgress, BackupStatus};
     use crate::relish::wtf::{

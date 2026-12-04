@@ -21,8 +21,38 @@ binary in `[process_workloads] allowed_binaries`. An image app needs a
 container runtime: runc pulls `image` from a registry and runs it the way
 Kubernetes would (`command` replaces the image's entrypoint, `args` its default
 arguments). The process runtime (`bun --runtime process`) runs host apps only
-and refuses an image app with `needs a container runtime`. Try it from a
-source checkout, with Bun started from the repository root:
+and refuses an image app with `needs a container runtime`.
+
+A host app listens on its `port` on the node itself, and that's where its
+service name, `relish resolve` and the ingress send traffic: `127.0.0.1` on
+its own node, the node's address from others. So a host app must listen on
+all addresses (`0.0.0.0`) to be reachable from other nodes; one that listens
+only on `127.0.0.1` is reachable only from its own. A container on the same node
+can't reach a host app through its service name yet, because `127.0.0.1` in
+a container is the container's own (#2617). Namespace isolation doesn't
+really cover a host app: other namespaces can still reach it at the node's
+addresses, such as `127.0.0.1` or the containers' gateway, as they always
+could. Only one
+process on a node can listen there, so placement puts at most one instance of
+a host app with a `port` on each node, and never two host apps with the same
+`port` on one node. That holds after a change too: give a host app a port
+another host app on its node uses, or a port to an app with two replicas on
+one node, and the replica that can't bind it moves or waits. A replica that
+has nowhere left to go waits, and `relish
+status` says why: `placed 2 of 3 replicas: every node that could run it
+already has its port taken`. Give such an app no more replicas than
+you have nodes it can run on, or give each app its own port. An image app
+isn't limited this way: its `port` is inside its container. A node refuses a
+host app whose `port` another host app already uses there (`host app
+default/web already listens on port 8080 on this node`), one Bun serves on
+itself (its API, ingress, DNS, registry or cluster ports), or one already
+published for a container. If Bun restarts and finds a surviving host app
+on such a port, it stops that instance and records an event saying why. An
+image app gets a host port of its own from the
+node's range, mapped onto the container's `port`. Before 0.3.5 a host app's
+service pointed at a port from that range, where nothing listened (#2601).
+
+Try it from a source checkout, with Bun started from the repository root:
 
 ```sh
 bun --runtime process --config examples/node/process-runtime.toml
@@ -422,8 +452,11 @@ App: web (namespace default)
 ```
 
 The reason is the first rule no node passes, in the order the scheduler checks
-them: no node is ready, no ready node has the app's `required` labels, none can
-enforce its egress or DNS needs or run its host binary, or none has room.
+them: no node is ready, no ready node has the app's `required` labels, none
+runs containers for an image app, none can enforce its egress or DNS needs or
+run its host binary, every one already has the port a host app listens on
+taken (`every node that could run it already has its port taken`), or none
+has room.
 `relish wtf` raises an `unschedulable` warning with the same reason, and the
 leader logs it and records a `placement` event once when it starts and once
 when it clears. Add a node, free some room, or relax the constraint, and the
@@ -537,6 +570,31 @@ that the new spec runs healthy on every node it's placed on, after the
 rolling deploy. Each line goes to stderr when something changes, with the
 seconds since the apply.
 
+An app with a `port` is a service, and it's ready only once every node
+routes to it as well: each node's own view of the service lists every
+running replica as a healthy backend, so a client's first connection works
+on any node. A replica runs on its node a few seconds before the other nodes
+learn about it, and until 0.3.5 `--wait` returned in between, so clients
+elsewhere got "Operation not permitted" for those seconds. In between, the
+line says which nodes don't route to it yet:
+
+```text
+[  12s] queue: 1/1 running; not routed yet from node-1, node-3
+[  14s] queue: ready, 1/1 running on node-2
+```
+
+A node that doesn't answer at all doesn't hold the wait. A node that lists
+its instances but doesn't show its routing in time does, because nothing
+says it routes yet; the line names it, `no routing answer from node-2`, and
+`routable` stays `null` until it answers. An instance on a node the app no
+longer runs on is on its way out, so the wait doesn't wait for a route to
+it. Through an entry node running 0.3.4 or older, which doesn't relay each node's routing, `--wait`
+goes by the running replicas alone and says so once:
+
+```text
+note: the cluster can't show each node's routing (it may run an older release); --wait doesn't wait for every node to route to the apps
+```
+
 A cluster whose leader runs 0.3.2 or older, such as one halfway through
 `relish upgrade` (which upgrades the leader last), can't say whether a
 rollout finished. `--wait` then counts only the instances that run the image
@@ -597,7 +655,9 @@ with `--dry-run` first, then apply it with `--wait`.
 With `-o json`, `apply --wait` answers in the same envelope as `relish
 agent` (see [working with an AI agent](16_working-with-an-ai-agent.md)):
 `ok` is `true` whenever the apply went through, `data.ready` says whether
-every app is ready, `data.apps` has each one's counts, phase and reason, and
+every app is ready, `data.apps` has each one's counts, phase and reason (and
+`routable`, whether every node routes to a service: `null` when it can't
+be told), and
 `next` points at `relish apps` for the ones that aren't. A failed apply is
 `ok: false` with an `error.code`. Without `--wait`, `apply -o json` prints
 the node's answer as before.
@@ -827,6 +887,11 @@ instance before it starts the new one, whatever `strategy` and `max_surge`
 say, because both would write the same volume directory. Expect a moment
 of unavailability on every redeploy of such an app. Host-path volumes don't
 change the rollout.
+
+A host app (`exec` or `script`) with a `port` rolls stop-first too. It runs
+on the node itself and listens on that port there, so a new instance started
+beside the old one couldn't bind it. An image app has its own address, and
+keeps the `[deploy]` table it asks for.
 
 ```sh
 relish history web               # what shipped when, on every node

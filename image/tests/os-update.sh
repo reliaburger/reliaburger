@@ -76,9 +76,10 @@ if [ "$mode" != fallback ]; then
     grep -q "\"version\":\"$target\"" "$tree/releases/download/os-channel/os-channel.json" \
         || { echo "os-update.sh: the lab channel doesn't name $target" >&2; exit 1; }
 else
-    # The channel doesn't name the broken version, so the upgrade names it,
-    # and a named version takes no --key: relish reads no channel for it,
-    # and the node checks the release against its own image's key.
+    # The channel doesn't name the broken version, so the upgrade names it.
+    # It still takes --key: relish reads no channel for it, but checks the
+    # release's signed SHA256SUMS for its bun's cluster formats (#2566), and
+    # the node checks the release against its own image's key.
     [ -f "$tree/releases/download/os-$target-x86_64/reliaburger-os_$target.SHA256SUMS.sig" ] \
         || { echo "os-update.sh: no signed release for $target in $tree" >&2; exit 1; }
 fi
@@ -259,7 +260,7 @@ else
     t_upgrade='' t_reboot='' t_back=''
     if wait_for healthy_on "$version" \
         && "$relish" os list --channel "$channel" --key "$key" \
-        && "$relish" os upgrade "$target" --channel "$channel" \
+        && "$relish" os upgrade "$target" --channel "$channel" --key "$key" \
         && t_upgrade=$(date +%s) \
         && wait_for at_least "Linux version" 2 \
         && t_reboot=$(date +%s) \

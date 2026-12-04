@@ -49,6 +49,9 @@ pub enum CollectionProblem {
 pub struct ImageStoreStatus {
     root: Option<PathBuf>,
     problem: std::sync::Arc<std::sync::Mutex<Option<(CollectionProblem, u64)>>>,
+    /// Sizes measured this run for generations whose marker records none
+    /// this version trusts (#2576), by generation path.
+    measured: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, u64>>>,
 }
 
 // Two handles are equal when they share one record. Needed because the
@@ -66,6 +69,7 @@ impl ImageStoreStatus {
         Self {
             root: Some(root),
             problem: std::sync::Arc::default(),
+            measured: std::sync::Arc::default(),
         }
     }
 
@@ -91,62 +95,119 @@ impl ImageStoreStatus {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Bytes on disk of each image unpacked here, keyed by the manifest
-    /// digest it was pulled by (`sha256:…`), every generation of it
-    /// summed. An image pulled by tag, and a generation published before
-    /// sizes were recorded, aren't counted. Reads one marker per
-    /// generation, on a blocking thread.
-    pub async fn unpacked_sizes(&self) -> io::Result<HashMap<String, u64>> {
+    /// What the images unpacked here take on disk, from one marker read
+    /// per generation, on a blocking thread. A generation published before
+    /// 0.3.5, whose marker has no size this version trusts, has its tree
+    /// walked the first time, once per process.
+    pub async fn unpacked_sizes(&self) -> io::Result<UnpackedSizes> {
         let Some(root) = self.root.clone() else {
-            return Ok(HashMap::new());
+            return Ok(UnpackedSizes::default());
         };
-        tokio::task::spawn_blocking(move || unpacked_sizes(&root.join("rootfs")))
-            .await
-            .map_err(io::Error::other)?
+        let measured = self.measured.clone();
+        tokio::task::spawn_blocking(move || {
+            // A std mutex held on this blocking thread only, never across
+            // an `.await`.
+            let mut measured = measured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            unpacked_sizes(&root.join("rootfs"), &mut measured)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
-    /// Total bytes of every generation whose size is recorded.
+    /// Bytes every published generation takes, joined to an image or not.
     pub async fn unpacked_total(&self) -> io::Result<u64> {
-        Ok(self.unpacked_sizes().await?.values().sum())
+        Ok(self.unpacked_sizes().await?.total)
     }
 }
+
+/// What one node's unpacked images take on disk, as their generations'
+/// markers record it (#2524, #2576).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnpackedSizes {
+    /// Bytes per manifest digest (`sha256:…`) an image was pulled by,
+    /// every generation of it summed. A pull by tag has no digest in its
+    /// path, so it has no entry here.
+    pub by_digest: HashMap<String, u64>,
+    /// Digests with a generation here of unknown size: published before
+    /// 0.3.5, so its marker records no size this version trusts, and its
+    /// tree couldn't be measured either. A digest with another generation
+    /// whose size is known is in [`Self::by_digest`] too, and its bytes
+    /// there are then a lower bound.
+    pub unknown: HashSet<String>,
+    /// Bytes of every generation whose size is known, tag pulls included.
+    pub total: u64,
+}
+
+/// How the marker's size was measured: allocated blocks per unique inode
+/// (#2576). 0.3.4 wrote a size without this, counted per name, so a
+/// hard-linked binary counted many times; that size isn't trusted.
+const SIZE_MEASURE: &str = "allocated";
 
 /// The marker a published generation gets: its unpacked size on the
-/// second line, so listing sizes never walks a tree.
+/// second line, so listing sizes never walks a tree, and how it was
+/// measured on the third. A marker of the word alone (before 0.3.4), or
+/// with a size and no measure (0.3.4), still reads as published, with an
+/// unknown size.
 pub(super) fn marker_contents(bytes: u64) -> Vec<u8> {
-    format!("complete\n{bytes}\n").into_bytes()
+    format!("complete\n{bytes}\n{SIZE_MEASURE}\n").into_bytes()
 }
 
-/// The size a generation's marker records, if it records one.
+/// The size a generation's marker records, if it records one measured
+/// the way [`tree_bytes`] measures.
 fn recorded_size(generation: &Path) -> Option<u64> {
     let marker = std::fs::read_to_string(generation.with_extension("complete")).ok()?;
-    marker.lines().nth(1)?.trim().parse().ok()
+    let mut lines = marker.lines().skip(1);
+    let size = lines.next()?.trim().parse().ok()?;
+    (lines.next()?.trim() == SIZE_MEASURE).then_some(size)
 }
 
-/// Bytes of file content under `tree`, not following symlinks.
+/// What `tree` takes on disk, as `du` counts it (#2576): the blocks
+/// allocated to each inode under it, the directories' and symlinks' too,
+/// each inode once. Busybox's few hundred applets are hard links to one
+/// binary, so counting each name would count that binary a few hundred
+/// times. A sparse file counts the blocks it has, not its length. Links
+/// aren't followed, and an inode is told apart by its device and number.
 pub(super) fn tree_bytes(tree: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut seen = HashSet::new();
     let mut total = 0u64;
     let mut pending = vec![tree.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file() {
-                total = total.saturating_add(entry.metadata()?.len());
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                pending.push(entry?.path());
             }
+        }
+        if seen.insert((metadata.dev(), metadata.ino())) {
+            // `st_blocks` is in 512-byte units whatever the block size.
+            total = total.saturating_add(metadata.blocks().saturating_mul(512));
         }
     }
     Ok(total)
 }
 
-fn unpacked_sizes(rootfs: &Path) -> io::Result<HashMap<String, u64>> {
-    let mut sizes = HashMap::new();
-    for generation in generations(rootfs)? {
-        let Some(size) = recorded_size(&generation) else {
-            continue;
-        };
+fn unpacked_sizes(
+    rootfs: &Path,
+    measured: &mut HashMap<PathBuf, u64>,
+) -> io::Result<UnpackedSizes> {
+    let mut sizes = UnpackedSizes::default();
+    let generations = generations(rootfs)?;
+    // Forget generations a collection pass has removed since.
+    measured.retain(|generation, _| generations.contains(generation));
+    for generation in generations {
+        let published = generation.with_extension("complete").is_file();
+        let size = recorded_size(&generation).or_else(|| {
+            published
+                .then(|| measure_once(&generation, measured))
+                .flatten()
+        });
+        if let Some(size) = size {
+            sizes.total = sizes.total.saturating_add(size);
+        }
         // `rootfs_path` encodes the digest's colon.
         let Some(digest) = generation
             .parent()
@@ -157,9 +218,32 @@ fn unpacked_sizes(rootfs: &Path) -> io::Result<HashMap<String, u64>> {
         else {
             continue;
         };
-        *sizes.entry(digest).or_insert(0) += size;
+        match size {
+            Some(size) => *sizes.by_digest.entry(digest).or_insert(0) += size,
+            // Only a published generation counts: a partial tree has no
+            // marker at all.
+            None if published => {
+                sizes.unknown.insert(digest);
+            }
+            None => {}
+        }
     }
     Ok(sizes)
+}
+
+/// The size of a published generation whose marker records none this
+/// version trusts (#2576): measured with [`tree_bytes`] the first time, then
+/// remembered for the rest of the run. Not written to its marker: a
+/// collection pass may be removing the generation, and a marker written
+/// after that would publish a tree that's gone. `None` when the walk
+/// fails, as it does when a pass removes the tree mid-walk.
+fn measure_once(generation: &Path, measured: &mut HashMap<PathBuf, u64>) -> Option<u64> {
+    if let Some(size) = measured.get(generation) {
+        return Some(*size);
+    }
+    let size = tree_bytes(generation).ok()?;
+    measured.insert(generation.to_path_buf(), size);
+    Some(size)
 }
 
 /// Whether a directory name is one [`super::ImageStore::rootfs_generation_path`]
@@ -498,5 +582,35 @@ mod tests {
             ))
         );
         assert_eq!(manifest_rootfs(root, Path::new("web.json")), None);
+    }
+
+    /// #2576: a file and its hard links are one inode, so `tree_bytes`
+    /// counts its blocks once, however many names it has.
+    #[test]
+    fn hard_links_to_one_file_count_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("busybox"), vec![7u8; 1 << 20]).unwrap();
+        for applet in 0..50 {
+            std::fs::hard_link(
+                tmp.path().join("busybox"),
+                tmp.path().join(format!("applet-{applet}")),
+            )
+            .unwrap();
+        }
+
+        let bytes = tree_bytes(tmp.path()).unwrap();
+        assert!((1 << 20..2 << 20).contains(&bytes), "{bytes}");
+    }
+
+    /// #2576: a sparse file's length isn't disk taken. `tree_bytes` counts
+    /// the blocks a file has, as `du` does.
+    #[test]
+    fn a_sparse_file_counts_its_allocated_blocks_not_its_length() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sparse = std::fs::File::create(tmp.path().join("sparse")).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+
+        let bytes = tree_bytes(tmp.path()).unwrap();
+        assert!(bytes < 1 << 20, "{bytes}");
     }
 }

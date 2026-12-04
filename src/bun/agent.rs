@@ -434,7 +434,9 @@ where
         match send(left).await {
             Ok(()) => return Ok(true),
             Err(BunError::Grill(crate::grill::GrillError::StopUnanswered { instance, reason })) => {
-                eprintln!("bun: {instance}: stop request got no answer ({reason}); asking again");
+                crate::diag!(
+                    "bun: {instance}: stop request got no answer ({reason}); asking again"
+                );
             }
             Err(error) => return Err(error),
         }
@@ -461,12 +463,14 @@ async fn run_pre_stop<G: Grill>(
 ) {
     match tokio::time::timeout(pre_stop.timeout, grill.exec(id, &pre_stop.command)).await {
         Ok(Ok(output)) if output.exit_code == 0 => {}
-        Ok(Ok(output)) => eprintln!(
+        Ok(Ok(output)) => crate::diag!(
             "bun: {id}: pre_stop exited with status {}; stopping anyway",
             output.exit_code
         ),
-        Ok(Err(error)) => eprintln!("bun: {id}: pre_stop could not run: {error}; stopping anyway"),
-        Err(_) => eprintln!(
+        Ok(Err(error)) => {
+            crate::diag!("bun: {id}: pre_stop could not run: {error}; stopping anyway")
+        }
+        Err(_) => crate::diag!(
             "bun: {id}: pre_stop ran past its {}s bound; stopping anyway",
             pre_stop.timeout.as_secs()
         ),
@@ -960,6 +964,15 @@ pub struct BunAgent<G: Grill> {
     /// deploy backs off for minutes between attempts, and the refusal must
     /// not lapse in between (#967).
     capacity_refusals: std::collections::HashMap<(String, String), Vec<u32>>,
+    /// Per app, keyed by (app_name, namespace): the instances still running
+    /// another version than the app's recorded spec, because a rollout
+    /// stopped partway and kept its healthy replacements beside them, or
+    /// because their adoption records say so after a restart (#2610). A
+    /// share change never keeps one in place: the deploy rolls it. An app's
+    /// marks go when a rollout or a fresh deploy completes and when the app
+    /// is stopped or retired here, so a reused instance id starts clean.
+    outdated_instances:
+        std::collections::HashMap<(String, String), std::collections::HashSet<InstanceId>>,
     /// The app versions this node's placement reconciler last finished
     /// deploying, as it last told the agent. State reports carry them so the
     /// leader can release a rollout node by node (#692).
@@ -1243,6 +1256,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             netns_paths: std::collections::HashMap::new(),
             deployed_specs: std::collections::HashMap::new(),
             capacity_refusals: std::collections::HashMap::new(),
+            outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
             next_deploy_gen: 1,
             log_tx: None,
@@ -1417,6 +1431,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             netns_paths: std::collections::HashMap::new(),
             deployed_specs: std::collections::HashMap::new(),
             capacity_refusals: std::collections::HashMap::new(),
+            outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
             next_deploy_gen: 1,
             log_tx: None,
@@ -2072,7 +2087,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.reopen_uncertain_discovery().await;
         self.collect_landed_egress_write().await;
         if let Err(error) = self.fence_lapsed_view().await {
-            eprintln!("bun: withdrawing the lapsed cluster view awaits retry: {error}");
+            crate::diag!("bun: withdrawing the lapsed cluster view awaits retry: {error}");
         }
         self.drive_startup_retirements().await;
         self.drive_deferred_retirements().await;

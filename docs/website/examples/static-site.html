@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A worked Reliaburger example: nginx serving a static page behind the built-in ingress, with the config, commands and output.">
+  <meta name="theme-color" content="#181b19">
+  <title>A static site behind ingress · Reliaburger examples</title>
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="../comparisons.css">
+  <link rel="alternate" type="text/markdown" href="static-site.md">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="page">
+    <header class="masthead">
+      <a class="wordmark" href="../" aria-label="Reliaburger home"><span class="mark" aria-hidden="true">r/</span>reliaburger</a>
+      <nav aria-label="Main navigation"><a href="../#install">Install</a><a href="./">Examples</a><a href="../compare/">Compare</a><a href="https://github.com/reliaburger/reliaburger">GitHub ↗</a></nav>
+    </header>
+    <main id="main" class="comparison-page">
+      <div class="comparison-intro"><div class="eyebrow">WORKED EXAMPLE · INGRESS</div><h1>A static site behind ingress.</h1><p class="lede">Two nginx replicas serving one page, reached by host name through the ingress built into every node. No load balancer, no ingress controller to install.</p></div>
+      <section id="config"><h2>The config <a class="permalink" href="#config" aria-label="Link to the config">#</a></h2>
+<aside class="comparison-note"><p><strong>Before you start:</strong> the checks need only <code>relish</code>; running it needs a cluster. The laptop quickstart is enough: see <a href="../#install">Install</a>. On a laptop cluster the ingress answers on port 18080 of your computer, which is where the addresses below point; on servers it's port 80 of every node.</p></aside>
+<div class="terminal"><div class="terminal-heading">FILE <span>site.toml</span></div><pre><code class="language-toml"># Two nginx replicas behind the ingress, serving one page.
+[app.site]
+image = "nginx:1.27-alpine"
+port = 80
+replicas = 2
+cpu = "50m-200m"
+memory = "16Mi-64Mi"
+
+[app.site.health]
+path = "/"
+
+[app.site.ingress]
+host = "site.localhost"
+
+[[app.site.config_file]]
+path = "/usr/share/nginx/html/index.html"
+content = """
+&lt;!doctype html&gt;
+&lt;title&gt;Hello from Reliaburger&lt;/title&gt;
+&lt;h1&gt;Hello from Reliaburger&lt;/h1&gt;
+"""</code></pre></div>
+<p><code>[app.site.ingress]</code> routes requests for <code>site.localhost</code> to the app's port; each node's ingress picks a healthy instance. The page itself is a <code>config_file</code>: every instance gets its own read-only copy, mounted where nginx looks. The health check asks for <code>/</code>, so an instance gets traffic only once nginx answers.</p>
+      </section>
+      <section id="check"><h2>Check it <a class="permalink" href="#check" aria-label="Link to checking it">#</a></h2>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish lint site.toml</code></pre></div>
+<div class="terminal"><div class="terminal-heading">OUTPUT <span>relish lint site.toml</span></div><pre><code class="language-text">config valid: 1 app(s), 0 job(s)</code></pre></div>
+      </section>
+      <section id="run"><h2>Run it <a class="permalink" href="#run" aria-label="Link to running it">#</a></h2>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish apply site.toml --wait
+relish routes
+curl http://site.localhost:18080</code></pre></div>
+<p><code>relish routes</code> shows the ingress's routing table, with <code>site.localhost</code> in it. Any name under <code>.localhost</code> reaches your own computer, so the browser and <code>curl</code> find the laptop cluster without a DNS record. Either replica answers with the page:</p>
+<div class="terminal"><div class="terminal-heading">ON YOUR CLUSTER <span>curl http://site.localhost:18080</span></div><pre><code class="language-text">&lt;!doctype html&gt;
+&lt;title&gt;Hello from Reliaburger&lt;/title&gt;
+&lt;h1&gt;Hello from Reliaburger&lt;/h1&gt;</code></pre></div>
+      </section>
+      <section id="next"><h2>Make it yours <a class="permalink" href="#next" aria-label="Link to making it yours">#</a></h2>
+<ul><li>A real site is more than one file, so bake it into an image: a Dockerfile of <code>FROM nginx:1.27-alpine</code> and <code>COPY dist/ /usr/share/nginx/html/</code>, and a <code>[build.site]</code> section with <code>destination = "pickle://site:v1"</code>. <code>relish build</code> builds it on the cluster and pushes it to the cluster's registry, no Docker on your laptop. The <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/08_five-minute-tour.md">five-minute tour</a> does exactly that.</li><li>HTTPS: <code>tls = "cluster"</code> serves a certificate from the cluster's own CA, which renews itself; your clients need to trust that CA. For a public site, put your certificate in each node's <code>[ingress]</code> <code>tls_cert</code> and <code>tls_key</code> and set <code>tls = "explicit"</code>. There's no ACME (Let's Encrypt) yet.</li><li>Several apps can share a host on different <code>path</code>s; the longest matching path wins. The <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/03_networking.md#ingress">networking chapter</a> covers rate limits and WebSockets.</li></ul>
+      </section>
+    </main>
+    <footer><span>Reliaburger · by Miko Pawlikowski</span><a href="./">All examples</a><span class="footer-note">Every config and command on this page is checked by the test suite (tests/suite/gallery.rs). Static HTML and CSS. No tracking or third-party requests.</span></footer>
+  </div>
+  <script src="../assets/copy.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Ask journald to sync its files every second until the boot check has
+# finished, so a boot that hangs and is then reset keeps its journal on the
+# disk (#2583). reliaburger-journal-sync.service runs it.
+#
+# journald's own SyncIntervalSec= can't be relied on for this. Its timer
+# sync starts a thread to fsync the files, and the next line journald
+# writes cancels that thread if it hasn't started yet. The timer may fire
+# anywhere in a 250 ms window, and a boot that logs steadily often has a
+# line arrive inside it: the line and the due sync then wake journald
+# together, the sync goes first, and the line cancels it. Nothing reaches
+# the disk until the kernel writes it back and Btrfs commits, about every
+# 30 s. A hung QEMU boot logging every 5 s, with SyncIntervalSec=10s, went
+# from 15 s to its reset at 85 s without one sync.
+#
+# SIGRTMIN+1 asks for the same sync, but journald handles it after every
+# line already queued, so only a line in the next instant can cancel it,
+# and the next second asks again. `journalctl --sync` would wait for the
+# fsync itself, but journald logs every such request at info, and the
+# kernel prints those on the console.
+#
+# The check is done when its unit is active (it passed) or failed. Until
+# it starts it's inactive, and while it runs it's activating; a check that
+# never returns stays that way, and that's the boot whose journal matters.
+set -u
+# Quiet: this runs every second, and its output goes to the console. A
+# request that fails is asked again a second later.
+sync_journal() {
+    systemctl kill --kill-whom=main --signal=SIGRTMIN+1 systemd-journald.service >/dev/null 2>&1
+}
+while :; do
+    finished=
+    case "$(systemctl show -P ActiveState reliaburger-boot-check.service)" in
+        active | failed) finished=yes ;;
+    esac
+    # Once more after the check has finished, for its own last lines.
+    sync_journal
+    [ -n "$finished" ] && break
+    sleep 1
+done
+echo "reliaburger: boot check finished, the journal syncs on journald's own timer again"

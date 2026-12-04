@@ -80,6 +80,7 @@ async fn managed_status_fails_for_missing_stopped_and_unreachable_nodes() {
                 ingress_port: if port == 18080 { 18081 } else { 18080 },
                 ssh: Vec::new(),
                 registry_port: if port == 15050 { 15051 } else { 15050 },
+                profile: reliaburger::config::node::NodeProfile::Standard,
             },
         )
         .unwrap();
@@ -179,5 +180,90 @@ async fn managed_status_fails_for_missing_stopped_and_unreachable_nodes() {
             "unhealthy {status:?} reported success: {stdout}"
         );
         drop(listener);
+    }
+}
+
+/// Run `relish local status --name NAME` against the local state in `home`.
+fn local_status(home: &std::path::Path, name: &str, json: bool) -> std::process::Output {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_relish"));
+    command.args(["local", "status", "--name", name]);
+    if json {
+        command.args(["-o", "json"]);
+    }
+    command.env("RELIABURGER_HOME", home).output().unwrap()
+}
+
+/// A cluster that was destroyed, or never created, is one plain line and
+/// exit 5, as `not_found` is in the agent envelope (#2577).
+#[test]
+fn local_status_for_a_missing_cluster_says_so_once_and_exits_5() {
+    let home = tempfile::tempdir().unwrap();
+    let destroyed = ClusterSpec {
+        name: "laptop".into(),
+        nodes: 1,
+        version: "v0.1.0".parse().unwrap(),
+        api_port: 19117,
+        ingress_port: 18080,
+        ssh: Vec::new(),
+        registry_port: 15050,
+        profile: reliaburger::config::node::NodeProfile::Standard,
+    };
+    drop(Operation::open(home.path(), &destroyed).unwrap());
+    // `relish local destroy` leaves only the operation lock behind.
+    std::fs::remove_file(home.path().join("clusters/laptop/state.json")).unwrap();
+    for (name, expected) in [
+        (
+            "laptop",
+            "error: no local cluster named \"laptop\"; create it with `relish setup --quickstart`\n",
+        ),
+        (
+            "never",
+            "error: no local cluster named \"never\"; create it with `relish setup --quickstart --name never`\n",
+        ),
+    ] {
+        let output = local_status(home.path(), name, false);
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), expected);
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+}
+
+#[test]
+fn local_status_json_for_a_missing_cluster_is_a_not_found_envelope() {
+    let home = tempfile::tempdir().unwrap();
+    let output = local_status(home.path(), "gone", true);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    assert_eq!(envelope["command"], "local status", "{envelope}");
+    assert_eq!(envelope["error"]["code"], "not_found", "{envelope}");
+    assert_eq!(
+        envelope["error"]["hint"], "create it with `relish setup --quickstart --name gone`",
+        "{envelope}"
+    );
+}
+
+/// Start, stop and destroy of a cluster that isn't there exit 5 as status
+/// does, so with `-o json` they print the same `not_found` envelope: an
+/// agent that reads exit 5 finds its reason on stdout (#2577 review).
+#[test]
+fn local_start_stop_and_destroy_json_for_a_missing_cluster_are_not_found_envelopes() {
+    let home = tempfile::tempdir().unwrap();
+    for (action, extra) in [("start", None), ("stop", None), ("destroy", Some("--yes"))] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_relish"));
+        command.args(["local", action, "--name", "gone", "-o", "json"]);
+        command.args(extra);
+        let output = command
+            .env("RELIABURGER_HOME", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5), "{action}: {output:?}");
+        assert!(output.stderr.is_empty(), "{action}: {output:?}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{action}: {error}: {output:?}"));
+        assert_eq!(envelope["ok"], false, "{envelope}");
+        assert_eq!(envelope["command"], format!("local {action}"), "{envelope}");
+        assert_eq!(envelope["error"]["code"], "not_found", "{envelope}");
     }
 }

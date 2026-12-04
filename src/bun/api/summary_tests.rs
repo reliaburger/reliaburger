@@ -176,7 +176,7 @@ fn fresh(reports: Vec<StateReport>) -> AggregatedState {
             .into_iter()
             .map(|report| (report.node_id.clone(), report))
             .collect(),
-        stale_nodes: Vec::new(),
+        stale_nodes: Default::default(),
         stale_since: HashMap::new(),
         capabilities: HashMap::new(),
         readiness: HashMap::new(),

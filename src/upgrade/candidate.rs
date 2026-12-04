@@ -40,6 +40,7 @@ impl Candidate {
         })
         .await
         .map_err(std::io::Error::other)??;
+        // BLOCKING-OK: the caller must close this handle before the candidate runs (Linux won't exec a file open for writing), so its close can't be deferred to the blocking pool; an upgrade is rare and the file is still linked
         Ok((Self(path), tokio::fs::File::from_std(file)))
     }
 

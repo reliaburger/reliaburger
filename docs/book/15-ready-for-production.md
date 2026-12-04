@@ -775,6 +775,23 @@ lowest free memory in any of the 117 was 0.7 GiB, and the kernel killed nothing 
 tests' own memory-limited cgroups. No 26.04 snapshot has fired yet, because no passing run
 reached minute 36. So the job is required again.
 
+The crate kept growing, and "no swap at all" stopped being enough. On 1 December the 26.04
+job failed three times in one day, each time within five minutes of starting: the kernel killed the
+one rustc building the lib tests at 15.2 GB resident, on a 15.7 GB runner with `/` on the
+snapshot. Runners with swap built the same commits and paged 0.8 to 2.6 GB out at that peak.
+We measured that rustc in a Lima VM with CI's toolchain and flags. It peaked at 15.6 GB with
+four jobs, and the obvious knobs barely moved it: two jobs gave 14.8 GB, one job 14.1 GB at
+80 seconds more, no debug info at all 14.9 GB, and 64 or 1,024 codegen units 14.9 and 15.4
+GB. Most of that memory is the compiler's picture of the whole crate, built before code
+generation starts, so cutting the code into more or fewer pieces doesn't shrink it. The host
+needed swap that never touches the snapshot. That's zram: a block device in memory that
+compresses whatever is written to it, so a page swapped out costs a fraction of its size and
+no disk write at all. Some 24.04 runners on the snapshot already came with 3 GiB of it, and
+used it. Now `give-swap` sets up zram wherever `/` is on device-mapper, installing the kernel
+module if the image leaves it out, at a higher priority than any swap file. In the VM, cut
+down with reserved huge pages to 14.7 GB, the build was killed at 14.3 GB without it, just
+as in CI, and passed with it in 4 minutes 39 seconds, with 1.7 GB in zram at the peak.
+
 Coverage finds unvisited code. It does not tell us whether an assertion is useful, whether a
 webhook test accidentally exercised startup, or whether a five-second performance limit is
 portable. The audit found all three in a suite with lots of coverage. Read the uncovered
@@ -9746,6 +9763,396 @@ looks the same from the turn's side, and only a thread snapshot tells the
 two apart. #1853's snapshot did: no worker was blocked there. The others
 had no snapshot, so some of their history may be this instead.
 
+#### The close that stopped the clock
+
+0.3.4's eight-hour jobs final had one slow turn, and it didn't fit the
+story the last few sections told (#2565). A `consumer_sync/activate`
+turn took 1,073 ms against its 1 s budget. The step waited on a discovery
+journal write, a `spawn_blocking` save and fsync, under
+`timeout_at(turn_deadline)`, which was 500 ms away. The write took
+1,083 ms. So the timer fired about 570 ms late, in the same 10 ms as the
+fsync finished. Why would a timer care when an fsync finishes?
+
+The watchdog's snapshot answered half of it. No thread was in
+`epoll_pwait`. Tokio has no timer thread of its own: a worker with
+nothing to run parks, and one parked worker at a time holds the *driver*,
+the `epoll` wait that also sleeps until the next timer is due. When that
+worker wakes, it lets go of the driver and runs whatever woke it. Another
+worker takes the driver over only when it parks in turn. So if the
+worker that last held the driver picks up a task that blocks, and every
+other worker is asleep on its own condition variable, nobody waits on
+`epoll` and nobody fires timers. Every deadline in the process is late
+by however long that task blocks. The loop's code did nothing wrong
+again; it just had nobody to wake it. When the fsync finished, its
+blocking thread woke a worker from outside the runtime, that worker
+parked on the driver, and the overdue timer fired at once.
+
+The other half was two threads in `D`, both behind the ext4 journal. One
+was in `close()`, inside `ext4_orphan_del`: the last close of a file
+someone had already deleted, so the kernel was freeing the inode there
+and then. The other was in an 8 KiB `read()`, updating the file's access
+time. Which files? The snapshot gave the syscall and its first argument,
+`fd 0x4f`, and nothing more.
+
+So the snapshot now resolves it. For a thread in `D` whose syscall takes
+a file descriptor first (`read`, `close`, `fsync` and the rest of
+`FD_SYSCALLS`), it reads the link `/proc/self/task/<tid>/fd/<fd>`. A
+thread shares its process's descriptor table, so that's the same link as
+`/proc/<pid>/fd/<fd>`, and it fits the fake `/proc` tree the tests
+already build:
+
+```
+bun:   tid 1127 tokio-runtime-w D wchan=jbd2_log_wait_commit syscall=read(0x90, 0xffff8000, 0x2000) fd 144 -> /var/lib/reliaburger/logs/web/segment-17.log
+```
+
+The kernel marks an unlinked file's path ` (deleted)`, which is exactly
+the hint the close case needs. Except the close case can't have it.
+`close()` takes the descriptor out of the table first and only then
+drops the file, so a thread stuck freeing the inode has nothing left to
+resolve. The snapshot says `fd 79 -> not open: a close has already
+released it` rather than nothing, and
+`a_close_in_flight_has_already_let_go_of_its_fd` pins that. Only threads
+in `D` are resolved: one sleeping in `read()` is waiting on a pipe or a
+socket, not on the disk.
+
+That left us hunting for the close by reading code. A blocking-call rule
+already caught every `std::fs` call in async code, so this had to be
+something it couldn't see, and there was a big one. A `tokio::fs::File`
+does its reads and writes on the blocking pool, but it has no `Drop` of
+its own: dropped while idle, it closes its file on whatever thread drops
+it. In async code that's a worker. Usually a close costs nothing. The
+last close of a deleted file costs a journal commit.
+
+The best match was in task-array result compaction, which the jobs tier
+runs after every finished run. `compact_run` rewrites a run's results on
+the blocking pool and unlinks its ledger and live index. Then, back in
+async code, `indexes.insert(batch_id, index)` put the compact index in
+the map and dropped the old `Arc<TaskResultIndex>` it returned, which
+held the live index's `std::fs::File`, now deleted. That's
+`ext4_orphan_del` on a worker, once per finished run. The ledger writer
+had the same shape when a run's directory was removed under it, and the
+snapshot export's spool, a `NamedTempFile` that deletes itself on drop,
+did it with a file that can be gigabytes. The 8 KiB read we couldn't
+place: every 8 KiB read we found already ran on the blocking pool, so
+that one stays open until the new snapshot names it.
+
+The fix is a wrapper, `DropOffRuntime<T>`, which does for any value what
+`ScopedDir` already did for a directory (#1871): when it's dropped inside
+a runtime, it hands the value to the blocking pool to be dropped there.
+
+```rust
+pub struct DropOffRuntime<T: Send + 'static> {
+    value: ManuallyDrop<T>,
+}
+
+impl<T: Send + 'static> Drop for DropOffRuntime<T> {
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs once, and nothing reads `self.value` after
+        // this; it is the only place the value is taken out.
+        let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || drop(value));
+            }
+            Err(_) => drop(value),
+        }
+    }
+}
+```
+
+`Drop::drop` gets `&mut self`, a borrow, but `spawn_blocking` needs to
+own the value to move it to another thread. You can't move a field out
+of a borrow; Rust would be left with a half-empty struct whose own drop
+then runs on a value that's gone. `ManuallyDrop<T>` is a wrapper the
+compiler never drops by itself, and `ManuallyDrop::take` moves the value
+out of it. That's `unsafe` because nothing stops you taking it twice, so
+the `SAFETY` comment says why we don't: `drop` runs exactly once. The
+other way is an `Option<T>` and `take()`, which is safe but makes every
+`Deref` handle a `None` that can't happen. `T: Send + 'static` is what
+`spawn_blocking` demands: the value crosses threads, and it mustn't
+borrow anything that could die first.
+
+The wrapper derefs to the value, and passes `AsyncRead`, `AsyncWrite`
+and `AsyncSeek` through, so a wrapped file still streams through axum's
+`ReaderStream`. Async code opens files with
+`crate::off_runtime_drop::open` (and `create`, `open_with`, `from_std`),
+which wrap at once. The compaction drops its replaced indexes through
+it, `delete_unknown` pulls the forgotten ones out of the map with
+`HashMap::extract_if` (it removes and yields every entry the closure
+picks) and wraps them, and a ledger writer's task returns its ledger
+wrapped, because a `JoinHandle` dropped early leaves the task to drop its
+own output, on a worker. The capture-file readers, the registry's blob
+download, which garbage collection may delete mid-stream, and the log
+archive download open their files the new way too.
+
+One file is deliberately left alone. An upgrade candidate's handle must
+be closed before the candidate runs, because Linux won't exec a file
+that's open for writing, so a close that happens "later, somewhere else"
+would turn into `ETXTBSY`. It carries a `BLOCKING-OK` tag saying so.
+
+"Later, somewhere else" bit the snapshot spool too, more quietly
+(#2600). A drop through the wrapper is detached: `spawn_blocking` queues
+the drop and the caller carries on without its `JoinHandle`. So
+`export_snapshot` could return while its spool file still existed, and
+on a loaded host the test that checks the spool is empty afterwards
+found one file left. The test was right to ask. The sweep exports one
+snapshot after another, and each export sizes its spool quota from the
+filesystem's free space, which a previous archive of gigabytes still
+held. So the wrapper gained `drop_and_wait`, an `async fn` that takes
+`self` by value, sends the value to the blocking pool and awaits that
+task:
+
+```rust
+pub async fn drop_and_wait(self) {
+    let mut this = ManuallyDrop::new(self);
+    // SAFETY: `this` is never dropped, so this is the only take.
+    let value = unsafe { ManuallyDrop::take(&mut this.value) };
+    // ... no runtime: drop in place and return
+    let _ = tokio::task::spawn_blocking(move || drop(value)).await;
+}
+```
+
+Taking the value out needs the same trick as `drop`, plus one more
+step. A method that takes `self` would run `Drop` on it when it returns,
+and that `Drop` would take the value a second time. Wrapping `self` in
+its own `ManuallyDrop` switches that drop off. `export_snapshot` now
+runs the upload, manifest and receipt in `publish_spooled`, which
+borrows the spool, and whatever that returns, it awaits
+`spooled.drop_and_wait()` before returning. The only path left to the
+detached drop is a cancelled export, whose future is dropped mid-await,
+and the next sweep's `clear_spool` covers that.
+
+The rule learnt two things. It now flags opening a `tokio::fs::File` in
+async code, awaited or not, since the await only covers the open. And it
+flags synchronous reads on a handle the code already holds:
+`.read(buf)`, `.read_to_end`, `.read_exact`, `.read_line`, `std::io::copy`.
+Those names belong to tokio's `AsyncReadExt` too, and a tokio read
+needn't be awaited where it's written: one is handed to `select!`, another
+to `timeout`. Without types, the rule tells them apart the way the
+compiler does, by what's in scope: a method only means `std::io::Read`'s
+if that trait is imported, so the rule looks for these reads only in
+files that import `Read`, `BufRead` or `FileExt`. `.read()` with no
+argument is a lock, and `.read(true)` is an `OpenOptions` builder, so
+neither counts. It doesn't follow a synchronous helper that reads this
+way: every decoder reads an in-memory buffer with the same methods, and
+a helper that opens its own file is caught by the open already.
+
+Then it learnt to flag dropping a `std::fs::File` in async code, at
+least where the type is written down. An async function that takes a
+`File` by value owns it, and closes it when it returns, on a worker. So
+does one that binds `let file: File`, or a `BufReader<File>`, or an
+`Option<File>`: the rule walks the type's generic arguments, stops at a
+reference (a borrow drops nothing) and stops at `DropOffRuntime`. The
+other way a file reaches async code is back from the blocking pool, so
+the rule also looks at each closure it hands to `spawn_blocking`. One
+that declares `-> io::Result<File>`, or whose last expression is a
+`File::open`, an `OpenOptions` chain's `.open()`, or one of those behind
+`?`, `Ok(..)` or `.map_err(..)`, returns a file for async code to drop.
+`File::open(path).map(DropOffRuntime::new)` doesn't count: by then it's
+wrapped.
+
+`syn` parses a closure's return type into a `syn::ReturnType`, an enum
+with two variants: `Default` when none is written and `Type(arrow, ty)`
+when one is. That's why the check is a `match`, one arm per variant:
+
+```rust
+let returns_file = match &closure.output {
+    syn::ReturnType::Type(_, ty) => self.owns_std_file(ty),
+    syn::ReturnType::Default => self.opens_std_file(&closure.body),
+};
+```
+
+The first pass over the crate found four such files, all in the
+`relish` quickstart: an anonymous `tempfile()` bundle, built on the
+blocking pool and handed to a Lima or SSH child as its standard input.
+That's the `ext4_orphan_del` shape exactly, but in a CLI that has no loop
+to stall, so they joined the baseline with the CLI's other sites. Bun
+had none left.
+
+A cold review found two holes and one false alarm. The parameter check
+ran for free functions and `impl` methods, but not for a trait's default
+`async fn` body, nor for an `async |file: File|` closure, so both now
+check their parameters the same way. The false alarm was the fix itself:
+`async fn f(file: File) { spawn_blocking(move || drop(file)).await }`
+hands the file to the pool, which closes it there, yet the rule flagged
+it and would have asked for a `BLOCKING-OK`. Before it checks a
+function's parameters, the rule now walks the body once with a second,
+smaller `Visit` implementation, `HandedOff`, which collects every name
+mentioned in a closure handed to `spawn_blocking` or one of the other
+off-runtime calls. A parameter on that list isn't a hit. `HandedOff`
+holds a shared borrow of the main visitor (`&'v FileVisitor<'a>`), so it
+can ask the same `off_runtime_function` question without copying the
+rules. The borrow ends before the main visitor records anything, which
+needs `&mut self`, and the compiler checks that order for us. Without
+types it can't follow a move, so a file handed off on one branch and
+dropped on the other still passes. That trade favours fewer false
+alarms over catching every last drop.
+
+What it still can't see is a value that holds a file with no type
+written where async code gets it: the `Arc<TaskResultIndex>` above looks
+like any other `Arc`, and `let index = spawn_blocking(..).await?` says
+nothing about what came back. That needs types, and those we wrapped by
+hand.
+
+The test is the first in the loop harness to show the 0.3.4 shape
+exactly. `a_close_stalled_on_another_task_does_not_hold_a_consumer_turn_past_its_deadline`
+runs the agent on a two-worker runtime, stalls a consumer step's journal
+write well past the deadline, and has a sibling task wake on a timer and
+drop a handle whose close holds its thread for 1.5 s. Woken by a timer,
+the sibling runs on the worker that was driving the timers. Dropped
+plainly, the worst turn took 1.70 s in six runs out of six. Dropped
+through `DropOffRuntime`, every turn ended at its deadline. We kept only
+the passing version: the failing one pins which worker tokio picks, and
+that's tokio's to change.
+
+#### The line that stopped the clock
+
+The next blocking call on a worker came from the one place every
+subsystem shares: its diagnostics (#2592). Profiling #1412's hollow
+fleet on a busy Mac Studio, with Bun's stderr redirected to a file on a
+loaded disk, `sample` found 900 to 1,800 samples in `Stderr::write_all`
+on tokio workers. Each `eprintln!` waited tens of milliseconds in
+`write(2)`, every apply phase grew by 10 to 100 ms, and the whole process
+stalled for up to 5 s at a time. It looked like lock contention. It was
+the logs.
+
+There's nothing wrong with `eprintln!` itself. It formats the line and
+writes it to file descriptor 2 on the thread that called it, and Rust's
+stderr is unbuffered, so a line with three arguments is several writes.
+Usually each one costs a microsecond. But stderr is whatever the
+supervisor connected: a pipe to the journal, a file, a terminal. When it
+can't keep up, the write waits, and so does the worker, the tasks queued
+behind it and, if it was the one driving tokio's timers, every deadline
+in the process. That's the close from the last section with a write in
+its place.
+
+The loop harness reproduced it the same way. A sibling task wakes on a
+timer while a consumer step's journal write is stalled and prints two
+lines to a stream whose every write takes 1.5 s. Printed on the worker,
+the worst turn took 9.2 s in five runs out of five: two lines, a few
+pieces each, 1.5 s a piece. And with a pipe nobody reads, it never ends.
+`src/diag.rs` keeps that one as a test, because it's deterministic: a
+runtime with one worker, a pipe as stderr that the test holds but never
+reads, and a task printing 2 MB of lines. Once the pipe's buffer fills,
+`write` waits for good, so the only thread that could fire the timer is
+stuck, and a 100 ms sleep never ends.
+
+The project's rule is that diagnostics are lines on stderr, with no
+logging crate, and we kept it. `tracing` or `log` would bring levels,
+targets and subscribers we don't need, and a non-blocking appender is
+something we'd still have to configure. What we needed was smaller: the
+same lines, written by a thread that isn't a worker. So Bun's code now
+prints with `crate::diag!`, which takes exactly what `eprintln!` takes:
+
+```rust
+#[macro_export]
+macro_rules! diag {
+    () => {
+        $crate::diag::emit($crate::diag::Stream::Stderr, format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::diag::emit($crate::diag::Stream::Stderr, format_args!($($arg)*))
+    };
+}
+```
+
+We met `macro_rules!` in chapter 9. `$($arg:tt)*` matches any sequence
+of tokens, and the body passes them on unchanged, so
+`diag!("bun: {error}")` captures `error` just as `eprintln!` would.
+`#[macro_export]` puts the macro at the crate's root whatever module
+defines it, which is why it's `crate::diag!` inside the library and
+`reliaburger::diag!` in `bun.rs`. `$crate` is how a macro names its own
+crate wherever it's expanded. `format_args!` is the compiler's own
+formatting macro: it doesn't build a `String`, it builds a
+`fmt::Arguments`, a value that knows how to write itself, which `emit`
+turns into a `String` only when it needs one. `diag_stdout!` does the
+same for the handful of lines Bun prints on stdout.
+
+`emit` formats the line where it's printed, which is only memory, and
+hands it to one writer thread over a bounded channel:
+
+```rust
+pub fn emit(&self, stream: Stream, args: fmt::Arguments<'_>) -> bool {
+    let mut text = fmt::format(args);
+    text.push('\n');
+    let dropped_before = self.dropped.swap(0, Ordering::Relaxed);
+    let line = Message::Line { stream, text, dropped_before };
+    match self.sender.try_send(line) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+            self.dropped.fetch_add(dropped_before + 1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+```
+
+The channel is the standard library's `std::sync::mpsc::sync_channel`,
+not tokio's: the callers are tokio tasks and plain threads alike, and
+the receiver is a plain thread. `sync_channel(8192)` makes a queue that
+holds 8,192 messages. Its `send` would wait when the queue is full, which
+is the very thing we're avoiding, so `emit` uses `try_send`, which hands
+the message back at once instead. A full queue means the writer is stuck
+behind a slow stream, and then the line is dropped and counted. A
+missing diagnostic is better than a node stalled by its own logs. In Go
+you'd write the same with a buffered channel and a `select` with a
+`default` case.
+
+The count travels with the next line that does get in. `dropped` is an
+`AtomicU64`, and `swap(0, ..)` reads it and zeroes it in one step, so the
+writer can print `bun: 7 diagnostic line(s) dropped here: the output
+stream was too slow` exactly where the gap is, not wherever it happens to
+notice. If that line doesn't get in either, the count goes back.
+`Ordering::Relaxed` is enough: the number only has to add up, and nothing
+else is published through it.
+
+Then there's what a thread of its own costs. A line still in the queue
+when the process ends is lost, so Bun waits for the writer, at most 2 s,
+before `main` returns, before it `execv`s into an upgrade and in
+`diag::exit`, which replaces the two `std::process::exit` calls on the
+upgrade-revert path. A panic flushes too, from a hook that runs before
+the default one:
+
+```rust
+let report = std::panic::take_hook();
+std::panic::set_hook(Box::new(move |info| {
+    if std::thread::current().name() != Some(WRITER_THREAD) {
+        flush(FLUSH_PATIENCE);
+    }
+    report(info);
+}));
+```
+
+`take_hook` hands back the current hook, the one that prints `thread
+'..' panicked at ..`, and the new one calls it after flushing, so the
+panic still reaches stderr directly, after the lines that led to it. The
+writer thread itself skips the flush: it would only be waiting for
+itself.
+
+None of this happens until Bun asks for it. `diag::start()` makes the
+writer, and `bun` calls it just before it builds its runtime. Before
+that, and in any process that never calls it, `diag!` is plain
+`eprintln!`. That matters more than it looks. `relish` shares library
+code with Bun, and its output stays exactly as it was. The tests' output
+is still captured by the test harness, which only sees `eprintln!`. And
+Bun's helper commands, which run before any runtime, behave as before.
+The writer also remembers which process made it. A child forked without
+an `exec` gets a copy of the queue but not of the thread, so it writes
+directly too.
+
+The change itself was mechanical: all 531 prints in Bun's code, found by
+the blocking rule's parser rather than `grep`, so test code stayed as it
+was. The rule learnt to flag the four print macros in async code
+everywhere but `relish`, and in any synchronous function async code
+calls, through the same fixed point as the file calls. The baseline
+didn't grow: there was nothing left to flag.
+
+With the writer in, the harness's stalled stream costs the loop nothing:
+`diagnostics_to_a_stalled_stream_do_not_hold_a_consumer_turn_past_its_deadline`
+ends every turn at its deadline, and with the unread pipe the 100 ms
+sleep takes 100 ms. The hollow fleet calls `diag::start()` too, so its
+numbers measure the cluster, not the disk its logs go to.
+
 #### The lock that went to the back of the queue
 
 The 24-hour memory run of the published 0.2.6 (#1417) logged a different
@@ -11293,6 +11700,147 @@ aren't a thousand tasks sharing ten threads, so that's mostly the harness
 measuring itself, and splitting the fleet across machines
 ([#1413](https://github.com/reliaburger/reliaburger/issues/1413)) is how
 we'll find out how much.
+
+### The client that timed itself
+
+The API's slowdown at 1,000 nodes
+([#1412](https://github.com/reliaburger/reliaburger/issues/1412)) didn't
+survive a closer look either, at least not as the leader's. We added an
+outside prober, a `curl` loop in its own process sending an apply to the same
+leader once a second, and timed the leader's own API layer from a request's
+arrival to its response headers. At the same moment the harness said a small
+apply took 759 ms at the median, `curl` said 20 ms and the leader said 2 to
+55 ms. The harness's client ran on the fleet's tokio runtime, next to a
+thousand hollow agents keeping seven cores busy, and a 50 ms sleep in that
+process woke up as much as 1.8 s late. The client was timing its own queue for
+a worker thread.
+
+So the client moved out. `hollow_api_client` is another test in the same
+binary, marked `#[ignore = "subprocess fixture for run_fleet's API client"]`,
+and the harness starts it the way it starts the council: the test binary runs
+itself with `--exact hollow_api_client --ignored`. The parent writes the
+configs into a temporary directory, the child applies them in name order and
+prints one `hollow-apply <microseconds>` line each, and the parent reads them
+back. The child has a runtime of its own and nothing else on it, and its
+startup happens before the clock starts.
+
+The fleet's starvation didn't stop mattering, though; it just stopped hiding.
+A task on the fleet's runtime now sleeps 50 ms over and over and adds up how
+late each sleep wakes, per phase, into the report's `fleet_runtime_lag`. A
+starved fleet now shows up as a starved fleet.
+
+### One node's share
+
+The profile did find real work on the leader that grew faster than the fleet.
+Every placement reconciler polls `GET /v1/placements/{node}` every two
+seconds, so a thousand nodes send about 500 polls a second. Each poll cloned
+the desired state, then walked every app's placements to find the polling
+node's, and for every app called `rollout::app_shares`, which works out the
+rollout share of *every* node the app is placed on, so that `plan_release`
+could plan them all and the handler could keep one. That's O(N) work for one
+poll and O(N²) a second. It also held the borrow of the aggregated reports'
+`watch` channel through all of it, and checked report freshness with
+`stale_nodes.contains`, a linear scan of a `Vec`, reading the clock once per
+check.
+
+None of that work depends on which node is asking. So it's done once per
+change, in a `PlacementIndex` (`src/cluster/placement_index.rs`) that the API
+state keeps behind a `tokio::sync::Mutex`. It holds two things: each node's
+apps and their ordinals, and, for each app whose spec is rolling out, the set
+of nodes the rollout holds back. A poll looks its node up in both.
+
+The hard part of any cache is knowing when it's stale, and here the types
+did most of it for us. The desired state keeps its big collections in
+`Shared<T>`, the copy-on-write wrapper from chapter 2: writing through one
+calls `Arc::make_mut`, which copies the value first if anyone else holds a
+handle on it. The index keeps a handle on every collection it was built from,
+so the state machine can never change one in place under it; any change makes
+a new allocation at a new address, and `Shared::ptr_eq` comparing two
+pointers is a complete change check:
+
+```rust
+fn refresh(&mut self, inputs: &PlacementInputs, now: Instant) {
+    let nodes_current = self
+        .nodes
+        .as_ref()
+        .is_some_and(|index| Shared::ptr_eq(&index.built_from, &inputs.scheduling));
+    if !nodes_current {
+        self.nodes = Some(NodeIndex::build(&inputs.scheduling));
+    }
+    let Some(reports_rx) = self.reports_rx.as_mut() else {
+        return;
+    };
+    // A closed channel keeps its last value, so it never changes again.
+    let reports_changed = reports_rx.has_changed().unwrap_or(false);
+    let holds_current = !reports_changed
+        && self
+            .holds
+            .as_ref()
+            .is_some_and(|holds| holds.is_current(inputs, now));
+    if !holds_current {
+        self.holds = Some(Holds::build(inputs, reports_rx, now));
+    }
+}
+```
+
+The reports side uses the index's own `watch::Receiver`. Each receiver
+remembers the last version it marked as seen, `has_changed()` asks whether
+the sender has published since, and `borrow_and_update()` reads the value
+and marks it seen in one go. Holding the handle (and keeping the old
+pointer alive) costs something: the next write to `scheduling` copies the map
+instead of changing it in place. That's one copy per scheduling change,
+against 500 walks a second.
+
+Time was the change we nearly missed. A report counts as fresh until its
+receive deadline, and nothing publishes when a deadline passes, so a snapshot
+can say "fresh" at one poll and "stale" at the next without changing. The old
+code read the clock on every check and saw it; a cache that waited for a
+publish wouldn't. So the holds remember the earliest deadline among the
+reports they read as fresh, and `is_current` returns false once `now` reaches
+it. `Option::is_none_or` keeps that a single line:
+`self.valid_until.is_none_or(|until| now < until)` is true for `None` (no
+deadline to wait for) and otherwise asks the closure.
+
+Building the holds copies each rolling app's node shares out of the reports
+inside one short borrow, and plans from the copies once it's dropped. A
+`watch::Ref` holds the channel's read lock, and the project's rule (#1273) is
+to never sit on one while doing anything else. In steady state no app is
+rolling (a scale change keeps the released spec, so `rollout_gate` returns
+`None` before anything reads a report), and the leader's placement work comes
+down to a hash lookup and a clone of the node's own specs. The handler
+stopped cloning the desired state too: it copies what it serves out through
+`read_desired`, the closure-taking read from chapter 2, in one snapshot.
+
+The answer had to stay exactly what it was, so the test keeps the old
+per-poll function in the test module as an oracle. A proptest generates
+histories of up to five steps, each a random desired state (some specs
+missing, released and failed rollouts), a random report snapshot (stale
+nodes, unhealthy instances, nodes converged on other versions) and a clock
+that only moves forward, sometimes keeping the last step's state or reports
+so the cache has something to get wrong. One long-lived index answers every
+node at every step, and each answer must match the oracle's. To check the
+test could tell, we broke the deadline check on purpose, and proptest found a
+failing history on its first run.
+
+The other fix was small. `stale_nodes` became a `HashSet<NodeId>`, so
+freshness is a hash lookup, and `report_is_fresh_at(node, now)` takes the
+caller's clock reading. Two other places that built a temporary `HashSet`
+from the old `Vec` on every pass now use the field as it is.
+
+The same run on the same Mac Studio, a few hours apart, before and after:
+
+| | 500, before | 500, after | 1,000, before | 1,000, after |
+|---|---|---|---|---|
+| Small applies, p50 / p99 | 23 / 45 ms | 19 / 28 ms | 1,465 / 2,145 ms | 30 / 143 ms |
+| Council CPU, steady (one core = 100%) | 24% | 20% | 77% | 57% |
+| Fleet's 50 ms sleeps, latest wake-up during the applies | not measured | 0.6 s | not measured | 1.7 s |
+
+The applies fell by fifty times at 1,000 nodes, and most of that is the
+client leaving the fleet's process: in the same phase the fleet's sleeps woke
+up to 1.7 s late, 52 s late in all over 244 sleeps. The council's 20 points of
+CPU are the index. The fleet is still a thousand agents on eighteen cores,
+which is #1413's problem, and the report listener's connection resets at
+1,000 nodes are still there too.
 
 ## Files nobody could read
 

@@ -6,10 +6,14 @@ use std::net::Ipv4Addr;
 use anyhow::{Result, bail};
 
 use super::ssh::SshTarget;
+use crate::config::node::NodeProfile;
 
 const GIB_IN_KIB: u64 = 1024 * 1024;
 /// A "2 GiB" VM reports a little less than 2 GiB, because the kernel keeps some.
 const MINIMUM_MEMORY_KIB: u64 = 1900 * 1024;
+/// A "1 GB" cloud VM, such as Google's e2-micro, reports a little under
+/// 1 GiB: the lite profile's floor (#2561).
+const MINIMUM_LITE_MEMORY_KIB: u64 = 900 * 1024;
 const MINIMUM_DISK_KIB: u64 = 10 * GIB_IN_KIB;
 const MINIMUM_CPUS: u32 = 2;
 const MINIMUM_KERNEL: (u32, u32) = (5, 8);
@@ -106,7 +110,7 @@ impl Facts {
     ///
     /// `resuming` is true once this operation has started changing the
     /// machine, when `/etc/reliaburger` is its own work rather than someone's.
-    pub fn problems(&self, resuming: bool) -> Vec<String> {
+    pub fn problems(&self, resuming: bool, profile: NodeProfile) -> Vec<String> {
         let mut problems = Vec::new();
         if !self.sudo {
             problems.push("needs passwordless sudo for the login user".to_owned());
@@ -138,11 +142,23 @@ impl Facts {
         if self.cpus < MINIMUM_CPUS {
             problems.push(format!("has {} CPU cores; 2 are needed", self.cpus));
         }
-        if self.memory_kib < MINIMUM_MEMORY_KIB {
-            problems.push(format!(
-                "has {} MiB of memory; 2 GiB is needed",
-                self.memory_kib / 1024
-            ));
+        let memory = self.memory_kib / 1024;
+        match profile {
+            NodeProfile::Standard if self.memory_kib < MINIMUM_MEMORY_KIB => {
+                // Say when the lite profile (#2561) would take this machine.
+                let lite = if self.memory_kib >= MINIMUM_LITE_MEMORY_KIB {
+                    ", or 1 GiB with --profile lite"
+                } else {
+                    ""
+                };
+                problems.push(format!("has {memory} MiB of memory; 2 GiB is needed{lite}"));
+            }
+            NodeProfile::Lite if self.memory_kib < MINIMUM_LITE_MEMORY_KIB => {
+                problems.push(format!(
+                    "has {memory} MiB of memory; 1 GiB is needed with --profile lite"
+                ));
+            }
+            _ => {}
         }
         if self.disk_kib < MINIMUM_DISK_KIB {
             problems.push(format!(
@@ -220,6 +236,7 @@ fn kernel_is_supported(release: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::node::NodeProfile::{Lite, Standard};
 
     const GOOD: &str = "os=ubuntu\nkernel=6.8.0-45-generic\narch=aarch64\ncpus=4\n\
         memory_kib=8000000\ndisk_kib=40000000\ncgroup2=yes\nsystemd=yes\nsudo=yes\n\
@@ -243,7 +260,10 @@ mod tests {
 
     #[test]
     fn a_suitable_machine_has_no_problems() {
-        assert_eq!(Facts::parse(GOOD).problems(false), Vec::<String>::new());
+        assert_eq!(
+            Facts::parse(GOOD).problems(false, Standard),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -257,7 +277,7 @@ mod tests {
             ("disk_kib=1000", "10 GiB is needed"),
             ("used=yes", "already has /etc/reliaburger"),
         ] {
-            let problems = with(line).problems(false);
+            let problems = with(line).problems(false, Standard);
             assert!(
                 problems.iter().any(|problem| problem.contains(expected)),
                 "{line}: {problems:?}"
@@ -268,20 +288,52 @@ mod tests {
             ("cgroup2", "cgroup v2"),
             ("systemd", "systemd"),
         ] {
-            let problems = without(key).problems(false);
+            let problems = without(key).problems(false, Standard);
             assert!(problems.iter().any(|problem| problem.contains(expected)));
         }
-        assert_eq!(Facts::parse("").problems(false).len(), 9);
+        assert_eq!(Facts::parse("").problems(false, Standard).len(), 9);
     }
 
     #[test]
     fn a_two_gib_vm_is_enough_despite_what_the_kernel_keeps() {
-        assert!(with("memory_kib=2014000").problems(false).is_empty());
+        assert!(
+            with("memory_kib=2014000")
+                .problems(false, Standard)
+                .is_empty()
+        );
+    }
+
+    /// #2561: a "1 GB" cloud VM (e2-micro, t4g.micro) reports a little
+    /// under 1 GiB. The lite profile takes it; standard refuses it and says
+    /// lite would do.
+    #[test]
+    fn a_one_gib_machine_is_enough_for_the_lite_profile_only() {
+        let micro = with("memory_kib=980000");
+        assert!(micro.problems(false, Lite).is_empty());
+        let problems = micro.problems(false, Standard);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("2 GiB is needed, or 1 GiB with --profile lite")),
+            "{problems:?}"
+        );
+        let half = with("memory_kib=500000").problems(false, Lite);
+        assert!(
+            half.iter()
+                .any(|problem| problem.contains("1 GiB is needed")),
+            "{half:?}"
+        );
+        // Too small for either: standard doesn't suggest lite.
+        let half = with("memory_kib=500000").problems(false, Standard);
+        assert!(
+            half.iter()
+                .all(|problem| !problem.contains("--profile lite"))
+        );
     }
 
     #[test]
     fn a_machine_this_setup_started_can_be_resumed() {
-        assert!(with("used=yes").problems(true).is_empty());
+        assert!(with("used=yes").problems(true, Standard).is_empty());
     }
 
     #[test]
@@ -299,7 +351,7 @@ mod tests {
         let peers: [Ipv4Addr; 1] = ["10.0.0.2".parse().unwrap()];
         assert!(Facts::parse(GOOD).warnings(&peers).is_empty());
         let facts = with("ufw=yes\nforward_drop=yes");
-        assert!(facts.problems(false).is_empty());
+        assert!(facts.problems(false, Standard).is_empty());
         let warnings = facts.warnings(&peers);
         assert!(warnings[0].contains("10.0.0.2"));
         assert!(warnings[1].contains("FORWARD"));

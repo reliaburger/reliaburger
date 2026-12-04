@@ -70,6 +70,11 @@ QUEUE_SKIPPED_JOBS = ("portable macOS",)
 # The job ci.yml starts only for a closed pull request; any real run skips it.
 SKIPPED_JOB = "closed pull request"
 
+# Jobs only a pull request selects: a push or nightly run skips them, and
+# may stand in anyway. A train's gate PR waits for the appliance's QEMU
+# tests (#2484); a push has no appliance run to wait for.
+PULL_REQUEST_JOBS = ("appliance image on the gate PR",)
+
 # The only attempt whose green counts: anything later is a re-run.
 FIRST_ATTEMPT = 1
 
@@ -141,7 +146,8 @@ def run_problems(run, jobs, commit, repository, events=FULL_EVENTS):
     for name, seen in sorted(conclusions.items(), key=lambda item: str(item[0])):
         if name in REQUIRED_JOBS:
             continue
-        allowed = ("skipped",) if name == SKIPPED_JOB else ("success",)
+        allowed = ("skipped",) if name == SKIPPED_JOB else \
+            ("success", "skipped") if name in PULL_REQUEST_JOBS else ("success",)
         if any(conclusion not in allowed for conclusion in seen):
             found.append(f"job {name!r} finished as {', '.join(map(str, seen))}")
     return found

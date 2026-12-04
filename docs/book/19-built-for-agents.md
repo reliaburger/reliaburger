@@ -4582,8 +4582,8 @@ tag's `server.json`, the published `candidate.json` (refused unless its
 SHA-256 is the qualified digest), and adds one `mcpb` package per platform
 with the digest the record holds, using `scripts/release/mcp_registry.py`.
 It never hashes a bundle itself, so it can't disagree with what was
-qualified. The job only writes the entry: publishing needs the maintainer's
-GitHub login to the organisation, so it keeps the file as an artefact.
+qualified. The job only writes the entry, and keeps it as an artefact for
+the job after it.
 
 Publishing it is one command, `make mcp-registry-publish TAG=v0.2.8`, and
 it trusts the artefact no more than the job trusted its inputs. A
@@ -4598,6 +4598,33 @@ dots, and the middle one is JSON with an `exp` time, so checking it needs no
 network. The tests put fake `gh` and `mcp-publisher` scripts first on
 `PATH`, the trick `test_homebrew.py` uses, so they never reach GitHub or the
 registry.
+
+That command turned out to be the wrong place to publish from. The
+registry hands out the `io.github.reliaburger/` namespace only to an owner
+of the organisation, and `mcp-publisher login github` signs in through a
+GitHub App whose user tokens can't read organisation roles, so the registry
+saw no organisation and refused with a 403
+([authentication](https://modelcontextprotocol.io/registry/authentication)).
+It wasn't even reachable for a while: a merge kept `mcp-registry-publish`
+in the Makefile's `.PHONY` list and dropped its rule, so `make` said
+"Nothing to be done" and did nothing. A test now fails on any `.PHONY` name
+without a rule.
+
+What can prove the organisation is GitHub Actions' OIDC token: a short-lived
+JWT GitHub mints for a job that asks for `id-token: write`, signed by GitHub
+and naming the repository and its owner. So publishing moved into
+`promote.yml`, as an `mcp-registry-publish` job after the entry's
+([publishing from GitHub Actions](https://modelcontextprotocol.io/registry/github-actions)).
+It has that one extra permission and nothing else: no write token, no
+secret. It installs a pinned `mcp-publisher` release, checking the
+archive's SHA-256 before unpacking it, and runs the same script with two new
+flags: `--entry`, to check the file the previous job wrote instead of
+looking for a finished run (this one hasn't finished), and `--login
+github-oidc`, which always logs in with the job's own token rather than
+trusting one saved on disk. The checks are the same ones, so a release
+reaches the registry only with the bundles that were qualified. The `make`
+target stays for publishing a tag by hand, with an owner's token saved by
+`mcp-publisher login github --token`.
 
 A bundle installed from a desktop client has no shell to pass `--endpoint`
 from, so the manifest's `user_config` declares two settings the client
@@ -5488,29 +5515,130 @@ first arm and every other `setup` falls through to `Interactive`. The guard
 doesn't weaken the exhaustiveness check: `Command::Setup(_)` still has to be
 covered by an arm without one.
 
-Teardown differs by kind of cluster. A laptop cluster has a command, `relish
-local destroy`; one built over SSH doesn't yet, and the honest thing is to say
-so rather than print `null`. That's an internally tagged enum:
+Teardown is a command for both kinds of cluster: `relish local destroy` for
+a laptop, and `relish setup --ssh MACHINES --remove` for one built over SSH,
+which "Taking it back off" below builds. It started as an internally tagged
+enum with a second variant, `Manual { chapter, reason }`, because when the
+report first shipped there was no command for an SSH cluster, and saying so
+beat printing `null`. With that variant gone it has one:
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Teardown {
     Command { run: String },
-    Manual { chapter: String, reason: String },
 }
 ```
 
 which serialises as `{"kind": "command", "run": "relish local destroy --name
-laptop --yes"}` or `{"kind": "manual", "chapter": "getting-started",
-"reason": "..."}`. An agent reads `kind` and knows whether it has a command to
-quote or steps to walk through. Here, unlike the envelope earlier in this
-chapter, internal tagging is exactly right: the tag is a real field with a
-fixed set of values, not a `bool` serde can't use as one.
+laptop --yes"}`. A one-variant enum looks odd, but it keeps `kind` in the
+JSON, so an agent that matches on it today still matches tomorrow, and a
+new kind would be a deliberate change with a snapshot to show it. Rust lets
+you destructure a one-variant enum without a `match`, because the pattern
+can't fail (it's *irrefutable*):
+
+```rust
+let Teardown::Command { run } = &self.teardown;
+writeln!(f, "  remove it: {run}")?;
+```
+
+Add a second variant and that line stops compiling, which is the reminder
+you'd want. Here, unlike the envelope earlier in this chapter, internal
+tagging is exactly right: the tag is a real field with a fixed set of values,
+not a `bool` serde can't use as one.
 
 The human lines come from the same struct, through its `Display`, which
 `print_output` uses for `-o human`. One type, two renderings, so they can't
 disagree about what was built.
+
+### Taking it back off
+
+Until 0.3.5 (#2574) the playbook's last step, for a cluster over SSH, was
+"read the getting-started chapter and give your human its steps for each
+machine": stop the unit, unmount, `rm -rf` four paths, reboot. An agent can
+paraphrase four steps wrongly, and a human has to type them on every
+machine. Now setup takes the cluster back off with the same flag `relish
+agent setup` uses to undo itself:
+
+```sh
+relish setup --ssh ubuntu@10.0.0.1,ubuntu@10.0.0.2 --remove --yes
+```
+
+We didn't put it under `relish local`. That command manages VMs on this
+computer, and it refuses an SSH cluster on purpose: `relish local destroy`
+reaching out to someone's servers would be a much bigger thing than its name
+says. And we made the machines an argument rather than reading them from
+this computer's state, for two reasons. The person sees exactly which hosts
+lose their data before they say yes, and the command still works when the
+state is already gone, which is what makes it safe to run twice.
+
+It follows setup's own order of care. Every machine is checked first, over
+the same `BatchMode` SSH and passwordless `sudo`, and a machine that fails
+its check stops everything before anything changes. Without `--yes` a person
+at a terminal sees what was found on each machine and is asked; anyone else
+gets that plan and nothing changes. Then each machine runs one script as
+root, and prints one line as it finishes:
+
+```text
+removed ubuntu@10.0.0.1 (unit, config, data, binaries, workloads, firewall, forwarding, ebpf)
+ubuntu@10.0.0.2 is already clean
+deleted this machine's state for the cluster (/home/me/.reliaburger/clusters/servers) and its saved context
+```
+
+The script, `MACHINE_SCRIPT` in `src/relish/quickstart/server_removal.rs`,
+first prints `found=` and what it saw, then follows the manual's steps and
+does the reboot's work itself. The reboot had been doing three jobs. Bun's
+unit has `KillMode=process`, so stopping Bun leaves its workloads running
+(that's what lets a restart keep them); the script kills whatever is left in
+the `reliaburger` cgroup. The perimeter firewall lives in the kernel, not in
+a file; the script deletes every nftables table whose name starts with
+`reliaburger`, and the two iptables `FORWARD` rules for container `veth`s.
+And the eBPF programs stay attached while their links are pinned in
+`/sys/fs/bpf`; removing the pins detaches them.
+
+One rule is stricter than the manual was. A workload's volume can be a bind
+mount of a host directory, so `rm -rf` through a mount that didn't come off
+deletes the host's files. The script unmounts everything under
+`/var/lib/reliaburger` and `/run/reliaburger`, deepest first, looks again,
+and if anything is still mounted it stops before `rm` and says what.
+
+The script takes two arguments, the mode (`check` or `remove`) and a root
+that prefixes every path. On a machine the root is empty. In the unit tests
+it's a placeholder that a stand-in `ssh` replaces with a temporary directory
+per destination, with stand-ins for `systemctl`, `nft`, `iptables`,
+`findmnt` and `umount` first on `PATH`. So the tests run the real script,
+quoting and all, against a fake machine: it removes what setup left and
+nothing beside it, finds nothing the second time, and refuses to delete
+past a busy mount.
+
+Only when every machine is clean does it forget the cluster here: the state
+directory but its lock, the identity that opens the root backup, and the
+saved context, the same steps as `relish local destroy`. If a machine
+failed, it keeps them and says so, so the same command can run again. That
+condition is a *let chain*, new in Rust 2024: `if` with a boolean and a
+pattern match joined by `&&`, where the body runs only when both hold:
+
+```rust
+if data.complete()
+    && let Some(operation) = operation
+{
+    forget(root, operation).await?;
+    data.local.result = LocalResult::Deleted;
+}
+```
+
+Before 2024 that took a nested `if let` inside an `if`.
+
+With `-o json` it answers in the agent envelope, as `relish status` and
+`relish apply --wait` do, under the command name `setup remove`: whether it
+was `confirmed`, each machine's `result` and what it `found`, and whether
+the state here was `deleted`, `kept` or never there. An unconfirmed answer's
+`next` is the same command with `--yes`, marked `read_only: false`, which
+the playbook already tells an agent to ask about first. The question itself
+is a parameter, `&mut dyn FnMut() -> Result<bool>`: a *trait object*, any
+closure that can be called repeatedly and may change what it captured, so
+the command passes one that reads the terminal and a test passes one that
+answers no, or panics if it's asked at all.
 
 ### Cloud-init with nothing secret in it
 
@@ -5555,6 +5683,22 @@ checked.
   and for one over SSH with insta, checks that no token appears in it, and
   that the human lines still lead with "ready in" (two release scripts grep
   for it) and end with any warning.
+- The same file holds the playbook to the report (#2557). An agent quotes the
+  fields the playbook names, so a field renamed on either side leaves it
+  quoting nothing, and no test noticed. Now one reads the playbook out of the
+  manual as `relish` embeds it, takes every word in backticks after "one JSON
+  document to stdout:" in step 4, plus each "the report's `teardown`", and
+  checks each is a key in both the laptop and the SSH JSON. A second checks
+  the other way: every key is named, or is on a short list of facts about the
+  run (`seconds`, `stages` and the rest) that nobody needs telling. That half
+  caught `root_backup` on its first run. The report had carried the only copy
+  of the root CA's key since #709, and the playbook never told the agent to
+  mention it. A third checks that both kinds of cluster report a teardown
+  command ending in `--yes`, and that step 6 tells the agent to quote its
+  `run`. Until #2574 it followed an SSH cluster's manual teardown to the
+  chapter holding the steps.
+- `src/relish/quickstart/server_removal/tests.rs` runs the removal script
+  against fake machines (see "Taking it back off").
 - `src/bin/relish.rs`'s refusal test now has the guided `setup` refusing JSON
   and `setup --quickstart` and `setup --ssh` taking it.
 - `tests/suite/cloud_init.rs` holds the snippet to the code it serves, since
@@ -5565,6 +5709,43 @@ checked.
   `relish` really have.
 - `tests/suite/website.rs` checks the two tabs, the exact prompt, and that the
   page it names carries the playbook.
+
+Those tests read the playbook. None of them follows it, and for 0.3.5
+(#2557) the release gate does, in two lanes. Both lean on
+`scripts/release/agent_setup.py`, which pulls the pieces out of the manual
+as it's written: the `agent-cloud-init` block between its markers and the
+report fields step 4 names, and checks the removal command's envelope. Its unit
+tests run against the real chapters, so a reworded manual breaks there
+first, not halfway through a gate.
+
+`qualify-ssh-setup.sh --agent-cloud-init` boots three Lima VMs with the
+block, with only a throwaway key changed. Lima writes its own user-data, so
+the block can't be a VM's first boot. It goes in as a second cloud-init
+instance: a NoCloud seed with a new instance-id, and a real reboot. From
+then on the harness logs in only as the `reliaburger` user the block made.
+It runs `setup --ssh -o json`, checks that stdout is one document with every
+field the playbook quotes, runs each `next` command, and fetches the `app`.
+Then it does what the report's `teardown` says: it runs `teardown.run`,
+checks every machine is clean before a reboot and again after one, and runs
+it a second time, which must find every machine already clean and no state
+left here. `qualify-staged-install.sh --agent` does the laptop half:
+`--install-only`, which must build nothing, then `setup --quickstart -o
+json`, its `next` commands, and the report's own `teardown.run`. After the
+teardown it runs `relish local status -o json` and wants exit 5 and a
+`not_found` envelope, which `agent_setup.py not-found` checks. The first
+version passed on any non-zero exit, so a crash would have counted as "no
+cluster". It also used to send setup's stderr to `2> >(tee setup.log)`,
+and bash doesn't wait for a process substitution, so the `grep` that
+followed could read the log before `tee` had written it. A plain pipeline,
+`2>&1 > setup.json | tee setup.log >&2`, ends only when `tee` does.
+
+The first runs failed in the harness, not in `relish`. The laptop report's
+first `next` is `relish manual tour`, which refuses without a terminal. The
+playbook already says so, and has the agent read the tour as Markdown, so
+the lane now runs it in a pseudo-terminal, the way the human it's for
+would. And `relish local destroy` keeps the cluster's `operation.lock`, so a
+concurrent setup can't lock a different file. A check that took any
+directory left behind for a cluster read that as one nobody had removed.
 
 The playbook made the agent chapter bigger than the 24 KiB every other
 `relish agent` command defaults to, so the first `relish agent guide` call
@@ -6150,6 +6331,104 @@ did, which is a risk: it's easy to write "faster" on a page and forget to
 check. So the page names its record in a meta tag, and a test pulls every
 number out of the page and fails if the record doesn't hold it. Until the
 runs, the page may quote only the pinned versions.
+
+### A benchmark anyone can run
+
+Every number the gym has produced so far is ours: our scenarios, our runs,
+our machine. That's fine for catching a regression and useless as evidence
+to anyone else. #2558 asks for the other thing: a benchmark a stranger can
+point at their own agent, on Reliaburger or on k3s, and get a result file
+we'd accept as theirs. Three pieces were missing. A written contract, so an
+outside agent knows what it gets and what it owes. A result format with a
+version, so two files can be compared. And one command.
+
+The contract was already in the code, spread over `solvers.environment` and
+`CommandSolver`. Writing it down meant collecting it in one place,
+`benchmark.py`, and giving it a number. A test builds the environment the
+runner really sets and checks every `GYM_` variable in it is documented,
+so the written contract can't quietly fall behind the code:
+
+```python
+env = solvers.environment({"PATH": "/bin"}, Path("/shim"), "calls", "answer", "prompt",
+                          meta_path="meta")
+documented = set(benchmark.contract("reliaburger")["environment"])
+self.assertEqual({key for key in env if key.startswith("GYM_")}, documented)
+```
+
+`gym.py contract` prints it as JSON, answer schema included, for an agent
+that would rather read it than this chapter.
+
+The result is `benchmark.json`, in a schema called `gym-benchmark-v1`. Per
+run it carries what #2558 lists: the outcome, the time, the tokens, every
+command the agent ran, and every change it made or tried to make that
+nobody asked for. That last one is two lists merged, the mutating calls
+the recording wrapper saw and the audit records under the agent's token,
+because either can miss what the other catches. For the pass it records the
+versions of everything, the gym's commit and a SHA-256 over the scenario
+files, so a result from last month's scenarios can't be mistaken for one
+from this month's.
+
+We wrote the schema as a real [JSON Schema](https://json-schema.org/specification)
+file, so anyone can validate a result with whatever tool they like. Then
+we had to validate it ourselves, and the gym is standard library only: no
+`pip install` before it runs. The `jsonschema` package would have been the
+obvious choice, and it's a dependency every outside runner would need too.
+So `benchmark.validate` implements only the keywords the schema uses
+(`type`, `enum`, `const`, `required`, `properties`, `additionalProperties`,
+`items`, `minimum`, `pattern`, plus the annotations it ignores), in under a
+hundred lines. The risk of a partial
+validator is a keyword it doesn't know, which it would skip without a word,
+so a test walks the schema and fails on any keyword outside that list.
+
+One Python trap is worth a line. `True` is an `int` in Python
+(`isinstance(True, int)` is `True`), and in JSON a boolean isn't an integer.
+The type check asks about `bool` first, and a test feeds it `true` where an
+integer belongs. Rust has no such trap: `bool` and `i64` are unrelated
+types, and `serde` refuses one for the other.
+
+Tokens had a smaller surprise. Claude Code's result splits input into
+fresh, cache-written and cache-read tokens, and with prompt caching most of
+a long session's input is usually cache reads. Counting only `input_tokens`
+would have made every session look far cheaper than it was, so
+`tokens.input` is all three. A solver that reports nothing gets `null`,
+never zero: zero is a claim, and a wrong one.
+
+The command is `gym.py bench`. It runs the shared set, the five scenarios
+with a port on both platforms, five times each by default, and writes
+`benchmark.json` beside the gym's own records. `--dry-run` prints the plan
+and checks that the binaries, the lab's tools and the agent's program are
+all there, and starts nothing, which is what you want before a run that
+costs money.
+
+How do you test a benchmark harness without a model? With an agent that
+isn't one. `fixtures/scripted_agent.py` is a plain program that reads the
+prompt, runs `relish` or `kubectl`, and writes its answer, using nothing
+from the gym but the contract. The portable tests run it through
+`gym.bench` against the fake clusters on both platforms, and a live test
+runs it for real when `GYM_BENCH_LIVE` names a platform.
+
+The live test earned its keep on its first k3s run. The lab had shipped in
+0.2.8 with its steps rendered and tested, and had never been run on a Mac.
+`lab.sh create` failed twice. The first time, a k3s agent tried to start on
+the server VM itself: the reset looped over `$(seq 2 "$nodes")`, which
+GNU `seq` turns into nothing for one node and BSD `seq` (macOS) turns into
+`2 1`, counting down. The second time, k3s hadn't applied its CoreDNS
+manifest yet when the script waited on its rollout, so `kubectl rollout
+status` found no deployment and gave up. Then the scripted agent answered
+the crash loop "wrong": the hand-written fixtures showed the pod `waiting`
+in `CrashLoopBackOff`, and the real pod, caught just after an exit, was
+`terminated` with two restarts. The gym's own Kubernetes baseline had the
+same blind spot. All three are fixed, each with a test, and the run that
+caught the last one is a fixture now. A rendered dry run proves the steps
+are what you wrote. Only running them proves they work.
+
+The page is `compare/benchmark.html`: the method, the commands, the
+contract, what it doesn't measure (starting with the fact that we wrote the
+scenarios, and that `relish wtf` exists to name faults like these), and how
+to send us a run. It carries the same `gym-record` tag and the same test as
+the comparison page, so until the reference run every result says
+"pending the reference run", and a number with no record behind it fails
+the build.
 
 ### A model on your own machine
 
@@ -8780,10 +9059,6 @@ ones, command by command, each with the reason it lost.
   not images from a badge service: the site makes no third-party requests.
 - **Content negotiation on `Accept: text/markdown`.** GitHub Pages can't
   vary on headers.
-- **Publishing to the MCP Registry from CI.** It needs the maintainer's
-  GitHub login to the organisation, so CI writes the entry and
-  `make mcp-registry-publish` checks and publishes it from their machine
-  (#1695).
 - **The manual as MCP resources.** `manual search` and `manual show` are
   tools already.
 - **An HTTP transport for MCP.** Remote MCP is #1092, with authentication of
@@ -8826,6 +9101,16 @@ ones, command by command, each with the reason it lost.
   first cut, being able to read exactly what's tested matters more.
 - **Statistics.** Five runs per scenario gives a distribution you can read,
   not a confidence interval. The record shows counts and medians.
+- **A hosted leaderboard or a submission server.** A submitted run comes in
+  as an issue with its whole pass attached, and we score it again from its
+  files. A server would be one more thing to run, and it couldn't check
+  more than the files do.
+- **The `jsonschema` package.** Every outside runner would need it too. The
+  stdlib validator covers the schema's own keywords, and a test keeps it
+  that way.
+- **The harness in a container image.** The Reliaburger side starts local
+  processes and the k3s side starts Lima VMs; neither runs well inside a
+  container, and a checkout plus `cargo build` is what we already document.
 
 **Work an agent can check.**
 

@@ -33,10 +33,12 @@ pub struct ApplianceSettings {
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
     #[error("not valid TOML: {0}")]
-    Toml(#[from] toml::de::Error),
+    Toml(toml::de::Error),
     #[error("no [appliance] section")]
     NoSection,
 }
+
+crate::error_chain::cause_from!(SettingsError::Toml(toml::de::Error),);
 
 /// A file holding the section, and perhaps others, which are ignored, so a
 /// cluster's whole settings file can be given.

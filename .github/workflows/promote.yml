@@ -138,10 +138,9 @@ jobs:
   mcp-registry-entry:
     # The MCP Registry entry for this release (#1695): the tag's server.json
     # plus one `mcpb` package per relish platform, each with the SHA-256 the
-    # published candidate.json records for its bundle. Publishing it needs
-    # the maintainer's GitHub login to the organisation, so this job only
-    # writes it, to the run summary and as an artefact; the maintainer
-    # publishes it with `make mcp-registry-publish TAG=<tag>` (docs/releasing.md).
+    # published candidate.json records for its bundle. This job writes it,
+    # to the run summary and as an artefact; mcp-registry-publish publishes
+    # it.
     needs: promote
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -165,10 +164,60 @@ jobs:
             --server tagged-server.json --qualified-digest "$QUALIFIED_DIGEST" \
             --output registry/server.json
           { echo '### MCP Registry entry'; echo '```json'; cat registry/server.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Keep the entry for the maintainer to publish
+      - name: Keep the entry for the publish job
         uses: actions/upload-artifact@v4
         with:
           name: mcp-registry-server-json
           path: registry/server.json
           if-no-files-found: error
           retention-days: 90
+
+  mcp-registry-publish:
+    # Publishes the entry above (#1695). The registry gives the
+    # io.github.reliaburger namespace only to an owner of the organisation,
+    # and `mcp-publisher login github`'s device login can't read
+    # organisation roles, so it got 403; a GitHub Actions OIDC token, which
+    # names this repository's owner, can
+    # (https://modelcontextprotocol.io/registry/authentication). The steps
+    # follow https://modelcontextprotocol.io/registry/github-actions: a
+    # pinned mcp-publisher release, `login github-oidc`, `publish`. This
+    # pins the archive's SHA-256 (from the release's checksums file) rather
+    # than verifying its Sigstore bundle, so no third-party action runs
+    # beside the OIDC token. mcp_registry_publish.py checks the entry first:
+    # the server's name, the tag's version and each bundle's digest against
+    # the published release. The job holds no write token and no secret.
+    # The registry is in preview and may reset its data; re-running this job
+    # publishes again.
+    needs: mcp-registry-entry
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      MCP_PUBLISHER_VERSION: v1.8.9
+      MCP_PUBLISHER_SHA256: 4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-registry-server-json
+          path: registry
+      - name: Install mcp-publisher
+        run: |
+          set -euo pipefail
+          archive=mcp-publisher_linux_amd64.tar.gz
+          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "$MCP_PUBLISHER_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/bin" mcp-publisher
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Check the entry, log in with OIDC and publish
+        run: |
+          python3 scripts/release/mcp_registry_publish.py --tag "$RELEASE_TAG" \
+            --entry registry/server.json --login github-oidc
+          { echo '### MCP Registry'; echo "Published io.github.reliaburger/relish ${RELEASE_TAG#v}."; } >> "$GITHUB_STEP_SUMMARY"

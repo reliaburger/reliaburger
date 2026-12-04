@@ -1,0 +1,20 @@
+jobs-host-processes: 60 seconds, concurrency 27 per node; submission and cold startup are inside the window; positive drain follows it
+0.2s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+5.4s: 4000 unique accepted successes, 0 failures, 0 retries; 741.8/s
+10.4s: 13000 unique accepted successes, 0 failures, 0 retries; 1249.4/s
+15.6s: 22000 unique accepted successes, 0 failures, 0 retries; 1414.6/s
+20.6s: 31000 unique accepted successes, 0 failures, 0 retries; 1507.5/s
+25.8s: 40000 unique accepted successes, 0 failures, 0 retries; 1552.4/s
+31.0s: 49000 unique accepted successes, 0 failures, 0 retries; 1581.4/s
+36.1s: 58000 unique accepted successes, 0 failures, 0 retries; 1606.2/s
+41.3s: 69000 unique accepted successes, 0 failures, 0 retries; 1669.4/s
+46.4s: 77000 unique accepted successes, 0 failures, 0 retries; 1658.5/s
+51.6s: 86000 unique accepted successes, 0 failures, 0 retries; 1667.1/s
+56.8s: 96000 unique accepted successes, 0 failures, 0 retries; 1690.6/s
+jobs-host-processes: 100000 unique accepted successes in 60 seconds (1666.7/s)
+0 failures, 0 retries; cleanup verified
+144M runs/day extrapolated — not an observed daily total
+per node (successes each node reported; fair share by slots, +20% allowed): balanced
+  wyse-1      565.8/s   33.1% of successes, fair  33.3%, 27 slots
+  wyse-2      583.0/s   34.1% of successes, fair  33.3%, 27 slots
+  wyse-3      562.6/s   32.9% of successes, fair  33.3%, 27 slots

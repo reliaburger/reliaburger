@@ -751,8 +751,88 @@ per generation. `/v1/images` adds an `unpacked` map, digest to bytes, from
 the node that answered, and `relish images` joins it on the digest into an
 UNPACKED column. The join works because apply binds every tag to a digest
 (see the start of this chapter), so the tag directory under `rootfs/` is
-named after the same digest the catalogue lists. A generation published
-before this change has a one-line marker and simply isn't counted.
+named after the same digest the catalogue lists.
+
+The first version of that walk added up `metadata.len()` for every regular
+file it met, and the 0.3.4 tour recording showed what that gets wrong
+(#2576): a 1.9 MB busybox image, UNPACKED 457.6 MB. Busybox is one binary of
+about a megabyte and some four hundred applet names (`ls`, `sh`, `cat`...),
+and in the image each name is a *hard link* to that binary: another
+directory entry for the same inode, not a copy. The tar crate's unpacker
+makes real hard links, so the disk held one megabyte, and the walk counted
+it once per name. The test that pins it unpacks a layer with one 1 MiB file
+and 300 links to it, checks that the unpack really did make links (`nlink`
+is 301), and asserts the recorded size is between one and two MiB. It failed
+with 301 MiB before the fix, and its little brother in `gc.rs`, on 50 links
+made with `std::fs::hard_link`, failed with 51 MiB.
+
+"Size" needed a definition, so we picked `du`'s: the bytes allocated to each
+inode in the generation, each inode once. `tree_bytes` now keeps a
+`HashSet<(u64, u64)>` of (device, inode) pairs and adds an inode's blocks
+only the first time `insert` returns `true`. Device and inode together,
+because an inode number is unique only within one filesystem. The numbers
+come from `std::os::unix::fs::MetadataExt`, an *extension trait*: a trait
+the standard library implements for `Metadata` only on Unix, which adds
+`dev()`, `ino()` and `blocks()` to it once you `use` it. Go puts the same
+fields behind `info.Sys().(*syscall.Stat_t)`, a type assertion that fails at
+run time on the wrong platform; in Rust, the methods don't exist on the
+wrong platform, so the code doesn't compile there. `blocks()` is `st_blocks`,
+always in 512-byte units, so a sparse file counts the blocks it has rather
+than its length (a second test sets a file's length to 1 GiB and expects
+less than a megabyte), and every small file counts the block it occupies,
+which is what it really costs. Directories and symlinks take blocks too, so
+they count as well. We didn't count the blobs a generation was unpacked
+from: they're Pickle's, the SIZE column shows them, and a generation is
+only the tree under its own directory.
+
+That left the sizes 0.3.4 had already written, which are wrong for any
+image with hard links. A node keeps its generations across an upgrade, so
+busybox would have gone on showing 457.6 MB. The marker gained a third line
+that says how its size was measured (`complete\n1052672\nallocated\n`), and
+`recorded_size` trusts a size only when that line is there. A pull still
+only checks that the marker exists, so an old marker keeps its generation
+published; only its size becomes unknown. That is a format change, but an
+additive one that reads every older marker, so 0.3.5 needed no state
+version bump.
+
+The tour also showed burger as `-`. That one was right, but the column
+didn't say why: the tour runs `relish images` straight after `relish build`,
+when burger has been pushed and no node has unpacked it yet. The column now
+says `none` for that. A row also counts generations pinned to one of its
+platforms' digests, since an app may pin `burger@sha256:<arm64>`. And
+`relish wtf`'s total for a node now counts every generation whose size is
+known, including one pulled by tag that no row can claim; before, it summed
+only the ones a row could.
+
+That left the generations published before 0.3.5, sized or not. The first
+version said `unknown` for them, from a new `unpacked_unknown` list in
+`/v1/images`, and left them out of the node's total. A cold review pointed
+at what that does to a node upgraded in place: its total reads 0 bytes, and
+the one place the total is printed is `relish wtf`'s warning that the node's
+collection is failing, which is exactly when its images are piling up. Nor
+would it pass: `claim_published` reuses any generation that has a marker, so
+an image that keeps running keeps its old generation, and its old marker,
+until a pass retires it. So `unpacked_sizes` now measures such a generation
+itself, with the same `tree_bytes` walk an unpack ends with, the first time
+anything asks, and remembers the answer for the rest of the run in a
+`HashMap<PathBuf, u64>` behind the `ImageStoreStatus` every clone of the
+store shares. It doesn't write the size into the marker. A collection pass
+may be removing that generation at the same moment, and a marker written
+after the pass would publish a tree that's no longer there. Walking an old
+tree once per process costs far less than that risk.
+
+The map sits behind a `std::sync::Mutex`, not tokio's, because the only
+code that takes it runs inside `spawn_blocking`: the closure locks it, walks
+and reads markers, and lets the guard drop when it returns, with no
+`.await` in between. `MutexGuard` is `!Send`, so the compiler would refuse
+to hold one across an `.await` in a task that might move between threads.
+Each pass also drops the entries for generations that are gone, so the map
+can't outgrow the trees on disk.
+
+`unknown` is now only for a generation whose walk failed. A digest can still
+have one generation of each kind, so it can sit both in `unpacked`, with the
+bytes of its measured copies, and in `unpacked_unknown`. The API says that
+its bytes are then a lower bound, and the table cell gets a `+`: `3.1 MB+`.
 
 The second needed a record. A pass can fail to do its job two ways: it
 can't read one of the bundles' specs, so it refuses to remove anything (the

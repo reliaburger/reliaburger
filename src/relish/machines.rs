@@ -481,8 +481,9 @@ fn undelivered_error(directory: &Path, trust_lan: bool, failures: &[Undelivered]
     };
     for failure in failures {
         let node = &failure.node;
-        // Without the "cluster initialisation failed" each of this module's
-        // errors starts with, which would repeat on every line.
+        // This module's errors print bare, but one from the client (its
+        // read of the local context) can still be an `InitFailed`, whose
+        // "cluster initialisation failed" would repeat on every line.
         let reason = match &failure.error {
             RelishError::InitFailed(reason) => reason.clone(),
             other => other.to_string(),
@@ -784,6 +785,7 @@ pub async fn run_claim(options: &ClaimOptions) -> Result<(), RelishError> {
             match bare_metal::adopt(created, &options.directory) {
                 Ok(context) => {
                     print!("{context}");
+                    context.print_warnings();
                     // Only node 1 can answer for a new cluster.
                     let node_one_started = created
                         .fleet
@@ -1000,7 +1002,7 @@ fn confirm_with(
 }
 
 fn failed(message: &str) -> RelishError {
-    RelishError::InitFailed(message.to_string())
+    RelishError::Machines(message.to_string())
 }
 
 #[cfg(test)]
@@ -1240,6 +1242,22 @@ mod tests {
             "{error}"
         );
         refuse_repeated_targets(&targets[..2], &resolved[..2]).unwrap();
+    }
+
+    /// The errors here used to be `RelishError::InitFailed`, the variant
+    /// for `relish init`, so every one started "cluster initialisation
+    /// failed" (#2577's follow-up).
+    #[test]
+    fn a_refusal_says_only_what_went_wrong() {
+        let targets = ["home-1".to_string(), "home-1".to_string()];
+        let address: IpAddr = "10.42.0.11".parse().unwrap();
+        let error =
+            refuse_repeated_targets(&targets, &[(address, None), (address, None)]).unwrap_err();
+        assert!(matches!(error, RelishError::Machines(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "home-1 is named twice: name each machine once"
+        );
     }
 
     #[test]

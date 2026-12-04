@@ -15,6 +15,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
+use super::durable_log::{CloseGate, lock_gate};
 use super::types::{
     CouncilNodeInfo, CouncilResponse, DesiredState, RaftRequest, ReplacesPaused, Shared, TypeConfig,
 };
@@ -58,7 +59,7 @@ pub enum SnapshotStoreError {
     #[error("snapshot version marker is malformed: expected 4 bytes, found {found}")]
     MalformedVersion { found: usize },
     #[error("snapshot present but failed to decode: {0}")]
-    Decode(#[from] serde_json::Error),
+    Decode(serde_json::Error),
     #[error(
         "raft log purged up to index {purged_index} but no snapshot exists to cover it; compacted state cannot be reconstructed"
     )]
@@ -71,8 +72,13 @@ pub enum SnapshotStoreError {
         snapshot_index: u64,
     },
     #[error("raft log store read failed: {0}")]
-    LogRead(#[from] StorageError<u64>),
+    LogRead(StorageError<u64>),
 }
+
+crate::error_chain::cause_from!(
+    SnapshotStoreError::Decode(serde_json::Error),
+    SnapshotStoreError::LogRead(StorageError<u64>),
+);
 
 #[cfg(test)]
 thread_local! {
@@ -110,9 +116,11 @@ struct StateMachineInner {
     /// The name `snapshot_data` goes by, made once with it by
     /// [`snapshot_id_for`].
     snapshot_id: String,
-    /// When set, snapshots are persisted here so applied state survives a
-    /// restart (the durable log replays only the post-snapshot tail).
-    db: Option<Arc<Database>>,
+    /// When set, snapshots are persisted through it so applied state
+    /// survives a restart (the durable log replays only the post-snapshot
+    /// tail). It doesn't keep the store open: a snapshot build openraft
+    /// spawns and never joins holds this state past the node's stop.
+    snapshot_writer: Option<SnapshotWriter>,
     /// Set while a proposal writes its apps (#1682): each app ends at
     /// exactly the spec the proposal showed, restart stamp and all, so an
     /// AppSpec write doesn't keep the stored stamp.
@@ -126,7 +134,7 @@ impl std::fmt::Debug for StateMachineInner {
         f.debug_struct("StateMachineInner")
             .field("snapshot_index", &self.snapshot_index)
             .field("has_snapshot", &self.snapshot_data.is_some())
-            .field("durable", &self.db.is_some())
+            .field("durable", &self.snapshot_writer.is_some())
             .finish()
     }
 }
@@ -174,14 +182,96 @@ fn persist_snapshot(db: &Database, data: &[u8], index: u64) -> Result<(), redb::
 // `StorageError<u64>` is large but dictated by openraft; boxing it buys nothing.
 #[allow(clippy::result_large_err)]
 async fn persist_snapshot_blocking(
-    db: Arc<Database>,
+    writer: SnapshotWriter,
     data: Arc<Vec<u8>>,
     index: u64,
 ) -> Result<(), StorageError<u64>> {
-    match tokio::task::spawn_blocking(move || persist_snapshot(&db, &data, index)).await {
+    match tokio::task::spawn_blocking(move || writer.persist(&data, index)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(StorageError::from(StorageIOError::write_state_machine(&e))),
         Err(e) => Err(StorageError::from(StorageIOError::write_state_machine(&e))),
+    }
+}
+
+/// One state machine handle's share of `snapshot.redb`: the handles keep the
+/// file open, and the last one to drop closes it.
+///
+/// It drops only once no snapshot write is in flight (#2591's pattern for
+/// the Raft log): a write holds the database only under the store's
+/// [`CloseGate`], and the last handle takes the same gate as it drops and
+/// marks the store closed. The file is closed when that drop returns, so a
+/// reopen straight after works.
+#[derive(Clone)]
+struct SnapshotStoreHandle {
+    db: Arc<Database>,
+    closed: Arc<CloseGate>,
+}
+
+impl SnapshotStoreHandle {
+    /// A writer for this store that doesn't keep it open.
+    fn writer(&self) -> SnapshotWriter {
+        SnapshotWriter {
+            db: Arc::downgrade(&self.db),
+            closed: Arc::clone(&self.closed),
+        }
+    }
+}
+
+impl Drop for SnapshotStoreHandle {
+    /// The last handle marks the store closed, after waiting for a write in
+    /// flight to let go of the database. The database drops after this
+    /// returns, closing the file.
+    fn drop(&mut self) {
+        // BLOCKING-OK: waits for at most one snapshot commit already in flight.
+        let mut closed = lock_gate(&self.closed);
+        // A writer holds the database only under this lock, so with it held
+        // every other strong reference is another handle.
+        if Arc::strong_count(&self.db) == 1 {
+            *closed = true;
+        }
+    }
+}
+
+// Manual Debug: `redb::Database` isn't `Debug`.
+impl std::fmt::Debug for SnapshotStoreHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotStoreHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Writes snapshots to `snapshot.redb` without keeping it open.
+///
+/// openraft builds a snapshot in a task it spawns and never joins, so a
+/// build can outlive every state machine handle. It holds a weak reference
+/// (`std::sync::Weak`), which upgrades only for a write, under the store's
+/// [`CloseGate`].
+#[derive(Clone)]
+struct SnapshotWriter {
+    db: std::sync::Weak<Database>,
+    closed: Arc<CloseGate>,
+}
+
+impl SnapshotWriter {
+    /// Persist a snapshot while the store is open. Blocking. A store that
+    /// has closed refuses the write: the node has stopped, and openraft,
+    /// which asked for it, has gone.
+    // `redb::Error` is large but dictated by the crate; boxing it buys nothing.
+    #[allow(clippy::result_large_err)]
+    fn persist(&self, data: &[u8], index: u64) -> Result<(), redb::Error> {
+        let closed = lock_gate(&self.closed);
+        let db = match self.db.upgrade() {
+            Some(db) if !*closed => db,
+            _ => {
+                return Err(redb::Error::Io(std::io::Error::other(
+                    "the snapshot store has closed",
+                )));
+            }
+        };
+        persist_snapshot(&db, data, index)
+        // `db` is dropped here, before `closed` (locals drop in reverse
+        // order), so a handle waiting at the gate is never left with this
+        // write still holding the database.
     }
 }
 
@@ -3707,6 +3797,9 @@ pub struct CouncilStateMachine {
     inner: Arc<RwLock<StateMachineInner>>,
     gitops_triggers: Arc<tokio::sync::watch::Sender<(u64, u64)>>,
     api_tokens: Arc<tokio::sync::watch::Sender<Vec<crate::sesame::types::ApiToken>>>,
+    /// The durable snapshot store, open while any handle holds it; `None`
+    /// for an in-memory state machine.
+    snapshot_store: Option<SnapshotStoreHandle>,
     /// Test hook: how many times [`Self::desired_state`] copied the whole
     /// state (#2436).
     #[cfg(test)]
@@ -3728,6 +3821,7 @@ impl CouncilStateMachine {
                 tokio::sync::watch::channel(inner.state.security_state.api_tokens.clone()).0,
             ),
             inner: Arc::new(RwLock::new(inner)),
+            snapshot_store: None,
             #[cfg(test)]
             full_clones: Arc::default(),
         }
@@ -3879,8 +3973,14 @@ impl CouncilStateMachine {
             }
             inner.snapshot_id = snapshot_id_for(inner.snapshot_last_log_id, inner.snapshot_index);
         }
-        inner.db = Some(db);
-        Ok(Self::around(inner))
+        let store = SnapshotStoreHandle {
+            db,
+            closed: Arc::default(),
+        };
+        inner.snapshot_writer = Some(store.writer());
+        let mut machine = Self::around(inner);
+        machine.snapshot_store = Some(store);
+        Ok(machine)
     }
 
     /// Build an in-memory state machine seeded with a restored `DesiredState`
@@ -4086,7 +4186,7 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
         .map_err(|e| StorageError::from(StorageIOError::read_state_machine(&e)))?;
 
         let data = Arc::new(data);
-        let (db, index) = {
+        let (writer, index) = {
             let mut guard = self.inner.write().await;
             guard.state = new_state;
             guard.state.last_applied_log = meta.last_log_id;
@@ -4098,13 +4198,13 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
             guard.snapshot_last_log_id = meta.last_log_id;
             guard.snapshot_membership = meta.last_membership.clone();
             guard.snapshot_id = snapshot_id_for(meta.last_log_id, guard.snapshot_index);
-            (guard.db.clone(), guard.snapshot_index)
+            (guard.snapshot_writer.clone(), guard.snapshot_index)
         };
 
         // Persist the installed snapshot so it survives a restart too, off the
         // async runtime (M7): the lock is released before the fsync.
-        if let Some(db) = db {
-            persist_snapshot_blocking(db, data, index).await?;
+        if let Some(writer) = writer {
+            persist_snapshot_blocking(writer, data, index).await?;
         }
         Ok(())
     }
@@ -4152,7 +4252,7 @@ struct BuiltSnapshot {
     data: Arc<Vec<u8>>,
     snapshot_id: String,
     index: u64,
-    db: Option<Arc<Database>>,
+    writer: Option<SnapshotWriter>,
     last_log_id: Option<LogId<u64>>,
     last_membership: StoredMembership<u64, CouncilNodeInfo>,
 }
@@ -4187,7 +4287,7 @@ impl RaftSnapshotBuilder<TypeConfig> for MemSnapshotBuilder {
                     data: Arc::clone(newer),
                     snapshot_id: guard.snapshot_id.clone(),
                     index: guard.snapshot_index,
-                    db: None,
+                    writer: None,
                     last_log_id: guard.snapshot_last_log_id,
                     last_membership: guard.snapshot_membership.clone(),
                 });
@@ -4201,7 +4301,7 @@ impl RaftSnapshotBuilder<TypeConfig> for MemSnapshotBuilder {
                 data,
                 snapshot_id: guard.snapshot_id.clone(),
                 index: guard.snapshot_index,
-                db: guard.db.clone(),
+                writer: guard.snapshot_writer.clone(),
                 last_log_id: state.last_applied_log,
                 last_membership: state.last_membership,
             })
@@ -4213,7 +4313,7 @@ impl RaftSnapshotBuilder<TypeConfig> for MemSnapshotBuilder {
             data,
             snapshot_id,
             index,
-            db,
+            writer,
             last_log_id,
             last_membership,
         } = built;
@@ -4221,8 +4321,8 @@ impl RaftSnapshotBuilder<TypeConfig> for MemSnapshotBuilder {
         // Persist so applied state survives a restart, off the async runtime
         // (M7): the lock is released before the fsync. A newer installed
         // snapshot was persisted by its install.
-        if let Some(db) = db {
-            persist_snapshot_blocking(db, Arc::clone(&data), index).await?;
+        if let Some(writer) = writer {
+            persist_snapshot_blocking(writer, Arc::clone(&data), index).await?;
         }
 
         let meta = SnapshotMeta {
@@ -4952,6 +5052,68 @@ mod tests {
         assert_eq!(state.apps.get(&app_id).unwrap().image, spec.image);
         let (last_applied, _) = sm.applied_state().await.unwrap();
         assert_eq!(last_applied.map(|l| l.index), Some(1));
+    }
+
+    /// Follow-up to #2591: openraft builds a snapshot in a task it spawns and
+    /// never joins, so the build can still be committing to `snapshot.redb`
+    /// when the node stops and the state machine's last handle drops. The
+    /// drop waits for that commit, so the file is closed when the drop
+    /// returns, and a reopen straight after (a restart in the same process,
+    /// or `relish council recover`) finds it free, not "Database already
+    /// open".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_last_handle_waits_for_a_snapshot_write_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.redb");
+        let db = std::sync::Arc::new(Database::create(&path).unwrap());
+        let watched = std::sync::Arc::downgrade(&db);
+        let mut sm = CouncilStateMachine::with_store(db).unwrap();
+        sm.apply_fixture(vec![normal_entry(
+            1,
+            1,
+            RaftRequest::AppSpec {
+                app_id: AppId::new("web", "prod"),
+                spec: Box::new(default_spec()),
+            },
+        )])
+        .await
+        .unwrap();
+        // Holding the writer parks the snapshot's persist inside its commit.
+        let writer = watched.upgrade().unwrap().begin_write().unwrap();
+        let mut builder = sm.get_snapshot_builder().await;
+        let building = tokio::spawn(async move { builder.build_snapshot().await.map(drop) });
+        // The persist holds its own handle to the database while it writes.
+        while watched.strong_count() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let reopen_path = path.clone();
+        let reopening = std::thread::spawn(move || {
+            drop(sm);
+            Database::open(&reopen_path).map(drop)
+        });
+        // Long enough for a drop that doesn't wait to return and reopen; the
+        // drop that waits blocks until the writer goes, whatever this is.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(writer);
+
+        building.await.unwrap().unwrap();
+        let reopened = tokio::task::spawn_blocking(move || reopening.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            reopened.is_ok(),
+            "snapshot.redb was still open after the last handle dropped: {reopened:?}"
+        );
+        let db = std::sync::Arc::new(Database::open(&path).unwrap());
+        let sm = CouncilStateMachine::with_store(db).unwrap();
+        assert!(
+            sm.desired_state()
+                .await
+                .apps
+                .contains_key(&AppId::new("web", "prod")),
+            "the snapshot in flight was written before the store closed"
+        );
     }
 
     #[tokio::test]

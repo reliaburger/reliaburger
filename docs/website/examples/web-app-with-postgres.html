@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A worked Reliaburger example: a web app with two replicas behind the ingress, a migration hook and Postgres on a managed volume, with the config, commands and output.">
+  <meta name="theme-color" content="#181b19">
+  <title>A web app with Postgres · Reliaburger examples</title>
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="../comparisons.css">
+  <link rel="alternate" type="text/markdown" href="web-app-with-postgres.md">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="page">
+    <header class="masthead">
+      <a class="wordmark" href="../" aria-label="Reliaburger home"><span class="mark" aria-hidden="true">r/</span>reliaburger</a>
+      <nav aria-label="Main navigation"><a href="../#install">Install</a><a href="./">Examples</a><a href="../compare/">Compare</a><a href="https://github.com/reliaburger/reliaburger">GitHub ↗</a></nav>
+    </header>
+    <main id="main" class="comparison-page">
+      <div class="comparison-intro"><div class="eyebrow">WORKED EXAMPLE · APP AND DATABASE</div><h1>A web app with Postgres.</h1><p class="lede">Two replicas of your web app behind the ingress, a migration that has to succeed before each release, and Postgres keeping its data on a volume. Reliaburger has no managed database, so Postgres runs as an ordinary app, the way it would on one server.</p></div>
+      <section id="shape"><h2>What you'll run <a class="permalink" href="#shape" aria-label="Link to what you'll run">#</a></h2>
+<aside class="comparison-note"><p><strong>Before you start:</strong> the checks need only <code>relish</code>; running it needs a cluster. The laptop quickstart is enough: see <a href="../#install">Install</a>. On a laptop cluster the ingress answers on port 18080 of your computer, which is where the addresses below point; on servers it's port 80 of every node.</p></aside>
+<ul><li><code>db</code>: the official <code>postgres:17</code> image, one replica, its data on a managed volume.</li><li><code>web</code>: your app's image, two replicas, health-checked, behind the ingress at <code>shop.localhost</code>.</li><li><code>migrate</code>: a job that runs your migration on every apply of <code>web.toml</code>, before <code>web</code> gets its new spec.</li></ul>
+<p>They find each other by name: <code>web</code> reaches the database at <code>db:5432</code> through the cluster's own DNS, wherever either runs. Apps in one namespace can reach each other; other namespaces can't.</p>
+      </section>
+      <section id="secrets"><h2>Encrypt the password <a class="permalink" href="#secrets" aria-label="Link to encrypting the password">#</a></h2>
+<p>The password goes into the config encrypted to the cluster's public key, so the files are safe to commit. Make one and encrypt it twice: once on its own for Postgres, once inside the URL your app reads.</p>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">DB_PASSWORD=$(openssl rand -hex 16)
+relish secret encrypt --pubkey "$(relish secret pubkey)" "$DB_PASSWORD"
+relish secret encrypt --pubkey "$(relish secret pubkey)" "postgres://shop:$DB_PASSWORD@db:5432/shop"</code></pre></div>
+<p>Each <code>encrypt</code> prints a value that starts <code>ENC[AGE:</code>. Paste the first over <code>ENC[AGE:...]</code> in <code>db.toml</code>, and the second over both in <code>web.toml</code>. Encryption happens on your machine; only the node that starts an instance decrypts, into that instance's environment.</p>
+<p>The value is on the command line, so while the command runs another user on your machine could see it in the process list. From 0.3.4, <code>relish secret encrypt</code> can read it from standard input instead: <code>printf %s "$DB_PASSWORD" | relish secret encrypt --pubkey "$(relish secret pubkey)"</code>.</p>
+      </section>
+      <section id="database"><h2>The database <a class="permalink" href="#database" aria-label="Link to the database">#</a></h2>
+<div class="terminal"><div class="terminal-heading">FILE <span>db.toml</span></div><pre><code class="language-toml"># Postgres as an ordinary app, its data on a managed volume.
+[app.db]
+image = "postgres:17"
+port = 5432
+memory = "256Mi-1Gi"
+env.POSTGRES_USER = "shop"
+env.POSTGRES_DB = "shop"
+env.POSTGRES_PASSWORD = "ENC[AGE:...]"
+# A directory inside the volume, as the image's documentation advises
+# when the data directory is a mount point.
+env.PGDATA = "/var/lib/postgresql/data/pgdata"
+
+[[app.db.volumes]]
+path = "/var/lib/postgresql/data"</code></pre></div>
+<p>The volume has no <code>source</code>, so it's managed: Bun creates it on the node where <code>db</code> first starts, and it survives restarts and redeploys. It's local storage, not a network disk, so <code>db</code> stays on that node from then on, and waits for it if the node is away. Add <code>size = "10Gi"</code> to cap it on a node that runs as root. There's no health check, because Reliaburger's checks are HTTP and Postgres doesn't speak it; <code>db</code> counts as ready once it's running.</p>
+      </section>
+      <section id="app"><h2>The app <a class="permalink" href="#app" aria-label="Link to the app">#</a></h2>
+<div class="terminal"><div class="terminal-heading">FILE <span>web.toml</span></div><pre><code class="language-toml"># Your web app: two replicas behind the ingress.
+[app.web]
+image = "ghcr.io/example/shop:1.0"
+port = 8080
+replicas = 2
+cpu = "100m-500m"
+memory = "128Mi-256Mi"
+env.DATABASE_URL = "ENC[AGE:...]"
+
+[app.web.health]
+path = "/healthz"
+
+[app.web.ingress]
+host = "shop.localhost"
+
+# The schema migration: it has to succeed before web gets its new spec.
+[job.migrate]
+image = "ghcr.io/example/shop:1.0"
+command = ["/shop", "migrate"]
+run_before = ["app.web"]
+env.DATABASE_URL = "ENC[AGE:...]"</code></pre></div>
+<p>Put your own image where <code>ghcr.io/example/shop:1.0</code> is: anything that reads <code>DATABASE_URL</code>, answers HTTP on port 8080, and returns 200 on <code>/healthz</code> once it's ready. Change <code>/shop migrate</code> to your migration command.</p>
+<p><code>run_before</code> makes <code>migrate</code> a deployment hook: the cluster publishes the apps in this file only once it has succeeded, so a failed migration leaves the running version alone. A hook gets one attempt and a 600-second deadline, so a migration that fails isn't repeated by itself. That's also why the database has a file of its own. A hook holds back every app in its apply, so with <code>db</code> in <code>web.toml</code> the migration would wait for a database that waits for it.</p>
+      </section>
+      <section id="check"><h2>Check it before you apply <a class="permalink" href="#check" aria-label="Link to checking it">#</a></h2>
+<p>Neither command needs a cluster. <code>lint</code> validates a file the way the cluster will; <code>apply --dry-run</code> shows what an apply would create, and when no cluster answers it says the plan is an offline assumption.</p>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish lint db.toml
+relish lint web.toml
+relish apply web.toml --dry-run</code></pre></div>
+<div class="terminal"><div class="terminal-heading">OUTPUT <span>relish lint db.toml</span></div><pre><code class="language-text">config valid: 1 app(s), 0 job(s)</code></pre></div>
+<div class="terminal"><div class="terminal-heading">OUTPUT <span>relish lint web.toml</span></div><pre><code class="language-text">config valid: 1 app(s), 1 job(s)</code></pre></div>
+<div class="terminal"><div class="terminal-heading">OUTPUT <span>relish apply web.toml --dry-run</span></div><pre><code class="language-text">Relish apply plan:
+
+  + app.web
+      image     ghcr.io/example/shop:1.0
+      replicas  2
+      port      8080
+      health    /healthz
+      memory    134217728-268435456
+      cpu       100m-500m
+
+  + job.migrate
+      image     ghcr.io/example/shop:1.0
+      command   /shop migrate
+Plan: 2 to create, 0 to update, 0 unchanged.
+No live comparison was available; creates are an offline assumption.
+
+(dry run — nothing deployed)</code></pre></div>
+      </section>
+      <section id="run"><h2>Run it <a class="permalink" href="#run" aria-label="Link to running it">#</a></h2>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish apply db.toml --wait
+relish apply web.toml --wait
+relish apps
+relish logs web</code></pre></div>
+<p><code>--wait</code> returns once every app in the file runs its replicas and passes its health checks, so the second apply starts with the database up. Postgres takes a few seconds to accept connections after it starts, so have your migration retry its first connection. Then open <code>http://shop.localhost:18080</code>. <code>relish apps</code> lists both apps with their state, problems first, and <code>relish logs web</code> shows what your app printed.</p>
+      </section>
+      <section id="next"><h2>Make it yours <a class="permalink" href="#next" aria-label="Link to making it yours">#</a></h2>
+<ul><li>A new release of your app is a new <code>image</code> tag and <code>relish apply web.toml</code>: the migration runs, then the nodes replace <code>web</code>'s instances one at a time behind their health checks.</li><li>Back the database up with a cron job running <code>pg_dump</code> (see <a href="./cron-job">the cron example</a>), or with volume snapshots on Btrfs (<code>relish snapshot</code>).</li><li>The manual has the rest: <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/11_images-and-volumes.md#volumes">volumes</a>, <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/10_security.md#secrets">secrets</a> and <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/14_batch-jobs.md">deployment hooks</a>.</li></ul>
+      </section>
+    </main>
+    <footer><span>Reliaburger · by Miko Pawlikowski</span><a href="./">All examples</a><span class="footer-note">Every config and command on this page is checked by the test suite (tests/suite/gallery.rs). Static HTML and CSS. No tracking or third-party requests.</span></footer>
+  </div>
+  <script src="../assets/copy.js" defer></script>
+</body>
+</html>

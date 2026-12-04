@@ -127,7 +127,9 @@ impl NamespaceLease {
                 crate::sesame::firewall::delete_cgroup_source_entry(&mut kernel.bpf, *cgroup)
             {
                 // Startup recovery clears every binding a retired task left.
-                eprintln!("sesame: retired task cgroup {cgroup} keeps its run identity: {error}");
+                crate::diag!(
+                    "sesame: retired task cgroup {cgroup} keeps its run identity: {error}"
+                );
             }
         }
         if let Some(cgroup) = self.egress_cgroup {
@@ -136,7 +138,7 @@ impl NamespaceLease {
                 crate::sesame::egress::delete_cgroup_egress_state(&mut kernel.bpf, cgroup)
             {
                 // The agent's sweep scrubs an allowlist no owner claims.
-                eprintln!("sesame: retired task egress for cgroup {cgroup} remains: {error}");
+                crate::diag!("sesame: retired task egress for cgroup {cgroup} remains: {error}");
             }
         }
         if let Some(address) = self.address {
@@ -145,7 +147,7 @@ impl NamespaceLease {
                 &mut kernel.bpf,
                 crate::onion::types::DestinationKey::any_port(address),
             ) {
-                eprintln!("sesame: retired task address {address} remains owned: {error}");
+                crate::diag!("sesame: retired task address {address} remains owned: {error}");
             }
         }
         let (cgroup, address) = (self.egress_cgroup, self.address);

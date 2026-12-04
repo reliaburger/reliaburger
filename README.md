@@ -23,7 +23,9 @@ a development cluster on this computer. Without a flag the installer only
 explains the choices, including clusters on Linux machines you already have
 (`--install-only`, then the [Linux servers guide](docs/linux-servers.md)).
 With Homebrew, from 0.2.7: `brew install reliaburger/tap/relish`, then
-`relish setup --quickstart` (or `relish setup --ssh user@host,...`).
+`relish setup --quickstart` (or `relish setup --ssh user@host,...`). Short
+of memory? From 0.3.5 `--profile lite` builds nodes that fit in 1 GiB
+([getting started](docs/manual/00_getting-started.md#small-machines-the-lite-profile)).
 
 ```sh
 # Install relish and build a three-node cluster in Linux VMs on this laptop
@@ -132,6 +134,7 @@ feature Ready, Beta, Alpha or Planned.
 ## Where to go next
 
 - [reliaburger.com](https://reliaburger.com): the tour, recorded, plus job throughput and how a release is tested.
+- [Worked examples](https://reliaburger.com/examples/): a web app with Postgres, a worker with a queue, a cron job, a static site, an app from Kubernetes YAML and a batch array, each config tested.
 - [The user manual](docs/manual/00_getting-started.md), also built into `relish manual`. Its [reference](docs/manual/13_reference.md#every-relish-command) lists every `relish` command.
 - [The documentation](docs/README.md): features, limits, and building and running from source.
 - [*Building Reliaburger*](docs/book/00-preface.md), the book of how we built each subsystem, teaching Rust and distributed systems to programmers who know C, Python or Go.

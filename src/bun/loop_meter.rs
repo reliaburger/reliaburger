@@ -353,7 +353,7 @@ impl LoopTurnMeter {
         let took = turn.started.elapsed();
         self.branches[turn.branch.index()].observe(took);
         if took >= SLOW_TURN_LOG_THRESHOLD {
-            eprintln!("{}", self.slow_turn_line(&turn, took));
+            crate::diag!("{}", self.slow_turn_line(&turn, took));
         }
         #[cfg(test)]
         {

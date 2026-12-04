@@ -416,6 +416,27 @@ fn stricter_allow_from(
     )
 }
 
+/// Whether a backend a node's view lists, by its `backend_id` and
+/// `backend_port`, is the instance `instance_id` that `node` runs with the
+/// host port `host_port`. A node lists its own instances under their ids,
+/// and another node's under the id the catalogue gives them,
+/// `node:address:port`, with the execution generation after that when
+/// known. `relish apply --wait` uses this to tell whether every node routes
+/// to a replica (#2570).
+pub fn backend_is_instance(
+    backend_id: &str,
+    backend_port: u16,
+    node: &str,
+    instance_id: &str,
+    host_port: Option<u16>,
+) -> bool {
+    backend_id == instance_id
+        || (host_port == Some(backend_port)
+            && backend_id
+                .strip_prefix(node)
+                .is_some_and(|rest| rest.starts_with(':')))
+}
+
 /// Separate successive executions even when they share a node and host port.
 /// Without execution evidence the key is the bare endpoint, which is not
 /// retirement proof.
@@ -984,6 +1005,70 @@ mod tests {
             keys[0], keys[1],
             "a stale withdrawal must not identify a replacement execution"
         );
+    }
+
+    /// #2570: a merged view names a remote backend by its catalogue
+    /// endpoint and a local one by its instance id; both are recognised as
+    /// the instance a node reports, and nothing else is.
+    #[test]
+    fn a_views_backends_are_recognised_as_the_instances_nodes_report() {
+        use crate::onion::catalog::{CatalogBackend, EndpointCatalog};
+
+        let mut local = ServiceMap::new();
+        local.register_app("queue", "default", 6379, None).unwrap();
+        local
+            .add_backend(
+                &sid("default", "queue"),
+                test_backend("default__queue-0", [10, 0, 0, 1], 6379),
+            )
+            .unwrap();
+        let execution: crate::grill::RuntimeExecution = serde_json::from_value(
+            serde_json::json!({"instance_id": "default__queue-1", "generation": "b".repeat(64)}),
+        )
+        .unwrap();
+        let catalog = EndpointCatalog::rebuild([(
+            sid("default", "queue"),
+            6379,
+            vec![
+                CatalogBackend {
+                    execution: Some(execution),
+                    node_id: "node-b".to_string(),
+                    node_ip: Ipv4Addr::new(10, 0, 0, 2),
+                    host_port: 30002,
+                    healthy: true,
+                },
+                CatalogBackend {
+                    execution: None,
+                    node_id: "node-c".to_string(),
+                    node_ip: Ipv4Addr::new(10, 0, 0, 3),
+                    host_port: 30003,
+                    healthy: true,
+                },
+            ],
+        )])
+        .unwrap();
+        let merged = local.with_cluster_catalog_excluding_node(&catalog, Some("node-a"));
+        let entry = merged.resolve(&sid("default", "queue")).unwrap();
+        let listed = |node: &str, instance: &str, port: Option<u16>| {
+            entry.backends.iter().any(|backend| {
+                backend_is_instance(
+                    &backend.instance_id,
+                    backend.host_port,
+                    node,
+                    instance,
+                    port,
+                )
+            })
+        };
+
+        assert!(listed("node-a", "default__queue-0", Some(31000)));
+        assert!(listed("node-b", "default__queue-1", Some(30002)));
+        assert!(listed("node-c", "default__queue-2", Some(30003)));
+        // Another port on the same node, or the same port on another node
+        // whose name only starts the same, is another instance.
+        assert!(!listed("node-b", "default__queue-3", Some(30009)));
+        assert!(!listed("node-b", "default__queue-3", None));
+        assert!(!listed("node", "default__queue-3", Some(30002)));
     }
 
     #[test]

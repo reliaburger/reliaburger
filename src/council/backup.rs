@@ -131,7 +131,7 @@ mod base64_bytes {
 #[derive(Debug, thiserror::Error)]
 pub enum BackupError {
     #[error("crypto: {0}")]
-    Crypto(#[from] CryptoError),
+    Crypto(CryptoError),
     #[error(
         "backup envelope version {found} is not supported (this binary supports up to {supported})"
     )]
@@ -145,6 +145,8 @@ pub enum BackupError {
     #[error("not a confirmed leader, skipping the export: {0}")]
     NotLeader(String),
 }
+
+crate::error_chain::cause_from!(BackupError::Crypto(CryptoError),);
 
 /// Seal `payload` (the snapshot JSON bytes) with a key derived from
 /// `master_key`. The returned envelope is safe to store anywhere: without the
@@ -378,7 +380,7 @@ impl BackupStore {
             }
             match BackupKey::parse(name) {
                 Some(key) => keys.push(key),
-                None => eprintln!(
+                None => crate::diag!(
                     "council: ignoring backup object {} whose name is not an epoch-ordered \
                      backup key (written by an older release?)",
                     meta.location
@@ -614,7 +616,7 @@ pub async fn run_backup_loop(
         let now = SystemTime::now();
         let outcome = backup_tick(&council, &master_key, &store, &config, now).await;
         if let Err(e) = &outcome {
-            eprintln!("council: backup export failed: {e}");
+            crate::diag!("council: backup export failed: {e}");
         }
         let at = now
             .duration_since(SystemTime::UNIX_EPOCH)

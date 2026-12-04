@@ -402,7 +402,7 @@ impl UpstreamRegistry for OciUpstream {
 }
 
 fn report_mirror_failure(image: &ImageReference, mirror: &ImageReference, error: &PickleError) {
-    eprintln!(
+    crate::diag!(
         "warning: mirror {} failed for {}: {error}; falling back to {}",
         mirror.registry,
         image.full_reference(),

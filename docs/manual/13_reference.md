@@ -13,7 +13,10 @@ The flags, variables, files and ports you'll reach for. `relish help COMMAND`
 | `-o`, `--output FORMAT` | | `human` (default), `json` or `yaml`; every command takes it except the nine interactive ones ([machine output](#machine-output)) |
 
 A flag beats its variable. With neither, `relish` uses the saved context,
-then `http://127.0.0.1:9117`. A context that lists several nodes asks the
+then `http://127.0.0.1:9117`. Each variable overrides only its own setting,
+and an endpoint that names one of the context's nodes still gets the
+context's token and CA; any other endpoint never does ([variables and the
+saved context](10_security.md#variables-and-the-saved-context)). A context that lists several nodes asks the
 one that last answered, then the rest in order, passing over any that
 don't accept a connection within 1.5 seconds ([the appliance
 chapter](17_appliance.md#claim-them) shows it).
@@ -92,7 +95,8 @@ On your machine:
 | `init`, `join` | the files written and the root CA `fingerprint` |
 | `ca backup`, `ca verify` | the backup's `cluster`, `fingerprint` and `expires_at` |
 | `sign keygen`, `dev keygen` | where the private key is, and the `public_key` |
-| `setup --quickstart`, `setup --ssh` | what it built: the `nodes`, `api`, `app`, the `context` file, `stages` with their `seconds`, `next`, `teardown` and `warnings`; progress goes to stderr |
+| `setup --quickstart`, `setup --ssh` | what it built: the `nodes`, `api`, `app`, the `context` file, `back_up` and `root_backup`, `stages` with their `seconds`, `next`, `teardown` and `warnings`; progress goes to stderr |
+| `setup --ssh MACHINES --remove` | an agent envelope: whether it was `confirmed`, each machine's `result` (`removed`, `clean`, `would_remove` or `failed`) and what it `found`, and whether this machine's state for the cluster was `deleted` or `kept` (`local`); without `--yes` it changes nothing, and `next` is the command with `--yes` |
 | `local`, `dev create`, `dev status`, `dev stop`, `dev start`, `dev destroy` | each node and its state, or what the command did to it |
 | `dev test`, `dev disk`, `dev clean` | whether the run `passed`; the build VM's report as `output` |
 | `dev sign-binary`, `dev countersign-binary` | the `signature` file and the binary's `sha256` |
@@ -163,7 +167,7 @@ report always carries everything (see [diagnostics](07_diagnostics.md#three-ways
 | Variable | Read by | Meaning |
 |----------|---------|---------|
 | `RELIABURGER_HOME` | relish, installer | local state directory (absolute; default `~/.reliaburger`) |
-| `RELIABURGER_ENDPOINT`, `RELIABURGER_TOKEN`, `RELIABURGER_CA_CERT` | relish | see above |
+| `RELIABURGER_ENDPOINT`, `RELIABURGER_TOKEN`, `RELIABURGER_CA_CERT` | relish | see above; empty counts as unset, and commands that save a context warn when these override it |
 | `RELIABURGER_VERSION`, `RELIABURGER_RELEASE_BASE_URL` | installer | release to install, and where from |
 | `RELIABURGER_NO_MODIFY_PATH` | installer | `1` leaves your shell config alone |
 
@@ -258,7 +262,10 @@ cluster create --bare-metal` or `relish machines claim --create`:
 | `stick/seeds/<mac>.seed` | a seed per machine, for an `RBSEED` stick |
 
 `relish local destroy --yes` removes a cluster's VMs, credentials and state
-and keeps the cache. `relish uninstall` then removes the CLI, the tools, the
+and keeps the cache; `relish setup --ssh MACHINES --remove --yes`
+(0.3.5, not in 0.3.4) does the same for a cluster built over SSH, once every
+machine is clean. After that, `relish local status` answers `no local
+cluster named "laptop"` and exits `5` (see [exit codes](#exit-codes)). `relish uninstall` then removes the CLI, the tools, the
 cache and the Lima home (plus `context.lock` when no `context.json` is left),
 and leaves anything else under `~/.reliaburger`.
 
@@ -412,7 +419,7 @@ builds for tests and is ignored in a release build.
 | `[node]` | `name` (one DNS label: 1 to 63 lowercase letters, digits and `-`, not starting or ending with `-`; default `node-<gossip_port>`), `labels` (matched by `placement`), `loop_stall_snapshot_ms` (750: when one turn of Bun's agent loop runs this long, a watchdog thread writes a snapshot of every Bun thread to the journal, starting `bun: agent loop stalled`; at most ten an hour; `0` turns it off) |
 | `[cluster]` | `name`, `join`, ports, `council_size` (unset: the council grows to seven voters; an odd number from 1 to 7 caps it lower; only the node that bootstraps the cluster reads it), `environment` (a free-form tag such as `"production"`, descriptive only: safety gates read `[testing] safety_class`), `[cluster.backup]` (see `operations`) |
 | `[storage]` | data directories, `allowed_host_paths`, `audit_max_bytes` (see `security`), `[storage.snapshots]` (see `images-and-volumes`) |
-| `[resources]` | CPU and memory held back for the node itself: `reserved_cpu` (`"500m"`, or `"0.5"` cores), `reserved_memory` (`"512Mi"`); `gpu_enabled` (true: detect NVIDIA GPUs at startup) |
+| `[resources]` | CPU and memory held back for the node itself: `reserved_cpu` (`"500m"`, or `"0.5"` cores), `reserved_memory` (`"512Mi"`); `gpu_enabled` (true: detect NVIDIA GPUs at startup); `profile` (`"standard"`, or `"lite"` for a 1 GiB node: a smaller metrics buffer; `relish setup --profile lite` (0.3.5, not in 0.3.4) writes it with 60 s metrics intervals) |
 | `[network]` | `advertise_address`, host `port_range` (default `{ start = 10000, end = 32767 }`, end exclusive: below Linux's ephemeral range; ports something on the host already listens on are skipped) |
 | `[security]` | `master_key_path`, `bootstrap_path` (the security bootstrap that seeds a brand-new cluster), `identity_dir` (default `{storage.data}/identity`: this node's certificate, key and CA chain, written by `relish init` and `relish join`), `require_mtls` (default `true`: `bun --cluster` refuses to start without an identity from `relish init` or `relish join`; `false` is the explicit plaintext opt-in, and single-node `bun` ignores it; a plaintext cluster with no master key takes a node's placement poll and rollout-failure report without a service token, and refuses the first API token with 409 "refusing to create the first API token: this plaintext cluster has no master key, …" until every node has the same `master_key_path`, see `security`), `allow_insecure_cluster` (default `false`: a plaintext node whose gossip address isn't loopback also needs `true`, or `bun --cluster` refuses to bind its cluster transports; `relish init --development-plaintext` writes both keys), `bootstrap_peers` (joining nodes through the perimeter), `operator_cidrs` (your networks to the API port only, see `security`), `leaf_lifetime_override_secs` (development only, see below), `[security.tokens] default_ttl` (the lifetime of a new deployer or read-only token, `"90d"` unless set; see `security`) |
 | `[ebpf]`, `[dns]` | the data plane (see `networking`); `[dns] upstream` defaults to the host's `/etc/resolv.conf` nameservers; `[dns] restrict_sources` (true: answer `.internal` names only to loopback and private-range clients; turn off only to debug); `[ebpf] program_dir` (unset: the programs built into `bun`; a directory overrides them, for development), `[ebpf] cgroup_path` (`/sys/fs/cgroup`: the cgroup v2 root the connect hook attaches to), `[ebpf] sweep_interval_secs` (60: how often the firewall and egress maps are reconciled with live instances; `0` turns the sweep off) |
@@ -422,7 +429,7 @@ builds for tests and is ignored in a release build.
 | `[logs]` | retention, storage and export (see `observability`) |
 | `[alerts]` | `evaluation_interval_secs` (30, not 0: how often the alert rules run), and webhook destinations (see `observability`) |
 | `[gitops]` | see `operations` |
-| `[upgrades]` | see `operations`; `binary_dir` (unset: the directory of the running binary, which holds the versioned binaries and the `bun` symlink), `boot_grace_secs` (30: how long a new binary must stay up after it answers `/v1/version` before the upgrade counts), `gossip_rejoin_secs` (60: how long it has to rejoin gossip, in a cluster), `max_boot_attempts` (2, not 0: boots on the new version before Bun reverts) |
+| `[upgrades]` | see `operations`; `binary_dir` (unset: the directory of the running binary, which holds the versioned binaries and the `bun` symlink), `boot_grace_secs` (30: how long a new binary must stay up after it answers `/v1/version` before the upgrade counts), `gossip_rejoin_secs` (60: how long it has to rejoin gossip, in a cluster, or to lead its own council if it had no live peer when the upgrade started), `max_boot_attempts` (2, not 0: boots on the new version before Bun reverts) |
 | `[smoker]`, `[testing]` | fault durations, `default_duration_secs` (600) and `max_duration_secs` (3600), where `0 < default <= max <= 86400`, and the fault and test policy (see `chaos`), including `[testing] max_lease_seconds` (3600, at most 86400: the longest test lease this node issues) |
 | `[process_workloads]` | `allowed_binaries` for `exec` workloads (empty: none; a `script` needs `/bin/sh`), which the scheduler also places by; host commands inherit only `PATH`, `HOME`, `LANG`, `LANGUAGE`, `TZ`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR` and `LC_*` from Bun |
 | `[secret_providers.NAME]` | `binary` (absolute), `timeout_secs` (5, at most 60), `max_output_bytes` (64 KiB, at most 1 MiB), `env`: the exec secret providers this node runs for `PROVIDER[NAME:path]` values, which the scheduler also places by (see `security`) |
@@ -490,6 +497,15 @@ With `-o json` or `-o yaml`, `apply` and `deploy` against an agent that
 doesn't answer still print the plan of what they would have done, as data,
 then exit `1` with `nothing was deployed` on stderr. The JSON parses either
 way, so check the exit code before you trust it.
+
+`relish local` exits `1` when an action fails, including `status` on a
+cluster that isn't ready. When the cluster `--name` names doesn't exist on
+this machine, because it was never created or `relish local destroy` removed
+it, every `relish local` action exits `5`, the code `not_found` has in the
+agent envelope. Human output says so in one line on stderr and names the
+command that creates it. `relish local status -o json` (or `-o yaml`) then
+prints a failed envelope with `"command": "local status"` and `error.code`
+`not_found`; when the cluster exists, its JSON is the status itself.
 
 `relish exec` exits with the remote command's own exit code, so
 `relish exec web ls /ready` works in a shell `if`. It exits `1` when it
@@ -642,7 +658,7 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
 - `relish agent`: Commands for LLM agents: one JSON envelope, bounded, never interactive
   - `relish agent guide`: How to use relish as an agent: the manual chapter, as Markdown sections
   - `relish agent version`: This binary's version, commit, target and cluster formats
-  - `relish agent schema [guide|version|schema|source-version|source-tree|source-grep|source-show|source-extract|logs|manual-search|manual-show|context|diagnose|explain|timeline|upgrade-check|verify|report|patch-init|patch-build|patch-test|patch-try|patch-diff|patch-apply|patch-destroy|setup|lease-take|lease-renew|lease-release|propose|proposals|withdraw|undo|status|apply]`: The JSON Schema of the envelope and of each command's data
+  - `relish agent schema [guide|version|schema|source-version|source-tree|source-grep|source-show|source-extract|logs|manual-search|manual-show|context|diagnose|explain|timeline|upgrade-check|verify|report|patch-init|patch-build|patch-test|patch-try|patch-diff|patch-apply|patch-destroy|setup|lease-take|lease-renew|lease-release|propose|proposals|withdraw|undo|status|apply|setup-remove]`: The JSON Schema of the envelope and of each command's data
   - `relish agent source`: The source this binary was built from: search it, read it, extract it
     - `relish agent source version`: This binary's source: version, commit, digest, file count, and the commit every node runs
     - `relish agent source tree [PREFIX]`: Files with their size in bytes and their line count

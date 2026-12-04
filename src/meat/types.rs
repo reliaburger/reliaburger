@@ -253,6 +253,9 @@ pub enum UnplacedReason {
     /// `[process_workloads] allowed_binaries`, its secret providers, or its
     /// runtime knobs in `[runtime]` (#1122).
     NoCapableNode,
+    /// It's a host app, and every node that could run it already runs a
+    /// host app, this one or another, on the port it listens on (#2611).
+    HostPortTaken,
     /// Every node that could run it is short of CPU, memory or GPUs.
     NoRoom,
 }
@@ -268,6 +271,9 @@ impl fmt::Display for UnplacedReason {
             UnplacedReason::NoCapableNode => {
                 "no ready node can enforce its egress or DNS needs, run its host binary, \
                  call its secret providers or allow its runtime knobs"
+            }
+            UnplacedReason::HostPortTaken => {
+                "every node that could run it already has its port taken"
             }
             UnplacedReason::NoRoom => "no node that can run it has room",
         })

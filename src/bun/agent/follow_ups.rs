@@ -141,7 +141,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.firewall_applying = None;
                 match result {
                     Ok(()) => self.last_firewall_inputs = Some(inputs),
-                    Err(error) => eprintln!("warning: firewall reconciliation failed: {error}"),
+                    Err(error) => crate::diag!("warning: firewall reconciliation failed: {error}"),
                 }
             }
             Ok((_, FollowUp::Signalled(done))) => self.finish_signal_fault(done),
@@ -166,7 +166,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     Ok(()) => self.isolation_rules.applied = Some(ruleset),
                     Err(error) => {
                         // The next reconcile (at the latest, the sweep) retries.
-                        eprintln!("sesame: forward-path isolation rules failed: {error}");
+                        crate::diag!("sesame: forward-path isolation rules failed: {error}");
                         self.isolation_rules.applied = None;
                     }
                 }
@@ -177,7 +177,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             Err(error) => {
                 // A panicked task drops its caller's answer, which the caller
                 // sees as a closed channel; say why here.
-                eprintln!("bun: a task the agent loop started failed: {error}");
+                crate::diag!("bun: a task the agent loop started failed: {error}");
                 if self
                     .upgrade_preparing
                     .as_ref()
@@ -195,6 +195,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 }
             }
         }
+    }
+
+    /// Whether gossip shows this node any live peer as an upgrade starts,
+    /// for its marker (#2607). A node without a cluster has no gossip, and
+    /// its replacement no rejoin check, so it records the default.
+    fn upgrade_membership_at_start(&self) -> crate::upgrade::marker::MembershipAtStart {
+        let Some(handle) = &self.cluster else {
+            return crate::upgrade::marker::MembershipAtStart::default();
+        };
+        crate::upgrade::rejoin::membership_at_start(
+            &handle.local_node_id,
+            &handle.membership_rx.borrow(),
+        )
     }
 
     /// The running workloads an upgrade's marker records, without pids yet.
@@ -270,6 +283,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.draining
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let entries = self.upgrade_inventory_entries();
+        let membership = self.upgrade_membership_at_start();
         let grill = self.supervisor.grill().clone();
         let preparing = kind.clone();
         let task = self.follow_ups.spawn(async move {
@@ -283,7 +297,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 "upgrade-fixture phase=inventory-end-prepare-begin elapsed={:?}",
                 fixture_started.elapsed()
             );
-            let prepared = manager.prepare(&directive, inventory).await;
+            let prepared = manager.prepare(&directive, inventory, membership).await;
             #[cfg(test)]
             eprintln!(
                 "upgrade-fixture phase=prepare-end elapsed={:?} successful={}",
@@ -320,11 +334,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.draining
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let entries = self.upgrade_inventory_entries();
+        let membership = self.upgrade_membership_at_start();
         let grill = self.supervisor.grill().clone();
         let preparing = kind.clone();
         let task = self.follow_ups.spawn(async move {
             let inventory = read_inventory(&grill, entries).await;
-            let prepared = manager.prepare_rollback(version, inventory).await;
+            let prepared = manager
+                .prepare_rollback(version, inventory, membership)
+                .await;
             FollowUp::UpgradePrepared(UpgradePreparation {
                 kind,
                 prepared,
@@ -409,12 +426,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         };
 
         match &kind {
-            UpgradeKind::Apply { upgrade_id } => println!(
+            UpgradeKind::Apply { upgrade_id } => crate::diag_stdout!(
                 "bun: upgrading to {} (upgrade {upgrade_id})",
                 prepared.target_version()
             ),
             UpgradeKind::Rollback => {
-                println!("bun: rolling back to {}", prepared.target_version())
+                crate::diag_stdout!("bun: rolling back to {}", prepared.target_version())
             }
         }
         // Respond before the point of no return, and wait until the answer
@@ -450,7 +467,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             UpgradeKind::Apply { .. } => "upgrade",
             UpgradeKind::Rollback => "rollback",
         };
-        eprintln!(
+        crate::diag!(
             "bun: {what} exec failed, still on {}: {error}",
             manager.running_version()
         );
@@ -509,14 +526,14 @@ fn finish_upgrade_commit(commit: UpgradeCommit) {
     } = commit;
     match committed {
         Ok(()) => {
-            println!(
+            crate::diag_stdout!(
                 "bun: upgrade to {} verified and committed",
                 marker.target_version
             );
             let _ = response.send(Ok(true));
         }
         Err(error) => {
-            eprintln!(
+            crate::diag!(
                 "bun: committing the upgrade to {} failed: {error}",
                 marker.target_version
             );

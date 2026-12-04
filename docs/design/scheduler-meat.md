@@ -107,6 +107,7 @@ Meat uses a four-phase placement pipeline for App scheduling:
 - Namespace quota would not be exceeded by this placement.
 - For image workloads: node runs containers. An app that names an `image` (or has only a `command`, which runs in a root filesystem), or an init container that names its own image, needs a container runtime (#914). Each node reports `NodeCapabilities::containers`, true when its runtime is runc, Apple Container or the mixed runtime, and false on `--runtime process`, which refuses image apps. A missing capability report counts as false. If no ready node with the labels runs containers, the app is unschedulable with `UnplacedReason::NoContainerRuntime` ("no ready node has a container runtime to run its image"), checked before the other capabilities.
 - For process workloads: node has the required binary in its allowlist. Each node reports its `[process_workloads]` policy in its capability report (`NodeCapabilities::process`): whether it runs host processes at all (its runtime can, and `mount_isolation` is off, since a node refuses every host workload under mount isolation until #714 implements it) and its `allowed_binaries`. An `exec` app needs its path there, and a `script` app needs `/bin/sh`. An init container of such an app that names no image runs on the host too, so the first word of its command needs to be there as well (`meat::filter::host_init_binaries`, #935). `meat::filter::host_binary` is the one place that says which binary an app needs, so the node's own refusal and app validation agree with placement. A placement whose node stops allowing the binary moves.
+- For host apps with a `port`: no host app on the node holds that port (#2611). An `exec` or `script` app listens on its `port` in the node's own network (`meat::filter::host_port`), so a node runs at most one instance of one host app per port: not a second replica of it, not another host app on the same port. The cache knows each host app's port (`ClusterStateCache::record_host_port`, for every app in desired state at the start of a pass and for each app as it's placed), and a node holds a port if any app with replicas counted there (reported running, committed, or reserved this pass) listens on it (`host_port_taken`). A daemon set's own copies don't count against it, since they're replaced. If every node that could run the app holds its port, the rest of its replicas are unplaced with `UnplacedReason::HostPortTaken` ("every node that could run it already has its port taken"), checked after the capabilities and before room. An image app's `port` is inside its container and is published on a port the node's allocator picks per instance, so image apps never hold a fixed host port and aren't counted. Nodes report the host port each running instance holds (`RunningApp::port`), and the cache keeps those holders (`record_reported_port`), so an instance of a deleted app, or of one that changed its port, still holds its old port until it stops, as does a port the node published for a container. The leader also re-checks committed placements (`host_port_collisions` in `cluster::orchestrate`), since a spec change can stack them: a placement collides if a lower ordinal of its app is on the same node, or if another app holds the port there, meaning the one the node reports holding it or, before any report, the first committed there by app id. A colliding placement isn't converged, isn't kept and isn't left stranded. Moving it never leaves data behind: validation refuses `volumes` on `exec` and `script` apps (#701), so a host app has no managed volume, and `config::validate`'s `a_host_app_with_a_port_cannot_have_a_managed_volume` pins that.
 - For runtime knobs: the node allows every one. An app's `[runtime]` capabilities, sysctls and devices (#1122) must all be admitted by the allowlist the node reports (`NodeCapabilities::runtime_knobs`), which is empty unless the node runs rootful runc. Otherwise the app is unplaced with `NoCapableNode`.
 
 The filter checks every node against one `WorkloadRequirements` value built from the spec, and so do daemon placement and the leader's check that a committed placement still holds (`meat::filter::node_can_run`), so the three can't disagree.
@@ -815,8 +816,13 @@ is `src/bun/task_array_leader.rs`.
   --acknowledge-side-effects`, which writes `Replay`. Without
   `replay_unknown`, an attempt that times out or ends `Unknown` on a live
   worker is treated the same way: the task isn't retried.
-- **Cron.** The leader observes each UTC minute once (`CronObserve`) and
-  claims every matching minute of every schedule as one run. `overlap =
+- **Cron.** While any definition has a schedule, the leader observes each
+  UTC minute once (`CronObserve`, the store's high-water mark: no minute
+  older than it fires) and claims every matching minute of every schedule as
+  one run. With no schedule it writes nothing, so an idle cluster's Raft log
+  doesn't grow (#2587); the mark already written stays, and a schedule added
+  later is stamped with its registration minute, so neither a new leader nor
+  a clock stepped back fires a minute the cluster has passed. `overlap =
   "forbid"` (the default) skips an occurrence while a run is active; `allow`
   starts another. Minutes missed while no leader was available are skipped,
   not replayed (`MissedRunPolicy::Skip`). An occurrence with no active-run
@@ -884,6 +890,26 @@ reports, not in Raft, so a new leader carries on where the old one stopped. A
 held node keeps the spec it runs. Versions are compared by
 `rollout_fingerprint`, which sets `replicas` and ordinals aside, so a scale
 change is never mistaken for a rollout.
+
+**What a placement poll costs.** Every node polls the leader's
+`GET /v1/placements/{node}` every couple of seconds, about 500 polls a second
+at 1,000 nodes, so a poll must cost that node's share, not the cluster's
+(#1412). The leader answers from a `PlacementIndex`
+(`src/cluster/placement_index.rs`) that keeps each node's apps and ordinals,
+and, for each app whose spec is rolling out, the nodes `plan_release` holds.
+The index keeps the shared `scheduling`, `apps` and `rollouts` collections it
+was built from and compares pointers (`Arc::ptr_eq`): the state machine copies
+a shared collection before changing it while anyone else holds it, so a
+change always has a new address. It rebuilds the holds when the aggregated
+reports publish (`watch::Receiver::has_changed`) and when the first report it
+read as fresh reaches its receive deadline, because freshness changes with
+time as well as with a publish. In steady state no app is rolling and the
+index reads no report at all. The handler copies what it serves out of the
+state machine with `read_desired` rather than cloning the whole desired
+state, which names every node. A property test runs one long-lived index
+through random histories of desired states, report snapshots and clock times
+and checks every node's answer against the old per-poll computation, kept in
+the test module as the oracle.
 
 When a node aborts, it reports the failure and the leader commits
 `RolloutFailed` with the fingerprint, node and reason. From then on that spec
@@ -1121,7 +1147,7 @@ Each tick (`SYNC_INTERVAL`, one second) the leader:
 4. Commits the whole batch as one `TaskArrayWrite::Tick` entry (`tick_entries`; at most `MAX_TICK_WRITES` = 1,024 writes per entry, so more would split). The state machine refuses a `Tick` holding anything but those four progress writes, and otherwise applies each on its own: a refused write (an array pruned since planning, a stale `Unknown`) leaves its array unchanged and is reported by array in `TaskArrayApplied::Ticked` / `CouncilResponse::TaskArrayTicked`; the others apply.
 5. Once the entry has committed, re-reads the committed state and, if it still leads, calls each node the entry gave a chunk (or a new attempt at one) that this tick's own request didn't list (`follow_ups`, #1360). Without this a grant waited a whole tick for the next request, so a held chunk turned over once every two ticks. A node whose call is still out gets no follow-up; its grant goes with its next regular request. The follow-up's control version is read after the commit, so it's never older than the tick's own and each node's fence only moves forward; the next tick collects the answer, and when a node answers twice in one tick `latest_per_node` keeps the later answer (a node reports every finished chunk until the leader retires it). A node with fresh grants every tick is called twice a tick, which costs it a second fence write and fsync per tick.
 
-The dispatch loop therefore writes at most one Raft entry per tick, however many arrays run, plus a `CronObserve` once a minute and one entry per cron fire. The 0.2.0 budget (#668, D18) is at most three entries a second. `make bench-task-arrays` reports the tick's cost in the `leader_tick` group, with 64 arrays on three nodes (about 1.1 ms of planning and applying on the development laptop) and with one array of one-task chunks on ten nodes (about 160 µs).
+The dispatch loop therefore writes at most one Raft entry per tick, however many arrays run, plus a `CronObserve` once a minute while any definition has a schedule (none otherwise, #2587) and one entry per cron fire. The 0.2.0 budget (#668, D18) is at most three entries a second. `make bench-task-arrays` reports the tick's cost in the `leader_tick` group, with 64 arrays on three nodes (about 1.1 ms of planning and applying on the development laptop) and with one array of one-task chunks on ten nodes (about 160 µs).
 
 **Accepted-range bound.** `TaskArrayState` records the grant (`node → attempt → chunks`) whose report retired each chunk, so results and logs can be fetched from the node that ran it. One-task chunks finishing out of order across many nodes split that record into a range per chunk: 65,536 chunks on ten nodes reached 875 KiB of replicated state. Past `MAX_ACCEPTED_RANGES` (4,096) ranges the per-node record folds into `accepted_folded` (`attempt → chunks`), where the same chunks merge into a few ranges; the worst shape stays under 60 KiB. Folding drops the owner but keeps the attempt, which still fences a result row on its own because each attempt of a chunk is granted to exactly one node. `accepted_grant` returns `owner: None` for a folded chunk, and the results and logs endpoints then ask every node for that grant.
 

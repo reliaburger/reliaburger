@@ -836,9 +836,9 @@ fn build_mounts(
             let config_dir = inline_config_dir(&base, namespace, app_name, instance_id);
             let host_path = config_dir.join(inline_config_file_name(&cf.path));
             if let Err(e) = std::fs::create_dir_all(&config_dir) {
-                eprintln!("failed to create config dir {}: {e}", config_dir.display());
+                crate::diag!("failed to create config dir {}: {e}", config_dir.display());
             } else if let Err(e) = write_inline_config(&host_path, content) {
-                eprintln!("failed to write inline config {}: {e}", host_path.display());
+                crate::diag!("failed to write inline config {}: {e}", host_path.display());
             }
             Some(host_path)
         } else {

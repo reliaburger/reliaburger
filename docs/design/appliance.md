@@ -68,6 +68,18 @@ the mkosi configs, where only a `Profiles=lab` drop-in may name an SSH
 server. In CI it reads each built image's manifest, where a published build
 must list none and a lab build must list `openssh-server`.
 
+systemd-networkd brings the wired NIC up with DHCP, in the image and in the
+installer, from `/usr/lib/systemd/network/80-wired.network`. Static
+addressing comes later, from the seed or the claim. That file matches
+`Type=ether` and `Kind=!veth`: a veth is an Ethernet link too, and without
+the second line networkd configured every container's host-side `veth-*` and
+ran DHCP on the `vtc-*` peer until Bun moved it into the container, hundreds
+of journal lines a minute and a second manager on links Bun addresses and
+routes itself (#2620). A physical NIC has no kind, so it still matches.
+Bridges and WireGuard links aren't `Type=ether`, so no file matches them.
+`image/tests/test_networkd.py` holds every `.network` file in `image/` to
+this; on a booted node, `networkctl list` shows the veths `unmanaged`.
+
 ## 2. `relish netboot`
 
 ### 2.1 What it serves
@@ -114,8 +126,11 @@ warning. A CI lab build uses it for its throwaway run key.
    30 seconds with `exit 1`, so the firmware moves on to the disk.
 3. `boot.ipxe` over TFTP chains to the HTTP one, carrying the machine's MAC,
    SMBIOS UUID and architecture.
-4. The HTTP `boot.ipxe` answers with either the install script or `exit 1`
-   (§2.4). The install script chains the installer UKI with
+4. The HTTP `boot.ipxe` answers with either the install script or a script
+   that sets `reliaburger-next` and exits 1 (§2.4). An iPXE `exit` ends only
+   the script it's in, so the embedded script checks that setting after its
+   chain fails, and exits to the firmware at once instead of retrying as if
+   no server had answered (#2603). The install script chains the installer UKI with
    `reliaburger.url=`, `reliaburger.ask=http://<server>/disk?mac=…&uuid=…&ticket=…`
    and `reliaburger.done=http://<server>/installed?mac=…&uuid=…&ticket=…`
    (only when the machine sent a MAC or UUID), `reliaburger.reinstall=1` for
@@ -156,7 +171,8 @@ passes the kernel command line, and with Secure Boot on a UKI ignores it.
 - `--for` doesn't cut an install off: when it's up, relish waits up to 20
   more minutes for installs that were sent the install script and haven't
   reported.
-- A recorded machine gets `exit 1` and boots its disk. With `--reinstall` it
+- A recorded machine gets `exit 1`, with `reliaburger-next` set, and boots
+  its disk on relish's first answer. With `--reinstall` it
   gets the installer once per run.
 - A machine whose wipe was declined this run gets a script that boots its
   disk.
@@ -408,6 +424,12 @@ moved away from, and nothing above the device can reach those. The real
 protection is that the seed lives on the disk only from the claim to the end
 of prepare.
 
+A prepared node is named after its node (#2604): `/etc/hostname` and the
+running kernel's host name take `node.name` from `node.toml`, instead of the
+image's `reliaburger`. Prepare does it when it writes `node.toml`, and bun
+on every start on an appliance, so nodes claimed earlier are renamed too. A
+name that isn't a DNS label, or a write that fails, leaves the old name.
+
 ### 3.6 The RBSEED stick
 
 Prepare waits up to 10 seconds for `/dev/disk/by-label/RBSEED`, mounts it
@@ -423,7 +445,10 @@ ordinary join tokens up to an hour).
 ### 4.1 The release channel
 
 `appliance.yml` publishes each OS release as GitHub releases
-`os-<version>-<arch>`, versioned `YYYY.WW.N`. It also publishes a channel,
+`os-<version>-<arch>`, versioned `YYYY.WW.N`: on a dispatch on `main` with
+`publish`, and every Monday at 04:00 UTC from a scheduled run on `main`, which
+publishes nothing when no package changed since the last release. It also
+publishes a channel,
 `os-channel.json`:
 
 ```json
@@ -437,6 +462,15 @@ ordinary join tokens up to an hour).
 - **Verification** (`src/os/channel.rs`). The parser denies unknown fields.
   Each tag and sums name must match the version, and `sums_sha256` must be the
   digest of the `SHA256SUMS` it names.
+- **The image bun's formats** (#2566). Each build's `SHA256SUMS` also lists
+  `reliaburger-os_<version>.compatibility.json`: what the image's bun
+  printed for `bun --compatibility` (`{"protocol":62,"state":77,"version":"0.3.5"}`),
+  read on the build's own architecture before a broken lab build replaces
+  it, and written by `os_release.py compatibility` before the sums are
+  signed. So the one signature vouches for it, and the channel's format
+  doesn't change: a 0.3.4 bun, whose channel parser denies unknown fields,
+  still reads a new channel, and ignores a sums entry it doesn't want.
+  Releases built before 0.3.5 have no such entry.
 - **Retention.** The last 8 versions are kept. A build whose packages haven't
   changed publishes nothing.
 
@@ -445,7 +479,7 @@ ordinary join tokens up to an hour).
 | Command | Does |
 |---|---|
 | `relish os list [--channel URL] [--key PEM]` | the newest version on the channel, and each node's |
-| `relish os upgrade [VERSION] [--allow-downgrade]` | start a rollout, to the newest version by default |
+| `relish os upgrade [VERSION] [--channel URL] [--key PEM] [--allow-downgrade]` | start a rollout, to the newest version by default, once the image's bun formats match the cluster's |
 | `relish os status` | the active rollout, and the last one |
 | `relish os resume` | restart a paused rollout |
 | `relish os abort` | stop a rollout |
@@ -458,6 +492,22 @@ all admin, and `GET /v1/os/rollout`, for any token. `GET /v1/os/boot-logs`
 asks each node in turn, as `relish os list` does. relish reads the channel
 only to pick a version. Each node checks what it downloads against the keys
 its own image carries.
+
+**The format check** (#2566). Before 1.0 a node refuses peers and state of
+another format generation, so an OS image whose bun speaks other formats
+than the cluster can't roll node by node: the first node back would refuse
+its own state. `relish os upgrade` reads the release's signed `SHA256SUMS`
+for every architecture its nodes report (checked against the release keys,
+or `--key`), fetches the formats file it lists, and compares it with the
+formats `/v1/version` reports, through `crate::upgrade::compatibility::format_jump`,
+the comparison `relish upgrade`'s `format_change` uses. A different pair,
+or a release that lists no formats file, is refused before the leader is
+asked (`crate::os::format_refusal`), naming both pairs and the fresh-cluster
+path (`relish netboot`, `relish machines claim`). There's no `--force`: the
+nodes run the same check and can't be told to skip it. Nothing about the
+check is in Raft or on the wire: `DesiredState::os_rollout` and the stage
+directive are unchanged, so it needed no format bump of its own.
+`relish agent upgrade-check` covers bun upgrades only, not OS images.
 
 ### 4.3 The rollout
 
@@ -516,7 +566,12 @@ appliance or is already updating to another version. Then, off the request:
 
 1. Fetch `reliaburger-os_<version>.SHA256SUMS` and its signature, and verify
    them against the release keys and the image's own OS signing key.
-2. Download exactly three files, the UKI, `usr.<uuid>.raw.zst` and
+2. Fetch the formats file the sums list, check its hash, and refuse the
+   release unless its bun speaks this bun's formats (`CURRENT`). A release
+   that lists none is refused too. Nothing has been downloaded into staging
+   yet, so a refusal leaves the slots as they were; the node reports
+   `Failed` with the reason, and the rollout pauses on it.
+3. Download exactly three files, the UKI, `usr.<uuid>.raw.zst` and
    `usr-verity.<uuid>.raw.zst`, into a private `.incoming` directory,
    checking each one's hash, then move them into staging.
    The signed sums don't name the architecture (both builds name their files
@@ -525,11 +580,11 @@ appliance or is already updating to another version. Then, off the request:
    architecture into what is signed, by passing the channel's per-architecture
    `sums_sha256` in the directive, would change the wire format; it hasn't
    been done.
-3. Run `systemd-sysupdate` with `/usr/lib/reliaburger/sysupdate.d`. It writes
+4. Run `systemd-sysupdate` with `/usr/lib/reliaburger/sysupdate.d`. It writes
    `/usr` and its verity into the inactive slot, and the UKI into
    `/EFI/Linux` with two tries left (`TriesLeft=2`). Its own verification is
    off, because bun has already checked every byte.
-4. Reboot.
+5. Reboot.
 
 Every step is bounded, so staging ends in `Rebooting` or `Failed`, never in a
 `Staging` only a bun restart clears: 30 s to connect, 60 s with no bytes
@@ -537,7 +592,10 @@ arriving on a download (there's no limit on a whole download), 1 MiB for
 `SHA256SUMS` and its signature, 20 minutes for `systemd-sysupdate` and 2 for
 the reboot command, whose child is killed when it runs over. The defaults are
 `StagingTimeouts`; tests shorten them. A `Failed` node pauses the rollout with
-its reason, and `resume` starts a fresh attempt.
+its reason, and `resume` starts a fresh attempt. The 60 s is time without a
+byte, reset by every chunk, not time since the download began; a stalled
+download's reason says how many bytes arrived and how long after the request
+(`download stalled for 60 s, after N bytes in T s`, #2418).
 
 The node's progress is in `/var/lib/reliaburger/os-update.json` (Idle,
 Staging, Rebooting, Failed) and in `/v1/version` as `os_version` and
@@ -566,11 +624,210 @@ before the check's clock started, which made the Wyse 3040's fallback 11 min
 bun answers on the node itself, so without it an update that breaks the
 network would be kept and strand the node.
 
+A deadline backs the check up (#2245). The check is `Type=oneshot`, which
+systemd never times out, so a check stuck in a call that doesn't return, a
+check that's killed, or a reboot it asks for and doesn't get would leave a
+counted boot up on the trial version for good: a try is only used up when
+the machine resets. `reliaburger-boot-deadline.timer` (`OnBootSec=180s`,
+only when `LoaderBootCountPath` is set, enabled from `/usr`) starts a service
+that reboots unless `boot-complete.target` is active. 180 s leaves the check
+30 s past its budget to reboot by itself.
+
+Both end a failed try the same way (#2143): `sync`, then
+`systemctl reboot --force --force`, which reboots the kernel straight from
+systemctl with no shutdown. Any shutdown could hold the try up with nothing
+to cut it short. Once one starts, the deadline's timer is stopped. An
+orderly one stops each unit in turn with its own timeout (bun 30 s, the
+rest 90 s), and even `--force`, which skips the units, gives every process
+90 s to go after SIGTERM: in QEMU, one process that ignored it held each
+try 90 s past its check either way (`hung-check.sh --failing`). Neither
+step may wait for good either. A broken version's stuck disk (an mmc
+driver regression, a wedged Btrfs) leaves `sync` waiting in the kernel,
+where no signal ends it, and systemctl syncs again before it calls
+`reboot(2)`. So each runs in the background with 10 s to return, and then
+the check writes `b` to `/proc/sysrq-trigger`, which reboots the kernel at
+once without syncing (root can always write it, whatever `kernel.sysrq`
+says; the image leaves it at Ubuntu's 176, which allows reboot from the
+keyboard too). The try is used up either way.
+
+After the sync, the reboot is a reset on a version that has already
+failed. bun's Raft log is fsynced on every append
+(`src/council/durable_log.rs`), so we know of nothing a reset there loses,
+but our power-cut evidence doesn't cover that case yet: the storage lanes
+of `qualify-power-cut-reboot.sh` don't include Raft, and
+`qualify-power-cut-endurance.sh` cuts a one-node quickstart in a Lima VM,
+not an appliance's Btrfs data partition on eMMC, or a council losing a
+voter mid-commit. The three-Wyse smart-plug run (#2067) is what would.
+
+The check and the deadline both reboot through a working PID 1, so a kernel
+or PID 1 that hangs needs the hardware watchdog (#2582).
+`system.conf.d/50-reliaburger-watchdog.conf` sets `RuntimeWatchdogSec=20s`:
+PID 1 pings the device every 10 s, and when nothing does for 20 s the
+hardware resets the machine, which uses the try up like any other reset. A
+hang just before the deadline resets at most 20 s after the deadline would
+have rebooted, so two such tries on a 3040 come to the 9 min 19 s of two
+hung tries plus 40 s, about 9 min 59 s, inside S5's 10 minutes
+(`test_watchdog.py`); a longer timeout wouldn't fit, and a shorter one
+leaves PID 1 less slack on a loaded 2 GB machine. `RebootWatchdogSec=2min`
+bounds the last phase of an orderly reboot (systemd-shutdown, after the
+units: 90 s for processes after SIGTERM, then unmounting and syncing) at 2
+minutes rather than systemd's 10, so a reboot into a new version that sticks
+there doesn't spend S5's budget. The check's and the deadline's own reboots
+skip that phase (`--force --force`, then sysrq). It's armed on every boot,
+not only counted ones: a hang on a blessed version is just as stuck.
+
+The drivers are the catch. Ubuntu's kernel package blacklists every
+watchdog driver (`/usr/lib/modprobe.d/blacklist_linux_<kernel>.conf`), and a
+blacklist can't be undone from another file; systemd-modules-load skips a
+blacklisted module too, so naming it in `modules-load.d` does nothing. So
+`mkosi.finalize` deletes two lines from that file at build time, `iTCO_wdt`
+(the Intel chipset TCO timer, which `lpc_ich` creates on the 3040's Atom
+x5-Z8350 and on most Intel mini PCs) and `i6300esb` (QEMU's Intel 6300ESB,
+the tests' watchdog), and udev loads either when its hardware is there.
+Both are in `linux-modules`, not `-extra`, on amd64 and arm64. The device
+appears after PID 1 has read its settings; PID 1 opens it when it does. A
+machine with neither has no `/dev/watchdog0`, and then the settings "have no
+effect" (systemd-system.conf(5)): PID 1 logs nothing above debug and runs
+on. `image/tests/watchdog-check.sh` boots the image with a 6300ESB and
+checks that PID 1 says `Using hardware watchdog /dev/watchdog0` and the
+kernel reports it active with a 20 s timeout; with `--no-device` that a VM
+without one boots and stays up; with `--hang` that a kernel halted by a
+crash (`kernel.panic=0`, then sysrq `c`) is reset, 24 s after the crash in
+QEMU on a Mac. SIGSTOP can't stand in for a hung PID 1, since the kernel
+drops it for init. Other mini PCs' timers (AMD's `sp5100_tco`, ACPI's
+`wdat_wdt`) stay blacklisted until a machine we support needs one. Whether
+the 3040's firmware lets `iTCO_wdt` reset it (the `NO_REBOOT` bit) is for
+the Wyse lab to show.
+
+The deadline runs the check's own script (`boot-check deadline`), so the two
+agree on what a counted boot is. `LoaderBootCountPath` means systemd-boot
+counted the boot, not that the entry had tries left: with no other entry on
+the ESP it boots one that has none, renames it (`+0-2` to `+0-3`) and sets
+the variable anyway (#2581). Both versions bad would then reboot in a loop.
+A boot is out of tries when the variable names an entry with no tries left
+(`+0-N`) and the ESP's `EFI/Linux` (gpt-auto mounts the ESP at `/boot`)
+holds no other entry that's blessed or still has tries: systemd-boot sorts
+entries with none left last, so that's the only time it boots one. It isn't
+decided by how many tries this image gives an update. The tries come from
+the `10-uki.transfer` of the version that staged the entry, and 0.3.0 to
+0.3.2 gave three: a node updating from 0.3.2 reads `+0-3` on its third
+try, a real try with the old version beside it. The last try of any update
+reads `+0-2` too. `LoaderEntries` can't answer the question, since
+systemd-boot strips the counters from the IDs it lists there.
+
+On an out-of-tries boot the check says so on the console and in the
+journal and exits non-zero, so `boot-complete.target` fails and the entry
+is never blessed, and neither the check nor the deadline reboots: the node
+stays up to be looked at. bun reads the variable and the ESP the same way
+(`BootCount` in `src/os/slot.rs`), and a `Rebooting` update whose target
+boots out of tries becomes `Failed`. A count that can't be read, or an ESP
+that can't be listed, is a try with tries left, the side that falls back.
+One case gets less than it could: a fixed version staged over a node stuck
+out of tries, whose first try fails, is out of tries on its second, since
+the stuck entry is no fallback. It's never blessed and stays up as
+`Failed`, rather than having its health checked a second time.
+
+Staging gives a version whose tries ran out fresh ones (#2602). After a
+failed update its entry reads `+0-2`, which still matches
+`10-uki.transfer`, so systemd-sysupdate counts the version installed,
+writes nothing, and systemd-boot skips the entry: before the fix, the
+version could never be staged on that node again, and the reboot came back
+on the old version as if the new one had failed its checks. bun and
+`os-stage` now delete the target's entries with no tries left before they
+run sysupdate. The version is then incomplete rather than installed, and
+sysupdate repairs it: the `/usr` partitions it wrote before are kept ("No
+need to acquire"), and the UKI is written afresh, `+2-0`, from the files
+just checked. Deleting rather than renaming to `+2-0` means the UKI that
+boots is the one checked against the signed sums this time. After
+sysupdate, bun refuses to reboot unless the ESP has an entry of the target
+that's blessed or has tries left; the update then fails with the entry's
+name and "has no tries left". `image/tests/hung-check.sh --restage`
+checks it against the real sysupdate in QEMU.
+
+bun can also save `Failed` for a target the node then runs: the reboot
+command errored or ran past its 2 minutes after sysupdate had put the
+target on the ESP, or bun restarted once sysupdate had installed it. A
+later reboot boots the target anyway. On that boot bun treats the saved
+`Failed` like `Rebooting`: a counted boot of the target is on trial, and a
+blessed one (not counted) clears it to `Idle`. Otherwise the stale reason
+would pause every resumed rollout again, since the leader checks a
+reported failure before it counts a node done. Clearing it in `begin`
+instead, when the leader directs the node to the version it runs, would be
+simpler but blind: `begin` can't tell a blessed boot from one that's out of
+tries, which must stay `Failed`.
+
+That check, failure before done, starts with rollouts a 0.3.5 leader
+drives. The leader updates last, so during the 0.3.4 to 0.3.5 rollout a
+0.3.4 leader watches 0.3.5 nodes, and it counts a node done when it runs
+the target, healthy and off trial. A 0.3.5 node that boots the target out
+of tries reports exactly that, with `Failed` beside it, so a 0.3.4 leader
+doesn't notice and sends the next node the same version. It needs a node
+with no fallback entry, which a normal update keeps.
+
+journald syncs its files 10 s after a write (`SyncIntervalSec=10s`, #2583),
+not its default 5 minutes. Until a sync, what reaches the disk is up to the
+kernel's writeback and Btrfs's commits: a reset 90 s into a hung QEMU boot
+kept only its first 35 s, and wyse-1's 20-minute boot its first 12. A sync
+only follows a write, so what it costs depends on how much the node logs.
+We measured an idle claimed node, a one-node cluster from a create seed, in
+QEMU on the 0.3.4 image, over 10 minutes after a 2-minute settle. Its
+journal took one line in that time (the measuring script's own), so
+journald synced once with either setting, and the disk took 1,044 writes
+(13.4 MB) with the default and 1,078 (13.9 MB) with 10 s, the same within
+noise: nearly all of a node's writes come from elsewhere. So the setting
+stays for the whole boot rather than only until `boot-complete.target`. A
+node that logs steadily pays at most one sync (an `fsync` and a header
+update of the journal file) every 10 s, about 8,640 a day; a busy
+multi-node cluster may log more than this one did, and the three-Wyse lab
+should measure it on eMMC.
+
+That timer alone doesn't keep a busy boot's journal. journald's timer sync
+(systemd 259) starts a thread to `fsync` the files, and the next line it
+writes cancels that thread if it hasn't started yet. The timer fires
+anywhere in a 250 ms window after it's due, and once due, any wake-up runs
+it: a line landing in the window wakes journald, the sync runs first (its
+priority is higher), and the line cancels it. A boot that logs steadily
+loses most of its timer syncs this way. With a heartbeat every 5 s and the
+10 s timer, a probe on the console of a hung QEMU boot saw the journal file
+go offline (synced) once, 14 s in, and never again before the reset at 85
+s; the disk took writes only at the kernel's writeback and Btrfs's 30 s
+commits. The earlier passes of `hung-check.sh --journal` (10 s lost) and
+the CI failure (20 s lost, x86-64, run 46571909140) were the commit's
+phase, not the architecture. So until the boot check's unit is `active` or
+`failed`, `reliaburger-journal-sync.service` (from `sysinit`, after
+`systemd-journal-flush`) sends journald `SIGRTMIN+1` every second, then
+once more and stops. journald handles that signal after every queued line,
+so only a line in the next instant can cancel its sync, and the next second
+asks again; with it the same probe saw a sync and a disk write every
+second, and the journal kept the heartbeat at 83 s of 84. Not
+`journalctl --sync`, which waits for the `fsync` but has journald log each
+request at info, onto the console; not a smaller `SyncIntervalSec=`, which
+loses the same race; not `boot-complete.target`, which only a counted boot
+pulls in. A check that never returns keeps the syncs going, and that's the
+boot whose journal matters. After the check, a reset of a node that logs
+steadily can still lose up to a Btrfs commit (about 30 s) of journal. The
+test's bound is 3 s with a heartbeat every second: a second between syncs,
+one more when a sync is dropped, one for a reset during an `fsync`. It
+catches the old behaviour only when no commit lands in the last 3 s before
+the reset, about nine runs in ten.
+
 The 150 s and the two tries are a trade between the two ways the check can
 be wrong, and on the 3040 three tries can't satisfy both. Too long, and a
 broken update falls back too slowly: each try costs the budget plus about
-46 s of reboot and firmware, so two tries come to about 8 min 20 s from the
-reboot into the broken version, inside the 10 minutes S5 allows (#2143).
+46 s of reboot and firmware, so two tries come to about 8 min 31 s from the
+reboot into the broken version, 89 s inside the 10 minutes S5 allows
+(#2143), and two hung ones to about 9 min 19 s:
+
+| Phase on a 3040 (slowest of the two lab runs) | Seconds |
+|---|---|
+| The reboot into the broken version, to its kernel | 49 |
+| Each try: the budget, plus the check's last look (up to 6 s) | 2 × 156 |
+| Each try's reboot and firmware, to the next kernel | 2 × 46 |
+| The fallback boot, kernel to `bun healthy` | 58 |
+| **Total** | **511** |
+
+Only the boots outside the budget (199 s) can come in slower than
+modelled; the two lab runs differed by up to 20 s on one of them.
 Too short, and a slow but healthy first boot of a good update gets rolled
 back. The slowest healthy start on the 3040 is about 134 s from the kernel:
 the network about 66 s in, the 30 s clock wait below on a LAN with no NTP,
@@ -578,7 +835,8 @@ then bun's 38 s. Three tries would need each one under about 118 s to fit
 in 10 minutes, which that boot can't make; the maintainer chose two tries
 (24 November 2026), so a single bad boot still doesn't roll a good update
 back. `image/tests/test_fallback_limit.py` models the Wyse's fallback from
-its measured timings and fails if the budget would take it past 10 minutes;
+its measured timings, reproduces both lab runs (628 s and 698 s with three
+tries), and fails if the budget would leave less than a minute of the 10;
 `test_time_wait.py` fails if the budget no longer covers the slowest healthy
 start. CI's `os-update.sh --no-link` cuts a VM's link as it reboots into a
 good update, and wants two failed tries and the fallback.
@@ -616,10 +874,6 @@ The data partition (`/etc`, `/var`, bun's state under
 
 ## 5. What's deferred
 
-- **The weekly OS build is off** until v0.3.0 is promoted (maintainer, 7
-  October 2026). `appliance.yml` publishes only on a dispatch with `publish`.
-  [Releasing](../releasing.md#what-the-workflow-builds) says to restore the
-  `schedule` trigger after the tag.
 - **Secure Boot** has to be off: the UKIs are unsigned, and netboot relies on
   passing a command line.
 - **BIOS** firmware isn't supported, only UEFI.

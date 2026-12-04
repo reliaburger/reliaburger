@@ -162,7 +162,7 @@ impl ConsoleTerminal {
         match Self::open(mode) {
             Ok(terminal) => Ok((terminal, mode)),
             Err(error) if mode != Mode::ScreenOnly => {
-                eprintln!(
+                crate::diag!(
                     "console: can't draw on {}: {error}; drawing on {TTY1} without keys",
                     mode.device()
                 );
@@ -182,7 +182,7 @@ impl ConsoleTerminal {
             && match crossterm::terminal::enable_raw_mode() {
                 Ok(()) => true,
                 Err(error) => {
-                    eprintln!("console: no keys, raw mode failed: {error}");
+                    crate::diag!("console: no keys, raw mode failed: {error}");
                     false
                 }
             };
@@ -198,7 +198,7 @@ impl ConsoleTerminal {
                 return Err(error);
             }
         };
-        eprintln!(
+        crate::diag!(
             "console: drawing on {} at {}x{}{}",
             mode.device(),
             size.0,
@@ -310,7 +310,7 @@ async fn event_loop(
                 Some(Ok(_)) => {}
                 // Keys are a bonus: lose them, keep the screen.
                 Some(Err(error)) => {
-                    eprintln!("console: stopped reading keys: {error}");
+                    crate::diag!("console: stopped reading keys: {error}");
                     input = None;
                     state.keyless = true;
                 }

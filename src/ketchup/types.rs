@@ -246,7 +246,7 @@ impl std::fmt::Display for NodeFailureReason {
 #[derive(Debug, thiserror::Error)]
 pub enum KetchupError {
     #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[error("log not found for {app} in {namespace}")]
     NotFound { app: String, namespace: String },
     #[error("query rejected: {reason}")]
@@ -255,6 +255,8 @@ pub enum KetchupError {
     #[error("export checkpoint is busy: another export is in flight")]
     ExportBusy,
 }
+
+crate::error_chain::cause_from!(KetchupError::Io(std::io::Error),);
 
 // ---------------------------------------------------------------------------
 // Tests

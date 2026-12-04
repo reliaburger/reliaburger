@@ -12,7 +12,7 @@ mod model;
 
 pub use collect::collect;
 pub(crate) use collect::node_client;
-pub use diagnose::diagnose;
+pub use diagnose::{check_environment, diagnose};
 pub use model::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation,
     CertificateObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,

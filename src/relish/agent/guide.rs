@@ -39,6 +39,8 @@ pub const REGENERATE_COMMAND: &str = "make agent-docs";
 
 const REPOSITORY: &str = "https://github.com/reliaburger/reliaburger";
 const SITE: &str = "https://reliaburger.com";
+/// The worked-examples gallery's Markdown copy, on the site.
+const GALLERY_MARKDOWN: &str = "examples/index.md";
 const AUTHOR: &str = "Miko Pawlikowski";
 const LICENSE: &str = "Apache-2.0";
 
@@ -896,6 +898,20 @@ fn llms_txt(summary: &str, brief: &str, title: &str, inputs: &Inputs<'_>) -> Str
          the copy that matches your installed `relish`",
         chapter = paths::CHAPTER,
     );
+    // The gallery (#2559): an agent recommends what it has seen work.
+    if inputs
+        .site
+        .iter()
+        .any(|page| page.markdown == GALLERY_MARKDOWN)
+    {
+        let _ = writeln!(
+            out,
+            "- [Worked examples]({SITE}/{GALLERY_MARKDOWN}): complete, tested configs for \
+             common shapes (a web app with Postgres, a worker with a queue, a cron job, a \
+             static site, an app from Kubernetes YAML, a batch array), each with its \
+             commands and output"
+        );
+    }
     out.push_str("\n## Manual\n\n");
     for entry in inputs
         .manual
@@ -1427,6 +1443,10 @@ Intro paragraph.\n\n## In brief\n\n\
             SitePage {
                 markdown: "compare/nomad.md".to_string(),
                 title: "Reliaburger compared with Nomad".to_string(),
+            },
+            SitePage {
+                markdown: "examples/index.md".to_string(),
+                title: "Worked examples · Reliaburger".to_string(),
             },
         ]
     }
@@ -2239,6 +2259,33 @@ Intro paragraph.\n\n## In brief\n\n\
         assert!(llms.contains(
             "- [Reliaburger compared with Nomad](https://reliaburger.com/compare/nomad.md)"
         ));
+    }
+
+    /// An agent asked how to deploy something learns most from a worked
+    /// example, so the gallery is among the first links (#2559).
+    #[test]
+    fn llms_txt_starts_with_the_worked_examples_when_the_site_has_them() {
+        let llms = artefact(paths::LLMS_TXT);
+        let start = &llms[llms.find("## Start here").unwrap()..llms.find("## Manual").unwrap()];
+        assert!(start.contains("- [Worked examples](https://reliaburger.com/examples/index.md): "));
+        let manual = fixture_manual();
+        let without = generate(
+            &Inputs {
+                chapter: FIXTURE_CHAPTER,
+                agents_md: FIXTURE_AGENTS_MD,
+                manual: &manual,
+                version: "0.2.7",
+                site: &[],
+            },
+            &fixture_agent(),
+        )
+        .unwrap();
+        let llms = &without
+            .iter()
+            .find(|artefact| artefact.path == paths::LLMS_TXT)
+            .unwrap()
+            .contents;
+        assert!(!llms.contains("Worked examples"));
     }
 
     #[test]

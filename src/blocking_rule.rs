@@ -19,6 +19,33 @@
 //! - a raw `nix` file call (`lseek`, `fallocate`, `fsync`, `fdatasync`,
 //!   `ftruncate`);
 //! - `std::thread::sleep`, which blocks its thread for the whole sleep;
+//! - a read on a handle the async code holds (#2565): `.read(buf)`,
+//!   `.read_to_end`, `.read_exact`, `.read_line` and the like, or
+//!   `std::io::copy`, in a file that imports `std::io::Read`, `BufRead` or
+//!   `FileExt` (with only tokio's traits in scope, a read is a future that
+//!   something else awaits). A synchronous helper that reads this way isn't
+//!   followed: decoders read in-memory buffers the same way;
+//! - opening a `tokio::fs::File` (`File::open`, `File::create`,
+//!   `OpenOptions::open`, `File::from_std`), awaited or not (#2565). Its
+//!   reads and writes go to the blocking pool, but its close runs wherever
+//!   it's dropped, and the last close of an unlinked file waits on the
+//!   filesystem journal. Async code opens through
+//!   `crate::off_runtime_drop`, whose files close on the blocking pool;
+//! - owning a `std::fs::File` in async code, which closes it where it's
+//!   dropped (#2565), wherever the type says so: a by-value parameter of
+//!   an async function, a trait's default `async fn` or an `async`
+//!   closure, or a typed `let` whose type is or holds one
+//!   (`BufReader<File>`, `Option<File>`), and a closure handed off the
+//!   runtime that returns one, by its declared return type or because its
+//!   last expression opens it. A borrow drops nothing, a `DropOffRuntime`
+//!   closes on the blocking pool, and so does a parameter the body moves
+//!   into a closure it hands off the runtime (`spawn_blocking(move ||
+//!   drop(file))`);
+//! - in Bun's code (every file but `relish`'s own), `eprintln!`,
+//!   `eprint!`, `println!` and `print!`, which write to a stream on the
+//!   calling thread and wait when it's slow (#2592). Bun prints through
+//!   `crate::diag!` and `crate::diag_stdout!`, whose writer thread waits
+//!   instead;
 //! - a call of a synchronous crate function that is blocking (#1860): one
 //!   whose own code makes one of the calls above, or calls another such
 //!   function, however deep. The rule reads every file once to collect
@@ -58,7 +85,12 @@
 //! What it doesn't see: a method called on a value, unless its name is in
 //! [`BLOCKING_HELPERS`]; a crate function reached through a glob import or
 //! a `pub use` re-export; blocking calls in a `Drop` impl, which run where
-//! the value is dropped; a macro whose arguments aren't expressions
+//! the value is dropped, and so a value that holds a `std::fs::File` with
+//! no type written where async code gets it (an `Arc<TaskResultIndex>`
+//! from a map, an untyped `spawn_blocking` result that isn't an open):
+//! knowing what a dropped value holds needs types, and `syn` has none
+//! (#2565 wraps the ones it found in `DropOffRuntime` by hand); a macro
+//! whose arguments aren't expressions
 //! (`vec![x; n]`, `json!({..})`); and `#[cfg(test)]` code. The sites that
 //! were already there when the rule arrived, and the `relish` CLI's that
 //! the fixed point found, are in `blocking_rule_baseline.json`. That list
@@ -68,7 +100,7 @@
 //! inherit their sites; `relish mcp`, which is long-lived, calls the first
 //! off the runtime.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use syn::spanned::Spanned;
@@ -91,6 +123,68 @@ const BLOCKING_HELPERS: &[&str] = &[
     "atomic_write",
     "write_checkpoint",
 ];
+
+/// Reads on a handle the async code already holds (#2565). Only in async
+/// code itself: a synchronous helper that reads this way isn't followed,
+/// because the same methods read in-memory buffers in every decoder, and a
+/// helper that opens its own file is already caught by the open.
+const HANDLE_READ_METHODS: &[&str] = &[
+    "read_to_end",
+    "read_to_string",
+    "read_exact",
+    "read_line",
+    "read_until",
+    "read_at",
+    "read_exact_at",
+];
+
+/// The traits that give a handle those methods synchronously. A file that
+/// imports none of them can only be calling tokio's `AsyncReadExt` futures,
+/// which may be awaited somewhere else (`select!`, `timeout`), so the rule
+/// only looks for handle reads where one of these is in scope.
+const SYNC_READ_TRAITS: &[&str] = &[
+    "std::io::Read",
+    "std::io::BufRead",
+    "std::os::unix::fs::FileExt",
+];
+
+/// `std::io` functions that read a handle to its end, called in async code.
+const HANDLE_READ_FUNCTIONS: &[&str] = &["std::io::copy", "std::io::read_to_string"];
+
+/// The standard macros that write to stderr or stdout on the calling
+/// thread (#2592). Bun's code uses `crate::diag!` and `crate::diag_stdout!`,
+/// which hand the line to a writer thread.
+const PRINT_MACROS: &[&str] = &["eprintln", "eprint", "println", "print"];
+
+/// The files whose printing goes through `crate::diag`: everything Bun
+/// runs. `relish`'s own code prints to the terminal it was started from,
+/// and its output stays as it is.
+fn runs_in_bun(path: &str) -> bool {
+    !path.starts_with("src/relish/")
+        && !matches!(
+            path,
+            "src/bin/relish.rs" | "src/bin/testapp.rs" | "src/diag.rs"
+        )
+}
+
+/// The ways async code gets a `tokio::fs::File`. Its reads and writes run
+/// on the blocking pool, but its close doesn't: dropped while idle, it
+/// closes the file on whatever thread drops it (#2565).
+const ASYNC_FILE_OPENERS: &[&str] = &[
+    "tokio::fs::File::open",
+    "tokio::fs::File::create",
+    "tokio::fs::File::from_std",
+];
+
+/// What a hit on a file opened in async code says after the call.
+const CLOSED_WHERE_DROPPED: &str = " (closed where it's dropped)";
+
+/// What a hit on a `std::fs::File` that async code owns says (#2565).
+const STD_FILE_DROPPED: &str = "std::fs::File (closed where it's dropped)";
+
+/// Methods whose value is still the file they're called on, its error
+/// mapped: `File::open(path).map_err(..)?` opens a file all the same.
+const PASS_THROUGH_METHODS: &[&str] = &["map_err", "context", "with_context"];
 
 /// Raw `nix` file calls.
 const NIX_FILE_CALLS: &[&str] = &["lseek", "fallocate", "fsync", "fdatasync", "ftruncate"];
@@ -289,6 +383,8 @@ struct FileVisitor<'a> {
     lines: &'a [String],
     /// What the file's `use` items bring into scope.
     aliases: std::collections::HashMap<String, Vec<String>>,
+    /// Whether the file imports a trait that reads a handle synchronously.
+    sync_reads: bool,
     /// The module being visited: the file's, plus any inline `mod`s.
     module: Vec<String>,
     /// The enclosing `impl` blocks' types, resolved, innermost last.
@@ -426,6 +522,176 @@ impl FileVisitor<'_> {
         OFF_RUNTIME_FUNCTIONS.contains(&joined.as_str())
     }
 
+    /// Whether a method chain starts at a `tokio::fs::OpenOptions::new()`.
+    fn starts_at_async_open_options(&self, expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::MethodCall(call) => self.starts_at_async_open_options(&call.receiver),
+            syn::Expr::Call(call) => match call.func.as_ref() {
+                syn::Expr::Path(function) => {
+                    self.resolve(&function.path).segments.join("::")
+                        == "tokio::fs::OpenOptions::new"
+                }
+                _ => false,
+            },
+            syn::Expr::Paren(inner) => self.starts_at_async_open_options(&inner.expr),
+            _ => false,
+        }
+    }
+
+    /// What an awaited `base` opens, if it opens a `tokio::fs::File`: the
+    /// call as written.
+    fn opens_async_file(&self, base: &syn::Expr) -> Option<String> {
+        match base {
+            syn::Expr::Call(call) => match call.func.as_ref() {
+                syn::Expr::Path(function) => {
+                    let joined = self.resolve(&function.path).segments.join("::");
+                    ASYNC_FILE_OPENERS
+                        .contains(&joined.as_str())
+                        .then(|| path_text(&function.path))
+                }
+                _ => None,
+            },
+            syn::Expr::MethodCall(call)
+                if call.method == "open" && self.starts_at_async_open_options(&call.receiver) =>
+            {
+                Some(".open()".to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `path`, a type, is `std::fs::File`: through the file's `use`
+    /// items, or by its shape (`fs::File`) when no `use` explains it.
+    fn names_std_file(&self, path: &syn::Path) -> bool {
+        let resolved = self.resolve(path);
+        if resolved.segments.join("::") == "std::fs::File" {
+            return true;
+        }
+        let written: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        resolved.unexplained && written.ends_with(&["fs".to_string(), "File".to_string()])
+    }
+
+    /// Whether dropping a value of type `ty` closes a `std::fs::File` (#2565):
+    /// the type is one, or one of its generic arguments owns one
+    /// (`BufReader<File>`, `Option<File>`, `io::Result<File>`). Not behind a
+    /// reference, which drops nothing, nor inside a `DropOffRuntime`, which
+    /// closes on the blocking pool.
+    fn owns_std_file(&self, ty: &syn::Type) -> bool {
+        match ty {
+            syn::Type::Path(path) => {
+                if path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|last| last.ident == "DropOffRuntime")
+                {
+                    return false;
+                }
+                if self.names_std_file(&path.path) {
+                    return true;
+                }
+                path.path.segments.iter().any(|segment| {
+                    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+                        return false;
+                    };
+                    arguments.args.iter().any(|argument| {
+                        matches!(argument, syn::GenericArgument::Type(inner) if self.owns_std_file(inner))
+                    })
+                })
+            }
+            syn::Type::Tuple(tuple) => tuple.elems.iter().any(|inner| self.owns_std_file(inner)),
+            syn::Type::Array(array) => self.owns_std_file(&array.elem),
+            syn::Type::Paren(inner) => self.owns_std_file(&inner.elem),
+            syn::Type::Group(inner) => self.owns_std_file(&inner.elem),
+            _ => false,
+        }
+    }
+
+    /// Whether `expr`'s value is a `std::fs::File` it opens: a `File::open`
+    /// or `File::create`, an `OpenOptions` chain's `.open()`, or one of
+    /// those behind `?`, `Ok(..)` or an error mapping, as a block's last
+    /// expression.
+    fn opens_std_file(&self, expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Block(block) => match block.block.stmts.last() {
+                Some(syn::Stmt::Expr(tail, None)) => self.opens_std_file(tail),
+                _ => false,
+            },
+            syn::Expr::Try(inner) => self.opens_std_file(&inner.expr),
+            syn::Expr::Paren(inner) => self.opens_std_file(&inner.expr),
+            syn::Expr::MethodCall(call)
+                if PASS_THROUGH_METHODS.contains(&call.method.to_string().as_str()) =>
+            {
+                self.opens_std_file(&call.receiver)
+            }
+            syn::Expr::MethodCall(call) => {
+                call.method == "open" && self.starts_at_open_options(&call.receiver)
+            }
+            syn::Expr::Call(call) => {
+                let syn::Expr::Path(function) = call.func.as_ref() else {
+                    return false;
+                };
+                if function.path.is_ident("Ok") {
+                    return call.args.len() == 1
+                        && call
+                            .args
+                            .first()
+                            .is_some_and(|value| self.opens_std_file(value));
+                }
+                let written: Vec<String> = function
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                let resolved = self.resolve(&function.path);
+                let joined = resolved.segments.join("::");
+                joined == "std::fs::File::open"
+                    || joined == "std::fs::File::create"
+                    || (resolved.unexplained
+                        && matches!(written.as_slice(), [.., ty, opener]
+                            if ty == "File" && (opener == "open" || opener == "create")))
+            }
+            _ => false,
+        }
+    }
+
+    /// Note each by-value parameter of an async function or closure whose
+    /// drop closes a `std::fs::File` at the end of the call, on the worker
+    /// (#2565). A parameter named in `handed_off` went to a closure on the
+    /// blocking pool, which closes it there.
+    fn record_owned_parameters<'p>(
+        &mut self,
+        parameters: impl Iterator<Item = &'p syn::PatType>,
+        handed_off: &BTreeSet<String>,
+    ) {
+        for parameter in parameters {
+            let name = binding_name(&parameter.pat);
+            if self.owns_std_file(&parameter.ty) && !handed_off.contains(&name) {
+                self.record_in_async(format!("{name}: {STD_FILE_DROPPED}"), parameter.span());
+            }
+        }
+    }
+
+    /// The names that code `walk` visits hands to a closure run off the
+    /// runtime: a file moved into `spawn_blocking(move || ..)` is dropped
+    /// on the blocking pool, not where the async code would drop it. It
+    /// counts a name the closure mentions anywhere in the body, so a file
+    /// handed off on one branch and dropped on another passes: without
+    /// types, the rule can't follow moves.
+    fn handed_off(&self, walk: impl FnOnce(&mut HandedOff<'_, '_>)) -> BTreeSet<String> {
+        let mut finder = HandedOff {
+            visitor: self,
+            names: BTreeSet::new(),
+        };
+        walk(&mut finder);
+        finder.names
+    }
+
     /// Whether a method chain starts at a `std::fs::OpenOptions::new()`.
     fn starts_at_open_options(&self, expr: &syn::Expr) -> bool {
         match expr {
@@ -539,6 +805,10 @@ impl FileVisitor<'_> {
             return;
         }
         let chain = callee.map(|callee| explain(self.blocking_functions, &callee));
+        self.push_hit(call, end, chain);
+    }
+
+    fn push_hit(&mut self, call: String, line: usize, chain: Option<String>) {
         let function = self.functions.join("::");
         self.found.push(Hit {
             site: Site {
@@ -546,9 +816,23 @@ impl FileVisitor<'_> {
                 function,
                 call,
             },
-            line: end,
+            line,
             chain,
         });
+    }
+
+    /// Note a call that blocks only in async code, awaited or not, unless
+    /// it's tagged: a read on a handle, or a file opened where its drop
+    /// will close it.
+    fn record_in_async(&mut self, call: String, span: proc_macro2::Span) {
+        if !self.in_async {
+            return;
+        }
+        let end = span.start().line;
+        let start = self.statements.last().copied().unwrap_or(end);
+        if !self.tagged(start, end) {
+            self.push_hit(call, end, None);
+        }
     }
 
     /// Visit a function's body: `key` names it if it is a synchronous
@@ -580,15 +864,28 @@ impl FileVisitor<'_> {
 
     /// Visit closure arguments of an off-runtime call as synchronous code
     /// that no function on the runtime runs.
+    ///
+    /// A closure that returns a `std::fs::File` hands it back to the async
+    /// code, which then closes it wherever it drops it (#2565): `caller`,
+    /// the function or method that runs it, names that hit.
     fn visit_args_off_runtime<'ast>(
         &mut self,
         args: impl Iterator<Item = &'ast syn::Expr>,
         off_runtime: bool,
+        caller: &str,
     ) {
         for arg in args {
             if off_runtime
-                && matches!(arg, syn::Expr::Closure(closure) if closure.asyncness.is_none())
+                && let syn::Expr::Closure(closure) = arg
+                && closure.asyncness.is_none()
             {
+                let returns_file = match &closure.output {
+                    syn::ReturnType::Type(_, ty) => self.owns_std_file(ty),
+                    syn::ReturnType::Default => self.opens_std_file(&closure.body),
+                };
+                if returns_file {
+                    self.record_in_async(format!("{caller} -> {STD_FILE_DROPPED}"), closure.span());
+                }
                 let outer = (self.in_async, self.owner.take());
                 self.in_async = false;
                 self.visit_expr(arg);
@@ -602,6 +899,9 @@ impl FileVisitor<'_> {
     /// Visit an expression something awaits: an `.await`'s base, a
     /// `select!` arm's future, a `join!` argument.
     fn visit_awaited(&mut self, base: &syn::Expr) {
+        if let Some(call) = self.opens_async_file(base) {
+            self.record_in_async(format!("{call}{CLOSED_WHERE_DROPPED}"), base.span());
+        }
         let outer = self.awaited;
         self.awaited = match base {
             syn::Expr::Call(call) => Some(call.span()),
@@ -611,6 +911,89 @@ impl FileVisitor<'_> {
         self.visit_expr(base);
         self.awaited = outer;
     }
+}
+
+/// Finds the names a body hands to closures that run off the runtime, for
+/// [`FileVisitor::handed_off`].
+struct HandedOff<'v, 'a> {
+    visitor: &'v FileVisitor<'a>,
+    names: BTreeSet<String>,
+}
+
+impl HandedOff<'_, '_> {
+    fn note_closures<'e>(&mut self, args: impl Iterator<Item = &'e syn::Expr>) {
+        for arg in args {
+            if let syn::Expr::Closure(closure) = arg
+                && closure.asyncness.is_none()
+            {
+                let mut mentions = Mentions::default();
+                for input in &closure.inputs {
+                    mentions.visit_pat(input);
+                }
+                mentions.visit_expr(&closure.body);
+                // A name the closure binds itself is its own, not the
+                // async code's: `let file = tempfile()?` inside it.
+                let outer = mentions.names.difference(&mentions.bound);
+                self.names.extend(outer.cloned());
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for HandedOff<'_, '_> {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(function) = call.func.as_ref()
+            && self.visitor.off_runtime_function(&function.path)
+        {
+            self.note_closures(call.args.iter());
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if self.visitor.off_runtime_method(call) {
+            self.note_closures(call.args.iter());
+        }
+        syn::visit::visit_expr_method_call(self, call);
+    }
+}
+
+/// The single-segment names an expression mentions (`file` in
+/// `drop(file)` or `file.sync_all()`), and the names it binds.
+#[derive(Default)]
+struct Mentions {
+    names: BTreeSet<String>,
+    bound: BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for Mentions {
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        if let Some(name) = path.path.get_ident() {
+            self.names.insert(name.to_string());
+        }
+    }
+
+    fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
+        self.bound.insert(pattern.ident.to_string());
+        syn::visit::visit_pat_ident(self, pattern);
+    }
+}
+
+/// The name a pattern binds, for a hit's text: `file` for `mut file`, `_`
+/// for anything that isn't a single name.
+fn binding_name(pattern: &syn::Pat) -> String {
+    match pattern {
+        syn::Pat::Ident(binding) => binding.ident.to_string(),
+        _ => "_".to_string(),
+    }
+}
+
+/// A signature's typed parameters: every one but `self`.
+fn typed_inputs(signature: &syn::Signature) -> impl Iterator<Item = &syn::PatType> {
+    signature.inputs.iter().filter_map(|input| match input {
+        syn::FnArg::Typed(parameter) => Some(parameter),
+        syn::FnArg::Receiver(_) => None,
+    })
 }
 
 /// The chain from a blocking crate function down to its blocking call:
@@ -679,6 +1062,8 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
         let mut key = self.module.clone();
         key.push(name.clone());
         self.with_function(name, is_async, Some(key.join("::")), |this| {
+            let handed_off = this.handed_off(|finder| finder.visit_block(&item.block));
+            this.record_owned_parameters(typed_inputs(&item.sig), &handed_off);
             this.visit_block(&item.block);
         });
     }
@@ -694,6 +1079,8 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
             .last()
             .map(|ty| format!("{}::{name}", ty.join("::")));
         self.with_function(name, is_async, key, |this| {
+            let handed_off = this.handed_off(|finder| finder.visit_block(&item.block));
+            this.record_owned_parameters(typed_inputs(&item.sig), &handed_off);
             this.visit_block(&item.block);
         });
     }
@@ -707,6 +1094,8 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
         };
         let is_async = item.sig.asyncness.is_some();
         self.with_function(item.sig.ident.to_string(), is_async, None, |this| {
+            let handed_off = this.handed_off(|finder| finder.visit_block(block));
+            this.record_owned_parameters(typed_inputs(&item.sig), &handed_off);
             this.visit_block(block);
         });
     }
@@ -747,6 +1136,16 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
         self.statements.pop();
     }
 
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if let syn::Pat::Type(typed) = &local.pat
+            && self.owns_std_file(&typed.ty)
+        {
+            let name = binding_name(&typed.pat);
+            self.record_in_async(format!("{name}: {STD_FILE_DROPPED}"), typed.span());
+        }
+        syn::visit::visit_local(self, local);
+    }
+
     fn visit_expr(&mut self, expr: &'ast syn::Expr) {
         let attrs: &[syn::Attribute] = match expr {
             syn::Expr::Block(inner) => &inner.attrs,
@@ -768,7 +1167,15 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
 
     fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
         if closure.asyncness.is_some() {
-            self.as_async(|this| syn::visit::visit_expr_closure(this, closure));
+            self.as_async(|this| {
+                let handed_off = this.handed_off(|finder| finder.visit_expr(&closure.body));
+                let parameters = closure.inputs.iter().filter_map(|input| match input {
+                    syn::Pat::Type(parameter) => Some(parameter),
+                    _ => None,
+                });
+                this.record_owned_parameters(parameters, &handed_off);
+                syn::visit::visit_expr_closure(this, closure);
+            });
         } else {
             // A synchronous closure in async code usually runs inline (an
             // iterator adapter, say), so it inherits its context.
@@ -786,6 +1193,13 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
         if let syn::Expr::Path(function) = call.func.as_ref() {
             off_runtime = self.off_runtime_function(&function.path);
             let callee = self.resolve(&function.path).segments;
+            let joined = callee.join("::");
+            if HANDLE_READ_FUNCTIONS.contains(&joined.as_str()) {
+                self.record_in_async(path_text(&function.path), call.span());
+            } else if joined == "tokio::fs::File::from_std" {
+                let call_text = format!("{}{CLOSED_WHERE_DROPPED}", path_text(&function.path));
+                self.record_in_async(call_text, call.span());
+            }
             let blocking = self.blocking_path(&function.path);
             if blocking || callee.first().is_some_and(|root| root == "crate") {
                 self.awaited = awaited;
@@ -795,7 +1209,16 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
             }
         }
         self.visit_expr(&call.func);
-        self.visit_args_off_runtime(call.args.iter(), off_runtime);
+        let caller = match call.func.as_ref() {
+            syn::Expr::Path(function) => function
+                .path
+                .segments
+                .last()
+                .map(|segment| segment.ident.to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        self.visit_args_off_runtime(call.args.iter(), off_runtime, &caller);
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
@@ -805,10 +1228,24 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
             || BLOCKING_HELPERS.contains(&method.as_str())
             || (method == "open" && self.starts_at_open_options(&call.receiver));
         let on_self = matches!(call.receiver.as_ref(), syn::Expr::Path(receiver) if receiver.path.is_ident("self"));
+        // `.read(buf)` takes a buffer; a lock's `.read()` takes nothing, and
+        // an `OpenOptions`' `.read(true)` a literal.
+        let handle_read = self.sync_reads
+            && (HANDLE_READ_METHODS.contains(&method.as_str())
+                || (method == "read"
+                    && call.args.len() == 1
+                    && !matches!(call.args.first(), Some(syn::Expr::Lit(_)))));
         if blocking {
             self.awaited = awaited;
             self.record(format!(".{method}()"), call.span(), None);
             self.awaited = None;
+        } else if handle_read && self.in_async {
+            // An awaited read is an `AsyncReadExt` future.
+            let is_awaited = awaited
+                .is_some_and(|awaited| format!("{awaited:?}") == format!("{:?}", call.span()));
+            if !is_awaited {
+                self.record_in_async(format!(".{method}()"), call.span());
+            }
         } else if on_self && let Some(ty) = self.impls.last().filter(|ty| !ty.is_empty()) {
             // The enclosing `impl` names the receiver's type, so `self.m()`
             // is `<impl type>::m`, like `Self::m(self)` (#1887).
@@ -819,7 +1256,7 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
         }
         self.visit_expr(&call.receiver);
         let off_runtime = self.off_runtime_method(call);
-        self.visit_args_off_runtime(call.args.iter(), off_runtime);
+        self.visit_args_off_runtime(call.args.iter(), off_runtime, &method);
     }
 
     /// `syn` leaves a macro's arguments as tokens; `macro_args` parses the
@@ -828,6 +1265,16 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
     /// fine: this impl is for every `'ast`, and visiting them picks the
     /// shorter lifetime of the local borrow.
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if let Some(name) = mac
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string())
+            && PRINT_MACROS.contains(&name.as_str())
+            && runs_in_bun(self.path)
+        {
+            self.record(format!("{name}!"), mac.span(), None);
+        }
         match macro_args(mac) {
             MacroArgs::Select(arms) => {
                 for arm in &arms {
@@ -906,10 +1353,15 @@ fn visit_file<'a>(
     blocking_functions: &'a BTreeMap<String, Reason>,
     types: &'a BTreeMap<String, Vec<String>>,
 ) -> FileVisitor<'a> {
+    let aliases = use_aliases(&parsed.file);
+    let sync_reads = aliases
+        .values()
+        .any(|path| SYNC_READ_TRAITS.contains(&path.join("::").as_str()));
     let mut visitor = FileVisitor {
         path: parsed.path,
         lines: &parsed.lines,
-        aliases: use_aliases(&parsed.file),
+        aliases,
+        sync_reads,
         module: module_of(parsed.path),
         impls: Vec::new(),
         functions: Vec::new(),
@@ -1141,6 +1593,9 @@ fn the_rule_flags_unawaited_file_calls_in_async_code_only() {
         found_in("src/x.rs", source),
         pairs(&[
             ("reads", "std::fs::read"),
+            // Awaited, so not a blocking open, but its drop closes the file
+            // on the worker (#2565).
+            ("reads", "tokio::fs::File::open (closed where it's dropped)"),
             ("reads", "File::open"),
             ("reads", ".open()"),
             ("reads", ".sync_all()"),
@@ -1464,4 +1919,219 @@ fn the_rule_reads_select_arms_and_macro_arguments_that_partly_parse() {
             ("turns", "std::fs::read"),
         ])
     );
+}
+
+/// A synchronous read on a handle the async code already holds blocks the
+/// worker as surely as `std::fs::read`, and a file handle opened in async
+/// code is closed wherever it's dropped: on the worker, where the last
+/// close of an unlinked file waits for the ext4 journal (#2565).
+#[test]
+fn the_rule_flags_handle_reads_and_files_closed_on_the_worker() {
+    let source = r#"
+        use std::io::Read;
+        use tokio::fs::File;
+        async fn handles(path: &Path, file: &mut std::fs::File, reader: &mut BufReader<std::fs::File>) {
+            file.read_to_end(&mut bytes);
+            reader.read_line(&mut line);
+            file.read(&mut buffer);
+            file.read_exact(&mut buffer);
+            std::io::copy(&mut file, &mut out);
+            std::io::read_to_string(&mut file);
+            let guard = lock.read();
+            let guard = shared.read().await;
+            stream.read(&mut buffer).await;
+            stream.read_to_end(&mut bytes).await;
+            let opened = File::open(path).await;
+            let created = tokio::fs::File::create(path).await?;
+            let appended = tokio::fs::OpenOptions::new().append(true).open(path).await;
+            let wrapped = tokio::fs::File::from_std(std_file);
+            // BLOCKING-OK: the file lives in a directory nothing prunes
+            let kept = File::open(path).await;
+            tokio::task::spawn_blocking(move || file.read_to_end(&mut bytes)).await;
+            let entry = crate::offload::open(path).await;
+        }
+        fn sync_reader(file: &mut std::fs::File) -> Vec<u8> {
+            file.read_to_end(&mut v);
+            v
+        }
+        async fn caller(file: &mut std::fs::File) {
+            sync_reader(file);
+        }
+    "#;
+    assert_eq!(
+        found_in("src/x.rs", source),
+        pairs(&[
+            ("handles", ".read_to_end()"),
+            ("handles", ".read_line()"),
+            ("handles", ".read()"),
+            ("handles", ".read_exact()"),
+            ("handles", "std::io::copy"),
+            ("handles", "std::io::read_to_string"),
+            ("handles", "File::open (closed where it's dropped)"),
+            (
+                "handles",
+                "tokio::fs::File::create (closed where it's dropped)"
+            ),
+            ("handles", ".open() (closed where it's dropped)"),
+            (
+                "handles",
+                "tokio::fs::File::from_std (closed where it's dropped)"
+            ),
+        ])
+    );
+
+    // With only tokio's read traits in scope, a read is a future, awaited
+    // wherever it's handed (a `select!`, a `timeout`).
+    let tokio_only = r#"
+        use tokio::io::{AsyncReadExt, AsyncBufReadExt};
+        async fn relays(mut stream: TcpStream, mut child: ChildStdout) {
+            let read = child.read_to_end(&mut output);
+            tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await;
+            reader.read_until(b'\n', &mut bytes);
+        }
+    "#;
+    assert_eq!(found_in("src/x.rs", tokio_only), pairs(&[]));
+}
+
+/// A `std::fs::File` that async code owns is closed where it's dropped,
+/// on the worker, the same as a `tokio::fs::File` (#2565). Without types
+/// the rule sees the ones whose type is written down: an async function's
+/// parameter taken by value, a `let` with a type, and a closure handed to
+/// the blocking pool that returns one, by its declared return type or
+/// because its last expression opens it. A borrowed file isn't dropped
+/// here, and a `DropOffRuntime` closes on the blocking pool.
+#[test]
+fn the_rule_flags_std_files_dropped_in_async_code() {
+    let source = r#"
+        use std::fs::File;
+        use crate::off_runtime_drop::DropOffRuntime;
+        use tokio::task::spawn_blocking;
+        async fn owns(path: &Path, file: File, mut reader: BufReader<std::fs::File>, spare: Option<fs::File>) {
+            let local: std::fs::File = make();
+            let held: DropOffRuntime<File> = wrap();
+            let borrowed: &File = &local;
+            let typed = spawn_blocking(move || -> io::Result<File> {
+                let file = tempfile::tempfile()?;
+                Ok(file)
+            })
+            .await;
+            let opened = tokio::task::spawn_blocking(move || std::fs::File::open(path)).await;
+            let created = spawn_blocking(move || File::create(&path).map_err(Error::from)).await;
+            let options = spawn_blocking(move || {
+                let path = path.join("x");
+                OpenOptions::new().append(true).open(path)
+            })
+            .await;
+            let wrapped = spawn_blocking(move || File::open(path).map(DropOffRuntime::new)).await;
+            let bytes = spawn_blocking(move || std::fs::read(path)).await;
+            // BLOCKING-OK: a file in a directory nothing prunes, closed at exit
+            let kept: File = make();
+        }
+        async fn borrows(file: &File, files: &[File], text: String) {}
+        fn sync_owner(file: File) {}
+        impl Store {
+            async fn method(self, file: std::fs::File) {}
+        }
+    "#;
+    let dropped = "std::fs::File (closed where it's dropped)";
+    assert_eq!(
+        found_in("src/x.rs", source),
+        pairs(&[
+            ("owns", &format!("file: {dropped}")),
+            ("owns", &format!("reader: {dropped}")),
+            ("owns", &format!("spare: {dropped}")),
+            ("owns", &format!("local: {dropped}")),
+            ("owns", &format!("spawn_blocking -> {dropped}")),
+            ("owns", &format!("spawn_blocking -> {dropped}")),
+            ("owns", &format!("spawn_blocking -> {dropped}")),
+            ("owns", &format!("spawn_blocking -> {dropped}")),
+            ("method", &format!("file: {dropped}")),
+        ])
+    );
+
+    // With tokio's `File` in scope, a bare `File` is tokio's, whose opens
+    // the rule already flags.
+    let tokio_file = r#"
+        use tokio::fs::File;
+        async fn owns(file: File) {}
+    "#;
+    assert_eq!(found_in("src/x.rs", tokio_file), pairs(&[]));
+}
+
+/// The same holds wherever an async body takes a file by value: a trait's
+/// default `async fn` and an `async` closure's parameter. And a file the
+/// body hands to a closure on the blocking pool closes there, not on the
+/// worker, so it isn't a hit (#2565 review).
+#[test]
+fn the_rule_follows_owned_files_into_traits_closures_and_the_pool() {
+    let source = r#"
+        use std::fs::File;
+        use tokio::task::spawn_blocking;
+        trait Sink {
+            async fn take(&self, file: File) {}
+            async fn declared(&self, file: File);
+            fn sync_default(&self, file: File) {}
+        }
+        async fn closures() {
+            let handler = async |file: File| {};
+            let borrowed = async |file: &File| {};
+            let sync = |file: File| {};
+        }
+        async fn hands_off(file: File, other: File) {
+            spawn_blocking(move || drop(file)).await;
+        }
+        async fn closes_on_the_pool(file: File) {
+            tokio::task::spawn_blocking(move || {
+                file.sync_all()?;
+                Ok(())
+            })
+            .await;
+        }
+        async fn only_borrows_it_inline(file: File) {
+            let length = (|| file.metadata())();
+        }
+    "#;
+    let dropped = "std::fs::File (closed where it's dropped)";
+    assert_eq!(
+        found_in("src/x.rs", source),
+        pairs(&[
+            ("take", &format!("file: {dropped}")),
+            ("closures", &format!("file: {dropped}")),
+            ("hands_off", &format!("other: {dropped}")),
+            ("only_borrows_it_inline", &format!("file: {dropped}")),
+        ])
+    );
+}
+
+#[test]
+fn the_rule_flags_prints_in_buns_async_code_but_not_relishs() {
+    let source = r#"
+        fn report(error: &str) { eprintln!("bun: {error}"); }
+        fn queued(error: &str) { crate::diag!("bun: {error}"); }
+        async fn turn(error: &str) {
+            eprintln!("bun: {error}");
+            println!("bun: ready");
+            eprint!("bun: ");
+            print!("{}", format!("{error}"));
+            report(error);
+            queued(error);
+            crate::diag!("bun: {error}");
+            crate::diag_stdout!("bun: ready");
+            tokio::task::spawn_blocking(move || eprintln!("off the runtime")).await;
+            // BLOCKING-OK: a test hook, just before the process exits
+            eprintln!("bun: exiting");
+        }
+    "#;
+    assert_eq!(
+        found_in("src/bun/x.rs", source),
+        pairs(&[
+            ("turn", "eprintln!"),
+            ("turn", "println!"),
+            ("turn", "eprint!"),
+            ("turn", "print!"),
+            ("turn", "report"),
+        ])
+    );
+    assert_eq!(found_in("src/relish/x.rs", source), pairs(&[]));
+    assert_eq!(found_in("src/bin/relish.rs", source), pairs(&[]));
 }

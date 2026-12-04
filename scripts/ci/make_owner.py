@@ -259,6 +259,10 @@ def execute(root, directory, context, entry, *, tools=None, environment=None, ru
     if entry['gate'] == 'linux-root-storage':
         command += ['LINUX_EXCLUDE=' + w.LINUX_EXCLUDE,
                     'TEST_IMAGE_CACHE=' + base.get('RUNNER_TEMP', str(root / 'target')) + '/test-images']
+    if archived:
+        # Make then leaves out the --test flags (`only_test` in the Makefile)
+        # that nextest refuses beside the extracted build's metadata.
+        command.append('NEXTEST_REUSES_BUILD=1')
     expected['make_command'] = command
     configuration['expected'] = expected
     config_path.write_text(json.dumps(configuration, sort_keys=True, indent=2) + '\n')

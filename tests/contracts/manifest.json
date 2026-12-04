@@ -4574,6 +4574,50 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-an_empty_service_in_another_namespace_is_still_denied",
+          "binary": "reliaburger::ebpf",
+          "test": "an_empty_service_in_another_namespace_is_still_denied",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_vip_whose_backends_are_all_unhealthy_refuses_the_connection",
+          "binary": "reliaburger::ebpf",
+          "test": "a_vip_whose_backends_are_all_unhealthy_refuses_the_connection",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-another_namespaces_vip_is_denied_on_every_port",
+          "binary": "reliaburger::ebpf",
+          "test": "another_namespaces_vip_is_denied_on_every_port",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_udp_connect_to_a_vip_with_no_backend_fails_at_connect",
+          "binary": "reliaburger::ebpf",
+          "test": "a_udp_connect_to_a_vip_with_no_backend_fails_at_connect",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-a_rewritten_backend_entry_keeps_its_round_robin_position",
           "binary": "reliaburger::ebpf",
           "test": "a_rewritten_backend_entry_keeps_its_round_robin_position",
@@ -4610,6 +4654,17 @@
           "id": "legacy-ci-reliaburger-ebpf-agent_deploy_populates_backend_map",
           "binary": "reliaburger::ebpf",
           "test": "agent_deploy_populates_backend_map",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_host_apps_vip_reaches_the_port_it_listens_on",
+          "binary": "reliaburger::ebpf",
+          "test": "a_host_apps_vip_reaches_the_port_it_listens_on",
           "requires": [
             "linux-root-storage"
           ],
@@ -6009,6 +6064,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-apply_wait_returns_only_once_every_node_routes_to_the_service",
+          "binary": "reliaburger::placement",
+          "test": "apply_wait_returns_only_once_every_node_routes_to_the_service",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-deleted_apps_reapplied_at_once_converge_every_cycle",
           "binary": "reliaburger::placement",
           "test": "deleted_apps_reapplied_at_once_converge_every_cycle",
@@ -6056,6 +6122,17 @@
           "id": "legacy-ci-reliaburger-placement-restarting_bun_on_a_volume_apps_node_never_moves_the_app",
           "binary": "reliaburger::placement",
           "test": "restarting_bun_on_a_volume_apps_node_never_moves_the_app",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-restarting_bun_on_the_leader_brings_its_replicas_back",
+          "binary": "reliaburger::placement",
+          "test": "restarting_bun_on_the_leader_brings_its_replicas_back",
           "requires": [
             "cluster-tests"
           ],
@@ -6122,6 +6199,17 @@
           "id": "legacy-ci-reliaburger-placement-losing_the_leader_node_places_only_its_replica_on_the_survivors",
           "binary": "reliaburger::placement",
           "test": "losing_the_leader_node_places_only_its_replica_on_the_survivors",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-a_host_apps_port_holds_one_instance_per_node",
+          "binary": "reliaburger::placement",
+          "test": "a_host_apps_port_holds_one_instance_per_node",
           "requires": [
             "cluster-tests"
           ],
@@ -6309,6 +6397,28 @@
           "id": "legacy-ci-reliaburger-cluster_failover-a_lease_history_through_a_leader_partition_is_linearizable",
           "binary": "reliaburger::cluster_failover",
           "test": "a_lease_history_through_a_leader_partition_is_linearizable",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-cluster_failover-a_node_whose_new_port_block_is_taken_starts_on_a_fresh_one",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_node_whose_new_port_block_is_taken_starts_on_a_fresh_one",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-cluster_failover-a_node_whose_address_was_handed_out_keeps_its_block",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_node_whose_address_was_handed_out_keeps_its_block",
           "requires": [
             "cluster-tests"
           ],
@@ -6777,9 +6887,9 @@
           ]
         },
         {
-          "id": "legacy-ci-reliaburger-self_upgrade-isolated_replacement_reverts_without_restarting_its_workload",
+          "id": "legacy-ci-reliaburger-self_upgrade-a_one_node_cluster_commits_its_upgrade",
           "binary": "reliaburger::self_upgrade",
-          "test": "isolated_replacement_reverts_without_restarting_its_workload",
+          "test": "a_one_node_cluster_commits_its_upgrade",
           "requires": [
             "upgrade-node"
           ],
@@ -6906,6 +7016,28 @@
           "id": "legacy-ci-reliaburger-self_upgrade_cluster-a_registry_outage_at_directive_time_does_not_pause_the_upgrade",
           "binary": "reliaburger::self_upgrade_cluster",
           "test": "a_registry_outage_at_directive_time_does_not_pause_the_upgrade",
+          "requires": [
+            "upgrade-cluster"
+          ],
+          "sources": [
+            "tests/self_upgrade_cluster.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-self_upgrade_cluster-a_one_node_cluster_upgrade_commits",
+          "binary": "reliaburger::self_upgrade_cluster",
+          "test": "a_one_node_cluster_upgrade_commits",
+          "requires": [
+            "upgrade-cluster"
+          ],
+          "sources": [
+            "tests/self_upgrade_cluster.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-self_upgrade_cluster-a_node_whose_peers_vanish_after_the_swap_reverts",
+          "binary": "reliaburger::self_upgrade_cluster",
+          "test": "a_node_whose_peers_vanish_after_the_swap_reverts",
           "requires": [
             "upgrade-cluster"
           ],

@@ -94,7 +94,7 @@ where
             return;
         };
         if let Some(warning) = slow_trim_warning(took) {
-            eprintln!("{warning}");
+            crate::diag!("{warning}");
         }
     }
 }

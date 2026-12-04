@@ -576,7 +576,7 @@ pub(crate) async fn pull_layer_to_store(
             .await?),
         Err(error) => {
             if let Err(cancel) = store.cancel_upload(&transfer.upload).await {
-                eprintln!(
+                crate::diag!(
                     "warning: could not remove the partial download of {}: {cancel}",
                     layer.digest
                 );

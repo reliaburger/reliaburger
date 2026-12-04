@@ -247,6 +247,13 @@ relish test --chaos --yes
 relish test --chaos --yes --filter minority_partition_degrades_and_heals
 ```
 
+A refused suite says why, with no HTTP status, since it never asked the
+API. Under `-o json` its error code says what to fix: `forbidden` when the
+server's policy doesn't grant an operation the cases need, or the cluster is
+protected; `conflict` when the cluster can't take the suite (fewer than three
+nodes, a capability missing, no digest-pinned workload); `usage` when
+nothing was selected or nobody confirmed.
+
 `--yes` records consent. It doesn't grant permission and there is no
 `--override`. The runner refreshes short-lived capability evidence before
 each serial case, records every fault's exact id and owning node, and reverses

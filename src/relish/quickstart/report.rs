@@ -46,6 +46,9 @@ pub struct NextStep {
 }
 
 /// How to take the cluster down again.
+///
+/// A tagged enum with one variant, so the JSON keeps its `kind`: an agent
+/// matches `"kind": "command"`, and another kind would be a deliberate change.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Teardown {
@@ -53,13 +56,6 @@ pub enum Teardown {
     Command {
         /// The command line.
         run: String,
-    },
-    /// No command does it yet; the manual chapter has the steps.
-    Manual {
-        /// The `relish manual` chapter with the steps.
-        chapter: String,
-        /// Why there's no command.
-        reason: String,
     },
 }
 
@@ -236,12 +232,28 @@ impl SetupReport {
                 step(format!("{relish} logs hello"), "the demo app's logs"),
                 step(format!("{relish} wtf"), "anything that needs attention"),
             ],
-            teardown: Teardown::Manual {
-                chapter: "getting-started".to_string(),
-                reason: "no command removes a cluster built over SSH yet".to_string(),
+            teardown: Teardown::Command {
+                run: super::server_removal::command_line(relish, &spec.name, &spec.ssh),
             },
             warnings: facts.unreachable.into_iter().collect(),
         }
+    }
+}
+
+impl SetupReport {
+    /// Add `warning`, about `RELIABURGER_*` variables that override the
+    /// context setup saved (#2595), for JSON and YAML. The caller prints it
+    /// on stderr in every format, so the human summary leaves it out rather
+    /// than say it twice.
+    pub fn with_override_warning(
+        mut self,
+        warning: Option<String>,
+        output: crate::relish::output::OutputFormat,
+    ) -> Self {
+        if output != crate::relish::output::OutputFormat::Human {
+            self.warnings.extend(warning);
+        }
+        self
     }
 }
 
@@ -252,12 +264,8 @@ impl fmt::Display for SetupReport {
         for next in &self.next {
             writeln!(f, "  next: {:<36} ({})", next.run, next.why)?;
         }
-        match &self.teardown {
-            Teardown::Command { run } => writeln!(f, "  remove it: {run}")?,
-            Teardown::Manual { chapter, .. } => {
-                writeln!(f, "  remove it: the steps are in `relish manual {chapter}`")?
-            }
-        }
+        let Teardown::Command { run } = &self.teardown;
+        writeln!(f, "  remove it: {run}")?;
         if let Some(directory) = &self.back_up {
             writeln!(
                 f,
@@ -297,7 +305,7 @@ mod tests {
         progress::{Outcome, Stage, StepTiming},
         state::{ClusterSpec, NodePhase},
     };
-    use std::path::Path;
+    use std::{collections::BTreeSet, path::Path};
 
     fn timings() -> Timings {
         let timing = |label: &str, stage, start_seconds, seconds, bytes| StepTiming {
@@ -338,6 +346,7 @@ mod tests {
             ingress_port: 18080,
             registry_port: 15050,
             ssh: ssh.iter().map(|target| target.parse().unwrap()).collect(),
+            profile: crate::config::node::NodeProfile::Standard,
         };
         let mut operation = Operation::open(root, &spec).unwrap();
         // Real names carry the operation's random identifier.
@@ -400,6 +409,17 @@ mod tests {
     }
 
     #[test]
+    fn variables_overriding_the_new_context_are_a_json_warning() {
+        let warning = Some("RELIABURGER_TOKEN is set".to_string());
+        let json = laptop_report().with_override_warning(warning.clone(), OutputFormat::Json);
+        assert_eq!(json.warnings, vec!["RELIABURGER_TOKEN is set".to_string()]);
+        // People read it on stderr, so the summary doesn't repeat it.
+        let human = laptop_report().with_override_warning(warning, OutputFormat::Human);
+        assert!(human.warnings.is_empty());
+        assert!(!human.to_string().contains("RELIABURGER_TOKEN"));
+    }
+
+    #[test]
     fn snapshot_of_a_laptop_setup_as_json() {
         insta::assert_snapshot!(format_output(&laptop_report(), OutputFormat::Json).unwrap());
     }
@@ -458,7 +478,26 @@ mod tests {
             ]
         );
         assert_eq!(report.app, "http://10.0.0.1");
-        assert!(matches!(report.teardown, Teardown::Manual { .. }));
+    }
+
+    /// #2574: a cluster over SSH comes off its machines with one command,
+    /// which names them all, as the laptop's does its VMs.
+    #[test]
+    fn a_cluster_over_ssh_is_removed_by_one_command_naming_its_machines() {
+        let report = servers_report(None);
+        assert_eq!(
+            report.teardown,
+            Teardown::Command {
+                run: "relish setup --ssh ubuntu@10.0.0.1,ubuntu@10.0.0.2,ubuntu@10.0.0.3:2222 \
+                      --name servers --remove --yes"
+                    .to_string()
+            }
+        );
+        let text = report.to_string();
+        assert!(
+            text.contains("remove it: relish setup --ssh ubuntu@10.0.0.1,"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -472,6 +511,133 @@ mod tests {
         assert!(
             text.contains("remove it: relish local destroy --name laptop --yes"),
             "{text}"
+        );
+    }
+
+    /// The agent chapter's "Setting up a cluster for your human" playbook,
+    /// as `relish` ships it.
+    fn playbook() -> String {
+        let chapters = crate::relish::manual::assets::chapters();
+        let chapter = chapters
+            .iter()
+            .find(|chapter| chapter.file == "16_working-with-an-ai-agent.md")
+            .expect("the agent chapter is in the manual");
+        let start = chapter
+            .markdown
+            .find("## Setting up a cluster for your human")
+            .expect("the agent chapter has the setup playbook");
+        let section = &chapter.markdown[start..];
+        let end = section[3..]
+            .find("\n## ")
+            .map_or(section.len(), |end| end + 3);
+        section[..end].to_string()
+    }
+
+    /// Every word in backticks in `text`.
+    fn quoted(text: &str) -> Vec<String> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The report fields the playbook names: the list after "one JSON
+    /// document to stdout:" in step 4, up to the end of that sentence, and
+    /// every "the report's `field`" elsewhere.
+    fn fields_the_playbook_names() -> BTreeSet<String> {
+        let playbook = playbook();
+        let anchor = "one JSON document to stdout:";
+        let list = playbook.split_once(anchor).map(|(_, rest)| rest).expect(
+            "step 4 still lists the report's fields after \"one JSON document to stdout:\"",
+        );
+        let sentence = list.split_once(". ").map_or(list, |(sentence, _)| sentence);
+        let mut fields: BTreeSet<String> = quoted(sentence).into_iter().collect();
+        for (at, _) in playbook.match_indices("the report's `") {
+            fields.extend(quoted(&playbook[at..]).into_iter().take(1));
+        }
+        assert!(!fields.is_empty(), "the playbook names no report fields");
+        fields
+    }
+
+    /// The top-level fields of a report's JSON.
+    fn json_fields(report: &SetupReport) -> BTreeSet<String> {
+        match serde_json::to_value(report).unwrap() {
+            serde_json::Value::Object(map) => map.keys().cloned().collect(),
+            other => panic!("a report is a JSON object, not {other}"),
+        }
+    }
+
+    /// Fields the playbook leaves out on purpose: facts about the run, not
+    /// things an agent tells its human.
+    const UNNAMED_BY_THE_PLAYBOOK: [&str; 7] = [
+        "cluster",
+        "kind",
+        "version",
+        "seconds",
+        "stages",
+        "state_directory",
+        "timings_file",
+    ];
+
+    /// #2557: an agent quotes the fields the manual's playbook names, so a
+    /// field renamed on either side would leave it quoting nothing.
+    #[test]
+    fn the_playbook_names_only_fields_both_setups_report() {
+        let named = fields_the_playbook_names();
+        for (shape, report) in [("laptop", laptop_report()), ("ssh", servers_report(None))] {
+            let reported = json_fields(&report);
+            let missing: Vec<_> = named.difference(&reported).collect();
+            assert!(
+                missing.is_empty(),
+                "the playbook names {missing:?}, which a {shape} report lacks"
+            );
+        }
+    }
+
+    /// #2557: a field added to the report is either named by the playbook or
+    /// left out on purpose here, so nobody adds one an agent never hears of.
+    #[test]
+    fn every_report_field_is_named_by_the_playbook_or_left_out_on_purpose() {
+        let named = fields_the_playbook_names();
+        let unnamed: BTreeSet<String> = UNNAMED_BY_THE_PLAYBOOK
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(named.is_disjoint(&unnamed), "{named:?} {unnamed:?}");
+        for (shape, report) in [("laptop", laptop_report()), ("ssh", servers_report(None))] {
+            let unaccounted: Vec<_> = json_fields(&report)
+                .into_iter()
+                .filter(|field| !named.contains(field) && !unnamed.contains(field))
+                .collect();
+            assert!(
+                unaccounted.is_empty(),
+                "a {shape} report has {unaccounted:?}, which the playbook doesn't name"
+            );
+        }
+    }
+
+    /// #2557, #2574: the playbook's step 6 sends the agent to the report's
+    /// `teardown` command for either kind of cluster, and no longer to a
+    /// chapter of manual steps.
+    #[test]
+    fn the_playbook_quotes_the_teardown_command_for_both_kinds() {
+        for report in [laptop_report(), servers_report(None)] {
+            let Teardown::Command { run } = report.teardown;
+            assert!(run.ends_with(" --yes"), "{run}");
+        }
+        let playbook = playbook();
+        let step = playbook
+            .split_once("### 6.")
+            .map(|(_, step)| step)
+            .expect("the playbook has a step 6");
+        assert!(
+            step.contains("the report's `teardown`") && step.contains("its `run`"),
+            "step 6 doesn't tell the agent to quote the teardown's `run`"
+        );
+        assert!(
+            !step.contains("\"kind\": \"manual\""),
+            "step 6 still describes a manual teardown"
         );
     }
 

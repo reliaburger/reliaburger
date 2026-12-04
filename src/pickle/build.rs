@@ -120,7 +120,7 @@ pub enum BuildError {
     DockerfileNotFound { path: String },
 
     #[error("destination validation failed: {0}")]
-    InvalidDestination(#[from] ConfigError),
+    InvalidDestination(ConfigError),
 
     #[error("destination pushes to namespace {namespace:?}, which does not exist")]
     UnknownNamespace { namespace: String },
@@ -153,8 +153,13 @@ pub enum BuildError {
     },
 
     #[error("i/o error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 }
+
+crate::error_chain::cause_from!(
+    BuildError::InvalidDestination(ConfigError),
+    BuildError::Io(std::io::Error),
+);
 
 /// Validate a build spec before execution.
 pub fn validate_build(spec: &BuildSpec) -> Result<PickleDestination, BuildError> {

@@ -40,9 +40,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// nothing to add and nothing to roll (#971).
     ///
     /// `None` means the deploy must roll as usual: the app is new, its spec
-    /// changed, its share didn't, or the replicas it runs aren't exactly the
+    /// changed, its share didn't, the replicas it runs aren't exactly the
     /// previous share, all running (a stopped app, a crash-looping replica,
-    /// a rollout that failed halfway). Call it before the new spec is stored.
+    /// a rollout that failed halfway), or a replica the change would keep
+    /// still runs an older version than the previous spec (#2610). Call it
+    /// before the new spec is stored.
     pub(super) fn share_change_in_place(
         &self,
         app_name: &str,
@@ -79,18 +81,94 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if !all_running || instances.len() != before.len() || running != before {
             return None;
         }
-        let retire = instances
+        let (retire, kept): (Vec<_>, Vec<_>) = instances
             .iter()
-            .filter(|instance| {
-                crate::grill::InstanceIdentity::parse(&instance.id.0)
-                    .is_some_and(|identity| change.departing.contains(&identity.ordinal))
-            })
             .map(|instance| instance.id.clone())
-            .collect();
+            .partition(|id| {
+                crate::grill::InstanceIdentity::parse(&id.0)
+                    .is_some_and(|identity| change.departing.contains(&identity.ordinal))
+            });
+        // A halted rollout records the new spec while the replicas it hadn't
+        // reached still run the old one. Keeping one of those would report
+        // the node converged on a version it only partly runs.
+        let outdated = self.outdated_instances.get(&key);
+        if kept
+            .iter()
+            .any(|id| outdated.is_some_and(|outdated| outdated.contains(id)))
+        {
+            return None;
+        }
         Some(InPlaceChange {
             add: change.arriving.len() as u32,
             retire,
         })
+    }
+
+    /// Record that a rollout of `app_name` stopped partway with its new spec
+    /// recorded: every instance of the app but `current` runs another
+    /// version. Forgets marked instances that have gone since.
+    pub(super) fn note_outdated_instances(
+        &mut self,
+        app_name: &str,
+        namespace: &str,
+        current: &[InstanceId],
+    ) {
+        let outdated: Vec<InstanceId> = self
+            .supervisor
+            .list_instances()
+            .into_iter()
+            .filter(|instance| {
+                instance.app_name == app_name
+                    && instance.namespace == namespace
+                    && !current.contains(&instance.id)
+            })
+            .map(|instance| instance.id.clone())
+            .collect();
+        let supervisor = &self.supervisor;
+        let marks = self
+            .outdated_instances
+            .entry((app_name.to_string(), namespace.to_string()))
+            .or_default();
+        marks.retain(|id| supervisor.get_instance(id).is_some());
+        marks.extend(outdated);
+    }
+
+    /// Forget `app_name`'s outdated marks: a completed rollout or fresh
+    /// deploy replaced every instance, or the app has left this node.
+    pub(super) fn forget_outdated_instances(&mut self, app_name: &str, namespace: &str) {
+        self.outdated_instances
+            .remove(&(app_name.to_string(), namespace.to_string()));
+    }
+
+    /// After adoption, mark each adopted instance whose record says it was
+    /// launched from another version than its app's recorded spec, or with
+    /// another image. A record's spec is the app's recorded spec when the
+    /// instance was launched; a restart rewrites it with the recorded spec
+    /// of the moment, but never changes the image the instance runs.
+    pub(super) fn mark_outdated_adoptions(
+        &mut self,
+        adopted: &[(InstanceId, Option<AppSpec>, String)],
+    ) {
+        for (id, launched, image) in adopted {
+            let Some(instance) = self.supervisor.get_instance(id) else {
+                continue;
+            };
+            let key = (instance.app_name.clone(), instance.namespace.clone());
+            let Some(recorded) = self.deployed_specs.get(&key) else {
+                continue;
+            };
+            let same_version = launched.as_ref().is_some_and(|launched| {
+                crate::meat::deploy_types::rollout_fingerprint(launched)
+                    == crate::meat::deploy_types::rollout_fingerprint(recorded)
+            });
+            let same_image = recorded.image.as_deref().unwrap_or_default() == image;
+            if !(same_version && same_image) {
+                self.outdated_instances
+                    .entry(key)
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
     }
 }
 
@@ -105,7 +183,7 @@ pub(super) struct ShareChange {
 /// When `wanted` is `previous` with nothing changed but the fixed replica
 /// count and the ordinals it assigns: which ordinals arrive and which leave.
 /// `None` for any other change, which must roll.
-fn share_change(previous: &AppSpec, wanted: &AppSpec) -> Option<ShareChange> {
+pub(super) fn share_change(previous: &AppSpec, wanted: &AppSpec) -> Option<ShareChange> {
     let (Replicas::Fixed(_), Replicas::Fixed(_)) = (previous.replicas, wanted.replicas) else {
         return None;
     };

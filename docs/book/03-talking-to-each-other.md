@@ -468,13 +468,13 @@ The bare-name escape hatch above had a catch: with `redis` in both `prod` and `s
 
 The service map needs to stay in sync with reality. Four events matter:
 
-**Deploy.** When `deploy()` processes an app with a port, it registers the service immediately — before any instances start. This creates the `ServiceEntry` with the VIP and an empty backend list. The VIP is available for DNS resolution straight away, even though there are no backends yet. A `connect()` at this point gets `EPERM`, which is the correct answer: the service exists but isn't ready.
+**Deploy.** When `deploy()` processes an app with a port, it registers the service immediately — before any instances start. This creates the `ServiceEntry` with the VIP and an empty backend list. The VIP is available for DNS resolution straight away, even though there are no backends yet. A `connect()` at this point gets `ECONNREFUSED`, the same answer a port with nothing listening gives: the service exists, but nothing serves it yet. (Before 0.3.5 it got `EPERM`. "Refused, not forbidden" below says why that changed.)
 
 **Instance startup.** When `drive_instance_startup()` transitions an instance to Running (or HealthWait with no health checks), it calls `add_backend()` with the instance's real IP and host port. This is when the service actually becomes reachable. If the container has network isolation, we use its `container_ip`. For ProcessGrill on macOS, we fall back to `127.0.0.1`.
 
 **Health transition.** The health check loop already calls `process_health_result()` and handles Running→Unhealthy and Unhealthy→Running transitions. We hook into the same spot: when the transition fires, we call `set_backend_health()` on the service map. The eBPF connect hook reads the `healthy` flag and skips unhealthy backends during round-robin selection. So a failing health check removes a backend from rotation without touching any iptables rules or proxy configuration. One byte flip in a BPF hash map, and the backend is out.
 
-**Stop.** When `stop_app()` shuts down an app, we remove each instance from the backend list and then unregister the service entirely. After this, DNS queries for the name return nothing (pass through to upstream), and `connect()` calls to the now-stale VIP get `EPERM`.
+**Stop.** When `stop_app()` shuts down an app, we remove each instance from the backend list and then unregister the service entirely. After this, DNS queries for the name return nothing (pass through to upstream), and `connect()` calls to the now-stale VIP get `ECONNREFUSED`.
 
 The ordering matters. We register the service *before* starting instances so that the DNS name resolves as early as possible. We unregister *after* stopping so that in-flight connections can drain. And we update health synchronously in the event loop so there's no window where the map disagrees with reality.
 
@@ -490,7 +490,7 @@ Wiring it in production comes down to three questions, and each has a slightly a
 
 **What if it fails?** A node that can't load eBPF logs the error and keeps running without kernel enforcement. Refusing to start would be worse: the data plane (containers, health checks, the userspace service map) is entirely independent of the connect hook. Losing the hook degrades service resolution to "no VIP rewriting"; it doesn't take the node down.
 
-The verification for all of this lives in `tests/ebpf.rs`, gated twice — behind the `ebpf` feature *and* `RELIABURGER_EBPF_TESTS=1` — and run inside the Lima VM, never in `make ci`. Its tests load the real program into a real kernel and check the whole chain: attach to the cgroup, write and read the backend map, rewrite a `connect()` to a VIP, deny a VIP with no backends (`EPERM`, remember), pass a non-VIP through untouched, and resolve `.internal` names through the DNS responder. Green there is the only proof that counts — the loader is Linux-kernel code, and no amount of macOS unit testing substitutes for the kernel actually accepting the program.
+The verification for all of this lives in `tests/ebpf.rs`, gated twice — behind the `ebpf` feature *and* `RELIABURGER_EBPF_TESTS=1` — and run inside the Lima VM, never in `make ci`. Its tests load the real program into a real kernel and check the whole chain: attach to the cgroup, write and read the backend map, rewrite a `connect()` to a VIP, refuse a VIP with no backends (`ECONNREFUSED`, from a hook that says yes), pass a non-VIP through untouched, and resolve `.internal` names through the DNS responder. Green there is the only proof that counts — the loader is Linux-kernel code, and no amount of macOS unit testing substitutes for the kernel actually accepting the program.
 
 ### Making the service map cluster-wide: the endpoint catalogue
 
@@ -599,6 +599,94 @@ self.reported_executions.retain(|id, _| {
 Our first version also had the leader lend a report with no execution the committed backend's, matched by node, address, port and replica. Review found the hole: a restart keeps all four, so the leader could label a restarted backend with its predecessor's generation. A retirement fences the generation that's actually running, and the leader withdraws a backend, and waits for consumers to drop it, only when it names that generation or none. A backend named for the predecessor stayed in the catalogue, and the release was confirmed while other nodes still routed to the port. An unknown execution is safe because the fence treats it as suspect. A wrong one isn't. So the leader takes every report at its word. `a_fence_of_the_running_generation_withdraws_a_backend_reported_without_one` checks the leader, `a_restart_forgets_the_execution_its_predecessor_reported` and `a_restart_taken_back_reports_no_execution` the agent, and `a_slow_inventory_read_reports_the_last_known_execution` holds the agent's inventory past the deadline.
 
 The one thing we couldn't check was the empty catalogue itself. Wrapper answered 502 for an empty pool without a word in its own journal, and the diagnosis had to work back from node 3's turn timings. Now the first 502 for a route logs a line, and later ones log at most once every ten seconds with a count of the ones in between.
+
+### Ready isn't routable (0.3.5 fix)
+
+The `EPERM` above was only half of #2570. The other half was that the workers shouldn't have been connecting to nothing in the first place, because `relish apply --wait` had already said the queue was ready. Four seconds after that report, workers on the other two nodes were still being turned away.
+
+`--wait` (#2240) counts an app ready when its replicas report `running` and its spec has rolled out. Each node reports its own instances, and a replica reports `running` as soon as its health check passes. That's true, and it's also the earliest moment anything knows. The node the replica runs on publishes it in its own view at once. Every other node learns about it the long way round: the next report reaches the leader, the leader's next scheduler tick rebuilds the endpoint catalogue and commits it, and each node's next placement poll reads the committed catalogue and installs it into its kernel map. Each of those steps runs on a timer of a couple of seconds, so a replica that's "ready" can be unreachable from most of the cluster for several seconds more.
+
+We had three ways to close the gap. The connect hook could hold a `connect()` until a backend appears, but a cgroup `sock_addr` program can't sleep, and holding the connect in Bun would put a userspace hop back in the data path we built eBPF to avoid. Each node could acknowledge the catalogue generation it installed, and `--wait` could wait for every acknowledgement, but that's a new field in what nodes send each other, and 0.3.5 doesn't change any wire format, so 0.3.4 clusters can roll onto it. The third way needed nothing new: every node already answers `GET /v1/resolve` with its view of every service, and that view is exactly what it gave its kernel. In consumer mode Bun writes the kernel map first and only then swaps the userspace view, so a backend `/v1/resolve` lists as healthy is one that node's connect hook already routes to.
+
+So `--wait` now reads every node's view as well, through the entry node's relay (`v1/resolve` joined the relay's short list of per-node reads), and an app that serves a port is ready only when every node that answered lists every running replica as a healthy backend:
+
+```rust
+fn unrouted_nodes(
+    target: &WaitTarget,
+    replicas: &[&ClusterInstanceStatus],
+    routing: &Routing,
+) -> Vec<String> {
+    routing
+        .views
+        .iter()
+        .filter(|(_, view)| {
+            let service = view
+                .iter()
+                .find(|entry| entry.app_name == target.app && entry.namespace == target.namespace);
+            !replicas.iter().all(|row| {
+                service.is_some_and(|service| {
+                    service.backends.iter().any(|backend| {
+                        backend.healthy
+                            && crate::onion::service_map::backend_is_instance(
+                                &backend.instance_id,
+                                backend.host_port,
+                                &row.node,
+                                &row.instance.id,
+                                row.instance.host_port,
+                            )
+                    })
+                })
+            })
+        })
+        .map(|(node, _)| node.clone())
+        .collect()
+}
+```
+
+`filter(|(_, view)| ...)` destructures each `(String, Vec<ResolveResponse>)` pair right in the closure's parameter list; `_` ignores the node name, which the `map` after it picks up again. `all` and `any` short-circuit like Python's, and `is_some_and` turns "the node lists the service, and it has this backend" into one `bool` without a `match` on the `Option`.
+
+Matching a backend to an instance took a helper, because the two sides don't name it the same way. A node lists its own instances under their ids, `default__queue-0`. It lists another node's under the id the catalogue gives them, `node-2:10.0.1.7:31022`, with the execution generation after that when it's known, because the catalogue keys a backend by where it listens. `backend_is_instance` in `src/onion/service_map.rs` accepts either: the same id, or an id that starts with the instance's node name and a colon and has the instance's host port. It sits right next to `catalog_instance_id`, the function that builds the second form, and `a_views_backends_are_recognised_as_the_instances_nodes_report` runs a real merged view through it, so the two can't drift apart quietly.
+
+The ready check itself grew one clause, and one more Rust idiom:
+
+```rust
+let ready = evidence.desired_replicas == 0
+    || (running >= wanted
+        && rolled_out != Some(false)
+        && evidence.rollout_failed.is_none()
+        && unrouted.as_ref().is_none_or(Vec::is_empty));
+```
+
+`unrouted` is an `Option<Vec<String>>`: `None` when the app serves no port, or when the routing couldn't be read. `as_ref()` borrows the vector inside instead of moving it out, and `is_none_or(Vec::is_empty)` reads "not checked, or nobody left", passing the method itself where Python would want a `lambda`.
+
+What counts as "couldn't be read" took a little care. An entry node running 0.3.4 doesn't relay `v1/resolve`, so it answers 404 for every node. Then the wait goes by the instances alone, as it did before, and prints once that it can't check routing. Any other failure (a timeout, a leader election mid-read) fails that whole look, and the wait asks again a second later. Treating a transient error as "no routing to check" would have said ready too early, which is the bug we were fixing.
+
+A cold review of the change found the same mistake one level down. Each node's `/v1/resolve` goes through that node's agent loop, which is at its busiest straight after a deploy, so on a loaded cluster every relayed read can miss its five-second timeout. Then `views` is empty, `unrouted_nodes` has nothing to iterate and returns an empty list, and an empty list read as "every node routes". The app came out ready with `routable: true`, having checked nothing. Now a node that answered for its instances but not for its routing is *unseen*, and an unseen node holds the wait as an unrouted one does. The two lists travel together:
+
+```rust
+struct Routes {
+    unrouted: Vec<String>,
+    unseen: Vec<String>,
+}
+
+impl Routes {
+    fn routable(&self) -> Option<bool> {
+        if !self.unrouted.is_empty() {
+            Some(false)
+        } else if !self.unseen.is_empty() {
+            None
+        } else {
+            Some(true)
+        }
+    }
+}
+```
+
+`routable` is the JSON field, so the three answers matter: `false` when some node is seen not to route, `null` while one hasn't said, and `true` only when every node that answered does. An `Option<bool>` is the natural Rust type for "yes, no or unknown", and `serde` writes `None` as `null` with no extra code. A node that didn't answer at all, for its instances or its routing, still doesn't hold the wait: its instances aren't counted either, and a node that's down shouldn't stop an apply.
+
+The same review asked what happens to the old version during an update. The wait asks for a route to every running replica, and a replica on a node the app moved off can still report `running` while it drains, after every node has withdrawn its route. Could the rollout already count as finished by then? It can. The leader releases a rollout once every node the app is *placed on* runs the new spec, with exactly as many instances as placed (a draining one still counts, so an old instance on a placed node holds the release back). A node the app was moved off isn't in that check at all. So `--wait` now asks for routes only to replicas on nodes in the app's placements; on a standalone node there are no placements, and every replica counts. `a_leaving_replica_on_a_node_the_app_moved_off_isnt_waited_on` holds that line, and `a_node_that_shows_its_instances_but_not_its_routing_holds_the_wait` the first.
+
+`apply_wait_returns_only_once_every_node_routes_to_the_service` in `tests/placement.rs` applies a two-replica `queue` and a three-replica worker three times on a real three-node cluster, and reads every node's view the moment the wait returns, without polling. Before the fix it failed on the third round: one node routed to one of the queue's two replicas. That's the evidence that the gap was propagation, not the eBPF program.
 
 ### Why userspace DNS, not eBPF?
 
@@ -824,9 +912,46 @@ async fn ebpf_connect_to_vip_rewrites_destination() {
 
 The application connects to `127.128.x.y:9999`, an address that doesn't exist anywhere. But the eBPF `connect4` hook intercepts the syscall, looks up the VIP in the `backend_map`, finds our listener at `127.0.0.1:{backend_port}`, and rewrites the destination before the TCP handshake starts. The connection succeeds. If the eBPF program weren't attached, you'd get `ECONNREFUSED` (nobody's listening on that VIP).
 
-We also test the failure cases: connecting to a VIP with no backends returns `EPERM` (the BPF hook returns 0 to deny the syscall), and connecting to a non-VIP address passes through untouched.
+We also test the failure cases: connecting to a VIP with no backends is refused with `ECONNREFUSED`, a policy refusal (another namespace, a Smoker fault) gets `EPERM`, and connecting to a non-VIP address passes through untouched.
 
-One surprise: returning 0 from a `cgroup/connect4` hook gives `EPERM`, not `ECONNREFUSED`. The kernel interprets "BPF program returned 0" as "permission denied", not "connection refused". It's a subtle distinction that only matters if your application distinguishes between the two error codes. Most don't.
+### Refused, not forbidden
+
+One surprise: returning 0 from a `cgroup/connect4` hook gives `EPERM`, not `ECONNREFUSED`. The kernel reads "BPF program returned 0" as "permission denied". For a long time we thought that was a subtle distinction that only mattered to applications that told the two apart, and that most don't.
+
+People do, though. In the 0.3.3 examples gallery a worker connected to a Redis `queue` that had just been applied, and for seven seconds every worker logged `Could not connect to Redis at queue:6379: Operation not permitted` (#2570). Anyone reading that goes looking for a firewall rule or a missing capability. Nothing was forbidden. The service simply had no backend on that node yet. A missing backend is the same situation as a port with nothing listening, so it should look the same: `ECONNREFUSED`, which every client library already knows to retry.
+
+So `route_vip` now returns one of three verdicts instead of a pointer or `NULL`:
+
+```c
+enum route_verdict {
+    ROUTE_BACKEND,  /* rewrite to the backend route_vip chose */
+    ROUTE_DENY,     /* lease, fault or isolation: return 0, EPERM */
+    ROUTE_REFUSE,   /* no backend, or none healthy: ECONNREFUSED */
+};
+```
+
+A deny still returns 0. A refusal can't, since 0 always means `EPERM`. Linux 5.18 added `bpf_set_retval()`, which lets a cgroup hook choose the errno, but Onion supports kernels back to 5.8, and an object that calls a helper the kernel doesn't have fails the verifier and doesn't load at all. Instead the hook says yes and rewrites the destination to `127.0.0.1` port 0. Nothing can listen on port 0 (binding it hands you an ephemeral port instead), so the kernel answers the SYN with a reset and `connect()` fails with `ECONNREFUSED`, synchronously for a blocking socket, and through `SO_ERROR` for a non-blocking one. The v4-mapped path in connect6 does the same with `::ffff:127.0.0.1`.
+
+The order of the checks matters more than it did. Isolation now runs before the backend count, so a caller from another namespace gets `EPERM` whether the service has backends or not. Otherwise the difference between "refused" and "denied" would tell it whether a service it can't reach has any replicas.
+
+Our first version still leaked one thing, and a cold review caught it. The map is keyed by VIP *and* port, and when the lookup found nothing, `route_vip` refused at once, before isolation could run. So a caller in namespace A connecting to B's VIP got `EPERM` on the port B's service declares and `ECONNREFUSED` on every other port, and could find the declared port by trying them. (That the service exists was never secret: Onion DNS answers `<app>.<namespace>` across namespaces.) The fix can't run the isolation check there, because with no entry there's no owner to check against. So it asks the only question it can answer, whether the caller belongs to a namespace at all:
+
+```c
+if (!val)
+    return source_namespace(bpf_get_current_cgroup_id()) ? ROUTE_DENY : ROUTE_REFUSE;
+```
+
+A caller bound to a namespace is denied a VIP and port no service holds, as isolation would deny it another namespace's service. Only a caller outside every namespace, which isolation never limits (a host process, or the test runner), is refused. The cost is that a workload dialling the wrong port of its *own* service gets `EPERM` again, as everyone did before 0.3.5. The precise answer would need a second map from VIP alone to its owner, which is more state to keep in step for a case where the client is wrong anyway. `another_namespaces_vip_is_denied_on_every_port` tries both ports from both namespaces.
+
+The refusal had a second blind spot: `cgroup/connect4` runs for UDP `connect()` too. For TCP, port 0 on loopback means a reset and `ECONNREFUSED`. A UDP socket has no handshake, so the connect *succeeds*, every `send` succeeds, and the kernel's "port unreachable" only shows up as an error on a later `recv`, which a fire-and-forget client (statsd to a service VIP, say) never calls. Its datagrams would vanish without a word. So the refusal is for stream sockets only; anything else is still denied with `EPERM`, which fails at `connect()` where the client can see it:
+
+```c
+case ROUTE_REFUSE:
+    if (ctx->type != SOCK_STREAM)
+        return 0;  /* UDP: EPERM at connect(), not datagrams sent nowhere */
+```
+
+`ctx->type` is the socket's type, one of the fields a `bpf_sock_addr` program may read. `a_udp_connect_to_a_vip_with_no_backend_fails_at_connect` connects a UDP socket over IPv4 and over a v4-mapped IPv6 address, and checks TCP to the same VIP is still refused. And a lapsed view lease (§ "When a node goes quiet") stays a denial: when healthy backends exist but the lease rules them all out, that's this node refusing to route, not an empty service. `an_empty_service_in_another_namespace_is_still_denied` and `a_vip_whose_backends_are_all_unhealthy_refuses_the_connection` in `tests/ebpf.rs` hold both lines.
 
 ### connect4 has a sibling
 

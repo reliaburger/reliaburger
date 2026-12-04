@@ -14,11 +14,16 @@
 //!   the council lists them all as alive;
 //! - scheduling: one apply of an app with a replica per hollow node, timed
 //!   until every replica runs;
-//! - API writes: twenty small applies one after another;
+//! - API writes: twenty small applies one after another, sent by a client
+//!   in a third process, so a fleet that saturates its own runtime can't
+//!   slow the client down and pass that off as the council's latency
+//!   (#1412);
 //! - Raft commits: the council process writes a no-op config key through
 //!   Raft every second and reports how long each commit took;
 //! - churn: a share of the hollow nodes stops, the council notices, their
-//!   replicas run elsewhere, and the nodes come back.
+//!   replicas run elsewhere, and the nodes come back;
+//! - the fleet process's own runtime lag: how late a 50 ms sleep wakes up,
+//!   so a starved fleet shows up as one instead of as a slow cluster.
 //!
 //! Two tests run it. `make test-hollow` runs twenty hollow nodes and checks
 //! the harness still works. `scripts/release/qualify-hollow-nodes.sh` runs
@@ -57,7 +62,32 @@ const READY: &str = "hollow-council-ready";
 /// Each Raft probe: `hollow-probe <microseconds>` or `hollow-probe-error`.
 const PROBE: &str = "hollow-probe";
 /// Hollow nodes take their ports from here, outside the shared test range.
+/// `RELIABURGER_HOLLOW_PORTS=LOW-HIGH` moves it, away from another process
+/// that binds ports in it on a shared host.
 const HOLLOW_PORTS: (u16, u16) = (31_000, 47_000);
+/// The API client process reads the council's API addresses
+/// (comma-separated) and a directory of configs to apply from these.
+const CLIENT_APIS_ENV: &str = "RELIABURGER_HOLLOW_CLIENT_APIS";
+const CLIENT_CONFIGS_ENV: &str = "RELIABURGER_HOLLOW_CLIENT_CONFIGS";
+/// Each apply the client process makes: `hollow-apply <microseconds>` or
+/// `hollow-apply-error <why>`.
+const APPLY: &str = "hollow-apply";
+/// How long the client process waits for one apply.
+const APPLY_TIMEOUT: Duration = Duration::from_secs(60);
+/// The fleet's runtime-lag probe sleeps this long and measures how late it
+/// wakes.
+const LAG_PROBE: Duration = Duration::from_millis(50);
+
+/// The hollow port range: `RELIABURGER_HOLLOW_PORTS` or [`HOLLOW_PORTS`].
+fn hollow_ports() -> (u16, u16) {
+    std::env::var("RELIABURGER_HOLLOW_PORTS")
+        .ok()
+        .and_then(|range| {
+            let (low, high) = range.split_once('-')?;
+            Some((low.trim().parse().ok()?, high.trim().parse().ok()?))
+        })
+        .unwrap_or(HOLLOW_PORTS)
+}
 /// Above this one-minute load average the harness stops rather than measure
 /// a host that's busy with something else. `RELIABURGER_HOLLOW_MAX_LOAD`
 /// overrides it.
@@ -106,13 +136,24 @@ pub struct FleetReport {
     pub council_voters: usize,
     pub hollow_voters: usize,
     pub replicas: usize,
+    /// The big apply, timed by the client process.
     pub apply_ms: Option<u64>,
     /// Apply returned → first replica running.
     pub first_replica_ms: Option<u64>,
     /// Apply returned → every replica running.
     pub all_replicas_ms: Option<u64>,
+    /// The twenty small applies, timed by the client process.
     pub small_applies: Summary,
     pub raft_commit: Vec<PhaseLatency>,
+    /// How late the fleet process's runtime woke a 50 ms sleep, per phase.
+    /// A fleet that starves its own runtime shows up here.
+    pub fleet_runtime_lag: Vec<RuntimeLag>,
+    /// Every 5 s of the join: how far the slowest hollow nodes were from
+    /// seeing everyone, and whether what they lacked was unknown to them
+    /// or held as down (#1413).
+    pub join_timeline: Vec<JoinSample>,
+    /// Gossip publishes and suspicions per hollow node, per phase (#1413).
+    pub gossip_activity: Vec<GossipActivity>,
     pub resources: Vec<PhaseResources>,
     pub churn: Option<ChurnReport>,
     /// Why the run stopped early, if it did.
@@ -162,6 +203,46 @@ impl Summary {
             max: samples.last().copied(),
         }
     }
+}
+
+/// The fleet's view of its own membership at one moment of the join.
+#[derive(Debug, Default, Serialize)]
+pub struct JoinSample {
+    /// Since the last hollow node started.
+    pub at_ms: u64,
+    /// Hollow nodes that see every member alive.
+    pub converged: usize,
+    /// The fewest live peers any hollow node sees.
+    pub alive_min: usize,
+    /// The fewest peers any hollow node holds in any state.
+    pub known_min: usize,
+    /// Hollow nodes that hold every member but some as down: what they lack
+    /// is a refutation, not a member.
+    pub holding_down: usize,
+}
+
+/// What the hollow nodes' gossip did over one phase, per node per second.
+#[derive(Debug, Default, Serialize)]
+pub struct GossipActivity {
+    pub phase: &'static str,
+    pub seconds: f64,
+    /// Snapshots published to each node's live-membership watch.
+    pub membership_publishes_per_node_s: f64,
+    /// Directories published to each node's directory watch.
+    pub directory_publishes_per_node_s: f64,
+    /// Suspicions raised, across the whole fleet, per second.
+    pub suspicions_per_s: f64,
+}
+
+/// How late a runtime woke a [`LAG_PROBE`] sleep over one phase.
+#[derive(Debug, Default, Serialize)]
+pub struct RuntimeLag {
+    pub phase: &'static str,
+    /// Sleeps the probe finished.
+    pub probes: usize,
+    /// How late they woke, added up and the latest, in milliseconds.
+    pub late_ms_total: f64,
+    pub late_ms_max: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,10 +326,12 @@ async fn a_hundred_hollow_nodes_and_a_thousand_apps_summarise_within_a_second() 
     const NODES: usize = 100;
     const APPS: usize = 1000;
     const BUDGET: Duration = Duration::from_secs(1);
-    let blocks = hollow::free_blocks(NODES, HOLLOW_PORTS.0, HOLLOW_PORTS.1);
+    let (low, high) = hollow_ports();
+    let blocks = hollow::free_blocks(NODES, low, high);
     assert_eq!(blocks.len(), NODES, "not enough free port blocks");
     let council = CouncilProcess::start(3);
     let mut fleet = Fleet {
+        marks: Vec::new(),
         nodes: (0..NODES).map(|_| None).collect(),
         blocks,
         counters: Arc::new(FleetCounters::default()),
@@ -403,6 +486,7 @@ async fn hollow_fleet_measurement() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "subprocess fixture for run_fleet's council"]
 async fn hollow_council_member() {
+    reliaburger::diag::start().unwrap();
     let base: u16 = std::env::var(COUNCIL_BASE_ENV)
         .expect("run_fleet sets the council's base port")
         .parse()
@@ -503,6 +587,38 @@ async fn hollow_council_member() {
     drop(members);
 }
 
+/// The harness's API client, in a process of its own (#1412). `measure`
+/// starts `hollow_api_client` with the council's API addresses and a
+/// directory of configs; it applies them in name order, round robin over
+/// the addresses, and prints how long each took. In the fleet's process the
+/// client shared a runtime with hundreds of hollow agents, and timed their
+/// starvation as well as the council's answer.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "subprocess fixture for run_fleet's API client"]
+async fn hollow_api_client() {
+    let apis: Vec<BunClient> = std::env::var(CLIENT_APIS_ENV)
+        .expect("measure sets the council's API addresses")
+        .split(',')
+        .map(BunClient::new)
+        .collect();
+    let mut configs: Vec<PathBuf> = std::fs::read_dir(std::env::var(CLIENT_CONFIGS_ENV).unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    configs.sort();
+    for (index, path) in configs.iter().enumerate() {
+        let config = Config::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let client = &apis[index % apis.len()];
+        let started = Instant::now();
+        match tokio::time::timeout(APPLY_TIMEOUT, client.apply(&config)).await {
+            Ok(Ok(_)) => println!("{APPLY} {}", started.elapsed().as_micros()),
+            Ok(Err(error)) => println!("{APPLY}-error {error}"),
+            Err(_) => println!("{APPLY}-error timed out"),
+        }
+        std::io::stdout().flush().unwrap();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The council process, seen from the harness
 // ---------------------------------------------------------------------------
@@ -518,6 +634,8 @@ struct CouncilProcess {
     stdin: Option<ChildStdin>,
     lines: std_mpsc::Receiver<CouncilLine>,
     api: Vec<BunClient>,
+    /// The members' API addresses, for the client process.
+    api_urls: Vec<String>,
     _data: tempfile::TempDir,
     _ports: bun_process::PortBlockReservation,
 }
@@ -571,19 +689,21 @@ impl CouncilProcess {
         ready_rx
             .recv_timeout(Duration::from_secs(120))
             .expect("the council process never seated its council");
-        let api = (0..size)
+        let api_urls: Vec<String> = (0..size)
             .map(|index| {
-                BunClient::new(&format!(
+                format!(
                     "http://127.0.0.1:{}",
                     base + PORTS_PER_NODE * index as u16 + 3
-                ))
+                )
             })
             .collect();
+        let api = api_urls.iter().map(|url| BunClient::new(url)).collect();
         Self {
             stdin: child.stdin.take(),
             child,
             lines,
             api,
+            api_urls,
             _data: data,
             _ports: ports,
         }
@@ -591,6 +711,15 @@ impl CouncilProcess {
 
     fn seeds(&self) -> Vec<std::net::SocketAddr> {
         vec![local(self._ports.base)]
+    }
+
+    /// Apply `configs` in order from the client process, and say how long
+    /// each took in milliseconds, `None` for one that failed.
+    async fn apply_from_outside(&self, configs: Vec<String>) -> Result<Vec<Option<f64>>, String> {
+        let apis = self.api_urls.join(",");
+        tokio::task::spawn_blocking(move || run_api_client(&apis, &configs))
+            .await
+            .map_err(|error| format!("the API client task failed: {error}"))?
     }
 
     /// The council's view of the cluster, from whichever member answers.
@@ -617,6 +746,90 @@ impl CouncilProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Start `hollow_api_client` on `configs` against `apis`, wait for it, and
+/// read one timing per config from its stdout.
+fn run_api_client(apis: &str, configs: &[String]) -> Result<Vec<Option<f64>>, String> {
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    for (index, config) in configs.iter().enumerate() {
+        std::fs::write(directory.path().join(format!("{index:04}.toml")), config)
+            .map_err(|error| error.to_string())?;
+    }
+    let output = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
+        .args([
+            "--exact",
+            "hollow_api_client",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CLIENT_APIS_ENV, apis)
+        .env(CLIENT_CONFIGS_ENV, directory.path())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| format!("the API client didn't start: {error}"))?;
+    let timings = parse_applies(&String::from_utf8_lossy(&output.stdout));
+    if timings.len() != configs.len() {
+        return Err(format!(
+            "the API client reported {} of {} applies",
+            timings.len(),
+            configs.len()
+        ));
+    }
+    Ok(timings)
+}
+
+/// The client process's apply lines, in order: milliseconds, or `None` for
+/// a failure. libtest prints "test hollow_api_client ... " without a
+/// newline before the first one.
+fn parse_applies(stdout: &str) -> Vec<Option<f64>> {
+    stdout
+        .lines()
+        .filter_map(|line| line.find(APPLY).map(|at| &line[at + APPLY.len()..]))
+        .map(|rest| {
+            rest.strip_prefix(' ')
+                .and_then(|micros| micros.parse::<f64>().ok())
+                .map(|micros| micros / 1000.0)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Fleet runtime lag
+// ---------------------------------------------------------------------------
+
+/// Sleeps [`LAG_PROBE`] over and over on the fleet's runtime and adds up
+/// how late each sleep wakes, per phase, until `stop` is cancelled. The
+/// first record's profile (#1412) found this process's sleeps waking
+/// seconds late at 1,000 nodes while the council's didn't.
+fn spawn_lag_probe(
+    phase: Arc<AtomicUsize>,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<Vec<RuntimeLag>> {
+    tokio::spawn(async move {
+        let mut lag: Vec<RuntimeLag> = PHASES
+            .iter()
+            .map(|name| RuntimeLag {
+                phase: name,
+                ..RuntimeLag::default()
+            })
+            .collect();
+        loop {
+            let started = Instant::now();
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep(LAG_PROBE) => {}
+            }
+            let late = started.elapsed().saturating_sub(LAG_PROBE).as_secs_f64() * 1000.0;
+            let entry = &mut lag[phase.load(Ordering::Relaxed)];
+            entry.probes += 1;
+            entry.late_ms_total += late;
+            entry.late_ms_max = entry.late_ms_max.max(late);
+        }
+        lag.retain(|entry| entry.probes > 0);
+        lag
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -735,6 +948,11 @@ impl Sampler {
         self.phase.store(index, Ordering::Relaxed);
     }
 
+    /// The phase index the sampler is in, shared with the lag probe.
+    fn phase(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.phase)
+    }
+
     fn overloaded(&self) -> bool {
         self.overloaded.load(Ordering::Relaxed)
     }
@@ -821,6 +1039,9 @@ where
 }
 
 struct Fleet {
+    /// Gossip counters at the start of each phase: the phase, when, the
+    /// totals over the running nodes, and how many were running.
+    marks: Vec<(&'static str, Instant, [u64; 3], usize)>,
     nodes: Vec<Option<HollowNode>>,
     blocks: Vec<u16>,
     counters: Arc<FleetCounters>,
@@ -881,6 +1102,64 @@ impl Fleet {
         lost
     }
 
+    /// Record the gossip counters as `phase` starts.
+    fn mark(&mut self, phase: &'static str) {
+        let mut totals = [0u64; 3];
+        let mut running = 0;
+        for node in self.nodes.iter().flatten() {
+            totals[0] += node.gossip.membership_publishes();
+            totals[1] += node.gossip.directory_publishes();
+            totals[2] += node.gossip.suspicions();
+            running += 1;
+        }
+        self.marks.push((phase, Instant::now(), totals, running));
+    }
+
+    /// Per-phase rates from the marks. A node stopped in a phase takes its
+    /// counters with it, so a phase that stopped nodes reads low.
+    fn gossip_activity(&self) -> Vec<GossipActivity> {
+        self.marks
+            .windows(2)
+            .map(|pair| {
+                let (phase, started, before, _) = pair[0];
+                let (_, ended, after, running) = pair[1];
+                let seconds = ended.duration_since(started).as_secs_f64().max(0.001);
+                let per_node_s = |i: usize| {
+                    after[i].saturating_sub(before[i]) as f64 / seconds / running.max(1) as f64
+                };
+                GossipActivity {
+                    phase,
+                    seconds,
+                    membership_publishes_per_node_s: per_node_s(0),
+                    directory_publishes_per_node_s: per_node_s(1),
+                    suspicions_per_s: after[2].saturating_sub(before[2]) as f64 / seconds,
+                }
+            })
+            .collect()
+    }
+
+    /// The fleet's view of its membership now, `at` since the last start.
+    fn join_sample(&self, members: usize, at: Duration) -> JoinSample {
+        let mut sample = JoinSample {
+            at_ms: millis(at),
+            alive_min: usize::MAX,
+            known_min: usize::MAX,
+            ..JoinSample::default()
+        };
+        for node in self.nodes.iter().flatten() {
+            let alive = node.alive_peers();
+            let known = node.known_peers();
+            sample.alive_min = sample.alive_min.min(alive);
+            sample.known_min = sample.known_min.min(known);
+            if alive + 1 >= members {
+                sample.converged += 1;
+            } else if known + 1 >= members {
+                sample.holding_down += 1;
+            }
+        }
+        sample
+    }
+
     fn converged(&self, members: usize) -> bool {
         self.nodes
             .iter()
@@ -930,6 +1209,9 @@ fn alive_names(
 /// Run one fleet and measure it. Never panics on a slow cluster: whatever
 /// didn't happen in time is `None` in the report, and the caller decides.
 async fn run_fleet(plan: FleetPlan) -> FleetReport {
+    // Bun's diagnostics go through a writer thread, as in `bun` itself, so
+    // a slow log file can't stall the fleet's runtime (#2592).
+    reliaburger::diag::start().unwrap();
     let mut report = FleetReport {
         plan: Some(plan.clone()),
         host: host_name(),
@@ -942,7 +1224,8 @@ async fn run_fleet(plan: FleetPlan) -> FleetReport {
     // "slow".
     let wait = Duration::from_secs(60) + Duration::from_millis(300 * plan.hollow_nodes as u64);
 
-    let blocks = hollow::free_blocks(plan.hollow_nodes, HOLLOW_PORTS.0, HOLLOW_PORTS.1);
+    let (low, high) = hollow_ports();
+    let blocks = hollow::free_blocks(plan.hollow_nodes, low, high);
     if blocks.len() < plan.hollow_nodes {
         report.stopped = Some(format!(
             "only {} free port blocks for {} hollow nodes",
@@ -954,7 +1237,10 @@ async fn run_fleet(plan: FleetPlan) -> FleetReport {
 
     let council = CouncilProcess::start(plan.council_members);
     let sampler = Sampler::start(council.child.id());
+    let stop_lag_probe = CancellationToken::new();
+    let lag_probe = spawn_lag_probe(sampler.phase(), stop_lag_probe.clone());
     let mut fleet = Fleet {
+        marks: Vec::new(),
         nodes: (0..plan.hollow_nodes).map(|_| None).collect(),
         blocks,
         counters: Arc::new(FleetCounters::default()),
@@ -968,7 +1254,11 @@ async fn run_fleet(plan: FleetPlan) -> FleetReport {
         report.stopped = Some(reason);
     }
 
+    fleet.mark("done");
+    report.gossip_activity = fleet.gossip_activity();
     sampler.enter("done");
+    stop_lag_probe.cancel();
+    report.fleet_runtime_lag = lag_probe.await.unwrap_or_default();
     let readings = sampler.finish();
     report.resources = summarise_resources(&readings);
     let probes: Vec<CouncilLine> = council.lines.try_iter().collect();
@@ -1041,12 +1331,20 @@ async fn measure(
 
     // Both views at once: the council can list everyone well before the
     // last hollow node has heard of the last one, or the other way round.
+    fleet.mark("join");
     let joined = Instant::now();
+    let mut next_sample = Duration::ZERO;
     while joined.elapsed() < wait
         && (report.gossip_converged_ms.is_none() || report.council_sees_all_ms.is_none())
     {
         if report.gossip_converged_ms.is_none() && fleet.converged(total_members) {
             report.gossip_converged_ms = Some(millis(joined.elapsed()));
+        }
+        if joined.elapsed() >= next_sample {
+            report
+                .join_timeline
+                .push(fleet.join_sample(total_members, joined.elapsed()));
+            next_sample += Duration::from_secs(5);
         }
         if report.council_sees_all_ms.is_none()
             && council
@@ -1076,8 +1374,9 @@ async fn measure(
     check_load(sampler)?;
 
     sampler.enter("deploy");
+    fleet.mark("deploy");
     report.replicas = plan.hollow_nodes;
-    let web = Config::parse(&format!(
+    let web = format!(
         r#"
         [app.hollow-web]
         image = "hollow/web:1"
@@ -1087,14 +1386,12 @@ async fn measure(
         required = ["role=hollow"]
         "#,
         report.replicas
-    ))
-    .unwrap();
-    let applied = Instant::now();
-    tokio::time::timeout(Duration::from_secs(60), council.api[0].apply(&web))
-        .await
-        .map_err(|_| "the big apply timed out".to_string())?
-        .map_err(|error| format!("the big apply failed: {error}"))?;
-    report.apply_ms = Some(millis(applied.elapsed()));
+    );
+    let big = council.apply_from_outside(vec![web]).await?;
+    let Some(apply_ms) = big.first().copied().flatten() else {
+        return Err("the big apply failed or timed out".to_string());
+    };
+    report.apply_ms = Some(apply_ms.round() as u64);
     let applied = Instant::now();
     let view = &*fleet;
     report.first_replica_ms = time_until(wait, Duration::from_millis(50), move || async move {
@@ -1115,30 +1412,25 @@ async fn measure(
         ));
     }
 
-    // Twenty small applies, one after another, for the write path's
-    // latency with the fleet attached.
-    let mut samples = Vec::new();
-    let mut errors = 0;
-    for app in 0..20 {
-        let small = Config::parse(&format!(
-            r#"
-            [app.hollow-small-{app}]
-            image = "hollow/small:1"
-            replicas = 2
+    // Twenty small applies, one after another, round robin over the
+    // members, for the write path's latency with the fleet attached.
+    let smalls = (0..20)
+        .map(|app| {
+            format!(
+                r#"
+                [app.hollow-small-{app}]
+                image = "hollow/small:1"
+                replicas = 2
 
-            [app.hollow-small-{app}.placement]
-            required = ["role=hollow"]
-            "#
-        ))
-        .unwrap();
-        let client = &council.api[app % council.api.len()];
-        let started = Instant::now();
-        match tokio::time::timeout(Duration::from_secs(30), client.apply(&small)).await {
-            Ok(Ok(_)) => samples.push(started.elapsed().as_secs_f64() * 1000.0),
-            _ => errors += 1,
-        }
-    }
-    report.small_applies = Summary::of(samples, errors);
+                [app.hollow-small-{app}.placement]
+                required = ["role=hollow"]
+                "#
+            )
+        })
+        .collect();
+    let timings = council.apply_from_outside(smalls).await?;
+    let errors = timings.iter().filter(|timing| timing.is_none()).count();
+    report.small_applies = Summary::of(timings.into_iter().flatten().collect(), errors);
     let wanted = report.replicas + 2 * (20 - errors);
     let view = &*fleet;
     if time_until(wait, Duration::from_millis(100), move || async move {
@@ -1155,11 +1447,13 @@ async fn measure(
     check_load(sampler)?;
 
     sampler.enter("steady");
+    fleet.mark("steady");
     tokio::time::sleep(Duration::from_secs(plan.steady_secs)).await;
     check_load(sampler)?;
 
     if plan.churn_fraction > 0.0 {
         sampler.enter("churn");
+        fleet.mark("churn");
         report.churn = Some(churn(plan, council, fleet, wanted, wait).await);
     }
     Ok(())
@@ -1223,6 +1517,16 @@ fn cpu_time_parses_every_ps_format() {
     assert_eq!(parse_cpu_time("01:02:03"), Some(3723.0));
     assert_eq!(parse_cpu_time("1-00:00:01"), Some(86_401.0));
     assert_eq!(parse_cpu_time("soon"), None);
+}
+
+#[test]
+fn client_apply_lines_parse_in_order_with_failures_as_none() {
+    let stdout = "running 1 test\n\
+        test hollow_api_client ... hollow-apply 1500\n\
+        hollow-apply-error timed out\n\
+        hollow-apply 20250\n\
+        ok\n";
+    assert_eq!(parse_applies(stdout), [Some(1.5), None, Some(20.25)]);
 }
 
 #[test]

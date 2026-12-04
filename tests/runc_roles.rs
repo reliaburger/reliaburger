@@ -485,6 +485,25 @@ fn owner_pattern(root: &Path, scope: &str) -> String {
     format!("__process-owner.* --directory .*/{name}/.*{scope}")
 }
 
+/// `pkill` or `pgrep` in the C locale. `-f` matches the pattern against
+/// every process's command line, and in a UTF-8 locale macOS's tools stop
+/// with "illegal byte sequence" at the first one that isn't valid UTF-8,
+/// whoever's it is (#2598). In the C locale every byte is a character.
+fn match_processes(tool: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(tool);
+    command.env("LC_ALL", "C");
+    command
+}
+
+/// Whether `pgrep` finds a process owner under `root` in `scope`.
+fn owner_processes(root: &Path, scope: &str) -> std::process::ExitStatus {
+    match_processes("pgrep")
+        .args(["-f", &owner_pattern(root, scope)])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap()
+}
+
 /// Send `signal` to every process owner under `root`.
 fn signal_owners(root: &Path, signal: &str) {
     signal_scoped_owners(root, "", signal);
@@ -493,7 +512,7 @@ fn signal_owners(root: &Path, signal: &str) {
 /// Send `signal` to the process owners under `root` in `scope`.
 fn signal_scoped_owners(root: &Path, scope: &str, signal: &str) {
     let pattern = owner_pattern(root, scope);
-    let status = std::process::Command::new("pkill")
+    let status = match_processes("pkill")
         .args([signal, "-f", &pattern])
         .status()
         .unwrap();
@@ -523,7 +542,7 @@ impl<'a> StoppedOwners<'a> {
 impl Drop for StoppedOwners<'_> {
     fn drop(&mut self) {
         // Not `signal_owners`: a panic inside `drop` while unwinding aborts.
-        let _ = std::process::Command::new("pkill")
+        let _ = match_processes("pkill")
             .args(["-CONT", "-f", &owner_pattern(self.0, self.1)])
             .status();
     }
@@ -1038,20 +1057,78 @@ async fn wait_for_no_owners(root: &Path) {
 
 /// Wait until no process owner under `root` in `scope` is left.
 async fn wait_for_no_scoped_owners(root: &Path, scope: &str) {
-    let pattern = owner_pattern(root, scope);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while std::process::Command::new("pgrep")
-            .args(["-f", &pattern])
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-        {
+        loop {
+            // 1 is "none left"; 2 and 3 are pgrep's own errors, which
+            // mustn't pass for that.
+            match owner_processes(root, scope).code() {
+                Some(0) => {}
+                Some(1) => break,
+                other => panic!("pgrep failed ({other:?}) looking under {}", root.display()),
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("a killed process owner is still there");
+}
+
+/// A process elsewhere on the host whose command line isn't valid UTF-8,
+/// killed with its `sleep` when dropped.
+struct NonUtf8CommandLine(std::process::Child);
+
+impl NonUtf8CommandLine {
+    fn spawn() -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::CommandExt;
+        Self(
+            std::process::Command::new("/bin/sh")
+                // Two commands, so the shell can't exec `sleep` and lose
+                // the argument.
+                .args(["-c", "sleep 60; exit 0", "sh"])
+                .arg(std::ffi::OsStr::from_bytes(b"\xff\xfe"))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+impl Drop for NonUtf8CommandLine {
+    fn drop(&mut self) {
+        let group = nix::unistd::Pid::from_raw(self.0.id() as i32);
+        let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        let _ = self.0.wait();
+    }
+}
+
+/// The owner helpers match every process's command line, and in a UTF-8
+/// locale macOS's `pkill` and `pgrep` stop at one that isn't valid UTF-8:
+/// "Regular expression evaluation error (illegal byte sequence)". A test
+/// then failed with "no process owner" when some unrelated process on a
+/// busy host had such a command line, which no timing explains (#2598).
+#[tokio::test]
+async fn owners_are_found_beside_a_process_whose_command_line_is_not_utf8() {
+    let root = tempfile::tempdir().unwrap();
+    let commands = shell(
+        fresh(root.path()).await,
+        RuntimeRole::Launcher,
+        "exec sleep 60",
+    )
+    .await;
+    let _other = NonUtf8CommandLine::spawn();
+    // The stopped owner is found and stopped, then resumed by the drop.
+    drop(StoppedOwners::stop(root.path()));
+    assert!(
+        owner_processes(root.path(), "").success(),
+        "pgrep found no owner under {}",
+        root.path().display()
+    );
+    let cleanup = commands.seal(Duration::from_secs(30)).await.unwrap();
+    cleanup.finish(None).await.unwrap();
 }
 
 /// Asking again is only for late answers. An exec into a launcher that has

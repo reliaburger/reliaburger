@@ -49,6 +49,24 @@ impl CompatibilityAnswer {
     }
 }
 
+/// How the formats change from `running` to `target`, as
+/// `protocol 61 -> 62, state 76 -> 77`, or `None` if they don't.
+///
+/// Until 1.0 any difference at all needs a fresh cluster, so this is the
+/// one comparison both `relish upgrade` (a new bun) and `relish os upgrade`
+/// (a new OS image, with its own bun) make.
+pub fn format_jump(
+    running: crate::compatibility::Compatibility,
+    target: crate::compatibility::Compatibility,
+) -> Option<String> {
+    (running != target).then(|| {
+        format!(
+            "protocol {} -> {}, state {} -> {}",
+            running.protocol, target.protocol, running.state, target.state
+        )
+    })
+}
+
 /// How long a candidate has, from launch, to answer `--compatibility`.
 ///
 /// This is a hang guard, not a speed target: a candidate that answers takes

@@ -477,8 +477,8 @@ async fn a_v4_mapped_connect_to_a_vip_reaches_a_backend() {
     );
     assert_eq!(
         no_backend.unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied,
-        "a VIP with no backend is refused over IPv6 as over IPv4"
+        std::io::ErrorKind::ConnectionRefused,
+        "a VIP with no backend is refused over IPv6 as over IPv4 (#2570)"
     );
 }
 
@@ -692,6 +692,11 @@ async fn a_rewritten_backend_entry_keeps_its_round_robin_position() {
     ebpf.detach().unwrap();
 }
 
+/// A service with no backend yet answers a connect as a port with nothing
+/// listening does: `ECONNREFUSED`. A client retries that; the `EPERM` the
+/// hook used to return reads as a policy refusal, and for a few seconds
+/// after `relish apply --wait` every client of a new service logged
+/// "Operation not permitted" (#2570).
 #[tokio::test]
 #[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
 async fn ebpf_connect_to_vip_no_backends_refused() {
@@ -709,24 +714,72 @@ async fn ebpf_connect_to_vip_no_backends_refused() {
         .sync_from_service_map(&svc_map, &mut ebpf)
         .expect("sync to backend_map");
 
-    // Connect to the VIP — should get ECONNREFUSED
     let vip_addr = SocketAddr::new(vip.0.into(), 7777);
     let result = TcpStream::connect_timeout(&vip_addr, Duration::from_secs(2));
-
-    assert!(
-        result.is_err(),
-        "connect to VIP with no backends should fail"
+    // A VIP no service holds is refused the same way.
+    let unknown = VirtualIP::from_service_id(&ServiceId::new("default", "no-such-service"));
+    let unknown_result = TcpStream::connect_timeout(
+        &SocketAddr::new(unknown.0.into(), 7777),
+        Duration::from_secs(2),
     );
-    // The BPF connect4 hook returns 0 to deny, which the kernel
-    // translates to EPERM (not ECONNREFUSED as you might expect).
-    let err = result.unwrap_err();
+    ebpf.detach().unwrap();
+
+    let err = result.expect_err("connect to VIP with no backends should fail");
     assert_eq!(
         err.kind(),
-        std::io::ErrorKind::PermissionDenied,
-        "expected EPERM from BPF deny, got: {err}"
+        std::io::ErrorKind::ConnectionRefused,
+        "a VIP with no backend is refused, not denied: {err}"
     );
+    let err = unknown_result.expect_err("connect to an unused VIP should fail");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "an unused VIP is refused, not denied: {err}"
+    );
+}
 
+/// #2570: a service whose backends are all unhealthy, as a new one's are
+/// until their health checks pass, has nothing to route to either, so it
+/// refuses the connect with `ECONNREFUSED` too.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_vip_whose_backends_are_all_unhealthy_refuses_the_connection() {
+    let mut ebpf = load_ebpf();
+    // A live listener, so a connect that reached it would succeed.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = ServiceId::new("default", "unhealthy-service");
+    let mut services = ServiceMap::new();
+    services
+        .register_app("unhealthy-service", "default", 7778, None)
+        .unwrap();
+    services
+        .add_backend(
+            &service,
+            BackendInstance {
+                instance_id: "unhealthy-0".to_string(),
+                node_ip: Ipv4Addr::LOCALHOST,
+                host_port: listener.local_addr().unwrap().port(),
+                healthy: false,
+                local: true,
+            },
+        )
+        .unwrap();
+    BpfServiceMap::new()
+        .sync_from_service_map(&services, &mut ebpf)
+        .unwrap();
+    let address = SocketAddr::new(VirtualIP::from_service_id(&service).0.into(), 7778);
+    let plain = TcpStream::connect_timeout(&address, Duration::from_secs(2));
+    let mapped = TcpStream::connect_timeout(&v4_mapped(address), Duration::from_secs(2));
     ebpf.detach().unwrap();
+
+    for (family, result) in [("IPv4", plain), ("v4-mapped", mapped)] {
+        let err = result.expect_err("no healthy backend, so no connection");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionRefused,
+            "{family}: a VIP with only unhealthy backends is refused, not denied: {err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -830,6 +883,243 @@ async fn agent_deploy_populates_backend_map() {
         populated,
         "agent never mirrored the deployed app's backend into backend_map"
     );
+
+    shutdown.cancel();
+}
+
+/// #2601: a connection to a host app's VIP lands on the app. A host app
+/// (`exec` or `script`) runs on the node and listens on its own `port`, with
+/// no port mapping in front of it, so the connect hook must rewrite the VIP
+/// to that port, not to one from Bun's allocator (41900-42000 here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_host_apps_vip_reaches_the_port_it_listens_on() {
+    use reliaburger::bun::agent::AgentCommand;
+    use reliaburger::config::Config;
+    use reliaburger::grill::port::PortAllocator;
+    use reliaburger::grill::process::ProcessGrill;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, mpsc};
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    let shutdown = CancellationToken::new();
+    let volumes = TestVolumes::new();
+    let mut agent = test_agent(
+        ProcessGrill::new(),
+        PortAllocator::new(41900, 42000),
+        cmd_rx,
+        shutdown.clone(),
+        volumes.path(),
+    );
+    let name = root_app_name("host-vip", volumes.path());
+    let _cgroups = AppCgroups::new("default", &name);
+    agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let agent_task = tokio::spawn(async move { agent.run().await });
+    let _tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
+
+    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // `timeout` ends the app on its own: Bun's shutdown leaves host
+    // workloads running for the next Bun to adopt.
+    let config = Config::parse(&format!(
+        r#"
+        [app.{name}]
+        script = "exec timeout 60 {testapp} --mode healthy --port {port}"
+        port = {port}
+        env = {{ GREETING = "served-by-the-host-app" }}
+    "#,
+        testapp = env!("CARGO_BIN_EXE_testapp"),
+    ))
+    .unwrap();
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    cmd_tx
+        .send(AgentCommand::Deploy {
+            config,
+            events: ev_tx,
+        })
+        .await
+        .unwrap();
+    while ev_rx.recv().await.is_some() {}
+
+    let vip = VirtualIP::from_service_id(&ServiceId::new("default", name.as_str()));
+    let vip_addr = SocketAddr::new(vip.0.into(), port);
+    let ask = move || -> std::io::Result<String> {
+        let mut stream = TcpStream::connect_timeout(&vip_addr, Duration::from_secs(1))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.write_all(b"GET /env/GREETING HTTP/1.0\r\nHost: x\r\n\r\n")?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        Ok(reply)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let last = match tokio::task::spawn_blocking(ask).await.unwrap() {
+            Ok(reply) if reply.ends_with("served-by-the-host-app") => break,
+            Ok(reply) => reply,
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the VIP never reached the host app on port {port}; last: {last}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    shutdown.cancel();
+}
+
+/// A network namespace joined to the host by a veth pair, the way a
+/// container's is: the host side at `10.254.N.1/30`, the namespace side at
+/// `.2`, with its default route through the host. Deleted on drop.
+struct VethNamespace {
+    name: String,
+}
+
+impl VethNamespace {
+    fn new() -> Self {
+        let tag = std::process::id() % 10_000;
+        let name = format!("rbvip{tag}");
+        let (host_veth, peer) = (format!("rbh{tag}"), format!("rbn{tag}"));
+        let subnet = (std::process::id() % 250) as u8;
+        let host_address = Ipv4Addr::new(10, 254, subnet, 1);
+        let inside = Ipv4Addr::new(10, 254, subnet, 2);
+        // A namespace a killed run left behind; usually there's none.
+        let _ = std::process::Command::new("ip")
+            .args(["netns", "del", &name])
+            .stderr(std::process::Stdio::null())
+            .status();
+        let host_cidr = format!("{host_address}/30");
+        let inside_cidr = format!("{inside}/30");
+        let gateway = host_address.to_string();
+        let steps: [&[&str]; 9] = [
+            &["netns", "add", &name],
+            &[
+                "link", "add", &host_veth, "type", "veth", "peer", "name", &peer,
+            ],
+            &["link", "set", &peer, "netns", &name],
+            &["addr", "add", &host_cidr, "dev", &host_veth],
+            &["link", "set", &host_veth, "up"],
+            &["-n", &name, "addr", "add", &inside_cidr, "dev", &peer],
+            &["-n", &name, "link", "set", &peer, "up"],
+            &["-n", &name, "link", "set", "lo", "up"],
+            &["-n", &name, "route", "add", "default", "via", &gateway],
+        ];
+        for args in steps {
+            let status = std::process::Command::new("ip")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "ip {args:?} failed");
+        }
+        Self { name }
+    }
+}
+
+impl Drop for VethNamespace {
+    fn drop(&mut self) {
+        // Deleting the namespace deletes the peer, and the pair with it.
+        let _ = std::process::Command::new("ip")
+            .args(["netns", "del", &self.name])
+            .status();
+    }
+}
+
+/// A container dialling a same-node host app's VIP should reach the app.
+/// It doesn't yet. The connect hook prefers a local backend, and a host
+/// app's is 127.0.0.1, which from a container's own network namespace is
+/// the container's own loopback: the connection is refused, or talks to the
+/// container itself. This dials from a cgroup in a namespace of its own, as
+/// a container does; the test above dials from the host's namespace. No
+/// single published address serves both, so the fix is per-caller
+/// translation in the hook (#2617).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "#2617: a same-node container can't reach a host app through its VIP yet"]
+async fn a_container_reaches_a_same_node_host_app_through_its_vip() {
+    use reliaburger::bun::agent::AgentCommand;
+    use reliaburger::config::Config;
+    use reliaburger::grill::port::PortAllocator;
+    use reliaburger::grill::process::ProcessGrill;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, mpsc};
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let namespace = VethNamespace::new();
+    let probe = ProbeCgroup::new("container-to-host-app");
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    let shutdown = CancellationToken::new();
+    let volumes = TestVolumes::new();
+    let mut agent = test_agent(
+        ProcessGrill::new(),
+        PortAllocator::new(41900, 42000),
+        cmd_rx,
+        shutdown.clone(),
+        volumes.path(),
+    );
+    let name = root_app_name("ns-vip", volumes.path());
+    let _cgroups = AppCgroups::new("default", &name);
+    agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let agent_task = tokio::spawn(async move { agent.run().await });
+    let _tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
+
+    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = Config::parse(&format!(
+        r#"
+        [app.{name}]
+        script = "exec timeout 60 {testapp} --mode healthy --port {port}"
+        port = {port}
+        env = {{ GREETING = "served-by-the-host-app" }}
+    "#,
+        testapp = env!("CARGO_BIN_EXE_testapp"),
+    ))
+    .unwrap();
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    cmd_tx
+        .send(AgentCommand::Deploy {
+            config,
+            events: ev_tx,
+        })
+        .await
+        .unwrap();
+    while ev_rx.recv().await.is_some() {}
+
+    let vip = VirtualIP::from_service_id(&ServiceId::new("default", name.as_str()));
+    // Join the probe cgroup first: `ip netns exec` mounts a fresh /sys.
+    let dial = format!(
+        "echo $$ > {cgroup}/cgroup.procs && exec ip netns exec {netns} bash -c \
+         'exec 3<>/dev/tcp/{vip}/{port}; printf \"GET /env/GREETING HTTP/1.0\\r\\n\\r\\n\" >&3; \
+         timeout 2 cat <&3'",
+        cgroup = probe.path.display(),
+        netns = namespace.name,
+        vip = vip.0,
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&dial)
+            .output()
+            .unwrap();
+        let reply = String::from_utf8_lossy(&output.stdout);
+        if reply.ends_with("served-by-the-host-app") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a container never reached the host app through its VIP on port {port}: \
+             {reply:?} {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     shutdown.cancel();
 }
@@ -1583,6 +1873,185 @@ async fn namespace_isolation_denies_cross_namespace_by_default() {
     // Forget the probe's identity so a reused cgroup id inherits nothing.
     firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, src_cgroup).ok();
     ebpf.detach().unwrap();
+}
+
+/// #2570: a service with no backend refuses its own namespace's callers
+/// with `ECONNREFUSED`, but another namespace's caller is still denied with
+/// `EPERM`, before the backend count is looked at, so the refusal can't tell
+/// it whether the service has any backends.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn an_empty_service_in_another_namespace_is_still_denied() {
+    use reliaburger::sesame::firewall;
+
+    let mut ebpf = load_ebpf();
+    let mut map = ServiceMap::new();
+    map.register_app("empty-dest", "backend-ns", 7779, None)
+        .unwrap();
+    let entry = map
+        .resolve(&ServiceId::new("backend-ns", "empty-dest"))
+        .unwrap()
+        .clone();
+    BpfServiceMap::new()
+        .update_backends_bpf(&mut ebpf, entry.vip, entry.port, &entry)
+        .expect("write backend entry");
+    let address = SocketAddr::new(entry.vip.0.into(), entry.port);
+
+    let outsider = ProbeCgroup::new("empty-outsider");
+    firewall::write_cgroup_namespace_entry(
+        &mut ebpf.bpf,
+        outsider.id,
+        entry.namespace_id.wrapping_add(1),
+    )
+    .unwrap();
+    let insider = ProbeCgroup::new("empty-insider");
+    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, insider.id, entry.namespace_id).unwrap();
+    let from_outside = outsider.connect(address);
+    let from_inside = insider.connect(address);
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, outsider.id).ok();
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, insider.id).ok();
+    ebpf.detach().unwrap();
+
+    assert!(
+        denied(&from_outside),
+        "another namespace is denied with EPERM: {from_outside:?}"
+    );
+    assert!(
+        from_inside
+            .as_ref()
+            .is_err_and(|error| error.contains("refused")),
+        "the service's own namespace is refused with ECONNREFUSED: {from_inside:?}"
+    );
+}
+
+/// A caller from another namespace learns nothing from the port it tries.
+/// `route_vip` used to refuse a VIP and port no service holds before it
+/// looked at isolation, so another namespace's caller got `EPERM` on the
+/// port the service declares and `ECONNREFUSED` on every other one, and
+/// could find the declared port by trying. With no service at that port
+/// there's no owner to check against, so a caller bound to any namespace
+/// is denied; only a caller outside every namespace, which isolation never
+/// limits, is refused (see `ebpf_connect_to_vip_no_backends_refused`).
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn another_namespaces_vip_is_denied_on_every_port() {
+    use reliaburger::sesame::firewall;
+
+    let mut ebpf = load_ebpf();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let mut map = ServiceMap::new();
+    map.register_app("ported-dest", "backend-ns", 7781, None)
+        .unwrap();
+    let service = ServiceId::new("backend-ns", "ported-dest");
+    map.add_backend(
+        &service,
+        BackendInstance {
+            instance_id: "ported-dest-0".to_string(),
+            node_ip: Ipv4Addr::LOCALHOST,
+            host_port: backend_port,
+            healthy: true,
+            local: true,
+        },
+    )
+    .unwrap();
+    let entry = map.resolve(&service).unwrap().clone();
+    BpfServiceMap::new()
+        .update_backends_bpf(&mut ebpf, entry.vip, entry.port, &entry)
+        .expect("write backend entry");
+    let declared = SocketAddr::new(entry.vip.0.into(), entry.port);
+    let undeclared = SocketAddr::new(entry.vip.0.into(), entry.port + 1);
+
+    let outsider = ProbeCgroup::new("ported-outsider");
+    firewall::write_cgroup_namespace_entry(
+        &mut ebpf.bpf,
+        outsider.id,
+        entry.namespace_id.wrapping_add(1),
+    )
+    .unwrap();
+    let insider = ProbeCgroup::new("ported-insider");
+    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, insider.id, entry.namespace_id).unwrap();
+    let outside_declared = outsider.connect(declared);
+    let outside_undeclared = outsider.connect(undeclared);
+    let inside_declared = insider.connect(declared);
+    let inside_undeclared = insider.connect(undeclared);
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, outsider.id).ok();
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, insider.id).ok();
+    ebpf.detach().unwrap();
+
+    assert!(
+        denied(&outside_declared),
+        "the declared port: {outside_declared:?}"
+    );
+    assert!(
+        denied(&outside_undeclared),
+        "another port is denied the same way, not refused: {outside_undeclared:?}"
+    );
+    assert!(
+        inside_declared.is_ok(),
+        "its own namespace reaches it: {inside_declared:?}"
+    );
+    assert!(
+        denied(&inside_undeclared),
+        "a port no service holds has no owner to vouch for it: {inside_undeclared:?}"
+    );
+}
+
+/// A UDP `connect()` runs the connect hooks too, and the refusal's
+/// loopback port 0 would accept it: the socket connects, every `send`
+/// succeeds, and the datagrams go nowhere, because only a later `recv`
+/// sees the port-unreachable. A fire-and-forget client, statsd to a
+/// service VIP, would lose them without an error. So a UDP connect to a
+/// VIP with nothing to route to is still denied with `EPERM`, which fails
+/// at `connect()`.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_udp_connect_to_a_vip_with_no_backend_fails_at_connect() {
+    let mut ebpf = load_ebpf();
+    let service = ServiceId::new("default", "empty-udp");
+    let mut services = ServiceMap::new();
+    services
+        .register_app("empty-udp", "default", 7790, None)
+        .unwrap();
+    BpfServiceMap::new()
+        .sync_from_service_map(&services, &mut ebpf)
+        .unwrap();
+    let address = SocketAddr::new(VirtualIP::from_service_id(&service).0.into(), 7790);
+    let unknown = SocketAddr::new(
+        VirtualIP::from_service_id(&ServiceId::new("default", "no-such-udp"))
+            .0
+            .into(),
+        7790,
+    );
+    let plain = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .connect(address);
+    let unused = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .connect(unknown);
+    let mapped = std::net::UdpSocket::bind("[::]:0")
+        .unwrap()
+        .connect(v4_mapped(address));
+    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(2));
+    ebpf.detach().unwrap();
+
+    for (what, result) in [
+        ("IPv4", plain),
+        ("an unused VIP", unused),
+        ("v4-mapped", mapped),
+    ] {
+        let err = result.expect_err("a UDP connect with no backend fails");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{what}: denied at connect(), not connected to nothing: {err}"
+        );
+    }
+    assert_eq!(
+        tcp.expect_err("no backend").kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "TCP is still refused"
+    );
 }
 
 /// An explicit grant must identify the destination service, not its bare name.

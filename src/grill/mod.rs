@@ -228,10 +228,10 @@ pub struct ExecOutput {
 #[derive(Debug, thiserror::Error)]
 pub enum GrillError {
     #[error("invalid state transition: {0}")]
-    InvalidTransition(#[from] state::InvalidTransition),
+    InvalidTransition(state::InvalidTransition),
 
     #[error("port allocation failed: {0}")]
-    Port(#[from] PortError),
+    Port(PortError),
 
     #[error("container {instance} failed to start: {reason}")]
     StartFailed {
@@ -283,8 +283,14 @@ pub enum GrillError {
     NotFound { instance: InstanceId },
 
     #[error("image pull failed: {0}")]
-    ImagePull(#[from] image::ImageError),
+    ImagePull(image::ImageError),
 }
+
+crate::error_chain::cause_from!(
+    GrillError::InvalidTransition(state::InvalidTransition),
+    GrillError::Port(PortError),
+    GrillError::ImagePull(image::ImageError),
+);
 
 /// Why a workload's executable can't run, found before launching it.
 ///

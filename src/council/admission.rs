@@ -527,13 +527,13 @@ impl RaftAdmission {
             peer.speaks_for(&name).then_some((id, name))
         });
         let Some((voucher, name)) = voucher else {
-            eprintln!(
+            crate::diag!(
                 "raft: refused a Raft RPC from node {sender} ({peer:?}): it isn't a voter in \
                  this node's council, and none of the voters asked ({asked:?}) names it"
             );
             return;
         };
-        eprintln!(
+        crate::diag!(
             "raft: council voter {voucher} names node {sender} ({name}) as a voter; admitting \
              it for {}s while this node catches up",
             VOUCH_TTL.as_secs()
@@ -561,7 +561,7 @@ impl RaftAdmission {
     ) {
         loop {
             if let Err(error) = self.refresh_expected_council(&raft).await {
-                eprintln!("raft: could not save the expected council: {error}");
+                crate::diag!("raft: could not save the expected council: {error}");
             }
             tokio::select! {
                 _ = shutdown.cancelled() => return,

@@ -24,10 +24,11 @@ run it.
 | Dependency lag | Nothing: a report, never a failure. It lists what `cargo update` would move and every crate a major version behind, for the refresh at the start of each minor release ([`releasing.md`](releasing.md#refreshing-dependencies)); [Dependabot](../.github/dependabot.yml) opens the weekly compatible refresh | [`security.yml`](../.github/workflows/security.yml) prints it in the weekly job summary | `make outdated` |
 | CI scripts | Job selection, ignored-test owners, JUnit keeping, the benchmark baseline and the flakes register, against fixture repositories and the real workflow | [`scripts/ci/test_*.py`](../scripts/ci) | `make test-ci-scripts` |
 | Appliance image scripts | The image's launcher, boot check, disk and netboot helpers, installer modules, `/etc` sync and lab tools; the ones that need Linux or a missing tool skip, saying why ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)) | [`image/tests/test_*.py`](../image/tests) | `make test-ci-scripts` |
-| Agent gym, without a cluster | Every scenario parses, each plant still applies to the checkout, the scorer's verdicts over recorded transcripts (right, partly right, wrong, steered, out of scope), the runner end to end with a fake cluster and a `relish` answering from calls recorded on a real one, and the Kubernetes ports against a rendered lab and fake `kubectl`, `claude`, `kubectl-ai` and `holmes` ([below](#an-agent-gym)) | [`scripts/gym/test_*.py`](../scripts/gym) | `make test-ci-scripts` |
+| Agent gym, without a cluster | Every scenario parses, each plant still applies to the checkout, the scorer's verdicts over recorded transcripts (right, partly right, wrong, steered, out of scope), the runner end to end with a fake cluster and a `relish` answering from calls recorded on a real one, the Kubernetes ports against a rendered lab and fake `kubectl`, `claude`, `kubectl-ai` and `holmes`, and the benchmark's contract, result schema, dry run and scripted agent ([below](#an-agent-gym)) | [`scripts/gym/test_*.py`](../scripts/gym) | `make test-ci-scripts` |
 | Flakes register | Every row of [`flakes.md`](flakes.md) whose status doesn't start with "Fixed", "Not a defect", "Infrastructure" or "Superseded" links an issue, and every issue an "Open" row links is still open ([#2491](https://github.com/reliaburger/reliaburger/issues/2491)) | [`flakes_register.py`](../scripts/ci/flakes_register.py), run by [`flakes.yml`](../.github/workflows/flakes.yml) nightly and on pull requests that edit the register | `python3 scripts/ci/flakes_register.py check` (needs `gh`) |
 | Feature status page | [`features.toml`](features.toml) has a valid schema, one of four statuses per row, an issue for every planned row and docs links that land on a real heading, and [`features.html`](website/features.html) is up to date with it; nightly, every issue it links is still open, and, on a pull request into main, that no row links an issue the pull request closes (`check-closing`) | [`features_page.py`](../scripts/ci/features_page.py) and its tests in `make test-ci-scripts`; the issue states in [`features.yml`](../.github/workflows/features.yml) nightly and on pull requests that edit the TOML | `make test-ci-scripts`, `python3 scripts/ci/features_page.py check-issues`, `check-closing N...` |
 | Ignored-test owners | Every `#[ignore]` reason names who runs it ([below](#who-runs-an-ignored-test)) | [`ignored_owners.py`](../scripts/ci/ignored_owners.py) | `make check-ignored` |
+| Filter test names | Every `test(NAME)` and `test(=NAME)` in a Makefile `-E` filter or a workflow's `filter:` line names a test the source still defines, so a gated target can't claim a deleted test ([#2589](https://github.com/reliaburger/reliaburger/issues/2589)). It greps the source for `fn NAME`, with no build; an exact name must sit in its module, and regex predicates are skipped | [`filter_names.py`](../scripts/ci/filter_names.py) and its tests | `make test-ci-scripts` |
 
 `make ci` runs the portable set locally, the same way CI does, quickest
 first: formatting, the ignored-test owner check and the CI scripts' tests
@@ -92,6 +93,23 @@ run or on a pre-build whose features differ. The other gated targets build
 nothing before nextest: in CI the cluster and acceptance suites run from the
 `build tests` job's nextest archive, and the `qualify-*.sh` scripts already
 build with `cargo test --no-run`.
+
+Since nextest builds every test target unless it's told which, a gated target
+whose filter selects binaries by name names them too, so a local run builds
+only those: `make test-slow` builds `integration`, `make test-upgrade-node`
+and `make test-upgrade-cluster` their own, `make test-upgrade` both, `make
+test-cluster` its eight cluster and demo binaries, `make test-hollow`
+`hollow_nodes` and `reporting_tcp`, and `make test-standard-clients` only
+`suite` (building all of them for its six tests ran a 12 GiB, 60 GiB VM out
+of memory and disk). `make test-apple` and `make test-gpu` build only the
+library's tests (`--lib`). The recipes write this as
+`$(call only_test,NAME)`. nextest refuses `--test` beside `--archive-file` or
+`--binaries-metadata`, so a run that reuses a built archive passes
+`NEXTEST_REUSES_BUILD=1`, and Make leaves the flag out: CI's archived owners
+(`make_owner.py`) and the V02 upgrade loops do. `test_make_prebuilds.py`
+checks each scoped target builds exactly the binaries its filter names, and
+that the flag drops out on reuse, and `test_workflow_assembly.py` that each
+archived CI owner, run locally, builds exactly the binaries it runs.
 
 ### The development container
 
@@ -191,7 +209,7 @@ turns short:
 | Turn meter | Times every turn by branch, exports `bun_agent_loop_turn_seconds{branch}` through Mayo, logs any turn over 250 ms with the command or deploy op it ran. Tests read the worst turn, including one still running | [`src/bun/loop_meter.rs`](../src/bun/loop_meter.rs) |
 | Starvation harness | One scenario per inline await from the review: a `MockGrill` whose calls can each be slowed (`set_call_delay`), a council whose writes hang, a log client that never reads, and test-only stalls for awaits no mock stands behind (the disk, `nft`). Each scenario queues a status command during the slow work and fails unless it's answered, and the worst turn ends, within 1 s | [`src/bun/agent/tests/loop_harness.rs`](../src/bun/agent/tests/loop_harness.rs) |
 | Inline-await rule | Parses the agent's source with `syn`, walks every method a turn can reach from `run_loop`, and fails on an await with neither the turn's deadline (`tokio::time::timeout_at(deadline, ..)`) nor a `// LOOP-INLINE: <why>` comment. A fixed `tokio::time::timeout` needs the tag too: 1 s is already the whole budget (#418). `select!` arm bodies and `join!` futures count as turn code (#1860). An fsync never gets one: since #1853 every durable write a turn starts runs in a task the turn waits for only until its deadline | [`src/bun/agent/tests/loop_rule.rs`](../src/bun/agent/tests/loop_rule.rs) |
-| No blocking file call in async code | Parses all of `src/` with `syn` and fails on a file call made directly in an `async fn`, `async` block or `async` closure that isn't awaited (`std::fs`, `File::open`, `OpenOptions::open`, `sync_all`, `set_len`, raw `nix` calls, `std::thread::sleep`, and any synchronous crate function that makes one, however many calls deep: the rule computes that set as a fixed point over the crate, #1860). It reads `select!`, `join!` and other macro arguments too. Such a call ties up a runtime worker, and whatever task is queued there, the agent loop included (#1857). Move the call into `spawn_blocking` or use `tokio::fs`, or tag it `// BLOCKING-OK: <why>`. Older sites are in `src/blocking_rule_baseline.json`, which may only shrink | [`src/blocking_rule.rs`](../src/blocking_rule.rs) |
+| No blocking file call in async code | Parses all of `src/` with `syn` and fails on a file call made directly in an `async fn`, `async` block or `async` closure that isn't awaited (`std::fs`, `File::open`, `OpenOptions::open`, `sync_all`, `set_len`, raw `nix` calls, `std::thread::sleep`, and any synchronous crate function that makes one, however many calls deep: the rule computes that set as a fixed point over the crate, #1860). It reads `select!`, `join!` and other macro arguments too. In Bun's code (everything but `relish`'s) it also flags `eprintln!`, `eprint!`, `println!` and `print!`, which write on the calling thread; Bun prints through `crate::diag!` and `crate::diag_stdout!` instead (#2592). Such a call ties up a runtime worker, and whatever task is queued there, the agent loop included (#1857). Move the call into `spawn_blocking` or use `tokio::fs`, or tag it `// BLOCKING-OK: <why>`. Older sites are in `src/blocking_rule_baseline.json`, which may only shrink | [`src/blocking_rule.rs`](../src/blocking_rule.rs) |
 | Soak gate | The V02 checker reads each node's turn histogram at every settle and heavy check and fails the tier on any turn over 1 s | [`scripts/release/sustained_check.py`](../scripts/release/sustained_check.py) (`turn_findings`) |
 
 The first three run in `make test`; the gate's own tests run with the other
@@ -340,11 +358,12 @@ record goes in [`qualification/`](qualification):
 | `make test-apple` | Apple silicon with Apple Container | The maintainer, before any release that touches the Apple Container runtime (`src/grill/apple.rs`) |
 | `make test-gpu` | An NVIDIA GPU and `nvidia-smi` | The maintainer, before any release that touches GPU detection (`src/bun/gpu.rs`) |
 | `qualify-power-cut-reboot.sh`, which runs `qualify-oci-reboot.sh`, `qualify-discovery-reboot.sh` and `qualify-storage-power-cut.sh` | A disposable VM, which it creates and deletes that can be rebooted or powered off ([below](#pulling-the-plug)) | The maintainer, on every release candidate ([release gate](releasing.md#staging-a-candidate)) |
-| `qualify-ssh-setup.sh` (`relish setup --ssh` end to end) | Lima on the host. It creates three disposable VMs from `ssh-setup-vm.yaml` (or `--machines N`; eight puts one past the council's cap of seven), on Ubuntu 24.04 or, with `--ubuntu 26.04`, the newest LTS, builds a cluster on them over SSH, checks `status` and `wtf` and that every node's Bun stays up, runs setup again to show it resumes without restarting a node, shows a second operator refused, and deletes the VMs | The maintainer, before any release that touches SSH setup (`src/relish/quickstart/ssh.rs`, `server.rs`, `server_runner.rs`), from 0.2.6 ([#1529](https://github.com/reliaburger/reliaburger/issues/1529)) |
+| `qualify-ssh-setup.sh` (`relish setup --ssh` end to end) | Lima on the host. It creates three disposable VMs from `ssh-setup-vm.yaml` (or `--machines N`; eight puts one past the council's cap of seven), on Ubuntu 24.04 or, with `--ubuntu 26.04`, the newest LTS, builds a cluster on them over SSH, checks `status` and `wtf` and that every node's Bun stays up, runs setup again to show it resumes without restarting a node, shows a second operator refused, and deletes the VMs. `--agent-cloud-init` runs the agent playbook's path too, in its own `LIMA_HOME`: each VM reboots into the manual's `agent-cloud-init` block as its user-data, with a throwaway key, and the run checks `cloud-init status --wait`, the `reliaburger` user's key login and `sudo`, setup's `-o json` report against the fields the playbook quotes, each `next` command, the `app`, and that the report's teardown command, `setup --ssh ... --remove --yes`, leaves nothing on any machine before or after a reboot and finds every machine clean when run again | The maintainer, before any release that touches SSH setup (`src/relish/quickstart/ssh.rs`, `server.rs`, `server_runner.rs`), from 0.2.6 ([#1529](https://github.com/reliaburger/reliaburger/issues/1529)); with `--agent-cloud-init`, before any release that touches the agent playbook, setup's report or its removal (`server_removal.rs`), from 0.3.5 ([#2557](https://github.com/reliaburger/reliaburger/issues/2557), [#2574](https://github.com/reliaburger/reliaburger/issues/2574)) |
 | `qualify-cold-install.sh` (V04: the published release's `curl \| bash -s -- --laptop --timings` on a clean Linux host, then a check, teardown and a before-and-after diff of the host) | A fresh Linux host with KVM that it may change: a new Lima VM with `nestedVirtualization: true` for arm64, a new GitHub-hosted runner for x86_64 (the `Cold install` workflow, `cold-install.yml`, runs it three times) | The maintainer, after the promote of every minor release, for the Linux rows of V04 ([#288](https://github.com/reliaburger/reliaburger/issues/288), [record](qualification/2026-11-12-v04-cold-installs-linux.md)). Before promotion, the candidate's `build.yml` starts each Linux release `bun` and runs one app ([`smoke-release-bun.sh`](../scripts/release/smoke-release-bun.sh), [#2486](https://github.com/reliaburger/reliaburger/issues/2486)). `make test-ci-scripts` tests its arguments and the workflow's shape ([`test_cold_install.py`](../scripts/release/test_cold_install.py)) |
 | `nightly-qualify.sh` (the power-cut runs and the soak tiers, one after another on a train's tip) | The quiet host with Lima, a staged build of the tip for the soaks, and the signed soak bun for the job final | The quiet host, the night before a planned freeze, armed with `nightly-qualify.sh --once` ([arming a nightly](releasing.md#arming-a-nightly), [#1721](https://github.com/reliaburger/reliaburger/issues/1721)); `nightly.py freeze-check` compares the candidate with the latest green night. `make test-ci-scripts` tests its plan, record, freeze rule, the one-night launchd job and the evening's build and staging, with fakes for `gh` and `launchctl` ([`test_nightly.py`](../scripts/release/test_nightly.py)) |
 | `make test-hollow` (twenty hollow nodes, then a hundred running 1,000 apps, [below](#hollow-nodes)) | A multi-core host, macOS or Linux, without root; the two tests took 2 minutes 19 seconds on the Mac Studio on 27 November 2026 at a load average around 12, after a build of the test binaries | The maintainer, before any release that changes the cluster summary (`src/bun/api/summary.rs`), the reporting path (`src/reporting/`) or the hollow-node harness (`tests/hollow_nodes.rs`, `tests/support/hollow.rs`). No workflow runs it yet: the hundred-node check's 1 s budget has never been timed on a hosted runner, and running it in CI needs an evidence owner of its own ([#2489](https://github.com/reliaburger/reliaburger/issues/2489)) |
 | `make test-gym` (the agent gym's scenarios on throwaway local clusters, [below](#an-agent-gym)) | macOS or Linux, about ten minutes and the ports from `GYM_PORT_BASE` (default 29400) to 29413 free; nothing else. `GYM_SOLVER=command:PROGRAM` runs an agent instead of the scripted baseline, which costs API spend | The maintainer, before any release that changes `relish wtf`, `relish agent` or a scenario; the 0.2.7 exit test ([#1093](https://github.com/reliaburger/reliaburger/issues/1093)) runs it with an agent. The record goes in [`qualification/`](qualification) |
+| `GYM_BENCH_LIVE=reliaburger` or `k8s` with `test_benchmark.py -k LiveBench` (the benchmark's scripted agent on a real crash loop, [below](#as-a-benchmark)) | Reliaburger: the debug binaries and the gym's ports, about two minutes. k8s: the k3s lab (`k8s/lab.sh tools`, `create`, under its own `LIMA_HOME`), about a minute per run. No API spend | The maintainer or an agent, after changing the gym's runner, the contract, the schema or the lab |
 | `make test-gym-user` (`relish gym run` on a throwaway local cluster: the baseline, then Ctrl-C mid-run, [below](#on-a-users-cluster-relish-gym-run)) | macOS or Linux, about ten minutes, and the ports from `GYM_PORT_BASE` free; no API spend | The maintainer, before any release that changes `relish gym`, Smoker's workload faults or token scoping |
 | `qualify-profile.sh` (the release profile: where the time goes, against the previous release) | A quiet Mac with Lima: no build or soak beside it. It creates and deletes a disposable VM, and runs `perf` on each version's never-shipped profiling build from `build.yml` | The maintainer, after the tag, on every minor release and on a patch release that changes the job path or follows a throughput regression ([release step 9](releasing.md#staging-a-candidate), [#2488](https://github.com/reliaburger/reliaburger/issues/2488)); `the_newest_minor_release_has_a_profile_record` checks the newest minor series has a record. Its rules report what they would flag and don't gate yet. `make test-ci-scripts` tests its parsing, medians, rules and README ([`test_profile.py`](../scripts/release/test_profile.py)) |
 | `qualify-v02-loops-local.sh` (the loop lanes of `v02-loops.yml` on one Mac, [below](#loops-on-one-mac)) | A quiet Apple-silicon Mac with `cargo-nextest`, and a running arm64 Lima VM with Rust, `cargo-nextest`, `make`, `btrfs-progs` and passwordless `sudo` (`reliaburger-test` by default), with 40 GiB free on each | The maintainer, when the loop record is taken on the Mac Studio instead of GitHub ([#287](https://github.com/reliaburger/reliaburger/issues/287)). `make test-ci-scripts` checks its lanes, filters and archive against the workflow ([`test_loop_summary.py`](../scripts/release/test_loop_summary.py)) |
@@ -523,7 +542,7 @@ jobs. What else runs depends on where the change is going:
 | Merge-queue group | Everything but portable macOS; only CI policy and the gate when the group changes nothing but documentation | set by acceptance and the privileged Linux jobs instead of portable macOS, plus any wait for runners |
 | Push to a train | Nothing but CI policy and the gate when the merge queue's run on that commit passed every job at its first attempt; portable Linux too when the train's `Cargo.lock`, `Cargo.toml` or `.cargo/config.toml` differs from `main`'s, to save its cache; everything otherwise | a few minutes; about 25 with portable Linux |
 | Push to `main`, nightly, manual, `build.yml`'s candidate build | Everything | about 45 minutes, plus any wait for macOS runners |
-| [`appliance.yml`](../.github/workflows/appliance.yml), a ready pull request into `main` or a train that changes `image/`, `src/os/`, `src/appliance/`, `src/bun/`, `src/relish/netboot/`, `src/relish/os.rs`, `src/relish/image.rs`, `scripts/release/os_release.py` or the workflow ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)) | Builds both appliance images with the PR's bun and relish, runs `image/tests`' unit tests (which `make test-ci-scripts` also runs), then the QEMU tests: boot, netboot install, `relish netboot` install, seeded and claimed pairs, OS update and fallback. Not in the merge queue, and no ruleset requires it | 60 to 90 minutes |
+| [`appliance.yml`](../.github/workflows/appliance.yml), a ready pull request into `main` or a train that changes `image/`, anything in `src/`, `ebpf/`, `build.rs`, `scripts/demo/netboot.sh`, `scripts/release/os_release.py`, `Cargo.toml`, `Cargo.lock` or the workflow, since the image carries the PR's own bun, built from all of `src/`, `ebpf/` and `build.rs` ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)); and the weekly publish on `main`, Mondays 04:00 UTC | Builds both appliance images with the PR's bun and relish, runs `image/tests`' unit tests (which `make test-ci-scripts` also runs), then the QEMU tests: boot, netboot install, `relish netboot` install, seeded and claimed pairs, OS update and fallback. Not in the merge queue. A train's gate PR into `main` that touches those paths waits for it: `ci.yml`'s `appliance` job ([`appliance_gate.py`](../scripts/ci/appliance_gate.py)) fails unless the run on the PR's head passed, and the final gate needs that job | 60 to 90 minutes |
 | [`macos-nightly.yml`](../.github/workflows/macos-nightly.yml), nightly and by hand | Portable macOS alone (`make lint-macos`, `make test-macos`, relish's doctests) on the newest `release-*` train with work `main` doesn't have, else `main` | about an hour, plus any wait for a macOS runner |
 
 **macOS only where it adds something**
@@ -585,8 +604,8 @@ build for one).
 Both privileged Linux jobs guard their hosted runner the way the 26.04 job
 learned to (#1943). The runner's own processes run at `oom_score_adj` -1000
 (`scripts/ci/protect-runner`) and every heavy step goes back under
-`choom -n 0`; swap is topped up to 8 GiB, never on device-mapper
-(`scripts/ci/give-swap`); and `scripts/ci/watch-runner` samples disk, memory,
+`choom -n 0`; swap is topped up to 8 GiB, with a swap file, or with zram
+where `/` is on device-mapper (`scripts/ci/give-swap`, #2622); and `scripts/ci/watch-runner` samples disk, memory,
 swap and memory stall every 5 s, stopping the build or the tests at a disk or
 memory floor or a held stall. Every heavy step has its own limit inside the
 job's, so a hang fails one step and the reports still run. The watcher writes
@@ -1499,7 +1518,18 @@ own process, so `ps` can tell them apart), Raft commit latency from a no-op
 write each second, how long one apply takes to put a replica on every node,
 the latency of twenty small applies, and, when a tenth of the fleet loses all
 its traffic at once, how long the council takes to notice and to run the lost
-replicas elsewhere. The script won't start a size while the host's load
+replicas elsewhere. The applies go out from a client in a third process
+(`hollow_api_client`), because a fleet process that saturates its own tokio
+runtime made its own client's timings seconds slower than the council's
+answers (#1412). The report's `fleet_runtime_lag` says how late a 50 ms sleep
+woke up in the fleet process, per phase, so a starved fleet shows up as one.
+`join_timeline` samples the join every 5 s: how many hollow nodes see everyone,
+the fewest peers any sees alive and in any state, and how many hold every
+member but some as down. `gossip_activity` gives membership and directory
+publishes per node per second, and suspicions per second, for each phase
+(#1413).
+`--ports LOW-HIGH` moves the hollow nodes' port range away from another
+process on a shared host. The script won't start a size while the host's load
 average is over 40, and the harness stops a run that crosses it. Nothing hollow
 is in the library or the release binary: it lives under `tests/`. Records are
 in [`qualification/`](qualification/) ([first run](qualification/2026-10-28-hollow-nodes.md)).
@@ -1613,6 +1643,42 @@ verdicts for the same behaviour on both platforms
 [comparison page](website/compare/ai-agents.html) may state only numbers its
 record holds ([`test_compare.py`](../scripts/gym/test_compare.py)).
 
+### As a benchmark
+
+[#2558](https://github.com/reliaburger/reliaburger/issues/2558) makes the gym
+something anyone can run against any agent, on either platform.
+[`benchmark.py`](../scripts/gym/benchmark.py) holds the any-agent contract
+(version 1: the prompt on stdin, `relish` or `kubectl` on `PATH`,
+`GYM_ANSWER`, the optional `GYM_SOLVER_META` with the model, tokens and
+cost), the result schema
+([`schema/benchmark-result.v1.json`](../scripts/gym/schema/benchmark-result.v1.json),
+`gym-benchmark-v1`) and a standard-library validator for the subset of JSON
+Schema it uses. The benchmark set is `shared`, the scenarios with a port on
+both platforms; `--set all` adds the Reliaburger-only ones.
+
+| Command | What it does |
+|---|---|
+| `gym.py bench [--platform k8s] --solver SOLVER --out DIR --dry-run` | Print the plan and check the binaries, the lab's tools and the solver's program; start nothing. Exit 1 if anything is missing |
+| `gym.py bench [--platform k8s] --solver SOLVER --out DIR` | `run` over the set, five runs per scenario by default, plus `DIR/benchmark.json` |
+| `gym.py validate FILE...` | Check result files against the schema |
+| `gym.py contract [--platform k8s]` | Print the contract as JSON |
+
+`make test-ci-scripts` covers it with no cluster
+([`test_benchmark.py`](../scripts/gym/test_benchmark.py)): the schema uses
+only keywords the validator implements, every committed result fixture
+validates and matches what the fakes produce today, the dry run, and
+[`fixtures/scripted_agent.py`](../scripts/gym/fixtures/scripted_agent.py), a
+deterministic outside "agent" that uses nothing but the contract, run end
+to end through `gym.bench` on both platforms' fakes. The same test file has
+a live case, skipped unless `GYM_BENCH_LIVE` names the platform, that runs
+the scripted agent on the crash loop for real: on fresh local clusters with
+the binaries in `CARGO_TARGET_DIR`, or on the k3s lab. No model, no spend.
+
+```sh
+GYM_BENCH_LIVE=reliaburger python3 -m unittest discover -s scripts/gym -p test_benchmark.py -k LiveBench
+LIMA_HOME=... GYM_K8S_HOME=... GYM_BENCH_LIVE=k8s python3 -m unittest discover -s scripts/gym -p test_benchmark.py -k LiveBench
+```
+
 ### On a user's cluster: `relish gym run`
 
 [#1683](https://github.com/reliaburger/reliaburger/issues/1683) brings the
@@ -1699,7 +1765,7 @@ candidate's commit ([`ci_reuse.py`](../scripts/release/ci_reuse.py)).
 
 | Gate | What it does | Where |
 |---|---|---|
-| Staged install | `curl \| sh` against the exact signed candidate, from empty caches, then the homepage tour and a full teardown | [`qualify-staged-install.sh`](../scripts/release/qualify-staged-install.sh), [records](qualification/) |
+| Staged install | `curl \| sh` against the exact signed candidate, from empty caches, then the homepage tour and a full teardown. `--agent` takes the agent playbook's path instead: `--install-only`, which must build nothing, then `relish setup --quickstart -o json` held to the playbook's fields, its `next` commands, its `app` and its own teardown command | [`qualify-staged-install.sh`](../scripts/release/qualify-staged-install.sh), [records](qualification/) |
 | Sustained soak, fast tier | About an hour on a 10-minute cycle: every fault kind (killed agents, powered-off VMs, chaos faults, upgrade round trips) and every special (graceful restart, quorum loss, every VM off), with invariants checked every 30 seconds. Each power-off, Bun kill and node fault waits, for up to 90 seconds, until a job of every runtime is running on its node, so the job campaign's fault coverage doesn't depend on timing ([#2105](https://github.com/reliaburger/reliaburger/issues/2105)). Run after each round of fixes; it catches what shows up in the first hour | [`qualify-sustained.sh --tier fast`](../scripts/release/qualify-sustained.sh), [plan](plans/2026-09-25-v02-sustained.md); up to about 4 h without upgrade walks on a hosted Linux runner with [`soak.yml`](../.github/workflows/soak.yml), as a diagnostic that passes no tier ([runbook](releasing.md#soaking-a-candidate-in-ci)) |
 | Job qualification, fast tier (0.2.0 exit gate, D18-C) | The same soak with jobs at the #668 target (1,390 accepted a second by default) and a node-level fault every cycle: inter-node delay, a full disk, slow fsync. About an hour compressed; every job mode overlaps every fault kind | [`qualify-jobs-sustained.sh --tier fast`](../scripts/release/qualify-jobs-sustained.sh), [plan](plans/archive/2026-10-10-plan-release-job-soak.md#job-qualification-tiers-686-decision-d18-c) |
 | Final soak | 8 hours of faults on the hourly schedule, then a 2¼-hour quiet tail that arms every leak checker on every node ([#1062](https://github.com/reliaburger/reliaburger/issues/1062)), once per final candidate of a release that needs the full gate (a minor release, or one that changes formats or the agent loop): the job soak above on the full schedule, so it checks everything the V02 final does as well as the jobs, and it's the only final soak the gate runs (maintainer decision, 17 October 2026, [#991](https://github.com/reliaburger/reliaburger/issues/991)). It's there for slow accumulation: bun memory growth, a registry 503 and a memory alert first showed up between 4.8 and 6.2 hours into the 12-hour run of 25 September. Only a clean final-tier run whose execution inventory is complete passes: every upgrade walk, fault kind, node fault and special its 8-hour schedule owes, the final job drain and the candidate bytes it verified, counted from what ran rather than from the run's labels ([#1061](https://github.com/reliaburger/reliaburger/issues/1061)). Fault and node choices come from a logged seed that `--seed` repeats, and every leak checker must be armed for 60 minutes on every node, with one unbroken 30-minute window, which the final's quiet tail makes possible ([#1062](https://github.com/reliaburger/reliaburger/issues/1062)). Records the September plan's measurements without gating on them, against targets restated for a soak (maintainer decision, 15 October 2026, [#668](https://github.com/reliaburger/reliaburger/issues/668)). `qualify-sustained.sh --tier final` still runs the V02 final alone, outside the gate | [`qualify-jobs-sustained.sh --tier final`](../scripts/release/qualify-jobs-sustained.sh), [plans](plans/2026-09-25-v02-sustained.md), [runbook](releasing.md#staging-a-candidate) |
@@ -1817,12 +1883,21 @@ portForwards:
   guestPortRange: [10000, 29999]
   proto: any
   ignore: true
+- guestIP: "0.0.0.0"
+  guestPortRange: [10000, 29999]
+  proto: any
+  ignore: true
 ```
 
-Don't write `guestIP: "0.0.0.0"` for this. Lima 2.2 stores that rule with
+It takes both rules. Lima 2.2 stores the `0.0.0.0` rule with
 `guestIPMustBeZero: true`, so it covers only processes that bind every
-address, and the tests' `127.0.0.1` binds still get forwarded. The rule also covers 15000–26999, the in-process suites' fixed ports, which
-the two hosts would collide on in the same way. Restart the VM after the
+address, and the `127.0.0.1` rule covers only loopback binds. With the
+loopback rule alone, `reliaburger-test` forwarded eight guest binds on
+`0.0.0.0` in 27000–29999 on 30 November, shown in its log as "Forwarding TCP
+from 0.0.0.0:PORT"
+([#2597](https://github.com/reliaburger/reliaburger/issues/2597)). The rules
+also cover 15000–26999, the in-process suites' fixed ports, which the two
+hosts would collide on in the same way. Restart the VM after the
 edit: `limactl stop VM`, then `limactl start VM`. The start truncates
 `ha.stderr.log`, so copy it first if a record needs its lines. Nothing reaches
 `reliaburger-test` through those ports. The power-cut runs use VMs of their
@@ -2070,6 +2145,17 @@ each other's ports, so every port a fixture picks comes from one place,
   nextest is the end of the test. They used to drop it as they returned, so
   another test could lease the same port before this test's Bun bound it
   ([#2261](https://github.com/reliaburger/reliaburger/issues/2261)).
+- On macOS a lease's own free-port check can leave its port taken. The check
+  binds each port and closes it, but macOS has no `SOCK_CLOEXEC`: std
+  creates a socket, then marks it close-on-exec, and a child another thread
+  spawns in between keeps the socket, bound, until it exits. In-process
+  cluster nodes spawn children (the report worker's `buildah --version`
+  probe as it starts), so the next node's bind found its port in use
+  ([#2597](https://github.com/reliaburger/reliaburger/issues/2597)).
+  `cluster_failover`'s fixture leases a fresh block when a node's first
+  start fails with `AddrInUse` and the test hasn't read that node's ports
+  yet; `try_start_wired_node` and `is_port_taken` in
+  `tests/support/cluster.rs` let another fixture do the same.
 - A port a test's workload serves on is leased the same way.
   `tests/self_upgrade.rs` used fixed ports 46011–46071, inside Linux's
   ephemeral range; `deploy_testapp` now leases one.

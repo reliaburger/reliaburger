@@ -366,7 +366,7 @@ impl IntentCommands {
                 .await
                 .map_err(io::Error::other)?
             {
-                eprintln!(
+                crate::diag!(
                     "bun: cancelled network helper {} for {}: an earlier process bound it but never started it",
                     id.as_str(),
                     self.claim.instance.0
@@ -622,7 +622,7 @@ impl IntentCommands {
                     .await
                     .map_err(io::Error::other)?
             {
-                eprintln!(
+                crate::diag!(
                     "bun: cancelled runtime command {} for {}: an earlier process prepared it but never started it",
                     id.as_str(),
                     self.claim.instance.0

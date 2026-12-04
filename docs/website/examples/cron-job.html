@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A worked Reliaburger example: a job on a cron schedule with retries and a deadline, with the config, commands and output.">
+  <meta name="theme-color" content="#181b19">
+  <title>A cron job · Reliaburger examples</title>
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="../comparisons.css">
+  <link rel="alternate" type="text/markdown" href="cron-job.md">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="page">
+    <header class="masthead">
+      <a class="wordmark" href="../" aria-label="Reliaburger home"><span class="mark" aria-hidden="true">r/</span>reliaburger</a>
+      <nav aria-label="Main navigation"><a href="../#install">Install</a><a href="./">Examples</a><a href="../compare/">Compare</a><a href="https://github.com/reliaburger/reliaburger">GitHub ↗</a></nav>
+    </header>
+    <main id="main" class="comparison-page">
+      <div class="comparison-intro"><div class="eyebrow">WORKED EXAMPLE · SCHEDULED WORK</div><h1>A cron job.</h1><p class="lede">A job with a <code>schedule</code> runs on that schedule, in UTC, as a container that exits when it's done. The cluster keeps the schedule, so it runs whichever node is up.</p></div>
+      <section id="config"><h2>The config <a class="permalink" href="#config" aria-label="Link to the config">#</a></h2>
+<aside class="comparison-note"><p><strong>Before you start:</strong> the checks need only <code>relish</code>; running it needs a cluster. The laptop quickstart is enough: see <a href="../#install">Install</a>.</p></aside>
+<div class="terminal"><div class="terminal-heading">FILE <span>cleanup.toml</span></div><pre><code class="language-toml"># Every five minutes, in UTC. Swap in your own image and command.
+[job.cleanup]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "echo cleaning up at $(date -u +%H:%M)"]
+schedule = "*/5 * * * *"
+cpu = "50m-100m"
+memory = "16Mi-32Mi"
+max_attempts = 2          # 1 to 10
+task_timeout_secs = 300   # without one, a stuck run holds up every later one</code></pre></div>
+<p>The schedule uses the dialect of Kubernetes' CronJob: five fields (minute, hour, day of month, month, day of week), or a macro such as <code>@daily</code>. This one runs every five minutes so you see it work; <code>0 3 * * *</code> is 03:00 UTC every day.</p>
+<p>A run that fails gets <code>max_attempts</code> tries in all. <code>task_timeout_secs</code> stops one that hangs. Give every scheduled job one: by default a run that's still going when the next is due makes that one skip (<code>overlap = "forbid"</code>), so without a deadline a stuck run would hold up every later one. A missed run isn't caught up later either. The image is pinned by digest, so every run is the same build.</p>
+      </section>
+      <section id="check"><h2>Check it <a class="permalink" href="#check" aria-label="Link to checking it">#</a></h2>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish lint cleanup.toml
+relish apply cleanup.toml --dry-run</code></pre></div>
+<div class="terminal"><div class="terminal-heading">OUTPUT <span>relish lint cleanup.toml</span></div><pre><code class="language-text">config valid: 0 app(s), 1 job(s)</code></pre></div>
+<div class="terminal"><div class="terminal-heading">OUTPUT <span>relish apply cleanup.toml --dry-run</span></div><pre><code class="language-text">Relish apply plan:
+
+  + job.cleanup
+      image     public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
+      command   /bin/sh -c echo cleaning up at $(date -u +%H:%M)
+      schedule  */5 * * * *
+Plan: 1 to create, 0 to update, 0 unchanged.
+No live comparison was available; creates are an offline assumption.
+
+(dry run — nothing deployed)</code></pre></div>
+      </section>
+      <section id="run"><h2>Run it <a class="permalink" href="#run" aria-label="Link to running it">#</a></h2>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish apply cleanup.toml
+relish jobs --definitions
+relish jobs
+relish logs cleanup</code></pre></div>
+<p><code>relish jobs --definitions</code> lists the schedule; <code>relish jobs</code> lists its runs with their outcomes, once the first one has come round. <code>relish logs cleanup</code> prints what the runs printed, a line like <code>cleaning up at 03:05</code> each.</p>
+<p>To stop it, <code>relish stop cleanup</code> turns off the schedule and cancels the runs it still holds.</p>
+      </section>
+      <section id="next"><h2>Make it yours <a class="permalink" href="#next" aria-label="Link to making it yours">#</a></h2>
+<ul><li>A job has no volume, so write what it makes somewhere else: an app's API, a database, object storage.</li><li>A job that changes things outside the cluster (sends email, charges a card) keeps the default <code>replay_unknown = false</code>: when a node is lost mid-run, the cluster can't tell whether the run finished, so it waits for you rather than run it twice.</li><li>A job that has to run before an app is published, such as a migration, is a hook: see <a href="./web-app-with-postgres">the Postgres example</a>. The <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/14_batch-jobs.md">batch jobs chapter</a> has every field.</li></ul>
+      </section>
+    </main>
+    <footer><span>Reliaburger · by Miko Pawlikowski</span><a href="./">All examples</a><span class="footer-note">Every config and command on this page is checked by the test suite (tests/suite/gallery.rs). Static HTML and CSS. No tracking or third-party requests.</span></footer>
+  </div>
+  <script src="../assets/copy.js" defer></script>
+</body>
+</html>

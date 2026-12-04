@@ -2079,6 +2079,127 @@ One more surprise was in our own build, not in Ubuntu. Building `bun` inside a 2
 
 What about one package list for the guest and the appliance? mkosi reads its `Packages=` from an INI-style file, not JSON, so generating one from the other would mean a build step for each. We kept the two files and made a test hold them together instead. `test_guest_images.py` parses `image/mkosi.conf` and fails if the guest's packages, less Buildah, aren't exactly the appliance's node packages. Buildah stayed guest-only, because the five-minute tour builds images on the laptop cluster, until the tour reached bare metal and the appliance got it too (chapter 15a, "A tour that couldn't build").
 
+### A node in 1 GiB
+
+Someone tried the quickstart on an 8 GiB MacBook Air with a browser open and
+got `starting 1 VM(s) needs 4 GiB available memory`
+([#2561](https://github.com/reliaburger/reliaburger/issues/2561)). The
+downloads had all finished; memory was the only thing missing. The same wall
+stood in front of Google's always-free `e2-micro`, which has 1 GB, because
+setup over SSH wanted 2 GiB. "Try it on the smallest thing you have" is how a
+home-lab tool wins people over, and we were turning the smallest things away.
+
+The tempting answer is a second build: a `bun-lite` with features compiled
+out. We didn't start there. A second binary doubles the release matrix, and
+we didn't yet know whether it would buy anything. So the lite profile is one
+switch on the same binary and the same cluster formats:
+
+```sh
+relish setup --quickstart --nodes 1 --profile lite
+```
+
+Setup does most of the work. A lite quickstart VM gets 1 GiB instead of 2,
+preflight wants `nodes + 1` GiB instead of `2 * nodes + 2`, and over SSH the
+floor drops from 1,900 MiB to 900, since a "1 GB" cloud VM reports a little
+under a GiB. The node's config gets one new key, `[resources] profile =
+"lite"`, plus metrics sampled every 60 seconds instead of 10. Those intervals
+were already keys, so setup writes them out where an operator can see and
+change them, rather than having Bun quietly override them.
+
+The profile itself is a two-variant enum, and that's where Rust's `serde`
+earns its keep:
+
+```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeProfile {
+    #[default]
+    Standard,
+    Lite,
+}
+```
+
+`rename_all = "lowercase"` makes the TOML say `"lite"`, and any other string is
+a parse error, not a silently ignored typo. `#[default]` on a variant (stable
+since Rust 1.62) is what `#[derive(Default)]` returns, so a config without the
+key is a standard node. On the field we add
+`skip_serializing_if = "NodeProfile::is_standard"`: a standard node's rendered
+config doesn't grow a line nobody asked for. In Go you'd reach for a string
+constant and an `if` in a validation function; here the type system holds the
+list of profiles, and every `match` on one has to handle both.
+
+Bun reads the profile for the one thing that had no key: its metrics buffer.
+A standard node flushes at 50,000 rows and keeps at most 1,000,000 unflushed
+before shedding the oldest. That second number is about 200 MB, and you only
+reach it when flushes keep failing, say on a full disk. That's a bad day on
+any node, and on a 1 GiB node it's an OOM kill. A lite node flushes at 10,000
+and keeps 100,000.
+
+The profile also travels to `relish status`. Each node's share of the cluster
+summary (chapter 19) now says which profile it runs, with
+`#[serde(default)]` on the field so a share that doesn't say counts as
+standard, and the summary counts them like versions. A cluster with a lite
+node gets a `profile` line saying what lite changes; an all-standard cluster
+gets nothing, so the screen everyone already knows doesn't change. Mixed
+clusters work, since the profile is per node; no gossip or Raft message
+changed, so nothing had to bump `protocol` in `src/compatibility.rs`.
+
+What we left alone is as much a decision as what we changed. The issue
+suggested dropping `reserved_memory` from 512 MiB to 192. But the budget is
+about 200 MiB for the OS and up to 250 MiB for Bun at its peak, so reserving
+less would let the scheduler promise workloads memory the node doesn't have.
+We kept 512 MiB, which leaves a 1 GiB node about 450 MiB for apps, the issue's
+own target. We didn't turn on zram or put `MemoryMax=` on Bun's unit: one
+changes a machine the operator owns, the other turns a slow leak into a
+restart loop, and Bun's unit already says `OOMScoreAdjust=-900`, so the kernel
+kills a workload first. And builds stay on. The issue wanted them off, as the
+biggest peak a node has, but the tour's second command is `relish build`, and
+Buildah runs as its own process: if a build runs a small node out of memory,
+it's the build that dies.
+
+The upgrade path didn't need anything either. The 0.2.0 soak had Bun OOM-killed
+holding a 114 MB release several times over (#892), and since 0.2.0 the
+candidate streams to disk as it arrives. A lite node was the place to prove it
+stays fixed, which brings us to the numbers.
+
+We built release binaries of the branch, booted a one-node lite quickstart,
+and sampled Bun's `VmRSS` and `VmHWM` (its peak since it last exec'd) from
+`/proc` inside the VM
+([record](../qualification/2026-12-01-lite-profile-1gib-node.md)). Idle, Bun
+sat at 110–121 MiB. The tour's `relish build` finished in 55 seconds, both
+platforms, which settled the builds question. With all twelve of the tour's
+containers on that one node, Bun held 104 MiB. So the runtime profile was
+enough: no `bun-lite` needed.
+
+The surprise was in the kernel, not in Bun. A minute after the tour's apps
+came up, `dmesg` filled with `nf_conntrack: table full, dropping packet`. The
+kernel sizes its connection-tracking table from memory, and a 1 GiB VM gets
+7,680 entries. The counter calls six layers for every burger and the diner
+orders twice a second, each a fresh connection that lingers in `TIME_WAIT`
+for two minutes: about 6,000 entries, plus DNS, and the table was full. On a
+2 GiB node there's twice the room and the tour spreads over three of them,
+which is why nobody had seen it. A lite VM now gets 65,536 entries, set as a
+module option so it holds whenever the module loads, which costs at most
+about 20 MB of kernel memory when every entry is in use. On the next run
+node 1, which serves ingress, held 23,040 of them, three times what the
+default would have allowed, and dropped nothing.
+
+The other surprise was the upgrade. The candidate arrived, the signature
+check passed, and the new Bun started. A minute later it reverted itself:
+`gossip did not rejoin within 60 seconds`. A replacement proves it's healthy
+by hearing a gossip acknowledgement from a peer, and a one-node cluster has
+no peer to hear from. That's true of every `--nodes 1` cluster, standard or
+lite, and it gets its own fix. On three lite nodes the same upgrade walked the
+cluster and committed on every node, with Bun's peak at 240 MiB on the
+leader, most of it the candidate's file pages read through the signature
+check's memory map, which the kernel can drop when it needs them. No node
+was OOM-killed.
+
+The biggest cost on a busy lite node, it turned out, isn't Bun at all. Each
+container keeps a `runc` process for its lifetime, about 10 MiB each: twelve
+containers, 117 MiB. That's the next thing to look at if 1 GiB nodes are to
+run more than a tour.
+
 ### Status from any node
 
 A one-replica app can run on the third VM while your CLI connects to the first.
@@ -2148,6 +2269,157 @@ pub enum NodeCondition {
 ```
 
 Unlike a C enum, a Rust variant can carry its own fields, so "not running" arrives with the state Lima reported. The command prints every node and exits 1 unless all are `Ready`. `Unknown` counts as unhealthy: if we couldn't look, we can't claim it's fine. The older `relish dev` commands likewise validate their saved state file (cluster name, node list, VM ownership) before touching Lima, because parsing JSON proves we have Rust values, not that they describe *our* cluster.
+
+#### When there's no cluster at all
+
+The exit code was right in one case where the words weren't. After `relish
+local destroy --name laptop --yes`, `relish local status --name laptop` printed
+this and exited 1 (#2577):
+
+```text
+error: cluster initialisation failed: No such file or directory (os error 2): No such file or directory (os error 2)
+```
+
+It's true that there's no cluster. But it reads like a crash, and it says the
+same thing twice. Three small mistakes stacked up to produce it.
+
+The first was that nothing asked whether the cluster exists. `Operation::load`
+went straight to `std::fs::canonicalize` on the cluster's directory, and the
+operating system's `ENOENT` came back as a bare `io::Error`. A destroyed
+cluster is even subtler: `destroy` keeps the directory and its
+`operation.lock` (deleting a lock file is a race, as the uninstall section
+below explains), so the lock opens fine and only `state.json` is missing. So
+the state file is what says the cluster exists, and `load` checks for it
+first:
+
+```rust
+if !root.join("clusters").join(name).join("state.json").is_file() {
+    return Err(RelishError::LocalClusterNotFound {
+        name: name.to_string(),
+        others: cluster_names(root),
+    });
+}
+```
+
+`others` lists the clusters this machine does have, so a typo in `--name`
+shows the right name next to the wrong one.
+
+The second was the label. `relish local` returns an `anyhow::Error`, and the
+command line turned every one of them into `RelishError::InitFailed`, whose
+message starts "cluster initialisation failed". That's the wrong words for
+`status`, `stop` or `destroy`. Now a missing cluster keeps its own variant,
+found with `error.downcast_ref::<RelishError>()`. `downcast_ref` is how you
+ask an `anyhow::Error`, which hides the concrete type behind a trait object,
+"are you secretly one of these?" It answers with an `Option<&RelishError>`,
+so `if let Some(...)` both checks and unpacks. Anything else becomes a plain
+`RelishError::Local` with no prefix.
+
+The third was the doubling, and it wasn't local to this command at all. A
+Rust error can point at the error that caused it: the
+`std::error::Error` trait has a `source()` method, roughly Go's `Unwrap()`.
+anyhow's `{:#}` format walks that chain and joins each link with `: `. Our
+`RelishError::Io` was declared like this:
+
+```rust
+#[error("{0}")]
+Io(#[from] std::io::Error),
+```
+
+`thiserror` reads `#[from]` as "this field is the source", and `"{0}"` prints
+the same field as the message. So the variant printed the I/O error *and*
+handed it on as its cause, and every chain walk printed it twice. The fix is
+`#[error(transparent)]`, which forwards both the message and `source()` to
+the inner error, so the wrapper adds nothing to the chain. Fourteen variants
+across the crate had the same shape. A test in `tests/suite/error_chains.rs`
+read every `.rs` file under `src/` and failed on `#[error("{0}")]` above a
+`#[from]` or `#[source]` field, so a new one couldn't creep back.
+
+A cold review then pointed out that the test checked a narrower rule than
+its own doc comment stated. `"failed to parse TOML: {0}"` over a `#[from]`
+field doubles under `{:#}` just the same, and so does a field merely *named*
+`source`, which thiserror treats as the source without any attribute:
+
+```rust
+#[error("failed to read config file {path}: {source}")]
+ReadFile { path: PathBuf, source: std::io::Error },
+```
+
+A doc comment between the two lines, or a variant over several lines, also
+slipped past a line-by-line match. So the test now parses each file with
+`syn`, the parser the blocking-call rule uses (chapter 15), and visits
+every enum variant and struct: it reads the `#[error(...)]` format string,
+works out which fields thiserror makes the source (`#[from]`, `#[source]`
+or the name `source`), and fails when the message prints one of them as
+`{0}`, `{source}`, `{field:?}` or a `.0` argument. A second test feeds it a
+made-up file with every shape, doubled or not, so the scanner itself is
+tested.
+
+It found 79 more. `transparent` would have fixed them by dropping the
+prefix, but then `{}` (what a Bun log line or an API error body prints)
+would lose "failed to parse TOML", and those messages are what users see.
+So each kept its message, and lost the link instead: an error that says its
+cause in its own message doesn't also return it from `source()`. Every
+error in the crate already follows that half of the rule (none prints only
+a label and leaves its cause to `source()`), so cutting the link loses
+nothing a chain walk would have shown. A `source` field became `cause`.
+`#[from]` was harder, since thiserror's `#[from]` always makes its field the
+source too, and the `From` it writes is what lets `?` convert an
+`io::Error`. We write those `From` impls with a small declarative macro in
+`src/error_chain.rs`:
+
+```rust
+macro_rules! cause_from {
+    ($($(#[$attribute:meta])* $error:ident :: $variant:ident ( $cause:ty )),+ $(,)?) => {
+        $(
+            $(#[$attribute])*
+            impl From<$cause> for $error {
+                fn from(cause: $cause) -> Self {
+                    $error::$variant(cause)
+                }
+            }
+        )+
+    };
+}
+```
+
+`macro_rules!` matches its input against patterns, like a `match` over
+syntax. `$error:ident` captures an identifier, `$cause:ty` a type, and
+`$(...),+` repeats for each comma-separated entry. `$(#[$attribute:meta])*`
+lets an entry carry a `#[cfg(...)]` onto its `impl`. The body expands once
+per entry, so
+`cause_from!(ConfigError::TomlParse(toml::de::Error))` becomes exactly the
+`impl From` you'd write by hand. Unlike a C macro, it works on parsed
+tokens, not text, so it can't capture a stray identifier or break operator
+precedence.
+
+aya's `MapError` was the exception. Its message names the syscall,
+"`bpf_map_update_elem` failed", and returns the errno from `source()`, so
+cutting that link would have hidden the errno. Those four variants print
+the whole chain in their message with `crate::error_chain::joined(.0)`, the
+helper Ketchup already had for reqwest errors, now shared. Their `{}` gains
+the errno. Every other message prints exactly what it did.
+
+Now the same command says one thing:
+
+```text
+error: no local cluster named "laptop"; create it with `relish setup --quickstart`
+```
+
+and exits 5, the code `not_found` has in the agent envelope. With `-o json`
+it prints that envelope on stdout, `ok: false` with `error.code` set to
+`not_found` and the create command in `hint`, because an agent matches codes,
+not sentences. The successful `-o json` answer stays the plain status object
+the qualification scripts already read; only the failure is an envelope, so
+an agent tells the two apart by whether `ok` is there. The review noticed
+that `start`, `stop` and `destroy` also exited 5 for a missing cluster, but
+printed only the human line on stderr, so an agent that saw exit 5 found
+nothing on stdout. They now print the same envelope, with `command` set to
+`local start`, `local stop` or `local destroy`. A
+cluster that exists but isn't ready still exits 1, so a script can tell "no
+such cluster" from "not healthy yet". The tests run the real `relish` binary
+against an empty `RELIABURGER_HOME` and against a destroyed cluster's
+leftovers, and compare stderr byte for byte, which is what catches a message
+printed twice.
 
 The tutorial's "lose a node" step used to mean typing a `limactl` path and a
 generated VM name. Now it's `relish local stop node-3`. `select_node` accepts

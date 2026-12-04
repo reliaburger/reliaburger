@@ -42,10 +42,10 @@ pub enum NamespaceKeyError {
     #[error("this node holds no wrapping key, so it can't create namespace {0}'s secret key")]
     NoWrappingKey(String),
     /// The blocking re-seal task panicked or was cancelled.
-    #[error("re-sealing namespace {namespace}'s secrets failed: {source}")]
+    #[error("re-sealing namespace {namespace}'s secrets failed: {cause}")]
     Reseal {
         namespace: String,
-        source: tokio::task::JoinError,
+        cause: tokio::task::JoinError,
     },
 }
 
@@ -123,7 +123,7 @@ async fn create_namespace_key(
     .await
     .map_err(|source| NamespaceKeyError::Reseal {
         namespace: namespace.to_string(),
-        source,
+        cause: source,
     })??;
     let count = resealed.len();
 
@@ -136,7 +136,7 @@ async fn create_namespace_key(
         .await?
     {
         CouncilResponse::Refused { reason } => {
-            eprintln!("bun: namespace {namespace} secret key not created yet: {reason}");
+            crate::diag!("bun: namespace {namespace} secret key not created yet: {reason}");
             Ok(None)
         }
         _ => Ok(Some(count)),
@@ -196,7 +196,7 @@ pub async fn run_namespace_key_loop(
             _ = ticker.tick() => {}
         }
         if let Err(error) = provision_namespace_keys_once(&council, events.as_ref(), &node).await {
-            eprintln!("bun: namespace secret key: {error}");
+            crate::diag!("bun: namespace secret key: {error}");
         }
     }
 }

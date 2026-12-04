@@ -38,8 +38,8 @@ mod bun_process;
 mod cluster_support;
 use bun_process::{PortBlockReservation, reserve_port_block_lease};
 use cluster_support::{
-    MembershipSource, WiredNode, WiredNodeOptions, clear_fixture_dir, cluster_tests_enabled, local,
-    start_wired_node,
+    MembershipSource, WiredNode, WiredNodeOptions, clear_fixture_dir, cluster_tests_enabled,
+    is_port_taken, local, try_start_wired_node,
 };
 
 const RETIREMENT_SERVICE_TOKEN: &str = "cluster-test-retirement-service";
@@ -112,6 +112,10 @@ struct Fixture {
     /// Leased port blocks by node index, held until the test ends so a
     /// killed node's ports stay ours.
     ports: BTreeMap<usize, PortBlockReservation>,
+    /// Nodes whose ports are fixed: the test has read one of them, or the
+    /// node has started. A node outside this set that can't bind its block
+    /// gets a fresh one (#2597); one inside it keeps its block.
+    fixed: BTreeSet<usize>,
 }
 
 impl Fixture {
@@ -123,11 +127,19 @@ impl Fixture {
                 .tempdir()
                 .unwrap(),
             ports: BTreeMap::new(),
+            fixed: BTreeSet::new(),
         }
     }
 
     /// The first (gossip) port of node `index`'s block, leased on first use.
+    /// From here on the node keeps that block: the test may hand it out.
     fn gossip_port(&mut self, index: usize) -> u16 {
+        self.fixed.insert(index);
+        self.lease(index)
+    }
+
+    /// Node `index`'s gossip port, leasing its block on first use.
+    fn lease(&mut self, index: usize) -> u16 {
         self.ports
             .entry(index)
             .or_insert_with(|| reserve_port_block_lease(PORTS_PER_NODE))
@@ -176,9 +188,55 @@ impl Fixture {
         operator: Option<reliaburger::sesame::types::ApiToken>,
         placement: NodePlacement,
     ) -> WiredNode {
-        start_wired_node(WiredNodeOptions {
+        // A fresh block can't fail the same way twice in a row unless the
+        // host is out of ports, so a few attempts are plenty.
+        const ATTEMPTS: usize = 3;
+        for attempt in 1..=ATTEMPTS {
+            let movable = !self.fixed.contains(&index);
+            let gossip_port = self.lease(index);
+            let started = try_start_wired_node(self.node_options(
+                index,
+                gossip_port,
+                seeds.clone(),
+                schedule,
+                operator.clone(),
+                &placement,
+            ))
+            .await;
+            match started {
+                Ok(node) => {
+                    self.fixed.insert(index);
+                    return node;
+                }
+                // The node never started and nobody knows its ports yet, so
+                // it can move to a fresh block (#2597). Dropping the old
+                // lease lets whatever holds the port finish with it.
+                Err(error) if movable && is_port_taken(&error) && attempt < ATTEMPTS => {
+                    eprintln!(
+                        "fixture: fo{index} couldn't bind its block at {gossip_port} ({error}); \
+                         leasing another"
+                    );
+                    self.ports.remove(&index);
+                }
+                Err(error) => panic!("cannot start wired node fo{index}: {error}"),
+            }
+        }
+        unreachable!("the last attempt returns or panics")
+    }
+
+    /// The options every failover node starts with.
+    fn node_options(
+        &self,
+        index: usize,
+        gossip_port: u16,
+        seeds: Vec<SocketAddr>,
+        schedule: bool,
+        operator: Option<reliaburger::sesame::types::ApiToken>,
+        placement: &NodePlacement,
+    ) -> WiredNodeOptions {
+        WiredNodeOptions {
             name: format!("fo{index}"),
-            gossip_port: self.gossip_port(index),
+            gossip_port,
             seeds,
             // Cancelling a node's own token kills that node only.
             shutdown: self.root.child_token(),
@@ -200,14 +258,13 @@ impl Fixture {
             service_identity: Some(RETIREMENT_SERVICE_TOKEN.into()),
             operator_token: operator,
             fault_injection: placement.test_operations,
-            labels: placement.labels,
+            labels: placement.labels.clone(),
             keep_data_dir: false,
             task_arrays: None,
             task_arrays_on_agent_budget: None,
             process_only: false,
             council_size_cap: None,
-        })
-        .await
+        }
     }
 }
 
@@ -684,10 +741,15 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
 /// `drain_timeout` before the kill, the way a real server finishing its
 /// requests does. That holds the rollout between "old instance stopping"
 /// and "new instance finalised" for longer than a report interval.
+///
+/// It's an image app, as the burger demo's `cheese` is: each container has
+/// its own address, so it rolls surge-first. A host app with a port shares
+/// the node's port and rolls stop-first (#2599).
 fn versioned_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
     toml::from_str(&format!(
         r#"
-        script = "trap '' TERM; while true; do sleep 0.2; done"
+        image = "cheese:{version}"
+        command = ["/bin/sh", "-c", "trap '' TERM; while true; do sleep 0.2; done"]
         replicas = 1
         port = {port}
         [env]
@@ -3376,4 +3438,37 @@ async fn a_context_whose_first_node_is_down_reaches_the_cluster_through_the_next
         );
     }
     fixture.root.cancel();
+}
+
+/// A node whose freshly leased port is already bound when it starts moves to
+/// a fresh block. On macOS a child spawned while the lease checked its block
+/// can keep one of those ports for its lifetime (#2597); the socket held
+/// here stands in for that child.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_node_whose_new_port_block_is_taken_starts_on_a_fresh_one() {
+    assert!(cluster_tests_enabled());
+    let mut fixture = Fixture::new();
+    let taken = fixture.lease(800);
+    let _holder = std::net::UdpSocket::bind(local(taken)).unwrap();
+
+    let node = fixture.start_node(800, vec![], false, None).await;
+
+    let moved = fixture.gossip_port(800);
+    assert_ne!(moved, taken, "the node kept the taken block");
+    assert_eq!(node.api_port, moved + 3);
+}
+
+/// A node whose ports the test has already read never moves: a peer may
+/// have been given its address. It fails as it always did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+#[should_panic(expected = "cannot start wired node fo801")]
+async fn a_node_whose_address_was_handed_out_keeps_its_block() {
+    assert!(cluster_tests_enabled());
+    let mut fixture = Fixture::new();
+    let seed = fixture.gossip(801);
+    let _holder = std::net::UdpSocket::bind(seed).unwrap();
+
+    fixture.start_node(801, vec![], false, None).await;
 }

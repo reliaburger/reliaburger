@@ -10,7 +10,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     pub(super) fn defer_retirement(&mut self, id: &InstanceId) {
         self.retain_stopped_instance(id);
         if self.deferred_retirements.insert(id.clone()) {
-            eprintln!(
+            crate::diag!(
                 "bun: {} stopped; its addresses are released once every node confirms the withdrawal",
                 id.0
             );
@@ -38,7 +38,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     self.rebuild_routing_table().await;
                 }
                 Err(BunError::ProducerReleasePending { .. } | BunError::StillRunning { .. }) => {}
-                Err(error) => eprintln!("bun: releasing {} awaits retry: {error}", id.0),
+                Err(error) => crate::diag!("bun: releasing {} awaits retry: {error}", id.0),
             }
         }
     }

@@ -31,6 +31,9 @@ REPORT = {
         {"phase": "steady", "council_cpu_percent": 42.25, "council_rss_mb_max": 140.6,
          "fleet_cpu_percent": 310.0, "fleet_rss_mb_max": 900.0, "load_average_max": 12.0},
     ],
+    "fleet_runtime_lag": [
+        {"phase": "deploy", "probes": 400, "late_ms_total": 1830.4, "late_ms_max": 61.7},
+    ],
     "churn": {"stopped_nodes": 10, "replicas_lost": 30, "detected_ms": 5200,
               "rescheduled_ms": 9100, "rejoined_ms": 3000},
     "stopped": None,
@@ -47,17 +50,19 @@ class RowTests(unittest.TestCase):
         self.assertEqual(cells["council RSS (steady)"], "141 MB")
         self.assertEqual(cells["Raft commit p50/p99 (steady)"], "31/80 ms")
         self.assertEqual(cells["apply p50/p99"], "31/55 ms")
+        self.assertEqual(cells["fleet lag max/total (deploy)"], "62 / 1830 ms")
         self.assertEqual(cells["dead detected"], "5.2 s")
         self.assertEqual(cells["rescheduled"], "9.1 s")
         self.assertEqual(cells["outcome"], "complete")
 
     def test_a_run_that_stopped_says_why_and_leaves_the_rest_unmeasured(self):
         stopped = dict(REPORT, all_replicas_ms=None, churn=None, resources=[], raft_commit=[],
-                       stopped="only 3 of 100 replicas ran")
+                       fleet_runtime_lag=[], stopped="only 3 of 100 replicas ran")
         cells = row(stopped)
         self.assertEqual(cells["all replicas"], "not reached")
         self.assertEqual(cells["council CPU (steady)"], "not measured")
         self.assertEqual(cells["dead detected"], "not measured")
+        self.assertEqual(cells["fleet lag max/total (deploy)"], "not measured")
         self.assertEqual(cells["outcome"], "stopped: only 3 of 100 replicas ran")
 
     def test_a_hollow_voter_is_called_out(self):

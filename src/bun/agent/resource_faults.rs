@@ -113,7 +113,7 @@ impl CgroupFault {
             }
         };
         if let Err(e) = result {
-            eprintln!(
+            crate::diag!(
                 "smoker: rollback {file} on {} failed: {e}",
                 cgroup.display()
             );

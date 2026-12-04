@@ -24,6 +24,8 @@ test-cluster:
 test-linux:
 \t$(CARGO) test --no-run --features ebpf
 \tRELIABURGER_RUNC_TESTS=1 RELIABURGER_BUN_BINARY="$(CURDIR)/target/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(owned_runc) | binary(test_storage)) $(LINUX_EXCLUDE)'
+test-slow:
+\t$(NEXTEST) $(call only_test,integration) --run-ignored=only -E 'binary(integration)'
 test-rootless-runc:
 \tRELIABURGER_ROOTLESS_RUNC_TESTS=1 $(NEXTEST) --features ebpf --run-ignored=only -E 'binary(owned_rootless)'
 '''
@@ -122,6 +124,23 @@ class WorkflowAssembly(unittest.TestCase):
                                      '--profile', 'ci', '--run-ignored=only', '-E',
                                      'binary(cluster_failover) | binary(cluster_gossip) '])
         self.assertEqual(environment, {'RELIABURGER_CLUSTER_TESTS': '1'})
+
+    def test_a_scoped_owner_builds_only_its_binary(self):
+        selectors, _ = self.w.make_selection(self.root, 'test-slow')
+        self.assertEqual(selectors, ['--profile', 'ci', '--test', 'integration', '--run-ignored=only',
+                                     '-E', 'binary(integration)'])
+
+    def test_a_scoped_owner_that_reuses_the_archive_names_no_build_target(self):
+        # nextest refuses --test beside --binaries-metadata; Make leaves it
+        # out when the owner passes NEXTEST_REUSES_BUILD=1.
+        selectors, _ = self.w.make_selection(self.root, 'test-slow', archived=True)
+        self.assertNotIn('--test', selectors)
+        self.assertEqual(selectors[-3:], ['--run-ignored=only', '-E', 'binary(integration)'])
+
+    def test_a_scope_naming_no_plain_binary_refuses(self):
+        self.root.joinpath('Makefile').write_text('test:\n\t$(NEXTEST) $(call only_test,$(X))\n')
+        with self.assertRaises(c.Invalid):
+            self.w.make_selection(self.root, 'test')
 
     def test_an_archived_owner_never_opens_the_archive_itself(self):
         # The job extracts once; an owner that named the archive would
@@ -308,6 +327,17 @@ class ArchivedBinaries(unittest.TestCase):
                 wanted |= names
         self.assertEqual(set(self.w.ARCHIVED_BINARIES), wanted)
         self.assertEqual(len(self.w.ARCHIVED_BINARIES), len(set(self.w.ARCHIVED_BINARIES)))
+
+    def test_each_archived_owner_built_locally_builds_only_the_binaries_it_runs(self):
+        # Run outside CI, an owner builds just its own binaries; inside CI it
+        # reuses the archive and names none (nextest refuses --test there).
+        for gate in self.w.ARCHIVED_GATES:
+            with self.subTest(gate=gate):
+                selectors, _ = self.w.make_selection(REPO, self.w.OWNERS[gate][1])
+                named = {selectors[i + 1] for i, word in enumerate(selectors[:-1]) if word == '--test'}
+                self.assertEqual(named, self.binaries(selectors))
+                archived, _ = self.w.make_selection(REPO, self.w.OWNERS[gate][1], archived=True)
+                self.assertNotIn('--test', archived)
 
     def test_each_archived_binary_is_an_integration_test_target(self):
         for name in self.w.ARCHIVED_BINARIES:

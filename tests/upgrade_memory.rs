@@ -205,7 +205,12 @@ async fn preparing_a_registry_upgrade_never_holds_the_binary_in_memory() {
         true,
     );
 
-    let (prepared, peak) = peak_during(fixture.manager.prepare(&directive, vec![])).await;
+    let (prepared, peak) = peak_during(fixture.manager.prepare(
+        &directive,
+        vec![],
+        reliaburger::upgrade::marker::MembershipAtStart::HadPeers,
+    ))
+    .await;
 
     assert!(prepared.unwrap().is_some());
     assert!(
@@ -253,7 +258,12 @@ async fn preparing_a_local_file_upgrade_never_holds_the_binary_in_memory() {
         false,
     );
 
-    let (prepared, peak) = peak_during(fixture.manager.prepare(&directive, vec![])).await;
+    let (prepared, peak) = peak_during(fixture.manager.prepare(
+        &directive,
+        vec![],
+        reliaburger::upgrade::marker::MembershipAtStart::HadPeers,
+    ))
+    .await;
 
     assert!(prepared.unwrap().is_some());
     assert!(
@@ -278,11 +288,11 @@ async fn preparing_a_rollback_never_holds_the_binary_in_memory() {
     .store(&fixture.binary_dir.join("bun-v0.0.9.sig"))
     .unwrap();
 
-    let (prepared, peak) = peak_during(
-        fixture
-            .manager
-            .prepare_rollback(Some(v("0.0.9")), Vec::new()),
-    )
+    let (prepared, peak) = peak_during(fixture.manager.prepare_rollback(
+        Some(v("0.0.9")),
+        Vec::new(),
+        reliaburger::upgrade::marker::MembershipAtStart::HadPeers,
+    ))
     .await;
 
     assert!(prepared.unwrap().is_some());

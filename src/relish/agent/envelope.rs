@@ -135,6 +135,28 @@ pub enum CommandName {
     /// `relish apply --wait -o json`: like `status`, outside `relish agent`
     /// but in the same envelope (#2240).
     Apply,
+    /// `relish setup --ssh MACHINES --remove -o json`: outside `relish
+    /// agent`, in the same envelope (#2574).
+    #[serde(rename = "setup remove")]
+    #[value(name = "setup-remove")]
+    SetupRemove,
+    /// `relish local status -o json`, when there's no such cluster: the
+    /// failure is an envelope, so an agent can match `not_found` (#2577).
+    #[serde(rename = "local status")]
+    #[value(skip)]
+    LocalStatus,
+    /// `relish local start -o json`, when there's no such cluster.
+    #[serde(rename = "local start")]
+    #[value(skip)]
+    LocalStart,
+    /// `relish local stop -o json`, when there's no such cluster.
+    #[serde(rename = "local stop")]
+    #[value(skip)]
+    LocalStop,
+    /// `relish local destroy -o json`, when there's no such cluster.
+    #[serde(rename = "local destroy")]
+    #[value(skip)]
+    LocalDestroy,
 }
 
 impl CommandName {
@@ -178,6 +200,11 @@ impl CommandName {
             CommandName::Undo => "undo",
             CommandName::Status => "status",
             CommandName::Apply => "apply",
+            CommandName::SetupRemove => "setup remove",
+            CommandName::LocalStatus => "local status",
+            CommandName::LocalStart => "local start",
+            CommandName::LocalStop => "local stop",
+            CommandName::LocalDestroy => "local destroy",
         }
     }
 
@@ -219,6 +246,7 @@ impl CommandName {
         CommandName::Undo,
         CommandName::Status,
         CommandName::Apply,
+        CommandName::SetupRemove,
     ];
 }
 
@@ -469,13 +497,35 @@ impl From<&RelishError> for AgentError {
                 // Status 0 is the client's own "couldn't parse the answer".
                 agent_error.status = (*status != 0).then_some(*status);
                 if code == ErrorCode::Unauthenticated {
+                    // Variables left from another cluster are the likelier
+                    // cause when they're set (#2595).
                     agent_error = agent_error.with_hint(
-                        "pass a token with --token or RELIABURGER_TOKEN; a read-only one is enough",
+                        crate::relish::client::auth_failure_hint().unwrap_or_else(|| {
+                            "pass a token with --token or RELIABURGER_TOKEN; a read-only one is enough"
+                                .to_string()
+                        }),
                     );
                 }
                 agent_error
             }
             RelishError::PolicyDenied { .. } => AgentError::new(ErrorCode::Forbidden, message),
+            RelishError::ChaosRefused(reason) => {
+                use crate::testkit::chaos::RefusalReason;
+                let code = match reason {
+                    RefusalReason::MissingOperation { .. } | RefusalReason::ProtectedCluster => {
+                        ErrorCode::Forbidden
+                    }
+                    RefusalReason::TooFewNodes { .. }
+                    | RefusalReason::MissingCapability { .. }
+                    | RefusalReason::NoHermeticWorkload => ErrorCode::Conflict,
+                    RefusalReason::NoScenarios
+                    | RefusalReason::NonInteractiveConfirmation
+                    | RefusalReason::InteractiveConfirmation
+                    | RefusalReason::Cancelled => ErrorCode::Usage,
+                };
+                AgentError::new(code, message)
+            }
+            RelishError::TestRun(_) => AgentError::new(ErrorCode::Usage, message),
             RelishError::InvalidFlag { .. }
             | RelishError::InvalidName { .. }
             | RelishError::InvalidImageTag { .. } => AgentError::new(ErrorCode::Usage, message),
@@ -483,6 +533,12 @@ impl From<&RelishError> for AgentError {
             | RelishError::DevClusterNotFound { .. }
             | RelishError::ImageNotInRegistry { .. } => {
                 AgentError::new(ErrorCode::NotFound, message)
+            }
+            RelishError::LocalClusterNotFound { name, .. } => {
+                AgentError::new(ErrorCode::NotFound, message).with_hint(format!(
+                    "create it with `{}`",
+                    crate::relish::local_cluster_create_command(name)
+                ))
             }
             RelishError::FileExists { .. } | RelishError::DevClusterAlreadyExists { .. } => {
                 AgentError::new(ErrorCode::Conflict, message)
@@ -628,6 +684,20 @@ mod tests {
     }
 
     #[test]
+    fn a_local_cluster_that_does_not_exist_is_not_found() {
+        let error = AgentError::from(&RelishError::LocalClusterNotFound {
+            name: "laptop".into(),
+            others: Vec::new(),
+        });
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(error.code.exit_status().code(), 5);
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("create it with `relish setup --quickstart`")
+        );
+    }
+
+    #[test]
     fn error_codes_serialise_in_snake_case() {
         let codes = [
             ErrorCode::Usage,
@@ -715,6 +785,8 @@ mod tests {
 
     #[test]
     fn relish_errors_map_to_their_codes() {
+        use crate::testkit::chaos::RefusalReason;
+        use crate::testkit::safety::OperationPermission;
         let cases = [
             (
                 RelishError::AgentUnreachable {
@@ -774,6 +846,40 @@ mod tests {
                 ErrorCode::Usage,
             ),
             (RelishError::LimaNotFound, ErrorCode::UnsupportedPlatform),
+            // The chaos suite's refusals were "API error (status 0)" and
+            // `api` (#2604). A policy that doesn't allow it is forbidden;
+            // a cluster that can't take it, a conflict; and a run that
+            // asked for nothing, or wasn't confirmed, a usage error.
+            (
+                RelishError::ChaosRefused(RefusalReason::MissingOperation {
+                    operation: OperationPermission::ProvisionIsolatedWorkloads,
+                }),
+                ErrorCode::Forbidden,
+            ),
+            (
+                RelishError::ChaosRefused(RefusalReason::ProtectedCluster),
+                ErrorCode::Forbidden,
+            ),
+            (
+                RelishError::ChaosRefused(RefusalReason::TooFewNodes { found: 1 }),
+                ErrorCode::Conflict,
+            ),
+            (
+                RelishError::ChaosRefused(RefusalReason::NoHermeticWorkload),
+                ErrorCode::Conflict,
+            ),
+            (
+                RelishError::ChaosRefused(RefusalReason::NonInteractiveConfirmation),
+                ErrorCode::Usage,
+            ),
+            (
+                RelishError::ChaosRefused(RefusalReason::Cancelled),
+                ErrorCode::Usage,
+            ),
+            (
+                RelishError::TestRun(crate::testkit::runner::RunError::InvalidTimeout),
+                ErrorCode::Usage,
+            ),
             (
                 RelishError::Io(std::io::Error::other("disk on fire")),
                 ErrorCode::Internal,

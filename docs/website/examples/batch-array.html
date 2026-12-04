@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A worked Reliaburger example: a task array of 1,000 indexed tasks from one template, with retries and a deadline, with the manifest, commands and output.">
+  <meta name="theme-color" content="#181b19">
+  <title>A batch array · Reliaburger examples</title>
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="../comparisons.css">
+  <link rel="alternate" type="text/markdown" href="batch-array.md">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="page">
+    <header class="masthead">
+      <a class="wordmark" href="../" aria-label="Reliaburger home"><span class="mark" aria-hidden="true">r/</span>reliaburger</a>
+      <nav aria-label="Main navigation"><a href="../#install">Install</a><a href="./">Examples</a><a href="../compare/">Compare</a><a href="https://github.com/reliaburger/reliaburger">GitHub ↗</a></nav>
+    </header>
+    <main id="main" class="comparison-page">
+      <div class="comparison-intro"><div class="eyebrow">WORKED EXAMPLE · BATCH WORK</div><h1>A batch array.</h1><p class="lede">A thousand tasks from one template, each with its own index, result and retries. The cluster stores the array as a template and a count, not a record per task, and spreads the tasks over the nodes as CPU and memory allow.</p></div>
+      <section id="manifest"><h2>The manifest <a class="permalink" href="#manifest" aria-label="Link to the manifest">#</a></h2>
+<aside class="comparison-note"><p><strong>Before you start:</strong> the checks need only <code>relish</code>; running it needs a cluster. The laptop quickstart is enough: see <a href="../#install">Install</a>.</p></aside>
+<div class="terminal"><div class="terminal-heading">FILE <span>shards.toml</span></div><pre><code class="language-toml"># 1,000 tasks from one template; {index} becomes each task's number.
+name = "shards"
+namespace = "default"
+
+[[cohort]]
+name = "work"
+count = 1000
+chunk_size = 100
+max_attempts = 3
+task_timeout_secs = 60
+
+[cohort.template]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "echo task {index} of $RELIABURGER_TASK_COUNT | md5sum"]
+cpu = "100m-250m"
+memory = "16Mi-32Mi"</code></pre></div>
+<p>A manifest is a <code>name</code>, a <code>namespace</code> and one or more <code>[[cohort]]</code> profiles, each a <code>count</code> and a job template. <code>{index}</code> in the command becomes the task's number, 0 to 999, and every task also gets <code>RELIABURGER_TASK_INDEX</code>, <code>RELIABURGER_TASK_COUNT</code>, <code>RELIABURGER_BATCH_ID</code> and <code>RELIABURGER_TASK_ATTEMPT</code>. The cluster hands nodes the work in chunks of <code>chunk_size</code> tasks, and each node starts them as its CPU and memory requests allow, next to the apps already running there.</p>
+      </section>
+      <section id="check"><h2>Check it <a class="permalink" href="#check" aria-label="Link to checking it">#</a></h2>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish batch submit shards.toml --dry-run</code></pre></div>
+<div class="terminal"><div class="terminal-heading">OUTPUT <span>relish batch submit shards.toml --dry-run</span></div><pre><code class="language-text">valid manifest: 1 profiles, 1000 tasks</code></pre></div>
+      </section>
+      <section id="run"><h2>Run it <a class="permalink" href="#run" aria-label="Link to running it">#</a></h2>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish batch submit shards.toml
+relish batch watch 1
+relish batch results 2 --failed --limit 20
+relish batch results 2 --index 7</code></pre></div>
+<p><code>submit</code> prints the manifest's number, 1 on a fresh cluster, and an idempotency key: if the submission times out, submit again with <code>--idempotency-key</code> and you get the same run back rather than a second one. <code>watch</code> prints a summary a second (successes, the rate, how long the attempts took, where they ran) and returns when the run finishes. Each profile is an array with a number of its own, which <code>watch</code> shows, 2 here: <code>results</code> takes that one and pages through failures, or looks up a task by index.</p>
+      </section>
+      <section id="next"><h2>Make it yours <a class="permalink" href="#next" aria-label="Link to making it yours">#</a></h2>
+<p>The same array without a file, from the command line:</p>
+<div class="terminal"><div class="terminal-heading">RUN <span>sh</span></div><pre><code class="language-sh">relish run --batch shards --count 1000 --chunk 100 --timeout 60 --image public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 --cpu 100m-250m --memory 16Mi-32Mi -- /bin/sh -c "echo task {index} | md5sum"</code></pre></div>
+<ul><li>Tasks that need different resources go in separate <code>[[cohort]]</code> profiles of one manifest: they're submitted together and cancelled together.</li><li>For short tasks, <code>runtime = "shared-runc"</code> in the template runs each task as a process in a warm container instead of starting a container per task.</li><li>Add <code>--schedule "0 3 * * *"</code> to <code>relish run</code> to run the array on a cron schedule instead of now. The <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/14_batch-jobs.md">batch jobs chapter</a> covers limits and retention.</li></ul>
+      </section>
+    </main>
+    <footer><span>Reliaburger · by Miko Pawlikowski</span><a href="./">All examples</a><span class="footer-note">Every config and command on this page is checked by the test suite (tests/suite/gallery.rs). Static HTML and CSS. No tracking or third-party requests.</span></footer>
+  </div>
+  <script src="../assets/copy.js" defer></script>
+</body>
+</html>
