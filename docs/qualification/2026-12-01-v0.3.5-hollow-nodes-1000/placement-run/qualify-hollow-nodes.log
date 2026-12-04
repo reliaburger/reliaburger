@@ -1,0 +1,8 @@
+qualify-hollow-nodes: 500 hollow nodes
+qualify-hollow-nodes: 500 hollow nodes: 0 report admissions refused
+qualify-hollow-nodes: 1000 hollow nodes
+qualify-hollow-nodes: 1000 hollow nodes: 22053 report admissions refused
+| nodes | gossip converged | council sees all | all replicas | council CPU (steady) | council RSS (steady) | fleet RSS (steady) | Raft commit p50/p99 (steady) | apply p50/p99 | fleet lag max/total (deploy) | dead detected | rescheduled | outcome |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 500 | 124.6 s | 0.0 s | 6.1 s | 20% | 636 MB | 3939 MB | 19/34 ms | 19/28 ms | 635 / 3436 ms | 16.1 s | 17.3 s | complete |
+| 1000 | 251.3 s | 0.0 s | 13.9 s | 57% | 1296 MB | 18443 MB | 21/53 ms | 30/143 ms | 1673 / 51837 ms | 56.6 s | 59.8 s | complete |
