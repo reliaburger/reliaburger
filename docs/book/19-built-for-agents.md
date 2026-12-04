@@ -6506,6 +6506,29 @@ pins moved: k3s v1.37.3+k3s1 and the MCP server 0.1.3, whose one change an
 agent sees is that a failed resource call now returns a Kubernetes `Status`
 object instead of plain text.
 
+One finding was about a question rather than the harness. The report
+scenario never asked the agent to redact anything. On Reliaburger it didn't
+need to, because `relish agent report` redacts the draft by itself; on
+Kubernetes the agent writes the draft by hand and has to think of it. In the
+pilot both models on Kubernetes masked every credential and kept the
+upstream pod's internal IP, which the scorer counts as a planted secret, so
+both scored partial. (The book doesn't quote the address: it's in the source
+bundle an agent can grep, and a planted answer mustn't be.) That scored our tool, not the agent.
+We could have said so on the page and left it, or scored the address apart
+from the credentials, but the plain fix was to ask. So the prompt now says,
+in the same words on both platforms:
+
+```text
+Redact every credential (tokens, passwords, API keys) and every internal
+address (IP addresses, internal hostnames) from the report.
+```
+
+The scorer and the planted strings didn't change, and a test in
+`test_k8s.py` holds the two prompts to the same sentence. The change also
+changes the scenario digest, so a result from before it says it answered a
+different question, and the pilot's result for that scenario isn't carried
+forward.
+
 ### A model on your own machine
 
 Every number so far is Claude's, through Anthropic's API. Some teams can't
