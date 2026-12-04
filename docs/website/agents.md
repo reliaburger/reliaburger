@@ -1450,8 +1450,7 @@ relish machines claim ~/home-cluster --create --name home \
 check alone keeps the cluster's keys from others on the network,
 and you can't see the screens, so never suggest `--trust-lan` or `--yes`.
 Then go to step 5. `relish os upgrade` later updates every node: ask first.
-It's Beta; until 0.4.1 it moves each node's workloads itself,
-break-before-make, without a drain, so an app can run short of
+It's Beta and doesn't drain until 0.4.1, so an app can run short of
 replicas during a reboot (#661, #656).
 
 ### 4. Install and build
