@@ -57,7 +57,7 @@ STATUSES = {
     "planned": ("Planned", "Not built yet. The row names its milestone and issue."),
 }
 
-TOP_KEYS = {"release", "released", "reviewed", "milestones", "group"}
+TOP_KEYS = {"release", "released", "reviewed", "review", "milestones", "group"}
 GROUP_KEYS = {"id", "title", "feature"}
 FEATURE_REQUIRED = {"name", "status", "summary", "docs", "evidence", "issues", "restrictions"}
 FEATURE_OPTIONAL = {"since", "milestone", "needs_maintainer"}

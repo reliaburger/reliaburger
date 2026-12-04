@@ -34,6 +34,7 @@
 release = "0.3.5"
 released = "4 December 2026"
 reviewed = "4 December 2026"
+review = "docs/qualification/2026-12-04-features-review.md"
 
 # GitHub milestone numbers, for the links on planned rows.
 [milestones]
@@ -117,7 +118,7 @@ summary = "Nothing stops you adding more nodes, but every release is soaked on t
 restrictions = "Measured on simulated nodes only: from 0.3.5 gossip at 1,000 nodes settles in about 33 s and small applies take about 30 ms at the median, but the leader proves its leadership with a quorum round before every write, so the tail stays slow (#2633), and no release is soaked on more than three nodes."
 issues = [2633]
 docs = ["docs/qualification/2026-10-28-hollow-nodes.md"]
-evidence = "Hollow-node record of 28 October 2026 (measurements, not a gate). 0.3.5 measured gossip at 1,000 nodes converging in 32-33 s, down from 251 s (#1413), and with the harness timing applies from a process of its own and a placement poll costing only the polling node's share, small applies at 1,000 nodes in 30 ms at the median and council CPU, steady, down from 77% to 57% (#1412); an external prober still saw join p99 1.5 s and deploy p99 2.0 s, of which the quorum proof before each write costs 0.3 to 1 s (#2633); since 0.3.4 the leader admits every report from 500 nodes instead of refusing thousands (#1411). Every soak is three nodes (docs/website/index.html, 'What the soaks don't prove')."
+evidence = "Hollow-node record of 28 October 2026 (measurements, not a gate). 0.3.5 measured gossip at 1,000 nodes converging in 32-33 s, down from 251 s (#1413), and with the harness timing applies from a process of its own and a placement poll costing only the polling node's share, small applies at 1,000 nodes in 30 ms at the median and council CPU, steady, down from 77% to 57% (#1412); an external prober still saw join p99 1.5 s and deploy p99 2.0 s, of which the quorum proof before each write costs 0.3 to 1 s (#2633); since 0.3.4 the leader admits every report from 500 nodes instead of refusing thousands (#1411). On the 0.3.5 train on 30 November 2026, `make test-hollow` passed 3 of 3 and the hollow-node measurement ran at 100, 500 and 1,000 nodes (qualification/2026-11-30-v0.3.5-pre-hollow-cluster.md), a measurement, not the release gate. Every soak is three nodes (docs/website/index.html, 'What the soaks don't prove')."
 
 [[group.feature]]
 name = "Contributor clusters from a checkout"
@@ -128,6 +129,7 @@ restrictions = "For working on Reliaburger itself; everyone else wants the lapto
 issues = []
 docs = ["docs/manual/02_cluster-basics.md#contributors-clusters-from-a-checkout"]
 evidence = "Documented in the manual; used by contributors and agents, not by the release gate."
+needs_maintainer = "Beta by design: no gate role. Should a contributor cluster ever be Ready, and if so, what would the gate run?"
 
 [[group.feature]]
 name = "Homebrew install"
@@ -148,8 +150,8 @@ summary = "An appliance OS, `relish netboot` and claiming machines over the LAN,
 restrictions = "x86_64 and arm64 machines with UEFI network boot and a wired card the installer has a driver for. Built for the Dell Wyse 3040; other firmware may still have surprises. New in 0.3.0, so its shape may still change."
 issues = [2628]
 docs = ["docs/manual/17_appliance.md"]
-evidence = "CI netboots, claims, seeds and updates QEMU appliances on every image change (x86_64; boot test only on aarch64), and a train's gate PR into main waits for those tests to pass (#2484); the release soaks don't cover it. The Wyse lab exit test (#407) ran on 0.3.0's candidate 4 and on 0.3.2; 0.3.3 and 0.3.4 went out before it. It passed in 0.3.5 on three Wyse 3040s (the S6 verdict is go, `docs/qualification/2026-11-20-wyse-3040.md`, closing #407); a once-a-minute cron job still writes 22 to 87 GB a day to the eMMC (#2628). Claiming over the LAN (#405) and `relish netboot` itself (#404) are done. The console's dashboard shipped in 0.3.3 (#2150 stays open). Since 0.3.4 `relish netboot` gives a machine's install ticket only to the address its DHCP request came from (#2389). 0.3.4 changes the cluster formats, and `relish os upgrade` doesn't yet refuse such an image (#2566): reinstall instead."
-needs_maintainer = "Alpha or Beta once the Wyse lab exit test has a record?"
+evidence = "CI netboots, claims, seeds and updates QEMU appliances on every image change (x86_64; boot test only on aarch64), and a train's gate PR into main waits for those tests to pass (#2484); the release soaks don't cover it. The Wyse lab exit test (#407) ran on 0.3.0's candidate 4 and on 0.3.2; 0.3.3 and 0.3.4 went out before it. It passed in 0.3.5 on three Wyse 3040s (the S6 verdict is go, `docs/qualification/2026-11-20-wyse-3040.md`, closing #407); a once-a-minute cron job still writes 22 to 87 GB a day to the eMMC (#2628). Claiming over the LAN (#405) and `relish netboot` itself (#404) are done. The console's dashboard shipped in 0.3.3 and passed on the hardware in 0.3.5 (#2150). Since 0.3.4 `relish netboot` gives a machine's install ticket only to the address its DHCP request came from (#2389). Since 0.3.5 `relish os upgrade` refuses an image whose Bun has other cluster formats (#2566), so a format change still means a reinstall."
+needs_maintainer = "The Wyse lab exit test now has its record, with a go verdict on 0.3.5's wave 8a build (#407 closed), and #2143, #2245 and #2484 are fixed. Beta, or Alpha until the eMMC writes (#2628) are understood?"
 
 [[group.feature]]
 name = "Raspberry Pi 4 and 5"
@@ -255,18 +257,17 @@ summary = "Each app picks its stop signal, its grace after the signal and a comm
 restrictions = "Bun's own shutdown, an image's STOPSIGNAL and the retirement deadline don't use them yet."
 issues = [1309]
 docs = ["docs/manual/01_deploy-an-app.md#stopping-gracefully"]
-evidence = "Shipped in 0.2.4 (#1121); #1309 open, no milestone."
+evidence = "Shipped in 0.2.4 (#1121); #1309 in 0.4.1. No soak app sets `pre_stop` or `stop_signal`."
 
 [[group.feature]]
 name = "Runtime knobs: capabilities, sysctls and devices"
-status = "alpha"
+status = "beta"
 since = "0.2.4"
 summary = "An app can ask for an added capability, a namespaced sysctl or a host device, where the node allows it and the token carries `host-exec`."
-restrictions = "The release gate doesn't exercise it."
+restrictions = "The release gate doesn't exercise it: no soak app asks for a knob."
 issues = []
 docs = ["docs/manual/10_security.md#runtime-knobs"]
-evidence = "Shipped in 0.2.4 (#1122). Since 0.3.3 (#1316, #2335) a `make test-linux` test starts a real runc container with a capability, a network and an IPC sysctl and `/dev/fuse`, a restart re-checks the node's allowlist and host paths, and a refusal names every knob."
-needs_maintainer = "Alpha until 0.3.3; #1316's real-container test, restart re-check and fuller refusals are done. Beta now?"
+evidence = "Shipped in 0.2.4 (#1122). Since 0.3.3 (#1316, #2335) `runc_sysctl_and_device_knobs_take_effect_inside_the_container` (src/grill/runc.rs, `make test-linux`, which CI's privileged Linux job runs) starts a real runc container with a capability, a network and an IPC sysctl and `/dev/fuse`; a restart re-checks the node's allowlist and host paths, and a refusal names every knob (src/grill/knobs/tests.rs). Beta from the 0.3.5 review; Ready needs a knob in the soak."
 
 [[group.feature]]
 name = "Kubernetes YAML import"
@@ -280,13 +281,13 @@ evidence = "The staged install applies examples/kubernetes/podinfo.yaml (2026-11
 
 [[group.feature]]
 name = "Run a command in an instance"
-status = "beta"
+status = "ready"
 since = "0.1.0"
 summary = "`relish exec` runs one command inside a running instance and exits with its exit code."
-restrictions = "Not interactive: no stdin and no terminal. Interactive exec is planned for 0.4.0."
+restrictions = "Not interactive: no stdin and no terminal. Interactive exec is planned for 0.4.0 (#710)."
 issues = [710]
 docs = ["docs/manual/01_deploy-an-app.md#the-everyday-loop"]
-evidence = "README command list; #710 in 0.4.0. Not used by the release gate."
+evidence = "Gate: every V02 tier reads its data checks through `relish exec` (the writer's sequence file, Redis's start and regression lists and the identity certificate, in scripts/release/qualify-sustained.sh), so a broken exec fails the release. The 0.3.5 V02 fast tier passed with no failures (qualification/2026-12-03-v0.3.5-sustained-v02-fast.md). Interactive exec (#710, 0.4.0) is a feature still to come, not a defect."
 
 [[group.feature]]
 name = "Cordon, drain and moving workloads"
@@ -296,7 +297,7 @@ summary = "Cordon, drain and uncordon, and cold moves that carry volumes."
 restrictions = "Today a managed-volume app stays with its node. Keeping memory across a move is planned for VM apps only (0.4.5); container checkpoints by CRIU are in Later (#658)."
 issues = [2106, 656, 657, 658, 659]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.4.1; issues in milestone 0.4.1."
+evidence = "Milestone 0.4.1, \"Planned maintenance\" (renumbered from 0.4.0 after 0.3.5); #658 in Later, the rest in 0.4.1."
 
 [[group.feature]]
 name = "Apps as virtual machines"
@@ -337,13 +338,13 @@ needs_maintainer = "Ready, though #1418 only shows up in a day-long run at 20,00
 
 [[group.feature]]
 name = "Cron"
-status = "beta"
+status = "ready"
 since = "0.1.0"
 summary = "Schedules in the Kubernetes CronJob dialect, in UTC, with the leader claiming each minute durably."
-restrictions = "Missed minutes are skipped: no catch-up, and no exactly-once promise. A catalogue test that waits for a cron firing is flaky."
+restrictions = "Missed minutes are skipped: no catch-up, and no exactly-once promise. A job whose outcome is unknown skips its later firings until you settle it with `relish batch replay`."
 issues = []
-docs = ["docs/README.md#jobs-and-cron"]
-evidence = "README 'Limits in 0.2.7' and docs/README 'Jobs and cron'. #1527 (flake waiting for a cron firing) in 0.2.8. The soak's job campaign isn't cron-driven."
+docs = ["docs/README.md#jobs-and-cron", "docs/manual/14_batch-jobs.md#one-lifecycle-several-triggers"]
+evidence = "Gate: the jobs soak runs three once-a-minute cron jobs, one per executor (scripts/release/sustained/soak-jobs.toml), its coverage check requires a successful cron occurrence on each, and a cron that accepts no new occurrence for five minutes outside a fault window fails the run (`REQUIRED` and the stall check in scripts/release/job_soak.py). The 0.3.5 jobs fast and 8-hour final tiers reported no cron failure; their one failure each was an agent-loop turn the maintainer accepted (qualification/2026-12-03-v0.3.5-release-closure.md). The flaky catalogue test (#1527) was fixed in 0.2.8."
 
 [[group.feature]]
 name = "Fresh-container and shared-container jobs"
@@ -363,7 +364,8 @@ summary = "Allowlisted host commands, for speed when you don't need a container 
 restrictions = "No isolation. Each binary must be allowlisted, explicit runc mode refuses them, and task arrays need `mount_isolation = false` until they can run under process mount isolation."
 issues = [714]
 docs = ["docs/manual/14_batch-jobs.md#execution-and-capacity-limits"]
-evidence = "The gate runs process jobs (504,800 in the 0.2.7 V02 fast tier), with mount_isolation=false. TODO(#714) in src/bun/task_array_node.rs; `relish test` refuses host workloads until #714."
+evidence = "The gate runs process jobs (314,294,482 accepted successes in the 0.3.5 8-hour jobs final, qualification/2026-12-03-v0.3.5-jobs-final.md), with mount_isolation=false. TODO(#714) in src/bun/task_array_node.rs; `relish test` refuses host workloads until #714 (0.4.1)."
+needs_maintainer = "Gated already. Is \"no isolation\" a restriction of the feature (then Ready, with #714 as a gap) or a gap that holds it at Beta until #714?"
 
 [[group.feature]]
 name = "Resident model workers"
@@ -505,7 +507,7 @@ summary = "Certificates obtained and renewed automatically for ingress hosts."
 restrictions = ""
 issues = [1667]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "#1667 is in milestone 0.4.0; README 'Limits in 0.2.7'."
+evidence = "#1667 is in milestone 0.4.0."
 needs_maintainer = "The roadmap's 0.3.0 entry and the whitepaper still promise ACME under F08 (#369), but #1667 sits in 0.4.0. Which is it?"
 
 # --- Security and identity ---------------------------------------------------
@@ -597,13 +599,13 @@ evidence = "Upstream trust and cosign since 0.1.6 (F03a). The gate builds and si
 
 [[group.feature]]
 name = "Agent tokens labelled in audit"
-status = "alpha"
+status = "beta"
 since = "0.2.8"
 summary = "Tokens for AI agents that are read-only by default, short-lived and labelled as agents in the audit log."
 restrictions = "`relish token create --agent` makes one: never admin, a deployer one only proposes and takes leases, and it lives 8 h unless `--ttl` (up to 168 h). Every audit record carries the principal's kind. A per-token read rate limit and a session id in audit are still to come (#1082, 0.4.2)."
 issues = [1082]
 docs = ["docs/manual/16_working-with-an-ai-agent.md#a-read-only-token"]
-evidence = "Shipped in 0.2.8 with proposals (#1682), which also put `principal_kind` on every audit record. #1082 keeps the rest in 0.4.2."
+evidence = "Shipped in 0.2.8 with proposals (#1682), which also put `principal_kind` on every audit record. Tested by `an_agent_token_is_never_admin_and_short_lived` (src/bun/api/proposal_tests.rs) and `query_filters_by_principal_kind_and_proposal` (src/bun/audit.rs), and documented in manual 16. Beta from the 0.3.5 review: the release gate doesn't make an agent token, and #1082 keeps the rest in 0.4.2."
 
 # --- Secrets -----------------------------------------------------------------
 
@@ -640,7 +642,7 @@ summary = "A node runs a command you configure to fetch a secret at deploy time,
 restrictions = "Jobs can't use providers yet."
 issues = [1307]
 docs = ["docs/manual/10_security.md#secrets-from-a-provider"]
-evidence = "0.2.4 (roadmap); 0.3.0 retries a brief outage and resolves only typed references (#1308). #1307 open, no milestone."
+evidence = "0.2.4 (roadmap); 0.3.0 retries a brief outage and resolves only typed references (#1308). #1307 in Later."
 
 # --- Storage and volumes -----------------------------------------------------
 
@@ -667,6 +669,7 @@ restrictions = "Refused by default. Anyone who can write under a listed prefix c
 issues = []
 docs = ["docs/manual/11_images-and-volumes.md#host-paths"]
 evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-checks an instance's host paths against the node's list (#1316, #2335). Manual describes the remaining race. Not in the soak workloads."
+needs_maintainer = "The symlink race between the check and the mount is documented and has no issue. Is it serious enough to keep the row from Ready once a host path is in the soak, and should it have an issue?"
 
 [[group.feature]]
 name = "Snapshots and scheduled backups"
@@ -732,7 +735,7 @@ summary = "Standard registry clients push to and pull from Pickle."
 restrictions = "Clients need to trust the cluster CA, and the cluster registry needs mTLS."
 issues = []
 docs = ["docs/manual/11_images-and-volumes.md#pushing-with-docker-podman-skopeo-or-crane"]
-evidence = "Covered by the gated `make test-standard-clients` suite, not by the release gate."
+evidence = "Covered by the gated `make test-standard-clients` suite, which passed 6 of 6 on the 0.3.5 train on 30 November 2026 (qualification/2026-11-30-v0.3.5-pre-standard-clients.md). That's a one-off record: neither the release gate in docs/releasing.md nor a CI workflow runs the suite, so the row stays Beta until the gate does."
 
 # --- Observability -----------------------------------------------------------
 
@@ -825,7 +828,7 @@ summary = "The leader keeps the cluster in step with a repository, deletions inc
 restrictions = "Not exercised by the release gate. Policy writes that come through GitOps aren't audited yet."
 issues = [1312]
 docs = ["docs/manual/12_operations.md#gitops", "docs/design/gitops-lettuce.md"]
-evidence = "GitOps config in Raft and per-resource apply since 0.2.1 (#693); `relish gitops` since then. scripts/demo/gitops.sh demonstrates it; no soak uses it. #1312 has no milestone."
+evidence = "GitOps config in Raft and per-resource apply since 0.2.1 (#693); `relish gitops` since then. scripts/demo/gitops.sh demonstrates it; no soak uses it. #1312 in Later."
 
 # --- Upgrades ----------------------------------------------------------------
 
@@ -855,13 +858,13 @@ evidence = "One recorded cross-release walk: 0.2.2 to 0.2.3 (qualification/2026-
 
 [[group.feature]]
 name = "OS updates"
-status = "alpha"
+status = "beta"
 since = "0.3.0"
 summary = "Signed A/B updates of the appliance OS, rolled across the cluster by `relish os`, workers first and the leader last."
-restrictions = "The rollout moves a node's workloads itself; draining every node before its reboot comes in 0.4.1 (#661)."
-issues = [661]
+restrictions = "The rollout moves a node's workloads itself, break before make, so an app can run short of replicas while a node reboots; draining every node before its reboot comes in 0.4.1 (#661, #656). A stalled download fails a node's staging, but that hasn't been shown on the hardware yet (#2625)."
+issues = [661, 656, 2625]
 docs = ["docs/manual/17_appliance.md#updating-the-os"]
-evidence = "Shipped in 0.3.0 (#406). Since 0.3.1 node shutdown runs each app's `pre_stop` and stop grace (#2118), and a rollout keeps host-path apps with their data and shows its cordons (#2119, #2120). CI updates a QEMU appliance cluster and falls back from a broken update on every image change, and a train's gate PR into main waits for it (#2484); the release soaks don't cover it."
+evidence = "Shipped in 0.3.0 (#406). Since 0.3.1 node shutdown runs each app's `pre_stop` and stop grace (#2118), and a rollout keeps host-path apps with their data and shows its cordons (#2119, #2120). CI updates a QEMU appliance cluster and falls back from a broken update on every image change, and a train's gate PR into main waits for it (#2484); the release soaks don't cover it. On three Wyse 3040s a cluster OS update finished on 0.3.2 (Phase 3) and on 0.3.5's wave 8a build (Phase 5: 2026.49.395 to .396 in about 10 minutes, quorum 3 of 3 throughout), after #2602 let a node be offered a version whose tries ran out (qualification/2026-11-20-wyse-3040.md). Since 0.3.5 `relish os upgrade` refuses an image with other cluster formats (#2566). Beta from the 0.3.5 review."
 
 # --- Self-healing ------------------------------------------------------------
 
@@ -894,7 +897,7 @@ name = "Leader failover and agent restarts"
 status = "ready"
 since = "0.1.0"
 summary = "A new leader takes over within seconds, and a restarted `bun` adopts its running workloads instead of replacing them."
-restrictions = "None known: since 0.3.0 a returning voter holds its elections until it hears from a leader (#1524)."
+restrictions = "After 60 s without a leader, a node routes service calls and ingress only to instances on the same node, so cross-node calls fail until a leader is back (manual 03, 'When the council has no leader'). Since 0.3.0 a returning voter holds its elections until it hears from a leader (#1524)."
 issues = []
 docs = ["docs/manual/02_cluster-basics.md#watch-it"]
 evidence = "Gate: SIGKILL of the leader and of followers, six times each in the 0.2.7 V02 fast tier; no leader for over 30 s fails the release. Replicas kept on restart since 0.2.4 (#1449); since 0.3.0 a replaced voter coming back no longer forces an election (#1524)."
@@ -1019,7 +1022,8 @@ summary = "`relish agent report` drafts a redacted bug report with the reproduce
 restrictions = "Redaction is pattern-based, so read the draft before you post it."
 issues = []
 docs = ["docs/manual/16_working-with-an-ai-agent.md#drafting-a-bug-report"]
-evidence = "#1717 (0.2.8). Nothing is posted on its own (manual 16)."
+evidence = "#1717 (0.2.8). Nothing is posted on its own (manual 16). No gate step drafts a report."
+needs_maintainer = "Is pattern-based redaction good enough for Ready, once the gate drafts a report?"
 
 [[group.feature]]
 name = "Proving a fix on a throwaway cluster"
@@ -1054,13 +1058,13 @@ evidence = "Baseline record qualification/2026-11-06-agent-gym-baseline.md and t
 
 [[group.feature]]
 name = "Agent changes as proposals you can undo"
-status = "alpha"
+status = "beta"
 since = "0.2.8"
 summary = "An agent's change becomes a reviewable proposal with guardrails and undo, and agents take leases so they don't collide."
-restrictions = "An agent token proposes apply, scale, rollback, stop, delete, restart, cancel-deploy and clear-fault; a person approves on the CLI or the dashboard, or a policy does for a change that can be undone exactly. New in 0.2.8, so its shape may still change."
-issues = []
+restrictions = "An agent token proposes apply, scale, rollback, stop, delete, restart, cancel-deploy and clear-fault; a person approves on the CLI or the dashboard, or a policy does for a change that can be undone exactly. New in 0.2.8, so its shape may still change. The exit test for agent mutations is still to come (#2116, 0.4.2)."
+issues = [2116]
 docs = ["docs/manual/16_working-with-an-ai-agent.md#proposing-a-change", "docs/manual/16_working-with-an-ai-agent.md#taking-turns-leases"]
-evidence = "Unit and cluster tests on the 0.2.8 train, the gym's proposal scenarios (local-model record of 10 November 2026) and the five-minute tour's proposal step, recorded against the published 0.2.8. The 0.2.8 gate closed #1682 and #1686."
+evidence = "Tested by `an_agent_proposes_a_person_approves_and_undo_puts_it_back` (src/bun/api/proposal_tests.rs) and `a_proposal_applied_before_a_leader_change_is_undone_on_the_new_leader` (tests/cluster_failover.rs), the gym's proposal scenarios (local-model record of 10 November 2026) and the five-minute tour's propose, approve and undo step (scripts/demo/tour.sh), re-recorded on the published 0.3.5. The 0.2.8 gate closed #1682 and #1686. Beta from the 0.3.5 review; Ready needs that step in the staged install (scripts/release/qualify-staged-install.sh) and #2116."
 
 [[group.feature]]
 name = "Incident timeline and decision provenance"
@@ -1107,7 +1111,7 @@ summary = "A `[template.*]` with typed parameters expands, when the config is re
 restrictions = "Status doesn't show which template made an app, there's no `relish template` command, and errors don't carry template line numbers."
 issues = [1326]
 docs = ["docs/manual/01_deploy-an-app.md#templates"]
-evidence = "0.2.4 exit test #1126; #1326 open, no milestone. Not in the soak workloads."
+evidence = "0.2.4 exit test #1126; #1326 in Later. Not in the soak workloads."
 
 [[group.feature]]
 name = "Your own controllers"
@@ -1193,7 +1197,8 @@ summary = "Measures the data plane and job throughput on your own cluster, and `
 restrictions = ""
 issues = []
 docs = ["docs/manual/07_diagnostics.md#relish-bench-is-it-fast-enough", "docs/manual/14_batch-jobs.md#measure-job-throughput-with-relish"]
-evidence = "Job scenarios since 0.2.0. Used for the published measurements, not by the release gate."
+evidence = "Job scenarios since 0.2.0. Used for the published measurements; docs/releasing.md's step 4 runs `relish bench --compare` on every release, outside the soaks."
+needs_maintainer = "Does releasing.md's step 4 (`relish bench --compare` on every release) count as the release gate? If it does, the row is Ready."
 
 [[group.feature]]
 name = "Manual and source inside the binary"
@@ -1227,9 +1232,9 @@ status = "ready"
 since = "0.1.0"
 summary = "`relish` runs natively, and containers run in managed Linux VMs through a private copy of Lima."
 restrictions = "Apple silicon only: 0.2.1 was the last release built for Intel Macs."
-issues = [1495]
+issues = []
 docs = ["docs/quickstart.md", "docs/README.md#macos-containers-managed-linux-vms"]
-evidence = "The whole gate runs on an Apple silicon Mac (0.2.7 release closure). Intel dropped in 0.2.2 (#1018)."
+evidence = "The whole gate runs on an Apple silicon Mac (qualification/2026-12-03-v0.3.5-release-closure.md). Intel dropped in 0.2.2 (#1018). Lima runs the VMs with Apple's Virtualization framework on macOS, so the QEMU abort on Linux (#1495) doesn't apply here; setup checks for it only on Linux (src/relish/quickstart/preflight.rs)."
 
 [[group.feature]]
 name = "Linux hosts, x86_64 and arm64"
@@ -1249,7 +1254,7 @@ summary = "`bun` runs containers with runc as an ordinary user, on a single node
 restrictions = "Standalone only: `--cluster` is refused. No eBPF policy, workload DNS or resource limits, and image workloads with writable roots need root mode."
 issues = [360]
 docs = ["docs/README.md#scope-and-limits"]
-evidence = "docs/README 'Scope and limits' and README 'Limits in 0.2.7'; F02 #360 in Later; gated suite `make test-rootless-runc`."
+evidence = "docs/README 'Scope and limits'; F02 #360 in Later. The gated suite `make test-rootless-runc` passed 12 of 12 on the 0.3.5 train on 30 November 2026 (qualification/2026-11-30-v0.3.5-pre-rootless-runc.md), and CI's Linux job runs the rootless port-adoption tests. It stays Alpha: the manual has no section on running rootless, and normal image workloads still need root mode."
 
 [[group.feature]]
 name = "Process runtime"
@@ -1260,6 +1265,7 @@ restrictions = "Foreground processes only, no isolation, and no images. A cooper
 issues = [360]
 docs = ["docs/README.md#processgrill-built-in-fallback", "docs/manual/00_getting-started.md#from-source-without-containers"]
 evidence = "docs/README 'ProcessGrill (built-in fallback)'; manual 00 says keep it for trying things out."
+needs_maintainer = "Meant for trying things out, so Alpha by design. Should it stay Alpha?"
 
 [[group.feature]]
 name = "Apple Container"

@@ -1,0 +1,25 @@
+start 2026-11-30T14:08:25Z as miko uid=501 commit=51bbd2162c82f60fc433aa85c2e564684949f638
+kernel.apparmor_restrict_unprivileged_userns = 0
+cargo test --no-run --features ebpf --lib
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.47s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+cargo test --no-run --features ebpf
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6m 27s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+RELIABURGER_ROOTLESS_RUNC_TESTS=1 cargo nextest run --profile default --no-tests=fail --features ebpf --run-ignored=only -E 'binary(owned_rootless) | test(rootless_published_port_survives_bun_replacement) | test(normal_rootless_bun)'
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.34s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+────────────
+ Nextest run ID 5e1d6df7-71a7-4cf1-a871-c8b8070e1e9d with nextest profile: default
+    Starting 12 tests across 44 binaries (11178 tests skipped)
+────────────
+     Summary [  24.528s] 12 tests run: 12 passed, 11178 skipped
+exit=0 end 2026-11-30T14:15:20Z
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        58G   42G   16G  73% /
+               total        used        free      shared  buff/cache   available
+Mem:            11Gi       514Mi       8.2Gi       4.0Ki       3.2Gi        11Gi
+Swap:          8.0Gi        83Mi       7.9Gi
