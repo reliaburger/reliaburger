@@ -1,0 +1,84 @@
+# Features review against 0.3.5 (4 December 2026)
+
+The full review of the features page
+([#2548](https://github.com/reliaburger/reliaburger/issues/2548), batch 1 of
+the [positioning plan](../plans/2026-11-30-plan-positioning.md)). Every
+Alpha and Beta row of [`docs/features.toml`](../features.toml) was read
+against the status definitions at the top of that file and against
+v0.3.5, released on 4 December 2026. Ready means built, documented, tested
+**and** exercised by the release gate in [`docs/releasing.md`](../releasing.md),
+with no known serious problems. A record from a gated suite run once isn't the
+release gate.
+
+The starting point was the row-by-row list in
+[the issue's comment](https://github.com/reliaburger/reliaburger/issues/2548),
+written against 0.3.4. Each claim in it was checked again in the code and
+the records before a row moved.
+
+`reviewed` already read "4 December 2026" before this review: the release
+steps had bumped it with `released`. From this review on, `review` in
+`features.toml` names this record, so the date points at a real reading of
+the rows.
+
+## Rows that moved
+
+| Row | Was | Now | Evidence |
+|---|---|---|---|
+| Run a command in an instance | Beta | Ready | Every V02 tier reads its data checks through `relish exec` (the writer's sequence, Redis's lists, the identity certificate; `scripts/release/qualify-sustained.sh`), so a broken exec fails the release. The 0.3.5 V02 fast tier passed with no failures ([record](2026-12-03-v0.3.5-sustained-v02-fast.md)). The old evidence, "Not used by the release gate", was wrong. Interactive exec (#710, 0.4.0) is a feature to come, not a defect |
+| Cron | Beta | Ready | The jobs soak runs three `* * * * *` jobs, one per executor (`scripts/release/sustained/soak-jobs.toml`); `REQUIRED` in `scripts/release/job_soak.py` needs a successful cron occurrence on each, and a cron with no new occurrence for five minutes outside a fault window fails the run. The 0.3.5 jobs fast and final tiers had no cron failure ([closure](2026-12-03-v0.3.5-release-closure.md)). The flaky catalogue test (#1527) closed in 0.2.8, so that restriction went |
+| Agent changes as proposals you can undo | Alpha | Beta | `an_agent_proposes_a_person_approves_and_undo_puts_it_back` (`src/bun/api/proposal_tests.rs`), `a_proposal_applied_before_a_leader_change_is_undone_on_the_new_leader` (`tests/cluster_failover.rs`), and the five-minute tour's propose, approve and undo step (`scripts/demo/tour.sh`), re-recorded on the published 0.3.5. #2116 (0.4.2) is now listed |
+| Agent tokens labelled in audit | Alpha | Beta | `an_agent_token_is_never_admin_and_short_lived` (`src/bun/api/proposal_tests.rs`), `query_filters_by_principal_kind_and_proposal` (`src/bun/audit.rs`), manual chapter 16. #1082 stays a known gap |
+| Runtime knobs | Alpha | Beta | `runc_sysctl_and_device_knobs_take_effect_inside_the_container` (`src/grill/runc.rs`) under `make test-linux`, which CI's privileged Linux job runs; refusals and the restart re-check in `src/grill/knobs/tests.rs` |
+| OS updates | Alpha | Beta | The Wyse lab's cluster OS update finished on 0.3.2 (Phase 3) and on 0.3.5's wave 8a build (Phase 5: 10 minutes, quorum 3 of 3), after #2602's fix ([Wyse record](2026-11-20-wyse-3040.md)); CI updates a QEMU appliance cluster on every image change (#2484); since 0.3.5 `relish os upgrade` refuses an image with other cluster formats (#2566). The gaps stay listed: break-before-make drain (#661, #656, 0.4.1) and the stalled-download retest on the hardware (#2625) |
+
+## Rows considered and left
+
+| Row | Status | What's missing |
+|---|---|---|
+| Clusters of hundreds of nodes | Alpha | `make test-hollow` passed 3 of 3 on the 0.3.5 train on 30 November ([record](2026-11-30-v0.3.5-pre-hollow-cluster.md)), and #1411, #1412 and #1413 are closed. That record is a measurement on the train, not the release. The leader's tail at 1,000 nodes is open (#2633, 0.4.1), and no release is soaked on more than three nodes. The row keeps #2633 and its "unproven" wording |
+| Rootless runc | Alpha | `make test-rootless-runc` passed 12 of 12 on the 0.3.5 train on 30 November ([record](2026-11-30-v0.3.5-pre-rootless-runc.md)). The manual has no section on running rootless (only mentions in chapters 01, 02, 03 and 10), and normal image workloads still need root mode. #360 is in Later |
+| Docker, Podman, skopeo and crane | Beta | `make test-standard-clients` passed 6 of 6 on the 0.3.5 train on 30 November ([record](2026-11-30-v0.3.5-pre-standard-clients.md)). Neither `docs/releasing.md` nor a CI workflow runs the suite, so it isn't the gate |
+| Bare metal in an hour | Alpha | S6 is go and #407, #2143, #2245, #2484 and #2150 are closed. The once-a-minute cron job's eMMC writes (#2628, 22 to 88 GB a day) are unexplained. The row's existing `needs_maintainer` now asks Beta or Alpha on that basis |
+| Agent-guided setup, Proving a fix, Homebrew install, Task arrays, Audit log, Secrets encrypted to the cluster key, Alerts and webhooks, ACME | as they were | Each already carries a maintainer question; this review didn't change their status |
+| Agent gym | Alpha | #2558 (Positioning) reshapes it; no `make test-gym` record since #2468 changed `relish wtf` |
+| `relish agent`, `relish mcp`, Wiring up your agent, Incident timeline, Terminal UI, Web dashboard, Manual and source | Beta | No gate step runs them. The 0.3.5 train's agent exit test ([record](2026-11-30-v0.3.5-pre-agent-exit-test.md)) is a one-off record |
+| Cluster on Linux machines over SSH, Cluster built by hand | Beta | `qualify-ssh-setup.sh` isn't in the gate and has no record; no gate lane follows `docs/linux-servers.md` |
+| Blue-green, Autoscaling, Quotas, Init containers, Sidecars, Stop signals, `allow_from`, Egress, WebSockets, Root CA rotation, Signed images, the three secrets rows, Host paths, Pull-through cache, Parquet and SQL, Events, GitOps, Upgrading in place, Council recovery, Retiring a node, Disk I/O and node faults, Faults on jobs, Templates, Your own controllers, Linux hosts | Beta | Not in the soak or the gate; the issue's comment lists what each would take |
+
+## Restrictions and issues corrected
+
+- **Leader failover and agent restarts:** "None known" missed that after
+  60 s without a leader a node routes only to instances on the same node
+  (manual 03, "When the council has no leader").
+- **macOS on Apple silicon:** #1495 dropped. It's a QEMU abort under Lima's
+  user-v2 network on Linux; Lima uses Apple's Virtualization framework on
+  macOS, and the preflight check is Linux-only
+  (`src/relish/quickstart/preflight.rs`). The laptop cluster row keeps it.
+- **Milestones renumbered:** 0.4.0 is now milestone 13 ("The front door")
+  and 0.4.1 is milestone 7 ("Planned maintenance"). Cordon and drain, and
+  moving volumes, now point at 0.4.1; ACME and interactive exec at 0.4.0;
+  OS-update drain (#661) and host task-array isolation (#714) at 0.4.1.
+  `docs/roadmap.md` still has the old order, and this review didn't touch it.
+- **Issues with a milestone the file said they lacked:** #1309 (0.4.1),
+  #1307, #1312 and #1326 (Later).
+- **Bare metal:** #2150 and #2566 closed in 0.3.5; the text said they were
+  open.
+- Every issue number in an `issues` list was open on 4 December 2026, so no
+  list lost an entry; #2116 (proposals) and #656 and #2625 (OS updates) were
+  added.
+
+## The maintainer's calls still open
+
+The seven questions the issue's comment left to the maintainer. Each row
+has a `needs_maintainer` line saying so, and none of them moved.
+
+1. Contributor clusters from a checkout: should they ever be Ready?
+2. Host jobs: is "no isolation" a restriction (Ready, #714 a gap) or a gap
+   that holds the row at Beta?
+3. Host-path volumes: is the symlink race between the check and the mount
+   serious enough to hold the row, and should it have an issue?
+4. Bug reports an agent drafts: is pattern-based redaction good enough for
+   Ready?
+5. Policies: is #1312 serious enough to keep the row at Beta?
+6. `relish bench`: does `docs/releasing.md`'s step 4 count as the gate?
+7. Process runtime: does it stay Alpha?
