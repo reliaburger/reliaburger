@@ -66,18 +66,22 @@ the rows.
   list lost an entry; #2116 (proposals) and #656 and #2625 (OS updates) were
   added.
 
-## The maintainer's calls still open
+## The maintainer's calls
 
-The seven questions the issue's comment left to the maintainer. Each row
-has a `needs_maintainer` line saying so, and none of them moved.
+The issue's comment left seven questions to the maintainer, who answered them
+on 4 December 2026:
 
-1. Contributor clusters from a checkout: should they ever be Ready?
-2. Host jobs: is "no isolation" a restriction (Ready, #714 a gap) or a gap
-   that holds the row at Beta?
-3. Host-path volumes: is the symlink race between the check and the mount
-   serious enough to hold the row, and should it have an issue?
-4. Bug reports an agent drafts: is pattern-based redaction good enough for
-   Ready?
-5. Policies: is #1312 serious enough to keep the row at Beta?
-6. `relish bench`: does `docs/releasing.md`'s step 4 count as the gate?
-7. Process runtime: does it stay Alpha?
+| Row | Decision | Status now |
+|---|---|---|
+| Contributor clusters from a checkout | Beta by design: no role in the gate | Beta |
+| Host jobs | No isolation is what the mode is for; #714 is a gap, not a defect | Ready |
+| Host-path volumes | Fix the symlink race between the check and the mount, then Ready | Beta until the fix lands and a host path is in the soak |
+| Bug reports an agent drafts | Pattern-based redaction is enough for Ready: no redaction is bulletproof | Beta until the gate drafts a report |
+| Policies | #1312 isn't serious enough to hold it back | Ready |
+| `relish bench` | `docs/releasing.md`'s step 4 counts as the gate | Ready |
+| Process runtime | No containment is the design, not a flaw to fix | Alpha until the gate runs a node with `--runtime process` |
+
+Three rows wait for gate work, because Ready means the release gate exercises
+the feature: #2644 (close the host-path race and soak a host path), #2645
+(the gate drafts a report) and #2646 (the gate runs a node with
+`--runtime process`).

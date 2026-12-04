@@ -128,8 +128,7 @@ summary = "`relish dev create` builds `bun` and `relish` from your source tree i
 restrictions = "For working on Reliaburger itself; everyone else wants the laptop cluster."
 issues = []
 docs = ["docs/manual/02_cluster-basics.md#contributors-clusters-from-a-checkout"]
-evidence = "Documented in the manual; used by contributors and agents, not by the release gate."
-needs_maintainer = "Beta by design: no gate role. Should a contributor cluster ever be Ready, and if so, what would the gate run?"
+evidence = "Documented in the manual; used by contributors and agents, not by the release gate. Beta by design: it has no role in the gate, so it won't become Ready (maintainer, 4 December 2026)."
 
 [[group.feature]]
 name = "Homebrew install"
@@ -358,14 +357,13 @@ evidence = "Every gate run's job campaign uses runc and shared-runc executors (V
 
 [[group.feature]]
 name = "Host jobs"
-status = "beta"
+status = "ready"
 since = "0.2.0"
 summary = "Allowlisted host commands, for speed when you don't need a container boundary."
-restrictions = "No isolation. Each binary must be allowlisted, explicit runc mode refuses them, and task arrays need `mount_isolation = false` until they can run under process mount isolation."
+restrictions = "No isolation, by design: they're the fast mode for when you don't need a container boundary. Each binary must be allowlisted, explicit runc mode refuses them, and task arrays need `mount_isolation = false` until they can run under process mount isolation."
 issues = [714]
 docs = ["docs/manual/14_batch-jobs.md#execution-and-capacity-limits"]
-evidence = "The gate runs process jobs (314,294,482 accepted successes in the 0.3.5 8-hour jobs final, qualification/2026-12-03-v0.3.5-jobs-final.md), with mount_isolation=false. TODO(#714) in src/bun/task_array_node.rs; `relish test` refuses host workloads until #714 (0.4.1)."
-needs_maintainer = "Gated already. Is \"no isolation\" a restriction of the feature (then Ready, with #714 as a gap) or a gap that holds it at Beta until #714?"
+evidence = "The gate runs process jobs (314,294,482 accepted successes in the 0.3.5 8-hour jobs final, qualification/2026-12-03-v0.3.5-jobs-final.md), with mount_isolation=false. TODO(#714) in src/bun/task_array_node.rs; `relish test` refuses host workloads until #714 (0.4.1). Ready from the 0.3.5 review: no isolation is what the mode is for, and #714 is a gap, not a defect (maintainer, 4 December 2026)."
 
 [[group.feature]]
 name = "Resident model workers"
@@ -665,11 +663,10 @@ name = "Host-path volumes"
 status = "beta"
 since = "0.1.0"
 summary = "A volume can mount a host directory that the node's `allowed_host_paths` covers."
-restrictions = "Refused by default. Anyone who can write under a listed prefix can still swap a directory for a symlink between the check and the mount."
-issues = []
+restrictions = "Refused by default. Anyone who can write under a listed prefix can still swap a directory for a symlink between the check and the mount (#2644)."
+issues = [2644]
 docs = ["docs/manual/11_images-and-volumes.md#host-paths"]
-evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-checks an instance's host paths against the node's list (#1316, #2335). Manual describes the remaining race. Not in the soak workloads."
-needs_maintainer = "The symlink race between the check and the mount is documented and has no issue. Is it serious enough to keep the row from Ready once a host path is in the soak, and should it have an issue?"
+evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-checks an instance's host paths against the node's list (#1316, #2335). Manual describes the remaining race. Not in the soak workloads. The maintainer decided (4 December 2026) to fix the race, then mark the row Ready once a host path is in the soak (#2644)."
 
 [[group.feature]]
 name = "Snapshots and scheduled backups"
@@ -1020,10 +1017,9 @@ status = "beta"
 since = "0.2.7"
 summary = "`relish agent report` drafts a redacted bug report with the reproducer, the patch and what wasn't tested, for you to read and post."
 restrictions = "Redaction is pattern-based, so read the draft before you post it."
-issues = []
+issues = [2645]
 docs = ["docs/manual/16_working-with-an-ai-agent.md#drafting-a-bug-report"]
-evidence = "#1717 (0.2.8). Nothing is posted on its own (manual 16). No gate step drafts a report."
-needs_maintainer = "Is pattern-based redaction good enough for Ready, once the gate drafts a report?"
+evidence = "#1717 (0.2.8). Nothing is posted on its own (manual 16). No gate step drafts a report. The maintainer decided (4 December 2026) that pattern-based redaction is enough for Ready, since no redaction is bulletproof: the row moves once the gate drafts a report (#2645)."
 
 [[group.feature]]
 name = "Proving a fix on a throwaway cluster"
@@ -1094,14 +1090,13 @@ title = "Extension points"
 
 [[group.feature]]
 name = "Policies"
-status = "beta"
+status = "ready"
 since = "0.2.4"
 summary = "CEL rules kept in the council deny, warn about or audit an apply, or fill in fields an app leaves out, for `relish apply` and GitOps alike."
 restrictions = "A policy committed while a job manifest deploys doesn't stop that manifest's apps, which were judged when it was applied. A policy GitOps writes leaves no audit record on the node, only the git and sync history."
 issues = [1312]
 docs = ["docs/manual/10_security.md#policies"]
-evidence = "Gate: three soak policies checked in force 118 times (0.2.7 V02 fast tier, Data); 0.2.4 exit test #1126. Since 0.3.4 the audit judges a job by the image it declared, tag and digest, as it does an app (#1322). Beta for the open follow-up #1312 (Later)."
-needs_maintainer = "The gate exercises policies, so this is Ready but for #1312. Is that serious enough to hold it at Beta?"
+evidence = "Gate: the soak's three policies (a deny, a warn and a default, scripts/release/sustained/soak-workloads.toml) were checked in force 122 times in the 0.3.5 V02 fast tier (qualification/2026-12-03-v0.3.5-sustained-v02-fast.md); 0.2.4 exit test #1126. Since 0.3.4 the audit judges a job by the image it declared, tag and digest, as it does an app (#1322). Ready from the 0.3.5 review: #1312 (Later) is stated in the restrictions and isn't serious enough to hold it back (maintainer, 4 December 2026)."
 
 [[group.feature]]
 name = "Templates"
@@ -1191,14 +1186,13 @@ evidence = "Gate: the catalogue pulse in every V02 run (0.2.7 fast tier). Manual
 
 [[group.feature]]
 name = "`relish bench`"
-status = "beta"
+status = "ready"
 since = "0.1.0"
 summary = "Measures the data plane and job throughput on your own cluster, and `--compare` fails on a drop against an earlier report."
 restrictions = ""
 issues = []
 docs = ["docs/manual/07_diagnostics.md#relish-bench-is-it-fast-enough", "docs/manual/14_batch-jobs.md#measure-job-throughput-with-relish"]
-evidence = "Job scenarios since 0.2.0. Used for the published measurements; docs/releasing.md's step 4 runs `relish bench --compare` on every release, outside the soaks."
-needs_maintainer = "Does releasing.md's step 4 (`relish bench --compare` on every release) count as the release gate? If it does, the row is Ready."
+evidence = "Job scenarios since 0.2.0. Used for the published measurements; Gate: docs/releasing.md's step 4 runs `relish bench --compare` on every release, and a drop fails it; the maintainer counts that as the release gate (4 December 2026)."
 
 [[group.feature]]
 name = "Manual and source inside the binary"
@@ -1261,11 +1255,10 @@ name = "Process runtime"
 status = "alpha"
 since = "0.1.0"
 summary = "`bun --runtime process` supervises allowlisted host binaries with no container runtime, on macOS or Linux."
-restrictions = "Foreground processes only, no isolation, and no images. A cooperative supervision contract, not a security boundary: keep it for trying things out."
-issues = [360]
+restrictions = "Foreground processes only, no isolation, and no images. A cooperative supervision contract, not a security boundary, by design: it isn't a flaw that will be fixed."
+issues = [360, 2646]
 docs = ["docs/README.md#processgrill-built-in-fallback", "docs/manual/00_getting-started.md#from-source-without-containers"]
-evidence = "docs/README 'ProcessGrill (built-in fallback)'; manual 00 says keep it for trying things out."
-needs_maintainer = "Meant for trying things out, so Alpha by design. Should it stay Alpha?"
+evidence = "docs/README 'ProcessGrill (built-in fallback)'. The maintainer decided (4 December 2026) that no containment is the design, not a gap, so the row can be Ready once the release gate runs a node with `--runtime process` (the soaks run runc nodes; their process jobs are host jobs, not this runtime; #2646)."
 
 [[group.feature]]
 name = "Apple Container"
