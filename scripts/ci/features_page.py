@@ -418,6 +418,9 @@ def render_row(catalogue, feature, repo):
     else:
         when = html.escape(feature.since)
     restrictions = inline(feature.restrictions) if feature.restrictions else "None listed"
+    # The evidence sits under the restrictions, so a reader can check what a
+    # status rests on without opening the TOML.
+    evidence = f'<p class="evidence"><strong>Evidence:</strong> {inline(feature.evidence)}</p>'
     issues = ", ".join(issue_link(n) for n in feature.issues) if feature.issues else "None open"
     docs = " · ".join(doc_link(catalogue, d, repo) for d in feature.docs)
     return (
@@ -425,7 +428,7 @@ def render_row(catalogue, feature, repo):
         f'<th scope="row"><strong>{inline(feature.name)}.</strong> {inline(feature.summary)}</th>'
         f'<td><span class="badge badge-{feature.status}">{label}</span></td>'
         f"<td>{when}</td>"
-        f"<td>{restrictions}</td>"
+        f"<td>{restrictions}{evidence}</td>"
         f"<td>{issues}</td>"
         f"<td>{docs}</td>"
         "</tr>"
@@ -460,6 +463,12 @@ def render(catalogue, repo=REPO):
     contents = "".join(f'<a href="#{group.id}">{html.escape(group.title)}</a>' for group in catalogue.groups)
     groups = "".join(render_group(catalogue, group, repo) for group in catalogue.groups)
     source = f"{GITHUB}/blob/main/{SOURCE}"
+    reviewed = f"Reviewed on {html.escape(catalogue.reviewed)}"
+    if catalogue.review:
+        record = html.escape(f"{GITHUB}/blob/main/{catalogue.review}")
+        reviewed += f': <a href="{record}">review record</a>.'
+    else:
+        reviewed += "."
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -481,7 +490,7 @@ def render(catalogue, repo=REPO):
     </header>
     <!-- Generated from {SOURCE} by `make features-page`: edit the TOML, not this file. -->
     <main id="main" class="comparison-page features-page">
-      <div class="comparison-intro"><div class="eyebrow">FEATURE STATUS · {release}</div><h1>What's ready, and what isn't.</h1><p class="lede">Every feature of Reliaburger {release}, released on {html.escape(catalogue.released)}: how far along it is, what it doesn't do yet, and the open issues against it. Search the page for the thing you need.</p></div>
+      <div class="comparison-intro"><div class="eyebrow">FEATURE STATUS · {release}</div><h1>What's ready, and what isn't.</h1><p class="lede">Every feature of Reliaburger {release}, released on {html.escape(catalogue.released)}: how far along it is, what it doesn't do yet, and the open issues against it. Search the page for the thing you need.</p><p class="evidence">{reviewed}</p></div>
       <div class="comparison-note"><p>Before 1.0.0, all of it is for home labs and dev clusters, not production. 1.0.0 has no date yet. Until then, an upgrade can mean starting a fresh cluster.</p></div>
       <section id="statuses"><h2>What the statuses mean <a class="permalink" href="#statuses" aria-label="Link to what the statuses mean">#</a></h2>
         <div class="table-wrap"><table class="status-table"><thead><tr><th scope="col">Status</th><th scope="col">What it means</th></tr></thead><tbody>{meanings}</tbody></table></div>

@@ -298,6 +298,38 @@ class PageTests(unittest.TestCase):
         self.assertIn('href="https://github.com/reliaburger/reliaburger/issues/10">#10<', row)
         self.assertIn("/blob/v0.2.7/guide.md#install-it", row)
 
+    def test_a_row_shows_its_evidence_under_the_restrictions(self):
+        row = self.page[self.page.index('<tr id="cluster-laptop-cluster">') :]
+        row = row[: row.index("</tr>")]
+        self.assertIn(
+            '<td>Needs <code>lima</code>.<p class="evidence"><strong>Evidence:</strong> The staged install.</p></td>',
+            row,
+        )
+
+    def test_a_row_with_no_restrictions_still_shows_its_evidence(self):
+        row = self.page[self.page.index('<tr id="cluster-bare-metal">') :]
+        row = row[: row.index("</tr>")]
+        self.assertIn('<td>None listed<p class="evidence"><strong>Evidence:</strong> Roadmap.</p></td>', row)
+
+    def test_evidence_is_escaped_with_code_spans(self):
+        loaded = catalogue(broken('evidence = "The staged install."', 'evidence = "Ran `make <x>` & passed."'))
+        page = features_page.render(loaded, self.repo)
+        self.assertIn("<strong>Evidence:</strong> Ran <code>make &lt;x&gt;</code> &amp; passed.</p>", page)
+
+    def test_the_page_links_its_review_record_near_the_top(self):
+        link = (
+            'Reviewed on 7 November 2026: <a href="https://github.com/reliaburger/reliaburger/blob/main/'
+            'docs/qualification/2026-11-07-features-review.md">review record</a>'
+        )
+        self.assertIn(link, self.page)
+        self.assertLess(self.page.index(link), self.page.index('<section id="statuses">'))
+
+    def test_a_page_without_a_review_record_names_only_the_date(self):
+        loaded = catalogue(broken('review = "docs/qualification/2026-11-07-features-review.md"\n', ""))
+        page = features_page.render(loaded, self.repo)
+        self.assertIn("Reviewed on 7 November 2026.", page)
+        self.assertNotIn("review record</a>", page)
+
     def test_a_planned_row_links_its_milestone(self):
         self.assertIn(
             'Planned for <a href="https://github.com/reliaburger/reliaburger/milestone/6">0.3.0</a>',
