@@ -293,7 +293,7 @@ Kubernetes, managed or your own Heroku, Render or Railway
 - **Still no ops team.** Your own agent operates it, safely.
 - **More in the box.** Batch jobs, chaos testing and policies, same binary.
 
-**They still win on:** a public address from the first deploy, managed databases, no machines to find. The public address is planned for 0.4.1, [on our roadmap](https://reliaburger.com/#next).
+**They still win on:** a public address from the first deploy, managed databases, no machines to find. The public address is planned for 0.4.0, [on our roadmap](https://reliaburger.com/#next).
 
 ## Try it in five minutes
 
@@ -569,17 +569,17 @@ What that line installs, released on 4 December 2026. An agent can set a cluster
 
 [Release notes](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5) 
 
-**0.4.0: Planned maintenance**
+**0.4.0: The front door**
 
-Next, after a pause to work on how the site and docs present the project. Cordon, drain and uncordon, cold moves that carry volumes, and weekly OS updates that drain each node first.
-
-[Milestone](https://github.com/reliaburger/reliaburger/milestone/7) 
-
-**0.4.1: The front door**
-
-Planned. ACME certificates for the ingress, an ingress address that fails over between bare-metal nodes, TCP and exec health checks, interactive exec, port-forward and Compose import.
+Next, after a pause to work on how the site and docs present the project. ACME certificates for the ingress, an ingress address that fails over between bare-metal nodes, TCP and exec health checks, interactive exec, port-forward and Compose import.
 
 [Milestone](https://github.com/reliaburger/reliaburger/milestone/13) 
+
+**0.4.1: Planned maintenance**
+
+Planned. Cordon, drain and uncordon, cold moves that carry volumes, and weekly OS updates that drain each node first.
+
+[Milestone](https://github.com/reliaburger/reliaburger/milestone/7) 
 
 THE EVIDENCE
 

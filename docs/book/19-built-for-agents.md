@@ -8925,7 +8925,7 @@ pages of their own, though the page would be shorter for it: links to
 `#job-throughput` and `#netboot` are out there, and a fold keeps them working.
 And we didn't write "certificates" in the list of what's built in. The
 cluster's own mTLS is there; public certificates for the ingress arrive with
-0.4.1, and the page shouldn't promise them early.
+0.4.0, and the page shouldn't promise them early.
 
 ## What we didn't do
 

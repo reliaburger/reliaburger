@@ -1317,7 +1317,7 @@ running, `504` when it outlives its limit, `500` otherwise. The limit is the
 body's optional `timeout_seconds`, held between 1 s and five minutes; without
 one it's five minutes, which is what `relish exec` gets. `relish test` asks
 for at most 55 s (#2128).
-Interactive, streaming exec is #710 (0.4.1).
+Interactive, streaming exec is #710 (0.4.0).
 
 The `--debug`, `--privileged` and `--node` variants are **Status: planned — not
 yet implemented.** `exec` runs a command in the app's own container only; there

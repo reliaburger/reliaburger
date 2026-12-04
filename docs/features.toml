@@ -39,8 +39,8 @@ reviewed = "4 December 2026"
 [milestones]
 "0.2.8" = 30
 "0.3.0" = 6
-"0.4.0" = 7
-"0.4.1" = 13
+"0.4.0" = 13
+"0.4.1" = 7
 "0.4.2" = 18
 "0.4.3" = 22
 "0.4.4" = 20
@@ -283,20 +283,20 @@ name = "Run a command in an instance"
 status = "beta"
 since = "0.1.0"
 summary = "`relish exec` runs one command inside a running instance and exits with its exit code."
-restrictions = "Not interactive: no stdin and no terminal. Interactive exec is planned for 0.4.1."
+restrictions = "Not interactive: no stdin and no terminal. Interactive exec is planned for 0.4.0."
 issues = [710]
 docs = ["docs/manual/01_deploy-an-app.md#the-everyday-loop"]
-evidence = "README command list; #710 in 0.4.1. Not used by the release gate."
+evidence = "README command list; #710 in 0.4.0. Not used by the release gate."
 
 [[group.feature]]
 name = "Cordon, drain and moving workloads"
 status = "planned"
-milestone = "0.4.0"
+milestone = "0.4.1"
 summary = "Cordon, drain and uncordon, and cold moves that carry volumes."
 restrictions = "Today a managed-volume app stays with its node. Keeping memory across a move is planned for VM apps only (0.4.5); container checkpoints by CRIU are in Later (#658)."
 issues = [2106, 656, 657, 658, 659]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.4.0; issues in milestone 0.4.0."
+evidence = "Roadmap 0.4.1; issues in milestone 0.4.1."
 
 [[group.feature]]
 name = "Apps as virtual machines"
@@ -500,13 +500,13 @@ evidence = "F08 #369, shipped in 0.3.0."
 [[group.feature]]
 name = "ACME certificates"
 status = "planned"
-milestone = "0.4.1"
+milestone = "0.4.0"
 summary = "Certificates obtained and renewed automatically for ingress hosts."
 restrictions = ""
 issues = [1667]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "#1667 is in milestone 0.4.1; README 'Limits in 0.2.7'."
-needs_maintainer = "The roadmap's 0.3.0 entry and the whitepaper still promise ACME under F08 (#369), but #1667 sits in 0.4.1. Which is it?"
+evidence = "#1667 is in milestone 0.4.0; README 'Limits in 0.2.7'."
+needs_maintainer = "The roadmap's 0.3.0 entry and the whitepaper still promise ACME under F08 (#369), but #1667 sits in 0.4.0. Which is it?"
 
 # --- Security and identity ---------------------------------------------------
 
@@ -681,12 +681,12 @@ evidence = "The soak schedules snapshots and uploads them to a directory (V02 fa
 [[group.feature]]
 name = "Moving volumes between nodes"
 status = "planned"
-milestone = "0.4.0"
+milestone = "0.4.1"
 summary = "Cold moves that carry an app's volumes to another node."
 restrictions = "Today an app with a managed volume moves only when its node is decommissioned, and then starts on an empty volume."
 issues = [657]
 docs = ["docs/manual/11_images-and-volumes.md#volumes"]
-evidence = "#657 in 0.4.0; managed-volume retirement is #2121, also 0.4.0."
+evidence = "#657 in 0.4.1; managed-volume retirement is #2121, also 0.4.1."
 
 # --- Registry and images -----------------------------------------------------
 
@@ -858,7 +858,7 @@ name = "OS updates"
 status = "alpha"
 since = "0.3.0"
 summary = "Signed A/B updates of the appliance OS, rolled across the cluster by `relish os`, workers first and the leader last."
-restrictions = "The rollout moves a node's workloads itself; draining every node before its reboot comes in 0.4.0 (#661)."
+restrictions = "The rollout moves a node's workloads itself; draining every node before its reboot comes in 0.4.1 (#661)."
 issues = [661]
 docs = ["docs/manual/17_appliance.md#updating-the-os"]
 evidence = "Shipped in 0.3.0 (#406). Since 0.3.1 node shutdown runs each app's `pre_stop` and stop grace (#2118), and a rollout keeps host-path apps with their data and shows its cordons (#2119, #2120). CI updates a QEMU appliance cluster and falls back from a broken update on every image change, and a train's gate PR into main waits for it (#2484); the release soaks don't cover it."
