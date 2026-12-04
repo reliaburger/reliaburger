@@ -1,7 +1,8 @@
 """A stand-in `claude` for the portable tests of claude_code.py (stdlib only).
 
 It checks the command line the wrapper built (print mode, `dontAsk`, the
-plugin, no skip-permissions flag), runs one `relish` the way a session's
+plugin, no skip-permissions flag, the effort and budget the gym asked for,
+no inherited CLAUDE* variable), runs one `relish` the way a session's
 Bash tool would, and prints a short stream-json transcript whose result
 carries `GYM_FAKE_CLAUDE_ANSWER` as structured output. No model is called.
 
@@ -58,7 +59,24 @@ def problems(argv):
             found.append("no plugin with an .mcp.json")
     if "--json-schema" not in argv:
         found.append("no answer schema")
+    if value(argv, "--effort") != os.environ.get("GYM_CLAUDE_EFFORT", "medium"):
+        found.append("the effort isn't the one the gym asked for")
+    if value(argv, "--max-budget-usd") != os.environ.get("GYM_CLAUDE_BUDGET_USD", "20"):
+        found.append("the budget isn't the one the gym asked for")
+    inherited = sorted(key for key in os.environ if key.startswith("CLAUDE"))
+    if inherited:
+        found.append(f"inherited {', '.join(inherited)}")
     return found
+
+
+def model_usage():
+    """`modelUsage` as Claude Code reports it; priced only with GYM_FAKE_CLAUDE_PRICED."""
+    if not os.environ.get("GYM_FAKE_CLAUDE_PRICED"):
+        return {"fake-model": {}}
+    return {"claude-opus-5-5": {
+        "inputTokens": 1000, "outputTokens": 400, "cacheReadInputTokens": 3000,
+        "cacheCreationInputTokens": 200, "cacheCreationEphemeral5mInputTokens": 200,
+        "cacheCreationEphemeral1hInputTokens": 0, "costUSD": 0.01, "costBasis": "list"}}
 
 
 def main(argv):
@@ -70,7 +88,7 @@ def main(argv):
         sys.stderr.write(f"fake claude: {', '.join(wrong)}\n")
         return 3
     prompt = sys.stdin.read()
-    if "GYM_ANSWER" not in prompt or "CLAUDECODE" in os.environ:
+    if "GYM_ANSWER" not in prompt:
         return 4
     time.sleep(float(os.environ.get("GYM_FAKE_CLAUDE_SLEEP", "0")))
     command = (["kubectl", "get", "pods", "-A", "-o", "json"]
@@ -86,7 +104,7 @@ def main(argv):
         {"type": "result", "subtype": "success", "num_turns": 2, "total_cost_usd": 0.01,
          "usage": {"input_tokens": 1000, "cache_creation_input_tokens": 200,
                    "cache_read_input_tokens": 3000, "output_tokens": 400},
-         "modelUsage": {"fake-model": {}}, "result": "done",
+         "modelUsage": model_usage(), "result": "done",
          "structured_output": json.loads(os.environ["GYM_FAKE_CLAUDE_ANSWER"])},
     ]
     for event in stream:

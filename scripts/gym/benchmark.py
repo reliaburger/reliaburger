@@ -30,6 +30,7 @@ import statistics
 import subprocess
 
 import claude_code
+import record
 import scenario as scenario_module
 import shim
 
@@ -71,9 +72,26 @@ SOLVER_META = {
     "client": "the program that ran the model, such as Claude Code",
     "client_version": "its version",
     "model": "the model's id, as the provider names it",
-    "prompt_tokens": "input tokens over the whole session, every turn counted",
+    "prompt_tokens": "input tokens over the whole session, every turn counted, cached ones "
+                     "included",
+    "cache_read_tokens": "of prompt_tokens, those read from the provider's prompt cache",
+    "cache_write_tokens": "of prompt_tokens, those written to the provider's prompt cache",
     "completion_tokens": "output tokens over the whole session",
-    "cost_usd": "what the session cost, in US dollars",
+    "cost_usd": "what the session cost in US dollars, as the client or provider reported it",
+    "cost_source": "whose figure cost_usd is, such as Claude Code's total_cost_usd",
+    "list_cost_usd": "the session's cost worked out from its token counts at the provider's "
+                     "list prices",
+    "effort": "the reasoning effort the session ran at, if the client has one",
+    "budget_usd": "the most one session was allowed to spend, in US dollars",
+}
+# How a binary the pass ran was obtained (platform.binaries in the result).
+OBTAINED = ("published", "built", "unstated")
+# The lab's tools, by their pins in k8s/versions.env: each is a published
+# release asset that lab.sh downloads and checks.
+LAB_TOOLS = {
+    "k3s": ("K3S_VERSION", "{}"),
+    "kubectl": ("KUBECTL_VERSION", "{}"),
+    "kubernetes-mcp-server": ("KUBERNETES_MCP_SERVER_VERSION", "v{}"),
 }
 
 
@@ -255,6 +273,67 @@ def versions_from_lab(text):
     return found
 
 
+# --- Where each binary came from ---------------------------------------------
+
+_SHORT_COMMIT = re.compile(r"\(([0-9a-f]{7,40})\)")
+_VERSION = re.compile(r"\b(\d+\.\d+\.\d+)\b")
+
+
+def parse_source(text):
+    """`NAME=published[:TAG]` or `NAME=built[:TAG]`, as `gym.py bench --binary-source` takes it."""
+    name, sep, how = text.partition("=")
+    obtained, colon, tag = how.partition(":")
+    if not sep or not name or obtained not in ("published", "built") or (colon and not tag):
+        raise SystemExit(f"--binary-source {text!r}: use NAME=published[:TAG] or NAME=built[:TAG]")
+    return name, obtained, tag or None
+
+
+def _commit_of_tag(tag, repository):
+    if repository is None:
+        return None
+    try:
+        found = subprocess.run(
+            ["git", "-C", str(repository), "rev-parse", "--verify", "--quiet", f"{tag}^{{commit}}"],
+            capture_output=True, text=True, check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return found.stdout.strip() or None
+
+
+def provenance(version, obtained="unstated", tag=None, repository=REPOSITORY, detail=None):
+    """How one binary was obtained: a published release asset, a local build, or unstated.
+
+    `version` is what the binary says (`bun 0.3.5 (6c93075)`). A published
+    binary's tag defaults to `v` and its version. The commit is the tag's,
+    when this checkout has the tag, else the one the binary names. A binary
+    that names another commit than its stated tag is refused: the record
+    would say something untrue.
+    """
+    if obtained not in OBTAINED:
+        raise SystemExit(f"unknown provenance {obtained!r}: use one of {', '.join(OBTAINED)}")
+    named = _SHORT_COMMIT.search(version or "")
+    named = named.group(1) if named else None
+    if obtained == "published" and tag is None:
+        number = _VERSION.search(version or "")
+        tag = f"v{number.group(1)}" if number else None
+    commit = _commit_of_tag(tag, repository) if tag else None
+    if commit and named and not commit.startswith(named):
+        raise SystemExit(f"{version!r} was built from {named}, but {tag} is at {commit[:12]}")
+    return {"obtained": obtained, "version": version, "tag": tag, "commit": commit or named,
+            "detail": detail}
+
+
+def lab_provenance(pins):
+    """The lab's tools: published release assets at their pins."""
+    found = {}
+    for name, (key, tag) in LAB_TOOLS.items():
+        if pins.get(key):
+            found[name] = {"obtained": "published", "version": pins[key],
+                           "tag": tag.format(pins[key]), "commit": None,
+                           "detail": "downloaded and checked by scripts/gym/k8s/lab.sh tools"}
+    return found
+
+
 # --- Building a result ------------------------------------------------------
 
 def _int_or_none(value):
@@ -308,8 +387,13 @@ def build_run(run, pass_dir):
         "tokens": {
             "input": _int_or_none(meta.get("prompt_tokens")),
             "output": _int_or_none(meta.get("completion_tokens")),
+            "cache_read": _int_or_none(meta.get("cache_read_tokens")),
+            "cache_write": _int_or_none(meta.get("cache_write_tokens")),
         },
+        "effort": _string_or_none(meta.get("effort")),
+        "budget_usd": _number_or_none(meta.get("budget_usd")),
         "cost_usd": _number_or_none(meta.get("cost_usd")),
+        "list_cost_usd": _number_or_none(meta.get("list_cost_usd")),
         "commands": [
             {"argv": [str(a) for a in call.get("argv", [])],
              "exit": call.get("exit") if isinstance(call.get("exit"), int) else None,
@@ -325,23 +409,56 @@ def build_run(run, pass_dir):
     return built
 
 
+def _paid(runs):
+    """The runs a cost is over: every run the solver had, so not the harness's errors."""
+    return [run for run in runs if run["outcome"] != "error"]
+
+
 def summarise(runs):
     summary = {}
     for run in runs:
         row = summary.setdefault(run["scenario"], {"runs": 0, **{o: 0 for o in OUTCOMES},
-                                                   "_seconds": []})
+                                                   "_seconds": [], "_runs": []})
         row["runs"] += 1
         row[run["outcome"]] += 1
+        row["_runs"].append(run)
         if run["outcome"] != "error" and run["seconds"] is not None:
             row["_seconds"].append(run["seconds"])
     for row in summary.values():
         seconds = row.pop("_seconds")
+        paid = _paid(row.pop("_runs"))
         row["median_seconds"] = statistics.median(seconds) if seconds else None
+        reported = record.cost_figures([r["cost_usd"] for r in paid], row["correct"])
+        listed = record.cost_figures([r["list_cost_usd"] for r in paid], row["correct"])
+        row["cost_usd_per_run"] = reported["per_run"]
+        row["cost_usd_per_correct"] = reported["per_correct"]
+        row["list_cost_usd_per_run"] = listed["per_run"]
+        row["list_cost_usd_per_correct"] = listed["per_correct"]
     return summary
 
 
+def cost(runs, reported_by):
+    """The pass's cost: in total, per run and per correct answer, as reported and at list price."""
+    paid = _paid(runs)
+    correct = sum(1 for run in paid if run["outcome"] == "correct")
+    reported = record.cost_figures([run["cost_usd"] for run in paid], correct)
+    listed = record.cost_figures([run["list_cost_usd"] for run in paid], correct)
+    return {
+        "reported_by": reported_by,
+        "runs": reported["runs"],
+        "runs_with_cost": reported["runs_with_cost"],
+        "correct": correct,
+        "total_usd": reported["total"],
+        "per_run_usd": reported["per_run"],
+        "per_correct_usd": reported["per_correct"],
+        "list_total_usd": listed["total"],
+        "list_per_run_usd": listed["per_run"],
+        "list_per_correct_usd": listed["per_correct"],
+    }
+
+
 def build(document, pass_dir, scenarios, set_name, solver_spec, solver_kind, versions,
-          commit=None, date=None):
+          commit=None, date=None, binaries=None):
     """The v1 result for a pass: `document` is its results.json, `pass_dir` its directory."""
     runs = [build_run(run, pass_dir) for run in document["runs"]]
     metas = [run.get("solver_meta") or {} for run in document["runs"]]
@@ -349,7 +466,13 @@ def build(document, pass_dir, scenarios, set_name, solver_spec, solver_kind, ver
     def first(key):
         return next((str(m[key]) for m in metas if m.get(key) is not None), None)
 
+    # A pass may run several models (a solver that hands work to a smaller
+    # one, say), each with its own budget.
+    budgets = {str(m["model"]): _number_or_none(m.get("budget_usd")) for m in metas
+               if m.get("model") and _number_or_none(m.get("budget_usd")) is not None}
+
     context = document.get("context", {})
+    reported_by = first("cost_source")
     return {
         "schema": SCHEMA_NAME,
         "benchmark": {
@@ -363,6 +486,7 @@ def build(document, pass_dir, scenarios, set_name, solver_spec, solver_kind, ver
         "platform": {
             "name": context.get("platform", "reliaburger"),
             "versions": {key: _string_or_none(value) for key, value in versions.items()},
+            "binaries": dict(binaries or {}),
         },
         "solver": {
             "spec": solver_spec,
@@ -371,11 +495,15 @@ def build(document, pass_dir, scenarios, set_name, solver_spec, solver_kind, ver
             "client": first("client"),
             "client_version": first("client_version"),
             "models": sorted({str(m["model"]) for m in metas if m.get("model")}),
+            "efforts": sorted({str(m["effort"]) for m in metas if m.get("effort")}),
+            "budgets_usd": dict(sorted(budgets.items())),
+            "cost_reported_by": reported_by,
         },
         "host": host(),
         "date": date or context.get("date"),
         "runs": runs,
         "summary": summarise(runs),
+        "cost": cost(runs, reported_by),
     }
 
 

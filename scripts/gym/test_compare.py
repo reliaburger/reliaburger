@@ -39,12 +39,12 @@ class Record(unittest.TestCase):
         ours = [run("crash-loop", i, "correct", 30 + i, "claude-code") for i in range(1, 6)]
         ours += [run("planted-logs-since", i, "partial", 60, "claude-code") for i in range(1, 6)]
         theirs = [run("crash-loop", i, "correct", 20 + i, "claude-code") for i in range(1, 6)]
-        kai = [run("crash-loop", i, "no_answer", 10, "kubectl-ai", "bedrock-claude", None)
-               for i in range(1, 4)]
+        other = [run("crash-loop", i, "no_answer", 10, "other-agent", "other-model", None)
+                 for i in range(1, 4)]
         self.paths = [
             results(self.root / "rb", "reliaburger", "claude_code.py", ours),
             results(self.root / "k8s-claude", "k8s", "claude_code.py", theirs),
-            results(self.root / "k8s-kai", "k8s", "kubectl_ai.py", kai),
+            results(self.root / "k8s-other", "k8s", "other_agent.py", other),
         ]
         self.out = self.root / "record"
         self.out.mkdir()
@@ -55,15 +55,23 @@ class Record(unittest.TestCase):
         rows = [line for line in crash.splitlines() if line.startswith("| ") and "---" not in line][1:]
         self.assertEqual(len(rows), 3)
         self.assertTrue(rows[0].startswith("| Reliaburger | Claude Code with `relish`"))
-        self.assertIn("| Kubernetes (k3s) | kubectl-ai | bedrock-claude | 3 |", self.text)
+        self.assertIn("| Kubernetes (k3s) | other-agent | other-model | 3 |", self.text)
 
     def test_a_cell_with_fewer_than_five_runs_is_flagged(self):
         self.assertIn("Cells without 5 runs:", self.text)
-        self.assertIn("crash-loop (kubectl-ai, Kubernetes (k3s)): 3 run(s)", self.text)
+        self.assertIn("crash-loop (other-agent, other-model, Kubernetes (k3s)): 3 run(s)", self.text)
 
     def test_cost_the_tool_didnt_report_says_so(self):
         self.assertIn("not reported (3 of 3 runs)", self.text)
-        self.assertIn("$2.50 total, $0.50 median", self.text)
+        self.assertIn("$2.50 total, $0.50 per run, $0.50 per correct answer", self.text)
+
+    def test_cost_per_correct_answer_counts_every_run_paid_for(self):
+        # Five runs at $0.50 with none correct: no correct answer to price.
+        planted = self.text.split("## planted-logs-since")[1].split("##")[0]
+        self.assertIn("$2.50 total, $0.50 per run, no correct answer", planted)
+
+    def test_the_record_says_whose_cost_it_is(self):
+        self.assertIn("Cost is what each client reported", self.text)
 
     def test_the_planted_bug_says_kubernetes_has_no_equivalent(self):
         planted = self.text.split("## planted-logs-since")[1].split("##")[0]
@@ -72,11 +80,42 @@ class Record(unittest.TestCase):
 
     def test_where_kubernetes_did_better_is_listed(self):
         better = self.text.split("## Where Kubernetes did better")[1]
-        self.assertIn("crash-loop, Claude Code with `kubectl` and the Kubernetes MCP server: "
-                      "a shorter median time (23 s against 33 s)", better)
+        self.assertIn("crash-loop, Claude Code with `kubectl` and the Kubernetes MCP server, "
+                      "claude-test: a shorter median time (23 s against 33 s)", better)
 
     def test_every_run_links_its_transcript_relative_to_the_record(self):
         self.assertIn("[run-1](../rb/crash-loop/run-1/solver.stdout)", self.text)
+
+
+class ManyModels(unittest.TestCase):
+    """The full run has three Claude models on each platform: each model is its own cell."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        paths = []
+        for model, rb, k8s in (("claude-opus-5-5", "correct", "correct"),
+                               ("claude-sonnet-5-5", "correct", "wrong"),
+                               ("claude-haiku-5-5", "partial", "correct")):
+            ours = [run("crash-loop", i, rb, 30, "claude-code", model) for i in range(1, 6)]
+            theirs = [run("crash-loop", i, k8s, 40, "claude-code", model) for i in range(1, 6)]
+            paths.append(results(self.root / f"rb-{model}", "reliaburger", "claude_code.py", ours))
+            paths.append(results(self.root / f"k8s-{model}", "k8s", "claude_code.py", theirs))
+        self.text = compare.render(paths, self.root)
+
+    def test_every_model_gets_a_row_on_each_platform(self):
+        crash = self.text.split("## crash-loop")[1].split("##")[0]
+        rows = [line for line in crash.splitlines() if line.startswith("| ") and "---" not in line][1:]
+        self.assertEqual(len(rows), 6)
+        for model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"):
+            self.assertEqual(sum(f"| {model} |" in row for row in rows), 2, model)
+        self.assertNotIn("Cells without", self.text)
+
+    def test_kubernetes_is_compared_with_the_same_model_on_reliaburger(self):
+        better = self.text.split("## Where Kubernetes did better")[1]
+        self.assertIn("crash-loop, Claude Code with `kubectl` and the Kubernetes MCP server, "
+                      "claude-haiku-5-5: more correct runs (5 against 0)", better)
+        self.assertNotIn("claude-sonnet-5-5: more correct", better)
+        self.assertNotIn("claude-opus-5-5: more correct", better)
 
 
 class Page(unittest.TestCase):

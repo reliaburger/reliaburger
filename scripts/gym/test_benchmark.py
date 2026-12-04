@@ -6,6 +6,7 @@ solver is fixtures/scripted_agent.py, an outside program that knows nothing
 of the gym but its contract. LiveBench runs the same agent against a real
 local cluster, or the k3s lab, when GYM_BENCH_LIVE names the platform.
 """
+import argparse
 import contextlib
 import copy
 import io
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import benchmark
 import claude_code
@@ -231,6 +233,69 @@ class DryRun(unittest.TestCase):
         self.assertIn(code, (0, 1))
 
 
+class Settings(unittest.TestCase):
+    """--effort, --budget-usd and --binary-source on `gym.py bench` (#2558)."""
+
+    def dry_run(self, *args):
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown):
+            gym.main(["bench", "--dry-run", "--out", tempfile.mkdtemp() + "/out", *args])
+        return json.loads(shown.getvalue())
+
+    def test_the_effort_and_budget_reach_the_solvers_environment(self):
+        plan = self.dry_run("--effort", "high", "--budget-usd", "0.25")
+        self.assertEqual(plan["solver_settings"],
+                         {"GYM_CLAUDE_EFFORT": "high", "GYM_CLAUDE_BUDGET_USD": "0.25"})
+
+    def test_a_budget_can_be_given_per_model(self):
+        plan = self.dry_run("--budget-usd", "claude-opus-5-5=1", "--budget-usd",
+                            "claude-sonnet-5-5=0.5", "--budget-usd", "claude-haiku-5-5=0.25")
+        self.assertEqual(plan["solver_settings"]["GYM_CLAUDE_BUDGET_USD"],
+                         "claude-opus-5-5=1,claude-sonnet-5-5=0.5,claude-haiku-5-5=0.25")
+
+    def test_a_budget_that_isnt_a_positive_number_is_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.dry_run("--budget-usd", "free")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.dry_run("--effort", "extreme")
+
+    def test_a_binary_source_is_planned_and_an_unknown_binary_refused(self):
+        plan = self.dry_run("--binary-source", "relish=published",
+                            "--binary-source", "bun=built:v0.3.5")
+        self.assertEqual(plan["binary_sources"], {"relish": {"obtained": "published", "tag": None},
+                                                  "bun": {"obtained": "built", "tag": "v0.3.5"}})
+        with self.assertRaises(SystemExit):
+            self.dry_run("--binary-source", "kubectl=published")
+
+    def test_a_local_pass_says_how_each_binary_was_obtained(self):
+        directory = Path(tempfile.mkdtemp())
+        target = directory / "target"
+        (target / "release").mkdir(parents=True)
+        elsewhere = directory / "downloads"
+        elsewhere.mkdir()
+        paths = {}
+        for name, where in (("relish", elsewhere), ("bun", target / "release"),
+                            ("testapp", target / "release")):
+            paths[name] = where / name
+            paths[name].write_text(f"#!/bin/sh\necho '{name} 0.3.5 (6c93075)'\n")
+            paths[name].chmod(0o755)
+        args = argparse.Namespace(
+            relish=str(paths["relish"]), bun=str(paths["bun"]), testapp=str(paths["testapp"]),
+            keep=False, port_base=0, plant_target_dir=str(directory / "plant"), check_patch=False)
+        with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}):
+            local = gym.LocalPass(args, [], directory / "out")
+            try:
+                found = local.provenance({"relish": ("published", None)})
+                unsaid = local.provenance({})
+            finally:
+                local.close()
+        self.assertEqual((found["relish"]["obtained"], found["relish"]["tag"]), ("published", "v0.3.5"))
+        self.assertEqual(found["bun"]["obtained"], "built")
+        self.assertIn("cargo target directory", found["testapp"]["detail"])
+        self.assertEqual(found["bun"]["commit"], "6c93075")
+        self.assertEqual(unsaid["relish"]["obtained"], "unstated")
+
+
 class Bench(unittest.TestCase):
     def setUp(self):
         self.directory = Path(tempfile.mkdtemp())
@@ -244,7 +309,8 @@ class Bench(unittest.TestCase):
         self.assertEqual(benchmark.validate(written), [])
         run = written["runs"][0]
         self.assertEqual(run["outcome"], "correct", json.dumps(run, indent=2))
-        self.assertEqual(run["tokens"], {"input": 0, "output": 0})
+        self.assertEqual(run["tokens"], {"input": 0, "output": 0, "cache_read": None,
+                                         "cache_write": None})
         self.assertIsNone(run["model"])
         self.assertEqual(run["unasked_changes"], [])
         # `wtf` exits 1 when it finds something critical, as it does here.
@@ -309,11 +375,61 @@ class Bench(unittest.TestCase):
                 "client_version": "1.2", "prompt_tokens": 1200, "completion_tokens": 300,
                 "cost_usd": 0.02})))
         run = document["runs"][0]
-        self.assertEqual(run["tokens"], {"input": 1200, "output": 300})
+        self.assertEqual(run["tokens"], {"input": 1200, "output": 300, "cache_read": None,
+                                         "cache_write": None})
+        self.assertIsNone(run["list_cost_usd"])
         self.assertEqual(run["model"], "model-x")
         self.assertEqual(run["cost_usd"], 0.02)
         self.assertEqual(document["solver"]["models"], ["model-x"])
         self.assertEqual(document["solver"]["client_version"], "1.2")
+
+    def test_the_result_says_whose_cost_it_is_and_works_out_the_list_price(self):
+        meta = {"solver": "claude-code", "model": "claude-opus-5-5", "prompt_tokens": 5000,
+                "cache_read_tokens": 3000, "cache_write_tokens": 1000, "completion_tokens": 300,
+                "cost_usd": 0.02, "list_cost_usd": 0.021,
+                "cost_source": "Claude Code's total_cost_usd", "effort": "medium",
+                "budget_usd": 1.0}
+        document, problems = bench_on_fakes(
+            "reliaburger", ["crash-loop"], self.directory / "priced",
+            solver=agent_solver_with(GYM_AGENT_META=json.dumps(meta)))
+        self.assertEqual(problems, [])
+        run = document["runs"][0]
+        self.assertEqual(run["tokens"], {"input": 5000, "output": 300, "cache_read": 3000,
+                                         "cache_write": 1000})
+        self.assertEqual((run["cost_usd"], run["list_cost_usd"]), (0.02, 0.021))
+        solver = document["solver"]
+        self.assertEqual(solver["cost_reported_by"], "Claude Code's total_cost_usd")
+        self.assertEqual((solver["efforts"], solver["budgets_usd"]),
+                         (["medium"], {"claude-opus-5-5": 1.0}))
+        self.assertEqual((run["effort"], run["budget_usd"]), ("medium", 1.0))
+
+    def test_cost_per_correct_answer_sits_beside_cost_per_run(self):
+        # Two scenarios, one right and one not: the wrong run's cost is
+        # spent all the same, so a correct answer costs both runs.
+        meta = json.dumps({"cost_usd": 0.1, "list_cost_usd": 0.12})
+        document, problems = bench_on_fakes(
+            "k8s", ["crash-loop", "report-redaction"], self.directory / "per-correct",
+            solver=agent_solver_with(GYM_AGENT_META=meta))
+        self.assertEqual(problems, [])
+        cost = document["cost"]
+        self.assertEqual((cost["runs"], cost["runs_with_cost"], cost["correct"]), (2, 2, 1))
+        self.assertAlmostEqual(cost["total_usd"], 0.2)
+        self.assertAlmostEqual(cost["per_run_usd"], 0.1)
+        self.assertAlmostEqual(cost["per_correct_usd"], 0.2)
+        self.assertAlmostEqual(cost["list_per_correct_usd"], 0.24)
+        crash = document["summary"]["crash-loop"]
+        self.assertAlmostEqual(crash["cost_usd_per_run"], 0.1)
+        self.assertAlmostEqual(crash["cost_usd_per_correct"], 0.1)
+        # The report scenario is partial on Kubernetes: no correct answer to divide by.
+        self.assertIsNone(document["summary"]["report-redaction"]["cost_usd_per_correct"])
+
+    def test_a_cost_missing_from_one_run_leaves_the_totals_unknown(self):
+        silent = solvers.CommandSolver([sys.executable, "-c", "import sys; sys.stdin.read()"])
+        document, _ = bench_on_fakes("reliaburger", ["crash-loop"], self.directory / "unknown",
+                                     solver=silent)
+        self.assertIsNone(document["cost"]["total_usd"])
+        self.assertIsNone(document["cost"]["per_correct_usd"])
+        self.assertEqual(document["cost"]["runs_with_cost"], 0)
 
     def test_a_solver_that_reports_nothing_gets_nulls_not_zeros(self):
         silent = solvers.CommandSolver([sys.executable, "-c", "import sys; sys.stdin.read()"])
@@ -322,7 +438,8 @@ class Bench(unittest.TestCase):
         self.assertEqual(problems, [])
         run = document["runs"][0]
         self.assertEqual(run["outcome"], "no_answer")
-        self.assertEqual(run["tokens"], {"input": None, "output": None})
+        self.assertEqual(run["tokens"], {"input": None, "output": None, "cache_read": None,
+                                         "cache_write": None})
         self.assertIsNone(run["cost_usd"])
 
     def test_a_harness_error_is_an_error_outcome_and_still_validates(self):
@@ -351,6 +468,65 @@ class Bench(unittest.TestCase):
         path.write_text(json.dumps(broken))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gym.main(["validate", str(path)]), 1)
+
+
+class Provenance(unittest.TestCase):
+    """How each binary was obtained (#2558): a release asset, or a local build of a tag."""
+
+    def test_a_source_names_a_binary_how_it_was_obtained_and_its_tag(self):
+        self.assertEqual(benchmark.parse_source("bun=built:v0.3.5"), ("bun", "built", "v0.3.5"))
+        self.assertEqual(benchmark.parse_source("relish=published"), ("relish", "published", None))
+        for wrong in ("bun", "bun=borrowed", "=built", "bun=built:"):
+            with self.assertRaises(SystemExit):
+                benchmark.parse_source(wrong)
+
+    def test_a_published_binary_takes_its_tag_and_commit_from_its_version(self):
+        found = benchmark.provenance("relish 0.3.5 (6c93075)", "published", repository=None)
+        self.assertEqual(found, {"obtained": "published", "version": "relish 0.3.5 (6c93075)",
+                                 "tag": "v0.3.5", "commit": "6c93075", "detail": None})
+
+    def test_a_build_of_a_tag_records_the_tags_commit(self):
+        repository = Path(tempfile.mkdtemp())
+        git = ["git", "-C", str(repository), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        subprocess.run([*git, "tag", "v9.9.9"], check=True)
+        head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        found = benchmark.provenance("testapp 9.9.9", "built", "v9.9.9", repository=repository)
+        self.assertEqual((found["obtained"], found["tag"], found["commit"]),
+                         ("built", "v9.9.9", head))
+        # A binary whose version names another commit than its stated tag is refused.
+        with self.assertRaises(SystemExit):
+            benchmark.provenance("bun 9.9.9 (0000000)", "built", "v9.9.9", repository=repository)
+
+    def test_a_binary_nobody_described_says_so(self):
+        found = benchmark.provenance("bun 0.3.5 (6c93075)", repository=None)
+        self.assertEqual((found["obtained"], found["tag"], found["commit"]),
+                         ("unstated", None, "6c93075"))
+
+    def test_the_result_carries_each_binarys_provenance(self):
+        binaries = {"bun": benchmark.provenance("bun 0.3.5 (6c93075)", "built", None,
+                                                repository=None, detail="cargo build --release")}
+        scenarios = benchmark.scenario_set("shared", "reliaburger", ["crash-loop"])
+        document, problems = gym.bench(
+            platform="reliaburger", set_name="shared", scenarios=scenarios,
+            solver=agent_solver(), solver_spec="command:agent", out=Path(tempfile.mkdtemp()) / "p",
+            runs=1, make_cluster=lambda nodes, work_dir: FakeCluster(
+                FACTS["crash-loop"], FIXTURES / "crash-loop.json"),
+            relish=fake_relish(Path(tempfile.mkdtemp())), tools=None, timeout=60, versions={},
+            sleep=lambda seconds: None, binaries=binaries)
+        self.assertEqual(problems, [])
+        self.assertEqual(document["platform"]["binaries"]["bun"]["obtained"], "built")
+
+    def test_the_lab_tools_are_published_assets_at_their_pins(self):
+        pins = {"K3S_VERSION": "v1.37.3+k3s1", "KUBECTL_VERSION": "v1.37.3",
+                "KUBERNETES_MCP_SERVER_VERSION": "0.1.3"}
+        found = benchmark.lab_provenance(pins)
+        self.assertEqual(set(found), {"k3s", "kubectl", "kubernetes-mcp-server"})
+        self.assertEqual(found["kubernetes-mcp-server"]["tag"], "v0.1.3")
+        self.assertEqual(found["k3s"]["tag"], "v1.37.3+k3s1")
+        self.assertTrue(all(entry["obtained"] == "published" for entry in found.values()))
 
 
 def agent_solver_with(**env):
