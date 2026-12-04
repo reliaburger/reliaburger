@@ -1458,7 +1458,7 @@ the machines'.
 check alone keeps the cluster's keys from others on the network,
 and you can't see the screens, so never suggest `--trust-lan` or `--yes`.
 Then go to step 5. `relish os upgrade` later updates every node: ask first. It's Alpha and
-drains nothing before 0.4.0.
+drains nothing before 0.4.1.
 
 ### 4. Install and build
 
