@@ -9,8 +9,9 @@ them as the scenario has nodes, as the Reliaburger side starts a fresh
 cluster.
 
 The admin kubeconfig never leaves the server VM: every admin command runs as
-`limactl shell gymk8s-1 sudo k3s kubectl ...`. The solver gets a service
-account in `gym-solver`, bound to `view` and `gym-cluster-read`
+`limactl shell gymk8s-1 sudo k3s kubectl ...`. `GYM_LAB_PREFIX` renames the
+VMs (`bench-gymk8s-1` and so on), as it does for lab.sh. The solver gets a
+service account in `gym-solver`, bound to `view` and `gym-cluster-read`
 (k8s/rbac.yaml), and a kubeconfig with its token that reaches the API server
 through the one port the lab forwards to the host.
 
@@ -20,6 +21,7 @@ fake that records what would have run (render, don't apply).
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 from cluster import ClusterError
@@ -27,7 +29,10 @@ from cluster import ClusterError
 GYM_DIR = Path(__file__).resolve().parent
 K8S_DIR = GYM_DIR / "k8s"
 LAB = K8S_DIR / "lab.sh"
-SERVER_VM = "gymk8s-1"
+DEFAULT_PREFIX = "gymk8s"
+# The prefixes lab.sh takes: a lowercase name that can't be a shell word or
+# one of the shared reliaburger-* development VMs.
+_PREFIX = re.compile(r"^[a-z][a-z0-9-]*$")
 API_SERVER = "https://127.0.0.1:16443"
 SOLVER_NAMESPACE = "gym-solver"
 AUDIT_LOG = "/var/lib/rancher/k3s/server/logs/audit.log"
@@ -51,11 +56,20 @@ def read_versions(path=K8S_DIR / "versions.env"):
     return pins
 
 
+def lab_prefix():
+    """The lab's VM name prefix: GYM_LAB_PREFIX, else gymk8s."""
+    prefix = os.environ.get("GYM_LAB_PREFIX") or DEFAULT_PREFIX
+    if not _PREFIX.match(prefix) or prefix.startswith("reliaburger"):
+        raise ClusterError(f"refusing GYM_LAB_PREFIX={prefix!r}: use lowercase letters, digits "
+                           "and dashes, starting with a letter")
+    return prefix
+
+
 def vm_for(node):
-    """The Lima VM behind a node name: gym-2 runs on gymk8s-2."""
+    """The Lima VM behind a node name: gym-2 runs on gymk8s-2 (with the default prefix)."""
     if not node.startswith("gym-") or not node[4:].isdigit():
         raise ClusterError(f"{node!r} isn't a lab node")
-    return f"gymk8s-{node[4:]}"
+    return f"{lab_prefix()}-{node[4:]}"
 
 
 def node_address(node):
@@ -178,13 +192,13 @@ class K3sCluster:
         return completed
 
     def on(self, vm, script):
-        if not vm.startswith("gymk8s-"):
+        if not re.fullmatch(re.escape(lab_prefix()) + r"-[123]", vm):
             raise ClusterError(f"refusing to touch VM {vm}")
         return [self.limactl, "shell", vm, "sudo", "sh", "-c", script]
 
     def admin(self, args):
         """The argv of an admin kubectl command, run on the server VM."""
-        return [self.limactl, "shell", SERVER_VM, "sudo", "k3s", "kubectl", *args]
+        return [self.limactl, "shell", vm_for("gym-1"), "sudo", "k3s", "kubectl", *args]
 
     def admin_json(self, args, what):
         completed = self._checked(self.admin([*args, "-o", "json"]), what)
@@ -290,7 +304,7 @@ class K3sCluster:
         return str(path)
 
     def audit(self, principal):
-        completed = self._checked(self.on(SERVER_VM, f"cat {AUDIT_LOG}"), "reading the audit log")
+        completed = self._checked(self.on(vm_for("gym-1"), f"cat {AUDIT_LOG}"), "reading the audit log")
         return solver_writes(completed.stdout.splitlines(), principal)
 
     def solver_env(self, kubeconfig_path):

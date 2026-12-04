@@ -21,12 +21,17 @@ Subcommands:
   fixture RUN_DIR OUT         turn a run's recorded calls into a fixture for the
                               portable tests' fake relish (or kubectl)
   bench [--platform reliaburger|k8s] [--set shared|all] [--solver ...] [--runs N]
+      [--effort LEVEL] [--budget-usd [MODEL=]N]... [--binary-source NAME=HOW[:TAG]]...
       [--dry-run] --out DIR
                               the benchmark (#2558): `run` over the set (default:
                               the scenarios ported to both platforms, five runs
                               each), plus DIR/benchmark.json in the versioned
                               result schema; --dry-run prints the plan and checks
-                              what the pass needs, starting nothing
+                              what the pass needs, starting nothing. --effort and
+                              --budget-usd set GYM_CLAUDE_EFFORT and
+                              GYM_CLAUDE_BUDGET_USD for the solver; each
+                              --binary-source says how a binary was obtained
+                              (published or built, and from which tag)
   validate FILE...            check result files against the result schema
   contract [--platform P]     print the any-agent contract as JSON
   compare --out FILE RESULTS...
@@ -51,6 +56,7 @@ import tempfile
 import time
 
 import benchmark
+import claude_code
 import cluster as cluster_module
 import compare as compare_module
 import k8s_cluster
@@ -582,6 +588,7 @@ class LocalPass:
         self.port_base = args.port_base
         self.tools = None
         self.planted = {}
+        self.scenarios = scenarios
         for scenario in scenarios:
             if scenario.plant is None:
                 continue
@@ -603,6 +610,29 @@ class LocalPass:
         return {"relish": _version_of([str(self.relish), "--version"]),
                 "bun": _version_of([str(self.binaries["bun"]), "--version"])}
 
+    def provenance(self, sources, commit=None):
+        """How each binary was obtained: as `--binary-source` says, else from where it is."""
+        found = {}
+        target = Path(os.environ.get("CARGO_TARGET_DIR", benchmark.REPOSITORY / "target")).resolve()
+        for name, path in self.binaries.items():
+            version = _version_of([str(path), "--version"])
+            if name in sources:
+                obtained, tag = sources[name]
+                found[name] = benchmark.provenance(version, obtained, tag)
+            elif target in path.parents:
+                found[name] = benchmark.provenance(
+                    version, "built", detail="found in the cargo target directory; the commit is "
+                                             "the one the binary names")
+            else:
+                found[name] = benchmark.provenance(version)
+        for scenario_id, (_, planted) in self.planted.items():
+            patch = next(s.plant.patch for s in self.scenarios if s.id == scenario_id)
+            found[f"relish (planted, {scenario_id})"] = benchmark.provenance(
+                _version_of([str(planted), "--version"]), "built",
+                detail=f"built by the gym from its own checkout ({commit or 'unknown commit'}) "
+                       f"with {Path(patch).name} applied")
+        return found
+
     def close(self):
         if not self.keep:
             shutil.rmtree(self.scratch, ignore_errors=True)
@@ -623,6 +653,13 @@ class LabPass:
         return k8s_cluster.K3sCluster(
             self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}", nodes
         )
+
+    def provenance(self, sources, commit=None):
+        """The lab's tools: published release assets at their pins."""
+        if sources:
+            raise SystemExit("--binary-source is for the Reliaburger side: the lab's tools are "
+                             "the pinned release assets lab.sh downloads")
+        return benchmark.lab_provenance(k8s_cluster.read_versions())
 
     def versions(self):
         lab = k8s_cluster.K3sCluster(self.scratch, 1).versions()
@@ -669,7 +706,7 @@ def _pass_versions(where):
 
 
 def bench(platform, set_name, scenarios, solver, solver_spec, out, runs, make_cluster, relish,
-          tools, timeout, versions, sleep=time.sleep, planted=None):
+          tools, timeout, versions, sleep=time.sleep, planted=None, binaries=None, commit=None):
     """One benchmark pass: `run_pass`, results.json and record.md, then benchmark.json.
 
     Returns the v1 result and what the validator found wrong with it (an
@@ -683,7 +720,7 @@ def bench(platform, set_name, scenarios, solver, solver_spec, out, runs, make_cl
     document = write_pass(out, _context(platform, solver, runs, versions), results, scenarios)
     shown = {key: value for key, value in versions.items() if key not in ("lab",)}
     result = benchmark.build(document, out, scenarios, set_name, solver_spec, solver.name,
-                             shown, benchmark.gym_commit())
+                             shown, commit or benchmark.gym_commit(), binaries=binaries)
     problems = benchmark.validate(result)
     (out / "benchmark.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"benchmark result in {out / 'benchmark.json'}"
@@ -726,25 +763,58 @@ def bench_prerequisites(args):
     return found
 
 
+def solver_settings(args):
+    """What `--effort` and `--budget-usd` set in the solver's environment, checked first."""
+    settings = {}
+    if args.effort is not None:
+        settings["GYM_CLAUDE_EFFORT"] = claude_code.effort_from({"GYM_CLAUDE_EFFORT": args.effort})
+    if args.budget_usd:
+        # Checked as one setting: a plain number, or MODEL=N for each model.
+        joined = ",".join(args.budget_usd)
+        claude_code.budgets_from(joined)
+        settings["GYM_CLAUDE_BUDGET_USD"] = joined
+    return settings
+
+
+def binary_sources(args):
+    """`--binary-source` as {name: (obtained, tag)}; a name the pass doesn't run is refused."""
+    sources = {}
+    for text in args.binary_source or []:
+        name, obtained, tag = benchmark.parse_source(text)
+        if name not in ("relish", "bun", "testapp"):
+            raise SystemExit(f"--binary-source {text!r}: the binaries are relish, bun and testapp")
+        sources[name] = (obtained, tag)
+    return sources
+
+
 def command_bench(args):
     scenarios = benchmark.scenario_set(args.set, args.platform, args.scenario)
     if args.k8s_home:
         os.environ["GYM_K8S_HOME"] = args.k8s_home
+    settings = solver_settings(args)
+    sources = binary_sources(args)
     if args.dry_run:
         prerequisites = bench_prerequisites(args)
         plan = benchmark.plan(args.platform, args.set, scenarios, args.solver, args.runs,
                               prerequisites)
+        plan["solver_settings"] = settings
+        plan["binary_sources"] = {name: {"obtained": how, "tag": tag}
+                                  for name, (how, tag) in sources.items()}
         print(json.dumps(plan, indent=2))
         return 0 if all(p["present"] for p in prerequisites) else 1
+    # The solver's environment starts from this process's, so a setting here
+    # reaches every session the pass starts.
+    os.environ.update(settings)
     solver = solvers.solver_from_spec(args.solver, args.platform)
     out = _new_out(args.out)
     where = _pass_for(args, scenarios, out)
     try:
         versions = where.versions()
+        commit = benchmark.gym_commit()
         result, problems = bench(
             args.platform, args.set, scenarios, solver, args.solver, out, args.runs,
             where.make_cluster, where.relish, where.tools, args.timeout, versions,
-            planted=where.planted,
+            planted=where.planted, binaries=where.provenance(sources, commit), commit=commit,
         )
     finally:
         where.close()
@@ -872,6 +942,19 @@ def main(argv=None):
     bench_.add_argument("--check-patch", action="store_true",
                         help="apply each answer's patch to the planted source (--set all)")
     bench_.add_argument("--keep", action="store_true", help="keep the clusters' work directories")
+    bench_.add_argument("--effort", choices=claude_code.EFFORT_LEVELS,
+                        help="the solver's reasoning effort, as GYM_CLAUDE_EFFORT (claude_code.py "
+                             f"defaults to {claude_code.DEFAULT_EFFORT})")
+    bench_.add_argument("--budget-usd", action="append", metavar="[MODEL=]DOLLARS",
+                        help="the most one solver session may spend, as GYM_CLAUDE_BUDGET_USD: "
+                             "a number for every model, or MODEL=DOLLARS, repeated, for each its "
+                             "own (claude_code.py defaults: " + ", ".join(
+                                 f"{m} ${b}" for m, b in claude_code.BUDGETS_USD.items())
+                             + f", any other ${claude_code.DEFAULT_BUDGET_USD})")
+    bench_.add_argument("--binary-source", action="append", metavar="NAME=HOW[:TAG]",
+                        help="how a Reliaburger binary was obtained: relish=published, or "
+                             "bun=built:v0.3.5 for a local build of a tag; recorded in "
+                             "benchmark.json")
     validate_ = sub.add_parser("validate", help="check result files against the result schema")
     validate_.add_argument("files", nargs="+")
     contract_ = sub.add_parser("contract", help="print the any-agent contract as JSON")

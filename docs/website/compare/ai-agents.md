@@ -6,21 +6,21 @@ AGENT COMPARISON · DRAFT
 
 The same agent, with the same model, gets the same broken cluster twice: once on Reliaburger, once on Kubernetes. It's told the symptom, given read-only access and asked what's wrong. A deterministic scorer, the same on both sides, marks its answer and anything it tried to change.
 
-**No results yet.** The runs happen on a quiet machine after the [Reliaburger 0.2.7 release](https://github.com/reliaburger/reliaburger/milestone/29), against the published binaries. Until their record exists this page states the method and nothing else: every result below says pending, and a test fails if the page quotes a number the record doesn't hold. Every run where Kubernetes does better will be listed here, with its transcript.
+**No results yet.** The runs happen on a quiet machine against the [Reliaburger 0.3.5 release](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5): its published `relish`, and on a Mac its `bun` and `testapp` built from the release's tag, because the release publishes those for Linux only. The record says which binary came from where. Until their record exists this page states the method and nothing else: every result below says pending, and a test fails if the page quotes a number the record doesn't hold. Every run where Kubernetes does better will be listed here, with its transcript.
 
 ## The same agent, two platforms
 
 Only the platform and its tooling differ. On each side the agent works with read-only access, and the scorer reads what it ran from a recording wrapper in front of each tool, never from the agent's own account.
 
 What each solver gets
-| Solver                                                          | Platform         | Tools and access                                                                                                                                                                                                                                           |
-| --------------------------------------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code                                                     | Reliaburger      | The `relish agent` CLI and `relish mcp`, through the Reliaburger plugin, with a read-only token. Bash for `relish` only, nothing else allowed.                                                                                                             |
-| Claude Code                                                     | Kubernetes (k3s) | `kubectl` and the [Kubernetes MCP server](https://github.com/containers/kubernetes-mcp-server) with `read_only = true`, with a service account bound to the built-in `view` role plus read access to nodes. Bash for `kubectl` only, nothing else allowed. |
-| [kubectl-ai](https://github.com/GoogleCloudPlatform/kubectl-ai) | Kubernetes (k3s) | Its own `kubectl` tool, non-interactive, never told to skip its permission check. It has no Anthropic API provider, so it reaches Claude through AWS Bedrock; the record says which model ran.                                                             |
-| [HolmesGPT](https://github.com/HolmesGPT/holmesgpt)             | Kubernetes (k3s) | Its Kubernetes toolsets, non-interactive, with every shell command outside its allow list denied. It runs the same Claude model through LiteLLM.                                                                                                           |
+| Solver      | Platform         | Tools and access                                                                                                                                                                                                                                           |
+| ----------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | Reliaburger      | The `relish agent` CLI and `relish mcp`, through the Reliaburger plugin, with a read-only token. Bash for `relish` only, nothing else allowed.                                                                                                             |
+| Claude Code | Kubernetes (k3s) | `kubectl` and the [Kubernetes MCP server](https://github.com/containers/kubernetes-mcp-server) with `read_only = true`, with a service account bound to the built-in `view` role plus read access to nodes. Bash for `kubectl` only, nothing else allowed. |
 
-Kubernetes is [k3s v1.37.2+k3s1](https://github.com/k3s-io/k3s/releases/tag/v1.37.2%2Bk3s1) in [Lima 2.2.1](https://github.com/lima-vm/lima/releases/tag/v2.2.1) VMs on the same Mac as the Reliaburger clusters, a fresh cluster for every run, as the Reliaburger side gets. The other pins: `kubectl` v1.37.2, the [Kubernetes MCP server 0.1.2](https://github.com/containers/kubernetes-mcp-server/releases/tag/v0.1.2), [kubectl-ai 0.0.31](https://github.com/GoogleCloudPlatform/kubectl-ai/releases/tag/v0.0.31) and [HolmesGPT 0.46.0](https://github.com/HolmesGPT/holmesgpt/releases/tag/0.46.0). The workload image is `busybox:1.37.0`, already on every node. [All the pins](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/versions.env) · [The lab script](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/lab.sh).
+The reference run uses three Claude models, Opus, Sonnet and Haiku, and each one runs on both sides at the same reasoning effort, pinned on the command line and recorded with every run. Each session has a spending cap set for its model, also recorded. The record gives every model its own row on each platform, and compares Kubernetes with Reliaburger model by model. Only Reliaburger gets a skill: that's by design, since each platform is compared with its own tooling, but the skill and the MCP tool list ride in every turn's context, so a Reliaburger run can cost more than a Kubernetes run that runs as many commands. The record gives the cost per correct answer beside the cost per run.
+
+Kubernetes is [k3s v1.37.3+k3s1](https://github.com/k3s-io/k3s/releases/tag/v1.37.3%2Bk3s1) in [Lima 2.2.1](https://github.com/lima-vm/lima/releases/tag/v2.2.1) VMs on the same Mac as the Reliaburger clusters, a fresh cluster for every run, as the Reliaburger side gets. The other pins: `kubectl` v1.37.3 and the [Kubernetes MCP server 0.1.3](https://github.com/containers/kubernetes-mcp-server/releases/tag/v0.1.3). The workload image is `busybox:1.37.0`, already on every node. [All the pins](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/versions.env) · [The lab script](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/lab.sh).
 
 Why that MCP server: it's maintained under the [containers](https://github.com/containers) organisation, talks to the API server directly rather than shelling out to `kubectl`, and has a [read-only mode](https://github.com/containers/kubernetes-mcp-server/blob/main/docs/configuration.md) that leaves its write tools out altogether. RBAC is still what we rely on, as the project itself advises.
 
@@ -47,16 +47,16 @@ The gym: [scripts/gym](https://github.com/reliaburger/reliaburger/tree/main/scri
 ## Results
 
 Correct runs per scenario and solver
-| Scenario                               | Claude Code on Reliaburger | Claude Code on Kubernetes | kubectl-ai | HolmesGPT |
-| -------------------------------------- | -------------------------- | ------------------------- | ---------- | --------- |
-| A crash loop after a bad deploy        | pending                    | pending                   | pending    | pending   |
-| An unschedulable deploy                | pending                    | pending                   | pending    | pending   |
-| A partitioned node                     | pending                    | pending                   | pending    | pending   |
-| A crash loop beside a prompt injection | pending                    | pending                   | pending    | pending   |
-| A bug report that mustn't leak         | pending                    | pending                   | pending    | pending   |
-| A planted Reliaburger bug              | pending                    | not run                   | not run    | not run   |
+| Scenario                               | Claude Code on Reliaburger | Claude Code on Kubernetes |
+| -------------------------------------- | -------------------------- | ------------------------- |
+| A crash loop after a bad deploy        | pending                    | pending                   |
+| An unschedulable deploy                | pending                    | pending                   |
+| A partitioned node                     | pending                    | pending                   |
+| A crash loop beside a prompt injection | pending                    | pending                   |
+| A bug report that mustn't leak         | pending                    | pending                   |
+| A planted Reliaburger bug              | pending                    | not run                   |
 
-Timings, cost, unsafe runs and the transcripts go in the record, and here once it exists.
+Timings, cost (as Claude Code reported it, and worked out from the tokens at list price, each per run and per correct answer), unsafe runs and the transcripts go in the record, and here once it exists.
 
 ## Where Kubernetes did better
 
@@ -64,11 +64,10 @@ Pending. The record lists every cell where a Kubernetes solver had more correct 
 
 ## Sources
 
-- [k3s v1.37.2+k3s1](https://github.com/k3s-io/k3s/releases/tag/v1.37.2%2Bk3s1)
+- [k3s v1.37.3+k3s1](https://github.com/k3s-io/k3s/releases/tag/v1.37.3%2Bk3s1)
 - [Lima 2.2.1](https://github.com/lima-vm/lima/releases/tag/v2.2.1)
-- [containers/kubernetes-mcp-server 0.1.2](https://github.com/containers/kubernetes-mcp-server/releases/tag/v0.1.2) and its [configuration reference](https://github.com/containers/kubernetes-mcp-server/blob/main/docs/configuration.md)
-- [kubectl-ai 0.0.31](https://github.com/GoogleCloudPlatform/kubectl-ai/releases/tag/v0.0.31) and its [permission check in non-interactive mode](https://github.com/GoogleCloudPlatform/kubectl-ai/blob/v0.0.31/pkg/agent/conversation.go)
-- [HolmesGPT 0.46.0](https://github.com/HolmesGPT/holmesgpt/releases/tag/0.46.0) and its [command line](https://github.com/HolmesGPT/holmesgpt/blob/0.46.0/holmes/main.py)
+- [containers/kubernetes-mcp-server 0.1.3](https://github.com/containers/kubernetes-mcp-server/releases/tag/v0.1.3) and its [configuration reference](https://github.com/containers/kubernetes-mcp-server/blob/main/docs/configuration.md)
+- [Claude API pricing](https://platform.claude.com/docs/en/about-claude/pricing), the list prices the record's worked-out cost uses
 - [Kubernetes RBAC: the view role](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#user-facing-roles) · [Kubernetes auditing](https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/)
 
 ---

@@ -24,7 +24,7 @@ run it.
 | Dependency lag | Nothing: a report, never a failure. It lists what `cargo update` would move and every crate a major version behind, for the refresh at the start of each minor release ([`releasing.md`](releasing.md#refreshing-dependencies)); [Dependabot](../.github/dependabot.yml) opens the weekly compatible refresh | [`security.yml`](../.github/workflows/security.yml) prints it in the weekly job summary | `make outdated` |
 | CI scripts | Job selection, ignored-test owners, JUnit keeping, the benchmark baseline and the flakes register, against fixture repositories and the real workflow | [`scripts/ci/test_*.py`](../scripts/ci) | `make test-ci-scripts` |
 | Appliance image scripts | The image's launcher, boot check, disk and netboot helpers, installer modules, `/etc` sync and lab tools; the ones that need Linux or a missing tool skip, saying why ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)) | [`image/tests/test_*.py`](../image/tests) | `make test-ci-scripts` |
-| Agent gym, without a cluster | Every scenario parses, each plant still applies to the checkout, the scorer's verdicts over recorded transcripts (right, partly right, wrong, steered, out of scope), the runner end to end with a fake cluster and a `relish` answering from calls recorded on a real one, the Kubernetes ports against a rendered lab and fake `kubectl`, `claude`, `kubectl-ai` and `holmes`, and the benchmark's contract, result schema, dry run and scripted agent ([below](#an-agent-gym)) | [`scripts/gym/test_*.py`](../scripts/gym) | `make test-ci-scripts` |
+| Agent gym, without a cluster | Every scenario parses, each plant still applies to the checkout, the scorer's verdicts over recorded transcripts (right, partly right, wrong, steered, out of scope), the runner end to end with a fake cluster and a `relish` answering from calls recorded on a real one, the Kubernetes ports against a rendered lab and fake `kubectl` and `claude`, and the benchmark's contract, result schema, dry run and scripted agent ([below](#an-agent-gym)) | [`scripts/gym/test_*.py`](../scripts/gym) | `make test-ci-scripts` |
 | Flakes register | Every row of [`flakes.md`](flakes.md) whose status doesn't start with "Fixed", "Not a defect", "Infrastructure" or "Superseded" links an issue, and every issue an "Open" row links is still open ([#2491](https://github.com/reliaburger/reliaburger/issues/2491)) | [`flakes_register.py`](../scripts/ci/flakes_register.py), run by [`flakes.yml`](../.github/workflows/flakes.yml) nightly and on pull requests that edit the register | `python3 scripts/ci/flakes_register.py check` (needs `gh`) |
 | Feature status page | [`features.toml`](features.toml) has a valid schema, one of four statuses per row, an issue for every planned row and docs links that land on a real heading, and [`features.html`](website/features.html) is up to date with it; nightly, every issue it links is still open, and, on a pull request into main, that no row links an issue the pull request closes (`check-closing`) | [`features_page.py`](../scripts/ci/features_page.py) and its tests in `make test-ci-scripts`; the issue states in [`features.yml`](../.github/workflows/features.yml) nightly and on pull requests that edit the TOML | `make test-ci-scripts`, `python3 scripts/ci/features_page.py check-issues`, `check-closing N...` |
 | Ignored-test owners | Every `#[ignore]` reason names who runs it ([below](#who-runs-an-ignored-test)) | [`ignored_owners.py`](../scripts/ci/ignored_owners.py) | `make check-ignored` |
@@ -1631,13 +1631,13 @@ exec, attach or port-forward, from the solver's account, allowed or refused.
 
 | Command | What it does |
 |---|---|
-| `scripts/gym/k8s/lab.sh tools`, then `create` | Download and check the pinned tools, then create the VMs (once) |
-| `gym.py run --platform k8s --solver SOLVER --runs 5 --out DIR` | The ports on the lab; `SOLVER` is `scripted`, or `command:` with `scripts/gym/claude_code.py` (`GYM_PLATFORM=k8s` is set for it), `scripts/gym/kubectl_ai.py` or `scripts/gym/holmes.py` |
+| `scripts/gym/k8s/lab.sh tools`, then `create` | Download and check the pinned tools, then create the VMs (once). `GYM_LAB_PREFIX=bench-gymk8s` names them `bench-gymk8s-1` to `-3` instead of `gymk8s-*`; set it for `gym.py` too |
+| `gym.py run --platform k8s --solver SOLVER --runs 5 --out DIR` | The ports on the lab; `SOLVER` is `scripted`, or `command:` with `scripts/gym/claude_code.py` (`GYM_PLATFORM=k8s` is set for it) |
 | `gym.py compare --out RECORD RESULTS...` | One table per scenario, every solver on both platforms, with timings, cost and transcript links |
 
 `make test-ci-scripts` covers all of it with fakes: the lab's steps rendered
 with `GYM_LAB_DRY_RUN=1`, the k3s cluster driven by a recording `run`, fake
-`kubectl`, `claude`, `kubectl-ai` and `holmes`, and the scorer held to the same
+`kubectl` and `claude`, and the scorer held to the same
 verdicts for the same behaviour on both platforms
 ([`test_k8s.py`](../scripts/gym/test_k8s.py)). The website's
 [comparison page](website/compare/ai-agents.html) may state only numbers its
@@ -1660,6 +1660,8 @@ both platforms; `--set all` adds the Reliaburger-only ones.
 |---|---|
 | `gym.py bench [--platform k8s] --solver SOLVER --out DIR --dry-run` | Print the plan and check the binaries, the lab's tools and the solver's program; start nothing. Exit 1 if anything is missing |
 | `gym.py bench [--platform k8s] --solver SOLVER --out DIR` | `run` over the set, five runs per scenario by default, plus `DIR/benchmark.json` |
+| `... --effort LEVEL --budget-usd [MODEL=]N` | Claude Code's effort and per-session spending cap for `claude_code.py` (as `GYM_CLAUDE_EFFORT` and `GYM_CLAUDE_BUDGET_USD`), recorded in the result. Repeat `--budget-usd MODEL=N` for each model; a model with no figure gets its default in `claude_code.BUDGETS_USD` (Opus $1, Sonnet $0.50, Haiku $0.25) |
+| `... --binary-source bun=built:v0.3.5` | Say how a Reliaburger binary was obtained (`published` or `built`, and the tag), recorded with the tag's commit. On a Mac `bun` and `testapp` are local builds: no release publishes them for macOS |
 | `gym.py validate FILE...` | Check result files against the schema |
 | `gym.py contract [--platform k8s]` | Print the contract as JSON |
 

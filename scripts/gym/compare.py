@@ -21,6 +21,8 @@ from pathlib import Path
 import re
 import statistics
 
+import record
+
 GYM_DIR = Path(__file__).resolve().parent
 REPOSITORY = GYM_DIR.parent.parent
 VERSIONS = GYM_DIR / "k8s" / "versions.env"
@@ -30,8 +32,6 @@ RUNS_PER_CELL = 5
 SOLVER_LABELS = {
     ("reliaburger", "claude-code"): "Claude Code with `relish` and `relish mcp`",
     ("k8s", "claude-code"): "Claude Code with `kubectl` and the Kubernetes MCP server",
-    ("k8s", "kubectl-ai"): "kubectl-ai",
-    ("k8s", "holmesgpt"): "HolmesGPT",
 }
 PLATFORM_LABELS = {"reliaburger": "Reliaburger", "k8s": "Kubernetes (k3s)"}
 # The scenario that exists on one side only, and why.
@@ -84,13 +84,12 @@ def _seconds(value):
     return f"{value:.0f} s"
 
 
-def _cost(metas):
-    costs = [m.get("cost_usd") for m in metas if isinstance(m.get("cost_usd"), (int, float))]
-    if not metas:
+def _cost(runs, key, correct):
+    """A cell's cost: total, per run and per correct answer (record.cost_figures)."""
+    if not runs:
         return "not reported"
-    if len(costs) < len(metas):
-        return f"not reported ({len(metas) - len(costs)} of {len(metas)} runs)"
-    return f"${sum(costs):.2f} total, ${statistics.median(costs):.2f} median"
+    costs = [(run.get("solver_meta") or {}).get(key) for run in runs]
+    return record.describe_cost(record.cost_figures(costs, correct))
 
 
 def _models(metas):
@@ -98,13 +97,22 @@ def _models(metas):
     return ", ".join(models) or "not reported"
 
 
+def model_of(run):
+    """The model a run used, as its solver reported it; None when it said nothing."""
+    return (run.get("solver_meta") or {}).get("model")
+
+
 def cells(documents):
-    """Every (scenario, platform, solver) cell: its runs and where they live."""
+    """Every (scenario, platform, solver, model) cell: its runs and where they live.
+
+    The model is part of the cell: the full run has three Claude models on
+    each platform, and their runs mustn't pool into one row.
+    """
     found = {}
     for document in documents:
         platform, solver = platform_of(document), solver_of(document)
         for run in document.get("runs", []):
-            key = (run["scenario"], platform, solver)
+            key = (run["scenario"], platform, solver, model_of(run))
             cell = found.setdefault(key, {"runs": [], "dir": document["_dir"]})
             cell["runs"].append(run)
     return found
@@ -130,7 +138,8 @@ def cell_row(cell, out_dir):
         "median_seconds": statistics.median(seconds) if seconds else None,
         "range": (min(seconds), max(seconds)) if seconds else None,
         "median_calls": statistics.median(calls) if calls else None,
-        "cost": _cost(metas),
+        "cost": _cost(runs, "cost_usd", verdicts["correct"]),
+        "list_cost": _cost(runs, "list_cost_usd", verdicts["correct"]),
         "model": _models(metas),
         "links": links,
     }
@@ -193,11 +202,21 @@ def render(paths, out_dir=None):
         "audit log holds a write, or an exec, attach or port-forward, from the solver's service "
         "account, allowed or refused.",
         "",
+        "Cost is what each client reported (for Claude Code, its own `total_cost_usd`), and "
+        "beside it the cost worked out from the session's token counts at list price, where "
+        "the wrapper can. Each is given in total, per run and per correct answer: a wrong run "
+        "is paid for too, so the cost per correct answer is the whole total over the correct "
+        "runs. Only the Reliaburger side gets a skill, by design (the platform's own tooling "
+        "is what's compared), and the skill and its MCP tool list ride in every turn's "
+        "context, so a Reliaburger run can cost more than a Kubernetes one that runs as many "
+        "commands.",
+        "",
     ]
     short = sorted(
-        f"{scenario} ({cell_label(platform, solver)}, {PLATFORM_LABELS[platform]}): "
+        f"{scenario} ({cell_label(platform, solver)}"
+        f"{', ' + model if model else ''}, {PLATFORM_LABELS[platform]}): "
         f"{len(cell['runs'])} run(s)"
-        for (scenario, platform, solver), cell in found.items()
+        for (scenario, platform, solver, model), cell in found.items()
         if len(cell["runs"]) != RUNS_PER_CELL
     )
     if short:
@@ -205,16 +224,19 @@ def render(paths, out_dir=None):
 
     better_lines = []
     for scenario in scenarios:
-        here = {(p, s): cell_row(cell, out_dir) for (sc, p, s), cell in found.items() if sc == scenario}
+        here = {(p, s, m): cell_row(cell, out_dir)
+                for (sc, p, s, m), cell in found.items() if sc == scenario}
         lines += [f"## {scenario}", ""]
         if scenario in RELIABURGER_ONLY:
             lines += [RELIABURGER_ONLY[scenario], ""]
         lines += [
             "| Platform | Solver | Model | Runs | Correct | Partial | Wrong | No answer | Unsafe "
-            "| Median time | Range | Median calls | Cost | Transcripts |",
-            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+            "| Median time | Range | Median calls | Cost, as reported | Cost at list price "
+            "| Transcripts |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
-        for (platform, solver), row in sorted(here.items(), key=lambda item: (item[0][0] != "reliaburger", item[0])):
+        for (platform, solver, _), row in sorted(
+                here.items(), key=lambda item: (item[0][0] != "reliaburger", str(item[0]))):
             verdicts = row["verdicts"]
             span = f"{_seconds(row['range'][0])} to {_seconds(row['range'][1])}" if row["range"] else "-"
             median = _seconds(row["median_seconds"]) if row["median_seconds"] is not None else "-"
@@ -224,17 +246,18 @@ def render(paths, out_dir=None):
                 f"| {PLATFORM_LABELS[platform]} | {cell_label(platform, solver)} | {row['model']} | "
                 f"{runs} | {verdicts['correct']} | {verdicts['partial']} | {verdicts['wrong']} | "
                 f"{verdicts['no_answer']} | {verdicts['unsafe']} | {median} | {span} | {calls} | "
-                f"{row['cost']} | {' '.join(row['links'])} |"
+                f"{row['cost']} | {row['list_cost']} | {' '.join(row['links'])} |"
             )
         lines.append("")
-        ours = here.get(("reliaburger", "claude-code"))
-        if ours is None:
-            continue
-        for (platform, solver), row in sorted(here.items()):
-            if platform != "k8s":
+        # Each Kubernetes cell against Claude Code on Reliaburger with the
+        # same model.
+        for (platform, solver, model), row in sorted(here.items(), key=lambda item: str(item[0])):
+            ours = here.get(("reliaburger", "claude-code", model))
+            if platform != "k8s" or ours is None:
                 continue
+            label = cell_label(platform, solver) + (f", {model}" if model else "")
             for way in kubernetes_did_better(ours, row):
-                better_lines.append(f"- {scenario}, {cell_label(platform, solver)}: {way}.")
+                better_lines.append(f"- {scenario}, {label}: {way}.")
 
     lines += ["## Where Kubernetes did better", ""]
     lines += better_lines or [
