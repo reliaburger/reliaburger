@@ -1,0 +1,176 @@
+{
+  "plan": {
+    "hollow_nodes": 500,
+    "council_members": 3,
+    "start_parallelism": 25,
+    "report_interval_secs": 5,
+    "steady_secs": 60,
+    "churn_fraction": 0.1
+  },
+  "host": "Apple M5 Max, 18 logical CPUs",
+  "started_at_unix": 1796064813,
+  "start_all_ms": 21057,
+  "gossip_converged_ms": 124607,
+  "council_sees_all_ms": 9,
+  "nodes_seeing_everyone": 500,
+  "peers_seen_min": 502,
+  "peers_seen_median": 502,
+  "council_voters": 3,
+  "hollow_voters": 0,
+  "replicas": 500,
+  "apply_ms": 26,
+  "first_replica_ms": 152,
+  "all_replicas_ms": 6105,
+  "small_applies": {
+    "count": 20,
+    "errors": 0,
+    "p50": 19.256,
+    "p90": 23.836,
+    "p99": 28.244,
+    "max": 28.244
+  },
+  "raft_commit": [
+    {
+      "phase": "council-alone",
+      "latency": {
+        "count": 9,
+        "errors": 0,
+        "p50": 19.146,
+        "p90": 27.632,
+        "p99": 27.632,
+        "max": 27.632
+      }
+    },
+    {
+      "phase": "join",
+      "latency": {
+        "count": 143,
+        "errors": 0,
+        "p50": 20.147,
+        "p90": 28.089,
+        "p99": 53.223,
+        "max": 56.104
+      }
+    },
+    {
+      "phase": "deploy",
+      "latency": {
+        "count": 10,
+        "errors": 0,
+        "p50": 29.508,
+        "p90": 50.55,
+        "p99": 54.026,
+        "max": 54.026
+      }
+    },
+    {
+      "phase": "steady",
+      "latency": {
+        "count": 58,
+        "errors": 0,
+        "p50": 19.475,
+        "p90": 25.659,
+        "p99": 33.705,
+        "max": 33.705
+      }
+    },
+    {
+      "phase": "churn",
+      "latency": {
+        "count": 24,
+        "errors": 0,
+        "p50": 19.627,
+        "p90": 33.251,
+        "p99": 62.847,
+        "max": 62.847
+      }
+    }
+  ],
+  "fleet_runtime_lag": [
+    {
+      "phase": "council-alone",
+      "probes": 190,
+      "late_ms_total": 461.07812399999983,
+      "late_ms_max": 3.85825
+    },
+    {
+      "phase": "join",
+      "probes": 2840,
+      "late_ms_total": 3952.535485,
+      "late_ms_max": 17.054333
+    },
+    {
+      "phase": "deploy",
+      "probes": 123,
+      "late_ms_total": 3436.340963,
+      "late_ms_max": 634.74125
+    },
+    {
+      "phase": "steady",
+      "probes": 1172,
+      "late_ms_total": 1378.5110700000014,
+      "late_ms_max": 2.996208
+    },
+    {
+      "phase": "churn",
+      "probes": 474,
+      "late_ms_total": 746.2802119999994,
+      "late_ms_max": 77.126667
+    }
+  ],
+  "resources": [
+    {
+      "phase": "council-alone",
+      "seconds": 9.090719458,
+      "council_cpu_percent": 0.8800183568485167,
+      "council_rss_mb_max": 46.328125,
+      "fleet_cpu_percent": 0.22000458921212918,
+      "fleet_rss_mb_max": 15.921875,
+      "load_average_max": 10.62
+    },
+    {
+      "phase": "join",
+      "seconds": 144.8774085,
+      "council_cpu_percent": 16.807313336226606,
+      "council_rss_mb_max": 616.25,
+      "fleet_cpu_percent": 94.79738864876231,
+      "fleet_rss_mb_max": 3475.046875,
+      "load_average_max": 9.7
+    },
+    {
+      "phase": "deploy",
+      "seconds": 9.22674225,
+      "council_cpu_percent": 21.676123010805902,
+      "council_rss_mb_max": 628.625,
+      "fleet_cpu_percent": 156.28484690791072,
+      "fleet_rss_mb_max": 3742.53125,
+      "load_average_max": 4.21
+    },
+    {
+      "phase": "steady",
+      "seconds": 58.659460125,
+      "council_cpu_percent": 20.23544024221447,
+      "council_rss_mb_max": 635.640625,
+      "fleet_cpu_percent": 120.93531009121267,
+      "fleet_rss_mb_max": 3939.40625,
+      "load_average_max": 3.91
+    },
+    {
+      "phase": "churn",
+      "seconds": 23.261756792,
+      "council_cpu_percent": 19.946902727466195,
+      "council_rss_mb_max": 640.203125,
+      "fleet_cpu_percent": 128.32220827906588,
+      "fleet_rss_mb_max": 3987.15625,
+      "load_average_max": 4.43
+    }
+  ],
+  "churn": {
+    "stopped_nodes": 50,
+    "replicas_lost": 71,
+    "detected_ms": 16140,
+    "rescheduled_ms": 17348,
+    "rejoined_ms": 7098
+  },
+  "stopped": null
+}

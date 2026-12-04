@@ -1,6 +1,6 @@
 <!-- Generated from docs/website/compare/coolify.html by `make agent-docs`: edit the page, not this file. -->
 
-APPLICATION DELIVERY / COOLIFY
+APPLICATION DELIVERY / COOLIFY · CHECKED AGAINST RELIABURGER 0.2.2
 
 # Reliaburger and Coolify
 
