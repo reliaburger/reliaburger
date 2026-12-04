@@ -1,6 +1,6 @@
 //! Live five-scenario chaos catalogue.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::bun::capabilities::Capability;
@@ -445,6 +445,55 @@ async fn resource_exhaustion_degrades_gracefully(context: TestContext) -> Result
     Ok(())
 }
 
+/// How long a chaos case waits for a node to list a redeploy as active.
+const DEPLOY_OBSERVE_WINDOW: Duration = Duration::from_secs(30);
+
+/// Which node watches a redeploy and which node dies under it (#2630).
+#[derive(Debug)]
+struct DeployFaultPlan {
+    observer: String,
+    operation: String,
+    target: String,
+}
+
+/// Plan the node fault for a redeploy from what each node listed.
+///
+/// A deploy operation is node-local: only a node whose own share of the
+/// rollout is still running lists it. That node observes, and the target is a
+/// non-leader that hosts the app and isn't the observer, so the observer
+/// outlives the fault. `Err` says what every node showed.
+fn plan_deploy_fault(
+    seen: &BTreeMap<String, Option<String>>,
+    hosting: &BTreeSet<String>,
+    leader: &str,
+) -> Result<DeployFaultPlan, String> {
+    let Some((observer, operation)) = seen
+        .iter()
+        .find_map(|(node, operation)| operation.as_ref().map(|operation| (node, operation)))
+    else {
+        let shown = seen
+            .iter()
+            .map(|(node, operation)| format!("{node}: {}", operation.as_deref().unwrap_or("none")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("no node listed the redeploy as active ({shown})"));
+    };
+    let target = hosting
+        .iter()
+        .find(|node| node.as_str() != leader && *node != observer)
+        .ok_or_else(|| {
+            format!(
+                "no non-leader node other than the observer {observer} hosts the app (leader {leader}, hosts: {})",
+                hosting.iter().cloned().collect::<Vec<_>>().join(", ")
+            )
+        })?;
+    Ok(DeployFaultPlan {
+        observer: observer.clone(),
+        operation: operation.clone(),
+        target: target.clone(),
+    })
+}
+
 async fn node_death_during_deploy_ends_clean(
     context: TestContext,
 ) -> crate::testkit::registry::CaseResult {
@@ -462,50 +511,65 @@ async fn node_death_during_deploy_ends_clean(
         .leader
         .ok_or_else(|| "council reported no leader".to_string())?;
     let clients = clients_by_node(&context).await?;
-    let mut target = None;
+    let mut hosting = BTreeSet::new();
     for (node, client) in &clients {
-        if node == &leader {
-            continue;
-        }
         if client.status().await.is_ok_and(|instances| {
             instances
                 .iter()
                 .any(|instance| instance.app_name == app && instance.namespace == context.namespace)
         }) {
-            target = Some((node.clone(), client.clone()));
-            break;
+            hosting.insert(node.clone());
         }
     }
-    let (target_node, target_client) =
-        target.ok_or_else(|| "no non-leader node hosts the deployment".to_string())?;
-    let (_, observer) = clients
-        .iter()
-        .find(|(node, _)| node.as_str() != target_node)
-        .map(|(node, client)| (node.as_str(), client.clone()))
-        .ok_or_else(|| "no deployment observer node".to_string())?;
 
-    let redeploy_context = context.clone();
-    let changed = container_spec(&context, app, 4, true);
-    let redeploy = tokio::spawn(async move { redeploy_context.apply(&changed).await });
-    let mut observed_operation = None;
-    while !redeploy.is_finished() && !context.deadline.remaining().is_zero() {
-        if let Ok(operations) = observer.deploy_operations().await
-            && let Some(operation) = operations.active_deploys.iter().find(|operation| {
-                operation
-                    .targets
-                    .iter()
-                    .any(|target| target.name == app && target.namespace == context.namespace)
-            })
-        {
-            observed_operation = Some(operation.id.clone());
-            break;
+    // `apply` returns once the cluster accepts the change, long before the
+    // rollout ends (0.2 s against about 3 minutes on the Wyse lab, #2630).
+    // The operation is node-local, so every node is asked until one lists it.
+    let applied_at = tokio::time::Instant::now();
+    context
+        .apply(&container_spec(&context, app, 4, true))
+        .await?;
+    let apply_took = applied_at.elapsed();
+    let window_ends = applied_at + DEPLOY_OBSERVE_WINDOW;
+    let mut seen: BTreeMap<String, Option<String>> =
+        clients.keys().map(|node| (node.clone(), None)).collect();
+    while !seen.values().any(Option::is_some)
+        && tokio::time::Instant::now() < window_ends
+        && !context.deadline.remaining().is_zero()
+    {
+        for (node, client) in &clients {
+            if let Ok(operations) = client.deploy_operations().await
+                && let Some(operation) = operations.active_deploys.iter().find(|operation| {
+                    operation
+                        .targets
+                        .iter()
+                        .any(|target| target.name == app && target.namespace == context.namespace)
+                })
+            {
+                seen.insert(node.clone(), Some(operation.id.to_string()));
+            }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let Some(observed_operation) = observed_operation else {
-        let _ = redeploy.await;
-        return unknown("the rolling deploy completed before a live operation could be observed");
+    let plan = match plan_deploy_fault(&seen, &hosting, &leader) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            return unknown(format!(
+                "{reason}; apply returned after {} ms",
+                apply_took.as_millis()
+            ));
+        }
     };
+    let (Some(observer), Some(target_client)) = (
+        clients.get(&plan.observer).cloned(),
+        clients.get(&plan.target).cloned(),
+    ) else {
+        return Err("planned deploy observer or target has no client"
+            .to_string()
+            .into());
+    };
+    let target_node = plan.target;
+    let observed_operation = crate::bun::deploy_operations::DeployOperationId::from(plan.operation);
 
     inject_node_fault(
         &context,
@@ -529,15 +593,11 @@ async fn node_death_during_deploy_ends_clean(
         .iter()
         .any(|operation| operation.id == observed_operation);
     if !overlap {
-        let _ = redeploy.await;
         clear_owned_faults(&context).await?;
         return unknown(
             "the deploy ended before the active operation and node fault could be observed together",
         );
     }
-    let _deploy_result = redeploy
-        .await
-        .map_err(|error| format!("redeploy task panicked: {error}"))?;
     clear_owned_faults(&context).await?;
     wait_for_node_state(&context, &observer, &target_node, &["alive"]).await?;
     context.wait_running_cluster(app, 4).await?;
@@ -830,6 +890,73 @@ mod tests {
         assert_eq!(
             fault_duration(Duration::from_secs(120)),
             Duration::from_secs(150)
+        );
+    }
+
+    fn sightings(entries: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
+        entries
+            .iter()
+            .map(|(node, operation)| (node.to_string(), operation.map(str::to_string)))
+            .collect()
+    }
+
+    fn hosts(nodes: &[&str]) -> std::collections::BTreeSet<String> {
+        nodes.iter().map(|node| node.to_string()).collect()
+    }
+
+    /// #2630: a deploy's operation is node-local. On the Wyse lab only one of
+    /// three nodes listed it, so the node that sees it must be the observer.
+    #[test]
+    fn deploy_fault_observes_through_the_node_that_lists_the_operation() {
+        let plan = plan_deploy_fault(
+            &sightings(&[("a", None), ("b", Some("deploy-1")), ("c", None)]),
+            &hosts(&["a", "b", "c"]),
+            "a",
+        )
+        .unwrap();
+        assert_eq!(plan.observer, "b");
+        assert_eq!(plan.operation, "deploy-1");
+        assert_eq!(plan.target, "c");
+    }
+
+    #[test]
+    fn deploy_fault_never_kills_the_leader_or_the_observer() {
+        let plan = plan_deploy_fault(
+            &sightings(&[("a", Some("deploy-4")), ("b", None), ("c", None)]),
+            &hosts(&["a", "b", "c"]),
+            "b",
+        )
+        .unwrap();
+        assert_eq!((plan.observer.as_str(), plan.target.as_str()), ("a", "c"));
+    }
+
+    #[test]
+    fn deploy_fault_targets_only_a_node_that_hosts_the_app() {
+        let error = plan_deploy_fault(
+            &sightings(&[("a", Some("deploy-4")), ("b", None), ("c", None)]),
+            &hosts(&["a", "b"]),
+            "b",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("no non-leader node other than the observer a hosts"),
+            "{error}"
+        );
+    }
+
+    /// The unknown verdict says what every node showed, so the next run
+    /// explains itself instead of needing a hand poll.
+    #[test]
+    fn deploy_fault_unseen_says_what_each_node_showed() {
+        let error = plan_deploy_fault(
+            &sightings(&[("a", None), ("b", None), ("c", None)]),
+            &hosts(&["a", "b", "c"]),
+            "a",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("no node listed the redeploy as active (a: none, b: none, c: none)"),
+            "{error}"
         );
     }
 }

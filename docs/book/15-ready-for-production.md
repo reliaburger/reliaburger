@@ -4464,6 +4464,21 @@ expected replicas return. The fifth case is worth spelling out. If the deploy
 finishes before the runner observes an active operation, we haven't tested
 "node death during a deploy". The result is `Unknown`, not an optimistic pass.
 
+On three Wyse 3040s, the case never got past `Unknown` (#2630), so that
+choice paid off. The runner watched for the operation only while its `apply`
+call was running, and `apply` returns as soon as the cluster accepts the
+change: 0.2 seconds, against a rollout of about three minutes. It also
+watched a single node, but a deploy operation is node-local. Only a node
+whose own share of the rollout is still going lists it, and on the lab that
+was one node in three. Polling every node by hand showed both problems. Now
+the case applies, then asks every node for up to 30 seconds, and the node
+that lists the operation becomes the observer. `plan_deploy_fault` then picks
+the victim: a node that hosts the app and is neither the leader nor the
+observer, so the observer outlives the fault. That choice is a plain function
+of what each node reported, so unit tests cover it without a cluster. If no
+node qualifies, the `Unknown` reason names what every node showed, so the
+next unexplained run explains itself.
+
 Could we run the five in parallel to save time? Individually acceptable blast
 radii don't compose. Failing one worker while another case isolates a council
 minority can turn two tidy experiments into one accidental outage. The chaos
