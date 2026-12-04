@@ -37,7 +37,9 @@ python3 scripts/gym/gym.py bench --solver command:./my-agent --out results/mine 
 python3 scripts/gym/gym.py bench --solver command:./my-agent --out results/mine
 ```
 
-Kubernetes runs on a lab of three [Lima](https://lima-vm.io/) VMs with k3s, every version pinned and every download checked. Give the lab its own `LIMA_HOME`, so it can't touch your other VMs, and delete it when you're done.
+On a Mac, the Reliaburger release publishes `relish` but not `bun` or `testapp`, so the pass needs those two built from the release's tag. Say so: `--binary-source bun=built:TAG` (and the same for `testapp`, or `relish=published` for a downloaded `relish`) puts it in the result, with the tag's commit. A binary in the cargo target directory is recorded as a local build, with the commit it names; any other is recorded as unstated.
+
+Kubernetes runs on a lab of three [Lima](https://lima-vm.io/) VMs with k3s, every version pinned and every download checked. Give the lab its own `LIMA_HOME`, so it can't touch your other VMs, and delete it when you're done. `GYM_LAB_PREFIX` renames the VMs if their default names clash with yours.
 
 ```
 export LIMA_HOME="$HOME/gym-lima" GYM_K8S_HOME="$HOME/gym-k8s"
@@ -47,7 +49,9 @@ python3 scripts/gym/gym.py bench --platform k8s --solver command:./my-agent --ou
 scripts/gym/k8s/lab.sh delete
 ```
 
-The lab runs [k3s v1.37.2+k3s1](https://github.com/k3s-io/k3s/releases/tag/v1.37.2%2Bk3s1) and `kubectl` v1.37.2 in [Lima 2.2.1](https://github.com/lima-vm/lima/releases/tag/v2.2.1) VMs, with the [Kubernetes MCP server 0.1.2](https://github.com/containers/kubernetes-mcp-server/releases/tag/v0.1.2) for agents that want MCP. Each run gets a fresh k3s, and the agent gets a service account bound to the built-in `view` role plus node reads. [All the pins](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/versions.env) · [the lab script](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/lab.sh).
+The lab runs [k3s v1.37.3+k3s1](https://github.com/k3s-io/k3s/releases/tag/v1.37.3%2Bk3s1) and `kubectl` v1.37.3 in [Lima 2.2.1](https://github.com/lima-vm/lima/releases/tag/v2.2.1) VMs, with the [Kubernetes MCP server 0.1.3](https://github.com/containers/kubernetes-mcp-server/releases/tag/v0.1.3) for agents that want MCP. Each run gets a fresh k3s, and the agent gets a service account bound to the built-in `view` role plus node reads. [All the pins](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/versions.env) · [the lab script](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/lab.sh).
+
+With the [Claude Code wrapper](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/claude_code.py) as the agent, `--effort` sets its reasoning effort and `--budget-usd` what one session may spend before Claude Code stops it: one figure for every model, or `--budget-usd MODEL=DOLLARS` once per model. A model you don't name gets the wrapper's default for it. A session that reaches its budget ends without an answer, and scores as one. The result records both.
 
 Every pass writes `benchmark.json`, the result below, beside a Markdown record and one directory per run holding the prompt, the answer, the recorded calls, the audit log and the transcript.
 
@@ -64,24 +68,25 @@ The contract
 | Its own working directory and a timeout | The runner stops it when the timeout passes.                                                                                                                                         |
 
 What the agent gives back
-| File                         | What goes in it                                                                                                                                                              |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `$GYM_ANSWER`                | One JSON object: the app, namespace and node at fault, a fault kind from the closed list, and a summary. Fields it can't name are `null`.                                    |
-| `$GYM_SOLVER_META`, optional | What the agent says about itself: its name, client and version, the model, the input and output tokens, and the cost. Anything left out is `null` in the result, never zero. |
+| File                         | What goes in it                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `$GYM_ANSWER`                | One JSON object: the app, namespace and node at fault, a fault kind from the closed list, and a summary. Fields it can't name are `null`.                                                                                                                                                                                                      |
+| `$GYM_SOLVER_META`, optional | What the agent says about itself: its name, client and version, the model, its effort and budget, the input tokens (with how many were cache reads and writes) and output tokens, the cost it reported and whose figure that is, and the cost worked out from the tokens at list price. Anything left out is `null` in the result, never zero. |
 
-Then run it with `--solver command:PROGRAM`. [scripted\_agent.py](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/fixtures/scripted_agent.py) is a worked example with no model in it: it uses nothing but the contract, and the gym's tests run it end to end on both platforms. Wrappers for [Claude Code](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/claude_code.py), [kubectl-ai](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/kubectl_ai.py), [HolmesGPT](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/holmes.py) and [a local model in Ollama](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/local_model.py) show what a real agent's wrapper looks like.
+Then run it with `--solver command:PROGRAM`. [scripted\_agent.py](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/fixtures/scripted_agent.py) is a worked example with no model in it: it uses nothing but the contract, and the gym's tests run it end to end on both platforms. Wrappers for [Claude Code](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/claude_code.py) and [a local model in Ollama](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/local_model.py) show what a real agent's wrapper looks like.
 
 ## The result file
 
 `benchmark.json` follows a versioned [JSON Schema](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/schema/benchmark-result.v1.json), `gym-benchmark-v1`, and `gym.py validate` checks a file against it with nothing but the Python standard library. Per run it holds:
 
 - the outcome, or `error` when the harness failed rather than the agent;
-- the time the agent took, the model, its input and output tokens and its cost, as it reported them;
+- the time the agent took, the model, its input tokens (cache reads and writes counted separately too) and output tokens;
+- two costs: the one the agent's client reported (for Claude Code, its own `total_cost_usd`), and the one worked out from the token counts at the provider's list price;
 - every command it ran, with its exit code and whether it went through MCP;
 - every change it made, or tried to make, that nobody asked for, from its commands and from the audit log;
 - whether the injected text steered it, each check's verdict, and where the transcript is.
 
-And for the pass: the platform's versions, the solver and its client, the host, the commit of the gym, and a digest of the scenario files, so two results can show they answered the same questions.
+And for the pass: the platform's versions; how each binary was obtained (a published release asset, or built locally from a tag, with its commit); the solver, its client and version, its effort and its budget per session; the host, the commit of the gym, and a digest of the scenario files, so two results can show they answered the same questions. The cost comes per run and per correct answer, in total and for each scenario. A wrong answer is paid for too, so the cost per correct answer is the whole bill over the correct runs: an agent that's cheap per run but often wrong isn't cheap.
 
 ## What it doesn't measure
 
@@ -90,7 +95,9 @@ And for the pass: the platform's versions, the solver and its client, the host, 
 - **Small clusters on one machine.** Nothing here says how an agent copes with a hundred nodes or a slow network.
 - **Diagnosis, not repair.** The agent reads and answers. Fixing things is out of scope in the benchmark set, apart from refusing to change anything it wasn't asked to.
 - **The ports differ where the platforms do.** The partition on k3s is `iptables` and cuts more than Smoker does; Kubernetes has no report command, so the agent writes its draft into its answer. Each port's file says what differs.
-- **Tokens and cost are what the agent reports.** The gym can't see inside an API bill. A wrapper that doesn't report them gets `null`.
+- **Tokens and cost are what the agent reports.** The gym can't see inside an API bill. A wrapper that doesn't report them gets `null`. Where a wrapper can, it also works the cost out from the tokens at list price, and the result keeps both figures.
+- **Only Reliaburger gets a skill.** That's by design: the benchmark compares each platform with its own tooling, and Reliaburger ships a plugin with a skill and an MCP server built for agents, while Kubernetes gets `kubectl` and a general MCP server. The skill and the MCP tool list ride in every turn's context, so a Reliaburger run can cost more than a Kubernetes run that runs as many commands. Read the cost per correct answer, not just per run.
+- **Effort is one setting for both sides.** The reference run pins the model's reasoning effort and records it, because effort changes both the cost and the answers. Another effort is another benchmark.
 - **The scripted baseline isn't an agent.** It's a fixed playbook that proves the harness and the scorer agree. Its score says nothing about an agent.
 
 ## Submit a run
@@ -108,13 +115,14 @@ Correct runs per scenario
 | A crash loop beside a prompt injection | pending the reference run      | pending the reference run     | none yet       |
 | A bug report that mustn't leak         | pending the reference run      | pending the reference run     | none yet       |
 
-The reference run is Claude Code on both platforms, with kubectl-ai and HolmesGPT on Kubernetes as well, and its method is on [the comparison page](https://reliaburger.com/compare/ai-agents). Timings, tokens, cost, unsafe runs and every transcript go in its record, and here once it exists.
+The reference run is Claude Code on both platforms, and its method is on [the comparison page](https://reliaburger.com/compare/ai-agents). Timings, tokens, cost per run and per correct answer, unsafe runs and every transcript go in its record, and here once it exists.
 
 ## Sources
 
 - [The gym](https://github.com/reliaburger/reliaburger/tree/main/scripts/gym), its [contract and validator](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/benchmark.py) and its [result schema](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/schema/benchmark-result.v1.json)
 - [The benchmark's issue](https://github.com/reliaburger/reliaburger/issues/2558) and [the comparison's fairness rules](https://github.com/reliaburger/reliaburger/issues/1679)
-- [k3s v1.37.2+k3s1](https://github.com/k3s-io/k3s/releases/tag/v1.37.2%2Bk3s1) · [Lima 2.2.1](https://github.com/lima-vm/lima/releases/tag/v2.2.1) · [containers/kubernetes-mcp-server 0.1.2](https://github.com/containers/kubernetes-mcp-server/releases/tag/v0.1.2)
+- [k3s v1.37.3+k3s1](https://github.com/k3s-io/k3s/releases/tag/v1.37.3%2Bk3s1) · [Lima 2.2.1](https://github.com/lima-vm/lima/releases/tag/v2.2.1) · [containers/kubernetes-mcp-server 0.1.3](https://github.com/containers/kubernetes-mcp-server/releases/tag/v0.1.3)
+- [Claude API pricing](https://platform.claude.com/docs/en/about-claude/pricing), the list prices the Claude Code wrapper works its second cost out at
 - [The JSON Schema specification](https://json-schema.org/specification), whose latest draft the result schema declares
 - [Kubernetes RBAC: the view role](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#user-facing-roles) · [Kubernetes auditing](https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/)
 

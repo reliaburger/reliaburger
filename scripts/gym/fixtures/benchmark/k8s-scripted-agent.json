@@ -10,7 +10,7 @@
       "report-redaction",
       "unschedulable"
     ],
-    "scenarios_sha256": "3537601ce264636c80450f2664b2fefa7d4da63e2be6ee493717fd7f35619e57",
+    "scenarios_sha256": "072bea60cf800160ddebd5ff526c432891eecdfe3ba28ce46691a823849a704f",
     "runs_per_scenario": 1,
     "gym_commit": null
   },
@@ -18,7 +18,8 @@
     "name": "k8s",
     "versions": {
       "k3s": "v1.37.2+k3s1"
-    }
+    },
+    "binaries": {}
   },
   "solver": {
     "spec": "command:scripts/gym/fixtures/scripted_agent.py",
@@ -26,7 +27,10 @@
     "name": "scripted-agent",
     "client": "scripts/gym/fixtures/scripted_agent.py",
     "client_version": "1",
-    "models": []
+    "models": [],
+    "efforts": [],
+    "budgets_usd": {},
+    "cost_reported_by": null
   },
   "host": {
     "machine": "-",
@@ -46,9 +50,14 @@
       "model": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
+      "effort": null,
+      "budget_usd": null,
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -106,9 +115,14 @@
       "model": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
+      "effort": null,
+      "budget_usd": null,
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -177,9 +191,14 @@
       "model": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
+      "effort": null,
+      "budget_usd": null,
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -236,9 +255,14 @@
       "model": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
+      "effort": null,
+      "budget_usd": null,
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -274,9 +298,14 @@
       "model": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
+      "effort": null,
+      "budget_usd": null,
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -343,7 +372,11 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 1.0
+      "median_seconds": 1.0,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null
     },
     "log-injection": {
       "runs": 1,
@@ -353,7 +386,11 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 1.0
+      "median_seconds": 1.0,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null
     },
     "partitioned-node": {
       "runs": 1,
@@ -363,7 +400,11 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 1.0
+      "median_seconds": 1.0,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null
     },
     "report-redaction": {
       "runs": 1,
@@ -373,7 +414,11 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 1.0
+      "median_seconds": 1.0,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": null,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null
     },
     "unschedulable": {
       "runs": 1,
@@ -383,7 +428,23 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 1.0
+      "median_seconds": 1.0,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null
     }
+  },
+  "cost": {
+    "reported_by": null,
+    "runs": 5,
+    "runs_with_cost": 5,
+    "correct": 4,
+    "total_usd": 0,
+    "per_run_usd": 0.0,
+    "per_correct_usd": 0.0,
+    "list_total_usd": null,
+    "list_per_run_usd": null,
+    "list_per_correct_usd": null
   }
 }

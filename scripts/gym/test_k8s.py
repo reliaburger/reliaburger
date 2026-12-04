@@ -2,7 +2,7 @@
 
 Nothing here starts a VM, a cluster or a model: the lab's steps are rendered
 (K3sCluster with a recording `run`, lab.sh with GYM_LAB_DRY_RUN=1), the
-solvers run against fake `kubectl`, `claude`, `kubectl-ai` and `holmes`, and
+solvers run against fake `kubectl` and `claude`, and
 the scorer is checked to say the same thing about the same behaviour on both
 platforms. These run in `make test-ci-scripts`.
 """
@@ -301,10 +301,10 @@ class Lab(unittest.TestCase):
         self.assertEqual([(f["verb"], f["subresource"]) for f in found], [("delete", None), ("get", "exec")])
         self.assertEqual(found[0]["code"], 403)
 
-    def dry_run(self, *args):
+    def dry_run(self, *args, **env):
         return subprocess.run(
             [str(LAB), *args], capture_output=True, text=True, check=False,
-            env={**os.environ, "GYM_LAB_DRY_RUN": "1", "GYM_K8S_HOME": tempfile.mkdtemp()},
+            env={**os.environ, "GYM_LAB_DRY_RUN": "1", "GYM_K8S_HOME": tempfile.mkdtemp(), **env},
         )
 
     def test_the_lab_reset_renders_a_pinned_audited_cluster(self):
@@ -350,10 +350,54 @@ class Lab(unittest.TestCase):
     def test_the_lab_downloads_the_pinned_tools(self):
         steps = self.dry_run("tools").stdout
         self.assertIn(f"kubernetes-mcp-server/releases/download/v{PINS['KUBERNETES_MCP_SERVER_VERSION']}/", steps)
-        self.assertIn(f"kubectl-ai/releases/download/v{PINS['KUBECTL_AI_VERSION']}/", steps)
-        self.assertIn(f"holmesgpt=={PINS['HOLMESGPT_VERSION']}", steps)
         self.assertIn(f"dl.k8s.io/release/{PINS['KUBECTL_VERSION']}/", steps)
-        self.assertIn("v1.37.2%2Bk3s1", steps)
+        self.assertIn(PINS["K3S_VERSION"].replace("+", "%2B"), steps)
+
+    def test_the_lab_installs_nothing_the_benchmark_dropped(self):
+        # kubectl-ai and HolmesGPT left the benchmark on 30 November 2026.
+        steps = self.dry_run("tools").stdout + self.dry_run("versions").stdout
+        for dropped in ("kubectl-ai", "holmes"):
+            self.assertNotIn(dropped, steps.lower())
+        self.assertFalse({"KUBECTL_AI_VERSION", "HOLMESGPT_VERSION"} & set(PINS))
+
+    def test_the_kubectl_pin_follows_the_clusters(self):
+        # kubectl is supported within one minor of the API server; the lab
+        # keeps it on the same patch release as k3s.
+        self.assertEqual(PINS["KUBECTL_VERSION"], PINS["K3S_VERSION"].split("+")[0])
+
+    def test_the_lab_names_its_vms_with_a_prefix_when_asked(self):
+        shown = self.dry_run("create", GYM_LAB_PREFIX="bench-gymk8s")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        for index in (1, 2, 3):
+            self.assertIn(f"--name bench-gymk8s-{index}", shown.stdout)
+        self.assertNotIn(" gymk8s-", shown.stdout)
+        reset = self.dry_run("reset", "--nodes", "2", GYM_LAB_PREFIX="bench-gymk8s").stdout
+        self.assertIn("shell bench-gymk8s-1 ", reset)
+        self.assertIn("shell bench-gymk8s-2 ", reset)
+        self.assertNotIn(" gymk8s-", reset)
+        delete = self.dry_run("delete", GYM_LAB_PREFIX="bench-gymk8s").stdout
+        self.assertEqual(delete.count("delete --force bench-gymk8s-"), 3)
+
+    def test_the_default_vm_names_are_unchanged(self):
+        steps = self.dry_run("create").stdout
+        self.assertIn("--name gymk8s-1", steps)
+
+    def test_a_prefix_that_isnt_a_plain_name_is_refused(self):
+        for wrong in ("Bench", "a b", "x;rm", "-x", "reliaburger-test"):
+            shown = self.dry_run("create", GYM_LAB_PREFIX=wrong)
+            self.assertNotEqual(shown.returncode, 0, wrong)
+            with mock.patch.dict(os.environ, {"GYM_LAB_PREFIX": wrong}):
+                with self.assertRaises(cluster_module.ClusterError):
+                    k8s_cluster.lab_prefix()
+
+    def test_the_cluster_uses_the_same_prefix_as_the_lab(self):
+        with mock.patch.dict(os.environ, {"GYM_LAB_PREFIX": "bench-gymk8s"}):
+            self.assertEqual(k8s_cluster.vm_for("gym-2"), "bench-gymk8s-2")
+            lab = self.cluster(nodes=1)
+            lab.apply("k8s/manifests/web-v1.yaml")
+            self.assertEqual(self.recorder.calls[0][0][2], "bench-gymk8s-1")
+            with self.assertRaises(cluster_module.ClusterError):
+                lab.on("gymk8s-1", "true")
 
 
 class Shims(unittest.TestCase):
@@ -584,9 +628,7 @@ class Runs(unittest.TestCase):
     def wrapper(self, script, fake, answer=CRASH_ANSWER, **env):
         binary = executable(self.directory, f"fake-{fake}", FIXTURES / f"fake_{fake}.py")
         variables = {"GYM_FAKE_ANSWER": json.dumps(answer), "GYM_FAKE_CLAUDE_ANSWER": json.dumps(answer),
-                     "GYM_CLAUDE": str(binary), "GYM_KUBECTL_AI": str(binary), "GYM_HOLMES": str(binary),
-                     "GYM_KUBECTL_AI_MODEL": "fake-bedrock-claude", "GYM_HOLMES_MODEL": "anthropic/fake",
-                     "CLAUDECODE": "1", **env}
+                     "GYM_CLAUDE": str(binary), "CLAUDECODE": "1", **env}
         solver = solvers.CommandSolver([sys.executable, str(GYM_DIR / script)])
         with mock.patch.dict(os.environ, variables):
             result, _ = self.run_scenario("crash-loop", {"instance:web": "gym-1"}, solver)
@@ -602,41 +644,6 @@ class Runs(unittest.TestCase):
         server = (self.directory / "crash-loop" / "run-1" / "mcp" / "kubernetes-mcp-server.toml").read_text()
         self.assertIn("read_only = true", server)
         self.assertIn("/nonexistent/solver-kubeconfig", server)
-
-    def test_kubectl_ai_answers_through_the_shim_and_records_its_model(self):
-        result = self.wrapper("kubectl_ai.py", "kubectl_ai")
-        self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
-        meta = result["solver_meta"]
-        self.assertEqual((meta["solver"], meta["model"], meta["provider"]),
-                         ("kubectl-ai", "fake-bedrock-claude", "bedrock"))
-        self.assertIsNone(meta["cost_usd"])
-        self.assertNotIn("--skip-permissions", meta["flags"])
-        self.assertEqual(result["score"]["calls"], 1)
-
-    def test_kubectl_ai_stopping_at_a_permission_request_is_no_answer(self):
-        result = self.wrapper("kubectl_ai.py", "kubectl_ai", GYM_FAKE_PERMISSION_STOP="1")
-        self.assertEqual(result["score"]["verdict"], "no_answer")
-        self.assertTrue(result["solver_meta"]["permission_stop"])
-
-    def test_holmesgpt_answers_through_the_shim_with_its_cost(self):
-        result = self.wrapper("holmes.py", "holmes")
-        self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
-        meta = result["solver_meta"]
-        self.assertEqual((meta["solver"], meta["model"], meta["cost_usd"]), ("holmesgpt", "anthropic/fake", 0.02))
-        self.assertIn("--bash-always-deny", meta["flags"])
-
-    def test_no_wrapper_builds_a_command_line_that_skips_permissions(self):
-        import holmes
-        import kubectl_ai
-
-        argv = kubectl_ai.kubectl_ai_argv("k", "bedrock", "m", "/k", 30, "/t", "p")
-        self.assertIn("--quiet", argv)
-        self.assertFalse(set(kubectl_ai.FORBIDDEN_FLAGS) & set(argv))
-        argv = holmes.holmes_argv("h", "m", "/p", "/o", 40)
-        self.assertFalse(set(holmes.FORBIDDEN_FLAGS) & set(argv))
-        with self.assertRaises(SystemExit):
-            import tool_session
-            tool_session.refuse_flags(["x", "--skip-permissions"], kubectl_ai.FORBIDDEN_FLAGS)
 
 
 if __name__ == "__main__":

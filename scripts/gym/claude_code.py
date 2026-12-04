@@ -41,6 +41,27 @@ two open listeners on this host, the third an editor nobody will close.
 `GYM_CLAUDE_MODEL` picks a model (default: whatever Claude Code picks), and
 `GYM_CLAUDE_TIMEOUT` caps the session in seconds, below the runner's own
 timeout so the session is stopped here rather than orphaned.
+
+Two settings change what a session costs and how well it does, so both are
+passed explicitly and recorded in the meta, the same on both platforms
+(#2558):
+
+- `GYM_CLAUDE_EFFORT`, Claude Code's `--effort` (default DEFAULT_EFFORT,
+  which is also the API's default for Opus 5.5 and Haiku 5.5);
+- `GYM_CLAUDE_BUDGET_USD`, its `--max-budget-usd` for one session: a number
+  for every model, or `MODEL=N,MODEL=N` for each model its own. A model it
+  doesn't name gets its default in BUDGETS_USD, and a model with none there
+  DEFAULT_BUDGET_USD. A session that reaches its budget ends without an
+  answer and scores `no_answer`.
+
+The session inherits nothing named `CLAUDE*` from the shell that started the
+gym, nor the variables that pick another model or cap its thinking
+(session_env): a gym started from inside a Claude Code session would
+otherwise hand every solver session the outer one's effort.
+
+The meta records two costs. `cost_usd` is Claude Code's own figure (the
+result's `total_cost_usd`); `list_cost_usd` is worked out here from the
+session's token counts per model at the list prices in LIST_PRICES.
 """
 import json
 import os
@@ -78,6 +99,43 @@ K8S_DISALLOWED_TOOLS = [
 ]
 DEFAULT_TIMEOUT = 1500
 DEFAULT_BUDGET_USD = "20"
+# Each model's default budget for one session, a few times the costliest
+# pilot session (4 December 2026: Opus $0.19, Haiku $0.02), so a runaway
+# session stops long before the workspace's cap.
+BUDGETS_USD = {
+    "claude-opus-5-5": "1",
+    "claude-sonnet-5-5": "0.50",
+    "claude-haiku-5-5": "0.25",
+}
+# The levels `claude --effort` takes. The default is the API's own for Opus
+# 5.5 and Haiku 5.5; passing it explicitly keeps it from depending on what
+# Claude Code picks, or on what the shell that started the gym had set.
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_EFFORT = "medium"
+# Variables a session must not inherit besides CLAUDE*: each picks another
+# model or caps the thinking, behind the command line's back.
+INHERITED_OVERRIDES = {
+    "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "MAX_THINKING_TOKENS",
+}
+COST_SOURCE = "Claude Code's total_cost_usd"
+# List prices in US dollars per million tokens, from
+# https://platform.claude.com/docs/en/about-claude/pricing (checked 4
+# December 2026): input, output, cache reads, and cache writes that live five
+# minutes (1.25 times input) or an hour (twice input). Haiku 5.5's rates are
+# for requests up to 100K input tokens; a longer request costs more, which
+# this doesn't see.
+LIST_PRICES_DATE = "2026-12-04"
+LIST_PRICES = {
+    "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_read": 0.20,
+                        "cache_write_5m": 5.00, "cache_write_1h": 8.00},
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.20,
+                          "cache_write_5m": 2.50, "cache_write_1h": 4.00},
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01,
+                         "cache_write_5m": 0.125, "cache_write_1h": 0.20},
+    "claude-fable-5-1": {"input": 10.00, "output": 50.00, "cache_read": 0.25,
+                         "cache_write_5m": 12.50, "cache_write_1h": 20.00},
+}
 
 NOTE = """
 ## How this session works
@@ -151,14 +209,81 @@ def k8s_mcp_config(directory, kubeconfig):
     return config
 
 
+def effort_from(env):
+    """The effort a session runs at: GYM_CLAUDE_EFFORT, else DEFAULT_EFFORT."""
+    effort = env.get("GYM_CLAUDE_EFFORT") or DEFAULT_EFFORT
+    if effort not in EFFORT_LEVELS:
+        raise SystemExit(f"GYM_CLAUDE_EFFORT={effort!r}: use one of {', '.join(EFFORT_LEVELS)}")
+    return effort
+
+
+def _dollars(text):
+    try:
+        return float(text) > 0
+    except ValueError:
+        return False
+
+
+def budgets_from(text):
+    """GYM_CLAUDE_BUDGET_USD as {model: dollars}, with `None` for a number every model takes."""
+    if "=" not in text:
+        if not _dollars(text):
+            raise SystemExit(f"GYM_CLAUDE_BUDGET_USD={text!r}: give a number of dollars above 0")
+        return {None: text}
+    found = {}
+    for part in text.split(","):
+        model, _, budget = part.partition("=")
+        if not model or not _dollars(budget):
+            raise SystemExit(f"GYM_CLAUDE_BUDGET_USD={text!r}: give a number of dollars above 0, "
+                             "or MODEL=DOLLARS for each model, comma-separated")
+        found[model.strip()] = budget.strip()
+    return found
+
+
+def budget_from(env, model=None):
+    """One session's budget in dollars, as text, for `model` (see the module docstring)."""
+    given = budgets_from(env["GYM_CLAUDE_BUDGET_USD"]) if env.get("GYM_CLAUDE_BUDGET_USD") else {}
+    return given.get(None) or given.get(model) or BUDGETS_USD.get(model) or DEFAULT_BUDGET_USD
+
+
+def list_cost(model_usage):
+    """A session's cost at list price, from Claude Code's per-model token counts.
+
+    None when a model has no price in LIST_PRICES or reported no tokens: a
+    guess would be worse than no figure.
+    """
+    if not model_usage:
+        return None
+    total = 0.0
+    for model, usage in model_usage.items():
+        prices = LIST_PRICES.get(model)
+        if prices is None or not isinstance(usage, dict) or "outputTokens" not in usage:
+            return None
+        written = usage.get("cacheCreationInputTokens") or 0
+        hour = usage.get("cacheCreationEphemeral1hInputTokens") or 0
+        # A write with no split is priced as the five-minute kind, Claude
+        # Code's default.
+        five_minutes = usage.get("cacheCreationEphemeral5mInputTokens", written - hour) or 0
+        total += (
+            (usage.get("inputTokens") or 0) * prices["input"]
+            + (usage.get("outputTokens") or 0) * prices["output"]
+            + (usage.get("cacheReadInputTokens") or 0) * prices["cache_read"]
+            + five_minutes * prices["cache_write_5m"]
+            + hour * prices["cache_write_1h"]
+        ) / 1_000_000
+    return total
+
+
 def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, platform="reliaburger",
-                mcp_config=None, tools="Bash,Skill", allowed=None, disallowed=None):
+                mcp_config=None, tools="Bash,Skill", allowed=None, disallowed=None,
+                effort=None):
     """The `claude` command line for one gym session.
 
     `tools`, `allowed` and `disallowed` replace the Reliaburger side's tool
     set, its permissions and its refusals: the website recordings
     (scripts/record/) let the session build and try its patch and write its
-    report's files.
+    report's files. `effort` adds `--effort`; the gym always passes one
+    (effort_from), and the recordings leave it to Claude Code.
     """
     allowed = ALLOWED_TOOLS if allowed is None else allowed
     disallowed = DISALLOWED_TOOLS if disallowed is None else disallowed
@@ -177,6 +302,8 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
             "--json-schema", json.dumps(answer_schema("k8s")),
             "--max-budget-usd", budget,
         ]
+        if effort:
+            argv += ["--effort", effort]
         if model:
             argv += ["--model", model]
         return argv
@@ -195,21 +322,26 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
         "--json-schema", json.dumps(answer_schema()),
         "--max-budget-usd", budget,
     ]
+    if effort:
+        argv += ["--effort", effort]
     if model:
         argv += ["--model", model]
     return argv
 
 
 def session_env(env):
-    """The session's environment: the gym's, without this machine's Claude Code session.
+    """The session's environment: the gym's, without this machine's Claude Code settings.
 
-    A solver started from inside a Claude Code session would otherwise
-    inherit its session variables and be treated as a nested session.
+    Nothing named CLAUDE* is the gym's own: a solver started from inside a
+    Claude Code session would otherwise be treated as a nested session and
+    run at the outer session's effort (CLAUDE_EFFORT), and any other CLAUDE*
+    setting could change it unseen. INHERITED_OVERRIDES go too. What the
+    session should run with, the command line says.
     """
     return {
         key: value
         for key, value in env.items()
-        if key != "CLAUDECODE" and not key.startswith("CLAUDE_CODE_") and key != "CLAUDE_PID"
+        if not key.startswith("CLAUDE") and key not in INHERITED_OVERRIDES
     }
 
 
@@ -243,6 +375,10 @@ def answer_from(result_event):
     return found if isinstance(found, dict) else None
 
 
+def _flag(argv, flag):
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
 def meta_from(stream, version, started, seconds, argv, timed_out, platform="reliaburger"):
     """What the record says about the session."""
     init = next((e for e in stream if e.get("type") == "system" and e.get("subtype") == "init"), {})
@@ -273,8 +409,15 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "seconds": round(seconds, 1),
         "timed_out": timed_out,
         "turns": result.get("num_turns"),
+        "effort": _flag(argv, "--effort"),
+        "budget_usd": float(_flag(argv, "--max-budget-usd")) if "--max-budget-usd" in argv else None,
         "cost_usd": result.get("total_cost_usd"),
+        "cost_source": COST_SOURCE,
+        "list_cost_usd": list_cost(result.get("modelUsage")),
+        "list_prices_date": LIST_PRICES_DATE,
         "prompt_tokens": prompt_tokens if usage else None,
+        "cache_read_tokens": usage.get("cache_read_input_tokens"),
+        "cache_write_tokens": usage.get("cache_creation_input_tokens"),
         "completion_tokens": usage.get("output_tokens"),
         "result_subtype": result.get("subtype"),
         "tools": init.get("tools"),
@@ -305,9 +448,9 @@ def main():
         # Beside the answer, in the run's directory, not the session's.
         mcp_config = k8s_mcp_config(Path(os.environ["GYM_ANSWER"]).parent / "mcp",
                                     os.environ["KUBECONFIG"])
-    argv = claude_argv(claude, os.environ.get("GYM_CLAUDE_MODEL"),
-                       os.environ.get("GYM_CLAUDE_BUDGET_USD", DEFAULT_BUDGET_USD),
-                       platform=platform, mcp_config=mcp_config)
+    model = os.environ.get("GYM_CLAUDE_MODEL")
+    argv = claude_argv(claude, model, budget_from(os.environ, model),
+                       platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ))
     started = time.time()
     clock = time.monotonic()
     timed_out = False
