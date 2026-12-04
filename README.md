@@ -11,7 +11,7 @@ The whole container platform in one binary, designed for AI agents to install,
 operate, debug and improve. The platform team you need, in a box.
 <!-- hero:end -->
 
-**Status:** 0.3.4 was released on 30 November 2026. Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production.
+**Status:** 0.3.5 was released on 4 December 2026. Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production.
 
 ## Five minutes, zero to cluster
 
@@ -125,7 +125,7 @@ a read-only token of its own, so an agent never holds admin credentials.
 - **A terminal UI and a web dashboard:** run `relish` with no arguments, or `relish dashboard`. Scale an app with `+` and `-` on its Instances tab, or `relish scale web --replicas 3`; the next apply of its file puts back the file's count.
 - **The manual and the source in the binary:** `relish manual` and `relish source` work offline.
 
-[Everything 0.3.4 does](docs/README.md#whats-in-the-binary), what you
+[Everything 0.3.5 does](docs/README.md#whats-in-the-binary), what you
 don't have to install, and its [limits](docs/README.md#scope-and-limits) are
 in the documentation. The
 [feature status page](https://reliaburger.com/features) rates every

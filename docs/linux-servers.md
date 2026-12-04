@@ -137,8 +137,8 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH; the release has x86_64 and aarch64 builds" >&2 ;;
 esac
 
-# Release version to install (e.g. v0.3.4 or vX.Y.Z)
-VERSION="v0.3.4"
+# Release version to install (e.g. v0.3.5 or vX.Y.Z)
+VERSION="v0.3.5"
 BASE_URL="https://github.com/reliaburger/reliaburger/releases/download/${VERSION}"
 
 # Download binaries and SHA256SUMS into /tmp
@@ -165,7 +165,7 @@ relish --version
 ```
 
 Each prints its version and the commit it was built from, such as
-`bun 0.3.4 (91c86c8)`. Every node should print the same commit.
+`bun 0.3.5 (6c93075)`. Every node should print the same commit.
 
 *(Optional: If building from source instead of using pre-built releases, install
 `build-essential clang llvm libbpf-dev` (the static job executor helpers need a
@@ -603,8 +603,8 @@ curl -fsSL https://reliaburger.com/install.sh | sh -s -- --install-only
 # The macOS build is Apple silicon only (arm64)
 ARCH="aarch64"
 
-# Release version to install (e.g. v0.3.4 or vX.Y.Z)
-VERSION="v0.3.4"
+# Release version to install (e.g. v0.3.5 or vX.Y.Z)
+VERSION="v0.3.5"
 BASE_URL="https://github.com/reliaburger/reliaburger/releases/download/${VERSION}"
 
 # Download relish binary and SHA256SUMS into /tmp

@@ -40,7 +40,7 @@ For book, manual or website prose, follow [docs/book/STYLE.md](docs/book/STYLE.m
 
 ### 1. Follow the Plan
 
-Every roadmap phase is done; 0.1.0 was released on 29 September 2026, 0.1.1 on 30 September, 0.1.2 on 1 October, 0.1.3 and 0.1.4 on 3 October, 0.1.5 on 6 October, 0.1.6 on 7 October, 0.2.0 ("A million jobs") on 16 October, 0.2.1 (cluster safety) on 21 October, 0.2.2 (UX polish) on 25 October, 0.2.3 (two billion a day) on 28 October, 0.2.4 (extension points) on 30 October, 0.2.5 (bugs an outside evaluation found) on 3 November, 0.2.6 (setup over SSH) on 6 November, 0.2.7 ("Built for humans and their agents") on 7 November, 0.2.8 ("Agents you can trust, built faster") on 12 November and 0.3.0 ("Bare metal in an hour") on 20 November, 0.3.1 (gate follow-ups) on 21 November, 0.3.2 (Wyse lab fixes) on 23 November, 0.3.3 (loose ends before outside testers) on 27 November, 0.3.4 ("the November audit") on 30 November and 0.3.5 ("Proof") on 3 December 2026. Status lives in [docs/roadmap.md](docs/roadmap.md) plus the GitHub milestones and issues it links: read its release list and "Known gaps" before starting. Releases after 0.1.0 follow its [release order](docs/roadmap.md#releases-after-010): one headline feature per minor release. The docs-only "Positioning" milestone ([milestone](https://github.com/reliaburger/reliaburger/milestone/38)) is next, then 0.4.0 ("Planned maintenance", [milestone](https://github.com/reliaburger/reliaburger/milestone/7)). Releases go out as soon as they're ready and verified, with no target dates before 1.0 (maintainer decision, 6 November 2026). New work goes through a dated plan in `docs/plans/`; the plans that led to 0.1.0 are history in `docs/plans/archive/`. Releases follow [docs/releasing.md](docs/releasing.md).
+Every roadmap phase is done; 0.1.0 was released on 29 September 2026, 0.1.1 on 30 September, 0.1.2 on 1 October, 0.1.3 and 0.1.4 on 3 October, 0.1.5 on 6 October, 0.1.6 on 7 October, 0.2.0 ("A million jobs") on 16 October, 0.2.1 (cluster safety) on 21 October, 0.2.2 (UX polish) on 25 October, 0.2.3 (two billion a day) on 28 October, 0.2.4 (extension points) on 30 October, 0.2.5 (bugs an outside evaluation found) on 3 November, 0.2.6 (setup over SSH) on 6 November, 0.2.7 ("Built for humans and their agents") on 7 November, 0.2.8 ("Agents you can trust, built faster") on 12 November and 0.3.0 ("Bare metal in an hour") on 20 November, 0.3.1 (gate follow-ups) on 21 November, 0.3.2 (Wyse lab fixes) on 23 November, 0.3.3 (loose ends before outside testers) on 27 November, 0.3.4 ("the November audit") on 30 November and 0.3.5 ("Proof") on 4 December 2026. Status lives in [docs/roadmap.md](docs/roadmap.md) plus the GitHub milestones and issues it links: read its release list and "Known gaps" before starting. Releases after 0.1.0 follow its [release order](docs/roadmap.md#releases-after-010): one headline feature per minor release. 0.4.0 ("Planned maintenance", [milestone](https://github.com/reliaburger/reliaburger/milestone/7)) is next, after a pause for the docs-only "Positioning" milestone ([milestone](https://github.com/reliaburger/reliaburger/milestone/38)). Releases go out as soon as they're ready and verified, with no target dates before 1.0 (maintainer decision, 6 November 2026). New work goes through a dated plan in `docs/plans/`; the plans that led to 0.1.0 are history in `docs/plans/archive/`. Releases follow [docs/releasing.md](docs/releasing.md).
 
 ### 2. Tests First
 
@@ -91,7 +91,6 @@ Fixes and hardening update the existing chapter for that subsystem; they don't g
 | Appliance spike | `15a-becoming-the-os.md` | "Becoming the Operating System" |
 | 0.2.0 | `17-a-million-jobs.md` | "A Million Jobs" |
 | 0.2.4 | `18-bending-without-forking.md` | "Bending Without Forking" |
-| 0.2.7 | `19-built-for-agents.md` | "Built for Humans and Their Agents" |
 | 0.2.7 | `19-built-for-agents.md` | "Built for Humans and Their Agents" |
 | — | `16-appendix-rust.md` | "Appendix: Rust for C, Python, and Go Programmers" |
 
@@ -158,6 +157,12 @@ Lessons from running many agents on one machine (6–7 November 2026, #1724):
 - Check free disk (`df -h`) before a heavy build. A full disk fails builds with odd errors that look like code bugs.
 - When many PRs touch the same shared files (`ci.yml`, the `Makefile`, the evidence manifest), merge them in one integration pass, not one at a time.
 - When the macOS queue is starved, fold the PRs into one integration PR, so the macOS job runs once.
+- Build with `CARGO_INCREMENTAL=0` and one target directory per agent at a time: a macOS and a Linux target directory for one agent reached 135 GB (25 November 2026). Stop building when free disk falls under 80 GiB.
+- Mark a worktree in use with an `.IN-USE` note saying who runs what in it, and check that note and `lsof` before removing a worktree: a clean-up once killed a running power-cut run (20 November 2026).
+- Give each agent its own scratch directory for drafts. A shared one put the wrong PR body, and the wrong `Fixes` lines, on a PR (#2207).
+- Load generators: at most six CPU spinners, started for one measurement, stopped right after and killed by a `trap` when the script exits. Spinners that outlive their agent fake load for days; look for orphaned ones (parent PID 1) when an agent finishes, and kill them by PID.
+- The shared `reliaburger-test` Lima VM: one user at a time (take the lock file), at most 4 build jobs inside it, and never change its sysctls, huge pages, AppArmor or packages.
+- After editing `docs/features.toml` or a website page, run `make agent-docs` to regenerate the Markdown copies. It's a cargo test, so not during a gate's soaks. A features row may not link an issue its own PR closes.
 
 ## Example Naming Convention
 
