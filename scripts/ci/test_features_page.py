@@ -102,8 +102,8 @@ class SchemaTests(unittest.TestCase):
 
     def test_the_review_record_key_is_accepted(self):
         # `review` names the review's record in docs/qualification/ (#2548).
-        text = broken('reviewed = "7 November 2026"\n', 'reviewed = "7 November 2026"\nreview = "record.md"\n')
-        self.assertEqual(catalogue(text).release, "0.2.7")
+        # MINIMAL carries one (#2552); check_review says whether it's right.
+        self.assertEqual(catalogue().review, "docs/qualification/2026-11-07-features-review.md")
         with self.assertRaisesRegex(features_page.SchemaError, "unknown top-level keys"):
             catalogue(broken('reviewed = "7 November 2026"\n', 'reviewed = "7 November 2026"\nreviewer = "me"\n'))
 
