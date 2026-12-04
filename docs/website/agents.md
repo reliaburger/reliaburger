@@ -1339,10 +1339,10 @@ its limits and how to send us a run.
 
 ## Setting up a cluster for your human
 
-Asked to "set up a Reliaburger cluster"? This is the playbook
-(Alpha: say so). Your human
-should only have to make the decisions that are theirs: where it runs, and
-whether to pay for it. You do the rest, and say what you're doing as you go.
+Asked to "set up a Reliaburger cluster"? This playbook is Alpha: tell
+your human. They should only have to make the decisions that are theirs:
+where it runs, and whether to pay for it. You do the rest, and say what
+you're doing as you go.
 
 ### 1. Ask where
 
@@ -1360,7 +1360,7 @@ Offer four places and wait for the answer:
   own CLI.
 - **Spare machines with nothing on them**: old mini PCs or thin clients that
   become Reliaburger appliances. Their disks are erased, and your human does
-  the hands-on part; step 3 says what that is.
+  the hands-on part (step 3).
 
 One machine is enough to try it. Three form a council that survives losing one.
 
@@ -1368,7 +1368,7 @@ One machine is enough to try it. Three form a council that survives losing one.
 
 Use the provider's own CLI, logged in by your human: `gcloud`, `oci`,
 `hcloud`, `doctl` or `aws`. Look up today's sizes, prices and free allowances
-on the provider's own pages before you suggest anything: they change.
+on its own pages before you suggest anything: they change.
 Then say what you'd create and what it costs per month, and create nothing
 paid without an explicit yes. Be honest when a free machine is too small. As
 of November 2026:
@@ -1413,12 +1413,13 @@ packages:
   - curl
 ```
 
-It carries nothing secret, so it doesn't matter who reads it back. Setup makes each node's join
+It carries nothing secret: the provider and anything on the machine may
+read it. Setup makes each node's join
 token itself, over SSH, good for one use in five minutes. Wait for cloud-init
 to finish before setup, or the two fight over `apt`:
 `ssh reliaburger@<address> cloud-init status --wait`. Wait for `status:
-done`; it exits `2` when cloud-init finished with only warnings, often the
-provider's own.
+done`; it exits `2` when cloud-init finished with only warnings, often
+from the provider's own config.
 
 ### 3. Spare machines: check, then hand them over
 
@@ -1443,14 +1444,14 @@ relish machines claim ~/home-cluster --create --name home \
   d8:9e:f3:12:34:56 d8:9e:f3:12:34:57
 ```
 
-`--operator` is this computer's address on that network, and the MACs are
-the machines'.
+`--operator` is this computer's address on that network.
 
 `claim` asks them to compare each machine's claim key with its screen. That
 check alone keeps the cluster's keys from others on the network,
 and you can't see the screens, so never suggest `--trust-lan` or `--yes`.
-Then go to step 5. `relish os upgrade` later updates every node: ask first. It's Alpha and
-drains nothing before 0.4.1.
+Then go to step 5. `relish os upgrade` later updates every node: ask first.
+It's Beta; until 0.4.1 it drains break-before-make, so an app can run
+short of replicas during a reboot (#661, #656).
 
 ### 4. Install and build
 
@@ -1476,9 +1477,8 @@ it: it resumes.
 
 Run `relish status`, then take your human through the five-minute tour, one
 command at a time, saying what each shows before you run the next. Read it as
-`08_five-minute-tour.md` from `llms.txt` (`relish manual tour` needs a
-terminal). The tour
-changes only its own demo app. Its fault commands take `--acknowledge`, so say
+`08_five-minute-tour.md` from `llms.txt`. The tour changes only its own demo
+app. Its fault commands take `--acknowledge`, so say
 what they'll break first. Its addresses are a laptop cluster's; on machines
 over SSH, use the `app` address from the report, and skip the faults, which
 those nodes refuse.

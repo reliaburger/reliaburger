@@ -98,7 +98,7 @@ Every apply binds image tags to digests, so a moved tag can't change what runs,
 and node config can limit which upstream registries images may come from.
 An app that needs an extra capability, a namespaced sysctl or a host device
 gets it only where the node allows it and the token carries `host-exec`
-([Alpha](https://reliaburger.com/features#apps-runtime-knobs-capabilities-sysctls-and-devices):
+([Beta](https://reliaburger.com/features#apps-runtime-knobs-capabilities-sysctls-and-devices):
 the release gate doesn't exercise it).
 
 **Tenants kept apart.** Namespaces can't reach each other, at a virtual IP or

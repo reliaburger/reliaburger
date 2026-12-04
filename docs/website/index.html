@@ -402,8 +402,9 @@ $ relish setup --quickstart
                 <h3 class="why-punchline">Chaos is a command, not an install.</h3>
                 <p><code>relish fault</code> adds latency, partitions, DNS failures, kills and CPU,
                   memory or disk pressure from inside the agent, so there’s no chaos operator to
-                  deploy. Each node has to <a href="features#chaos">opt in</a> and every fault
-                  needs <code>--acknowledge</code>; it ends on its own, and the cluster refuses one
+                  deploy. A server install has to <a href="features#chaos">opt in</a> (a laptop
+                  cluster comes opted in), and every fault needs <code>--acknowledge</code>; each
+                  fault ends on its own, and the cluster refuses one
                   that would take out every replica or put the council’s quorum at risk.</p>
               </div>
             </li>
@@ -1155,7 +1156,8 @@ relish setup --quickstart</code></pre>
           up over SSH and take it down again with <code>relish setup --ssh --remove</code>,
           the gym is a benchmark any agent can run against Reliaburger and k3s, a gallery of
           worked examples shows real apps end to end, and <code>--profile lite</code> runs a
-          node in 1 GiB of RAM. Three Dell Wyse 3040s passed the appliance’s exit test. It
+          node in 1 GiB of RAM. Lab builds of the 0.3.5 train passed the appliance’s
+          <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md">exit test</a> on three Dell Wyse 3040s (30 November to 2 December 2026). It
           changes the cluster formats, so a 0.3.4 cluster starts afresh on 0.3.5, and an
           appliance reinstalls from the 0.3.5 image. Bare metal arrived in 0.3.0: our own
           appliance OS, installed over the network by <code>relish netboot</code>, and signed
@@ -1227,12 +1229,13 @@ relish setup --quickstart</code></pre>
               <tr><th scope="row">Continuously scrutinised</th><td>Apache 2.0, and every
                 release <code>relish</code> carries its own source. Claude Code found and patched a
                 bug we planted in it in
-                <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-06-v0.2.7-exit-test.md">5 of 5 runs</a>. Fuzzing,
+                <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-06-v0.2.7-exit-test.md">5 of 5 runs</a>
+                (0.2.7’s exit test, 6 November 2026). Fuzzing,
                 mutation tests and a dependency audit run on a schedule.</td>
                 <td>A scheduled LLM review of the whole code base is a design goal for
                 <a href="https://github.com/reliaburger/reliaburger/issues/1840">1.0</a>. Today LLM
                 reviews happen in audits someone starts.</td></tr>
-              <tr><th scope="row">Ten times less code</th><td>202,730 lines of Rust, against
+              <tr><th scope="row">Ten times less code</th><td>202,730 lines of Rust on 10 November 2026, against
                 2,134,280 lines of Go for the Kubernetes projects that cover the same features,
                 counted with the <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-10-loc-comparison.md">same tool
                 and rules</a>.</td>
@@ -1585,8 +1588,9 @@ relish setup --quickstart</code></pre>
             router keeps handing out the addresses; relish only answers the boot part.</p>
           <p class="tour-note">What works: it’s <a href="features#cluster-bare-metal-in-an-hour">Alpha</a>,
             built for the Dell Wyse 3040, and other firmware may still have surprises.
-            0.3.5’s <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md">exit test</a> took
-            three of them from power-on to a cluster. The installer drives
+            Lab builds of the 0.3.5 train passed the
+            <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md">exit test</a> on three of
+            them (30 November to 2 December 2026), from power-on to a cluster. The installer drives
             Realtek RTL8111, RTL8168 and RTL8125, Intel I219, I225, I226, I210 and I350 and
             Broadcom tg3 network cards, plus USB Ethernet adapters. Secure Boot must be off.
             Raspberry Pis aren’t supported yet; they’re

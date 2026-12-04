@@ -1,6 +1,6 @@
 <!-- Generated from docs/website/compare/index.html by `make agent-docs`: edit the page, not this file. -->
 
-A SOURCE-BASED COMPARISON · UPDATED 21 OCTOBER 2026 · CHECKED AGAINST RELIABURGER 0.2.2
+A SOURCE-BASED COMPARISON · CHECKED AGAINST RELIABURGER 0.2.2
 
 # Deploy and diagnose with one toolchain.
 

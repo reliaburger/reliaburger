@@ -1,6 +1,6 @@
 <!-- Generated from docs/website/compare/kubernetes.html by `make agent-docs`: edit the page, not this file. -->
 
-PROJECT COMPARISON · 15 OCTOBER 2026 · CHECKED AGAINST RELIABURGER 0.2.2
+PROJECT COMPARISON · CHECKED AGAINST RELIABURGER 0.2.2
 
 # Reliaburger and Kubernetes
 

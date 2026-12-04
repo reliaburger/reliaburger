@@ -1140,10 +1140,10 @@ its limits and how to send us a run.</p>
 </section>
 <section class="agents-section" id="setting-up-a-cluster-for-your-human">
 <h2>Setting up a cluster for your human <a class="permalink" href="#setting-up-a-cluster-for-your-human" aria-label="Link to this section">#</a></h2>
-<p>Asked to "set up a Reliaburger cluster"? This is the playbook
-(Alpha: say so). Your human
-should only have to make the decisions that are theirs: where it runs, and
-whether to pay for it. You do the rest, and say what you're doing as you go.</p>
+<p>Asked to "set up a Reliaburger cluster"? This playbook is Alpha: tell
+your human. They should only have to make the decisions that are theirs:
+where it runs, and whether to pay for it. You do the rest, and say what
+you're doing as you go.</p>
 <h3>1. Ask where</h3>
 <p>Offer four places and wait for the answer:</p>
 <ul>
@@ -1159,13 +1159,13 @@ be reachable from this computer.</li>
 own CLI.</li>
 <li><strong>Spare machines with nothing on them</strong>: old mini PCs or thin clients that
 become Reliaburger appliances. Their disks are erased, and your human does
-the hands-on part; step 3 says what that is.</li>
+the hands-on part (step 3).</li>
 </ul>
 <p>One machine is enough to try it. Three form a council that survives losing one.</p>
 <h3>2. A cloud: check first, and ask before anything costs money</h3>
 <p>Use the provider's own CLI, logged in by your human: <code>gcloud</code>, <code>oci</code>,
 <code>hcloud</code>, <code>doctl</code> or <code>aws</code>. Look up today's sizes, prices and free allowances
-on the provider's own pages before you suggest anything: they change.
+on its own pages before you suggest anything: they change.
 Then say what you'd create and what it costs per month, and create nothing
 paid without an explicit yes. Be honest when a free machine is too small. As
 of November 2026:</p>
@@ -1207,11 +1207,12 @@ packages:
   - nftables
   - curl
 </code></pre>
-<p>It carries nothing secret, so it doesn't matter who reads it back. Setup makes each node's join
+<p>It carries nothing secret: the provider and anything on the machine may
+read it. Setup makes each node's join
 token itself, over SSH, good for one use in five minutes. Wait for cloud-init
 to finish before setup, or the two fight over <code>apt</code>:
-<code>ssh reliaburger@&lt;address&gt; cloud-init status --wait</code>. Wait for <code>status: done</code>; it exits <code>2</code> when cloud-init finished with only warnings, often the
-provider's own.</p>
+<code>ssh reliaburger@&lt;address&gt; cloud-init status --wait</code>. Wait for <code>status: done</code>; it exits <code>2</code> when cloud-init finished with only warnings, often
+from the provider's own config.</p>
 <h3>3. Spare machines: check, then hand them over</h3>
 <p>Reliaburger brings its own OS here: an Ubuntu 26.04 appliance with a
 read-only, A/B-updated <code>/usr</code> and <code>bun</code> as its only service. Read
@@ -1230,13 +1231,13 @@ relish machines claim ~/home-cluster --create --name home \
   --operator 192.168.1.10 --network 192.168.1.0/24 \
   d8:9e:f3:12:34:56 d8:9e:f3:12:34:57
 </code></pre>
-<p><code>--operator</code> is this computer's address on that network, and the MACs are
-the machines'.</p>
+<p><code>--operator</code> is this computer's address on that network.</p>
 <p><code>claim</code> asks them to compare each machine's claim key with its screen. That
 check alone keeps the cluster's keys from others on the network,
 and you can't see the screens, so never suggest <code>--trust-lan</code> or <code>--yes</code>.
-Then go to step 5. <code>relish os upgrade</code> later updates every node: ask first. It's Alpha and
-drains nothing before 0.4.1.</p>
+Then go to step 5. <code>relish os upgrade</code> later updates every node: ask first.
+It's Beta; until 0.4.1 it drains break-before-make, so an app can run
+short of replicas during a reboot (#661, #656).</p>
 <h3>4. Install and build</h3>
 <p>Install <code>relish</code> on this computer, then build with <code>-o json</code>:</p>
 <pre><code class="language-sh">curl -fsSL https://reliaburger.com/install.sh | sh -s -- --install-only
@@ -1255,9 +1256,8 @@ it: it resumes.</p>
 <h3>5. Show them around</h3>
 <p>Run <code>relish status</code>, then take your human through the five-minute tour, one
 command at a time, saying what each shows before you run the next. Read it as
-<code>08_five-minute-tour.md</code> from <code>llms.txt</code> (<code>relish manual tour</code> needs a
-terminal). The tour
-changes only its own demo app. Its fault commands take <code>--acknowledge</code>, so say
+<code>08_five-minute-tour.md</code> from <code>llms.txt</code>. The tour changes only its own demo
+app. Its fault commands take <code>--acknowledge</code>, so say
 what they'll break first. Its addresses are a laptop cluster's; on machines
 over SSH, use the <code>app</code> address from the report, and skip the faults, which
 those nodes refuse.</p>
