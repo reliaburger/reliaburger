@@ -1,0 +1,78 @@
+{
+  "plan": {
+    "hollow_nodes": 1000,
+    "council_members": 3,
+    "start_parallelism": 25,
+    "report_interval_secs": 5,
+    "steady_secs": 60,
+    "churn_fraction": 0.1
+  },
+  "host": "Apple M5 Max, 18 logical CPUs",
+  "started_at_unix": 1796049104,
+  "start_all_ms": 0,
+  "gossip_converged_ms": null,
+  "council_sees_all_ms": null,
+  "nodes_seeing_everyone": 0,
+  "peers_seen_min": 0,
+  "peers_seen_median": 0,
+  "council_voters": 0,
+  "hollow_voters": 0,
+  "replicas": 0,
+  "apply_ms": null,
+  "first_replica_ms": null,
+  "all_replicas_ms": null,
+  "small_applies": {
+    "count": 0,
+    "errors": 0,
+    "p50": null,
+    "p90": null,
+    "p99": null,
+    "max": null
+  },
+  "raft_commit": [
+    {
+      "phase": "council-alone",
+      "latency": {
+        "count": 9,
+        "errors": 0,
+        "p50": 17.118,
+        "p90": 18.706,
+        "p99": 18.706,
+        "max": 18.706
+      }
+    },
+    {
+      "phase": "join",
+      "latency": {
+        "count": 15,
+        "errors": 0,
+        "p50": 24.811,
+        "p90": 42.425,
+        "p99": 54.866,
+        "max": 54.866
+      }
+    }
+  ],
+  "resources": [
+    {
+      "phase": "council-alone",
+      "seconds": 9.071754,
+      "council_cpu_percent": 0.7716258619887619,
+      "council_rss_mb_max": 46.015625,
+      "fleet_cpu_percent": 0.11023226599839467,
+      "fleet_rss_mb_max": 15.765625,
+      "load_average_max": 5.2
+    },
+    {
+      "phase": "join",
+      "seconds": 14.163972333,
+      "council_cpu_percent": 8.189792896568772,
+      "council_rss_mb_max": 453.078125,
+      "fleet_cpu_percent": 37.913092978081295,
+      "fleet_rss_mb_max": 1325.109375,
+      "load_average_max": 4.7
+    }
+  ],
+  "churn": null,
+  "stopped": "hollow-0396 didn't start: reporting bind failed: send failed: failed to bind TCP on 127.0.0.1:32670: Address already in use (os error 48)"
+}
