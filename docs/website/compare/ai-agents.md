@@ -1,6 +1,6 @@
 <!-- Generated from docs/website/compare/ai-agents.html by `make agent-docs`: edit the page, not this file. -->
 
-AGENT COMPARISON · DRAFT · CHECKED AGAINST RELIABURGER 0.2.7
+AGENT COMPARISON · DRAFT · CHECKED AGAINST RELIABURGER 0.3.5
 
 # An AI agent on Reliaburger, and on Kubernetes
 
