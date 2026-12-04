@@ -624,16 +624,27 @@ migration and no feature gate
   ([#2150](https://github.com/reliaburger/reliaburger/issues/2150)) stays
   open. 0.3.4 moves the wire protocol from 61 to 62 and the state format
   from 76 to 77, so a 0.3.3 cluster starts afresh ([upgrading from 0.3.3](releasing.md#upgrading-from-033)).
-- [ ] **0.3.5: "Proof"**
+- [x] **0.3.5: "Proof".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5)
+  on 3 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/39)).
-  Agent-guided setup to Beta, the gym as a public benchmark any agent can run
-  against Reliaburger and k3s, the published agent comparison with
-  Kubernetes, and a worked-examples gallery. The features review in the
-  Positioning milestone settles its scope, and the Wyse lab's exit test
-  ([#407](https://github.com/reliaburger/reliaburger/issues/407)) runs in
-  it. 0.3.5 moves the wire protocol from 62 to 63 and the state format from
-  77 to 78, so a 0.3.4 cluster starts afresh
-  ([upgrading from 0.3.4](releasing.md#upgrading-from-034)). Next.
+  Agent-guided setup and teardown over SSH, the gym as a public benchmark any
+  agent can run against Reliaburger and k3s, a worked-examples gallery and a
+  lite profile for 1 GiB machines. The benchmark's results, and with them the
+  published agent comparison with Kubernetes, are still to come
+  ([#1679](https://github.com/reliaburger/reliaburger/issues/1679)). Candidate 2 passed the full gate
+  with two accepted agent-loop turns, one in each jobs soak, of 1,061 ms and
+  1,221 ms against the 1 s budget
+  ([#2565](https://github.com/reliaburger/reliaburger/issues/2565), which
+  moves to 0.4.0); candidate 1's build failed on a dependency yanked after
+  the freeze
+  ([closure](qualification/2026-12-03-v0.3.5-release-closure.md)). The Wyse
+  lab's exit test
+  ([#407](https://github.com/reliaburger/reliaburger/issues/407)) passed on
+  0.3.5's wave 8a build, and S6's verdict is go
+  ([record](qualification/2026-11-20-wyse-3040.md)). 0.3.5 moves the wire
+  protocol from 62 to 63 and the state format from 77 to 78, so a 0.3.4
+  cluster starts afresh
+  ([upgrading from 0.3.4](releasing.md#upgrading-from-034)).
 - [ ] **Positioning**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/38)).
   Docs only, with no versioned release: everything ships by merging to
@@ -655,7 +666,7 @@ migration and no feature gate
   rolling OS update of three appliance nodes, where a volume app keeps every
   acknowledged write and no instance dies without its stop hook. The
   [0.4.x review](plans/2026-11-19-review-0.4.x.md) of 19 November 2026 set
-  this order for 0.4.0 to 0.4.5. Next after 0.3.5.
+  this order for 0.4.0 to 0.4.5. Next.
 - [ ] **0.4.1: "The front door"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
   [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
