@@ -356,6 +356,13 @@ impl DiscoveryJournal {
         }
         validate(&next)?;
         validate_transition(&self.inventory, &next)?;
+        let bytes = checkpoint_bytes(&next)?;
+        // Every write is an fsync. One that would leave the checkpoint byte
+        // for byte as it is changes nothing durable, so skip it (#2636).
+        if bytes == checkpoint_bytes(&self.inventory)? {
+            self.inventory = next;
+            return Ok(());
+        }
         // Keep the original in-memory obligations on any uncertain disk outcome.
         self.uncertain = true;
         #[cfg(test)]
@@ -367,7 +374,7 @@ impl DiscoveryJournal {
         if std::mem::take(&mut self.fail_next_write) {
             return Err(io::Error::other("injected checkpoint write failure"));
         }
-        write_checkpoint(&self.directory, &next)?;
+        write_checkpoint_bytes(&self.directory, &bytes)?;
         self.inventory = next;
         self.uncertain = false;
         Ok(())
@@ -422,14 +429,22 @@ fn read_checkpoint(directory: &Path) -> io::Result<DiscoveryInventory> {
 }
 
 fn write_checkpoint(directory: &Path, inventory: &DiscoveryInventory) -> io::Result<()> {
-    let bytes = serde_json::to_vec(&Checkpoint {
+    write_checkpoint_bytes(directory, &checkpoint_bytes(inventory)?)
+}
+
+/// The checkpoint file's exact contents for `inventory`.
+fn checkpoint_bytes(inventory: &DiscoveryInventory) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&Checkpoint {
         schema: 4,
         inventory: inventory.clone(),
-    })?;
+    })?)
+}
+
+fn write_checkpoint_bytes(directory: &Path, bytes: &[u8]) -> io::Result<()> {
     if bytes.len() as u64 > LIMIT {
         return Err(io::Error::other("discovery checkpoint exceeds size limit"));
     }
-    crate::sesame::identity::atomic_write_mode(&directory.join(CHECKPOINT), &bytes, Some(0o600))
+    crate::sesame::identity::atomic_write_mode(&directory.join(CHECKPOINT), bytes, Some(0o600))
 }
 
 fn validate(inventory: &DiscoveryInventory) -> io::Result<()> {
@@ -1194,6 +1209,37 @@ mod tests {
         }
     }
 
+    /// Every save is an fsynced rewrite. A save that would leave the
+    /// checkpoint byte for byte as it is writes nothing, so an idle node's
+    /// repeated publications cost no disk writes (#2636).
+    #[test]
+    fn saving_an_unchanged_inventory_leaves_the_checkpoint_alone() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("owners");
+        let mut owner = DiscoveryJournal::open(&path).unwrap();
+        owner.save(inventory()).unwrap();
+        // An atomic write renames a new file over the checkpoint, so a
+        // rewrite always changes its inode.
+        let written = std::fs::metadata(path.join(CHECKPOINT)).unwrap().ino();
+
+        owner.save(inventory()).unwrap();
+        assert_eq!(
+            std::fs::metadata(path.join(CHECKPOINT)).unwrap().ino(),
+            written,
+            "an unchanged inventory rewrote the checkpoint"
+        );
+
+        let mut changed = inventory();
+        changed.references[0].phase = ReferencePhase::ReleaseAuthorised;
+        owner.save(changed).unwrap();
+        assert_ne!(
+            std::fs::metadata(path.join(CHECKPOINT)).unwrap().ino(),
+            written,
+            "a changed inventory must still be written"
+        );
+    }
+
     #[test]
     fn original_allocations_and_release_permissions_survive_reopening() {
         let root = tempfile::tempdir().unwrap();
@@ -1331,10 +1377,13 @@ mod tests {
         owner.save(inventory()).unwrap();
         std::fs::rename(path.join(CHECKPOINT), path.join("saved.json")).unwrap();
         std::fs::create_dir(path.join(CHECKPOINT)).unwrap();
-        assert!(owner.save(inventory()).is_err());
+        // A changed inventory, since an unchanged one writes nothing (#2636).
+        let mut changed = inventory();
+        changed.references[0].phase = ReferencePhase::ReleaseAuthorised;
+        assert!(owner.save(changed.clone()).is_err());
         std::fs::remove_dir(path.join(CHECKPOINT)).unwrap();
         std::fs::rename(path.join("saved.json"), path.join(CHECKPOINT)).unwrap();
-        assert!(owner.save(inventory()).is_err());
+        assert!(owner.save(changed).is_err());
         drop(owner);
         let mut recovered = DiscoveryJournal::open(&path).unwrap();
         recovered.save(inventory()).unwrap();

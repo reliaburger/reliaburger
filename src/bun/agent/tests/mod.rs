@@ -13314,7 +13314,10 @@ async fn failed_discovery_write_recovers_by_reopening_the_journal() {
         panic!("fresh discovery ownership is not ready");
     };
     journal.fail_next_write();
-    let map = crate::onion::service_map::ServiceMap::new();
+    // A publication that changes the inventory: an unchanged one writes
+    // nothing, so it couldn't fail (#2636).
+    let mut map = crate::onion::service_map::ServiceMap::new();
+    map.register(&service, 8080, None).unwrap();
     assert!(
         agent
             .persist_discovery_publication(&service, &map)
