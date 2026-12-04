@@ -117,6 +117,13 @@ class Page(unittest.TestCase):
         body = "<p>No results yet. k3s v1.37.2+k3s1, see #1679.</p>"
         self.assertEqual(compare.check_page(self.write(self.page(body=body))), [])
 
+    def test_the_release_the_page_was_checked_against_may_appear(self):
+        # Every comparison page names it (#2552); it's not a result.
+        body = "<p>No results yet.</p><div>AGENT BENCHMARK · CHECKED AGAINST RELIABURGER 0.3.3</div>"
+        self.assertEqual(compare.check_page(self.write(self.page(body=body))), [])
+        body = "<p>No results yet. Reliaburger 0.3.3 scored 4.</p>"
+        self.assertIn("0.3.3", compare.check_page(self.write(self.page(body=body)))[0])
+
     def test_only_main_is_checked(self):
         # The footer's date is outside <main>.
         self.assertEqual(compare.check_page(self.write(self.page())), [])

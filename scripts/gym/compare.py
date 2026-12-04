@@ -251,6 +251,9 @@ NUMBER = re.compile(r"(?<![A-Za-z0-9_.#])\d+(?:\.\d+)*")
 MAIN = re.compile(r"<main\b[^>]*>(.*?)</main>", re.S | re.I)
 RECORD_META = re.compile(r'<meta\s+name="gym-record"\s+content="([^"]*)"', re.I)
 PENDING = "No results yet"
+# The release a comparison page was last checked against, which every page
+# under compare/ names (#2552): page metadata, not a result.
+CHECKED_AGAINST = re.compile(r"checked against reliaburger \d+\.\d+\.\d+", re.I)
 
 
 def numbers_in(text):
@@ -291,7 +294,7 @@ def check_page(page_path, repository=REPOSITORY, versions=VERSIONS):
         return ["the page has no <meta name=\"gym-record\">"]
     allowed = pinned_numbers(versions)
     record = named.group(1).strip()
-    text = page_text(page)
+    text = CHECKED_AGAINST.sub(" ", page_text(page))
     if record:
         path = Path(repository) / record
         if not path.is_file():
