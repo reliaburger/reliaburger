@@ -1058,7 +1058,7 @@ evidence = "Baseline record qualification/2026-11-06-agent-gym-baseline.md and t
 
 [[group.feature]]
 name = "Agent changes as proposals you can undo"
-status = "alpha"
+status = "beta"
 since = "0.2.8"
 summary = "An agent's change becomes a reviewable proposal with guardrails and undo, and agents take leases so they don't collide."
 restrictions = "An agent token proposes apply, scale, rollback, stop, delete, restart, cancel-deploy and clear-fault; a person approves on the CLI or the dashboard, or a policy does for a change that can be undone exactly. New in 0.2.8, so its shape may still change. The exit test for agent mutations is still to come (#2116, 0.4.2)."
