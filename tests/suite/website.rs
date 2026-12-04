@@ -2410,26 +2410,72 @@ fn the_carousel_counts_its_slides_and_keeps_pause_and_play() {
     }
 }
 
+/// The status `docs/features.toml` gives a feature, as the features page
+/// shows it ("Alpha", "Beta", "Ready" or "Planned").
+fn feature_status(name: &str) -> String {
+    let features: toml::Table = toml::from_str(&read("docs/features.toml")).unwrap();
+    let status = features["group"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["feature"].as_array().unwrap())
+        .find(|feature| feature["name"].as_str() == Some(name))
+        .unwrap_or_else(|| panic!("no feature {name:?} in docs/features.toml"))["status"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut letters = status.chars();
+    letters
+        .next()
+        .unwrap()
+        .to_uppercase()
+        .chain(letters)
+        .collect()
+}
+
 /// The install section has a tab with one prompt for an agent that sends it
 /// to the playbook on `/agents` (#1579), and one with the one-line install.
-/// They're radio buttons, so they switch without a script. The agent's tab
-/// comes first and is the one chosen when the page loads.
+/// They're radio buttons, so they switch without a script. While
+/// agent-guided setup is Alpha, the one-line install's tab comes first and
+/// is the one chosen when the page loads, and the agent's tab says Alpha and
+/// links its row on the features page (#2551). When the feature reaches
+/// Beta this test fails, and the agent's tab can come first again.
 #[test]
 fn the_install_section_offers_the_one_line_install_and_an_agent_prompt() {
     let page = read("docs/website/index.html");
     let section = &page[page.find("<section id=\"install\"").unwrap()..];
     let section = &section[..section.find("</section>").unwrap()];
     for tab in ["Kick the tyres", "With your agent"] {
-        assert!(
-            section.contains(&format!(">{tab}</label>")),
-            "no {tab:?} tab"
-        );
+        assert!(section.contains(&format!(">{tab}")), "no {tab:?} tab");
     }
-    assert!(section.contains("id=\"install-agent\" checked>"));
-    assert!(
-        section.find(">With your agent</label>") < section.find(">Kick the tyres</label>"),
-        "the agent's tab comes first"
+    let status = feature_status("Agent-guided setup");
+    assert_eq!(
+        status, "Alpha",
+        "agent-guided setup is {status} now: put its tab first again (#2551)"
     );
+    assert!(section.contains("id=\"install-tyres\" checked>"));
+    assert!(!section.contains("id=\"install-agent\" checked"));
+    assert!(
+        section.find(">Kick the tyres</label>") < section.find(">With your agent"),
+        "the one-line install's tab comes first"
+    );
+    let label = &section[section.find(">With your agent").unwrap()..];
+    let label = &label[..label.find("</label>").unwrap()];
+    assert!(
+        label.contains(&format!(
+            "badge-{}\">{status}</span>",
+            status.to_lowercase()
+        )),
+        "the agent's tab says it's {status}: {label:?}"
+    );
+    let panel = &section[section.find("install-panel-agent").unwrap()..];
+    let panel = &panel[..panel.find("install-panel-tyres").unwrap()];
+    assert!(
+        panel.contains("href=\"features#cluster-agent-guided-setup\""),
+        "the agent's panel links the feature's row"
+    );
+    let features = read("docs/website/features.html");
+    assert!(features.contains("<tr id=\"cluster-agent-guided-setup\">"));
     let prompt = &section[section.find("<code data-agent-prompt>").unwrap()..];
     let prompt = &prompt["<code data-agent-prompt>".len()..prompt.find("</code>").unwrap()];
     assert_eq!(prompt, AGENT_PROMPT);
@@ -3141,4 +3187,45 @@ fn the_agents_page_loads_only_the_site_s_own_files() {
     ] {
         assert!(css.contains(rule), "style.css has no {rule} rule");
     }
+}
+
+const DISCUSSIONS: &str = "https://github.com/reliaburger/reliaburger/discussions";
+
+/// Outside users get a place to ask and to say they tried it (#2555): the
+/// homepage's contributing section and footer, the feedback page and the
+/// README link GitHub Discussions, and each says that bugs go in issues.
+#[test]
+fn every_front_door_links_discussions_and_says_bugs_go_in_issues() {
+    let homepage = read("docs/website/index.html");
+    let contributing = &homepage[homepage.find("<section id=\"contributing\"").unwrap()..];
+    let contributing = &contributing[..contributing.find("</section>").unwrap()];
+    let footer = &homepage[homepage.find("<footer>").unwrap()..];
+    let footer = &footer[..footer.find("</footer>").unwrap()];
+    let feedback = read("docs/website/feedback/index.html");
+    let readme = read("README.md");
+    let readme = &readme[readme.find("## Contributing").unwrap()..];
+    let readme = &readme[..readme.find("\n## ").unwrap()];
+    for (place, text) in [
+        ("the homepage's contributing section", contributing),
+        ("the feedback page", feedback.as_str()),
+        ("the README's contributing section", readme),
+    ] {
+        assert!(
+            text.contains(DISCUSSIONS),
+            "{place} doesn't link Discussions"
+        );
+        let words = normalise(&decode(&strip_tags(text)));
+        assert!(
+            words.contains("Questions") && words.contains("Discussions"),
+            "{place} doesn't say questions go in Discussions"
+        );
+        assert!(
+            words.contains("bug") && text.contains("/issues"),
+            "{place} doesn't say bugs go in issues"
+        );
+    }
+    assert!(
+        footer.contains(&format!("href=\"{DISCUSSIONS}\"")),
+        "the footer doesn't link Discussions"
+    );
 }

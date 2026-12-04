@@ -1043,13 +1043,15 @@ $ relish agent patch try ./fix</span>
           <h2 id="install-title">Install it <a class="permalink" href="#install" aria-label="Link to the install section">#</a></h2>
         </div>
         <!-- Four ways in, as radio buttons styled as tabs so they work without
-             a script (#1579). The agent's tab comes first and is the one chosen:
-             tests/suite/website.rs checks it, and that its prompt is the hero's. -->
+             a script (#1579). While agent-guided setup is Alpha, the one-line
+             install's tab comes first and is the one chosen, and the agent's tab
+             says Alpha (#2551): tests/suite/website.rs checks it against
+             docs/features.toml, and that the agent's prompt is the hero's. -->
         <div class="install-tabs" role="radiogroup" aria-label="How to install">
-        <input class="install-tab-input" type="radio" name="install-way" id="install-agent" checked>
-        <label class="install-tab" for="install-agent">With your agent</label>
-        <input class="install-tab-input" type="radio" name="install-way" id="install-tyres">
+        <input class="install-tab-input" type="radio" name="install-way" id="install-tyres" checked>
         <label class="install-tab" for="install-tyres">Kick the tyres</label>
+        <input class="install-tab-input" type="radio" name="install-way" id="install-agent">
+        <label class="install-tab" for="install-agent">With your agent <span class="badge badge-alpha">Alpha</span></label>
         <input class="install-tab-input" type="radio" name="install-way" id="install-homebrew">
         <label class="install-tab" for="install-homebrew">Homebrew</label>
         <input class="install-tab-input" type="radio" name="install-way" id="install-hardware">
@@ -1068,6 +1070,9 @@ $ relish agent patch try ./fix</span>
               leaves a summary with the way to remove it. You still make the decisions; it
               does the typing. Give it a read-only token afterwards and it helps you run the
               cluster too.</p>
+            <p>Agent-guided setup is <a href="features#cluster-agent-guided-setup">Alpha</a>:
+              an agent has run the playbook end to end on a laptop cluster, but not yet
+              over SSH or in a cloud.</p>
             <p class="install-links"><a href="agents">Read the playbook</a>
               · <a href="agents.md">As Markdown</a>
               · <a href="agents#add-to-your-agent">Add Reliaburger to your agent</a></p>
@@ -1799,6 +1804,8 @@ target/debug/relish</code></pre>
           <h2 id="contribute-title">Find something that doesn’t work? <a class="permalink" href="#contributing" aria-label="Link to the contributing section">#</a></h2>
           <p>Open an issue with your OS, runtime, config and the steps to reproduce it.
             Implementation changes come with tests and a chapter in the book.</p>
+          <p>Questions, ideas and “I ran it on…” go in
+            <a href="https://github.com/reliaburger/reliaburger/discussions">GitHub Discussions</a>; bugs go in issues.</p>
         </div>
         <a class="primary-link" href="https://github.com/reliaburger/reliaburger/issues">GitHub issues <span aria-hidden="true">↗</span></a>
       </section>
@@ -1806,6 +1813,7 @@ target/debug/relish</code></pre>
     <footer>
       <span>Reliaburger · by Miko Pawlikowski</span>
       <a href="https://github.com/reliaburger/reliaburger/blob/main/LICENSE">Apache 2.0</a>
+      <a href="https://github.com/reliaburger/reliaburger/discussions">Discussions</a>
       <span class="footer-note">HTML and CSS. Three small scripts: one adds the copy buttons and
         the Markdown and Claude links, one plays the recordings with a copy of the asciinema player
         served from this site, and one turns the seven differences into a slideshow. No tracking, no third-party requests.</span>

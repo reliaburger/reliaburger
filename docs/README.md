@@ -23,7 +23,9 @@ issues; its source is [features.toml](features.toml).
 Found a bug? Open an issue with one of the
 [issue forms](https://github.com/reliaburger/reliaburger/issues/new/choose): each asks
 for the version, a reproducer and what you didn't test, and an agent's draft
-from `relish agent report` has a form of its own. The
+from `relish agent report` has a form of its own. Questions, ideas and "I
+ran it on…" go in [GitHub Discussions](https://github.com/reliaburger/reliaburger/discussions)
+instead. The
 [contributing guide](../CONTRIBUTING.md) explains the forms, the triage labels and
 the AI-assistance policy. Report a vulnerability privately as
 [SECURITY.md](../SECURITY.md) describes, and point a coding agent at
@@ -1195,7 +1197,9 @@ file that readies machines for `relish setup --ssh` and the rule that nothing
 paid is created without your yes. Setup's report names the one command that
 removes the cluster again: `relish local destroy` on this computer, `relish
 setup --ssh MACHINES --remove` on machines over SSH. The homepage's install section has a "With
-your agent" tab with the one prompt that sends an agent there. The homepage
+your agent" tab with the one prompt that sends an agent there. It comes
+after the one-line install's tab and says Alpha while agent-guided setup is
+Alpha, and a test fails once the features page moves it on (#2551). The homepage
 opens with "Are you an AI agent? Start here", linking `/agents`, its Markdown
 and `llms.txt`; its "Debug the platform, not just your app" section shows the
 session an agent runs. `/agents` has a linkable section per heading and "Add

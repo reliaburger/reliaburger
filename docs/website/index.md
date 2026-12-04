@@ -497,7 +497,7 @@ Also in the CLI: `relish manual tour` · [Read it on GitHub](https://github.com/
 
 ## Install it
 
-With your agent Kick the tyres Homebrew Real hardware
+Kick the tyres With your agent Alpha Homebrew Real hardware
 
 PROMPT your agent
 
@@ -508,6 +508,8 @@ Set up a Reliaburger cluster for me. Start at https://reliaburger.com/agents.
 Paste that into Claude Code, Codex or any agent with a shell. It asks where the cluster should run: this computer, machines you already have, or a cloud. It checks the provider’s current prices and free allowances, and creates nothing that costs money until you say yes.
 
 Then it installs `relish`, builds the cluster, shows you around and leaves a summary with the way to remove it. You still make the decisions; it does the typing. Give it a read-only token afterwards and it helps you run the cluster too.
+
+Agent-guided setup is [Alpha](https://reliaburger.com/features#cluster-agent-guided-setup): an agent has run the playbook end to end on a laptop cluster, but not yet over SSH or in a cloud.
 
 [Read the playbook](https://reliaburger.com/agents) · [As Markdown](https://reliaburger.com/agents.md) · [Add Reliaburger to your agent](https://reliaburger.com/agents#add-to-your-agent)
 
@@ -927,6 +929,8 @@ CODE, TESTS, DOCUMENTATION
 ## Find something that doesn’t work?
 
 Open an issue with your OS, runtime, config and the steps to reproduce it. Implementation changes come with tests and a chapter in the book.
+
+Questions, ideas and “I ran it on…” go in [GitHub Discussions](https://github.com/reliaburger/reliaburger/discussions); bugs go in issues.
 
 [GitHub issues](https://github.com/reliaburger/reliaburger/issues)
 

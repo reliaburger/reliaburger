@@ -149,7 +149,9 @@ Bug reports and pull requests are welcome. Read the
 [contributing guide](CONTRIBUTING.md) first: it covers
 [building from source](CONTRIBUTING.md#development-setup), and changes come
 with tests and a matching update to the book. Report a bug through an
-[issue form](https://github.com/reliaburger/reliaburger/issues/new/choose). You're
+[issue form](https://github.com/reliaburger/reliaburger/issues/new/choose).
+Questions, ideas and "I ran it on…" go in
+[GitHub Discussions](https://github.com/reliaburger/reliaburger/discussions), and bugs in issues. You're
 welcome to use AI tools if you say so and a human answers for every line;
 agents start with [AGENTS.md](AGENTS.md). Vulnerabilities go privately, as
 [SECURITY.md](SECURITY.md) describes, and there's no bounty.
