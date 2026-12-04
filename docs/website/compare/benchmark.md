@@ -1,6 +1,6 @@
 <!-- Generated from docs/website/compare/benchmark.html by `make agent-docs`: edit the page, not this file. -->
 
-AGENT BENCHMARK
+AGENT BENCHMARK · CHECKED AGAINST RELIABURGER 0.3.3
 
 # The agent gym, as a benchmark anyone can run
 

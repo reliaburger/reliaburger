@@ -1,6 +1,6 @@
 <!-- Generated from docs/website/compare/nomad.html by `make agent-docs`: edit the page, not this file. -->
 
-COMPARISON · REVIEWED 15 OCTOBER 2026
+COMPARISON · REVIEWED 15 OCTOBER 2026 · CHECKED AGAINST RELIABURGER 0.2.2
 
 # Reliaburger and Nomad
 
