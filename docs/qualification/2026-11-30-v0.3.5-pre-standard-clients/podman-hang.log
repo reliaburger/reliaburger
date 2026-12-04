@@ -1,0 +1,8 @@
+
+running 1 test
+test registry_standard_clients::podman_logs_in_pushes_and_pulls_layers_over_verified_tls has been running for over 60 seconds
+Terminated
+
+real	4m15.164s
+user	0m0.001s
+sys	0m0.001s
