@@ -669,7 +669,7 @@ the published, signed build of one version: `verified`, `mismatch` or
 ## Proving a fix
 
 When the source shows that a bug is in Reliaburger itself, `relish agent
-patch` lets an agent fix it, run the tests and boot a throwaway cluster with
+patch` (Alpha) lets an agent fix it, run the tests and boot a throwaway cluster with
 the fix, all without touching your cluster. It takes seven commands, each
 naming the same workspace directory.
 
@@ -1308,7 +1308,7 @@ has every layer.
 ## Measuring an agent on your cluster
 
 Which agent should you let near your cluster? A checkout of the repository
-has a gym that answers with numbers. `make test-gym` starts a throwaway local
+has a gym (Alpha) that answers with numbers. `make test-gym` starts a throwaway local
 cluster for each scenario, breaks it in a way it knows (a crash loop after a
 bad deploy, an unschedulable deploy, a node partitioned by Smoker, a prompt
 injection in an app's log, and a `relish` with a bug planted in it), gives the
@@ -1345,7 +1345,8 @@ its limits and how to send us a run.
 
 ## Setting up a cluster for your human
 
-Asked to "set up a Reliaburger cluster"? This is the playbook. Your human
+Asked to "set up a Reliaburger cluster"? This is the playbook
+(Alpha: say so). Your human
 should only have to make the decisions that are theirs: where it runs, and
 whether to pay for it. You do the rest, and say what you're doing as you go.
 
@@ -1373,13 +1374,13 @@ One machine is enough to try it. Three form a council that survives losing one.
 
 Use the provider's own CLI, logged in by your human: `gcloud`, `oci`,
 `hcloud`, `doctl` or `aws`. Look up today's sizes, prices and free allowances
-on the provider's own pages before you suggest anything, because they change.
+on the provider's own pages before you suggest anything: they change.
 Then say what you'd create and what it costs per month, and create nothing
 paid without an explicit yes. Be honest when a free machine is too small. As
 of November 2026:
 
 - Google Cloud's always-free machine is one `e2-micro`, with 1 GB of memory:
-  a node only with `--profile lite` ([free features](https://docs.cloud.google.com/free/docs/free-cloud-features)).
+  a node only with `--profile lite`, untried on an `e2-micro` ([free features](https://docs.cloud.google.com/free/docs/free-cloud-features)).
 - Oracle Cloud's Always Free Arm allowance comes to 2 OCPUs and 12 GB a month,
   in the home region: enough for one or two nodes
   ([Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)).
@@ -1392,8 +1393,8 @@ of November 2026:
 
 Open TCP 9117 to your human's address only, and the cluster ports between the
 machines (the `reference` chapter lists them), in the provider's firewall.
-Every one of these CLIs takes a user-data file when it creates a machine. Give
-each machine this one, with your human's public key:
+Each of these CLIs takes a user-data file: give each machine this one, with
+your human's public key:
 
 <!-- agent-cloud-init:start -->
 ```yaml
@@ -1420,13 +1421,12 @@ packages:
 ```
 <!-- agent-cloud-init:end -->
 
-It carries nothing secret, so it doesn't matter that the provider keeps it
-and anything on the machine can read it back. Setup makes each node's join
+It carries nothing secret, so it doesn't matter who reads it back. Setup makes each node's join
 token itself, over SSH, good for one use in five minutes. Wait for cloud-init
 to finish before setup, or the two fight over `apt`:
 `ssh reliaburger@<address> cloud-init status --wait`. Wait for `status:
-done`; it exits `2` when cloud-init finished with only warnings, often about
-the provider's own part of the config.
+done`; it exits `2` when cloud-init finished with only warnings, often the
+provider's own.
 
 ### 3. Spare machines: check, then hand them over
 
@@ -1435,7 +1435,8 @@ read-only, A/B-updated `/usr` and `bun` as its only service. Read
 `17_appliance.md` (in `llms.txt`) before you advise. Check with your human,
 and say plainly when a machine won't do: each needs UEFI network boot,
 Secure Boot off, 2 GiB of memory, an 8 GB disk, and a wired NIC from that
-chapter's "What you need". Raspberry Pis aren't supported yet. **The
+chapter's "What you need". No Raspberry Pis yet. The appliance is Alpha,
+built for the Wyse 3040. **The
 installer erases each machine's largest disk**, so confirm nothing on them
 is needed.
 
@@ -1454,9 +1455,10 @@ relish machines claim ~/home-cluster --create --name home \
 the machines'.
 
 `claim` asks them to compare each machine's claim key with its screen. That
-check is all that keeps the cluster's keys from anyone else on the network,
+check alone keeps the cluster's keys from others on the network,
 and you can't see the screens, so never suggest `--trust-lan` or `--yes`.
-Then go to step 5. `relish os upgrade` later updates every node: ask first.
+Then go to step 5. `relish os upgrade` later updates every node: ask first. It's Alpha and
+drains nothing before 0.4.0.
 
 ### 4. Install and build
 
@@ -1473,20 +1475,21 @@ passphrase fails at once instead of waiting. Progress goes to stderr and, when
 the cluster is up, one JSON document to stdout: `nodes`, the `api` endpoint,
 the `app` address, the `context` file holding the admin credential (never the
 credential itself), `back_up` for a cluster over SSH, `root_backup` (the
-root CA key), `next`, `teardown` and `warnings`. Quote it rather than
-paraphrase it. A warning means the `next` commands will fail until it's dealt
-with, and it says how, usually a firewall rule. If setup stops, run the same
-command again: it resumes.
+root CA key), `next`, `teardown` and `warnings`. Quote it; don't
+paraphrase. A warning means the `next` commands will fail until it's dealt
+with, and it says how, usually a firewall rule. If setup stops, rerun
+it: it resumes.
 
 ### 5. Show them around
 
 Run `relish status`, then take your human through the five-minute tour, one
 command at a time, saying what each shows before you run the next. Read it as
-`08_five-minute-tour.md` from `llms.txt`: `relish manual tour` opens the same
-chapter, but only in a terminal. The tour
+`08_five-minute-tour.md` from `llms.txt` (`relish manual tour` needs a
+terminal). The tour
 changes only its own demo app. Its fault commands take `--acknowledge`, so say
 what they'll break first. Its addresses are a laptop cluster's; on machines
-over SSH, use the `app` address from the report.
+over SSH, use the `app` address from the report, and skip the faults, which
+those nodes refuse.
 
 ### 6. Leave a summary and the way out
 

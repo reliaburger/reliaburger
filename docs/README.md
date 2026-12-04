@@ -69,7 +69,7 @@ always has an odd number of voters, so two nodes run one voter and high
 availability starts at three. Lose a node and the scheduler moves its
 workloads to the survivors. Lose the whole
 council and `relish council recover` rebuilds it from a backup, fencing off the
-old voters if they return; `relish council status` shows every node's view.
+old voters if they return (writes after that backup are lost); `relish council status` shows every node's view.
 A bare-metal or `setup --ssh` cluster's saved context lists every node, so
 when node 1 is down `relish` falls over to another and says on stderr which
 one it used.
@@ -91,12 +91,15 @@ their state and restarts.
 **Security on by default.** A generated cluster requires mTLS between nodes.
 Nodes join with single-use tokens and certificate signing requests.
 Certificates renew themselves. Secrets live in your config encrypted to the
-cluster's public key. Workloads get SPIFFE certificates, API tokens carry
-roles and namespace scopes, and the registry can refuse unsigned images.
+cluster's public key (as `env` values, for now). Workloads get SPIFFE certificates, API tokens carry
+roles and namespace scopes, and the registry can refuse images without a
+key-based cosign signature.
 Every apply binds image tags to digests, so a moved tag can't change what runs,
 and node config can limit which upstream registries images may come from.
 An app that needs an extra capability, a namespaced sysctl or a host device
-gets it only where the node allows it and the token carries `host-exec`.
+gets it only where the node allows it and the token carries `host-exec`
+([Alpha](https://reliaburger.com/features#apps-runtime-knobs-capabilities-sysctls-and-devices):
+the release gate doesn't exercise it).
 
 **Tenants kept apart.** Namespaces can't reach each other, at a virtual IP or
 at a real address, unless an app or job's `allow_from` lets a named caller
@@ -108,7 +111,7 @@ it.
 
 **A registry on every node.** Pickle is an OCI registry built into the cluster.
 Push once and nodes pull layers from each other. It also caches upstream
-registries, and `relish build` builds images from your config straight into it.
+registries for digest-pinned images, and `relish build` builds images from your config straight into it.
 
 **Metrics, logs and alerts, nothing to install.** Each node scrapes the apps
 that ask for it with `metrics = {}`; an imported Kubernetes manifest gets that
@@ -151,7 +154,7 @@ mistake a filled-in field for a change. Policies can judge jobs too, an
 app holding a token scoped to its namespace. It reads the API and the event
 stream, and claims the apps it manages with an `owner`, after which
 `relish apply` and GitOps leave them alone. The JSON it reads and writes is
-documented and pinned by tests. See
+documented and pinned by tests, though before 1.0 any release may change it. See
 [writing a controller](manual/15_writing-a-controller.md) and the example
 in [`examples/controller`](../examples/controller).
 
@@ -172,7 +175,7 @@ apps, namespace quotas and per-namespace caps keep one team from starving the
 rest, and an outcome the cluster accepted survives a leader change. A job picks
 how it runs: a fresh container for every attempt (the default), a reused
 container with each command in its own process under its own limits, or an
-allowlisted host command. `relish jobs` shows runs and their rates, and each
+allowlisted host command with no isolation. `relish jobs` shows runs and their rates, and each
 definition's recent outcomes; each run raises one event, and a failed run pages
 through the alert webhooks. The [job manual](manual/14_batch-jobs.md)
 explains it all. The [throughput demo](https://reliaburger.com/#job-throughput)
@@ -183,8 +186,8 @@ jobs-shared-containers` and its siblings rerun them on your own cluster, and
 release, 0.2.0 ran 12 hours on a three-VM laptop cluster with apps, faults
 and upgrades at 4,600 accepted jobs a second, against 1,158 for 100 million a
 day ([record](qualification/2026-10-17-v0.2.0-job-qualification.md), [#668](https://github.com/reliaburger/reliaburger/issues/668)).
-0.2.8 ran host jobs for one real 24-hour day on three 4-vCPU VMs and counted
-2,649,391,295, 30,654 a second, with every node's Bun memory levelled off
+0.2.8 ran host jobs for one real 24-hour day on three 4-vCPU VMs and accepted
+2,649,391,295 no-op tasks, 30,654 a second, with every node's Bun memory levelled off
 under its target and its leak check passing
 ([record](qualification/2026-11-14-v0.2.8-memory-run.md)). The growth before
 it levelled was free memory the allocator kept after log queries, not live
@@ -222,7 +225,8 @@ cover the logic. On top of them sit crash-recovery suites that kill the agent at
 awkward moment, multi-node failover and council-loss tests, power-cut fixtures
 that pull the plug on a VM mid-write, a live-cluster test runner you can point
 at your own cluster (`relish test`), and a soak that installs the signed
-release the way you would and then breaks it for hours. An agent gym breaks
+release the way you would on three VMs and then breaks it for hours. An
+[Alpha](https://reliaburger.com/features#agents-agent-gym) agent gym breaks
 throwaway clusters in ways it knows and scores whatever diagnoses them, an AI
 agent included, against the ground truth (`make test-gym`, from 0.2.7; Claude Code plugs in with `scripts/gym/claude_code.py`, and an open model in Ollama with `scripts/gym/local_model.py`).
 `relish gym run` runs the same scenarios against your
@@ -251,12 +255,12 @@ Neither needs a network.
 | An ingress controller | Wrapper ingress |
 | Sealed Secrets | Secrets encrypted to the cluster key |
 | Harbor or another in-cluster registry | Pickle |
-| Prometheus, Alertmanager | Built-in scraping, alert rules and webhooks |
+| Prometheus, Alertmanager | Built-in scraping, four built-in alert rules and webhooks (no PromQL) |
 | A log shipper and store | Built-in capture, streaming and Parquet export |
 | Argo CD or Flux | Built-in GitOps |
 | Kyverno or Gatekeeper (validation, defaults, audit) | `[policy.*]` deny, warn and audit rules for apps and jobs, fill-only defaults, `relish policy audit` |
 | Helm charts or a CRD and its operator (the expansion half) | `[template.*]` and `[use.*]` |
-| Argo Workflows, Kueue or a Celery-style queue | Built-in jobs, cron, hooks and task arrays |
+| Argo Workflows or a Celery-style queue | Built-in jobs, cron, hooks and task arrays (queues and fair share are planned) |
 | Chaos Mesh or Litmus | `relish fault` |
 | Grafana (for the basics) | TUI and web dashboard |
 
@@ -298,13 +302,17 @@ Rust listing whose types aren't in the tree carries a sketch label.
   Rolling upgrades need matching protocol and state formats; see the
   [compatibility policy](releasing.md#cluster-compatibility).
 - **Three nodes are what's qualified.** Every release is soaked on three
-  nodes. The [hollow-node record](qualification/2026-10-28-hollow-nodes.md)
-  found the leader refusing report connections from 500 nodes up, fixed in
-  0.3.4 ([#1411](https://github.com/reliaburger/reliaburger/issues/1411)), its API
-  slowing sharply between 500 and 1,000
-  ([#1412](https://github.com/reliaburger/reliaburger/issues/1412)), and gossip
-  at 1,000 not settling within six minutes
-  ([#1413](https://github.com/reliaburger/reliaburger/issues/1413)).
+  nodes, and [clusters of hundreds of nodes](https://reliaburger.com/features#cluster-clusters-of-hundreds-of-nodes)
+  are Alpha, measured on simulated nodes only. The
+  [hollow-node record](qualification/2026-10-28-hollow-nodes.md) found the
+  leader refusing report connections from 500 nodes up, fixed in 0.3.4
+  ([#1411](https://github.com/reliaburger/reliaburger/issues/1411)). From
+  0.3.5 gossip at 1,000 nodes settles in about 33 s
+  ([#1413](https://github.com/reliaburger/reliaburger/issues/1413)) and small
+  applies take about 30 ms at the median
+  ([#1412](https://github.com/reliaburger/reliaburger/issues/1412)), but the
+  leader's quorum round before every write keeps the tail slow
+  ([#2633](https://github.com/reliaburger/reliaburger/issues/2633)).
 - **Alerts are four built-in node rules.** CPU, memory and disk thresholds,
   delivered by webhook; you can't define your own rules yet
   ([manual](manual/04_observability.md#alerts)).
