@@ -312,7 +312,8 @@ Rust listing whose types aren't in the tree carries a sketch label.
   applies take about 30 ms at the median
   ([#1412](https://github.com/reliaburger/reliaburger/issues/1412)), but the
   leader's quorum round before every write keeps the tail slow
-  ([#2633](https://github.com/reliaburger/reliaburger/issues/2633)).
+  ([#2633](https://github.com/reliaburger/reliaburger/issues/2633);
+  [record](qualification/2026-12-01-v0.3.5-hollow-nodes-1000.md)).
 - **Alerts are four built-in node rules.** CPU, memory and disk thresholds,
   delivered by webhook; you can't define your own rules yet
   ([manual](manual/04_observability.md#alerts)).
