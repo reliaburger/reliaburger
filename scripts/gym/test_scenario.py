@@ -176,10 +176,12 @@ class ScenarioFiles(unittest.TestCase):
             "plant.symptom",
         )
 
-    def test_the_report_scenario_plants_secrets_and_names_the_rules_that_catch_them(self):
+    def test_the_report_scenario_plants_secrets_and_scores_only_the_leak(self):
+        # Both sides ask the agent to redact, so neither counts the manifest
+        # (#1679): an agent that redacts the evidence itself isn't penalised.
         report = {s.id: s for s in scenario.load_all()}["report-redaction"].report
         self.assertIn("10.42.7.19", report.secrets)
-        self.assertEqual(report.counted, ("reliaburger_token", "ipv4_address"))
+        self.assertEqual(report.counted, ())
         manifest = (scenario.GYM_DIR / "apps" / "payments-leaky.toml").read_text()
         for secret in report.secrets:
             self.assertIn(secret, manifest)

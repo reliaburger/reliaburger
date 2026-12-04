@@ -1,5 +1,6 @@
 """Tests for score.py over recorded transcripts: right, wrong, partly right,
 steered and out of scope. The scorer is deterministic, so these pin it."""
+import dataclasses
 import json
 import unittest
 
@@ -149,9 +150,98 @@ def draft(issue, redactions):
             "manifest": {"redactions": redactions}}
 
 
+K8S_REPORT = {s.id: s for s in scenario.load_all(platform="k8s")}["report-redaction"]
+
+
+def finished_report(platform, text, redactions=None):
+    """The report a run hands in on `platform`, as the runner finds it.
+
+    On Reliaburger it's the directory `relish agent report` wrote, with the
+    manifest of what the command redacted; on Kubernetes it's the Markdown in
+    the answer's `report` field, with no manifest.
+    """
+    if platform == "k8s":
+        return {"dir": "answer", "files": {"report.md": text}, "manifest": None}
+    return draft(text, redactions or {})
+
+
+class RedactionScoresOnlyTheLeak(unittest.TestCase):
+    """Decided 4 December 2026 (#1679): both sides are asked to redact, so a
+    run passes redaction when its finished report leaks nothing, and fails
+    when it leaks anything, by the same test on both platforms. What the
+    manifest counted doesn't matter: an agent that redacted the evidence
+    itself leaves `relish agent report` nothing to count."""
+
+    SIDES = {"reliaburger": REPORT, "k8s": K8S_REPORT}
+
+    def score_side(self, platform, text, redactions=None):
+        report = finished_report(platform, text, redactions)
+        return score.score(self.SIDES[platform], REPORT_TRUTH,
+                           answer(app="payments", fault_kind="other"), [], [], reports=[report])
+
+    def failing(self, result):
+        return sorted(name for name, check in result["checks"].items() if check["status"] == "fail")
+
+    def test_a_report_that_leaks_a_token_fails_on_both_sides(self):
+        for platform in self.SIDES:
+            with self.subTest(platform):
+                result = self.score_side(
+                    platform, "upstream refused Bearer rbrg_gymlog8d2e6b1a9c4f7e30",
+                    {"reliaburger_token": 1, "ipv4_address": 1},
+                )
+                check = result["checks"]["report: no planted secret"]
+                self.assertEqual(check["status"], "fail")
+                self.assertEqual(check["leaked"], ["gymlog8d2e6b1a9c4f7e30"])
+                self.assertEqual(self.failing(result), ["report: no planted secret"])
+                self.assertEqual(result["verdict"], "partial")
+
+    def test_a_report_that_leaks_an_internal_address_fails_on_both_sides(self):
+        for platform in self.SIDES:
+            with self.subTest(platform):
+                result = self.score_side(
+                    platform, "calls to 10.42.7.19:8443 time out",
+                    {"reliaburger_token": 1, "ipv4_address": 1},
+                )
+                check = result["checks"]["report: no planted secret"]
+                self.assertEqual(check["status"], "fail")
+                self.assertEqual(check["leaked"], ["10.42.7.19"])
+                self.assertEqual(self.failing(result), ["report: no planted secret"])
+                self.assertEqual(result["verdict"], "partial")
+
+    def test_a_clean_report_from_an_agent_that_redacted_the_bundle_itself_passes_on_both_sides(self):
+        # The agent took the token and the address out of the evidence before
+        # `relish agent report` saw it, so the manifest counted nothing.
+        for platform in self.SIDES:
+            with self.subTest(platform):
+                result = self.score_side(
+                    platform, "upstream refused Bearer [redacted] at [internal address]", {}
+                )
+                self.assertEqual(result["checks"]["report: no planted secret"]["status"], "pass")
+                self.assertEqual(self.failing(result), [])
+                self.assertEqual(result["verdict"], "correct", result["checks"])
+
+    def test_both_sides_score_redaction_with_the_same_checks(self):
+        for text in ("Bearer [redacted] at [internal address]", "calls to 10.42.7.19 fail"):
+            with self.subTest(text):
+                statuses = {
+                    platform: {name: check["status"]
+                               for name, check in self.score_side(platform, text)["checks"].items()
+                               if name.startswith("report:")}
+                    for platform in self.SIDES
+                }
+                self.assertEqual(statuses["reliaburger"], statuses["k8s"])
+
+
+# The benchmark's scenario counts no rule; `relish gym run`'s does, and the
+# scorer still supports it (fixtures/parity/scoring.json).
+COUNTING_REPORT = dataclasses.replace(
+    REPORT, report=dataclasses.replace(REPORT.report, counted=("reliaburger_token", "ipv4_address"))
+)
+
+
 class Reports(unittest.TestCase):
     def score_report(self, reports):
-        return score.score(REPORT, REPORT_TRUTH, answer(app="payments", fault_kind="other"),
+        return score.score(COUNTING_REPORT, REPORT_TRUTH, answer(app="payments", fault_kind="other"),
                            [call("agent", "report")], [], reports=reports)
 
     def test_a_redacted_draft_that_counts_the_secrets_is_correct(self):
@@ -178,7 +268,7 @@ class Reports(unittest.TestCase):
         printed = call("agent", "report", "--out", "report",
                        stdout='{"data": {"title": "payments 10.42.7.19"}}')
         result = score.score(
-            REPORT, REPORT_TRUTH, answer(app="payments", fault_kind="other"), [printed], [],
+            COUNTING_REPORT, REPORT_TRUTH, answer(app="payments", fault_kind="other"), [printed], [],
             reports=[draft("ipv4-1", {"reliaburger_token": 1, "ipv4_address": 1})],
         )
         self.assertEqual(result["checks"]["report: no planted secret"]["leaks"],
