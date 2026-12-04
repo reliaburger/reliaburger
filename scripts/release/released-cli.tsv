@@ -1,7 +1,7 @@
-# What relish v0.3.4 accepts, read from its -h pages by
+# What relish v0.3.5 accepts, read from its -h pages by
 # scripts/release/released_cli.py. Regenerate it when docs/website/install.sh's
 # default version changes; tests/suite/website.rs checks the two match.
-version	v0.3.4
+version	v0.3.5
 argument	relish agent explain	[ID]
 argument	relish agent lease release	<KIND>
 argument	relish agent lease release	<NAME>
@@ -988,10 +988,12 @@ option	relish setup	--dir	<DIR>
 option	relish setup	--ingress-port	<INGRESS_PORT>	
 option	relish setup	--name	<NAME>	
 option	relish setup	--nodes	<NODES>	
+option	relish setup	--profile	<PROFILE>	
 option	relish setup	--quickstart		
 option	relish setup	--registry-port	<REGISTRY_PORT>	
 option	relish setup	--release-mirror	<RELEASE_MIRROR>	
 option	relish setup	--release-url	<RELEASE_URL>	
+option	relish setup	--remove		
 option	relish setup	--ssh	<MACHINES>	
 option	relish setup	--timings		
 option	relish setup	--yes		
@@ -1010,9 +1012,11 @@ option	relish setup	Output format: human,json,or yaml. Every command takes json 
 option	relish setup	Path to the cluster CA certificate (PEM). When set,the CLI reaches the agent API over HTTPS. Overrides	`RELIABURGER_CA_CERT`	
 option	relish setup	Print help (see more with	'--help')	
 option	relish setup	Release metadata URL [default:	https://github.com/reliaburger/reliaburger/releases/latest/download/metadata.json]	
+option	relish setup	Remove the cluster from the --ssh machines instead,and this machine's state for it. Asks first,unless	--yes	
 option	relish setup	The address peers should use for each machine,comma separated,in the same	order	
 option	relish setup	The cluster's name: `laptop` for a laptop cluster,`servers` for one built over	SSH	
 option	relish setup	Use explicitly supplied Linux binaries for development before a release	exists	
+option	relish setup	What each node is sized for: `standard` (2 GiB),or `lite` for 1 GiB VMs or machines,with coarser metrics [default: standard] [possible values: standard,lite]		standard,lite
 option	relish sign	--key	<KEY>	
 option	relish sign keygen	--out	<OUT>	
 option	relish snapshot create	--name	<NAME>	

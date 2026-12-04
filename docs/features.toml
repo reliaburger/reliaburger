@@ -31,9 +31,9 @@
 # After each release, update the statuses, `since` versions and `release`
 # below (docs/releasing.md, step 10).
 
-release = "0.3.4"
-released = "30 November 2026"
-reviewed = "30 November 2026"
+release = "0.3.5"
+released = "4 December 2026"
+reviewed = "4 December 2026"
 
 # GitHub milestone numbers, for the links on planned rows.
 [milestones]
@@ -114,10 +114,10 @@ name = "Clusters of hundreds of nodes"
 status = "alpha"
 since = "0.1.0"
 summary = "Nothing stops you adding more nodes, but every release is soaked on three, and measurements at 500 and 1,000 simulated nodes found limits."
-restrictions = "Measured on simulated nodes only: from 0.3.5 gossip at 1,000 nodes settles in about 33 s and small applies take about 30 ms (#1412), but forwarding an apply still waits on a quorum proof, and no release is soaked on more than three nodes."
-issues = [1412]
+restrictions = "Measured on simulated nodes only: from 0.3.5 gossip at 1,000 nodes settles in about 33 s and small applies take about 30 ms at the median, but the leader proves its leadership with a quorum round before every write, so the tail stays slow (#2633), and no release is soaked on more than three nodes."
+issues = [2633]
 docs = ["docs/qualification/2026-10-28-hollow-nodes.md"]
-evidence = "Hollow-node record of 28 October 2026 (measurements, not a gate) and #1412 still open; 0.3.5 measured gossip at 1,000 nodes converging in 32-33 s, down from 251 s (#1413), and council CPU at 1,000 nodes down from 77% to 53-57%; since 0.3.4 the leader admits every report from 500 nodes instead of refusing thousands (#1411). Every soak is three nodes (docs/website/index.html, 'What the soaks don't prove')."
+evidence = "Hollow-node record of 28 October 2026 (measurements, not a gate). 0.3.5 measured gossip at 1,000 nodes converging in 32-33 s, down from 251 s (#1413), and with the harness timing applies from a process of its own and a placement poll costing only the polling node's share, small applies at 1,000 nodes in 30 ms at the median and council CPU, steady, down from 77% to 57% (#1412); an external prober still saw join p99 1.5 s and deploy p99 2.0 s, of which the quorum proof before each write costs 0.3 to 1 s (#2633); since 0.3.4 the leader admits every report from 500 nodes instead of refusing thousands (#1411). Every soak is three nodes (docs/website/index.html, 'What the soaks don't prove')."
 
 [[group.feature]]
 name = "Contributor clusters from a checkout"

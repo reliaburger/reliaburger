@@ -11,7 +11,7 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
-## [0.3.5] - 2026-12-03
+## [0.3.5] - 2026-12-04
 
 Proof: agent-guided setup and teardown over SSH, the gym as a benchmark any agent can run against Reliaburger and k3s, a worked-examples gallery, a lite profile for 1 GiB machines, and the Wyse lab's exit test. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5), [release log](docs/release-log.md#035-proof).
 

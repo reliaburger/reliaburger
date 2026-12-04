@@ -10,6 +10,74 @@ in the [changelog](../CHANGELOG.md). A new
 paragraph goes at the top when a release is promoted
 ([release gate, step 9](releasing.md#staging-a-candidate)).
 
+## 0.3.5: Proof
+
+Promoted on 4 December 2026 as tag `v0.3.5` at `6c930754`
+([promote run](https://github.com/reliaburger/reliaburger/actions/runs/47287217729)),
+four days after 0.3.4.
+Agent-guided setup and teardown over SSH, the gym as a benchmark any agent
+can run against Reliaburger and k3s, a worked-examples gallery, a lite
+profile for 1 GiB machines and the Wyse lab's exit test. It moves the wire
+protocol from 62 to 63 and the state format from 77 to 78
+([#2611](https://github.com/reliaburger/reliaburger/issues/2611)) and
+changes the agent loop, so `release_tier.py` asked for the full gate.
+The Wyse lab ran its Phase 5 retests on 1 and 2 December on 0.3.5's wave 8a
+build, and the maintainer judged them enough: S6's verdict is go
+([record](qualification/2026-11-20-wyse-3040.md)), the exit test of
+[#407](https://github.com/reliaburger/reliaburger/issues/407).
+It took two candidates in about a day
+([closure record](qualification/2026-12-03-v0.3.5-release-closure.md)).
+Candidate 1, `f2797d2f`, whose build started at 21:31 GMT on 2 December,
+failed `make audit`: a dependency the lock file pinned had been yanked after the
+freeze, and its fix changed only the lock file
+([#2629](https://github.com/reliaburger/reliaburger/pull/2629)). Candidate
+2, `c78eb721`, ran the gate on the Mac Studio from 03:10 to 16:42 GMT on
+3 December. It passed the power-cut and reboot lanes, 25 of 25 in every lane
+([record](qualification/2026-12-03-power-cut-reboot.md)), both staged
+installs, in 80 s and 72 s
+([first](qualification/2026-12-03-v0.3.5-staged-install-apple-silicon.md),
+[second](qualification/2026-12-03-v0.3.5-staged-install-apple-silicon-2.md))
+and the V02 fast tier
+([record](qualification/2026-12-03-v0.3.5-sustained-v02-fast.md)), all
+clean at the first attempt. The jobs fast tier, at 9,207.7 accepted jobs a
+second ([record](qualification/2026-12-03-v0.3.5-jobs-fast.md)), and the
+8-hour jobs final each reported one failure and nothing else. The final ran
+its whole schedule, 10 h 15 min
+([record](qualification/2026-12-03-v0.3.5-jobs-final.md)): 9,651.1
+accepted jobs a second against the 1,390 target, job-start p99 64 ms over
+244 million starts, a median 1,048,576-task array in 114 s (the slowest of
+64 took 949 s), a council history linearizable over 207,976 operations,
+Bun's worst steady-state RSS 300.89 MiB against 384 MiB, every fault class
+settled every time, and no data lost. Each tier's one failure was a single
+agent-loop turn over the 1 s budget, 1,061 ms in the final and 1,221 ms in
+the fast tier, with the loop's thread in uninterruptible sleep on the
+guest's disk: a page fault in one, a file close on a Tokio worker in the
+other. 0.3.5 had already moved most of Bun's file closes and reads onto the
+blocking pool; these are what that left. The maintainer accepted them for
+0.3.5, provided everything else passed, rather than run the jobs tiers
+again; the bug,
+[#2565](https://github.com/reliaburger/reliaburger/issues/2565), is a known
+issue in the changelog and moves to 0.4.0. The tag is the merge of the gate
+PR into `main`, which merged directly because `main` has no merge queue:
+candidate 2's shipped code, with only documentation, the Wyse record and a
+CI fix for the portable Linux job's memory
+([#2634](https://github.com/reliaburger/reliaburger/pull/2634), part of
+[#2622](https://github.com/reliaburger/reliaburger/issues/2622)) added.
+The release build needed a second attempt, after the first's x86_64 `bun`
+job hung in `apt` for three hours, and only the staged installs ran again
+on it, in 115 s, with one VM restarted when its console went silent, and
+75 s
+([first](qualification/2026-12-04-v0.3.5-release-staged-install-apple-silicon.md),
+[second](qualification/2026-12-04-v0.3.5-release-staged-install-apple-silicon-2.md)).
+Because of the format bump, a 0.3.4 cluster can't roll onto 0.3.5: it
+starts afresh
+([upgrading from 0.3.4](releasing.md#upgrading-from-034)), and appliances
+reinstall from the 0.3.5 OS image rather than run `relish os upgrade`
+([#2566](https://github.com/reliaburger/reliaburger/issues/2566)).
+The appliance OS with 0.3.5's Bun went out 14 minutes after the
+release as `os-2026.49.1`
+([run](https://github.com/reliaburger/reliaburger/actions/runs/47288264232)).
+
 ## 0.3.4: the November code audit
 
 Promoted on 30 November 2026 as tag `v0.3.4` at `91c86c87`

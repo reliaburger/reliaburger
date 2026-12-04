@@ -1,14 +1,14 @@
 # A laptop cluster
 
-The command below installs the published, signed 0.3.4 release
-(30 November 2026) and builds a laptop cluster from it. A laptop cluster is a
+The command below installs the published, signed 0.3.5 release
+(4 December 2026) and builds a laptop cluster from it. A laptop cluster is a
 development cluster: until 1.0.0, Reliaburger is for developers and
 enthusiasts trying it out, not for production. From the first `curl` to a
-ready three-node cluster, with empty caches, 0.3.4's two staged installs on
-Apple silicon took 89 s
-([record](qualification/2026-11-29-v0.3.4-release-staged-install-apple-silicon.md))
-and 70 s
-([record](qualification/2026-11-29-v0.3.4-release-staged-install-apple-silicon-2.md)).
+ready three-node cluster, with empty caches, 0.3.5's two staged installs on
+Apple silicon took 115 s, with one VM restarted when its console went silent
+([record](qualification/2026-12-04-v0.3.5-release-staged-install-apple-silicon.md)),
+and 75 s
+([record](qualification/2026-12-04-v0.3.5-release-staged-install-apple-silicon-2.md)).
 On clean Linux hosts the published 0.2.8 took a median of 84.8 s on x86_64
 and 83.2 s on arm64, over three installs each
 ([record](qualification/2026-11-12-v04-cold-installs-linux.md)). Your

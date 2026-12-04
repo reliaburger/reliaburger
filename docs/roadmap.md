@@ -625,7 +625,7 @@ migration and no feature gate
   open. 0.3.4 moves the wire protocol from 61 to 62 and the state format
   from 76 to 77, so a 0.3.3 cluster starts afresh ([upgrading from 0.3.3](releasing.md#upgrading-from-033)).
 - [x] **0.3.5: "Proof".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5)
-  on 3 December 2026
+  on 4 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/39)).
   Agent-guided setup and teardown over SSH, the gym as a public benchmark any
   agent can run against Reliaburger and k3s, a worked-examples gallery and a
@@ -650,8 +650,8 @@ migration and no feature gate
   Docs only, with no versioned release: everything ships by merging to
   `main`. Who the site speaks to, claims that carry their caveats, a features
   page reviewed against the release, pages that can't go stale, a cloud
-  walkthrough, 1.0 criteria and a place to talk. Starts after 0.3.4, as
-  0.3.5 does.
+  walkthrough, 1.0 criteria and a place to talk. Next, as a pause before
+  0.4.0 starts.
 - [ ] **0.4.0: "Planned maintenance"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
   [review](plans/2026-11-19-review-0.4.x.md),
@@ -666,7 +666,7 @@ migration and no feature gate
   rolling OS update of three appliance nodes, where a volume app keeps every
   acknowledged write and no instance dies without its stop hook. The
   [0.4.x review](plans/2026-11-19-review-0.4.x.md) of 19 November 2026 set
-  this order for 0.4.0 to 0.4.5. Next.
+  this order for 0.4.0 to 0.4.5. Next after the Positioning pause.
 - [ ] **0.4.1: "The front door"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
   [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
@@ -856,7 +856,10 @@ what's shipped and what's scheduled.
   at 500 and 1,000 nodes
   ([#1411](https://github.com/reliaburger/reliaburger/issues/1411),
   [#1412](https://github.com/reliaburger/reliaburger/issues/1412),
-  [#1413](https://github.com/reliaburger/reliaburger/issues/1413)).
+  [#1413](https://github.com/reliaburger/reliaburger/issues/1413)); after
+  0.3.5's fixes, what's left at 1,000 is the leader's tail
+  ([#2633](https://github.com/reliaburger/reliaburger/issues/2633), planned
+  for 0.4.0).
 - **Known bugs and flakes.** The bugs the 10 October audit
   ([#674](https://github.com/reliaburger/reliaburger/issues/674)) found outside
   jobs were fixed in [0.2.1](https://github.com/reliaburger/reliaburger/milestone/16)
