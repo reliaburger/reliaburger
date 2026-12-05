@@ -2032,6 +2032,29 @@ seconds. It doesn't load the eBPF object or start runc; those need root,
 and the privileged Linux job tests them from source. The Linux cold installs still run after
 promotion, once per minor release, and the closure record says so.
 
+That smoke test starts the process runtime, but nothing in the gate used it.
+Every soak node runs runc, and the soaks' "process" jobs are host jobs, run
+by the process executor inside a runc node. So the features page held the
+process runtime at Alpha, and then at Beta. The maintainer had decided that
+its lack of containment is the design, not a flaw to fix, so the only thing
+between it and Ready was evidence. The process-runtime lane
+([#2646](https://github.com/reliaburger/reliaburger/issues/2646)) is that
+evidence. It takes the candidate's two Linux binaries, checks them against
+`candidate.json`, makes a one-node cluster with `relish init`, and starts
+`bun --runtime process`. Then it runs one app through what a user would do
+to it: kill it, roll it, offer it an image it must refuse. Last, it runs
+`relish test --profile process-grill`, the acceptance profile that had
+existed since 0.1.0 and that nothing had ever run.
+
+Running it for the first time paid for itself straight away. The profile
+needs `/bin/sh` allowed for its job cases, and mTLS for its registry cases,
+and the manual mentioned neither. And one case,
+`hanging_health_check_marks_instance_unhealthy`, can't pass in the default
+two minutes. A probe that hangs from the start takes its 1 s timeout plus
+the 1 s interval, and an instance is only given up on after 60 such probes,
+which is about three minutes. The lane runs the profile with
+`--timeout 300s`, and the manual now says why.
+
 What we didn't do is move release builds onto the new quiet host. It's tempting, since it's
 fast and it's ours, but a release build is the one place where "who could have touched this
 machine?" must have a boring answer. Hosted runners give that.
