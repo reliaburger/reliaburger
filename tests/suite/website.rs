@@ -1687,6 +1687,36 @@ const DEMO_CHECKOUT_LINE: &str =
 
 /// `/demo/*` is what someone who just installed the release runs, so the
 /// workflow publishes it from that release's tag, not from `main` (#688).
+/// GitHub lists an uploaded Pages artifact a moment after the upload
+/// finishes, and Pages now and then refuses a deploy it takes on a retry. A
+/// deploy straight after the upload failed three times in December 2026, so
+/// the workflow waits first and retries once.
+#[test]
+fn the_pages_deploy_waits_for_the_artifact_and_retries_once() {
+    let workflow = read(".github/workflows/static.yml");
+    let upload = workflow
+        .find("actions/upload-pages-artifact@")
+        .expect("no Pages upload");
+    let wait = workflow
+        .find("run: sleep 15")
+        .expect("no wait before the deploy");
+    let deploys: Vec<usize> = workflow
+        .match_indices("uses: actions/deploy-pages@")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(deploys.len(), 2, "one deploy and one retry");
+    assert!(upload < wait && wait < deploys[0]);
+    assert!(workflow.contains("continue-on-error: true"));
+    assert_eq!(
+        workflow
+            .matches("if: steps.deployment.outcome == 'failure'")
+            .count(),
+        2,
+        "the retry and its wait run only when the first deploy failed"
+    );
+    assert!(workflow.contains("steps.deployment_retry.outputs.page_url"));
+}
+
 #[test]
 fn the_demo_assets_come_from_the_installed_release() {
     let workflow = read(".github/workflows/static.yml");
