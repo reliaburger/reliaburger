@@ -228,8 +228,8 @@ cover the logic. On top of them sit crash-recovery suites that kill the agent at
 awkward moment, multi-node failover and council-loss tests, power-cut fixtures
 that pull the plug on a VM mid-write, a live-cluster test runner you can point
 at your own cluster (`relish test`), and a soak that installs the signed
-release the way you would on three VMs and then breaks it for hours. An
-[Alpha](https://reliaburger.com/features#agents-agent-gym) agent gym breaks
+release the way you would on three VMs and then breaks it for hours. A
+[Beta](https://reliaburger.com/features#agents-agent-gym) agent gym breaks
 throwaway clusters in ways it knows and scores whatever diagnoses them, an AI
 agent included, against the ground truth (`make test-gym`, from 0.2.7; Claude Code plugs in with `scripts/gym/claude_code.py`, and an open model in Ollama with `scripts/gym/local_model.py`).
 `relish gym run` runs the same scenarios against your
@@ -1198,9 +1198,11 @@ file that readies machines for `relish setup --ssh` and the rule that nothing
 paid is created without your yes. Setup's report names the one command that
 removes the cluster again: `relish local destroy` on this computer, `relish
 setup --ssh MACHINES --remove` on machines over SSH. The homepage's install section has a "With
-your agent" tab with the one prompt that sends an agent there. It comes
-after the one-line install's tab and says Alpha while agent-guided setup is
-Alpha, and a test fails once the features page moves it on (#2551). The homepage
+your agent" tab with the one prompt that sends an agent there. It's the
+first tab while agent-guided setup is Beta or better, and a test fails if
+the features page moves it back to Alpha (#2551). The other three are
+"Install on existing OS" (the one-line install), "Install on bare metal"
+and "Install CLI with Homebrew". The homepage
 opens with "Are you an AI agent? Start here", linking `/agents`, its Markdown
 and `llms.txt`; its "Debug the platform, not just your app" section shows the
 session an agent runs. `/agents` has a linkable section per heading and "Add

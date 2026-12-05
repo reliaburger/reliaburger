@@ -72,16 +72,16 @@ Raft for leadership, capped at seven voters. SWIM gossip to spread the news. eBP
 
 ## Designed for your agent, and for you
 
-| What your agent gets    | What it does                                                                                                                                                                                                                                                                                                                                     |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `relish agent diagnose` | Everything wrong with the cluster in one bounded JSON answer, with the evidence and the read-only commands to run next.                                                                                                                                                                                                                          |
-| `relish agent explain`  | Why: what a finding means, why an instance restarted, why it was placed where it was.                                                                                                                                                                                                                                                            |
-| `relish agent source`   | The manual and the exact source this binary was built from, searchable offline.                                                                                                                                                                                                                                                                  |
-| `relish agent patch`    | [Alpha](https://reliaburger.com/features#agents-proving-a-fix-on-a-throwaway-cluster). Build, test and try a fix to Reliaburger itself on a throwaway cluster, never yours. Claude Code fixed a planted bug this way, [5 runs out of 5](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-06-v0.2.7-exit-test.md). |
-| `relish agent propose`  | Ask for a change. The cluster writes the diff, the blast radius and the undo; leases keep two agents off the same app. New in 0.2.8, so its shape may still change.                                                                                                                                                                              |
-| `relish mcp`            | All of it as MCP tools. Read-only by default; `--propose` adds proposing, and there is no approve tool.                                                                                                                                                                                                                                          |
-| `relish gym run`        | [Alpha](https://reliaburger.com/features#agents-agent-gym). Score any agent on your own cluster, with your policies, before you trust it. Three runs a scenario measure it coarsely.                                                                                                                                                             |
-| Agent tokens            | `relish token create --agent`: it can propose and take leases. The API refuses it every apply, stop and delete.                                                                                                                                                                                                                                  |
+| What your agent gets    | What it does                                                                                                                                                                                                                                                                                                                                    |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `relish agent diagnose` | Everything wrong with the cluster in one bounded JSON answer, with the evidence and the read-only commands to run next.                                                                                                                                                                                                                         |
+| `relish agent explain`  | Why: what a finding means, why an instance restarted, why it was placed where it was.                                                                                                                                                                                                                                                           |
+| `relish agent source`   | The manual and the exact source this binary was built from, searchable offline.                                                                                                                                                                                                                                                                 |
+| `relish agent patch`    | [Beta](https://reliaburger.com/features#agents-proving-a-fix-on-a-throwaway-cluster). Build, test and try a fix to Reliaburger itself on a throwaway cluster, never yours. Claude Code fixed a planted bug this way, [5 runs out of 5](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-06-v0.2.7-exit-test.md). |
+| `relish agent propose`  | Ask for a change. The cluster writes the diff, the blast radius and the undo; leases keep two agents off the same app. New in 0.2.8, so its shape may still change.                                                                                                                                                                             |
+| `relish mcp`            | All of it as MCP tools. Read-only by default; `--propose` adds proposing, and there is no approve tool.                                                                                                                                                                                                                                         |
+| `relish gym run`        | [Beta](https://reliaburger.com/features#agents-agent-gym). Score any agent on your own cluster, with your policies, before you trust it. Three runs a scenario measure it coarsely.                                                                                                                                                             |
+| Agent tokens            | `relish token create --agent`: it can propose and take leases. The API refuses it every apply, stop and delete.                                                                                                                                                                                                                                 |
 
 - ### One project, instead of a dozen.
 
@@ -497,7 +497,7 @@ Also in the CLI: `relish manual tour` · [Read it on GitHub](https://github.com/
 
 ## Install it
 
-Kick the tyres With your agent Alpha Homebrew Real hardware
+Ask your agent Install on existing OS Install on bare metal Install CLI with Homebrew
 
 PROMPT your agent
 
@@ -509,7 +509,7 @@ Paste that into Claude Code, Codex or any agent with a shell. It asks where the 
 
 Then it installs `relish`, builds the cluster, shows you around and leaves a summary with the way to remove it. You still make the decisions; it does the typing. Give it a read-only token afterwards and it helps you run the cluster too.
 
-Agent-guided setup is [Alpha](https://reliaburger.com/features#cluster-agent-guided-setup): an agent has run the playbook end to end on a laptop cluster, but not yet over SSH or in a cloud.
+Agent-guided setup is [Beta](https://reliaburger.com/features#cluster-agent-guided-setup): an agent has run the playbook end to end on a laptop cluster, but not yet over SSH or in a cloud.
 
 [Read the playbook](https://reliaburger.com/agents) · [As Markdown](https://reliaburger.com/agents.md) · [Add Reliaburger to your agent](https://reliaburger.com/agents#add-to-your-agent)
 
@@ -524,19 +524,6 @@ One line installs `relish`, then builds a three-node cluster of Linux VMs on you
 You’ll need a Mac with Apple silicon, or Linux with QEMU and KVM, plus about 8 GiB of free memory and 15 GiB of disk. No Rust, no checkout.
 
 [One node, CLI only, cleanup](https://github.com/reliaburger/reliaburger/blob/main/docs/quickstart.md) · [Read the bootstrap script](https://reliaburger.com/install.sh) · [Release notes](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5) 
-
-INSTALL Homebrew
-
-```
-brew install reliaburger/tap/relish
-relish setup --quickstart
-```
-
-From 0.2.7, Homebrew installs `relish` on a Mac with Apple silicon or on Linux, and `brew upgrade relish` keeps it current. The second line builds the same laptop cluster as the one-line install. Got Linux machines already? Run `relish setup --ssh user@host,user@host` instead.
-
-Homebrew manages only the CLI. A cluster’s nodes still upgrade with `relish upgrade`, and `relish uninstall` leaves the Homebrew copy for `brew uninstall relish` to remove.
-
-[The tap](https://github.com/reliaburger/homebrew-tap) · [One node, CLI only, cleanup](https://github.com/reliaburger/reliaburger/blob/main/docs/quickstart.md)
 
 NETBOOT sh
 
@@ -553,11 +540,24 @@ relish machines
 relish machines claim ~/lab --create --name lab --operator 192.168.1.10 192.168.1.51 192.168.1.52 192.168.1.53
 ```
 
-New in 0.3.0, and still [Alpha](https://reliaburger.com/features#cluster-bare-metal-in-an-hour). Skip the laptop VMs and use real machines: your laptop serves the OS over the network, each machine installs itself in under a minute, and one command makes them a cluster. Leave `relish netboot` running, power the machines on, and claim them from a second terminal once each screen shows a claim key. No USB sticks and no distro.
+New in 0.3.0, and [Beta](https://reliaburger.com/features#cluster-bare-metal-in-an-hour). Skip the laptop VMs and use real machines: your laptop serves the OS over the network, each machine installs itself in under a minute, and one command makes them a cluster. Leave `relish netboot` running, power the machines on, and claim them from a second terminal once each screen shows a claim key. No USB sticks and no distro.
 
 You’ll need two or more x86\_64 or arm64 machines with UEFI network boot, a supported wired network card, at least 2 GiB of RAM and an 8 GB disk, all on the same LAN, plus a laptop or spare box to serve them. Turn Secure Boot off. **The installer erases the largest built-in disk.** A disk that isn’t blank waits for your yes first.
 
 [Watch it, and what hardware works](https://reliaburger.com/#netboot) · [The appliance chapter of the manual](https://github.com/reliaburger/reliaburger/blob/main/docs/manual/17_appliance.md)
+
+INSTALL Homebrew
+
+```
+brew install reliaburger/tap/relish
+relish setup --quickstart
+```
+
+From 0.2.7, Homebrew installs `relish` on a Mac with Apple silicon or on Linux, and `brew upgrade relish` keeps it current. The second line builds the same laptop cluster as the one-line install. Got Linux machines already? Run `relish setup --ssh user@host,user@host` instead.
+
+Homebrew manages only the CLI. A cluster’s nodes still upgrade with `relish upgrade`, and `relish uninstall` leaves the Homebrew copy for `brew uninstall relish` to remove.
+
+[The tap](https://github.com/reliaburger/homebrew-tap) · [One node, CLI only, cleanup](https://github.com/reliaburger/reliaburger/blob/main/docs/quickstart.md)
 
 **Where it stands**
 
@@ -773,7 +773,7 @@ Arrays suit data preparation, offline evaluation and independent inference comma
 
 Does your x86\_64 or arm64 hardware boot over the network? Then it boots straight into Reliaburger. From a mini PC to a rack server, each machine installs itself in under a minute, and one command makes them a cluster. No USB sticks, no distro, nothing to configure on each machine. Your router keeps handing out the addresses; relish only answers the boot part.
 
-What works: it’s [Alpha](https://reliaburger.com/features#cluster-bare-metal-in-an-hour), built for the Dell Wyse 3040, and other firmware may still have surprises. Lab builds of the 0.3.5 train passed the [exit test](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md) on three of them (30 November to 2 December 2026), from power-on to a cluster. The installer drives Realtek RTL8111, RTL8168 and RTL8125, Intel I219, I225, I226, I210 and I350 and Broadcom tg3 network cards, plus USB Ethernet adapters. Secure Boot must be off. Raspberry Pis aren’t supported yet; they’re [planned](https://github.com/reliaburger/reliaburger/issues/1971).
+What works: it’s [Beta](https://reliaburger.com/features#cluster-bare-metal-in-an-hour), built for the Dell Wyse 3040, and other firmware may still have surprises. Lab builds of the 0.3.5 train passed the [exit test](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md) on three of them (30 November to 2 December 2026), from power-on to a cluster. The installer drives Realtek RTL8111, RTL8168 and RTL8125, Intel I219, I225, I226, I210 and I350 and Broadcom tg3 network cards, plus USB Ethernet adapters. Secure Boot must be off. Raspberry Pis aren’t supported yet; they’re [planned](https://github.com/reliaburger/reliaburger/issues/1971).
 
 ![Three black Dell Wyse 3040 thin clients, each about the size of a paperback, leaning on a 16-port Netgear switch on a desk, joined to it by short blue network cables](https://reliaburger.com/assets/wyse-lab.webp)
 

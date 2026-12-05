@@ -2433,46 +2433,53 @@ fn feature_status(name: &str) -> String {
         .collect()
 }
 
+/// The install section's tabs, in the maintainer's order and words
+/// (5 December 2026).
+const INSTALL_TABS: [&str; 4] = [
+    "Ask your agent",
+    "Install on existing OS",
+    "Install on bare metal",
+    "Install CLI with Homebrew",
+];
+
 /// The install section has a tab with one prompt for an agent that sends it
 /// to the playbook on `/agents` (#1579), and one with the one-line install.
-/// They're radio buttons, so they switch without a script. While
-/// agent-guided setup is Alpha, the one-line install's tab comes first and
-/// is the one chosen when the page loads, and the agent's tab says Alpha and
-/// links its row on the features page (#2551). When the feature reaches
-/// Beta this test fails, and the agent's tab can come first again.
+/// They're radio buttons, so they switch without a script. The agent's tab
+/// comes first and is the one chosen when the page loads, but only while
+/// agent-guided setup is Beta or better on the features page (#2551): if
+/// the feature drops to Alpha this test fails, and the one-line install
+/// goes first. The agent's panel says the status and links its row.
 #[test]
 fn the_install_section_offers_the_one_line_install_and_an_agent_prompt() {
     let page = read("docs/website/index.html");
     let section = &page[page.find("<section id=\"install\"").unwrap()..];
     let section = &section[..section.find("</section>").unwrap()];
-    for tab in ["Kick the tyres", "With your agent"] {
-        assert!(section.contains(&format!(">{tab}")), "no {tab:?} tab");
-    }
+    let positions: Vec<usize> = INSTALL_TABS
+        .iter()
+        .map(|tab| {
+            section
+                .find(&format!(">{tab}</label>"))
+                .unwrap_or_else(|| panic!("no {tab:?} tab"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "the tabs are in the order {INSTALL_TABS:?}"
+    );
     let status = feature_status("Agent-guided setup");
-    assert_eq!(
-        status, "Alpha",
-        "agent-guided setup is {status} now: put its tab first again (#2551)"
-    );
-    assert!(section.contains("id=\"install-tyres\" checked>"));
-    assert!(!section.contains("id=\"install-agent\" checked"));
     assert!(
-        section.find(">Kick the tyres</label>") < section.find(">With your agent"),
-        "the one-line install's tab comes first"
+        status == "Beta" || status == "Ready",
+        "agent-guided setup is {status}: put the one-line install's tab first (#2551)"
     );
-    let label = &section[section.find(">With your agent").unwrap()..];
-    let label = &label[..label.find("</label>").unwrap()];
-    assert!(
-        label.contains(&format!(
-            "badge-{}\">{status}</span>",
-            status.to_lowercase()
-        )),
-        "the agent's tab says it's {status}: {label:?}"
-    );
+    assert!(section.contains("id=\"install-agent\" checked>"));
+    assert_eq!(section.matches(" checked>").count(), 1, "one tab is chosen");
     let panel = &section[section.find("install-panel-agent").unwrap()..];
     let panel = &panel[..panel.find("install-panel-tyres").unwrap()];
     assert!(
-        panel.contains("href=\"features#cluster-agent-guided-setup\""),
-        "the agent's panel links the feature's row"
+        panel.contains(&format!(
+            "<a href=\"features#cluster-agent-guided-setup\">{status}</a>"
+        )),
+        "the agent's panel says it's {status} and links the feature's row"
     );
     let features = read("docs/website/features.html");
     assert!(features.contains("<tr id=\"cluster-agent-guided-setup\">"));
@@ -2486,16 +2493,18 @@ fn the_install_section_offers_the_one_line_install_and_an_agent_prompt() {
     assert!(!section.contains("<script"), "the tabs need no script");
 }
 
-/// A third tab installs the CLI with Homebrew (#1583): the tap, then the
-/// quickstart. It comes after the one-line install, and the Homebrew panel
-/// shows each tab its own style rule.
+/// A tab installs the CLI with Homebrew (#1583): the tap, then the
+/// quickstart. It comes after the one-line install, and each tab has its
+/// own style rule.
 #[test]
 fn the_install_section_offers_homebrew_after_the_one_line_install() {
     let page = read("docs/website/index.html");
     let section = &page[page.find("<section id=\"install\"").unwrap()..];
     let section = &section[..section.find("</section>").unwrap()];
-    let tyres = section.find(">Kick the tyres</label>").unwrap();
-    let homebrew = section.find(">Homebrew</label>").expect("no Homebrew tab");
+    let tyres = section.find(">Install on existing OS</label>").unwrap();
+    let homebrew = section
+        .find(">Install CLI with Homebrew</label>")
+        .expect("no Homebrew tab");
     assert!(
         tyres < homebrew,
         "the one-line install comes before Homebrew"
@@ -2509,21 +2518,24 @@ fn the_install_section_offers_homebrew_after_the_one_line_install() {
     assert!(style.contains("#install-homebrew:checked ~ .install-panel-homebrew"));
 }
 
-/// A fourth tab installs on real machines (#407): the four appliance
-/// commands, each parsed by the netboot test, the warning that the installer
-/// erases a disk, and links down to the netboot section and to the manual's
-/// appliance chapter. It comes after the other three, and says which release
+/// A tab installs on bare metal (#407): the four appliance commands, each
+/// parsed by the netboot test, the warning that the installer erases a disk,
+/// and links down to the netboot section and to the manual's appliance
+/// chapter. It comes after the one-line install, and says which release
 /// added it.
 #[test]
-fn the_install_section_offers_real_hardware_last() {
+fn the_install_section_offers_bare_metal_after_the_one_line_install() {
     let page = read("docs/website/index.html");
     let section = &page[page.find("<section id=\"install\"").unwrap()..];
     let section = &section[..section.find("</section>").unwrap()];
-    let homebrew = section.find(">Homebrew</label>").unwrap();
+    let tyres = section.find(">Install on existing OS</label>").unwrap();
     let hardware = section
-        .find(">Real hardware</label>")
-        .expect("no Real hardware tab");
-    assert!(homebrew < hardware, "real hardware is the last tab");
+        .find(">Install on bare metal</label>")
+        .expect("no bare-metal tab");
+    assert!(
+        tyres < hardware,
+        "bare metal comes after the one-line install"
+    );
     let panel = &section[section.find("install-panel-hardware").unwrap()..];
     let commands = marked_commands(panel, "data-netboot");
     for expected in [

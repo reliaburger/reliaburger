@@ -601,7 +601,7 @@ the published, signed build of one version: <code>verified</code>, <code>mismatc
 </section>
 <section class="agents-section" id="proving-a-fix">
 <h2>Proving a fix <a class="permalink" href="#proving-a-fix" aria-label="Link to this section">#</a></h2>
-<p>When the source shows that a bug is in Reliaburger itself, <code>relish agent patch</code> (Alpha) lets an agent fix it, run the tests and boot a throwaway cluster with
+<p>When the source shows that a bug is in Reliaburger itself, <code>relish agent patch</code> (Beta) lets an agent fix it, run the tests and boot a throwaway cluster with
 the fix, all without touching your cluster. It takes seven commands, each
 naming the same workspace directory.</p>
 <p><code>init</code> extracts the source, as <code>source extract</code> does, and puts it on a branch
@@ -1111,7 +1111,7 @@ has every layer.</p>
 <section class="agents-section" id="measuring-an-agent-on-your-cluster">
 <h2>Measuring an agent on your cluster <a class="permalink" href="#measuring-an-agent-on-your-cluster" aria-label="Link to this section">#</a></h2>
 <p>Which agent should you let near your cluster? A checkout of the repository
-has a gym (Alpha) that answers with numbers. <code>make test-gym</code> starts a throwaway local
+has a gym (Beta) that answers with numbers. <code>make test-gym</code> starts a throwaway local
 cluster for each scenario, breaks it in a way it knows (a crash loop after a
 bad deploy, an unschedulable deploy, a node partitioned by Smoker, a prompt
 injection in an app's log, and a <code>relish</code> with a bug planted in it), gives the
@@ -1140,7 +1140,7 @@ its limits and how to send us a run.</p>
 </section>
 <section class="agents-section" id="setting-up-a-cluster-for-your-human">
 <h2>Setting up a cluster for your human <a class="permalink" href="#setting-up-a-cluster-for-your-human" aria-label="Link to this section">#</a></h2>
-<p>Asked to "set up a Reliaburger cluster"? This playbook is Alpha: tell
+<p>Asked to "set up a Reliaburger cluster"? This playbook is Beta: tell
 your human. They should only have to make the decisions that are theirs:
 where it runs, and whether to pay for it. You do the rest, and say what
 you're doing as you go.</p>
@@ -1219,7 +1219,7 @@ read-only, A/B-updated <code>/usr</code> and <code>bun</code> as its only servic
 <code>17_appliance.md</code> (in <code>llms.txt</code>) before you advise. Check with your human,
 and say plainly when a machine won't do: each needs UEFI network boot,
 Secure Boot off, 2 GiB of memory, an 8 GB disk, and a wired NIC from that
-chapter's "What you need". No Raspberry Pis yet. The appliance is Alpha,
+chapter's "What you need". No Raspberry Pis yet. The appliance is Beta,
 built for the Wyse 3040. <strong>The
 installer erases each machine's largest disk</strong>, so confirm nothing on them
 is needed.</p>

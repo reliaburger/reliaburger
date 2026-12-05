@@ -5677,6 +5677,13 @@ Radio buttons give keyboard users arrow keys between the tabs for free, and
 the page still leads with the one-line install, which a test has always
 checked.
 
+Later releases added "Homebrew" and "Real hardware" tabs. On 5 December 2026
+the maintainer renamed all four: "Ask your agent", "Install on existing OS",
+"Install on bare metal" and "Install CLI with Homebrew", in that order. The
+agent's tab comes first only while agent-guided setup is Beta or better on
+the features page. The test reads its status from `docs/features.toml`, so
+the order can't outlive the evidence for it (#2551).
+
 ### The tests
 
 - `src/relish/quickstart/report.rs` snapshots the JSON for a laptop cluster

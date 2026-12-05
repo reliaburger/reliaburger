@@ -665,7 +665,7 @@ the published, signed build of one version: `verified`, `mismatch` or
 ## Proving a fix
 
 When the source shows that a bug is in Reliaburger itself, `relish agent
-patch` (Alpha) lets an agent fix it, run the tests and boot a throwaway cluster with
+patch` (Beta) lets an agent fix it, run the tests and boot a throwaway cluster with
 the fix, all without touching your cluster. It takes seven commands, each
 naming the same workspace directory.
 
@@ -1302,7 +1302,7 @@ has every layer.
 ## Measuring an agent on your cluster
 
 Which agent should you let near your cluster? A checkout of the repository
-has a gym (Alpha) that answers with numbers. `make test-gym` starts a throwaway local
+has a gym (Beta) that answers with numbers. `make test-gym` starts a throwaway local
 cluster for each scenario, breaks it in a way it knows (a crash loop after a
 bad deploy, an unschedulable deploy, a node partitioned by Smoker, a prompt
 injection in an app's log, and a `relish` with a bug planted in it), gives the
@@ -1339,7 +1339,7 @@ its limits and how to send us a run.
 
 ## Setting up a cluster for your human
 
-Asked to "set up a Reliaburger cluster"? This playbook is Alpha: tell
+Asked to "set up a Reliaburger cluster"? This playbook is Beta: tell
 your human. They should only have to make the decisions that are theirs:
 where it runs, and whether to pay for it. You do the rest, and say what
 you're doing as you go.
@@ -1428,7 +1428,7 @@ read-only, A/B-updated `/usr` and `bun` as its only service. Read
 `17_appliance.md` (in `llms.txt`) before you advise. Check with your human,
 and say plainly when a machine won't do: each needs UEFI network boot,
 Secure Boot off, 2 GiB of memory, an 8 GB disk, and a wired NIC from that
-chapter's "What you need". No Raspberry Pis yet. The appliance is Alpha,
+chapter's "What you need". No Raspberry Pis yet. The appliance is Beta,
 built for the Wyse 3040. **The
 installer erases each machine's largest disk**, so confirm nothing on them
 is needed.
