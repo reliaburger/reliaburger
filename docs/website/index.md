@@ -561,7 +561,7 @@ You’ll need two or more x86\_64 or arm64 machines with UEFI network boot, a su
 
 **Where it stands**
 
-Good enough for home labs and dev clusters. Not for production until 1.0.0, which has no date yet. Until then, an upgrade can mean starting a fresh cluster. [What’s ready, feature by feature](https://reliaburger.com/features).
+Good enough for home labs and dev clusters. Not for production until 1.0.0, which has no date yet. Until then, an upgrade can mean starting a fresh cluster. [What’s ready, feature by feature](https://reliaburger.com/features), and [what 1.0.0 requires](https://github.com/reliaburger/reliaburger/blob/main/docs/1.0.md).
 
 [Roadmap](https://github.com/reliaburger/reliaburger/blob/main/docs/roadmap.md) 
 

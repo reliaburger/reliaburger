@@ -23,6 +23,8 @@ and verified. Until 1.0.0 every release is a development release: an incompatibl
 change bumps the compatibility generation and needs a fresh cluster, with no
 migration and no feature gate
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)).
+[What 1.0.0 requires](1.0.md) lists the criteria for the first release that
+promises more, each with its issue.
 
 - [x] **0.1.0: the first release.** Released on 29 September 2026: signed
   binaries, a managed three-node laptop cluster from one `curl | sh`, and the

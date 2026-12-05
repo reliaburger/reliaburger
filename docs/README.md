@@ -9,7 +9,8 @@ see the [whitepaper](whitepaper.md); for status and what's next, see the
 installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5),
 and `curl -fsSL https://reliaburger.com/install.sh | sh -s -- --laptop` installs it
 and builds a laptop cluster; without a flag the installer explains the choices.
-Until 1.0.0 Reliaburger is good enough for home labs and dev clusters, not production. Every
+Until 1.0.0 Reliaburger is good enough for home labs and dev clusters, not production
+([what 1.0.0 requires](1.0.md)). Every
 release follows the same [build, staging and promotion procedure](releasing.md#metadata-and-publication).
 From 0.2.7, every release file also carries a build provenance
 attestation that anyone can check with `gh attestation verify`, and the macOS `relish` can be

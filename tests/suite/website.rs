@@ -3229,3 +3229,47 @@ fn every_front_door_links_discussions_and_says_bugs_go_in_issues() {
         "the footer doesn't link Discussions"
     );
 }
+
+const ONE_POINT_OH: &str = "https://github.com/reliaburger/reliaburger/blob/main/docs/1.0.md";
+
+/// `docs/1.0.md` says what 1.0.0 requires (#2554). Each criterion links an
+/// issue or a milestone, so its state can be checked.
+/// The homepage's status box, the README's status line and the roadmap link
+/// it.
+#[test]
+fn the_1_0_page_links_an_issue_for_every_criterion_and_the_front_doors_link_it() {
+    let page = read("docs/1.0.md");
+    let criteria: Vec<&str> = page.split("\n## ").skip(1).collect();
+    assert!(criteria.len() >= 7, "only {} criteria", criteria.len());
+    for criterion in criteria {
+        let title = criterion.lines().next().unwrap();
+        if title.starts_with("Sponsor") {
+            continue;
+        }
+        assert!(
+            criterion.contains("github.com/reliaburger/reliaburger/issues/")
+                || criterion.contains("github.com/reliaburger/reliaburger/milestone/"),
+            "the criterion {title:?} links no issue or milestone"
+        );
+    }
+    let homepage = read("docs/website/index.html");
+    let status = &homepage[homepage.find("aria-label=\"Project status\"").unwrap()..];
+    let status = &status[..status.find("</aside>").unwrap()];
+    assert!(
+        status.contains(ONE_POINT_OH),
+        "the status box doesn't link the 1.0 page"
+    );
+    let readme = read("README.md");
+    let status_line = readme
+        .lines()
+        .find(|l| l.starts_with("**Status:**"))
+        .unwrap();
+    assert!(
+        status_line.contains("docs/1.0.md"),
+        "the README's status line doesn't link it"
+    );
+    assert!(
+        read("docs/roadmap.md").contains("(1.0.md)"),
+        "the roadmap doesn't link it"
+    );
+}
