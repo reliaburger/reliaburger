@@ -524,3 +524,24 @@ count as a "known serious problem". Init containers (#2293) and host paths
    benchmark week?
 10. **Five rows or four**: the brief said four rows move to Beta and named
     five, and #2648 doesn't move any of them yet.
+
+## Decided (maintainer, 5 December 2026)
+
+1. **The split:** as recommended. 0.4.0 takes chunks 0, A to H and J, and
+   0.4.1 takes the rest.
+2. **Probation:** yes, in 0.4.0's gate only. A new check that fails keeps
+   its row at Beta, and the release doesn't fail.
+3. **Serious:** only #1315 (sidecars bypass egress allowlists) blocks
+   Ready. #1309, #362, #1654, #2116 and #2618 are restrictions the rows
+   state.
+4. **CI lanes count as the gate** when they run against the release
+   candidate and have a qualification record.
+5. **Homebrew:** a local tap before promotion.
+6. **#2293 and #2644** join 0.4.0, in chunk A1.
+7. **#361** is deferred. Signed images stay Beta.
+8. **12 and 13 December:** the Studio runs soak rehearsals, and 0.4.0's
+   feature work moves to the laptop.
+9. **Real agent runs** are recorded on the laptop during the benchmark
+   week, so the Studio's benchmark timings stay clean.
+10. **Five rows** move to Beta: agent-guided setup, bare metal, the agent
+    gym, the process runtime and proving a fix.
