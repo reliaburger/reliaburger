@@ -299,6 +299,10 @@ jobs:
       - name: Build relish with the source embedded
         run: cargo build --locked --bin relish --features embed-source
       - name: Test the source bundle as relish embeds it
+        # About 5 minutes on a good run. Its own limit fails the step and
+        # keeps its log; the job's 45-minute limit cancelled it with no log
+        # three times on 5 December 2026 (#2664).
+        timeout-minutes: 15
         run: cargo test --locked --lib --features embed-source relish::source
       - name: Extract the embedded source into an empty directory
         run: target/debug/relish agent source extract "$RUNNER_TEMP/source-bundle" --offline | tee "$RUNNER_TEMP/first-extract.json"
