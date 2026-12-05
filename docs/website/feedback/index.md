@@ -4,7 +4,7 @@ STEP 06 · TELL US WHAT BROKE
 
 # How was your burger?
 
-Reliaburger is early in development at 0.2, your feedback helps us refine the recipe.
+Reliaburger is early in development at 0.2, your feedback helps us refine the recipe. This form is private. To ask a question or tell others what you ran it on, use [GitHub Discussions](https://github.com/reliaburger/reliaburger/discussions); bugs go in [issues](https://github.com/reliaburger/reliaburger/issues).
 
 THE THREE QUESTIONS
 

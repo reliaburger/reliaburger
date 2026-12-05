@@ -81,6 +81,19 @@ on 4 December 2026:
 | `relish bench` | `docs/releasing.md`'s step 4 counts as the gate | Ready |
 | Process runtime | No containment is the design, not a flaw to fix | Alpha until the gate runs a node with `--runtime process` |
 
+On 5 December 2026 the maintainer moved five more rows to Beta and answered one more question:
+
+| Row | Decision | Status now |
+|---|---|---|
+| Agent-guided setup | It works: one recorded run on a laptop passes #2557's checks. No agent has run the SSH or cloud path yet, and the row says so | Beta, and its install tab comes first again (#2551) |
+| Bare metal in an hour | The Wyse exit test has its go verdict (#407). The eMMC writes (#2628) stay a known gap in the restrictions | Beta |
+| Agent gym | Three runs a scenario measure an agent coarsely, and the row says so | Beta |
+| Process runtime | No containment is the design | Beta, Ready once the gate runs a `--runtime process` node (#2646) |
+| Proving a fix on a throwaway cluster | The patch try test in CI and the 5/5 check-patch gym record are enough for Beta. No recorded agent session has run `relish agent patch` itself yet | Beta |
+| Homebrew install | Beta is the answer | Beta |
+
+These rows stay Alpha: clusters of hundreds of nodes and rootless runc.
+
 Three rows wait for gate work, because Ready means the release gate exercises
 the feature: #2644 (close the host-path race and soak a host path), #2645
 (the gate drafts a report) and #2646 (the gate runs a node with
