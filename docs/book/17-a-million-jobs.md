@@ -5852,7 +5852,7 @@ What do the others do? Kubernetes, Nomad and Slurm all pre-empt: they evict or
 kill lower-priority work to make room, and Kubernetes notes that the freed
 room can still go to someone else in the gap. Our FIFO was exactly that gap.
 We wrote the options up in a plan before touching any code
-(`docs/plans/2026-11-16-plan-app-memory-priority.md`), and the maintainer
+(`docs/plans/archive/2026-11-16-plan-app-memory-priority.md`), and the maintainer
 settled three questions in it: apps come first on every cluster, with no
 setting; a node waits a minute for its jobs to make room; and the leader picks
 the node with the most room after apps. The fix has three parts, and none of

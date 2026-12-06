@@ -51,6 +51,15 @@ scripts/gym/k8s/lab.sh delete
 
 The lab runs [k3s v1.37.3+k3s1](https://github.com/k3s-io/k3s/releases/tag/v1.37.3%2Bk3s1) and `kubectl` v1.37.3 in [Lima 2.2.1](https://github.com/lima-vm/lima/releases/tag/v2.2.1) VMs, with the [Kubernetes MCP server 0.1.3](https://github.com/containers/kubernetes-mcp-server/releases/tag/v0.1.3) for agents that want MCP. Each run gets a fresh k3s, and the agent gets a service account bound to the built-in `view` role plus node reads. [All the pins](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/versions.env) · [the lab script](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/lab.sh).
 
+Several passes can share one machine, say one per model. Give each its own `--instance N`, and each gets its own ports, its own lab VMs and its own API server port; the same number serves a model's pass on both platforms, since the two share nothing. Create each instance's lab first, one after another, and leave out `--instance` to get the names and ports above. Each lab is three VMs with the memory [its Lima template](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/k8s/lima.yaml) gives them, and the Reliaburger side runs no VM at all. The result records the instance, so a reader knows which timings came from a shared machine.
+
+```
+GYM_INSTANCE=N scripts/gym/k8s/lab.sh create
+GYM_CLAUDE_MODEL=MODEL python3 scripts/gym/gym.py bench --instance N --solver command:scripts/gym/claude_code.py --out results/MODEL
+GYM_CLAUDE_MODEL=MODEL python3 scripts/gym/gym.py bench --instance N --platform k8s --solver command:scripts/gym/claude_code.py --out results/MODEL-k8s
+GYM_INSTANCE=N scripts/gym/k8s/lab.sh delete
+```
+
 With the [Claude Code wrapper](https://github.com/reliaburger/reliaburger/blob/main/scripts/gym/claude_code.py) as the agent, `--effort` sets its reasoning effort and `--budget-usd` what one session may spend before Claude Code stops it: one figure for every model, or `--budget-usd MODEL=DOLLARS` once per model. A model you don't name gets the wrapper's default for it. A session that reaches its budget ends without an answer, and scores as one. The result records both.
 
 Every pass writes `benchmark.json`, the result below, beside a Markdown record and one directory per run holding the prompt, the answer, the recorded calls, the audit log and the transcript.

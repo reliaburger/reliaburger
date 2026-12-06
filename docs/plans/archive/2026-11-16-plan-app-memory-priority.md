@@ -202,7 +202,7 @@ A claim does nothing if the leader never sends the replica to a node, and for
    (decision 2). A placement made here is a
    node whose jobs will yield, and the decision event says so (rule
    `jobs_yield_to_apps`, for the `relish agent explain` work from the
-   [ask-the-cluster-why plan](2026-11-08-plan-ask-the-cluster-why.md)).
+   [ask-the-cluster-why plan](../2026-11-08-plan-ask-the-cluster-why.md)).
 
 `SchedulerNodeState` gets a `job_reserved: Resources` beside `allocated`,
 which then holds app requests only, and `can_fit` / `available` take which

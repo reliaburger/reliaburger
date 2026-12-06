@@ -130,7 +130,7 @@ class CopyPasteBlocks(unittest.TestCase):
     have too. So the lab's copy-paste blocks carry no comments."""
 
     PAGES = [MAC / "README.md",
-             MAC.parents[2] / "docs/plans/2026-11-06-wyse-lab-checklist.md"]
+             MAC.parents[2] / "docs/plans/archive/2026-11-06-wyse-lab-checklist.md"]
 
     def test_shell_blocks_have_no_comments(self):
         for page in self.PAGES:

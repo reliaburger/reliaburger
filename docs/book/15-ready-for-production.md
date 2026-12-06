@@ -6227,7 +6227,7 @@ the JSON when it's `false`.
 Look back over this story. Ten incidents, and every fix that held made a turn
 shorter; every reorder of the `select!` fixed one starvation and uncovered the
 next. The review we wrote after 0.1.1
-([`docs/plans/2026-09-30-agent-loop-review.md`](../plans/2026-09-30-agent-loop-review.md))
+([`docs/plans/archive/2026-09-30-agent-loop-review.md`](../plans/archive/2026-09-30-agent-loop-review.md))
 weighed splitting the loop into actors against giving each instance its own
 task, and we chose neither, for now. The single owner is why "withdraw the
 backend before the runtime can reuse its address" is one line of code rather
