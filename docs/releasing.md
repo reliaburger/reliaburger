@@ -1859,6 +1859,17 @@ the real `curl … | sh` install against it on every host we advertise.
    `probation=true` for a check's first gate, when it's recorded as
    `FAIL (probation)` and the install goes on. `--agent` runs none of them.
 
+   `30-ui.sh` drives the interactive features the way a person does:
+   - `relish tui` in a 40 by 160 pseudo-terminal, which must show
+     `frontend` and every node and quit on `q`;
+   - `relish dashboard --no-open`, whose printed link must open once (303,
+     then 403), with the page and `/v1/apps` answering through it;
+   - `relish manual`, searched for "rollback";
+   - `relish agent source version` and `grep`, whose commit and source digest
+     must be the candidate's, on every node.
+
+   `scripts/release/staged_ui.py` holds its checks.
+
    Run it at least twice for V04: once with nothing cached (the script
    always starts empty) and again for repeatability.
 

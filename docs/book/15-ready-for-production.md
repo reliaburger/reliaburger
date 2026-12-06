@@ -616,6 +616,20 @@ tour's own `step` helper, which adds a Tour row, and reports each thing it prove
 `feature_check FEATURE CHECK PASS|FAIL`, which adds a row to a "Feature steps" table and
 fails the install on a FAIL.
 
+The first step file, `30-ui.sh`, checks the features a person drives by hand: the terminal
+UI, the browser dashboard and the manual. A pseudo-terminal from `script` makes them think
+a person is typing, and the first run drew nothing at all. With its input piped in, `script`
+gives the program a window of 0 rows by 0 columns, and a full-screen program fits nothing
+into that. It exits 0, so a check that only read the exit code would have passed. The step
+now runs `stty rows 40 cols 160` before the program starts, and passes only if the screen
+names the `frontend` app and every node.
+
+The second surprise was exit 141, which is 128 plus SIGPIPE's 13. The keys are typed by a
+small loop that pauses between them. When the UI quit on one `q`, the loop's next `q` had
+nowhere to go, and the loop died of SIGPIPE. Under `pipefail` that became the pipeline's
+status. Bash keeps every stage's status in `PIPESTATUS`, so the step reports the program's
+own (`${PIPESTATUS[1]}`) and ignores the typist's.
+
 The test that matters most here is the dullest one: with no feature files, everything is as
 it was. The workloads the harness applies are byte for byte the template's, `--plan` prints
 the same lines, and the record has no new section. Features may only add.
