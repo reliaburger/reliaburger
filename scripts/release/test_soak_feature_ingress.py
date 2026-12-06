@@ -230,6 +230,19 @@ class BlueGreenChecks(Snapshots, unittest.TestCase):
         self.assertEqual(row["verdict"], "FAIL")
         self.assertIn("0 of 1 switches clean", row["observed"])
 
+    def test_failed_requests_outside_any_switch_are_counted_apart(self):
+        # The fourth fast pass's 297 mixed switch failures with a 5-minute
+        # outage no switch was running in; the row tells them apart.
+        found = self.check(actions=[switch()], events=[
+            {"probe": "bg", "kind": "failed", "ts": NOW - 185, "count": 2, "first": NOW - 186, "last": NOW - 185.8,
+             "first_error": "status 502", "last_error": "status 502"},
+            {"probe": "bg", "kind": "failed", "ts": NOW - 20, "count": 31, "first": NOW - 50, "last": NOW - 20,
+             "first_error": "status 503", "last_error": "status 503"}])
+        self.assertNotIn("during", self.fails(found)[1]["detail"])
+        row = self.rows()["switches with no failed request and no flip-back"]
+        self.assertEqual(row["verdict"], "FAIL")
+        self.assertIn("33 failed requests (2 during a switch, 31 outside any)", row["observed"])
+
     def test_failed_requests_in_a_fault_window_are_excused(self):
         found = self.check(events=[{"probe": "bg", "kind": "failed", "ts": NOW, "count": 40, "first_error": "refused",
                                     "window": "node-delay"}])

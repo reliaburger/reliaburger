@@ -25,7 +25,11 @@ SOAK_GENERATION = "0"
 
 # Scales on CPU between one and three replicas. It idles until the harness
 # creates /tmp/burn with `relish exec`, then spins for CAPACITY_BURN_SECONDS
-# (capacity.sh holds the same number). The cgroup caps the spin at its 50m
+# (capacity.sh holds the same number). The spin runs in the instance's main
+# shell, with builtins only: the autoscaler reads the CPU of that one
+# process, not its cgroup, so a spin in a child process (`timeout 240 sh -c`,
+# until the fourth fast pass) never scaled it. Only the clock check forks,
+# once a round. The cgroup caps the spin at its 50m
 # limit, which is also its request, so the burning replica runs at 100% of
 # its request and the app averages 100% with one replica and 50% with two.
 # Against the 60% target that's two replicas, and two stay two: scaling down
@@ -41,7 +45,11 @@ while true; do
   if [ -f /tmp/burn ]; then
     rm -f /tmp/burn
     echo "BURN start"
-    timeout 240 sh -c 'while :; do :; done'
+    end=$(( $(date +%s) + 240 ))
+    while [ "$(date +%s)" -lt "$end" ]; do
+      i=0
+      while [ "$i" -lt 20000 ]; do i=$(( i + 1 )); done
+    done
     echo "BURN end"
   fi
   sleep 1

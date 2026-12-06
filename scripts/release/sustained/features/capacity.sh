@@ -25,7 +25,7 @@
 # where capacity.py judges it exactly once. The shell decides nothing about
 # the verdict: it only knows when to stop waiting.
 
-# Must match the `timeout` in soak-autoscale's command (capacity.toml).
+# Must match the burn's length in soak-autoscale's command (capacity.toml).
 CAPACITY_BURN_SECONDS=240
 # The plan's deadlines: two replicas within five minutes of the burn's start,
 # back to one within fifteen of its end, then a minute's watch for a flap.

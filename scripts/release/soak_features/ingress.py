@@ -257,6 +257,8 @@ def bg_failed(state, event, cut):
     if switch is not None:
         switch["failed"] += count
         mark(switch, f"{count} failed requests")
+    else:
+        bump(state, "bg_failed_outside", count)
     during = f" during {switch['id']}" if switch is not None else ""
     return [sustained_check.finding("ingress-bluegreen", "fail",
                                     f"{count} requests to bg.soak.localhost failed{during} "
@@ -330,6 +332,7 @@ def gates(state, metadata, elapsed):
     bad_clean = [action for action in bad if action.get("outcome") == "ok" and not action["problems"]]
     whole, broken = totals.get("streams_whole", 0), totals.get("streams_broken", 0)
     failed = totals.get("bg_failed", 0)
+    outside = totals.get("bg_failed_outside", 0)
     count, count_bad = need(metadata), need_bad(metadata)
     return [
         dict(feature="WebSockets and streaming", check="echoes intact; no hang or unexplained drop",
@@ -347,7 +350,8 @@ def gates(state, metadata, elapsed):
              verdict="PASS" if whole >= 1 and not broken else "FAIL"),
         dict(feature="Blue-green deploys", check="switches with no failed request and no flip-back",
              observed=f"{len(clean)} of {len(switches)} switches clean ({len(clean) - rollbacks} forward, "
-                      f"{rollbacks} rollbacks); {failed} failed requests; cut-over overlap up to "
+                      f"{rollbacks} rollbacks); {failed} failed requests ({failed - outside} during a switch, "
+                      f"{outside} outside any); cut-over overlap up to "
                       f"{overlap:.1f} s with {flips} answers from blue",
              required=f"≥ {count}, every switch clean",
              verdict="PASS" if len(clean) >= count and len(clean) == len(switches) and not failed else "FAIL"),

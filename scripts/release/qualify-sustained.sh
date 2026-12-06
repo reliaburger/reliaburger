@@ -1054,6 +1054,16 @@ write_workloads() {
     ! jobs_applied || cat "$repository/scripts/release/sustained/soak-jobs.toml" >> "$evidence/workloads.toml"
 }
 
+# The SLO rollout's manifest: the soak's apps and namespaces, without the
+# policies or the jobs. The API refuses policies in a manifest with jobs, and
+# a feature can bring a job (observe's soak-observe-fail), which the policy
+# split above keeps with the apps. The policies are in force and unchanged,
+# and a job applied again runs again (#963); apply removes nothing a manifest
+# leaves out, so both stay as they are.
+slo_workloads() {
+    soak_workloads | awk '/^\[/ { skip = ($0 ~ /^\[\[?(policy|job)\./) } !skip'
+}
+
 # Apply the policies, then the workloads (and the job fixtures with them),
 # with both outputs in LOG.
 apply_soak_manifests() {
@@ -2065,7 +2075,7 @@ wait_versions() {
 # each node's new deploy entry, from its start until the instance passes its
 # health check, is an app start; from the apply returning until every node
 # completed is the deploy-to-ready. The apply never carries the job
-# fixtures, so it re-runs no job work (#963). Recorded, never a failure
+# fixtures or any other job, so it re-runs no job work (#963). Recorded, never a failure
 # bundle: the SLO table in the record judges it.
 slo_rollout() {
     [ -z "$window_label" ] || return 0
@@ -2076,7 +2086,7 @@ slo_rollout() {
     api_get "$node" /v1/deploys/history/soak-slo > "$before" 2>/dev/null || return 0
     slo_generation=$(( slo_generation + 1 ))
     meta slo_generation "$slo_generation"
-    soak_workloads > "$evidence/workloads-slo.toml"
+    slo_workloads > "$evidence/workloads-slo.toml"
     started=$(now_ms)
     if ! rel apply -f "$evidence/workloads-slo.toml" > "$evidence/snapshots/slo-apply-$slo_generation.log" 2>&1; then
         slo rollout "$evidence" --apply-ms $(( $(now_ms) - started )) --failed "generation $slo_generation: relish apply failed"
