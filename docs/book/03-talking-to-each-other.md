@@ -1218,13 +1218,13 @@ pub enum TlsMode {
 }
 ```
 
-`Disabled` is plain HTTP. `Cluster` issues the ingress certificate from the cluster's Sesame Ingress CA — the air-gapped case, where every client already trusts the cluster root. `Explicit` uses an operator-supplied certificate and key file. A route that asks for anything else — `auto`, `acme`, a typo — is a **config error**, refused at `relish apply` and skipped at rebuild, never silently downgraded to plaintext. That's the whole point: an unsupported mode must fail loudly, never fall back to the clear.
+`Disabled` is plain HTTP. `Cluster` issues the ingress certificate from the cluster's Sesame Ingress CA — the air-gapped case, where every client already trusts the cluster root. `Explicit` uses an operator-supplied certificate and key file. A route that asks for anything else — `auto`, a typo, and until 0.4.0 `acme` — is a **config error**, refused at `relish apply` and skipped at rebuild, never silently downgraded to plaintext. That's the whole point: an unsupported mode must fail loudly, never fall back to the clear.
 
-Once a route knows it needs TLS, the plain-HTTP listener stops serving it. A request for a TLS route on port 80 gets a `308 Permanent Redirect` to the `https://` URL (308, not 301, because it preserves the method and body — a redirected POST stays a POST). That includes `/.well-known/acme-challenge/`: v1 has no ACME responder, so leaving that path open would create a plaintext exception with nobody legitimate to answer it.
+Once a route knows it needs TLS, the plain-HTTP listener stops serving it. A request for a TLS route on port 80 gets a `308 Permanent Redirect` to the `https://` URL (308, not 301, because it preserves the method and body — a redirected POST stays a POST). That included `/.well-known/acme-challenge/`: v1 had no ACME responder, so leaving that path open would have created a plaintext exception with nobody legitimate to answer it. When ACME arrived, the exception it needed turned out to be much narrower than "that path" (see [Certificates from a public CA](#certificates-from-a-public-ca)).
 
 The redirect's `Location` used to repeat the `Host` header, port and all ([#2471](https://github.com/reliaburger/reliaburger/issues/2471)). With the ingress on 8080 and 8443, a request for `http://app.example:8080/login` went to `https://app.example:8080/login`, which is the plain listener again, and the client's TLS handshake failed. Now `redirect_to_https_port` splits the port off with `split_port` (the same digits-only rule the routing lookup uses, brackets kept for IPv6) and puts the HTTPS listener's real port in its place, left out when it's 443. A `Host` with no port gets no port. That's on purpose: behind a port mapping (80 and 443 outside, 8080 and 8443 inside) the internal port is the wrong one to hand a client.
 
-For the cluster-CA path we reuse Sesame's Ingress CA rather than inventing a parallel certificate scheme. Sesame already builds a Root CA and three intermediates — Node, Workload, and Ingress — when a cluster is initialised. `issue_ingress_cert` asks the Ingress CA for an end-entity certificate carrying the ingress hostnames as SANs and the TLS server extended-key-usage, then hands the DER straight to rustls. One CA hierarchy, one trust root, ingress certs included. We deliberately did *not* build full ACME here — that's a lot of protocol for a speculative feature, and the explicit and cluster paths cover the real cases. TLS 1.0 and 1.1 are still rejected; only 1.2 and 1.3 are accepted.
+For the cluster-CA path we reuse Sesame's Ingress CA rather than inventing a parallel certificate scheme. Sesame already builds a Root CA and three intermediates — Node, Workload, and Ingress — when a cluster is initialised. `issue_ingress_cert` asks the Ingress CA for an end-entity certificate carrying the ingress hostnames as SANs and the TLS server extended-key-usage, then hands the DER straight to rustls. One CA hierarchy, one trust root, ingress certs included. We deliberately did *not* build full ACME here — that's a lot of protocol for a speculative feature, and the explicit and cluster paths covered the cases we had then. By 0.4.0 they didn't: a small team on three bare-metal boxes has no load balancer to hold a certificate and no wish to copy PEM files around, so ACME became the headline of "The front door". TLS 1.0 and 1.1 are still rejected; only 1.2 and 1.3 are accepted.
 
 ### One bad route, one skipped route
 
@@ -1388,7 +1388,7 @@ pub fn generate_self_signed_cert()
 
 Operators can also provide their own cert and key via config (`tls_cert_path`, `tls_key_path`) for environments where a real certificate is available outside of Reliaburger's control.
 
-Sesame later added cluster-CA certificates, and operators can load a certificate and key from disk. Automatic ACME/Let's Encrypt provisioning didn't make the v1 cut. `auto` and `acme` therefore fail route validation instead of falling back to either plaintext or a self-signed certificate.
+Sesame later added cluster-CA certificates, and operators can load a certificate and key from disk. Automatic ACME/Let's Encrypt provisioning didn't make the v1 cut, so `auto` and `acme` failed route validation instead of falling back to either plaintext or a self-signed certificate. `acme` arrived in 0.4.0 ([Certificates from a public CA](#certificates-from-a-public-ca)).
 
 ### One listener, a certificate per route
 
@@ -1435,6 +1435,95 @@ The resolver takes the `Arc<CertificateModes>` once, when the listener binds. Th
 SNI names a host, not a path, so two routes on one host share a certificate. When they disagree, `explicit` wins over `cluster`, since the operator chose that certificate for that name on purpose. `RoutingTable::certificate_mode` makes that call, and its test pins it.
 
 The tests that caught the old behaviour run real handshakes against one listener with both kinds of route and check which leaf comes back: the operator's for `explicit`, one the Ingress CA signed for `cluster` (`tests/suite/ingress_route_tls.rs`). Two older tests had passed a plain certificate as the "cluster" resolver to get a known leaf on every host. That leaned on the listener-wide behaviour, so they now load an operator pair instead.
+
+### Certificates from a public CA
+
+A `tls = "cluster"` certificate is only as good as the clients that trust the cluster root, which for a public website is nobody. `tls = "explicit"` works, but someone has to get a certificate, copy it to every node and remember to do it again in two months. ACME (Automatic Certificate Management Environment, [RFC 8555](https://datatracker.ietf.org/doc/html/rfc8555)) is how Let's Encrypt and most public CAs automate that: an account, an order for a name, a challenge proving you control the name, a CSR, a certificate. 0.4.0 adds `tls = "acme"` (#1667).
+
+The interesting part isn't the protocol. It's that we have several nodes and one hostname. The CA's HTTP-01 challenge says "serve this string at `http://shop.example.com/.well-known/acme-challenge/<token>`", and the CA connects to whatever address DNS gives it. If every node ran its own ACME client, three nodes would place three orders for one name, race each other into the CA's rate limits, and answer each other's challenges wrong. So the leader is the one client, and the challenge goes where every node can read it: council state.
+
+```rust
+pub struct AcmeState {
+    pub settings: Option<AcmeSettings>,
+    pub account: Option<AcmeAccount>,
+    pub challenges: BTreeMap<String, AcmeChallenge>,
+    pub certificates: BTreeMap<String, AcmeCertificate>,
+    pub failing: BTreeMap<String, AcmeHostStatus>,
+    pub generation: u64,
+}
+```
+
+Every change to it is one `RaftRequest::Acme(Box<AcmeChange>)`, and `AcmeState::apply` checks before it touches anything, so a refused change leaves the state as it was. The `Box` keeps `RaftRequest` small: an enum is as big as its biggest variant, and every log entry pays for that. Private keys never go in as they are. The account's credentials and each certificate key are sealed with the cluster's wrapping key, as the CA keys already are, and a test serialises the whole state and checks the secret isn't in it.
+
+#### Why instant-acme, and why not its HTTP client
+
+We didn't write RFC 8555 ourselves. Nonces, JWS signatures, polling an order until it's ready: that's a few thousand lines other people have already debugged against Let's Encrypt. [instant-acme](https://github.com/djc/instant-acme) is pure Rust on tokio, keeps account credentials as a serialisable value (we need to put them in Raft), supports ARI for renewal, and has P-256 account keys. Its default build brings hyper-rustls with the platform verifier and aws-lc. We already have rustls with ring and one reqwest client every outbound call starts from, so we turned its defaults off and gave it our own transport. instant-acme asks for one method:
+
+```rust
+pub trait HttpClient: Send + Sync + 'static {
+    fn request(
+        &self,
+        req: Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, Error>> + Send>>;
+}
+```
+
+That return type is worth a pause if you come from Go or Python. An `async fn` in Rust returns an anonymous type that implements `Future`; each `async fn` has its own. A trait the library stores as `Box<dyn HttpClient>` (a trait object: "some type implementing this, decided at run time") can't have a method returning "some type I'll tell you later", because callers through the `dyn` pointer need to know the return type's size. So the method returns a `Box<dyn Future>` instead: a heap pointer to any future. `Pin` promises the future won't move in memory once polled, which async code needs because a future can hold references into itself. Our implementation builds the future with an `async` block and boxes it:
+
+```rust
+fn request(&self, request: Request<BodyWrapper<Bytes>>) -> Pin<Box<dyn Future<...> + Send>> {
+    Box::pin(Self::send(self.client.clone(), request))
+}
+```
+
+`send` turns the request into a reqwest call. The body arrives as an `http_body::Body` whose error type is `Infallible`, an enum with no variants, so the error branch of collecting it can't happen, and Rust lets us say so with a `match` that has no arms:
+
+```rust
+let body = match body.collect().await {
+    Ok(collected) => collected.to_bytes(),
+    Err(never) => match never {},
+};
+```
+
+The payoff is in the trust store. A test CA like Pebble serves its directory under its own root. Our transport starts from the same builder as every other client and adds the cluster's `acme_ca_root`, so pointing a cluster at Pebble is one line of config, not a different TLS stack.
+
+#### The narrowest plaintext exception we could write
+
+Port 80 redirects every TLS route to HTTPS, and that's why ACME needs an exception: the CA fetches the challenge over plain HTTP and won't follow a redirect to a certificate that doesn't exist yet. The exception is a token, not a path:
+
+```rust
+if !over_tls && let Some(answer) = acme_challenge_answer(state, &host, &path) {
+    return /* 200, the key authorisation */;
+}
+```
+
+That `if ... && let Some(...) = ...` is a let chain, new in Rust 2024: a condition and a pattern match in one `if`, with `answer` bound only when both hold. `acme_challenge_answer` answers only `/.well-known/acme-challenge/<token>` for a token in council state, asked for under the host it was issued for, before it expires. Any other token on that path gets the redirect it always got, and the HTTPS listener never answers a challenge at all.
+
+How does the ingress see council state? The state machine already publishes API tokens on a `watch` channel when they change, so a node's API takes a new token at once. ACME does the same, and it gets the change detection almost free. `DesiredState` holds its collections in `Shared<T>`, a copy-on-write `Arc` (#2435): an entry that doesn't touch the ACME state leaves its pointer alone, so "did it change?" is a pointer comparison:
+
+```rust
+self.acme.send_if_modified(|current| {
+    if Arc::ptr_eq(current, &applied) { false } else { *current = applied; true }
+});
+```
+
+Then the order of events matters. If the leader told the CA "ready" the moment its own write committed, the CA might ask a follower that hasn't applied the entry yet and fail the authorisation, and Let's Encrypt doesn't let you retry a failed one. So the leader commits, then acts: `CouncilChallengePublisher` waits until every voter's log holds the challenge (from openraft's replication metrics), gives followers half a second to apply it, and only then readies the challenge. A voter that doesn't catch up in ten seconds is probably down, and the CA asks whichever node DNS names, so the leader goes ahead. The same commit-then-act order runs the CA rotation in chapter 10.
+
+The publisher is a trait with two `async` methods, which Rust has allowed in traits since 1.75:
+
+```rust
+pub trait ChallengePublisher {
+    fn publish(&mut self, host: &str, token: &str, key_authorization: &str)
+        -> impl Future<Output = Result<(), String>> + Send;
+    fn withdraw(&mut self, token: &str) -> impl Future<Output = ()> + Send;
+}
+```
+
+`impl Future + Send` in a trait says "each implementation returns its own future type, and it's `Send`", so the order can run on any tokio worker. Unlike instant-acme's `HttpClient`, nothing stores a `dyn ChallengePublisher`, so we don't need the box. `order_certificate` withdraws every challenge it published before it returns, whether the order worked or not.
+
+#### Testing against a real CA
+
+Mocking an ACME server would test our mock. [Pebble](https://github.com/letsencrypt/pebble) is Let's Encrypt's own small test CA, one Go binary, with a companion DNS server. `make test-acme` downloads a pinned release, checks its SHA-256, and runs `tests/acme_pebble.rs`. Each test makes a fresh root, serves Pebble's directory under it, points Pebble's DNS at a server that answers every name with 127.0.0.1, and tells Pebble to validate HTTP-01 on the ingress's plain port. Pebble injects bad nonces and random validation delays by default to shake out clients; our suite runs with retries at zero, so the test turns both off. The test seeds the settings, applies an `acme` app, lets the leader create the account, reopens it from council state the way a new leader would, and orders a certificate, with Pebble fetching the challenge from the ingress.
 
 ## What we learned
 

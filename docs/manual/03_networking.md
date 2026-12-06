@@ -258,9 +258,18 @@ and `explicit` wins if they disagree. A node missing what a route's mode needs
 self-signed fallback and logs a warning, rather than the other mode's
 certificate. A host whose routes are all plain HTTP, reached over HTTPS, gets
 the node's `tls_cert` pair if it has one and the self-signed fallback if not;
-it never gets a cluster certificate. There's no ACME: `relish apply` and `relish lint` refuse `auto` and
-`acme`, as they do any other unknown mode. The listener's self-signed fallback
-is for development, not a substitute for either mode.
+it never gets a cluster certificate. `relish apply` and `relish lint` refuse
+`auto` and any other unknown mode. The listener's self-signed fallback is for
+development, not a substitute for either mode.
+
+`tls = "acme"`, a publicly trusted certificate from Let's Encrypt or another
+ACME CA, is being built for 0.4.0 (#1667). It needs `acme_contact` in the
+council nodes' `[ingress]` section, and `relish apply` refuses an `acme` route
+until the cluster has one. `acme_directory` names a CA other than Let's
+Encrypt, and `acme_ca_root` is a PEM file of extra roots to trust for that
+CA's directory, such as a test CA's. The [ingress design](../design/ingress-wrapper.md)
+§5.3 says what works so far and how to try it against Pebble, Let's Encrypt's
+test CA.
 
 Several apps can share a host on different paths; the longest matching path
 wins. A host belongs to whoever serves it, though: a token scoped with

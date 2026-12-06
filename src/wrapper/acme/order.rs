@@ -1,0 +1,200 @@
+//! One ACME order for one host, from new order to certificate (#1667).
+//!
+//! The steps are RFC 8555's: place the order, answer each pending
+//! authorisation's HTTP-01 challenge, tell the CA it's ready, finalise with
+//! a CSR, and download the chain. Answering a challenge is the caller's
+//! business, through a [`ChallengePublisher`]: the leader writes it into
+//! council state and waits until the nodes have applied it, since the CA
+//! may knock on any of them.
+
+use std::time::Duration;
+
+use instant_acme::{
+    AuthorizationStatus, ChallengeType, Identifier, NewOrder, OrderStatus, RetryPolicy,
+};
+
+use super::client::AcmeClientError;
+
+/// How long the CA gets to validate the challenges once told they're ready.
+const VALIDATION_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long the CA gets to issue once the CSR is in.
+const ISSUANCE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Where the caller puts a challenge so the CA can fetch it.
+pub trait ChallengePublisher {
+    /// Make `key_authorization` answerable at
+    /// `http://<host>/.well-known/acme-challenge/<token>` on every node, and
+    /// return once it is.
+    fn publish(
+        &mut self,
+        host: &str,
+        token: &str,
+        key_authorization: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send;
+
+    /// Stop answering `token`. Called for every published token, whether
+    /// the order worked or not.
+    fn withdraw(&mut self, token: &str) -> impl std::future::Future<Output = ()> + Send;
+}
+
+/// A certificate the CA issued, with the key it certifies.
+pub struct IssuedCertificate {
+    /// The chain, leaf first, as PEM.
+    pub chain_pem: String,
+    /// The leaf's private key, PKCS#8 DER. Seal it before it goes anywhere.
+    pub key_pkcs8_der: Vec<u8>,
+    /// The leaf's validity, in Unix seconds.
+    pub not_before_unix: i64,
+    /// The leaf's expiry, in Unix seconds.
+    pub not_after_unix: i64,
+}
+
+// Hand-written so the key never reaches a log through `{:?}`.
+impl std::fmt::Debug for IssuedCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedCertificate")
+            .field("not_before_unix", &self.not_before_unix)
+            .field("not_after_unix", &self.not_after_unix)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Order, validate and download a certificate for `host`.
+///
+/// Every challenge published is withdrawn before this returns, whatever
+/// happened.
+pub async fn order_certificate(
+    account: &instant_acme::Account,
+    host: &str,
+    publisher: &mut impl ChallengePublisher,
+) -> Result<IssuedCertificate, AcmeClientError> {
+    let mut published = Vec::new();
+    let result = run_order(account, host, publisher, &mut published).await;
+    for token in &published {
+        publisher.withdraw(token).await;
+    }
+    result
+}
+
+async fn run_order(
+    account: &instant_acme::Account,
+    host: &str,
+    publisher: &mut impl ChallengePublisher,
+    published: &mut Vec<String>,
+) -> Result<IssuedCertificate, AcmeClientError> {
+    let identifiers = [Identifier::Dns(host.to_string())];
+    let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
+
+    let mut authorizations = order.authorizations();
+    while let Some(authorization) = authorizations.next().await {
+        let mut authorization = authorization?;
+        match authorization.status {
+            // A CA may reuse a recent authorisation (Pebble does, half the
+            // time): nothing to prove.
+            AuthorizationStatus::Valid => continue,
+            AuthorizationStatus::Pending => {}
+            status => {
+                return Err(AcmeClientError::Http(format!(
+                    "the CA's authorisation for {host} is {status:?}"
+                )));
+            }
+        }
+        let mut challenge = authorization
+            .challenge(ChallengeType::Http01)
+            .ok_or_else(|| {
+                AcmeClientError::Http(format!("the CA offered no HTTP-01 challenge for {host}"))
+            })?;
+        let token = challenge.token.clone();
+        let key_authorization = challenge.key_authorization();
+        publisher
+            .publish(host, &token, key_authorization.as_str())
+            .await
+            .map_err(AcmeClientError::Http)?;
+        published.push(token);
+        challenge.set_ready().await?;
+    }
+
+    let status = order
+        .poll_ready(&RetryPolicy::new().timeout(VALIDATION_TIMEOUT))
+        .await?;
+    if status != OrderStatus::Ready {
+        return Err(AcmeClientError::Http(format!(
+            "the CA could not validate {host}: the order is {status:?}{}",
+            order
+                .state()
+                .error
+                .as_ref()
+                .map(|problem| format!(" ({problem})"))
+                .unwrap_or_default()
+        )));
+    }
+
+    let key =
+        rcgen::KeyPair::generate().map_err(|error| AcmeClientError::Seal(error.to_string()))?;
+    let mut params = rcgen::CertificateParams::new(vec![host.to_string()])
+        .map_err(|error| AcmeClientError::Http(error.to_string()))?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    let csr = params
+        .serialize_request(&key)
+        .map_err(|error| AcmeClientError::Http(error.to_string()))?;
+    order.finalize_csr(csr.der()).await?;
+    let chain_pem = order
+        .poll_certificate(&RetryPolicy::new().timeout(ISSUANCE_TIMEOUT))
+        .await?;
+
+    let (not_before_unix, not_after_unix) = leaf_validity(&chain_pem)?;
+    Ok(IssuedCertificate {
+        chain_pem,
+        key_pkcs8_der: key.serialize_der(),
+        not_before_unix,
+        not_after_unix,
+    })
+}
+
+/// The first certificate's validity in a PEM chain, in Unix seconds.
+pub fn leaf_validity(chain_pem: &str) -> Result<(i64, i64), AcmeClientError> {
+    use x509_parser::prelude::FromDer;
+    let chain = super::state::parse_pem_certificates(chain_pem).map_err(AcmeClientError::Http)?;
+    let leaf = chain
+        .first()
+        .ok_or_else(|| AcmeClientError::Http("the CA sent an empty chain".to_string()))?;
+    let (_, parsed) = x509_parser::certificate::X509Certificate::from_der(leaf)
+        .map_err(|error| AcmeClientError::Http(format!("the CA sent a bad leaf: {error}")))?;
+    Ok((
+        parsed.validity().not_before.timestamp(),
+        parsed.validity().not_after.timestamp(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_leaf_validity_is_read_from_the_first_certificate() {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["shop.example.com".to_string()]).unwrap();
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(2_000_000).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = params.self_signed(&key).unwrap();
+        let other = rcgen::generate_simple_self_signed(vec!["ca.example.com".to_string()]).unwrap();
+        let chain = format!("{}{}", leaf.pem(), other.cert.pem());
+        assert_eq!(leaf_validity(&chain).unwrap(), (1_000_000, 2_000_000));
+        assert!(leaf_validity("").is_err());
+    }
+
+    #[test]
+    fn an_issued_certificate_never_prints_its_key() {
+        let issued = IssuedCertificate {
+            chain_pem: String::new(),
+            key_pkcs8_der: b"secret key bytes".to_vec(),
+            not_before_unix: 1,
+            not_after_unix: 2,
+        };
+        let printed = format!("{issued:?}");
+        assert!(!printed.contains("secret"), "{printed}");
+        assert!(!printed.contains("115, 101, 99"), "{printed}");
+    }
+}

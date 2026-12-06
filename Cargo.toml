@@ -68,6 +68,14 @@ redb = "4"
 rustls = { version = "0.23", features = ["ring"] }
 tokio-rustls = "0.26"
 rcgen = { version = "0.14", features = ["x509-parser"] }
+# The ingress's ACME client (#1667): RFC 8555 orders, account keys and ARI.
+# No default features: ring, not aws-lc, like the rest of the crate, and no
+# hyper-rustls, because we hand it our reqwest client (`wrapper::acme::client`)
+# so a custom directory root, such as Pebble's, is trusted the same way.
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring", "time", "x509-parser"] }
+# Collects the request body instant-acme hands its transport; already in the
+# tree through hyper and reqwest.
+http-body-util = "0.1"
 # rcgen's validity fields are `time::OffsetDateTime`; the direct dependency
 # lets us set exact timestamped windows instead of calendar dates (PKI6).
 time = "0.3"

@@ -77,6 +77,51 @@ pub(super) const CAPACITY_PROBE_HEADER: &str = "x-reliaburger-capacity-probe";
 /// the same file again is safe, which is what the error says to do.
 pub(super) const APPLY_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Refuse a `tls = "acme"` route when the cluster has no ACME settings
+/// (#1667): no contact means no account, so the route could never get a
+/// certificate. A standalone node has no leader to order one either.
+async fn acme_refusal(state: &ApiState, config: &Config) -> Option<Response> {
+    let wants_acme = config
+        .app
+        .iter()
+        .filter_map(|(name, spec)| Some((name, spec.ingress.as_ref()?)))
+        .find(|(_, ingress)| {
+            crate::wrapper::types::TlsMode::parse(ingress.tls.as_deref())
+                == Ok(crate::wrapper::types::TlsMode::Acme)
+        });
+    let (app, _) = wants_acme?;
+    let configured = match &state.council {
+        Some(council) => {
+            council
+                .read_desired(|desired| desired.acme.settings.is_some())
+                .await
+        }
+        None => false,
+    };
+    if configured {
+        return None;
+    }
+    let error = match &state.council {
+        Some(_) => format!(
+            "app {app:?} has tls = \"acme\", but the cluster has no ACME contact. Set \
+             [ingress] acme_contact (and acme_directory for a CA other than Let's Encrypt) \
+             in node.toml on the council nodes and restart them; the leader seeds the \
+             cluster's ACME settings from its own. Use tls = \"cluster\" meanwhile"
+        ),
+        None => format!(
+            "app {app:?} has tls = \"acme\", which needs a cluster: a standalone node has no \
+             leader to order certificates"
+        ),
+    };
+    Some(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
+    )
+}
+
 pub(super) async fn apply_handler(
     watch: Option<axum::Extension<crate::sesame::auth::CredentialWatch>>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
@@ -137,6 +182,10 @@ pub(super) async fn apply_handler(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response();
+    }
+
+    if let Some(refusal) = acme_refusal(&state, &config).await {
+        return refusal;
     }
 
     let rerun_jobs = match headers.get("x-reliaburger-rerun-jobs") {

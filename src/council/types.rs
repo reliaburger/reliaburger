@@ -515,6 +515,11 @@ pub enum RaftRequest {
         config: Option<Box<crate::lettuce::types::StoredGitOpsConfig>>,
         seed: bool,
     },
+    /// Change the cluster's ACME state (#1667): its settings, its account,
+    /// a pending HTTP-01 challenge, or a host's certificate or failure
+    /// record. Only the leader proposes these; see
+    /// [`crate::wrapper::acme::state`].
+    Acme(Box<crate::wrapper::acme::AcmeChange>),
     /// Remove an app from a test lease's namespace. A plain `AppDelete` is
     /// refused there, so only the lease's cleanup removes its apps.
     TestLeaseAppDelete { lease_id: String, app_id: AppId },
@@ -1021,6 +1026,10 @@ pub struct DesiredState {
     /// Agent proposals (#1682): pending ones, applied ones inside the undo
     /// window, compacted records, and the id counter.
     pub proposals: Shared<crate::proposal::Proposals>,
+    /// ACME settings, account, pending challenges and issued certificates
+    /// for `tls = "acme"` ingress routes (#1667). Keys are sealed. No serde
+    /// default: a snapshot that lost it would drop every certificate.
+    pub acme: Shared<crate::wrapper::acme::AcmeState>,
     /// Durable ownership of the single cluster-wide node-chaos slot.
     pub node_fault_reservations: crate::smoker::reservation::NodeFaultReservations,
     /// How many voters the council grows to, when the cluster was created
@@ -1500,6 +1509,14 @@ mod tests {
             let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
             assert!(error.to_string().contains(field), "{error}");
         }
+    }
+
+    #[test]
+    fn snapshot_must_not_forget_its_acme_certificates() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        snapshot.as_object_mut().unwrap().remove("acme");
+        let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
+        assert!(error.to_string().contains("acme"), "{error}");
     }
 
     #[test]

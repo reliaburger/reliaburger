@@ -351,13 +351,19 @@ pub struct Compatibility {
 /// schema 3) records each owner's sidecar cgroups, and refuses a schema 2
 /// checkpoint (#2693).
 ///
+/// The 0.4.0 train, "The front door" (64/80): one more bump on top of the
+/// one above, which shipped in 0.3.6. ACME certificates for the ingress
+/// (#1667): `DesiredState::acme` (settings, the sealed account, pending
+/// HTTP-01 challenges, issued certificates with sealed keys, and failure
+/// records) and the `RaftRequest::Acme` entry that changes it.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 63,
-    state: 79,
+    protocol: 64,
+    state: 80,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.

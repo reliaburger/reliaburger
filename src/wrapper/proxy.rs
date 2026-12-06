@@ -54,6 +54,9 @@ pub struct ProxyState {
     pub view_lease: Option<Arc<crate::onion::lease::ViewLease>>,
     /// Rate-limits the line logged when a route has no routable backend.
     pub empty_pool_log: tokio::sync::Mutex<EmptyPoolLog>,
+    /// On a cluster node, the ACME state its replica has applied: the
+    /// HTTP-01 challenges the plain listener answers (#1667).
+    pub acme: Option<tokio::sync::watch::Receiver<Arc<super::acme::AcmeState>>>,
 }
 
 /// The shortest gap between two empty-pool lines for one route.
@@ -276,6 +279,32 @@ pub async fn bind_proxy_with_tls(
     view_lease: Option<Arc<crate::onion::lease::ViewLease>>,
     shutdown: CancellationToken,
 ) -> Result<BoundProxy, WrapperError> {
+    bind_proxy_with_acme(
+        config,
+        routing_table,
+        drains,
+        cert_resolver,
+        None,
+        view_lease,
+        shutdown,
+    )
+    .await
+}
+
+/// [`bind_proxy_with_tls`], plus the cluster's ACME state (#1667).
+///
+/// With `acme`, the plain-HTTP listener answers
+/// `/.well-known/acme-challenge/<token>` for a token the leader put in
+/// council state, under the host it was issued for, and nothing else.
+pub async fn bind_proxy_with_acme(
+    config: WrapperConfig,
+    routing_table: Arc<RwLock<RoutingTable>>,
+    drains: Option<super::draining::SharedDrains>,
+    cert_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+    acme: Option<tokio::sync::watch::Receiver<Arc<super::acme::AcmeState>>>,
+    view_lease: Option<Arc<crate::onion::lease::ViewLease>>,
+    shutdown: CancellationToken,
+) -> Result<BoundProxy, WrapperError> {
     let client = crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(30))
@@ -305,6 +334,7 @@ pub async fn bind_proxy_with_tls(
         drains,
         view_lease,
         empty_pool_log: Default::default(),
+        acme,
     });
 
     let http_listener = bind(config.http_port).await?;
@@ -858,6 +888,20 @@ async fn read_request_body(
     })
 }
 
+/// The key authorisation for an HTTP-01 challenge request, when council
+/// state holds that token for that host. Copied out of the borrow at once,
+/// so no watch borrow is held across anything else.
+fn acme_challenge_answer(state: &ProxyState, host: &str, path: &str) -> Option<String> {
+    if !path.starts_with(super::acme::state::CHALLENGE_PATH_PREFIX) {
+        return None;
+    }
+    let acme = state.acme.as_ref()?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    acme.borrow()
+        .challenge_answer(host, path, now)
+        .map(str::to_string)
+}
+
 /// Route and proxy a single request.
 async fn do_proxy(
     state: &ProxyState,
@@ -894,6 +938,18 @@ async fn do_proxy(
     } else {
         BackendScope::Cluster
     };
+
+    // An ACME HTTP-01 challenge the leader committed is answered here, on
+    // the plain listener only, before routing: the host's route is TLS and
+    // would redirect it, and the CA doesn't follow a redirect to a
+    // certificate it hasn't issued yet (#1667).
+    if !over_tls && let Some(answer) = acme_challenge_answer(state, &host, &path) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(answer))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
 
     // Everything that can refuse the request without its body: an unknown
     // host, a TLS route over plain HTTP, the rate limit. A WebSocket sends
@@ -2424,8 +2480,8 @@ mod tests {
         let location = resp.headers().get("location").unwrap().to_str().unwrap();
         assert_eq!(location, format!("https://secure.test:{https_port}/panel"));
 
-        // ACME isn't implemented in v1, so its well-known path is not a
-        // plaintext escape hatch. It follows the same fail-closed redirect.
+        // A challenge path with no token in council state is not a plaintext
+        // escape hatch: it follows the same fail-closed redirect (#1667).
         let url =
             format!("http://127.0.0.1:{http_port}/.well-known/acme-challenge/not-a-responder");
         let resp = client
@@ -2440,6 +2496,127 @@ mod tests {
             location,
             "https://secure.test/.well-known/acme-challenge/not-a-responder"
         );
+
+        shutdown.cancel();
+    }
+
+    /// #1667: the plain listener answers an HTTP-01 challenge the leader
+    /// committed, for its own host only, and the TLS listener never does.
+    #[tokio::test]
+    async fn the_plain_listener_answers_only_committed_acme_challenges() {
+        use crate::wrapper::acme::state::{AcmeChallenge, CHALLENGE_PATH_PREFIX};
+        use crate::wrapper::acme::{AcmeChange, AcmeSettings, AcmeState};
+
+        const TOKEN: &str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA";
+        let mut service_map = crate::onion::service_map::ServiceMap::new();
+        service_map
+            .register_app("web", "default", 80, None)
+            .unwrap();
+        let mut ingress = std::collections::HashMap::new();
+        ingress.insert(
+            ("default".to_string(), "web".to_string()),
+            crate::config::app::IngressSpec {
+                host: "shop.example.com".to_string(),
+                path: None,
+                tls: Some("acme".to_string()),
+                websocket: None,
+                rate_limit_rps: None,
+                rate_limit_burst: None,
+            },
+        );
+        let mut table = RoutingTable::new();
+        table.rebuild(&service_map, &ingress).unwrap();
+
+        let mut acme = AcmeState::default();
+        for change in [
+            AcmeChange::Settings {
+                settings: AcmeSettings {
+                    directory: "https://127.0.0.1:14000/dir".to_string(),
+                    contact: "ops@example.com".to_string(),
+                    directory_roots_pem: None,
+                },
+                seed: true,
+            },
+            AcmeChange::AddChallenge {
+                token: TOKEN.to_string(),
+                challenge: AcmeChallenge {
+                    host: "shop.example.com".to_string(),
+                    key_authorization: format!("{TOKEN}.thumbprint"),
+                    expires_at_unix: i64::MAX,
+                },
+            },
+        ] {
+            acme.apply(&change).unwrap();
+        }
+        let (acme_tx, acme_rx) = tokio::sync::watch::channel(Arc::new(AcmeState::default()));
+
+        let shutdown = CancellationToken::new();
+        let bound = bind_proxy_with_acme(
+            WrapperConfig {
+                http_port: 0,
+                https_port: 0,
+                ..WrapperConfig::default()
+            },
+            Arc::new(RwLock::new(table)),
+            None,
+            None,
+            Some(acme_rx),
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let http_port = bound.http_addr.port();
+        let https_port = bound.https_addr.port();
+        tokio::spawn(async move {
+            bound.serve().await.ok();
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let challenge = format!("http://127.0.0.1:{http_port}{CHALLENGE_PATH_PREFIX}{TOKEN}");
+        let get = |url: String, host: &'static str| {
+            let client = client.clone();
+            async move {
+                let response = client.get(url).header("host", host).send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+
+        // Not yet applied on this node: the TLS route redirects as always.
+        assert_eq!(get(challenge.clone(), "shop.example.com").await.0, 308);
+
+        acme_tx.send_replace(Arc::new(acme));
+        let (status, body) = get(challenge.clone(), "shop.example.com").await;
+        assert_eq!(status, 200);
+        assert_eq!(body, format!("{TOKEN}.thumbprint"));
+        assert_eq!(get(challenge.clone(), "shop.example.com:80").await.0, 200);
+
+        // Another host, or an unknown token, gets normal routing.
+        assert_eq!(get(challenge.clone(), "other.example.com").await.0, 404);
+        let unknown = format!(
+            "http://127.0.0.1:{http_port}{CHALLENGE_PATH_PREFIX}unknown-token-unknown-token"
+        );
+        assert_eq!(get(unknown, "shop.example.com").await.0, 308);
+
+        // The TLS listener never answers a challenge.
+        let tls_client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .resolve(
+                "shop.example.com",
+                SocketAddr::from(([127, 0, 0, 1], https_port)),
+            )
+            .build()
+            .unwrap();
+        let response = tls_client
+            .get(format!(
+                "https://shop.example.com:{https_port}{CHALLENGE_PATH_PREFIX}{TOKEN}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(response.status().as_u16(), 200);
 
         shutdown.cancel();
     }

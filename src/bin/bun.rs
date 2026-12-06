@@ -2290,6 +2290,23 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             node_name.clone(),
             shutdown.clone(),
         );
+        // Leader-only: the cluster's ACME client (#1667). It seeds the
+        // cluster's settings from this node's [ingress] and orders
+        // certificates for `tls = "acme"` routes. Followers tick and wait.
+        let acme_local = match config.ingress.acme_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                reliaburger::diag!(
+                    "bun: WARNING: ignoring this node's [ingress] ACME settings: {error}"
+                );
+                None
+            }
+        };
+        tokio::spawn(reliaburger::bun::acme::run_acme_loop(
+            Arc::clone(council),
+            acme_local,
+            shutdown.clone(),
+        ));
         // Leader-only: drop tokens a day past their expiry, never the last
         // Admin (F05 I2). Followers tick too, and do nothing.
         tokio::spawn(reliaburger::bun::token_sweep::run_token_sweep_loop(
@@ -2508,11 +2525,15 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 None => None,
             };
         ingress_cluster_tls_ready = ingress_resolver.is_some();
-        let bound = reliaburger::wrapper::proxy::bind_proxy_with_tls(
+        // Every node answers the leader's ACME challenges on port 80 from
+        // its own replica (#1667).
+        let acme_updates = api_council.as_ref().map(|council| council.acme_updates());
+        let bound = reliaburger::wrapper::proxy::bind_proxy_with_acme(
             wrapper_config,
             routing_table,
             Some(drains),
             ingress_resolver,
+            acme_updates,
             Some(agent.view_lease_handle()),
             ingress_shutdown,
         )
