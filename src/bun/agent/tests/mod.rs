@@ -2000,6 +2000,7 @@ async fn a_batch_of_retirements_waits_out_the_patience_once() {
         drains: agent.drains.clone(),
         operation: None,
         stop_confirmation_timeout: agent.stop_confirmation_timeout,
+        init_wait: agent.init_wait,
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
     };
@@ -2058,6 +2059,7 @@ async fn a_failed_retirement_in_a_batch_leaves_the_others_retired() {
         drains: agent.drains.clone(),
         operation: None,
         stop_confirmation_timeout: agent.stop_confirmation_timeout,
+        init_wait: agent.init_wait,
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
     };
@@ -3463,6 +3465,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             drains: self.drains.clone(),
             operation: None,
             stop_confirmation_timeout: self.stop_confirmation_timeout,
+            init_wait: self.init_wait,
             egress: self.egress_resolver(),
             secrets: self.secret_providers.clone(),
         };
@@ -9640,6 +9643,215 @@ async fn deploy_with_failing_init_container_fails() {
 
     shutdown.cancel();
     agent_handle.await.unwrap();
+}
+
+/// Deploy `config_with_init_container` on `agent` and return its events.
+async fn deploy_init_on(
+    agent: TestAgent,
+    tx: mpsc::Sender<AgentCommand>,
+    shutdown: CancellationToken,
+) -> Vec<ApplyEvent> {
+    let mut agent = agent;
+    let task = tokio::spawn(async move { agent.run().await });
+    let events = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        send_deploy(&tx, config_with_init_container()),
+    )
+    .await
+    .expect("the deploy never finished");
+    shutdown.cancel();
+    task.await.unwrap();
+    events
+}
+
+/// The message of the deploy's Error event, if it failed.
+fn deploy_error(events: &[ApplyEvent]) -> Option<String> {
+    events.iter().find_map(|event| match event {
+        ApplyEvent::Error { message, .. } => Some(message.clone()),
+        _ => None,
+    })
+}
+
+/// #2293: a state read the runtime doesn't answer (a process owner past
+/// its request timeout under load) isn't the init container failing. The
+/// wait asks again, and the deploy completes once the init exits 0.
+#[tokio::test]
+async fn an_init_state_read_the_runtime_did_not_answer_is_asked_again() {
+    let (agent, tx, shutdown, grill) = test_agent_with_grill();
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state(&init_id, ContainerState::Stopped);
+    grill.set_exit_code(&init_id, Some(0));
+    grill.set_state_unavailable_times(&init_id, 4);
+    let events = deploy_init_on(agent, tx, shutdown).await;
+    assert_eq!(deploy_error(&events), None, "{events:?}");
+    expect_complete(&events);
+}
+
+/// #2293: the exit code read, once the runtime says the init stopped, is
+/// asked again too when the runtime doesn't answer it.
+#[tokio::test]
+async fn an_init_exit_code_read_the_runtime_did_not_answer_is_asked_again() {
+    let (agent, tx, shutdown, grill) = test_agent_with_grill();
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state(&init_id, ContainerState::Stopped);
+    grill.set_exit_code(&init_id, Some(0));
+    grill.set_instance_exit_code_failure(&init_id, true);
+    let answers = grill.clone();
+    let answered = init_id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        answers.set_instance_exit_code_failure(&answered, false);
+    });
+    let events = deploy_init_on(agent, tx, shutdown).await;
+    assert_eq!(deploy_error(&events), None, "{events:?}");
+    expect_complete(&events);
+}
+
+/// #2293: state reads that stay unanswered past the wait's patience mean
+/// the init is lost, not slow. The deploy fails, saying for how long the
+/// runtime didn't answer and why.
+#[tokio::test]
+async fn init_state_reads_unanswered_past_the_patience_fail_the_deploy() {
+    let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
+    agent.init_wait.patience = std::time::Duration::from_millis(300);
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state(&init_id, ContainerState::Stopped);
+    grill.set_exit_code(&init_id, Some(0));
+    grill.set_state_unavailable_times(&init_id, u32::MAX);
+    let events = deploy_init_on(agent, tx, shutdown).await;
+    let message = deploy_error(&events).expect("a lost init container completed the deploy");
+    assert!(message.contains("no state read answered for"), "{message}");
+    assert!(message.contains("process owner is busy"), "{message}");
+}
+
+/// #2293: an init container still running at its deadline fails the
+/// deploy, naming the deadline, whether or not its reads were answered.
+#[tokio::test]
+async fn an_init_container_past_its_deadline_fails_the_deploy() {
+    let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
+    agent.init_wait.timeout = std::time::Duration::from_millis(400);
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state(&init_id, ContainerState::Running);
+    let events = deploy_init_on(agent, tx, shutdown).await;
+    let message = deploy_error(&events).expect("a hung init container completed the deploy");
+    assert!(message.contains("did not finish within 400ms"), "{message}");
+}
+
+/// #2293: the deadline bounds the wait even when a read never returns. A
+/// state read that hangs past it can't hold the deploy until it does.
+#[tokio::test]
+async fn an_init_state_read_that_hangs_past_the_deadline_fails_the_deploy() {
+    let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
+    agent.init_wait.timeout = std::time::Duration::from_millis(400);
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state(&init_id, ContainerState::Running);
+    grill.set_call_delay(
+        crate::grill::mock::MockCall::State,
+        Some(std::time::Duration::from_secs(60)),
+    );
+    let events = deploy_init_on(agent, tx, shutdown).await;
+    let message = deploy_error(&events).expect("a hung state read completed the deploy");
+    assert!(message.contains("did not finish within 400ms"), "{message}");
+}
+
+/// #2293: a runtime that isn't answering is asked again, but not twenty
+/// times a second: after a miss the wait pauses 250 ms, not 50 ms.
+#[tokio::test]
+async fn an_unanswering_runtime_is_asked_again_less_often() {
+    let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
+    agent.init_wait.patience = std::time::Duration::from_secs(1);
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state_unavailable_times(&init_id, u32::MAX);
+    let events = deploy_init_on(agent, tx, shutdown).await;
+    assert!(deploy_error(&events).is_some(), "{events:?}");
+    let reads = grill
+        .calls()
+        .iter()
+        .filter(|(_, id)| id == &init_id)
+        .take_while(|(call, _)| call != "kill")
+        .filter(|(call, _)| call == "state")
+        .count();
+    // One second of misses at 250 ms is about five reads; at 50 ms, twenty.
+    assert!(
+        (3..=8).contains(&reads),
+        "{reads} state reads in one second of misses"
+    );
+}
+
+/// #2293: asking an unanswering runtime again can hold a deploy for the
+/// wait's patience, and a running init for its 300 s deadline. Neither
+/// outlasts an operator's cancellation: the wait stops at once, kills the
+/// init and the deploy ends cancelled.
+#[tokio::test]
+async fn cancelling_a_deploy_ends_its_init_container_wait() {
+    let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
+    let init_id = InstanceId("default__web-0__init-0".to_string());
+    grill.set_state(&init_id, ContainerState::Running);
+    grill.set_state_unavailable_times(&init_id, u32::MAX);
+    let task = tokio::spawn(async move { agent.run().await });
+    let (events, mut stream) = mpsc::channel(64);
+    tx.send(AgentCommand::Deploy {
+        config: config_with_init_container(),
+        events,
+    })
+    .await
+    .unwrap();
+    let ApplyEvent::Accepted { operation_id } = stream.recv().await.unwrap() else {
+        panic!("no ID")
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !grill
+            .calls()
+            .iter()
+            .any(|(call, id)| call == "start" && id == &init_id)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the init container never started");
+    let (response, result) = oneshot::channel();
+    tx.send(AgentCommand::CancelDeploy {
+        operation_id: operation_id.clone().into(),
+        response,
+    })
+    .await
+    .unwrap();
+    assert!(
+        result
+            .await
+            .unwrap()
+            .unwrap()
+            .cancellation_requested_at
+            .is_some()
+    );
+    let mut rest = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(event) = stream.recv().await {
+            rest.push(event);
+        }
+    })
+    .await
+    .expect("cancellation did not interrupt the init container wait");
+    let message = deploy_error(&rest).expect("a cancelled deploy completed");
+    assert!(message.contains("cancellation requested"), "{message}");
+    assert!(
+        grill
+            .calls()
+            .iter()
+            .any(|(call, id)| call == "kill" && id == &init_id),
+        "the cancelled wait left its init container running"
+    );
+    let (response, result) = oneshot::channel();
+    tx.send(AgentCommand::DeployOperations { response })
+        .await
+        .unwrap();
+    assert_eq!(
+        result.await.unwrap().history[0].outcome,
+        Some(crate::bun::deploy_operations::DeployOperationOutcome::Cancelled)
+    );
+    shutdown.cancel();
+    task.await.unwrap();
 }
 
 #[tokio::test]

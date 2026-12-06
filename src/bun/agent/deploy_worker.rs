@@ -9,6 +9,22 @@ use super::*;
 /// bounded rather than all at once.
 const RETIREMENT_CONCURRENCY: usize = 16;
 
+/// The pause between an init container's state reads while the runtime
+/// answers them.
+const INIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The pause after a state read the runtime didn't answer (#2293): a busy
+/// process owner isn't helped by being asked twenty times a second.
+const INIT_UNANSWERED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How an init container's state reads ended, short of its deadline.
+enum InitEnd {
+    /// It stopped: `None` if it exited 0, or why it failed.
+    Exited(Option<String>),
+    /// Its reads went unanswered past the wait's patience, for this reason.
+    Lost(String),
+}
+
 /// Runs one deploy on its own spawned task so the command loop keeps
 /// servicing health checks, restarts and other commands while an image pulls
 /// or a rolling deploy waits on health (DEP4/codex-M3).
@@ -28,6 +44,8 @@ pub(super) struct DeployWorker<G: Grill> {
     pub(super) operation: Option<crate::bun::deploy_operations::DeployOperationHandle>,
     /// The agent's `[runtime] stop_confirmation_timeout_secs`.
     pub(super) stop_confirmation_timeout: std::time::Duration,
+    /// How long each init container may run, and its reads go unanswered.
+    pub(super) init_wait: InitWait,
     /// Resolves an instance's egress allowlist before the loop programs
     /// it, so the loop never waits on DNS (#419).
     pub(super) egress: launch_evidence::EgressResolver,
@@ -619,27 +637,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             }
             self.start_or_fail(&init_id, instance_id).await?;
 
-            // Bounded wait: a hung init can't wedge the deploy forever (and
-            // no longer wedges the loop at all — this poll is off it).
-            let deadline =
-                std::time::Instant::now() + std::time::Duration::from_secs(INIT_TIMEOUT_SECS);
-            let failure = loop {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                let state = self.grill.state(&init_id).await?;
-                if state == ContainerState::Stopped {
-                    break match self.grill.exit_code(&init_id).await? {
-                        Some(0) => None,
-                        Some(code) => Some(format!("exited with code {code}")),
-                        None => Some("stopped without an exit code".to_string()),
-                    };
-                }
-                if std::time::Instant::now() >= deadline {
-                    let _ = self.grill.kill(&init_id).await;
-                    break Some(format!("did not finish within {INIT_TIMEOUT_SECS}s"));
-                }
-            };
-
-            if let Some(failure) = failure {
+            if let Some(failure) = self.wait_for_initialiser(&init_id).await? {
                 let _ = self
                     .ops
                     .transition_state(instance_id, ContainerState::Failed)
@@ -666,6 +664,77 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Wait for init container `init_id` to exit, within the agent's
+    /// [`InitWait`]. `None` when it exited 0, or why it failed.
+    ///
+    /// A read the runtime doesn't answer (`StateUnavailable`: a process
+    /// owner past its request timeout, or busy) is asked again, as one that
+    /// says the init still runs is (#2293). Reads unanswered in a row for
+    /// the wait's patience mean the init is lost, and fail it. So does its
+    /// deadline, even while a read hangs, and so does the deploy's
+    /// cancellation. Any other runtime error ends the wait at once.
+    async fn wait_for_initialiser(&self, init_id: &InstanceId) -> Result<Option<String>, BunError> {
+        // Bounded wait: a hung or lost init can't hold the deploy forever
+        // (and doesn't hold the loop at all: this poll is off it).
+        let InitWait { timeout, patience } = self.init_wait;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let observe = async {
+            let mut unanswered =
+                crate::bun::unanswered::UnansweredReads::new("state read", patience);
+            let mut pause = INIT_POLL_INTERVAL;
+            loop {
+                tokio::time::sleep(pause).await;
+                let read = match self.grill.state(init_id).await {
+                    Ok(ContainerState::Stopped) => self.grill.exit_code(init_id).await.map(Some),
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(error),
+                };
+                pause = match read {
+                    Ok(Some(Some(0))) => return Ok(InitEnd::Exited(None)),
+                    Ok(Some(Some(code))) => {
+                        return Ok(InitEnd::Exited(Some(format!("exited with code {code}"))));
+                    }
+                    Ok(Some(None)) => {
+                        return Ok(InitEnd::Exited(Some(
+                            "stopped without an exit code".to_string(),
+                        )));
+                    }
+                    Ok(None) => {
+                        unanswered.answered();
+                        INIT_POLL_INTERVAL
+                    }
+                    Err(error @ crate::grill::GrillError::StateUnavailable { .. }) => {
+                        if let Err(reason) = unanswered.missed(&error) {
+                            return Ok(InitEnd::Lost(reason));
+                        }
+                        INIT_UNANSWERED_POLL_INTERVAL
+                    }
+                    Err(error) => return Err(error),
+                };
+            }
+        };
+        let cancelled = async {
+            match &self.operation {
+                Some(operation) => operation.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let failure = tokio::select! {
+            biased;
+            () = cancelled => "deploy cancellation requested".to_string(),
+            () = tokio::time::sleep_until(deadline) => format!("did not finish within {timeout:?}"),
+            end = observe => match end {
+                Ok(InitEnd::Exited(outcome)) => return Ok(outcome),
+                Ok(InitEnd::Lost(reason)) => reason,
+                Err(error) => return Err(error.into()),
+            },
+        };
+        // A lost, late or cancelled init may still run: ask the runtime to
+        // kill it. Retirement confirms the stop either way.
+        let _ = self.grill.kill(init_id).await;
+        Ok(Some(failure))
     }
 
     /// Start `spec`'s sidecars beside `instance_id` (#1120), after its init
