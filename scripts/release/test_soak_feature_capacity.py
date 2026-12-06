@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -460,6 +461,7 @@ ls "$evidence/feature-capacity/pending" | wc -l | tr -d ' '"""
         self.assertEqual(bad, 0)
         self.assertEqual([(entry["event"], entry.get("exit")) for entry in entries], [("apply", 0), ("burn-start", None)])
 
+    @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck is not installed")
     def test_shellcheck_is_clean(self):
         result = subprocess.run(["shellcheck", "-x", str(HOOKS)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout)

@@ -105,6 +105,11 @@ guest_memory=$repository/scripts/release/sustained/guest-memory.sh
 # shellcheck source=sustained/power.sh
 . "$repository/scripts/release/sustained/power.sh"
 bun_memory_awk=$repository/scripts/release/sustained/bun-memory.awk
+# Smoker's node and disk faults, and faults on the job campaign's runs (the
+# soak coverage plan's chunk E).
+smoker_tool=$repository/scripts/release/smoker_soak.py
+# shellcheck source=sustained/smoker-faults.sh
+. "$repository/scripts/release/sustained/smoker-faults.sh"
 # The soak features (the soak coverage plan's chunk 0): their workloads and
 # hooks, and the checker's side of them.
 features_dir=$repository/scripts/release/sustained/features
@@ -730,6 +735,7 @@ configure_nodes() {
     done
     probe_leaf_lifetime
     meta deviations+ 'node.toml `[testing] allowed_operations` adds `provision_isolated_workloads` (quickstart allows only inject_workload_faults and alter_node_state), so the catalogue pulse can lease test namespaces'
+    meta deviations+ "node.toml \`[testing] allowed_operations\` adds \`saturate_capacity\`, with \`max_node_pressure_cpu_percent = $smoker_pressure_cpu\` and \`max_node_pressure_memory_percent = $smoker_pressure_memory\`, so the Smoker slot can inject node-pressure (quickstart allows none)"
     meta deviations+ 'node.toml `[logs]`/`[metrics]` export to file:///var/lib/reliaburger/soak-export every 60 s with max_storage_mb = 8 (the harness deletes a metrics export 30 minutes after its source has gone), `[storage.snapshots]` every 900 s (compressed: 120 s), retain 4, uploaded to the same directory'
     meta deviations+ 'node.toml `[ingress] tls_cert/tls_key` point at an operator pair from a soak CA, 45-minute leaves rotated by the harness'
     meta deviations+ 'Bun runs with auto/mixed; host jobs opt in to a single pinned BusyBox copy under /var/lib/reliaburger/soak-jobs, mount_isolation=false. The independent verifier listens on each private VM address, TCP 8189, with a separate run token'
@@ -757,7 +763,9 @@ configure_nodes() {
             "storage.snapshots.interval_secs=$([ "$schedule" = full ] && echo 900 || echo 120)"
             storage.snapshots.retain=4
             'storage.snapshots.upload_url="file:///var/lib/reliaburger/soak-export/snapshots"'
-            'testing.allowed_operations=["inject_workload_faults", "alter_node_state", "provision_isolated_workloads"]'
+            'testing.allowed_operations=["inject_workload_faults", "alter_node_state", "provision_isolated_workloads", "saturate_capacity"]'
+            "testing.max_node_pressure_cpu_percent=$smoker_pressure_cpu"
+            "testing.max_node_pressure_memory_percent=$smoker_pressure_memory"
             'ingress.tls_cert="/etc/reliaburger/soak-tls/ingress.crt"'
             'ingress.tls_key="/etc/reliaburger/soak-tls/ingress.key"'
             'process_workloads.allowed_binaries=["/var/lib/reliaburger/soak-jobs/busybox"]'
@@ -1534,6 +1542,8 @@ record_failure() {
         event --phase failure --target "$check_name" --verdict repeat --detail "$detail"
         return 0
     fi
+    # A new check on probation (DISPOSITION probation) is recorded and fails nothing.
+    local disposition=${6:-open}
     failure_count=$(( $(find "$evidence/failures" -mindepth 1 -maxdepth 1 -type d | wc -l) + 1 ))
     directory=$evidence/failures/$failure_count
     mkdir -p "$directory"
@@ -1542,11 +1552,13 @@ record_failure() {
         read -r captured since <<<"$(check test-states "$report" "$directory/captured-state.json" 2>/dev/null)" || true
         since=${since:--15min}
     fi
-    python3 - "$directory/summary.json" "$check_name" "$detail" "${current_slot:-}" "${snapshot:-}" "$captured" <<'PY'
+    python3 - "$directory/summary.json" "$check_name" "$detail" "${current_slot:-}" "${snapshot:-}" "$captured" "$disposition" <<'PY'
 import json, sys, time
-path, check, detail, slot, snapshot, captured = sys.argv[1:]
+path, check, detail, slot, snapshot, captured, disposition = sys.argv[1:]
 summary = {"ts": int(time.time()), "check": check, "detail": detail, "slot": slot, "snapshot": snapshot,
            "class": "unclassified", "cause": "open", "action": "open", "disposition": "open"}
+if disposition == "probation":
+    summary.update({"class": "probation", "action": "recorded on probation", "disposition": "probation"})
 if captured:
     summary["captured"] = captured
 json.dump(summary, open(path, "w"), indent=1)
@@ -2141,8 +2153,11 @@ run_cycle() {
         current_slot="$index:power-off"; wait_until $(( start + 3 * slot )); run_slot slot_power_off
         current_slot="$index:chaos"; wait_until $(( start + 4 * slot )); run_slot slot_chaos
     fi
+    # Smoker's node and disk faults: one a cycle, after the chaos slot.
+    current_slot="$index:smoker"; wait_until $(( start + 4 * slot )); run_slot slot_smoker
     if [ "$node_faults" = true ]; then
         current_slot="$index:node-fault"; wait_until $(( start + 5 * slot )); run_slot slot_node_fault
+        current_slot="$index:job-fault"; run_slot slot_job_fault
     fi
     current_slot="$index:settle"; wait_until $(( start + 5 * slot ))
     observe heavy || true
@@ -2319,6 +2334,10 @@ if [ "$plan" = true ]; then
             slot_node_fault) printf 'plan: cycle %s node-fault %s node %s\n' "$index" "$(node_fault_kind "$node_fault_index")" \
                                  "$(node_fault_node "$node_fault_index")"
                              node_fault_index=$(( node_fault_index + 1 )) ;;
+            slot_smoker) printf 'plan: cycle %s smoker %s\n' "$index" "$(smoker_kind "$smoker_index")"
+                         smoker_index=$(( smoker_index + 1 )) ;;
+            slot_job_fault) printf 'plan: cycle %s job-fault %s\n' "$index" "$(job_fault_kind "$job_fault_index")"
+                            job_fault_index=$(( job_fault_index + 1 )) ;;
             # A feature's slot, and the inventory items its plan hook says it completes.
             feature_cycle) printf 'plan: cycle %s feature %s' "$index" "$2"
                            if declare -F "feature_${2}_plan" > /dev/null; then
@@ -2386,6 +2405,8 @@ if [ "$resume" = true ]; then
     chaos_index=$(python3 -c 'import json,sys; print(sum(1 for e in map(json.loads, open(sys.argv[1])) if e.get("phase", "").startswith("fault:chaos-") and "exit" in e))' "$evidence/events.jsonl")
     upgrade_walks=$(python3 -c 'import json,sys; print(sum(1 for e in map(json.loads, open(sys.argv[1])) if e.get("phase") == "upgrade:upgrade"))' "$evidence/events.jsonl")
     node_fault_index=$(python3 -c 'import json,sys; print(sum(1 for e in map(json.loads, open(sys.argv[1])) if e.get("phase", "").startswith("fault:node-") and "exit" in e))' "$evidence/events.jsonl")
+    smoker_index=$(python3 -c 'import json,sys; print(sum(1 for e in map(json.loads, open(sys.argv[1])) if e.get("phase", "").startswith("fault:smoker-") and "exit" in e))' "$evidence/events.jsonl")
+    job_fault_index=$(python3 -c 'import json,sys; print(sum(1 for e in map(json.loads, open(sys.argv[1])) if e.get("phase", "").startswith("fault:job-") and e.get("settle_seconds") is None))' "$evidence/events.jsonl")
     ingress_rotations=$(find "$tls" -maxdepth 1 -name 'leaf-*' | wc -l | tr -d ' ')
     say "resuming at cycle $first_cycle after a $gap s gap"
     paused=$(python3 -c 'import json,sys; print(sum(e.get("duration", 0) for e in map(json.loads, open(sys.argv[1])) if e.get("phase") == "pause"))' "$evidence/events.jsonl")
