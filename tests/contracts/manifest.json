@@ -4260,6 +4260,19 @@
           ]
         },
         {
+          "id": "issue-AUTOSCALE-runc_a_spinning_container_reads_busy_through_its_cgroup",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_spinning_container_reads_busy_through_its_cgroup",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs",
+            "src/mayo/collector.rs",
+            "src/mayo/job_metrics.rs"
+          ]
+        },
+        {
           "id": "issue-2392-runc_exec_output_past_the_limit_is_cut_and_the_first_mebibyte_returned",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_exec_output_past_the_limit_is_cut_and_the_first_mebibyte_returned",

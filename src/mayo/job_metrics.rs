@@ -372,7 +372,7 @@ impl CgroupCpu {
     /// `None` when the group is gone.
     // cgroupfs is an in-memory kernel interface, like /proc: reading it
     // never waits on a disk, so this is fine on the collection task.
-    fn read(&mut self, path: &Path) -> Option<(Option<f64>, u64)> {
+    pub fn read(&mut self, path: &Path) -> Option<(Option<f64>, u64)> {
         let memory = std::fs::read_to_string(path.join("memory.current"))
             .ok()?
             .trim()
@@ -393,7 +393,8 @@ impl CgroupCpu {
         Some((cpu, memory))
     }
 
-    fn forget_unseen(&mut self) {
+    /// Drop the readings of every group not read since the last call.
+    pub fn forget_unseen(&mut self) {
         let seen = std::mem::take(&mut self.seen);
         self.previous.retain(|path, _| seen.contains(path));
     }

@@ -2530,6 +2530,71 @@ mod tests {
         assert_eq!(after_state, Some(ContainerState::Running));
     }
 
+    /// #AUTOSCALE: runc's pid is its `runc run` launcher, which idles while
+    /// the container spins, so CPU autoscaling never saw a busy container.
+    /// The collector reads the instance's cgroup instead and sees the spin.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_a_spinning_container_reads_busy_through_its_cgroup() {
+        use crate::mayo::collector::{CollectedMetric, InstanceProcess, SystemCollector};
+        use crate::mayo::job_metrics::CgroupCpu;
+
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let id = InstanceId("default__spinner-0".to_string());
+        remove_test_network(&id);
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let (grill, mut spec) = image_app(
+            tmp.path(),
+            &id,
+            &format!(
+                "image = \"{ALPINE_IMAGE}\"\ncommand = [\"/bin/sh\", \"-c\", \"while :; do :; done\"]\n"
+            ),
+        );
+        spec.linux.cgroups_path = Some(format!("/reliaburger-test/{}", id.0));
+        let cgroup = PathBuf::from(format!("/sys/fs/cgroup/reliaburger-test/{}", id.0));
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let pid = grill
+            .pid(&id)
+            .await
+            .unwrap()
+            .expect("a running container has a pid");
+
+        let mut collector = SystemCollector::new();
+        let mut cgroups = CgroupCpu::default();
+        let instance = InstanceProcess {
+            pid: Some(pid),
+            namespace: "default",
+            app: "spinner",
+            instance: &id.0,
+            cgroup: Some(cgroup.as_path()),
+        };
+        let cpu = |metrics: &[CollectedMetric]| {
+            metrics
+                .iter()
+                .find(|m| m.key.name.as_str() == "process_cpu_percent")
+                .map(|m| m.value)
+        };
+        collector.refresh();
+        collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        collector.refresh();
+        let by_cgroup =
+            cpu(&collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups));
+        let by_pid = cpu(&collector.collect_process_metrics(pid, "default/spinner"));
+
+        grill.kill(&id).await.unwrap();
+        let _ = std::fs::remove_dir("/sys/fs/cgroup/reliaburger-test");
+
+        // One spinning shell is about one core, 100%; the launcher about 0.
+        let by_cgroup = by_cgroup.expect("the cgroup gave a CPU reading");
+        assert!(by_cgroup > 50.0, "the container read as {by_cgroup}% busy");
+        let by_pid = by_pid.expect("the launcher is a live process");
+        assert!(by_pid < 20.0, "the launcher itself read as {by_pid}% busy");
+    }
+
     /// #2420: renaming the host doesn't strand its containers. A runtime
     /// built after the rename, over the same directories, still stops the
     /// container the first one started.
