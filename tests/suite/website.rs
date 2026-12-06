@@ -819,9 +819,12 @@ fn the_jobs_section_shows_the_day_run_s_memory_chart_from_its_record() {
     );
 }
 
-/// The newest whole day of jobs the page leads with: the published 0.2.8's
-/// 24-hour run on the Mac Studio (#1417).
-const DAY_RUN_RECORD: &str = "2026-11-14-v0.2.8-memory-run";
+/// The newest whole day of jobs the page leads with: the published 0.3.5's
+/// 24-hour run on the Mac Studio (maintainer decision, 6 December 2026).
+const DAY_RUN_RECORD: &str = "2026-12-05-v0.3.5-day-run";
+
+/// How many tasks that day accepted, as the page quotes it.
+const DAY_RUN_COUNT: &str = "2,357,254,429";
 
 /// The page a new cluster serves tells people what to type next, so every
 /// command on it has to parse.
@@ -2168,7 +2171,7 @@ fn homepage_claims_carry_their_caveats() {
             .join(" ")
     };
 
-    let day_run = blocks_containing(&page, "2,649,391,295");
+    let day_run = blocks_containing(&page, DAY_RUN_COUNT);
     assert!(
         day_run.len() >= 3,
         "the band, the jobs heading and its paragraph quote the day run"

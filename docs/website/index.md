@@ -585,9 +585,9 @@ Planned. Cordon, drain and uncordon, cold moves that carry volumes, and weekly O
 
 THE EVIDENCE
 
-2,649,391,295
+2,357,254,429
 
-no-op tasks in one real day, on three 4-vCPU VMs. [Batch jobs](https://reliaburger.com/#job-throughput) · [The record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-14-v0.2.8-memory-run.md)
+no-op tasks in one real day, on three 4-vCPU VMs. [Batch jobs](https://reliaburger.com/#job-throughput) · [The record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-05-v0.3.5-day-run.md)
 
 8 hours
 
@@ -691,11 +691,11 @@ Bun CPU per node, as a percentage of one core.
 
 What the soaks don't prove: they run three small VMs on one machine, so they say nothing about large clusters, real networks between machines or hardware failing. A VM forced off isn't a real power loss, the fault rates are a schedule, not production traffic, the jobs' tasks do no work, and zero failures in 25 runs only rules out failure rates above about 12%. [How each gate works](https://github.com/reliaburger/reliaburger/blob/main/docs/testing.md#before-a-release), and [how it compares with Kubernetes' release testing](https://reliaburger.com/compare/kubernetes#testing).
 
-## Batch jobs: 2,649,391,295 no-op tasks in one real day
+## Batch jobs: 2,357,254,429 no-op tasks in one real day
 
 Jobs run on the same cluster as your apps, in the room the apps leave free, so there’s no second system to install. Run one task or an array of a million, on a schedule or on demand. Give each task a fresh container for full isolation, share a container across short tasks to start them faster, or run them straight on the host, with no isolation, when speed matters more than the boundary.
 
-**2,649,391,295 no-op host-job tasks in one real day.** The published 0.2.8 ran host jobs for 24 hours on three 4-vCPU VMs on one Mac Studio: 30,654 a second, counted as the council accepted them, not extrapolated from a minute. That’s more than the two billion a day we aimed for, with every node within one point of its share. The rate held from 30,615 a second in the first hour to 30,517 in the last. The tasks do no work, so this measures the scheduler and its bookkeeping, not your workload: what your jobs do still decides what a cluster sustains, as [the whitepaper](https://github.com/reliaburger/reliaburger/blob/main/docs/whitepaper.md#52-job) says. [Day-run record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-14-v0.2.8-memory-run.md)
+**2,357,254,429 no-op host-job tasks in one real day.** The published 0.3.5 ran host jobs for 24 hours on three 4-vCPU VMs on one Mac Studio: 27,274 a second, counted as the council accepted them, not extrapolated from a minute. That’s more than the two billion a day we aimed for, with every node within 1.2 points of its share. The rate went from 27,903 a second in the first hour to 27,092 in the last. The tasks do no work, so this measures the scheduler and its bookkeeping, not your workload: what your jobs do still decides what a cluster sustains, as [the whitepaper](https://github.com/reliaburger/reliaburger/blob/main/docs/whitepaper.md#52-job) says. [Day-run record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-05-v0.3.5-day-run.md)
 
 A million in one go? 0.3.5’s 8-hour release soak ran 64 arrays of 1,048,576 no-op tasks each while it broke things: the median took 114 seconds, the slowest 949. [Soak record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-jobs-final.md) · [What’s ready in jobs](https://reliaburger.com/features#jobs)
 
@@ -743,9 +743,9 @@ Change the duration or concurrency to suit your rig. The report includes accepte
 
 Show the results and setup the day run’s memory, rates and testing rig
 
-Bun’s memory levelled off on every node: 260.8, 268.4 and 217.4 MiB at the end of the day, against targets of 512, 384 and 384 MiB, and its leak check never fired. What grew wasn’t a leak. Bun’s live heap shrank by about 30% from hour 6 to the end; the growth was free memory the allocator kept after log queries, and it stopped when the queried log store stopped growing ([#1417](https://github.com/reliaburger/reliaburger/issues/1417)). 0.2.3’s day, on a laptop, reached 1.8 billion and grew Bun to 316–345 MiB ([its record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-10-28-v0.2.3-day-run.md)); the hardware differs, so that isn’t a like-for-like comparison.
+Bun’s steady memory was 387.6, 354.6 and 317.0 MiB on the three nodes, against targets of 512, 384 and 384 MiB, and its leak check never fired. In the last six hours it still grew by 1.5 to 2.5 MiB an hour. The busiest node’s Bun used 0.76 of a core. 0.2.8’s day on the same Mac Studio, in an older guest (Ubuntu 24.04, kernel 6.8 rather than 26.04 and 7.0), accepted 2,649,391,295 tasks at 30,654 a second, with Bun at 217 to 268 MiB ([its record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-14-v0.2.8-memory-run.md)). The lower rate and higher memory since then are under investigation ([#2663](https://github.com/reliaburger/reliaburger/issues/2663)). 0.2.3’s day, on a laptop, reached 1.8 billion and grew Bun to 316–345 MiB ([its record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-10-28-v0.2.3-day-run.md)); the hardware differs, so that isn’t a like-for-like comparison.
 
-[![Bun resident memory per node over the 24-hour day run of 0.2.8, rising from about 120 to 155 MiB at the start to about 260 MiB on nodes 1 and 2 and 217 MiB on node 3, with small drops every six hours, against the 512 MiB target for node 1 and 384 MiB for the others](https://reliaburger.com/assets/day-run/rss.svg)](https://reliaburger.com/assets/day-run/rss.svg)
+[![Bun resident memory per node over the 24-hour day run of 0.3.5, rising from about 130 to 175 MiB at the start to about 390 MiB on node 1, 345 MiB on node 2 and 310 MiB on node 3, with small drops every six hours, against the 512 MiB target for node 1 and 384 MiB for the others](https://reliaburger.com/assets/day-run/rss.svg)](https://reliaburger.com/assets/day-run/rss.svg)
 
 Bun memory per node over the day run, with the 512 and 384 MiB targets. The drops at hours 6, 12, 18 and 24 are the run’s own diagnostic: it asked the allocator to hand its free memory back.
 
