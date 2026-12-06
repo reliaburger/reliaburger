@@ -238,6 +238,17 @@ impl OwnedCommands {
         Ok(self.control.exec(&id.0, command).await?)
     }
 
+    /// Start a streaming exec of `command` under this command's owner, with
+    /// the stdio `request` asks for (#710).
+    pub(crate) async fn attach(
+        &self,
+        id: &CommandId,
+        command: &[String],
+        request: &crate::grill::exec_stream::AttachRequest,
+    ) -> Result<crate::grill::exec_stream::ExecSession, CommandError> {
+        Ok(self.control.attach(&id.0, command, request).await?)
+    }
+
     /// Observe positive owner evidence; missing control never means Retired.
     pub async fn state(&self, id: &CommandId) -> Result<CommandState, CommandError> {
         let record = self.control.status(&id.0).await?;

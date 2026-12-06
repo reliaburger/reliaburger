@@ -1461,6 +1461,31 @@ impl super::Grill for ProcessGrill {
         })
     }
 
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &super::exec_stream::AttachRequest,
+    ) -> Result<super::exec_stream::ExecSession, GrillError> {
+        if request.command.is_empty() {
+            return Err(GrillError::StartFailed {
+                instance: instance.clone(),
+                reason: "no command specified".to_string(),
+            });
+        }
+        // Only an owned workload can stream: its owner holds the command,
+        // so the command can't outlive the session or Bun (#710).
+        let Some(control) = &self.control else {
+            return Err(GrillError::StartFailed {
+                instance: instance.clone(),
+                reason: "a streaming exec needs a process owner".to_string(),
+            });
+        };
+        control
+            .attach(instance, &request.command, request)
+            .await
+            .map_err(|error| owner_error(instance, error))
+    }
+
     async fn follow_logs(
         &self,
         instance: &InstanceId,

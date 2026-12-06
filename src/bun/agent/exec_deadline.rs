@@ -29,6 +29,11 @@ use super::BunError;
 /// The test kit asks for far less (#2128).
 pub const MAX_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How long a streaming exec may take to start: the owner launching its
+/// command (#710). The session itself has no deadline; an idle one is
+/// closed by the API.
+pub const ATTACH_START_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// How much longer the client waits than the timeout it asked the agent for.
 ///
 /// The agent's answer has to cross the API and the network after its

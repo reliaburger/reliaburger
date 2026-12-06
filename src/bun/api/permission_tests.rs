@@ -110,6 +110,7 @@ fn refusing_routes() -> Vec<(&'static authz::Route, PermissionGate)> {
                 "/v1/stop/{app}/{namespace}"
                     | "/v1/delete/{app}/{namespace}"
                     | "/v1/exec/{app}/{namespace}"
+                    | "/v1/ws/exec/{app}/{namespace}"
                     | "/v1/test/leases"
                     | "/v1/test/leases/{id}/renew"
                     | "/v1/test/leases/{id}"

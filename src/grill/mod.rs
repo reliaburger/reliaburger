@@ -10,6 +10,7 @@ mod bundle;
 pub mod capture;
 pub mod cgroup;
 pub mod command;
+pub mod exec_stream;
 pub mod image;
 pub mod image_config;
 mod inventory;
@@ -810,6 +811,26 @@ pub trait Grill: Send + Sync {
             instance: InstanceId("exec not supported".to_string()),
         }))
     }
+
+    /// Start a streaming exec in a running instance: output arrives as the
+    /// command writes it, stdin and terminal resizes go in, and the last
+    /// event is its exit (#710).
+    ///
+    /// The command runs where a one-shot [`Grill::exec`] would, with the same
+    /// environment. Dropping the returned session kills it. The default
+    /// refuses: a runtime that can stream overrides this.
+    fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &exec_stream::AttachRequest,
+    ) -> impl std::future::Future<Output = Result<exec_stream::ExecSession, GrillError>> + Send
+    {
+        let _ = request;
+        std::future::ready(Err(GrillError::StartFailed {
+            instance: instance.clone(),
+            reason: "this runtime can't stream an exec".to_string(),
+        }))
+    }
 }
 
 /// Runtime-selected Grill implementation.
@@ -1293,6 +1314,22 @@ impl Grill for AnyGrill {
             AnyGrill::Mixed(g) => g.exec(instance, command).await,
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(g) => g.exec(instance, command).await,
+        }
+    }
+
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &exec_stream::AttachRequest,
+    ) -> Result<exec_stream::ExecSession, GrillError> {
+        match self {
+            AnyGrill::Process(g) => g.attach(instance, request).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.attach(instance, request).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.attach(instance, request).await,
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.attach(instance, request).await,
         }
     }
 }

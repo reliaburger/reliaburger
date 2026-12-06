@@ -218,6 +218,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     ),
     gated(Get, "/v1/logs/query/{app}/{namespace}", AnyToken, App(LOGS)),
     gated(Post, "/v1/exec/{app}/{namespace}", Deployer, App(EXEC)),
+    // A streaming exec session (#710) is checked exactly like a one-shot.
+    gated(Get, "/v1/ws/exec/{app}/{namespace}", Deployer, App(EXEC)),
     // Cluster + upgrade.
     // Renewal additionally requires the existing node TLS peer certificate.
     route(Post, "/v1/cluster/renew", System),
@@ -251,6 +253,14 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Get, "/v1/cluster/capacity", AnyToken),
     // The relay only authenticates; the target node applies the forwarded
     // route's own requirement to the caller's credential.
+    // A relayed exec session checks what the target checks, and the
+    // target checks again (#710).
+    gated(
+        Get,
+        "/v1/nodes/{node}/relay/v1/ws/exec/{app}/{namespace}",
+        Deployer,
+        App(EXEC),
+    ),
     route(Get, "/v1/nodes/{node}/relay/{*path}", AnyToken),
     route(Post, "/v1/nodes/{node}/relay/{*path}", AnyToken),
     route(Get, "/v1/cluster/council", AnyToken),
@@ -813,6 +823,7 @@ mod tests {
         include_str!("api/ca.rs"),
         include_str!("api/deploys.rs"),
         include_str!("api/discovery.rs"),
+        include_str!("api/exec_session.rs"),
         include_str!("api/faults.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),

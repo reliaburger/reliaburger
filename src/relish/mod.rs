@@ -21,6 +21,7 @@ pub mod dashboard;
 pub mod dev;
 pub mod diff;
 pub mod events_cmd;
+pub mod exec_session;
 pub mod fault;
 pub mod fmt;
 pub mod gym;

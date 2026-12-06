@@ -267,6 +267,27 @@ impl ClaimedCommandExecutor {
         execution.execute(command).await
     }
 
+    /// Start a streaming exec of `command` under `role`'s owner (#710).
+    pub async fn attach_role(
+        &self,
+        role: RuntimeRole,
+        command: &[String],
+        request: &crate::grill::exec_stream::AttachRequest,
+    ) -> io::Result<crate::grill::exec_stream::ExecSession> {
+        if self.cleanup {
+            return Err(io::Error::other(
+                "cleanup handle cannot execute runtime roles",
+            ));
+        }
+        let (guard, execution) = self
+            .ask_patiently(EXEC_ADMISSION_TIMEOUT, |commands| {
+                Box::pin(commands.execution(role))
+            })
+            .await?;
+        drop(guard);
+        execution.attach(command, request).await
+    }
+
     /// Locate original role logs through validated generation ownership.
     pub async fn role_log_stem(&self, role: RuntimeRole) -> io::Result<Option<PathBuf>> {
         let guard = self.commands.lock().await;

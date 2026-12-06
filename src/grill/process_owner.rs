@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -78,6 +78,21 @@ pub struct OwnerRecord {
     /// has heard (#905). Absent until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<GateReport>,
+    /// An exec helper whose command uses stdio its caller handed in, a
+    /// streaming exec's (#710), rather than pipes the helper captures. The
+    /// helper inherits the three descriptors as 3, 4 and 5. Absent for a
+    /// workload and for a one-shot exec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdio: Option<HandedStdio>,
+}
+
+/// How a streaming exec's command was handed its stdio (#710).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandedStdio {
+    /// The three descriptors are one terminal, which the command takes as
+    /// its controlling terminal in a session of its own.
+    pub terminal: bool,
 }
 
 /// What the execution gate told its owner about handing over to the
@@ -384,25 +399,60 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
     // follows and reclaims. An exec helper's command writes into pipes this
     // owner drains, so its files stay under the exec output limit (#2392).
     let mut drains = Vec::new();
-    let (stdout, stderr) = if exec::is_helper_directory(directory) {
-        let (stdout, stdout_sink) = exec::OutputDrain::new(log("stdout")?)?;
-        let (stderr, stderr_sink) = exec::OutputDrain::new(log("stderr")?)?;
-        drains = vec![stdout, stderr];
-        (Stdio::from(stdout_sink), Stdio::from(stderr_sink))
-    } else {
-        (Stdio::from(log("stdout")?), Stdio::from(log("stderr")?))
+    let helper = exec::is_helper_directory(directory);
+    // A streaming exec's command writes to the stdio its caller handed in
+    // (#710); its stdin stays at descriptor 3 for the gate to take.
+    let mut handed_stdin = None;
+    let (stdout, stderr) = match record.stdio {
+        Some(_) if helper => {
+            let [stdin, stdout, stderr] = exec::claim_handed_descriptors()?;
+            handed_stdin = Some(stdin);
+            (Stdio::from(stdout), Stdio::from(stderr))
+        }
+        _ if helper => {
+            let (stdout, stdout_sink) = exec::OutputDrain::new(log("stdout")?)?;
+            let (stderr, stderr_sink) = exec::OutputDrain::new(log("stderr")?)?;
+            drains = vec![stdout, stderr];
+            (Stdio::from(stdout_sink), Stdio::from(stderr_sink))
+        }
+        _ => (Stdio::from(log("stdout")?), Stdio::from(log("stderr")?)),
     };
     // The gate's stdin is one end of a socket pair, not a pipe, so the gate
     // can answer on it: activation goes one way, its report the other.
     let (mut channel, gate_end) = UnixStream::pair()?;
-    let child = Command::new(owner_executable()?)
-        .args(["__process-exec-gate", "--directory"])
+    let mut gate = Command::new(owner_executable()?);
+    gate.args(["__process-exec-gate", "--directory"])
         .arg(directory)
-        .process_group(0)
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(gate_end)))
         .stdout(stdout)
-        .stderr(stderr)
-        .spawn()?;
+        .stderr(stderr);
+    if record.stdio.is_some_and(|stdio| stdio.terminal) {
+        // A terminal session's command leads a session of its own, so the
+        // terminal can be its controlling terminal: Ctrl-C there signals
+        // its foreground job, and hanging the terminal up signals it too.
+        // `setsid` also makes it a process group leader, as below.
+        //
+        // SAFETY: the closure runs in the forked child before `exec` and
+        // calls only `setsid`, which is async-signal-safe and allocates
+        // nothing; `last_os_error` only reads errno.
+        unsafe {
+            gate.pre_exec(|| {
+                if nix::libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else {
+        gate.process_group(0);
+    }
+    let child = gate.spawn()?;
+    // The command holds the gate's end of the channel and its stdio now.
+    // This owner must keep none of them: the channel's end of file is the
+    // gate's report that `exec` worked, and a streaming exec's caller sees
+    // the end of its output only once the command's copies are the last.
+    drop(gate);
+    drop(handed_stdin);
     let mut owned = OwnedChild {
         child,
         reaped: false,
@@ -424,6 +474,12 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         // loop looks stays pending and ends the next wait at once.
         wakeup.clear();
         if exec::cancelled() {
+            if helper {
+                // `runc exec` runs its command in a session of its own, out
+                // of the gate's process group, so killing the group alone
+                // would leave it running in the container (#710).
+                exec::kill_descendant_groups(owned.child.id());
+            }
             owned.signal(Signal::SIGKILL)?;
         }
         serve_waiting_clients(&listener, |connection| {
@@ -714,13 +770,16 @@ pub fn run_execution_gate(directory: &Path) -> io::Result<()> {
         .try_clone_to_owned()
         .map(UnixStream::from)
         .ok();
-    let (error, errno) = match activate_execution(directory) {
-        Ok(record) => {
+    let (error, errno) = match activate_execution(directory).and_then(|record| {
+        let stdin = gate_stdin(&record)?;
+        Ok((record, stdin))
+    }) {
+        Ok((record, stdin)) => {
             let error = Command::new(&record.command[0])
                 .args(&record.command[1..])
                 .env_clear()
                 .envs(&record.environment)
-                .stdin(Stdio::null())
+                .stdin(stdin)
                 .exec();
             let errno = error.raw_os_error();
             (error, errno)
@@ -736,6 +795,31 @@ pub fn run_execution_gate(directory: &Path) -> io::Result<()> {
         let _ = serde_json::to_writer(&mut report, &failure);
     }
     Err(error)
+}
+
+/// The command's stdin: nothing for a workload or a one-shot exec, and
+/// for a streaming exec (#710) the descriptor its owner left at 3. A
+/// terminal becomes the command's controlling terminal here: the gate
+/// leads its own session, and keeps it across `exec`.
+fn gate_stdin(record: &OwnerRecord) -> io::Result<Stdio> {
+    let Some(stdio) = record.stdio else {
+        return Ok(Stdio::null());
+    };
+    let stdin = exec::claim_gate_stdin()?;
+    if stdio.terminal {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `stdin` is open for the call, and TIOCSCTTY takes an
+        // integer argument, not a pointer. It fails cleanly when this
+        // process isn't a session leader or the descriptor isn't a terminal.
+        let result = unsafe { nix::libc::ioctl(stdin.as_raw_fd(), nix::libc::TIOCSCTTY as _, 0) };
+        if result == -1 {
+            return Err(io::Error::other(format!(
+                "cannot take the exec terminal: {}",
+                io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(Stdio::from(stdin))
 }
 
 /// Wait for activation and check it against the durable record, joining the
@@ -874,6 +958,10 @@ struct Request {
     action: Action,
     #[serde(default)]
     command: Vec<String>,
+    /// For `attach`: the three descriptors sent with the request are one
+    /// terminal.
+    #[serde(default)]
+    tty: bool,
 }
 
 #[derive(Deserialize)]
@@ -881,8 +969,67 @@ struct Request {
 enum Action {
     Status,
     Exec,
+    /// A streaming exec (#710): run `command` on the stdin, stdout and
+    /// stderr descriptors sent with the request, and answer with its exit
+    /// code once it has gone.
+    Attach,
     Terminate,
     Kill,
+}
+
+/// Most descriptors one request may carry: a streaming exec's stdin,
+/// stdout and stderr.
+const REQUEST_DESCRIPTORS: usize = 3;
+
+/// Read one request line from `socket`, and the descriptors sent with it.
+///
+/// Every descriptor that arrives is owned, and close-on-exec, before
+/// anything can fail, so a malformed request never leaks one into a child.
+fn read_request(socket: &UnixStream) -> io::Result<(Vec<u8>, Vec<std::os::fd::OwnedFd>)> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let mut bytes = Vec::new();
+    let mut descriptors: Vec<OwnedFd> = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while !bytes.contains(&b'\n') && bytes.len() <= exec::REQUEST_LIMIT {
+        let mut space = nix::cmsg_space!([std::os::fd::RawFd; REQUEST_DESCRIPTORS]);
+        let (read, truncated) = {
+            let mut slices = [io::IoSliceMut::new(&mut buffer)];
+            let message = recvmsg::<()>(
+                socket.as_raw_fd(),
+                &mut slices,
+                Some(&mut space),
+                MsgFlags::empty(),
+            )
+            .map_err(io::Error::from)?;
+            for control in message.cmsgs().map_err(io::Error::from)? {
+                if let ControlMessageOwned::ScmRights(received) = control {
+                    for fd in received {
+                        // SAFETY: the kernel has just installed `fd` in this
+                        // process for this message; nothing else knows it.
+                        descriptors.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                    }
+                }
+            }
+            (message.bytes, message.flags.contains(MsgFlags::MSG_CTRUNC))
+        };
+        for fd in &descriptors {
+            super::exec_stream::set_close_on_exec(fd)?;
+        }
+        if truncated || descriptors.len() > REQUEST_DESCRIPTORS {
+            return Err(io::Error::other(
+                "too many descriptors with an owner request",
+            ));
+        }
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    if let Some(end) = bytes.iter().position(|byte| *byte == b'\n') {
+        bytes.truncate(end + 1);
+    }
+    Ok((bytes, descriptors))
 }
 
 /// Most clients one turn of the owner's loop answers before it goes back
@@ -931,10 +1078,7 @@ fn respond(
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
     socket.set_write_timeout(Some(Duration::from_millis(100)))?;
-    let mut bytes = Vec::new();
-    BufReader::new(socket.try_clone()?)
-        .take(exec::REQUEST_LIMIT as u64 + 1)
-        .read_until(b'\n', &mut bytes)?;
+    let (bytes, descriptors) = read_request(&socket)?;
     let response = if bytes.len() > exec::REQUEST_LIMIT || bytes.last() != Some(&b'\n') {
         serde_json::json!({"error": "invalid owner request size"})
     } else {
@@ -954,9 +1098,35 @@ fn respond(
                             request.command,
                             socket.try_clone()?,
                             executions,
+                            None,
                         ) {
                             Ok(()) => return Ok(()),
                             Err(error) => serde_json::json!({"error": error.to_string()}),
+                        }
+                    }
+                }
+                Action::Attach => {
+                    if observe_exit(child.child.id())?.is_some() || exec::cancelled() {
+                        serde_json::json!({"error": "workload is stopping"})
+                    } else {
+                        match <[std::os::fd::OwnedFd; REQUEST_DESCRIPTORS]>::try_from(descriptors) {
+                            Err(_) => serde_json::json!({
+                                "error": "a streaming exec needs its stdin, stdout and stderr"
+                            }),
+                            Ok(descriptors) => match exec::Execution::launch(
+                                directory,
+                                record,
+                                request.command,
+                                socket.try_clone()?,
+                                executions,
+                                Some(exec::HandedIn {
+                                    terminal: request.tty,
+                                    descriptors,
+                                }),
+                            ) {
+                                Ok(()) => return Ok(()),
+                                Err(error) => serde_json::json!({"error": error.to_string()}),
+                            },
                         }
                     }
                 }
@@ -1231,6 +1401,7 @@ mod tests {
             environment: BTreeMap::new(),
             phase: OwnerPhase::Prepared,
             gate: None,
+            stdio: None,
             launch: ProcessLaunch {
                 instance_id: super::super::InstanceId("default__web-0".into()),
                 spec: OciSpec {

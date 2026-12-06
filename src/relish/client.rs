@@ -2286,8 +2286,51 @@ impl BunClient {
             })
     }
 
+    /// Open a streaming exec session in a running instance of an app
+    /// (#710). A refusal keeps its HTTP status: `403` for a token that
+    /// can't exec, `404` for an app with no running instance here.
+    pub async fn exec_session(
+        &self,
+        app: &str,
+        namespace: &str,
+        parameters: &crate::bun::exec_wire::SessionParameters,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        RelishError,
+    > {
+        let path = format!(
+            "{}?{}",
+            app_path("/v1/ws/exec", app, namespace)?,
+            parameters.to_query()
+        );
+        self.ws_connect_with_status(&path).await
+    }
+
     /// Open an authenticated WebSocket to an agent path.
     pub async fn ws_connect(
+        &self,
+        path_and_query: &str,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        RelishError,
+    > {
+        self.ws_connect_with_status(path_and_query)
+            .await
+            .map_err(|error| match error {
+                RelishError::ApiError { status, body } => {
+                    RelishError::WebSocket(format!("HTTP error: {status} {body}"))
+                }
+                other => other,
+            })
+    }
+
+    /// [`Self::ws_connect`], keeping a refused handshake's status and body
+    /// as an [`RelishError::ApiError`].
+    async fn ws_connect_with_status(
         &self,
         path_and_query: &str,
     ) -> Result<
@@ -2328,7 +2371,17 @@ impl BunClient {
         )
         .await
         .map_err(|_| RelishError::WebSocket("connection timed out".to_string()))?
-        .map_err(|error| RelishError::WebSocket(error.to_string()))?;
+        .map_err(|error| match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => RelishError::ApiError {
+                status: response.status().as_u16(),
+                body: response
+                    .body()
+                    .as_ref()
+                    .map(|body| String::from_utf8_lossy(body).into_owned())
+                    .unwrap_or_default(),
+            },
+            other => RelishError::WebSocket(other.to_string()),
+        })?;
         Ok(stream)
     }
 
@@ -2746,8 +2799,24 @@ impl BunClient {
         command: &[String],
         timeout: Option<std::time::Duration>,
     ) -> Result<crate::grill::ExecOutput, RelishError> {
+        self.exec_in(app, namespace, command, None, timeout).await
+    }
+
+    /// [`Self::exec_with_timeout`] in the instance called `instance`, or in
+    /// any running one of the app's on this node when it's `None` (#2682).
+    pub async fn exec_in(
+        &self,
+        app: &str,
+        namespace: &str,
+        command: &[String],
+        instance: Option<&str>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<crate::grill::ExecOutput, RelishError> {
         let url = format!("{}{}", self.base_url, app_path("/v1/exec", app, namespace)?);
         let mut body = serde_json::json!({ "command": command });
+        if let Some(instance) = instance {
+            body["instance"] = instance.into();
+        }
         if let Some(timeout) = timeout {
             body["timeout_seconds"] = timeout.as_secs().max(1).into();
         }

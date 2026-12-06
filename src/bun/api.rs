@@ -49,6 +49,7 @@ pub(crate) mod audit;
 mod ca;
 mod deploys;
 mod discovery;
+mod exec_session;
 mod faults;
 mod gitops;
 mod identity;
@@ -88,6 +89,7 @@ use deploys::{
     deploys_operations_handler, rollback_handler,
 };
 use discovery::{resolve_all_handler, resolve_handler, routes_handler};
+use exec_session::{relay_exec_session_handler, ws_exec_handler};
 pub use faults::ClusterFaultList;
 use faults::{
     chaos_status_handler, fault_attempts_handler, fault_clear_all_handler, fault_clear_handler,
@@ -514,6 +516,9 @@ pub struct ApiState {
     /// Which refused requests the audit log records one by one, and how
     /// many it has suppressed per source (#798).
     pub refusals: Arc<tokio::sync::Mutex<crate::bun::audit::refusals::RefusalLimiter>>,
+    /// One permit per streaming exec session this node may run at once
+    /// (#710).
+    pub exec_sessions: Arc<tokio::sync::Semaphore>,
 }
 
 /// Build the API router.
@@ -654,6 +659,7 @@ pub fn router_with_upgrade(
         refusals: Arc::new(tokio::sync::Mutex::new(
             crate::bun::audit::refusals::RefusalLimiter::new(),
         )),
+        exec_sessions: Arc::new(tokio::sync::Semaphore::new(exec_session::MAX_EXEC_SESSIONS)),
     };
 
     spawn_node_fault_reaper(state.clone());
@@ -766,6 +772,7 @@ pub fn router_with_upgrade(
             get(logs_cross_node_handler),
         )
         .route("/v1/exec/{app}/{namespace}", post(exec_handler))
+        .route("/v1/ws/exec/{app}/{namespace}", get(ws_exec_handler))
         .route("/v1/capabilities", get(capabilities_handler))
         .route(
             "/v1/capabilities/cluster",
@@ -810,6 +817,12 @@ pub fn router_with_upgrade(
         .route("/v1/cluster/summary/node", get(node_summary_handler))
         .route("/v1/cluster/summary/leader", get(leader_view_handler))
         .route("/v1/cluster/capacity", get(cluster_capacity_handler))
+        // A streaming exec through the relay is a WebSocket the relay passes
+        // through (#710), not one request and one answer.
+        .route(
+            "/v1/nodes/{node}/relay/v1/ws/exec/{app}/{namespace}",
+            get(relay_exec_session_handler),
+        )
         .route(
             "/v1/nodes/{node}/relay/{*path}",
             get(node_relay_handler).post(node_relay_handler).layer(
@@ -1557,6 +1570,8 @@ async fn gather_statuses(state: &ApiState) -> Vec<InstanceStatus> {
 
 #[cfg(test)]
 mod audit_tests;
+#[cfg(test)]
+mod exec_session_tests;
 
 #[cfg(test)]
 mod late_publication_tests;

@@ -187,6 +187,10 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
 /// Mutating routes whose handlers record their own audit events, with the
 /// fault id, token name or rotation stage only they know.
 pub(crate) const HANDLER_AUDITED_ROUTES: &[(RouteMethod, &str)] = &[
+    // A streaming exec records its start and its end, with the instance,
+    // the command and how it ended (#710). Its success is a `101`, which
+    // the layer doesn't see as one.
+    (Get, "/v1/ws/exec/{app}/{namespace}"),
     (Post, "/v1/fault"),
     (Delete, "/v1/fault"),
     (Delete, "/v1/fault/{id}"),
@@ -463,6 +467,7 @@ fn refused_route(method: &axum::http::Method, path: &str) -> Option<RefusedRoute
         });
     }
     let method = match *method {
+        axum::http::Method::GET => Get,
         axum::http::Method::POST => Post,
         axum::http::Method::DELETE => Delete,
         _ => return None,
