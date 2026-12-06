@@ -2217,7 +2217,19 @@ the real `curl … | sh` install against it on every host we advertise.
    the soak's own checks. The record gives the feature one row, "feature
    dropped at setup: REASON", as FAIL (probation); its inventory items show
    as `MISSING (probation)`, and its findings aren't evaluated. A feature
-   that isn't on probation still stops the setup. The record's Data
+   that isn't on probation still stops the setup.
+   `--skip-features NAME[,NAME...]` (or `SOAK_SKIP_FEATURES`; the option
+   wins, and `qualify-jobs-sustained.sh` passes it through) leaves features
+   out of a run before anything else happens: none of their hooks,
+   manifests or plan lines run, and `--plan` prints `plan: skipped features
+   NAME (by request)`. Use it only when a known product bug would wreck the
+   run, as [#2693](https://github.com/reliaburger/reliaburger/issues/2693)
+   does to the kitchen feature on 0.3.5. The metadata lists them in
+   `skipped_features`, the record's feature section names them, and the
+   execution inventory shows each as `feature:NAME` `MISSING (skipped)`: a
+   fast tier records it, a final tier fails on it. A resumed run skips what
+   it skipped when it started. The leak checker counts a sidecar's runc
+   container (`INSTANCE__sidecar-NAME`) as its live instance's. The record's Data
    section also gives each node's lowest `MemAvailable` outside fault
    windows, recorded and not gated; if a fast tier shows less than 384 MiB
    on any node, cut or merge feature workloads before the final, since the
