@@ -2149,7 +2149,7 @@ the real `curl … | sh` install against it on every host we advertise.
    (`command`, `deploy_op`, `health_tick`, …) and how long the worst one
    took. A turn that long holds every caller on the node, the way the stalls
    behind 0.1.0's soak failures did; the budget comes from the [agent-loop
-   review](plans/2026-09-30-agent-loop-review.md#decision) (#351). The
+   review](plans/archive/2026-09-30-agent-loop-review.md#decision) (#351). The
    record's Data section lists the turns over budget per node. A failure
    here is a product bug: Bun's log names the turn's command or deploy op
    (`agent loop turn took … ms in …`), and the fix moves that work off the

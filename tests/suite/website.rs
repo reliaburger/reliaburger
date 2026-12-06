@@ -1687,6 +1687,36 @@ const DEMO_CHECKOUT_LINE: &str =
 
 /// `/demo/*` is what someone who just installed the release runs, so the
 /// workflow publishes it from that release's tag, not from `main` (#688).
+/// GitHub lists an uploaded Pages artifact a moment after the upload
+/// finishes, and Pages now and then refuses a deploy it takes on a retry. A
+/// deploy straight after the upload failed three times in December 2026, so
+/// the workflow waits first and retries once.
+#[test]
+fn the_pages_deploy_waits_for_the_artifact_and_retries_once() {
+    let workflow = read(".github/workflows/static.yml");
+    let upload = workflow
+        .find("actions/upload-pages-artifact@")
+        .expect("no Pages upload");
+    let wait = workflow
+        .find("run: sleep 15")
+        .expect("no wait before the deploy");
+    let deploys: Vec<usize> = workflow
+        .match_indices("uses: actions/deploy-pages@")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(deploys.len(), 2, "one deploy and one retry");
+    assert!(upload < wait && wait < deploys[0]);
+    assert!(workflow.contains("continue-on-error: true"));
+    assert_eq!(
+        workflow
+            .matches("if: steps.deployment.outcome == 'failure'")
+            .count(),
+        2,
+        "the retry and its wait run only when the first deploy failed"
+    );
+    assert!(workflow.contains("steps.deployment_retry.outputs.page_url"));
+}
+
 #[test]
 fn the_demo_assets_come_from_the_installed_release() {
     let workflow = read(".github/workflows/static.yml");
@@ -2410,26 +2440,79 @@ fn the_carousel_counts_its_slides_and_keeps_pause_and_play() {
     }
 }
 
+/// The status `docs/features.toml` gives a feature, as the features page
+/// shows it ("Alpha", "Beta", "Ready" or "Planned").
+fn feature_status(name: &str) -> String {
+    let features: toml::Table = toml::from_str(&read("docs/features.toml")).unwrap();
+    let status = features["group"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["feature"].as_array().unwrap())
+        .find(|feature| feature["name"].as_str() == Some(name))
+        .unwrap_or_else(|| panic!("no feature {name:?} in docs/features.toml"))["status"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut letters = status.chars();
+    letters
+        .next()
+        .unwrap()
+        .to_uppercase()
+        .chain(letters)
+        .collect()
+}
+
+/// The install section's tabs, in the maintainer's order and words
+/// (5 December 2026).
+const INSTALL_TABS: [&str; 4] = [
+    "Ask your agent",
+    "Install on existing OS",
+    "Install on bare metal",
+    "Install CLI with Homebrew",
+];
+
 /// The install section has a tab with one prompt for an agent that sends it
 /// to the playbook on `/agents` (#1579), and one with the one-line install.
 /// They're radio buttons, so they switch without a script. The agent's tab
-/// comes first and is the one chosen when the page loads.
+/// comes first and is the one chosen when the page loads, but only while
+/// agent-guided setup is Beta or better on the features page (#2551): if
+/// the feature drops to Alpha this test fails, and the one-line install
+/// goes first. The agent's panel says the status and links its row.
 #[test]
 fn the_install_section_offers_the_one_line_install_and_an_agent_prompt() {
     let page = read("docs/website/index.html");
     let section = &page[page.find("<section id=\"install\"").unwrap()..];
     let section = &section[..section.find("</section>").unwrap()];
-    for tab in ["Kick the tyres", "With your agent"] {
-        assert!(
-            section.contains(&format!(">{tab}</label>")),
-            "no {tab:?} tab"
-        );
-    }
-    assert!(section.contains("id=\"install-agent\" checked>"));
+    let positions: Vec<usize> = INSTALL_TABS
+        .iter()
+        .map(|tab| {
+            section
+                .find(&format!(">{tab}</label>"))
+                .unwrap_or_else(|| panic!("no {tab:?} tab"))
+        })
+        .collect();
     assert!(
-        section.find(">With your agent</label>") < section.find(">Kick the tyres</label>"),
-        "the agent's tab comes first"
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "the tabs are in the order {INSTALL_TABS:?}"
     );
+    let status = feature_status("Agent-guided setup");
+    assert!(
+        status == "Beta" || status == "Ready",
+        "agent-guided setup is {status}: put the one-line install's tab first (#2551)"
+    );
+    assert!(section.contains("id=\"install-agent\" checked>"));
+    assert_eq!(section.matches(" checked>").count(), 1, "one tab is chosen");
+    let panel = &section[section.find("install-panel-agent").unwrap()..];
+    let panel = &panel[..panel.find("install-panel-tyres").unwrap()];
+    assert!(
+        panel.contains(&format!(
+            "<a href=\"features#cluster-agent-guided-setup\">{status}</a>"
+        )),
+        "the agent's panel says it's {status} and links the feature's row"
+    );
+    let features = read("docs/website/features.html");
+    assert!(features.contains("<tr id=\"cluster-agent-guided-setup\">"));
     let prompt = &section[section.find("<code data-agent-prompt>").unwrap()..];
     let prompt = &prompt["<code data-agent-prompt>".len()..prompt.find("</code>").unwrap()];
     assert_eq!(prompt, AGENT_PROMPT);
@@ -2440,16 +2523,18 @@ fn the_install_section_offers_the_one_line_install_and_an_agent_prompt() {
     assert!(!section.contains("<script"), "the tabs need no script");
 }
 
-/// A third tab installs the CLI with Homebrew (#1583): the tap, then the
-/// quickstart. It comes after the one-line install, and the Homebrew panel
-/// shows each tab its own style rule.
+/// A tab installs the CLI with Homebrew (#1583): the tap, then the
+/// quickstart. It comes after the one-line install, and each tab has its
+/// own style rule.
 #[test]
 fn the_install_section_offers_homebrew_after_the_one_line_install() {
     let page = read("docs/website/index.html");
     let section = &page[page.find("<section id=\"install\"").unwrap()..];
     let section = &section[..section.find("</section>").unwrap()];
-    let tyres = section.find(">Kick the tyres</label>").unwrap();
-    let homebrew = section.find(">Homebrew</label>").expect("no Homebrew tab");
+    let tyres = section.find(">Install on existing OS</label>").unwrap();
+    let homebrew = section
+        .find(">Install CLI with Homebrew</label>")
+        .expect("no Homebrew tab");
     assert!(
         tyres < homebrew,
         "the one-line install comes before Homebrew"
@@ -2463,21 +2548,24 @@ fn the_install_section_offers_homebrew_after_the_one_line_install() {
     assert!(style.contains("#install-homebrew:checked ~ .install-panel-homebrew"));
 }
 
-/// A fourth tab installs on real machines (#407): the four appliance
-/// commands, each parsed by the netboot test, the warning that the installer
-/// erases a disk, and links down to the netboot section and to the manual's
-/// appliance chapter. It comes after the other three, and says which release
+/// A tab installs on bare metal (#407): the four appliance commands, each
+/// parsed by the netboot test, the warning that the installer erases a disk,
+/// and links down to the netboot section and to the manual's appliance
+/// chapter. It comes after the one-line install, and says which release
 /// added it.
 #[test]
-fn the_install_section_offers_real_hardware_last() {
+fn the_install_section_offers_bare_metal_after_the_one_line_install() {
     let page = read("docs/website/index.html");
     let section = &page[page.find("<section id=\"install\"").unwrap()..];
     let section = &section[..section.find("</section>").unwrap()];
-    let homebrew = section.find(">Homebrew</label>").unwrap();
+    let tyres = section.find(">Install on existing OS</label>").unwrap();
     let hardware = section
-        .find(">Real hardware</label>")
-        .expect("no Real hardware tab");
-    assert!(homebrew < hardware, "real hardware is the last tab");
+        .find(">Install on bare metal</label>")
+        .expect("no bare-metal tab");
+    assert!(
+        tyres < hardware,
+        "bare metal comes after the one-line install"
+    );
     let panel = &section[section.find("install-panel-hardware").unwrap()..];
     let commands = marked_commands(panel, "data-netboot");
     for expected in [
@@ -3141,4 +3229,89 @@ fn the_agents_page_loads_only_the_site_s_own_files() {
     ] {
         assert!(css.contains(rule), "style.css has no {rule} rule");
     }
+}
+
+const DISCUSSIONS: &str = "https://github.com/reliaburger/reliaburger/discussions";
+
+/// Outside users get a place to ask and to say they tried it (#2555): the
+/// homepage's contributing section and footer, the feedback page and the
+/// README link GitHub Discussions, and each says that bugs go in issues.
+#[test]
+fn every_front_door_links_discussions_and_says_bugs_go_in_issues() {
+    let homepage = read("docs/website/index.html");
+    let contributing = &homepage[homepage.find("<section id=\"contributing\"").unwrap()..];
+    let contributing = &contributing[..contributing.find("</section>").unwrap()];
+    let footer = &homepage[homepage.find("<footer>").unwrap()..];
+    let footer = &footer[..footer.find("</footer>").unwrap()];
+    let feedback = read("docs/website/feedback/index.html");
+    let readme = read("README.md");
+    let readme = &readme[readme.find("## Contributing").unwrap()..];
+    let readme = &readme[..readme.find("\n## ").unwrap()];
+    for (place, text) in [
+        ("the homepage's contributing section", contributing),
+        ("the feedback page", feedback.as_str()),
+        ("the README's contributing section", readme),
+    ] {
+        assert!(
+            text.contains(DISCUSSIONS),
+            "{place} doesn't link Discussions"
+        );
+        let words = normalise(&decode(&strip_tags(text)));
+        assert!(
+            words.contains("Questions") && words.contains("Discussions"),
+            "{place} doesn't say questions go in Discussions"
+        );
+        assert!(
+            words.contains("bug") && text.contains("/issues"),
+            "{place} doesn't say bugs go in issues"
+        );
+    }
+    assert!(
+        footer.contains(&format!("href=\"{DISCUSSIONS}\"")),
+        "the footer doesn't link Discussions"
+    );
+}
+
+const ONE_POINT_OH: &str = "https://github.com/reliaburger/reliaburger/blob/main/docs/1.0.md";
+
+/// `docs/1.0.md` says what 1.0.0 requires (#2554). Each criterion links an
+/// issue or a milestone, so its state can be checked.
+/// The homepage's status box, the README's status line and the roadmap link
+/// it.
+#[test]
+fn the_1_0_page_links_an_issue_for_every_criterion_and_the_front_doors_link_it() {
+    let page = read("docs/1.0.md");
+    let criteria: Vec<&str> = page.split("\n## ").skip(1).collect();
+    assert!(criteria.len() >= 7, "only {} criteria", criteria.len());
+    for criterion in criteria {
+        let title = criterion.lines().next().unwrap();
+        if title.starts_with("Sponsor") {
+            continue;
+        }
+        assert!(
+            criterion.contains("github.com/reliaburger/reliaburger/issues/")
+                || criterion.contains("github.com/reliaburger/reliaburger/milestone/"),
+            "the criterion {title:?} links no issue or milestone"
+        );
+    }
+    let homepage = read("docs/website/index.html");
+    let status = &homepage[homepage.find("aria-label=\"Project status\"").unwrap()..];
+    let status = &status[..status.find("</aside>").unwrap()];
+    assert!(
+        status.contains(ONE_POINT_OH),
+        "the status box doesn't link the 1.0 page"
+    );
+    let readme = read("README.md");
+    let status_line = readme
+        .lines()
+        .find(|l| l.starts_with("**Status:**"))
+        .unwrap();
+    assert!(
+        status_line.contains("docs/1.0.md"),
+        "the README's status line doesn't link it"
+    );
+    assert!(
+        read("docs/roadmap.md").contains("(1.0.md)"),
+        "the roadmap doesn't link it"
+    );
 }

@@ -201,7 +201,7 @@ for the whole of `make ci`: the installer tests in
 Each node's agent runs one loop that owns all of the node's state, one turn at
 a time. A turn that waits on something slow holds every caller, and that one
 shape caused most of the 0.1.0 and 0.1.1 soak failures
-([review](plans/2026-09-30-agent-loop-review.md), #351). Four things keep
+([review](plans/archive/2026-09-30-agent-loop-review.md), #351). Four things keep
 turns short:
 
 | Piece | What it does | Where |
@@ -1045,7 +1045,7 @@ The decoders that read bytes from another machine have
 [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html) targets
 (libFuzzer), and [the ranking below](#which-decoders-have-targets) says which
 come next ([#1398](https://github.com/reliaburger/reliaburger/issues/1398);
-plan: [`plans/2026-10-28-research-kubernetes-release-testing.md`](plans/2026-10-28-research-kubernetes-release-testing.md)):
+plan: [`plans/2026-10-28-research-kubernetes-release-testing.md`](plans/archive/2026-10-28-research-kubernetes-release-testing.md)):
 
 | Target | Decoder | Bytes from |
 |---|---|---|
@@ -1632,6 +1632,7 @@ exec, attach or port-forward, from the solver's account, allowed or refused.
 | Command | What it does |
 |---|---|
 | `scripts/gym/k8s/lab.sh tools`, then `create` | Download and check the pinned tools, then create the VMs (once). `GYM_LAB_PREFIX=bench-gymk8s` names them `bench-gymk8s-1` to `-3` instead of `gymk8s-*`; set it for `gym.py` too |
+| `GYM_INSTANCE=N lab.sh create`, then `gym.py run\|bench --instance N` | One of several passes at once on one host (#1679): instance N (2 to 9) gets VMs `gymk8s-N-1` to `-3`, API server port 16443 + N − 1, Reliaburger ports from 29400 + 100 × (N − 1) and its own planted build; no instance is instance 1, today's names |
 | `gym.py run --platform k8s --solver SOLVER --runs 5 --out DIR` | The ports on the lab; `SOLVER` is `scripted`, or `command:` with `scripts/gym/claude_code.py` (`GYM_PLATFORM=k8s` is set for it) |
 | `gym.py compare --out RECORD RESULTS...` | One table per scenario, every solver on both platforms, with timings, cost and transcript links |
 
@@ -1649,8 +1650,8 @@ record holds ([`test_compare.py`](../scripts/gym/test_compare.py)).
 something anyone can run against any agent, on either platform.
 [`benchmark.py`](../scripts/gym/benchmark.py) holds the any-agent contract
 (version 1: the prompt on stdin, `relish` or `kubectl` on `PATH`,
-`GYM_ANSWER`, the optional `GYM_SOLVER_META` with the model, tokens and
-cost), the result schema
+`GYM_ANSWER`, the optional `GYM_SOLVER_META` with the model, tokens, turns
+and cost), the result schema
 ([`schema/benchmark-result.v1.json`](../scripts/gym/schema/benchmark-result.v1.json),
 `gym-benchmark-v1`) and a standard-library validator for the subset of JSON
 Schema it uses. The benchmark set is `shared`, the scenarios with a port on
@@ -1915,7 +1916,7 @@ windows and puts a "Latency SLOs" table in its record
 ([#1400](https://github.com/reliaburger/reliaburger/issues/1400)). Kubernetes
 does the same with its [published SLOs](https://github.com/kubernetes/community/blob/master/sig-scalability/slos/slos.md)
 (API call p99 ≤ 1 s, pod start-up p99 ≤ 5 s); the
-[research plan](plans/2026-10-28-research-kubernetes-release-testing.md) says
+[research plan](plans/archive/2026-10-28-research-kubernetes-release-testing.md) says
 why we copied the idea and not the tooling.
 
 | SLO (p99) | What's timed | Threshold | Mode |
@@ -2041,7 +2042,7 @@ before a crash quietly disappears. etcd's
 found exactly these by recording every operation and checking the whole
 history against a model, so from 0.2.4 the soak does the same for the council
 ([#1399](https://github.com/reliaburger/reliaburger/issues/1399), from the
-[release testing research](plans/2026-10-28-research-kubernetes-release-testing.md)).
+[release testing research](plans/archive/2026-10-28-research-kubernetes-release-testing.md)).
 
 **Linearizable** means every operation looks as if it took effect at one
 instant somewhere between the client sending it and getting the answer, and

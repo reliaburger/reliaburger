@@ -17,7 +17,7 @@ This file replaces `2026-09-27-plan-kairos-spike.md`. The maintainer chose the o
 - [x] This file: the spike stages
 - [x] PR #218 title and body
 - [x] Maintainer approval of the spike (27 Sep 2026)
-- [x] S1 image in CI (27 Sep, draft PR #259, `feat/appliance-image`). Both architectures build unprivileged on hosted runners in 3–5 minutes. The x86_64 image boots under KVM with 2 GiB on an 8 GB disk to a healthy bun in about 12 s, with the A/B layout: an EROFS+verity `/usr` slot A, an empty slot B added on first boot, and a Btrfs data partition. The UKI is 73 MB, and an update ships about 430 MB. Sizes and the log are in [`2026-09-28-plan-appliance-image.md`](https://github.com/reliaburger/reliaburger/blob/feat/appliance-image/docs/plans/2026-09-28-plan-appliance-image.md). Deferred to S2 preparation: the installer UKI, the ISO and iPXE.
+- [x] S1 image in CI (27 Sep, draft PR #259, `feat/appliance-image`). Both architectures build unprivileged on hosted runners in 3–5 minutes. The x86_64 image boots under KVM with 2 GiB on an 8 GB disk to a healthy bun in about 12 s, with the A/B layout: an EROFS+verity `/usr` slot A, an empty slot B added on first boot, and a Btrfs data partition. The UKI is 73 MB, and an update ships about 430 MB. Sizes and the log are in [`2026-09-28-plan-appliance-image.md`](https://github.com/reliaburger/reliaburger/blob/feat/appliance-image/docs/plans/archive/2026-09-28-plan-appliance-image.md). Deferred to S2 preparation: the installer UKI, the ISO and iPXE.
 - [ ] S2–S6 (lab Mac from 28 Sep, then the Wyse fleet)
 
 ## What the spike must prove

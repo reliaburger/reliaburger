@@ -1026,6 +1026,61 @@ pub fn explain_runc_init_oom(runc_stderr: &str, memory_limit: Option<u64>) -> Op
     ))
 }
 
+/// Why `runc run` failed before the workload's own process ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuncRunFailure {
+    /// runc couldn't execute the workload's program. Another launch of the
+    /// same spec fails the same way.
+    Refused(crate::grill::LaunchProblem),
+    /// Any other runc failure, in runc's own words.
+    Failed(String),
+}
+
+/// What runc's own error says, when the launcher's stderr holds one.
+///
+/// `runc run` exits with the workload's exit code once the workload has
+/// run, and with an error of its own, `runc run failed: …`, when it never
+/// got that far. Only the second is a failed start; the first is a workload
+/// that exited, which the supervisor handles like any other exit. A start
+/// that looked fine but ran nothing left no process to record, so the
+/// deploy used to fail later, naming the adoption record rather than the
+/// program (#2689).
+pub fn runc_run_failure(runc_stderr: &str) -> Option<RuncRunFailure> {
+    const PREFIX: &str = "runc run failed: ";
+    let line = runc_stderr
+        .lines()
+        .rev()
+        .find(|line| line.contains(PREFIX))?;
+    let (_, message) = line.split_once(PREFIX)?;
+    // runc logs in logrus's text format, `msg="…"`, with inner quotes
+    // escaped.
+    let message = message.trim_end();
+    let message = message
+        .strip_suffix('"')
+        .unwrap_or(message)
+        .replace("\\\"", "\"");
+    Some(match runc_exec_problem(&message) {
+        Some(problem) => RuncRunFailure::Refused(problem),
+        None => RuncRunFailure::Failed(message),
+    })
+}
+
+/// The launch problem in runc's `exec: "PROGRAM": REASON`, when it says the
+/// program is missing or can't be executed.
+fn runc_exec_problem(message: &str) -> Option<crate::grill::LaunchProblem> {
+    let (_, rest) = message.split_once("exec: \"")?;
+    let (program, reason) = rest.split_once("\": ")?;
+    let program = PathBuf::from(program);
+    if reason.contains("executable file not found") || reason.contains("no such file or directory")
+    {
+        Some(crate::grill::LaunchProblem::BinaryNotFound(program))
+    } else if reason.contains("permission denied") || reason.contains("is a directory") {
+        Some(crate::grill::LaunchProblem::BinaryNotExecutable(program))
+    } else {
+        None
+    }
+}
+
 /// An app's resource block. A host app runs on the node, outside any
 /// container cgroup, so it gets no process limit; an image app gets its own
 /// `pids` or [`DEFAULT_CONTAINER_PIDS`].
@@ -1489,6 +1544,65 @@ mod tests {
             explain_runc_init_oom("exec: \"/app\": no such file or directory", Some(8 << 20)),
             None
         );
+    }
+
+    /// What runc 1.2+ writes when the image has no `Entrypoint` and an
+    /// app's `args` replaced its `Cmd`, as podinfo's do (#2689).
+    const RUNC_EXEC_NOT_FOUND: &str = "time=\"2026-12-06T02:41:03Z\" level=error \
+        msg=\"runc run failed: unable to start container process: error during container \
+        init: exec: \\\"--port=9898\\\": executable file not found in $PATH\"\n";
+
+    #[test]
+    fn runc_refusing_a_missing_program_is_a_launch_problem() {
+        assert_eq!(
+            runc_run_failure(RUNC_EXEC_NOT_FOUND),
+            Some(RuncRunFailure::Refused(
+                crate::grill::LaunchProblem::BinaryNotFound("--port=9898".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn runc_refusing_a_missing_absolute_path_is_a_launch_problem() {
+        let stderr = "time=\"x\" level=error msg=\"runc run failed: unable to start container \
+                      process: exec: \\\"/app/server\\\": stat /app/server: no such file or \
+                      directory\"\n";
+        assert_eq!(
+            runc_run_failure(stderr),
+            Some(RuncRunFailure::Refused(
+                crate::grill::LaunchProblem::BinaryNotFound("/app/server".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn runc_refusing_an_unexecutable_program_is_a_launch_problem() {
+        let stderr = "time=\"x\" level=error msg=\"runc run failed: unable to start container \
+                      process: exec: \\\"/etc/passwd\\\": permission denied\"\n";
+        assert_eq!(
+            runc_run_failure(stderr),
+            Some(RuncRunFailure::Refused(
+                crate::grill::LaunchProblem::BinaryNotExecutable("/etc/passwd".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn another_runc_run_failure_keeps_runcs_own_words() {
+        let stderr = "some workload output\ntime=\"x\" level=error msg=\"runc run failed: \
+                      container's cgroup is not empty: 1 process(es) found\"\n";
+        assert_eq!(
+            runc_run_failure(stderr),
+            Some(RuncRunFailure::Failed(
+                "container's cgroup is not empty: 1 process(es) found".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_workload_that_exited_on_its_own_is_no_runc_failure() {
+        assert_eq!(runc_run_failure("panic: listen tcp :80: bind\n"), None);
+        assert_eq!(runc_run_failure(""), None);
     }
 
     #[test]

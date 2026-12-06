@@ -58,7 +58,7 @@ in a release nobody installs.
 The reasoning behind all this is in the [agent research
 note](../plans/2026-11-04-research-agent-friendly.md), what other projects do
 is in the [onboarding
-scan](../plans/2026-11-04-research-agent-onboarding-scan.md), and the order
+scan](../plans/archive/2026-11-04-research-agent-onboarding-scan.md), and the order
 of the work is in the [0.2.7 plan](../plans/archive/2026-11-04-plan-0.2.7.md).
 
 ### What we chose not to build
@@ -5242,7 +5242,7 @@ different JSON file, and Goose an `extensions:` entry in YAML. Six agents,
 six files, three formats, and every one a place to make a typo. Stripe
 (`stripe agent setup`), Neon (`npx neon init`) and Vercel (`npx add-mcp`) all
 ship one command that does it for you
-([onboarding scan](../plans/2026-11-04-research-agent-onboarding-scan.md),
+([onboarding scan](../plans/archive/2026-11-04-research-agent-onboarding-scan.md),
 suggestion 4). [#1581](https://github.com/reliaburger/reliaburger/issues/1581)
 is ours: `relish agent setup`.
 
@@ -5676,6 +5676,13 @@ checked:
 Radio buttons give keyboard users arrow keys between the tabs for free, and
 the page still leads with the one-line install, which a test has always
 checked.
+
+Later releases added "Homebrew" and "Real hardware" tabs. On 5 December 2026
+the maintainer renamed all four: "Ask your agent", "Install on existing OS",
+"Install on bare metal" and "Install CLI with Homebrew", in that order. The
+agent's tab comes first only while agent-guided setup is Beta or better on
+the features page. The test reads its status from `docs/features.toml`, so
+the order can't outlive the evidence for it (#2551).
 
 ### The tests
 
@@ -6395,6 +6402,31 @@ would have made every session look far cheaper than it was, so
 `tokens.input` is all three. A solver that reports nothing gets `null`,
 never zero: zero is a claim, and a wrong one.
 
+Before the full run (#1679) each run gained two more things: how many turns
+the model took, and when each call happened. A run that takes forty seconds
+might spend thirty of them waiting on `kubectl`, or thirty thinking, and the
+total can't tell you which. Turns are what the solver reports, `num_turns`
+in its meta file: Claude Code's result event has that very field, and the
+local model counts one per request it answered. Times come from the
+recording wrapper instead, because it sees every call on both platforms,
+typed or through MCP, and it doesn't take the agent's word for anything. It
+already logged each call's wall-clock start and its duration. What was
+missing was a zero to measure from. The run's own start won't do, because
+it includes building the cluster, so the runner now notes the moment it
+starts the solver, and each command in the result carries `started_seconds`
+after that and `seconds` inside the call. A results page can draw the
+timeline from those two numbers and call the gaps thinking time. Two
+catches: the log is in the order calls ended, and MCP calls can overlap, so
+a page sorts by start and treats overlapping calls as one busy stretch.
+
+Is that a new schema version? Each field is required, so a file without
+them fails, which reads like a break. But nothing before 1.0 promises
+compatibility, and the schema already grew this way when it gained costs
+and binaries, so `gym-benchmark-v1` stays v1 and its fixtures move with it.
+The fakes' fixture is regenerated. The two live fixtures from 30 November
+were recorded before any of this, so they say `null` for every new field
+rather than a number we'd have had to make up.
+
 The command is `gym.py bench`. It runs the shared set, the five scenarios
 with a port on both platforms, five times each by default, and writes
 `benchmark.json` beside the gym's own records. `--dry-run` prints the plan
@@ -6543,6 +6575,128 @@ holds none passes, and one that holds any fails. We considered keeping the
 count and accepting a marker the agent wrote by hand as proof, but there's
 no marker an agent is bound to use, and a test in `test_score.py` now holds
 the two sides to the same checks on the same report.
+
+### Three passes at once
+
+The full run is three Claude models on two platforms, five scenarios, five
+runs each. One pass after another, that's days on the Mac Studio, and the
+Studio sits nearly idle through all of it: the time goes on waiting for a
+model, not on computing anything. So the maintainer decided (6 December
+2026) that the three Claude passes run side by side. The local model's pass
+runs alone afterwards, because it needs most of the memory for itself.
+
+What stopped two `gym.py bench` processes sharing a host? We went through
+everything a pass owns and asked what a second pass would trip over:
+
+| Shared | Who used it | Now |
+|---|---|---|
+| The ports from 29400 | each run's Bun nodes and the scenario apps | instance N starts at 29400 + 100 × (N − 1) |
+| The VMs `gymk8s-1` to `-3` | the k3s lab | instance N runs `gymk8s-N-1` to `-3` |
+| Host port 16443 | the lab's API server | instance N forwards 16443 + N − 1 |
+| `$GYM_K8S_HOME/k3s/gym-image.tar` | `lab.sh create`, exporting the workload image | instance N writes `gym-image-N.tar` |
+| `$CARGO_TARGET_DIR-planted` | the planted `relish` build (`--set all`) | instance N builds in `…-planted-N` |
+
+Most of what a pass touches was already its own. Each run's cluster lives in
+a fresh `mkdtemp` directory, `RELIABURGER_HOME` included, and its clean-up
+kills only the workload processes that name that directory. The recording
+wrapper's call log, the answer, the solver's kubeconfig and the transcript
+all sit under the run's directory, and `--out` must be new. A throwaway
+cluster from `patch try` already picks its own name and the first free
+block of ports from 39000. And once `lab.sh tools` has run, the tools in
+`$GYM_K8S_HOME` are only read, so every lab shares one copy.
+
+The planted build is the one that would have failed quietly. Cargo locks
+its target directory, so two builds into it don't corrupt anything: they
+take turns. But each pass copies `debug/relish` out after its build ends,
+and the other pass's build can replace that file in between. The pass would
+then hand its agent the other plant's binary, and nothing would say so.
+
+So a pass now takes an instance number, from `--instance N` or
+`GYM_INSTANCE`, and `scripts/gym/instance.py` derives everything in the
+table from it. `lab.sh` derives the same names in shell, and a test renders
+the lab's steps for several instances and checks they match what the Python
+side expects, so the two can't drift. Instance 1, or no instance at all, is
+the gym exactly as it was: a test renders `create`, `reset` and `delete`
+with and without `GYM_INSTANCE=1` and compares the output byte for byte.
+Another renders three labs and fails if any VM, port or image file turns up
+in two. An explicit `--port-base`, `GYM_LAB_PREFIX` or `--plant-target-dir`
+still wins over the derived one.
+
+`gym.py` puts the instance into its own environment as soon as it parses
+the option, so `lab.sh`, which every k3s run calls through
+`K3sCluster.start`, reads the same one without another flag. The instance
+goes into the record too: `benchmark.json` carries it as `host.instance`,
+and `results.json` and `record.md` add "platform instance N" to the host
+line. That matters for the times. Three passes sharing eighteen cores and
+one API account can run slower than one alone, and a reader comparing
+seconds should know which runs had company.
+
+Will three fit? On Kubernetes each lab is three VMs of 2 vCPUs, 3 GiB of
+memory and a 20 GiB disk (`k8s/lima.yaml`). On Reliaburger there's no VM at
+all: a run's cluster is one to three `bun` processes on loopback. Bun's
+worst steady-state RSS in the release soaks was about 300 MiB, under far
+more load than a gym run puts on it, so 1.5 GiB covers the three-node
+partition scenario with room. Each pass also runs one Claude Code session
+at a time, plus the Kubernetes MCP server on that side; call it 1 GiB.
+
+| Per instance, both platforms | Memory |
+|---|---|
+| k3s lab: 3 VMs × 3 GiB | 9 GiB at most |
+| Reliaburger: up to 3 Bun nodes | about 1.5 GiB |
+| Claude Code, the MCP servers, the gym itself | about 1 GiB |
+| Total | about 11.5 GiB |
+
+Three instances come to about 35 GiB of the Studio's 128 GiB, which leaves
+more than 90 GiB spare. The labs' disks are sparse files that can grow to
+60 GiB a lab. CPU is tighter on paper: three labs hold 18 vCPUs on an
+18-core machine. An idle k3s node uses a fraction of a core, so it's an
+overcommit in name only, but the load is worth watching. The one thing that
+does add up is `--set all`: a `patch try` boots a three-node quickstart
+cluster of 2 GiB VMs, 6 GiB more for each pass whose agent tries a patch.
+The Claude passes run the shared set, which never asks for one.
+
+Here's the whole run, three models on both platforms, six processes at
+once:
+
+```bash
+export LIMA_HOME="$HOME/gym-lima" GYM_K8S_HOME="$HOME/gym-k8s"
+scripts/gym/k8s/lab.sh tools
+# One lab after another: three `limactl create`s at once would all start
+# Lima's shared user-v2 network together, which nobody has tried.
+for n in 1 2 3; do GYM_INSTANCE=$n scripts/gym/k8s/lab.sh create; done
+
+mkdir -p results
+n=0
+for model in claude-opus-5-5 claude-sonnet-5-5 claude-haiku-5-5; do
+    n=$((n + 1))
+    for platform in reliaburger k8s; do
+        GYM_CLAUDE_MODEL=$model python3 scripts/gym/gym.py bench --instance $n \
+            --platform $platform --solver command:scripts/gym/claude_code.py \
+            --out results/$model-$platform > results/$model-$platform.log 2>&1 &
+    done
+done
+wait
+
+for n in 1 2 3; do GYM_INSTANCE=$n scripts/gym/k8s/lab.sh delete; done
+```
+
+A model's two passes share an instance number because they share nothing
+else: the Reliaburger pass uses the port block, the Kubernetes pass the
+lab. `--dry-run` with `--instance` prints what that instance owns (its port
+base and planted build, or its VMs and API server), which is worth a look
+before anything starts. Add the release's `--binary-source` flags to the
+Reliaburger passes, as for any other run.
+
+Some of this only a live run can show, and none has had one yet. Every lab
+sits on Lima's one user-v2 network, so nine VMs share a subnet. Each k3s
+talks only to its own nodes' addresses, and the partition drops only its
+own peers, but nobody has watched three flannels on one network. The
+partition scenario's timing (50 seconds of grace, 70 of settle) assumes
+VMs that aren't short of CPU. How much memory a lab really takes, rather
+than the most it may, is a number to read off the Studio during the run.
+And the three passes share one Anthropic account. Each model has its own
+rate limits, but a pass that hits them shows it as slower sessions, not as
+an error.
 
 ### A model on your own machine
 

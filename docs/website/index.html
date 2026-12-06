@@ -460,10 +460,10 @@ $ relish setup --quickstart
             <tr><th scope="row"><code>relish agent diagnose</code></th><td>Everything wrong with the cluster in one bounded JSON answer, with the evidence and the read-only commands to run next.</td></tr>
             <tr><th scope="row"><code>relish agent explain</code></th><td>Why: what a finding means, why an instance restarted, why it was placed where it was.</td></tr>
             <tr><th scope="row"><code>relish agent source</code></th><td>The manual and the exact source this binary was built from, searchable offline.</td></tr>
-            <tr><th scope="row"><code>relish agent patch</code></th><td><a href="features#agents-proving-a-fix-on-a-throwaway-cluster">Alpha</a>. Build, test and try a fix to Reliaburger itself on a throwaway cluster, never yours. Claude Code fixed a planted bug this way, <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-06-v0.2.7-exit-test.md">5 runs out of 5</a>.</td></tr>
+            <tr><th scope="row"><code>relish agent patch</code></th><td><a href="features#agents-proving-a-fix-on-a-throwaway-cluster">Beta</a>. Build, test and try a fix to Reliaburger itself on a throwaway cluster, never yours. Claude Code fixed a planted bug this way, <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-06-v0.2.7-exit-test.md">5 runs out of 5</a>.</td></tr>
             <tr><th scope="row"><code>relish agent propose</code></th><td>Ask for a change. The cluster writes the diff, the blast radius and the undo; leases keep two agents off the same app. New in 0.2.8, so its shape may still change.</td></tr>
             <tr><th scope="row"><code>relish mcp</code></th><td>All of it as MCP tools. Read-only by default; <code>--propose</code> adds proposing, and there is no approve tool.</td></tr>
-            <tr><th scope="row"><code>relish gym run</code></th><td><a href="features#agents-agent-gym">Alpha</a>. Score any agent on your own cluster, with your policies, before you trust it. Three runs a scenario measure it coarsely.</td></tr>
+            <tr><th scope="row"><code>relish gym run</code></th><td><a href="features#agents-agent-gym">Beta</a>. Score any agent on your own cluster, with your policies, before you trust it. Three runs a scenario measure it coarsely.</td></tr>
             <tr><th scope="row">Agent tokens</th><td><code>relish token create --agent</code>: it can propose and take leases. The API refuses it every apply, stop and delete.</td></tr>
           </tbody>
         </table></div>
@@ -1043,17 +1043,19 @@ $ relish agent patch try ./fix</span>
           <h2 id="install-title">Install it <a class="permalink" href="#install" aria-label="Link to the install section">#</a></h2>
         </div>
         <!-- Four ways in, as radio buttons styled as tabs so they work without
-             a script (#1579). The agent's tab comes first and is the one chosen:
-             tests/suite/website.rs checks it, and that its prompt is the hero's. -->
+             a script (#1579). The agent's tab comes first and is the one chosen,
+             as long as agent-guided setup is Beta or better (#2551):
+             tests/suite/website.rs checks it against docs/features.toml, and
+             that the agent's prompt is the hero's. -->
         <div class="install-tabs" role="radiogroup" aria-label="How to install">
         <input class="install-tab-input" type="radio" name="install-way" id="install-agent" checked>
-        <label class="install-tab" for="install-agent">With your agent</label>
+        <label class="install-tab" for="install-agent">Ask your agent</label>
         <input class="install-tab-input" type="radio" name="install-way" id="install-tyres">
-        <label class="install-tab" for="install-tyres">Kick the tyres</label>
-        <input class="install-tab-input" type="radio" name="install-way" id="install-homebrew">
-        <label class="install-tab" for="install-homebrew">Homebrew</label>
+        <label class="install-tab" for="install-tyres">Install on existing OS</label>
         <input class="install-tab-input" type="radio" name="install-way" id="install-hardware">
-        <label class="install-tab" for="install-hardware">Real hardware</label>
+        <label class="install-tab" for="install-hardware">Install on bare metal</label>
+        <input class="install-tab-input" type="radio" name="install-way" id="install-homebrew">
+        <label class="install-tab" for="install-homebrew">Install CLI with Homebrew</label>
         <div class="install-grid install-panel install-panel-agent">
           <div class="terminal">
             <div class="terminal-heading">PROMPT <span>your agent</span></div>
@@ -1068,6 +1070,9 @@ $ relish agent patch try ./fix</span>
               leaves a summary with the way to remove it. You still make the decisions; it
               does the typing. Give it a read-only token afterwards and it helps you run the
               cluster too.</p>
+            <p>Agent-guided setup is <a href="features#cluster-agent-guided-setup">Beta</a>:
+              an agent has run the playbook end to end on a laptop cluster, but not yet
+              over SSH or in a cloud.</p>
             <p class="install-links"><a href="agents">Read the playbook</a>
               · <a href="agents.md">As Markdown</a>
               · <a href="agents#add-to-your-agent">Add Reliaburger to your agent</a></p>
@@ -1096,6 +1101,29 @@ $ relish agent patch try ./fix</span>
               · <a href="https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5">Release notes <span aria-hidden="true">↗</span></a></p>
           </div>
         </div>
+        <div class="install-grid install-panel install-panel-hardware">
+          <div class="terminal">
+            <div class="terminal-heading">NETBOOT <span>sh</span></div>
+            <pre><code data-netboot>relish image download --dir os</code>
+<code data-netboot>sudo relish netboot os</code>
+<code data-netboot>relish machines</code>
+<code data-netboot>relish machines claim ~/lab --create --name lab --operator 192.168.1.10 192.168.1.51 192.168.1.52 192.168.1.53</code></pre>
+          </div>
+          <div class="install-copy">
+            <p>New in 0.3.0, and <a href="features#cluster-bare-metal-in-an-hour">Beta</a>. Skip the laptop VMs and use real machines: your
+              laptop serves the OS over the network, each machine installs itself in under a minute, and one
+              command makes them a cluster. Leave <code>relish netboot</code> running, power the
+              machines on, and claim them from a second terminal once each screen shows a claim
+              key. No USB sticks and no distro.</p>
+            <p>You’ll need two or more x86_64 or arm64 machines with UEFI network boot, a
+              supported wired network card, at least 2 GiB of RAM and an 8 GB disk, all on the
+              same LAN, plus a laptop or spare box to serve them. Turn Secure Boot off.
+              <strong>The installer erases the largest built-in disk.</strong> A disk that
+              isn’t blank waits for your yes first.</p>
+            <p class="install-links"><a href="#netboot">Watch it, and what hardware works</a>
+              · <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/17_appliance.md">The appliance chapter of the manual</a></p>
+          </div>
+        </div>
         <div class="install-grid install-panel install-panel-homebrew">
           <div class="terminal">
             <div class="terminal-heading">INSTALL <span>Homebrew</span></div>
@@ -1114,29 +1142,6 @@ relish setup --quickstart</code></pre>
               · <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/quickstart.md">One node, CLI only, cleanup</a></p>
           </div>
         </div>
-        <div class="install-grid install-panel install-panel-hardware">
-          <div class="terminal">
-            <div class="terminal-heading">NETBOOT <span>sh</span></div>
-            <pre><code data-netboot>relish image download --dir os</code>
-<code data-netboot>sudo relish netboot os</code>
-<code data-netboot>relish machines</code>
-<code data-netboot>relish machines claim ~/lab --create --name lab --operator 192.168.1.10 192.168.1.51 192.168.1.52 192.168.1.53</code></pre>
-          </div>
-          <div class="install-copy">
-            <p>New in 0.3.0, and still <a href="features#cluster-bare-metal-in-an-hour">Alpha</a>. Skip the laptop VMs and use real machines: your
-              laptop serves the OS over the network, each machine installs itself in under a minute, and one
-              command makes them a cluster. Leave <code>relish netboot</code> running, power the
-              machines on, and claim them from a second terminal once each screen shows a claim
-              key. No USB sticks and no distro.</p>
-            <p>You’ll need two or more x86_64 or arm64 machines with UEFI network boot, a
-              supported wired network card, at least 2 GiB of RAM and an 8 GB disk, all on the
-              same LAN, plus a laptop or spare box to serve them. Turn Secure Boot off.
-              <strong>The installer erases the largest built-in disk.</strong> A disk that
-              isn’t blank waits for your yes first.</p>
-            <p class="install-links"><a href="#netboot">Watch it, and what hardware works</a>
-              · <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/17_appliance.md">The appliance chapter of the manual</a></p>
-          </div>
-        </div>
         </div>
       </section>
 
@@ -1146,7 +1151,8 @@ relish setup --quickstart</code></pre>
         <strong>Where it stands</strong>
         <p>Good enough for home labs and dev clusters. Not for production until 1.0.0,
           which has no date yet. Until then, an upgrade can mean starting a fresh cluster.
-          <a href="features">What’s ready, feature by feature</a>.</p>
+          <a href="features">What’s ready, feature by feature</a>, and
+          <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/1.0.md">what 1.0.0 requires</a>.</p>
         <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/roadmap.md">Roadmap <span aria-hidden="true">↗</span></a>
       </aside>
 
@@ -1586,7 +1592,7 @@ relish setup --quickstart</code></pre>
             machine installs itself in under a minute, and one command makes them a
             cluster. No USB sticks, no distro, nothing to configure on each machine. Your
             router keeps handing out the addresses; relish only answers the boot part.</p>
-          <p class="tour-note">What works: it’s <a href="features#cluster-bare-metal-in-an-hour">Alpha</a>,
+          <p class="tour-note">What works: it’s <a href="features#cluster-bare-metal-in-an-hour">Beta</a>,
             built for the Dell Wyse 3040, and other firmware may still have surprises.
             Lab builds of the 0.3.5 train passed the
             <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md">exit test</a> on three of
@@ -1799,6 +1805,8 @@ target/debug/relish</code></pre>
           <h2 id="contribute-title">Find something that doesn’t work? <a class="permalink" href="#contributing" aria-label="Link to the contributing section">#</a></h2>
           <p>Open an issue with your OS, runtime, config and the steps to reproduce it.
             Implementation changes come with tests and a chapter in the book.</p>
+          <p>Questions, ideas and “I ran it on…” go in
+            <a href="https://github.com/reliaburger/reliaburger/discussions">GitHub Discussions</a>; bugs go in issues.</p>
         </div>
         <a class="primary-link" href="https://github.com/reliaburger/reliaburger/issues">GitHub issues <span aria-hidden="true">↗</span></a>
       </section>
@@ -1806,6 +1814,7 @@ target/debug/relish</code></pre>
     <footer>
       <span>Reliaburger · by Miko Pawlikowski</span>
       <a href="https://github.com/reliaburger/reliaburger/blob/main/LICENSE">Apache 2.0</a>
+      <a href="https://github.com/reliaburger/reliaburger/discussions">Discussions</a>
       <span class="footer-note">HTML and CSS. Three small scripts: one adds the copy buttons and
         the Markdown and Claude links, one plays the recordings with a copy of the asciinema player
         served from this site, and one turns the seven differences into a slideshow. No tracking, no third-party requests.</span>

@@ -1,6 +1,6 @@
 # The netboot lab
 
-This is the lab for spike stages S2 to S4 (the plan and log are `docs/plans/2026-09-28-plan-appliance-lab.md`). It builds a small LAN out of QEMU VMs on one Apple silicon Mac:
+This is the lab for spike stages S2 to S4 (the plan and log are `docs/plans/archive/2026-09-28-plan-appliance-lab.md`). It builds a small LAN out of QEMU VMs on one Apple silicon Mac:
 - a home router that hands out addresses and nothing else;
 - a netboot server;
 - up to five aarch64 appliance nodes that install themselves over the network and form a cluster;
