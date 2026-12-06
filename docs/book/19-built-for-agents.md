@@ -7151,6 +7151,64 @@ the model. A test pins the list a model reads at 10 KiB and the whole
 `tools/list` at 96 KiB, so a new tool or a longer description has to fit, or
 raise the ceiling on purpose.
 
+### The same loop on llama.cpp, and on Kubernetes
+
+The Kubernetes comparison (#1679) puts a local model beside Claude, on both
+platforms. Its model, Qwen3.8-Flash-Next, runs in llama.cpp's
+[`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
+rather than Ollama, and the solver only spoke Ollama. So it learned a second
+dialect, picked with `GYM_LOCAL_BACKEND=llamacpp` and pointed at the server
+with `GYM_LOCAL_URL`.
+
+`llama-server` speaks OpenAI's chat completions API on
+`/v1/chat/completions`, and the differences are small, but each one breaks a
+session if you miss it. A tool call's arguments arrive as a JSON string, not
+an object. Each call carries an `id`, and its result goes back as a `tool`
+message with that id in `tool_call_id`, where Ollama matched results by
+name. The answer's schema goes in `response_format` as a `json_schema`,
+which the server compiles to a grammar. And a thinking model's thoughts
+come back in `reasoning_content`. The solver counts them
+(`reasoning_chars`), never sends them back, and never reads an answer out of
+them: an answer that's only in the thinking isn't one, so it asks again.
+
+The two servers became two classes with the same four members (`chat`,
+`tool_result`, `describe` and a `client` name), and `chat` hands the loop one
+turn as the same plain dict from either. In Rust that would be a trait with
+two implementations, and the project's rule is not to write a trait until
+there are two. Python has no trait to write: anything with the right methods
+will do, which is convenient until a method is missing, and then you find
+out at run time.
+
+The window works differently too. Ollama takes one with every request
+(`num_ctx`) and quietly drops the start of a conversation that outgrows it,
+which is why the solver watches for a prompt that shrinks. `llama-server`'s
+window is fixed when it starts (`-c`), so the solver reads it from `/props`
+instead, along with the server's build. And it doesn't trim: a prompt that
+doesn't fit is refused with an `exceed_context_size_error`. The solver
+counts that turn as full and ends the session as `context_full`, because
+asking again for the answer would send an even longer conversation. The
+shrinking-prompt check stays Ollama's alone. On `llama-server` a smaller
+prompt isn't a lost task, and counting it would be a false alarm.
+
+`/v1/models` gives the parameter count and the training window. A digest,
+the quantisation and a capability list are things llama.cpp doesn't
+report, so the meta says null for them rather than guessing from a file
+name. Thinking is left to the server's `--reasoning` unless
+`GYM_LOCAL_THINK` says otherwise, in which case it goes to the chat template
+as `enable_thinking`.
+
+On Kubernetes the question is fairness, so the solver gets exactly what
+Claude Code gets there. Its MCP server is `kubernetes-mcp-server`, started
+through the recording shim with the config `claude_code.k8s_mcp_config`
+writes: `read_only = true`, the `core` toolset and the solver's read-only
+kubeconfig. The solver doesn't build that command line itself. It reads it
+back out of the `--mcp-config` file Claude Code would get, so the two can't
+drift apart. Its command tool is `kubectl` instead of `relish`, and it
+refuses `kubectl proxy`, `port-forward` and `edit`, a list worked out from
+claude_code.py's `--disallowedTools` rather than copied, for the same
+reason. The note after the task names `kubectl`, and the answer it asks for
+at the end has the `report` field the Kubernetes report scenario reads.
+
 ### The tests
 
 `test_scenario.py` loads the six shipped scenarios, substitutes and parses
@@ -7175,8 +7233,17 @@ call and its answer, the token and window counts, a prompt that shrank, the
 second ask for structured output, the turn limit and the `relish` tool's
 refusals. It also runs a proposal scenario and checks the server started as
 `relish mcp --propose --namespace default` and offered `propose` and `lease`,
-while a read-only scenario still gets the plain server. None of it starts
-a cluster or a VM, or calls a model. `make test-gym` is the real thing.
+while a read-only scenario still gets the plain server. A second fake
+server answers `/v1/chat/completions`, `/props` and `/v1/models` as
+`llama-server` does, and the same runs go through it: a tool call's id
+coming back in its result, the `json_schema` response format, thinking that
+never reaches the next request, the server's window and build in the meta,
+and a refused prompt ending the session as `context_full`. On the
+Kubernetes side a fake `kubernetes-mcp-server` and the fake `kubectl` stand
+in for the lab's, and the test checks the server started with Claude
+Code's read-only config, both kinds of call reached the call log, and the
+crash loop scored correct. None of it starts a cluster or a VM, or calls a
+model. `make test-gym` is the real thing.
 
 ### On your own cluster: `relish gym run`
 
