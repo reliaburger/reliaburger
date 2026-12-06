@@ -495,6 +495,8 @@ relish uninstall
 
 Also in the CLI: `relish manual tour` · [Read it on GitHub](https://github.com/reliaburger/reliaburger/blob/main/docs/manual/08_five-minute-tour.md) · [Prerequisites, retries and cleanup](https://github.com/reliaburger/reliaburger/blob/main/docs/quickstart.md)
 
+Next: [the worked examples](https://reliaburger.com/examples/) take real apps end to end, each with its config and the commands to run it.
+
 ## Install it
 
 Ask your agent Install on existing OS Install on bare metal Install CLI with Homebrew
@@ -567,7 +569,7 @@ Good enough for home labs and dev clusters. Not for production until 1.0.0, whic
 
 **0.3.5: Proof**
 
-What that line installs, released on 4 December 2026. An agent can set a cluster up over SSH and take it down again with `relish setup --ssh --remove`, the gym is a benchmark any agent can run against Reliaburger and k3s, a gallery of worked examples shows real apps end to end, and `--profile lite` runs a node in 1 GiB of RAM. Lab builds of the 0.3.5 train passed the appliance’s [exit test](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md) on three Dell Wyse 3040s (30 November to 2 December 2026). It changes the cluster formats, so a 0.3.4 cluster starts afresh on 0.3.5, and an appliance reinstalls from the 0.3.5 image. Bare metal arrived in 0.3.0: our own appliance OS, installed over the network by `relish netboot`, and signed OS updates that `relish os` rolls one node at a time.
+What that line installs, released on 4 December 2026. An agent can set a cluster up over SSH and take it down again with `relish setup --ssh --remove`, the gym is a benchmark any agent can run against Reliaburger and k3s, a gallery of [worked examples](https://reliaburger.com/examples/) shows real apps end to end, and `--profile lite` runs a node in 1 GiB of RAM. Lab builds of the 0.3.5 train passed the appliance’s [exit test](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md) on three Dell Wyse 3040s (30 November to 2 December 2026). It changes the cluster formats, so a 0.3.4 cluster starts afresh on 0.3.5, and an appliance reinstalls from the 0.3.5 image. Bare metal arrived in 0.3.0: our own appliance OS, installed over the network by `relish netboot`, and signed OS updates that `relish os` rolls one node at a time.
 
 [Release notes](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5) 
 

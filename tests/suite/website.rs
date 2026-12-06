@@ -826,6 +826,57 @@ const DAY_RUN_RECORD: &str = "2026-12-05-v0.3.5-day-run";
 /// How many tasks that day accepted, as the page quotes it.
 const DAY_RUN_COUNT: &str = "2,357,254,429";
 
+/// The worked examples are the next step after the tour, so the homepage
+/// links them from the masthead, the release note that announced them and the
+/// tour's end (maintainer decision, 6 December 2026).
+#[test]
+fn the_homepage_links_the_worked_examples_from_the_nav_the_release_note_and_the_tour() {
+    let page = read("docs/website/index.html");
+    let examples = "href=\"./examples/\"";
+
+    let start = page.find("<nav aria-label=\"Main navigation\">").unwrap();
+    let nav = &page[start..start + page[start..].find("</nav>").unwrap()];
+    let labels: Vec<String> = nav
+        .split("<a ")
+        .skip(1)
+        .map(|link| {
+            let text = &link[link.find('>').unwrap() + 1..link.find("</a>").unwrap()];
+            decode(&strip_tags(text))
+                .replace('↗', "")
+                .trim()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Agents",
+            "Tour",
+            "Install",
+            "Examples",
+            "Docs",
+            "What’s ready?",
+            "GitHub"
+        ],
+        "the masthead's links, in order"
+    );
+    assert!(nav.contains(&format!("{examples}>Examples</a>")));
+
+    let note = blocks_containing(&page, "gallery of");
+    assert!(
+        note.iter()
+            .any(|block| block.contains(&format!("{examples}>worked examples</a>"))),
+        "the release note's \"gallery of worked examples\" should link the gallery"
+    );
+
+    let start = page.find("<section id=\"tour\"").unwrap();
+    let tour = &page[start..start + page[start..].find("</section>").unwrap()];
+    assert!(
+        tour.contains(examples),
+        "the tour should end by pointing at the worked examples"
+    );
+}
+
 /// The page a new cluster serves tells people what to type next, so every
 /// command on it has to parse.
 #[test]
