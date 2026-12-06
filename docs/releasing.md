@@ -2171,6 +2171,26 @@ the real `curl … | sh` install against it on every host we advertise.
    on any node, cut or merge feature workloads before the final, since the
    gate tests the VM size users get.
 
+   The `observe` feature (chunk F, on probation in 0.4.0) checks what the
+   soak already does rather than adding workloads. At every heavy check
+   each live node's `/v1/images` must list every digest-pinned upstream
+   image the soak applies under `cache/<registry>/…`, with `linux/amd64`
+   and `linux/arm64`. At up to six settle and heavy checks after each fault
+   slot, `relish events -o json` must hold the event that slot left: a
+   chaos fault's `fault` event for its app and fault type, a deploy-kill's
+   `deploy` event for `soak-identity`, and, since nothing names a Bun kill
+   or a power-off, every member answering. Every node's `[alerts]
+   destinations` posts HMAC-signed to `soak_alert_receiver.py`, a systemd
+   unit on each guest's private address (TCP 8190, the node's own first),
+   and the job `soak-observe-fail` fails every 15 minutes: every delivery
+   must verify, every failed run must reach a receiver as `job_run_failed`
+   within 300 s of its end (a run that ended within 2 minutes of a fault
+   window is excused, since a new leader doesn't announce older runs), and
+   every firing metric alert must have its resolve by the end. The last
+   heavy check waits up to 5 minutes for those resolves once the drain has
+   stopped the load, and the job campaign disables the fixture with its own
+   cron fixtures (`FEATURE_FIXTURES` in `job_soak.py`).
+
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
    `/v1/metrics`, and the checker fails the tier (`agent-loop-turn`) on any
