@@ -1308,6 +1308,6 @@ across a cluster you care about.
   the council, and taking one down would leave the other without a majority,
   so `relish upgrade start` and `relish os upgrade` refuse. Use three or more.
 
-The design is in `docs/plans/2026-09-28-plan-appliance-lab.md`, and the
+The design is in `docs/plans/archive/2026-09-28-plan-appliance-lab.md`, and the
 hardware results in `docs/qualification/2026-11-20-wyse-3040.md`.
 The QEMU lab that exercises all of this without hardware is in `image/lab/`.

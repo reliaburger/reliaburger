@@ -9,8 +9,9 @@ them as the scenario has nodes, as the Reliaburger side starts a fresh
 cluster.
 
 The admin kubeconfig never leaves the server VM: every admin command runs as
-`limactl shell gymk8s-1 sudo k3s kubectl ...`. `GYM_LAB_PREFIX` renames the
-VMs (`bench-gymk8s-1` and so on), as it does for lab.sh. The solver gets a
+`limactl shell gymk8s-1 sudo k3s kubectl ...`. `GYM_INSTANCE` picks one of
+several labs on the host (instance.py), and `GYM_LAB_PREFIX` renames the VMs
+(`bench-gymk8s-1` and so on), as they do for lab.sh. The solver gets a
 service account in `gym-solver`, bound to `view` and `gym-cluster-read`
 (k8s/rbac.yaml), and a kubeconfig with its token that reaches the API server
 through the one port the lab forwards to the host.
@@ -25,15 +26,14 @@ import re
 import subprocess
 
 from cluster import ClusterError
+import instance as instance_module
 
 GYM_DIR = Path(__file__).resolve().parent
 K8S_DIR = GYM_DIR / "k8s"
 LAB = K8S_DIR / "lab.sh"
-DEFAULT_PREFIX = "gymk8s"
 # The prefixes lab.sh takes: a lowercase name that can't be a shell word or
 # one of the shared reliaburger-* development VMs.
 _PREFIX = re.compile(r"^[a-z][a-z0-9-]*$")
-API_SERVER = "https://127.0.0.1:16443"
 SOLVER_NAMESPACE = "gym-solver"
 AUDIT_LOG = "/var/lib/rancher/k3s/server/logs/audit.log"
 PARTITION_CHAIN = "GYM-PARTITION"
@@ -56,13 +56,26 @@ def read_versions(path=K8S_DIR / "versions.env"):
     return pins
 
 
+def lab_instance():
+    """The lab's instance number, from GYM_INSTANCE; see instance.py."""
+    try:
+        return instance_module.current()
+    except ValueError as error:
+        raise ClusterError(f"refusing GYM_INSTANCE: {error}") from error
+
+
 def lab_prefix():
-    """The lab's VM name prefix: GYM_LAB_PREFIX, else gymk8s."""
-    prefix = os.environ.get("GYM_LAB_PREFIX") or DEFAULT_PREFIX
+    """The lab's VM name prefix: GYM_LAB_PREFIX, else the instance's (gymk8s for the default)."""
+    prefix = os.environ.get("GYM_LAB_PREFIX") or instance_module.lab_prefix(lab_instance())
     if not _PREFIX.match(prefix) or prefix.startswith("reliaburger"):
         raise ClusterError(f"refusing GYM_LAB_PREFIX={prefix!r}: use lowercase letters, digits "
                            "and dashes, starting with a letter")
     return prefix
+
+
+def lab_api_server():
+    """The URL the lab forwards its API server to on this host."""
+    return f"https://127.0.0.1:{instance_module.api_port(lab_instance())}"
 
 
 def vm_for(node):
@@ -173,7 +186,7 @@ def _run(argv, input_text=None, timeout=COMMAND_TIMEOUT):
 class K3sCluster:
     """One run's k3s cluster on the lab; see the module docstring."""
 
-    def __init__(self, work_dir, nodes, run=_run, limactl=None, lab=LAB, api_server=API_SERVER,
+    def __init__(self, work_dir, nodes, run=_run, limactl=None, lab=LAB, api_server=None,
                  versions=None):
         self.work_dir = Path(work_dir)
         self.nodes = nodes
@@ -181,7 +194,7 @@ class K3sCluster:
         self.run = run
         self.limactl = limactl or os.environ.get("GYM_LIMACTL", "limactl")
         self.lab = Path(lab)
-        self.api_server = api_server
+        self.api_server = api_server or lab_api_server()
         self.pins = versions or read_versions()
         self.partitioned = []
 

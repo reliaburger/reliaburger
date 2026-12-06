@@ -3,7 +3,7 @@
 9 November 2026. The first runs of the agent gym with an open model on this
 machine instead of Claude through an API
 ([#1687](https://github.com/reliaburger/reliaburger/issues/1687), [the
-plan](../plans/2026-11-09-plan-local-models.md)). The solver is
+plan](../plans/archive/2026-11-09-plan-local-models.md)). The solver is
 `scripts/gym/local_model.py`, a plain agent loop around Ollama's `/api/chat`
 with `relish mcp`'s tools and a `relish` command tool; every call went
 through the gym's recording shim and was scored by the same scorer as Claude.
