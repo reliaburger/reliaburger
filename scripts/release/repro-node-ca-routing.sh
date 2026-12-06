@@ -68,9 +68,9 @@
 #   config/                     each node.toml before and after, the app manifest
 #   run.log, bootstrap.log      the harness's own log, the staged install's
 #
-# It takes about 30 minutes with the default two rounds: ~7 min to install,
-# ~4 min to reconfigure the nodes and deploy, 2 min baseline, then ~11 min a
-# round, and a minute to tear down.
+# It takes 35 to 40 minutes with the default two rounds: ~7 min to install,
+# ~5 min to reconfigure the nodes and deploy, 2 min baseline, then ~11 min a
+# round, and 2 min to dump the journals and tear down.
 #
 # The Studio's quiet rules apply: run it only when nothing else loads the host
 # (no soak, no cargo), since a starved host can make routing fail by itself.
