@@ -7,8 +7,8 @@ Nothing in CI, the Makefile or the code has changed; parts of it may go into
 [0.2.7](archive/2026-11-04-plan-0.2.7.md).
 
 It builds on the October plan, [CI and test
-efficiency](2026-10-11-ci-and-test-efficiency.md), whose [18 October
-status](2026-10-11-ci-and-test-efficiency.md#status-at-18-october-2026)
+efficiency](archive/2026-10-11-ci-and-test-efficiency.md), whose [18 October
+status](archive/2026-10-11-ci-and-test-efficiency.md#status-at-18-october-2026)
 records what's done. [What the October plan left](#what-the-october-plan-left)
 below says which of its items still matter.
 
@@ -418,7 +418,7 @@ which of F10 and F11 pays.
 
 ## What the October plan left
 
-From its [18 October status](2026-10-11-ci-and-test-efficiency.md#status-at-18-october-2026),
+From its [18 October status](archive/2026-10-11-ci-and-test-efficiency.md#status-at-18-october-2026),
 checked against `release-0-2-7` today:
 
 - **Done** and not revisited: Q2 (one extraction per job), Q3 (cancel
@@ -488,7 +488,7 @@ weeks of nights), and the October leftovers Q4 and B2.
   [V02 fast](../qualification/2026-11-05-v0.2.6-sustained-v02-fast.md),
   [jobs fast](../qualification/2026-11-05-v0.2.6-job-qualification-fast.md),
   [power cut](../qualification/2026-11-05-power-cut-reboot.md).
-- [CI and test efficiency plan](2026-10-11-ci-and-test-efficiency.md),
+- [CI and test efficiency plan](archive/2026-10-11-ci-and-test-efficiency.md),
   [testing.md](../testing.md), [releasing.md](../releasing.md),
   [`ci.yml`](../../.github/workflows/ci.yml),
   [`build.yml`](../../.github/workflows/build.yml),

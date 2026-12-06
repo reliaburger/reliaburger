@@ -58,7 +58,7 @@ in a release nobody installs.
 The reasoning behind all this is in the [agent research
 note](../plans/2026-11-04-research-agent-friendly.md), what other projects do
 is in the [onboarding
-scan](../plans/2026-11-04-research-agent-onboarding-scan.md), and the order
+scan](../plans/archive/2026-11-04-research-agent-onboarding-scan.md), and the order
 of the work is in the [0.2.7 plan](../plans/archive/2026-11-04-plan-0.2.7.md).
 
 ### What we chose not to build
@@ -5242,7 +5242,7 @@ different JSON file, and Goose an `extensions:` entry in YAML. Six agents,
 six files, three formats, and every one a place to make a typo. Stripe
 (`stripe agent setup`), Neon (`npx neon init`) and Vercel (`npx add-mcp`) all
 ship one command that does it for you
-([onboarding scan](../plans/2026-11-04-research-agent-onboarding-scan.md),
+([onboarding scan](../plans/archive/2026-11-04-research-agent-onboarding-scan.md),
 suggestion 4). [#1581](https://github.com/reliaburger/reliaburger/issues/1581)
 is ours: `relish agent setup`.
 

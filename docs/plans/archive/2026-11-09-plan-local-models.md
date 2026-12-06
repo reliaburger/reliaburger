@@ -109,7 +109,7 @@ parameter count, quantisation and the Ollama version go in every run's
 `solver-meta.json`.
 
 Claude's numbers come from the [0.2.7 exit
-test](../qualification/2026-11-06-v0.2.7-exit-test.md), on an earlier commit.
+test](../../qualification/2026-11-06-v0.2.7-exit-test.md), on an earlier commit.
 Rerunning Claude on the same commit is a Studio slot and API spend, and it's
 the next run, not this one.
 
@@ -163,7 +163,7 @@ shows before and after.
 
 ### What the first runs changed
 
-The [first record](../qualification/2026-11-09-gym-local-models.md) (Qwen3
+The [first record](../../qualification/2026-11-09-gym-local-models.md) (Qwen3
 8B, three passes) confirms item 1 and adds four more, in this order:
 
 1. **The server-wide budget stays first, as the default the schema
@@ -316,7 +316,7 @@ rerun at 8K judges both changes.
 
 ### What the second pass showed
 
-The [second record](../qualification/2026-11-10-gym-local-models-second-pass.md)
+The [second record](../../qualification/2026-11-10-gym-local-models-second-pass.md)
 reran run C's settings on the tuned `relish` with four models, and the
 proposal scenarios with `--propose` for the two Qwen3 models. Qwen3 8B went
 from 10 correct of 36 to 12, inside the noise; the budget now comes from

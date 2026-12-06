@@ -545,3 +545,13 @@ count as a "known serious problem". Init containers (#2293) and host paths
    week, so the Studio's benchmark timings stay clean.
 10. **Five rows** move to Beta: agent-guided setup, bare metal, the agent
     gym, the process runtime and proving a fix.
+11. **Process runtime to Ready** only once the gate runs the whole
+    process-grill profile, including the 8 multi-node cases one host can't
+    run ([#2646](https://github.com/reliaburger/reliaburger/issues/2646)).
+    The single-host lane (#2659) merges as it is and lists those cases as
+    not run on one host. A three-node lane comes next: three node processes
+    on one VM, each in its own network namespace (the laptop session is
+    building it). If it lands before the 0.4.0 freeze on 13 December, the
+    row moves to Ready after 0.4.0's gate; if not, the lane moves to 0.4.1
+    and the row stays Beta until then. A case that doesn't apply to the
+    process runtime leaves the profile, with the reason in the test.
