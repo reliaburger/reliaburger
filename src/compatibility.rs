@@ -356,6 +356,11 @@ pub struct Compatibility {
 /// takes an `instance`, and `GET /v1/ws/exec` (relayed as
 /// `/v1/nodes/{node}/relay/v1/ws/exec`) is new; this release's state bump
 /// already keeps an older node out of the cluster (#710, #2682).
+/// `relish port-forward` (#2111) adds routes and changes no existing format,
+/// so it needs no bump: `GET /v1/port-forward/{app}/{namespace}` and the
+/// `/v1/ws/port-forward/{app}/{namespace}` tunnel, which the node relay now
+/// streams as a WebSocket. A node without them answers `404`, and an entry
+/// node without the streaming relay refuses the handshake.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

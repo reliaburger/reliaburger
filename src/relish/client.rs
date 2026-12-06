@@ -564,6 +564,38 @@ fn checked_name(kind: NameKind, name: &str) -> Result<&str, RelishError> {
 }
 
 /// `{route}/{app}/{namespace}`, with both names checked.
+/// A refused WebSocket handshake as the API's own error, with its status
+/// and body, so a `403` reads like any other refusal.
+fn websocket_refusal(error: tokio_tungstenite::tungstenite::Error) -> RelishError {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            let status = response.status().as_u16();
+            let body = response
+                .body()
+                .as_deref()
+                .map(|body| String::from_utf8_lossy(body).into_owned())
+                .unwrap_or_default();
+            RelishError::ApiError { status, body }
+        }
+        other => RelishError::WebSocket(other.to_string()),
+    }
+}
+
+/// A port-forward query, URL-encoded.
+fn forward_query_string(query: &crate::bun::port_forward::ForwardQuery) -> String {
+    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(port) = query.port {
+        encoded.append_pair("port", &port.to_string());
+    }
+    if let Some(instance) = &query.instance {
+        encoded.append_pair("instance", instance);
+    }
+    if let Some(generation) = query.generation {
+        encoded.append_pair("generation", &generation.to_string());
+    }
+    encoded.finish()
+}
+
 fn app_path(route: &str, app: &str, namespace: &str) -> Result<String, RelishError> {
     Ok(format!(
         "{route}/{}/{}",
@@ -2305,32 +2337,11 @@ impl BunClient {
             app_path("/v1/ws/exec", app, namespace)?,
             parameters.to_query()
         );
-        self.ws_connect_with_status(&path).await
+        self.ws_connect(&path).await
     }
 
     /// Open an authenticated WebSocket to an agent path.
     pub async fn ws_connect(
-        &self,
-        path_and_query: &str,
-    ) -> Result<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        RelishError,
-    > {
-        self.ws_connect_with_status(path_and_query)
-            .await
-            .map_err(|error| match error {
-                RelishError::ApiError { status, body } => {
-                    RelishError::WebSocket(format!("HTTP error: {status} {body}"))
-                }
-                other => other,
-            })
-    }
-
-    /// [`Self::ws_connect`], keeping a refused handshake's status and body
-    /// as an [`RelishError::ApiError`].
-    async fn ws_connect_with_status(
         &self,
         path_and_query: &str,
     ) -> Result<
@@ -2371,17 +2382,7 @@ impl BunClient {
         )
         .await
         .map_err(|_| RelishError::WebSocket("connection timed out".to_string()))?
-        .map_err(|error| match error {
-            tokio_tungstenite::tungstenite::Error::Http(response) => RelishError::ApiError {
-                status: response.status().as_u16(),
-                body: response
-                    .body()
-                    .as_ref()
-                    .map(|body| String::from_utf8_lossy(body).into_owned())
-                    .unwrap_or_default(),
-            },
-            other => RelishError::WebSocket(other.to_string()),
-        })?;
+        .map_err(websocket_refusal)?;
         Ok(stream)
     }
 
@@ -2414,6 +2415,44 @@ impl BunClient {
         RelishError,
     > {
         self.ws_connect("/v1/ws/events").await
+    }
+
+    /// Where a `relish port-forward` tunnel would go on this node
+    /// (`GET /v1/port-forward/{app}/{namespace}`): the instance and its
+    /// start, or the node's refusal.
+    pub async fn port_forward_target(
+        &self,
+        app: &str,
+        namespace: &str,
+        query: &crate::bun::port_forward::ForwardQuery,
+    ) -> Result<crate::bun::port_forward::ForwardTarget, RelishError> {
+        let path = format!(
+            "{}?{}",
+            app_path("/v1/port-forward", app, namespace)?,
+            forward_query_string(query)
+        );
+        self.get_typed_json(&path).await
+    }
+
+    /// Open one tunnelled connection to an instance's port
+    /// (`/v1/ws/port-forward/{app}/{namespace}`).
+    pub async fn ws_port_forward(
+        &self,
+        app: &str,
+        namespace: &str,
+        query: &crate::bun::port_forward::ForwardQuery,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        RelishError,
+    > {
+        self.ws_connect(&format!(
+            "{}?{}",
+            app_path("/v1/ws/port-forward", app, namespace)?,
+            forward_query_string(query)
+        ))
+        .await
     }
 
     /// Request a stop. In cluster mode, success means accepted desired state;

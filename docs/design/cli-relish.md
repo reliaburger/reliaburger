@@ -1371,11 +1371,12 @@ needs stdin to be a terminal. Window-size changes (SIGWINCH) become `resize`
 messages.
 
 Through the node relay, a session is `GET
-/v1/nodes/{node}/relay/v1/ws/exec/{app}/{namespace}?...`: the relay checks
-the same role, scope and permission, passes the handshake to the target
-under the caller's own credential (the key and version untouched, extensions
-dropped), and copies bytes both ways until either side closes. The target
-repeats every check and audits the session.
+/v1/nodes/{node}/relay/v1/ws/exec/{app}/{namespace}?...`, carried by the
+relay's streaming half that `relish port-forward` uses too
+(`bun/api/stream_relay.rs`): it repeats the handshake to the target under
+the caller's own credential (extensions dropped) and copies bytes both ways
+until either side closes. The target does every check and audits the
+session.
 
 Each session writes two audit records on the node that runs it,
 `app.exec_session_started` and `app.exec_session_ended`, with the principal,

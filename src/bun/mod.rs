@@ -36,6 +36,7 @@ pub mod loop_meter;
 pub mod loop_watchdog;
 pub mod malloc_trim;
 pub mod namespace_keys;
+pub mod port_forward;
 pub mod probe;
 pub mod proposals;
 pub mod readiness;

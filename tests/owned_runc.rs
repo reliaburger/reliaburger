@@ -2708,3 +2708,112 @@ mod capacity_contract {
         );
     }
 }
+
+/// #2111: `relish port-forward` into a runc instance reaches a port inside
+/// the instance's own network namespace, at the instance's own address:
+/// nothing is published on the node, and the node's loopback has nothing on
+/// that port. The bytes cross a real tunnel, two bridges and a WebSocket,
+/// and the instance-side connection closes when the tunnel does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn a_port_forward_reaches_a_port_inside_a_runc_instances_own_network() {
+    use reliaburger::bun::port_forward::{Candidate, bridge, choose_target};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const PORT: u16 = 7070;
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    // One answer per connection: the greeting, then whatever came in,
+    // echoed, until the client closes.
+    let specification = spec(
+        root.path(),
+        &format!(
+            "while true; do /bin/busybox nc -l -p {PORT} -e /bin/busybox sh -c \
+             'echo inside-the-instance; exec /bin/busybox cat'; done"
+        ),
+    );
+    runtime.create(&id, &specification).await.unwrap();
+    install_fixture(root.path(), &id);
+    runtime.start(&id).await.unwrap();
+    let address = runtime
+        .container_ip(&id)
+        .await
+        .expect("a runc instance has its own address");
+
+    let candidates = [Candidate {
+        instance: id.0.clone(),
+        running: true,
+        container_ip: Some(address),
+        host_port: None,
+        generation: 1,
+    }];
+    // Any port of the instance's own namespace, not just a declared one.
+    let resolved =
+        choose_target(&candidates, "owned-runc", "default", None, None, None, PORT).unwrap();
+    assert_eq!(
+        resolved.address,
+        std::net::SocketAddr::from((address, PORT))
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", PORT))
+            .await
+            .is_err(),
+        "something on the node's loopback answers {PORT}; the test can't tell the two apart"
+    );
+
+    // The node's end of a tunnel: connect to the instance, as the API does.
+    let mut instance_side = None;
+    for _ in 0..100 {
+        if let Ok(stream) = tokio::net::TcpStream::connect(resolved.address).await {
+            instance_side = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let instance_side = instance_side.expect("the instance never listened");
+
+    let pair = |listener: tokio::net::TcpListener| async move {
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+        (client.unwrap(), accepted.unwrap().0)
+    };
+    let (mut local, local_bridge) =
+        pair(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()).await;
+    let (ws_client, ws_server) =
+        pair(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()).await;
+    let (relish_side, node_side) = tokio::join!(
+        tokio_tungstenite::client_async("ws://node/", ws_client),
+        tokio_tungstenite::accept_async(ws_server)
+    );
+    let near = tokio::spawn(bridge(
+        local_bridge,
+        relish_side.unwrap().0,
+        std::future::pending(),
+    ));
+    let far = tokio::spawn(bridge(
+        instance_side,
+        node_side.unwrap(),
+        std::future::pending(),
+    ));
+
+    local.write_all(b"through-the-tunnel\n").await.unwrap();
+    local.shutdown().await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), local.read_to_end(&mut answer))
+        .await
+        .expect("the instance never answered through the tunnel")
+        .unwrap();
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        near.await.unwrap();
+        far.await.unwrap();
+    })
+    .await
+    .expect("a bridge outlived its connection");
+
+    runtime.kill(&id).await.unwrap();
+    assert_absent(root.path(), &id);
+    assert_eq!(answer, "inside-the-instance\nthrough-the-tunnel\n");
+}

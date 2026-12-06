@@ -62,11 +62,13 @@ mod node_info;
 mod nodes;
 mod os;
 pub(crate) mod policies;
+mod port_forward;
 pub(crate) mod proposals;
 mod registry;
 mod secrets;
 mod snapshots;
 mod status;
+mod stream_relay;
 mod summary;
 mod test_leases;
 mod ui;
@@ -89,7 +91,7 @@ use deploys::{
     deploys_operations_handler, rollback_handler,
 };
 use discovery::{resolve_all_handler, resolve_handler, routes_handler};
-use exec_session::{relay_exec_session_handler, ws_exec_handler};
+use exec_session::ws_exec_handler;
 pub use faults::ClusterFaultList;
 use faults::{
     chaos_status_handler, fault_attempts_handler, fault_clear_all_handler, fault_clear_handler,
@@ -132,8 +134,8 @@ use node_info::{
     readiness_handler, rollouts_handler, version_handler,
 };
 use nodes::{
-    MAX_RELAY_REQUEST_BYTES, cluster_elect_handler, council_handler, node_relay_handler,
-    nodes_handler,
+    MAX_RELAY_REQUEST_BYTES, cluster_elect_handler, council_handler, node_relay_get_handler,
+    node_relay_handler, nodes_handler,
 };
 use os::{
     os_boot_logs_handler, os_boot_logs_set_handler, os_rollout_abort_handler, os_rollout_handler,
@@ -141,6 +143,7 @@ use os::{
     os_settings_set_handler, os_stage_handler,
 };
 use policies::{policies_handler, policy_audit_handler, policy_delete_handler};
+use port_forward::{port_forward_target_handler, ws_port_forward_handler};
 use proposals::{
     proposal_approve_handler, proposal_create_handler, proposal_handler, proposal_reject_handler,
     proposal_undo_handler, proposal_withdraw_handler, proposals_handler,
@@ -773,6 +776,14 @@ pub fn router_with_upgrade(
         )
         .route("/v1/exec/{app}/{namespace}", post(exec_handler))
         .route("/v1/ws/exec/{app}/{namespace}", get(ws_exec_handler))
+        .route(
+            "/v1/port-forward/{app}/{namespace}",
+            get(port_forward_target_handler),
+        )
+        .route(
+            "/v1/ws/port-forward/{app}/{namespace}",
+            get(ws_port_forward_handler),
+        )
         .route("/v1/capabilities", get(capabilities_handler))
         .route(
             "/v1/capabilities/cluster",
@@ -817,15 +828,9 @@ pub fn router_with_upgrade(
         .route("/v1/cluster/summary/node", get(node_summary_handler))
         .route("/v1/cluster/summary/leader", get(leader_view_handler))
         .route("/v1/cluster/capacity", get(cluster_capacity_handler))
-        // A streaming exec through the relay is a WebSocket the relay passes
-        // through (#710), not one request and one answer.
-        .route(
-            "/v1/nodes/{node}/relay/v1/ws/exec/{app}/{namespace}",
-            get(relay_exec_session_handler),
-        )
         .route(
             "/v1/nodes/{node}/relay/{*path}",
-            get(node_relay_handler).post(node_relay_handler).layer(
+            get(node_relay_get_handler).post(node_relay_handler).layer(
                 axum::extract::DefaultBodyLimit::max(MAX_RELAY_REQUEST_BYTES),
             ),
         )

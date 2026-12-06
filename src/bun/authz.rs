@@ -220,6 +220,19 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/exec/{app}/{namespace}", Deployer, App(EXEC)),
     // A streaming exec session (#710) is checked exactly like a one-shot.
     gated(Get, "/v1/ws/exec/{app}/{namespace}", Deployer, App(EXEC)),
+    // A tunnel into one instance's port is an operator's way in, like exec.
+    gated(
+        Get,
+        "/v1/port-forward/{app}/{namespace}",
+        Deployer,
+        App(EXEC),
+    ),
+    gated(
+        Get,
+        "/v1/ws/port-forward/{app}/{namespace}",
+        Deployer,
+        App(EXEC),
+    ),
     // Cluster + upgrade.
     // Renewal additionally requires the existing node TLS peer certificate.
     route(Post, "/v1/cluster/renew", System),
@@ -253,14 +266,6 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Get, "/v1/cluster/capacity", AnyToken),
     // The relay only authenticates; the target node applies the forwarded
     // route's own requirement to the caller's credential.
-    // A relayed exec session checks what the target checks, and the
-    // target checks again (#710).
-    gated(
-        Get,
-        "/v1/nodes/{node}/relay/v1/ws/exec/{app}/{namespace}",
-        Deployer,
-        App(EXEC),
-    ),
     route(Get, "/v1/nodes/{node}/relay/{*path}", AnyToken),
     route(Post, "/v1/nodes/{node}/relay/{*path}", AnyToken),
     route(Get, "/v1/cluster/council", AnyToken),
@@ -837,6 +842,7 @@ mod tests {
         include_str!("api/nodes.rs"),
         include_str!("api/os.rs"),
         include_str!("api/policies.rs"),
+        include_str!("api/port_forward.rs"),
         include_str!("api/registry.rs"),
         include_str!("api/secrets.rs"),
         include_str!("api/snapshots.rs"),
