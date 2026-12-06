@@ -1022,6 +1022,68 @@ about the running system, not the harness. The unit tests stub `relish` and the 
 check the slots ask for the right things in the right order; the first fast tier answers
 the rest.
 
+### Changing the locks while people are inside
+
+Renewing a certificate is routine: the cluster does it every half hour. Replacing the CA
+that signs it is not. Between `relish ca rotate` and its finalise, two Workload CAs are
+trusted at once, `ca.pem` holds both, and every verifier has to accept a peer from either.
+Signing-key rotation for workload JWTs has the same shape: for 75 minutes the JWKS serves
+two keys, and a token from before the rotation has to keep verifying. Both had unit tests
+and a manual page, and the gate had never run either. That's why their rows sat at Beta.
+
+The `rotation` feature adds no workloads, because chunk B had already built the hard
+part. The mTLS pair reads its identity files for every connection, so a two-CA bundle is
+in use the moment Bun writes it. All this feature has to do is change the trust under
+them and watch. Once a tier, in a cycle slot, it rotates the JWT signing key, then the
+Workload CA, then the Node CA. (A final does the Node CA second, as the plan has it; a
+fast tier does the Workload CA second, because workloads renew every half hour, and its
+new certificates have to show up before the hour is out.) Each rotation runs on the
+council leader, signed with the root CA backup and age identity the quickstart wrote and
+printed. That's the backup a user is told to move offline, so the soak proves it can
+actually be used, and the staged install checks it with `relish ca verify` first.
+
+The clocks decide what each tier can show. The Node CA finalises in about a minute: the
+council knows every node's leaf, so it can tell when they've all moved. The Workload CA
+can't be finalised for an hour, because workload leaves aren't tracked one by one and
+the council waits until any leaf the old CA signed must have expired. The old JWT key
+retires after 75 minutes. A 60-minute fast tier gets the Node CA rotated and finalised,
+the Workload CA and the signing key rotated, and that's all. Only a final sees a
+Workload CA finalise and a key retire, so only a final owes them.
+
+Every observation goes into one file, `rotation/observations.log`, a line each:
+`ROTATE`, `FINALISE`, the certificate each node's API serves (`NODECERT`), each mTLS
+instance's certificate with the CA in its own `ca.pem` that signed it (`WORKLOADCERT`),
+each token and whether it verified (`TOKEN`), each node's JWKS, and what each node said
+to an API token from before the JWT rotation (`OLDTOKEN`). The checker keeps a byte
+offset into the file and reads only whole lines past it, so a line the harness is halfway
+through writing waits for the next check. That one decision made the checker easy to
+test: every case in `test_soak_feature_rotation.py` is a handful of lines written into a
+file.
+
+"Issued after the rotation" took a second look. A leaf's `notBefore` isn't when it was
+issued: Bun backdates every leaf five minutes, so a verifier whose clock runs a little
+slow still accepts it. A check that compared `notBefore` with the rotation time would
+have called every certificate issued in the five minutes after it "from before", and
+excused one from the wrong CA. So the checker adds the backdate back, and allows 30
+seconds on top for the host's clock and the guests' to disagree.
+
+Finding which CA signed what needs no trust in the files' order. The harness hands
+`openssl verify -partial_chain` each CA in the instance's `ca.pem` in turn as the only
+anchor, and the one that verifies the leaf is its issuer. For a node, the API serves the
+leaf and its Node CA together, so the second certificate in the handshake is the CA, and
+`openssl verify` with the root as the anchor proves the chain. Tokens are checked the way
+an outside verifier would: take the `kid`, find that key in the same node's JWKS, and
+check the Ed25519 signature with OpenSSL. The API never sees `token`, which is for
+services outside the cluster, so nothing else would notice a bad one.
+
+One check is weaker than it sounds, and the record says so. "Tokens signed with the old
+key are refused after the overlap" can't be told apart from "tokens expire": a token
+lives an hour, and the overlap is that hour plus 15 minutes of margin, by design. So the
+pre-rotation token has always expired before its key retires. What the soak can check
+is that it's accepted while it's valid, refused after the retirement, and that the JWKS
+stops serving the old key on time. Rotating the root itself (#362) and the Ingress CA,
+whose finalise waits 90 days, stay out of the gate.
+
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
 process, not just a container. You tell it a binary path and it runs it. Obviously you don't
