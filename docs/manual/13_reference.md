@@ -618,7 +618,7 @@ See [deploy an app](01_deploy-an-app.md) and [coming from Kubernetes](09_kuberne
 - `relish fmt <PATH>`: Format a TOML config file with canonical ordering
 - `relish compile <PATH>`: Compile configs into a single resolved output
 - `relish diff <PATH_A> [PATH_B]`: Show structural diff between two configs
-- `relish import --file <FILES>...`: Convert Kubernetes YAML manifests to Reliaburger TOML
+- `relish import --file <FILES>...`: Convert Kubernetes YAML manifests or a Compose file to Reliaburger TOML
 - `relish export --file <FILE>`: Export Reliaburger TOML to Kubernetes YAML manifests
 
 ### Networking
