@@ -1868,8 +1868,10 @@ catalogue_pulse() {
     output=$evidence/snapshots/pulse-$(date +%s).json
     say 'catalogue pulse'
     open_window pulse
-    # Five groups, four at a time, 300 s each at most.
-    rel_budget=1800 rel --output json test --profile full-runc --filter volumes,image-registry,workload-identity,ingress,deployments \
+    # Seven groups, four at a time, 300 s each at most. firewall is the
+    # network feature's (soak_features/network.py) and secrets-config the
+    # secrets feature's (soak_features/secrets.py).
+    rel_budget=1800 rel --output json test --profile full-runc --filter volumes,image-registry,workload-identity,ingress,deployments,firewall,secrets-config \
         --timeout 300s > "$output" 2>"$output.err" || result=$?
     event --phase pulse --exit "$result" --verdict "$([ "$result" -eq 0 ] && echo ok || echo fail)" --detail "${output##*/}"
     [ "$result" -eq 0 ] || record_failure pulse \
