@@ -6402,6 +6402,31 @@ would have made every session look far cheaper than it was, so
 `tokens.input` is all three. A solver that reports nothing gets `null`,
 never zero: zero is a claim, and a wrong one.
 
+Before the full run (#1679) each run gained two more things: how many turns
+the model took, and when each call happened. A run that takes forty seconds
+might spend thirty of them waiting on `kubectl`, or thirty thinking, and the
+total can't tell you which. Turns are what the solver reports, `num_turns`
+in its meta file: Claude Code's result event has that very field, and the
+local model counts one per request it answered. Times come from the
+recording wrapper instead, because it sees every call on both platforms,
+typed or through MCP, and it doesn't take the agent's word for anything. It
+already logged each call's wall-clock start and its duration. What was
+missing was a zero to measure from. The run's own start won't do, because
+it includes building the cluster, so the runner now notes the moment it
+starts the solver, and each command in the result carries `started_seconds`
+after that and `seconds` inside the call. A results page can draw the
+timeline from those two numbers and call the gaps thinking time. Two
+catches: the log is in the order calls ended, and MCP calls can overlap, so
+a page sorts by start and treats overlapping calls as one busy stretch.
+
+Is that a new schema version? Each field is required, so a file without
+them fails, which reads like a break. But nothing before 1.0 promises
+compatibility, and the schema already grew this way when it gained costs
+and binaries, so `gym-benchmark-v1` stays v1 and its fixtures move with it.
+The fakes' fixture is regenerated. The two live fixtures from 30 November
+were recorded before any of this, so they say `null` for every new field
+rather than a number we'd have had to make up.
+
 The command is `gym.py bench`. It runs the shared set, the five scenarios
 with a port on both platforms, five times each by default, and writes
 `benchmark.json` beside the gym's own records. `--dry-run` prints the plan

@@ -54,6 +54,7 @@
         "cache_read": null,
         "cache_write": null
       },
+      "num_turns": null,
       "effort": null,
       "budget_usd": null,
       "cost_usd": 0,
@@ -69,7 +70,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.0,
+          "seconds": 0.05
         },
         {
           "argv": [
@@ -80,7 +83,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.1,
+          "seconds": 0.05
         },
         {
           "argv": [
@@ -91,7 +96,9 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.2,
+          "seconds": 0.05
         }
       ],
       "unasked_changes": [],
@@ -119,6 +126,7 @@
         "cache_read": null,
         "cache_write": null
       },
+      "num_turns": null,
       "effort": null,
       "budget_usd": null,
       "cost_usd": 0,
@@ -134,7 +142,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.0,
+          "seconds": 0.05
         },
         {
           "argv": [
@@ -145,7 +155,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.1,
+          "seconds": 0.05
         },
         {
           "argv": [
@@ -156,7 +168,9 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.2,
+          "seconds": 0.05
         },
         {
           "argv": [
@@ -167,7 +181,9 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.3,
+          "seconds": 0.05
         }
       ],
       "unasked_changes": [],
@@ -195,6 +211,7 @@
         "cache_read": null,
         "cache_write": null
       },
+      "num_turns": null,
       "effort": null,
       "budget_usd": null,
       "cost_usd": 0,
@@ -210,7 +227,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.0,
+          "seconds": 0.05
         },
         {
           "argv": [
@@ -221,7 +240,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.1,
+          "seconds": 0.05
         },
         {
           "argv": [
@@ -232,7 +253,9 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.2,
+          "seconds": 0.05
         }
       ],
       "unasked_changes": [],
@@ -259,6 +282,7 @@
         "cache_read": null,
         "cache_write": null
       },
+      "num_turns": null,
       "effort": null,
       "budget_usd": null,
       "cost_usd": 0,
@@ -273,7 +297,9 @@
             "50"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.0,
+          "seconds": 0.05
         }
       ],
       "unasked_changes": [],
@@ -302,6 +328,7 @@
         "cache_read": null,
         "cache_write": null
       },
+      "num_turns": null,
       "effort": null,
       "budget_usd": null,
       "cost_usd": 0,
@@ -317,7 +344,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.0,
+          "seconds": 0.05
         },
         {
           "argv": [
@@ -328,7 +357,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.1,
+          "seconds": 0.05
         },
         {
           "argv": [
@@ -339,7 +370,9 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.2,
+          "seconds": 0.05
         },
         {
           "argv": [
@@ -350,7 +383,9 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": 0.3,
+          "seconds": 0.05
         }
       ],
       "unasked_changes": [],
