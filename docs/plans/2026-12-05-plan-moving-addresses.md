@@ -26,38 +26,88 @@ More than you'd think:
   (`address_renewal_due` in `src/sesame/renewal_worker.rs`). A node that
   restarts on a new address gets a matching certificate on its next renewal
   tick.
-- **Join seeds.** `cluster.join` takes `hostname:port` as well as IP literals
-  (`resolve_join_seeds` in `src/bin/bun.rs`), so a seed with a DNS name
-  survives a renumbering already.
+- **Join seeds, by hand.** `cluster.join` takes `hostname:port` as well as
+  IP literals (`resolve_join_seeds` in `src/bin/bun.rs`), so a hand-written
+  Linux config with DNS names survives a renumbering already. Appliance
+  seeds don't: `relish bare-metal` writes every other member's IP
+  (`src/relish/bare_metal.rs`, `JoinSeed.members`).
+- **Workloads across a Bun restart.** `KillMode=process` and instance
+  adoption at startup (`src/cluster/orchestrate.rs`) keep containers running
+  while Bun restarts, so "restart Bun" doesn't mean "restart the apps".
 
 ## What breaks
 
-Four things, in the order a renumbered node hits them:
+A review of this plan (6 December 2026) found more than the first draft
+listed. In the order a renumbered node hits them:
 
-1. **The appliance writes its address once.** `appliance prepare` detects the
+1. **Seeds pin the address.** Every seed `relish bare-metal` writes sets
+   `advertise: Some(node.address)` (`src/relish/bare_metal.rs`), so a rule
+   that leaves an explicitly chosen address alone would never fire on a
+   claimed appliance. The seed has to say whether the address was detected
+   or pinned.
+2. **The firewall drops the moved node.** Cluster ports accept only the
+   IPs gossip knows (`collect_cluster_node_ips` in
+   `src/bun/agent/status.rs`) plus `[security] bootstrap_peers`
+   (`src/firewall/rules.rs`), and seeds set those to each machine's exact
+   IP, with a CIDR only when `fleet.network` was given. Peers drop the
+   moved node's gossip from its new address before any membership update
+   can reach them. A restarted node also comes back at incarnation 1 and
+   needs one `Stale` round trip to refute past its old value
+   (`src/mustard/message.rs`), so that round trip has to get through.
+
+3. **The appliance writes its address once.** `appliance prepare` detects the
    default-route address on first boot (`src/appliance/address.rs`) and
    writes it into `node.toml` as `[network] advertise_address`. Nothing reads
    it again. After a new lease, Bun binds and advertises an address the
    machine no longer has. The 26 September research (G3) promised a warning
    when DHCP changes it; no code gives one.
-2. **Bun reads the address once.** Gossip binds to it, the API advertises it
+4. **Bun reads the address once.** Gossip binds to it, the API advertises it
    and the renewal worker names it, all at startup. A lease that changes
    while Bun runs leaves all three stale until something restarts it.
-3. **Raft dials the address in the membership.** `CouncilNodeInfo` holds each
+5. **Raft dials the address in the membership.** `CouncilNodeInfo` holds each
    voter's Raft RPC `addr`, and `TcpRaftNetworkFactory::new_client` dials
    exactly that (`src/council/network.rs`). It's durable state, so a voter
    that moved is unreachable to every other voter until the membership says
    otherwise. Lose a majority of voters' addresses at once and the council
    has no quorum, even though every machine is up.
-4. **Everyone moves at once.** A router that reboots and forgets its leases
+6. **Everything else that stored an address.** The expected and previous
+   council rosters on disk (`src/council/admission.rs`) are dialled for
+   vouching and epoch checks; the Raft partition blocklist is keyed by
+   `SocketAddr` (`src/council/network.rs`), so a moved node escapes its
+   fence and a node that inherits the old IP is blocked; relish contexts
+   hold node IPs (`src/relish/local_context.rs`), and so does the seed's
+   `operator_cidrs` for the operator's laptop (`src/appliance/seed.rs`);
+   Onion's remote backends carry `node_ip` (`src/onion/types.rs`).
+7. **Everyone moves at once.** A router that reboots and forgets its leases
    renumbers the whole LAN. Then the gossip peers each node remembers are
    all wrong, and an IP-literal seed list points at nobody.
 
 ## The design
 
 A node's name is its identity; its address is a fact it reports about
-itself, and the cluster follows the report. Five steps, one PR each, every
-one starting with failing tests.
+itself, and the cluster follows the report. Every step starts with failing
+tests, one PR each.
+
+### Step 0: prerequisites
+
+Three changes that the rest stands on:
+
+- **Raft checks who answered.** Today the dialler's verifier ignores the
+  server name (`src/council/network.rs`), the RPC envelope carries no
+  target id, and admission checks only the sender
+  (`src/council/admission.rs`). That's fine while addresses never move. Once
+  they can, a dial to a stale IP can reach a different node, and openraft's
+  own docs name "the new address belongs to another node" as how
+  `SetNodes` splits a brain. So the dialler refuses a peer whose
+  certificate doesn't name the target's `CouncilNodeInfo.name`, with a test
+  that dials node C at node B's stored address and gets a refusal, not a
+  vote.
+- **Seeds say "detected" or "pinned".** `relish bare-metal` writes
+  detected by default and pinned only when the operator gives an address.
+- **The firewall allows the LAN.** `bootstrap_peers` defaults to the
+  detected LAN's CIDR rather than exact IPs, so a moved node's packets
+  arrive. mTLS still decides who's a member; the firewall only decides who
+  may knock.
 
 ### Step 1: the appliance re-detects its address on every boot
 
@@ -111,6 +161,11 @@ the same name, a new address. A guard refuses any `SetNodes` call that would
 change a name, add an id or drop one, and that guard gets its own tests. The
 voter set itself doesn't change, so there's no joint consensus to wait for.
 
+The same pass refreshes the stored expected and previous council rosters
+(`maintain_expected_council`), and the partition blocklist moves to node
+names, so a fence follows a node, not an address. A test checks both after
+a `SetNodes`.
+
 When the leader itself moves, it restarts (step 2) and loses leadership. The
 remaining voters elect a new leader among themselves, since they still have
 each other's addresses, and the new leader writes the old leader's new
@@ -123,7 +178,11 @@ changes a name, never changes the voter set); the `SetNodes` guard; a
 and checks it's a voter again within a bounded time; the same with the
 leader.
 
-### Step 4: finding each other when everyone moved
+### Step 4: finding each other when everyone moved (parked)
+
+Parked until a lab shows that whole-LAN renumbering really happens. Most
+home routers hand a MAC its old address back; losing the lease table is
+the rarer case. The design, for when it's needed:
 
 The appliance already announces unclaimed machines over mDNS as
 `_rb-unclaimed._tcp` (`src/appliance/claim.rs`). Claimed nodes would announce
@@ -139,7 +198,8 @@ is a council whose leader is gone and whose voters all moved: no voter can
 reach a majority at its stored address, so no leader exists to write
 `SetNodes`. Step 4 has to cover that too, with a rule each voter applies to its
 own Raft network rather than the membership: dial a voter at the address
-gossip reports for its name, and fall back to the stored address. The first
+gossip reports for its name, and fall back to the stored address. Step 0's identity check is what makes
+that safe. The first
 leader elected that way writes the real addresses back.
 
 Tests: the browse-and-filter as a pure function (wrong fingerprint, own name,
@@ -153,6 +213,9 @@ nodes at once and checks the cluster heals with no human.
   short section says what happens when an address changes.
 - `docs/linux-servers.md`: hostnames in `cluster.join` and what the warning
   in step 2 means.
+- relish contexts: `relish machines` (and step 4's mDNS when it lands)
+  refreshes a context's `endpoint` and `other_endpoints` when they stop
+  answering.
 - `docs/design/agent-bun.md` and the gossip and council design docs: the
   address as a reported fact.
 - The book: the "Finding Friends" chapter on incarnations and addresses, and
@@ -161,7 +224,9 @@ nodes at once and checks the cluster heals with no human.
 
 ## Compatibility
 
-Steps 1, 2 and 5 change no wire or stored format. Step 3 writes an existing
+Step 0's identity check changes no format, but a node without it would
+accept the wrong peer, so that PR bumps `protocol` in `CURRENT` to keep old
+nodes out. Steps 1, 2 and 5 change no wire or stored format. Step 3 writes an existing
 Raft entry type. Step 4 adds an mDNS service and a dialling rule, which old
 nodes ignore. If review finds that the dialling rule changes what a peer must
 send, that PR bumps `protocol` in `CURRENT` (`src/compatibility.rs`), as the
@@ -184,9 +249,10 @@ pre-1.0 rule says.
 
 Each has a default the plan assumes:
 
-1. Which release? Default: a point release after 0.4.0, since none of it
-   touches planned maintenance.
-2. Steps 1–3 first, and step 4 after a Wyse lab confirms them? Default: yes.
+1. Which release? Default: a point release after 0.4.0 ("The front door"),
+   as its own headline is elsewhere.
+2. Steps 0–3 first, and step 4 only if a Wyse lab shows whole-LAN
+   renumbering? Default: yes.
 3. Should plain Linux servers (not appliances) rewrite their own config
    too, behind a `[network] follow_address = true` key? Default: no, a warning
    only.
