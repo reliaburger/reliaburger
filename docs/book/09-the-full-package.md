@@ -234,6 +234,19 @@ This also fixes the limit the last section admitted. A cgroup holds every proces
 
 Two tests pin it. A unit test points an instance's cgroup at a temporary directory with a hand-written `cpu.stat` and `memory.current`, and checks that the samples come from there and not from the test's own pid. And a runc test in the Linux suite, `runc_a_spinning_container_reads_busy_through_its_cgroup`, starts a container running `while :; do :; done` and reads it both ways: through its cgroup it's about one core, and through the pid runc reports it's nearly idle. That second number is the bug, measured.
 
+The next soak, on a build with that fix, still sat at one replica. The CPU now reached the leader. The autoscaler just never looked at it, because of how a short window meets a per-minute rollup. Each node rolls up a minute once it's over and stamps it with the minute's *start*: the rollup for 12:00:00 to 12:01:00 says 12:00:00, and it leaves the node a little after 12:01:00. The autoscaler counted only stamps after `now - evaluation_window`. With the soak's `evaluation_window = "60s"`, at 12:01:10 that's anything after 12:00:10. The newest minute anywhere says 12:00:00, so a 60-second window was always empty. The app read as having no data yet, every tick, forever. The default five-minute window, and the three-minute one in the cluster test, hid it, because they always reach back past at least one complete minute.
+
+So the window now reaches one rollup further back, in `rollup_window_start`:
+
+```rust
+fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
+    now.saturating_sub(window.as_secs())
+        .saturating_sub(crate::mayo::rollup_generator::DEFAULT_ROLLUP_WINDOW_SECS)
+}
+```
+
+`saturating_sub` stops at zero instead of wrapping around, which unsigned subtraction in C would do. A 60-second window now reads the newest complete minute, and never the one before it. The test that pins it, `a_one_minute_window_reads_the_newest_complete_minute`, uses fixed clock values, so it doesn't depend on when it runs. A second test, `a_one_minute_window_scales_on_the_minute_a_node_just_rolled_up`, stamps a rollup the way a node does and reads it back through the store with the soak app's numbers: 50m pinned at its limit is 100% of its request.
+
 ### What about zero?
 
 `min = 0` used to pass validation. Then `compute_desired` returned early whenever the current count was zero, so an app that scaled down to nothing could never come back. Even without that early return, what would bring it back? Both metrics come from running replicas. At zero there's no process to sample, so there's no signal to scale up on.

@@ -938,7 +938,7 @@ The autoscaler runs as a periodic task within Meat (default interval: 30 seconds
 
 #### Metric semantics
 
-Utilisation follows the Kubernetes HPA convention: the average per-replica use divided by the per-replica **request**. The leader reads the rollup store for the metric's collector series (`process_cpu_percent` or `process_memory_bytes`), filtered to the app's exact `namespace/app` label, over `evaluation_window`; averages the per-instance, per-minute means; and divides by the request. `target = "50%"` on `cpu` with `cpu = "500m-1000m"` therefore means "a quarter of a core per replica on average".
+Utilisation follows the Kubernetes HPA convention: the average per-replica use divided by the per-replica **request**. The leader reads the rollup store for the metric's collector series (`process_cpu_percent` or `process_memory_bytes`), filtered to the app's exact `namespace/app` label, over `evaluation_window` plus one rollup minute (a minute's rollup is stamped with its start and only exists once the minute is over, so without the extra minute a `60s` window never held one, #2722); averages the per-instance, per-minute means; and divides by the request. `target = "50%"` on `cpu` with `cpu = "500m-1000m"` therefore means "a quarter of a core per replica on average".
 
 - **CPU with no CPU request** is measured against one whole core. ProcessGrill and rootless nodes refuse apps that declare `cpu` (they can't enforce the limit), so refusing here would make CPU autoscaling impossible on them.
 - **Memory with no memory request** fails config validation: there's no natural unit to fall back on.
