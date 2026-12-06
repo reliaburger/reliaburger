@@ -2278,8 +2278,9 @@ the real `curl … | sh` install against it on every host we advertise.
    `net.core.somaxconn` and `/dev/fuse`. At the end of every cycle,
    outside fault windows, the kitchen rolls a generation of its own
    (inventory item `feature:kitchen:roll`, owed once a cycle). At each heavy
-   check it reads every instance through `relish exec` and each node's
-   journals on the host path. Its rows, on probation in 0.4.0: Sidecars
+   check it reads every instance through its node's own `/v1/exec`
+   (`relish exec` would run every read on one node, #2682) and each
+   node's journals on the host path. Its rows, on probation in 0.4.0: Sidecars
    (helper beside every instance, never restarted while its app runs, and
    Bun restarts spanned), Stop signals and pre-stop (every rolled instance
    logged `PRESTOP`, `SIGNAL USR1` and `EXIT` within its 10 s grace),
@@ -2383,7 +2384,10 @@ the real `curl … | sh` install against it on every host we advertise.
    cgroup, the killed node seen as anything but `alive`, and no new instance
    placed on the drained node. The jobs tiers add a job fault after each
    node fault, a kill of two running attempts of a long work run and a
-   30-second pause in turn (`fault:job-*`); the controller then reads every
+   30-second pause in turn (`fault:job-*`). A run that has finished its
+   commands by the time the fault lands (Bun answers `no running
+   instances`) is passed over for another, up to three tries; any other
+   refusal fails the fault. The controller then reads every
    result of the run it hit and checks each task finished exactly once, from
    one grant, and that a kill was followed by a retry. The record's Jobs
    section counts the job faults and the retries after them. The node gets

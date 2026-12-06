@@ -48,6 +48,34 @@ class Target(unittest.TestCase):
         self.assertIsNone(jobs.job_fault_target({}, "kill"))
         self.assertIsNone(jobs.job_fault_target(None, "kill"))
 
+    def test_within_a_mode_a_run_with_commands_running_comes_before_one_only_holding_executors(self):
+        # A held executor between commands has nothing to pause or kill.
+        snapshot = dict(active=[intent("runc", 1, held=2, active_commands=0), intent("runc", 2, held=1, active_commands=1)])
+        self.assertEqual(jobs.job_fault_target(snapshot, "pause")["id"], 2)
+
+    def test_a_run_the_fault_already_found_ended_is_not_picked_again(self):
+        snapshot = dict(active=[intent("runc", 1, held=2), intent("runc", 2, held=2), intent("process", 3, held=2)])
+        self.assertEqual(jobs.job_fault_target(snapshot, "pause", exclude={"soak-c-1"})["id"], 2)
+        self.assertEqual(jobs.job_fault_target(snapshot, "pause", exclude={"soak-c-1", "soak-c-2"})["id"], 3)
+        self.assertIsNone(jobs.job_fault_target(snapshot, "pause", exclude={"soak-c-1", "soak-c-2", "soak-c-3"}))
+
+    def test_the_command_line_skips_the_excluded_runs(self):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory)
+        (directory / "snapshot.json").write_text(json.dumps(dict(active=[intent("runc", 8, held=1),
+                                                                         intent("process", 9, held=1)])))
+        saved = sys.argv
+        try:
+            sys.argv = ["job_soak.py", "fault-target", str(directory), "pause", "--exclude", "soak-c-8"]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = jobs.main()
+            self.assertEqual((code, out.getvalue()), (0, "soak-c-9 9 process\n"))
+            sys.argv = ["job_soak.py", "fault-target", str(directory), "pause", "--exclude", "soak-c-8",
+                        "--exclude", "soak-c-9"]
+            self.assertEqual(jobs.main(), 3)
+        finally:
+            sys.argv = saved
+
     def test_the_command_line_prints_the_run_or_exits_3(self):
         directory = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, directory)

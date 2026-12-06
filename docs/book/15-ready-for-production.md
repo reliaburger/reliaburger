@@ -735,12 +735,21 @@ order, inside the grace. A start at the same generation is a restart, after a po
 say, and nobody promised it a `pre_stop`.
 
 Nonces do the same job for the sidecar. The app writes its own nonce at start, and the
-sidecar picks one too. At every heavy check, `relish exec` in each instance reads both,
+sidecar picks one too. At every heavy check, the harness reads both in each instance,
 and the node report adds Bun's `MainPID`. If Bun's PID changed and both nonces didn't, Bun
 restarted under a running instance and adopted its sidecar. If the sidecar's nonce changed
 and the app's didn't, the sidecar restarted on its own, which is a failure. `relish apps`
 says the same thing through each sidecar's `restart_count`, and the checker reads that as
 well. Two witnesses that agree are worth more than one that's never been doubted.
+
+The read goes through each node's own `/v1/exec`, never `relish exec`. The first version
+used `relish exec soak-kitchen` sent to each node in turn, and the seventh fast soak
+reported 36 wrong host-path reads out of 56: node 2 and node 3 kept "seeing" node 1's
+token. That looked like a host-path mount leaking across nodes, but it was the harness.
+`relish exec` picks the instance itself, the lowest-named node that has one (#2682), so
+every read was node 1's instance. A node's own `/v1/exec` runs only its local instances,
+which is the question the check means to ask, so the kitchen now posts the probe there, as
+the secrets feature already did.
 
 The sidecar also tripped one of the soak's oldest checks. The leak checker compares each
 node's runc containers with the cluster's instances, and any container without an instance
@@ -1103,6 +1112,16 @@ drains the controller reads every one of its results, not the usual sample, and 
 each task is there exactly once, from one grant, with a retry after every kill. The
 record's Jobs section says how many faults hit, how many runs were checked task by task and
 how many retries followed.
+
+The snapshot is a few seconds old by the time the fault lands, and the seventh fast soak
+of the 0.4.0 train caught what that costs: the run it picked had finished its last commands,
+and Bun refused the pause with `no running instances`. That's the harness aiming at a
+target that has gone, not a refusal, so the slot now prefers a run with commands running
+over one only holding executors, and when Bun answers `no running instances` it moves to
+another run, up to three tries, passing the gone ones to `fault-target --exclude`. Any
+other refusal still fails the fault. If all three runs had ended, the fault is `skipped`,
+and the inventory still owes its `fault:job-*` items, so a slot that never lands one shows
+there.
 
 All of it is new to 0.4.0's gate, so all of it starts on probation, the same rule the
 feature layer follows. The new inventory items show as `MISSING (probation)` rather than
