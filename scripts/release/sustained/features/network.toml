@@ -1,0 +1,535 @@
+# Soak feature `network` (the soak coverage plan's chunk B,
+# docs/plans/2026-12-05-plan-soak-coverage.md): namespace isolation with
+# `allow_from`, an egress allowlist, and mutual TLS between two workloads
+# with their SPIFFE identities. Every probe logs one line a round; the
+# harness reads them at each heavy check (network.sh) and
+# soak_features/network.py judges them.
+#
+# Lines are self-describing, so the checker needs nothing else: a random run
+# id per start, a sequence number, the container's own clock and, for the
+# network probes, the container's address, whose /23 names its node
+# (docs/manual/03_networking.md, "Container addresses").
+#
+# The busybox apps roll with the soak's generation (inside the deploy-kill
+# window), so every cycle starts fresh callers that must get their grants
+# again. The mTLS pair doesn't roll: its certificates renew every half hour,
+# and a run that lives through renewals is what shows mTLS survives them.
+
+# --- namespace isolation and allow_from -------------------------------------
+#
+# The target lets one app from another namespace in. Both callers dial its
+# name every 5 s from every node; the allowed one must get through, and the
+# denied one must be refused by the connect hook (EPERM), never connected.
+
+[app.soak-net-target]
+namespace = "soak-net"
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "trap 'exit 0' TERM; mkdir -p /srv; echo TARGET-OK > /srv/index.html; echo ok > /srv/health; /bin/busybox httpd -f -p 8080 -h /srv & wait"]
+port = 8080
+replicas = 2
+memory = "8Mi-32Mi"
+env = { SOAK_GENERATION = "0" }
+
+[app.soak-net-target.health]
+path = "/health"
+interval = 2
+
+[app.soak-net-target.firewall]
+allow_from = ["soak-callers/soak-net-allowed"]
+
+# Each line: SOAKNET RUN SEQ EPOCH ADDRESS VERDICT. VERDICT is ok (the
+# target answered), eperm (the connect hook refused it), refused (no backend
+# yet), dns, timeout, http (connected, then an HTTP error) or other.
+[app.soak-net-allowed]
+namespace = "soak-callers"
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", '''
+trap 'exit 0' TERM
+verdict() {
+  case $1 in
+    "$2") echo ok ;;
+    *"Operation not permitted"*) echo eperm ;;
+    *"Connection refused"*) echo refused ;;
+    *"bad address"*) echo dns ;;
+    *"timed out"*) echo timeout ;;
+    *"server returned error"*|*"error getting response"*) echo http ;;
+    *) echo other ;;
+  esac
+}
+run=$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+seq=0
+while true; do
+  address=$(ip -4 addr show 2>/dev/null | awk '$1 == "inet" && $2 !~ /^127\./ { sub(/\/.*/, "", $2); print $2; exit }')
+  out=$(wget -q -O - -T 3 http://soak-net-target.soak-net.internal:8080/ 2>&1)
+  seq=$((seq + 1))
+  echo "SOAKNET $run $seq $(date +%s) ${address:--} $(verdict "$out" TARGET-OK)"
+  sleep 5 & wait $!
+done
+''']
+replicas = "*"
+memory = "8Mi-32Mi"
+env = { SOAK_GENERATION = "0" }
+
+# The same probe, from an app the target doesn't list.
+[app.soak-net-denied]
+namespace = "soak-callers"
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", '''
+trap 'exit 0' TERM
+verdict() {
+  case $1 in
+    "$2") echo ok ;;
+    *"Operation not permitted"*) echo eperm ;;
+    *"Connection refused"*) echo refused ;;
+    *"bad address"*) echo dns ;;
+    *"timed out"*) echo timeout ;;
+    *"server returned error"*|*"error getting response"*) echo http ;;
+    *) echo other ;;
+  esac
+}
+run=$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+seq=0
+while true; do
+  address=$(ip -4 addr show 2>/dev/null | awk '$1 == "inet" && $2 !~ /^127\./ { sub(/\/.*/, "", $2); print $2; exit }')
+  out=$(wget -q -O - -T 3 http://soak-net-target.soak-net.internal:8080/ 2>&1)
+  seq=$((seq + 1))
+  echo "SOAKNET $run $seq $(date +%s) ${address:--} $(verdict "$out" TARGET-OK)"
+  sleep 5 & wait $!
+done
+''']
+replicas = "*"
+memory = "8Mi-32Mi"
+env = { SOAK_GENERATION = "0" }
+
+# --- egress allowlist ---------------------------------------------------------
+#
+# The connect hook checks an allowlist on every destination that isn't a
+# service VIP (a VIP is namespace isolation's business), so the probe dials
+# its own container address: port 8080 is listed, 8081 isn't, and both are
+# its own, which namespace isolation always allows. Whatever refuses 8081 is
+# the allowlist. 1.1.1.1:443 is an outside address it doesn't list; the hook
+# refuses it at connect(), so the check needs no internet. The name lookup
+# shows the allowlist's implicit DNS allowance.
+#
+# Each line: SOAKEGRESS RUN SEQ EPOCH ADDRESS listed=V port=V outside=V
+# dns=V, with the verdicts above (dns is ok or fail).
+[app.soak-egress]
+namespace = "soak-net"
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", '''
+trap 'exit 0' TERM
+verdict() {
+  case $1 in
+    "$2") echo ok ;;
+    *"Operation not permitted"*) echo eperm ;;
+    *"Connection refused"*) echo refused ;;
+    *"bad address"*) echo dns ;;
+    *"timed out"*) echo timeout ;;
+    *"server returned error"*|*"error getting response"*) echo http ;;
+    *) echo other ;;
+  esac
+}
+probe() {
+  verdict "$(wget -q -O - -T 3 "$1" 2>&1)" "$2"
+}
+srv=${SOAK_SRV:-/srv}
+mkdir -p "$srv/listed" "$srv/unlisted"
+echo LISTED-OK > "$srv/listed/index.html"
+echo UNLISTED-OK > "$srv/unlisted/index.html"
+httpd -p 8080 -h "$srv/listed"
+httpd -p 8081 -h "$srv/unlisted"
+run=$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+seq=0
+while true; do
+  address=$(ip -4 addr show 2>/dev/null | awk '$1 == "inet" && $2 !~ /^127\./ { sub(/\/.*/, "", $2); print $2; exit }')
+  listed=$(probe "http://$address:8080/" LISTED-OK)
+  port=$(probe "http://$address:8081/" UNLISTED-OK)
+  outside=$(probe http://1.1.1.1:443/ OUTSIDE-NEVER-ANSWERS-THIS)
+  case $(nslookup soak-net-target.soak-net.internal 2>&1) in
+    *127.128.*) dns=ok ;;
+    *) dns=fail ;;
+  esac
+  seq=$((seq + 1))
+  echo "SOAKEGRESS $run $seq $(date +%s) ${address:--} listed=$listed port=$port outside=$outside dns=$dns"
+  sleep 5 & wait $!
+done
+''']
+replicas = "*"
+memory = "8Mi-32Mi"
+env = { SOAK_GENERATION = "0" }
+
+[app.soak-egress.egress]
+allow = ["10.0.0.0/8:8080"]
+
+
+# --- workload-to-workload mTLS ------------------------------------------------
+#
+# Two apps in their own namespace, each a server and a client of the other,
+# using only their /run/reliaburger/identity files: cert.pem and key.pem to
+# present, ca.pem (every Workload CA the cluster trusts, then the root) to
+# verify the peer. Neither checks a host name: a SPIFFE identity is the
+# certificate's URI SAN, `spiffe://CLUSTER/ns/soak-mtls/app/NAME`, and each
+# side checks the other's. The cluster name comes from the workload's own
+# token (its `sub`). Every connection builds its TLS context from the files
+# as they are then, so a renewed certificate or a rotated trust bundle is
+# used at once, with no restart; the CA rotation lane (chunk G) leans on
+# that.
+#
+# Each admits only its peer (SOAK_MTLS_PEER) on 8443 and answers `OK SERIAL`
+# with the serial of the certificate the peer presented. Every 5 s each
+# makes three exchanges:
+#
+#   ok=     to its peer's VIP with its certificate: the peer must answer OK
+#   anon=   to its peer's VIP with no certificate: the peer must refuse it
+#   wrong=  to itself over loopback with its own certificate, a valid
+#           cluster identity that isn't its peer's: it must answer FORBIDDEN
+#
+#   SOAKMTLS NAME RUN SEQ EPOCH ok=V anon=V wrong=V cserial=HEX sserial=HEX
+#
+# cserial is its own certificate as the peer saw it, sserial the peer's. A
+# cserial that changes inside one run is a renewal that went through under
+# live mTLS. The two apps run the same script (test_soak_feature_network.py
+# checks the copies match); soak-mtls-a runs on every node, soak-mtls-b on
+# one, so every node's identity is exercised in both directions.
+
+[app.soak-mtls-a]
+namespace = "soak-mtls"
+image = "public.ecr.aws/docker/library/python@sha256:e81548ac35b07a3bd4805f275107592ef458b1e893c0e04d45aedaa19416cca5"
+command = ["python3", "-c", '''
+import base64, errno, json, os, signal, socket, ssl, threading, time
+
+DIRECTORY = os.environ.get("SOAK_IDENTITY_DIR", "/run/reliaburger/identity")
+PEER = os.environ["SOAK_MTLS_PEER"]
+PEER_HOST = os.environ.get("SOAK_MTLS_PEER_HOST")
+PORT = int(os.environ.get("SOAK_MTLS_PORT", "8443"))
+PEER_PORT = int(os.environ.get("SOAK_MTLS_PEER_PORT", str(PORT)))
+HEALTH_PORT = int(os.environ.get("SOAK_MTLS_HEALTH_PORT", "8080"))
+EVERY = float(os.environ.get("SOAK_MTLS_EVERY", "5"))
+ROUNDS = int(os.environ.get("SOAK_MTLS_ROUNDS", "0"))
+# A peer that refuses the handshake may answer with an alert, or just close.
+REASONS = {errno.EPERM: "eperm", errno.ECONNREFUSED: "refused", errno.ECONNRESET: "reset", errno.EPIPE: "reset",
+           errno.ETIMEDOUT: "timeout", errno.EHOSTUNREACH: "unreachable", errno.ENETUNREACH: "unreachable"}
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+
+
+def path(name):
+    return os.path.join(DIRECTORY, name)
+
+
+def own_identity():
+    # The token's subject is the workload's SPIFFE ID; the trust domain in
+    # it is the cluster's name.
+    payload = open(path("token")).read().strip().split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["sub"]
+
+
+def identity_of(app):
+    return own_identity().rsplit("/", 1)[0] + "/" + app
+
+
+def uris(certificate):
+    return [value for kind, value in certificate.get("subjectAltName", ()) if kind == "URI"]
+
+
+def context(server_side, present=True):
+    for attempt in range(3):
+        try:
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if server_side else ssl.PROTOCOL_TLS_CLIENT)
+            tls.check_hostname = False
+            tls.verify_mode = ssl.CERT_REQUIRED
+            tls.load_verify_locations(cafile=path("ca.pem"))
+            if present:
+                tls.load_cert_chain(path("cert.pem"), path("key.pem"))
+            return tls
+        except (OSError, ssl.SSLError):
+            # Bun replaces cert.pem, then key.pem: a load between the two
+            # finds them mismatched.
+            if attempt == 2:
+                raise
+            time.sleep(0.2)
+
+
+def handle(connection):
+    try:
+        connection.settimeout(10)
+        with context(True).wrap_socket(connection, server_side=True) as tls:
+            certificate = tls.getpeercert()
+            tls.recv(64)
+            if identity_of(PEER) in uris(certificate):
+                tls.sendall(("OK " + certificate["serialNumber"] + "\n").encode())
+            else:
+                tls.sendall(("FORBIDDEN " + (",".join(uris(certificate)) or "-") + "\n").encode())
+    except (OSError, ValueError, KeyError):
+        pass
+    finally:
+        connection.close()
+
+
+def health(connection):
+    try:
+        connection.settimeout(5)
+        connection.recv(1024)
+        connection.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n")
+    except OSError:
+        pass
+    finally:
+        connection.close()
+
+
+def serve(port, handler):
+    listener = socket.create_server(("", port), backlog=32)
+    while True:
+        connection, _ = listener.accept()
+        threading.Thread(target=handler, args=(connection,), daemon=True).start()
+
+
+def ask(host, port, app, present):
+    # One exchange: the verdict, the serial the server saw, the server's serial.
+    try:
+        raw = socket.create_connection((host, port), timeout=4)
+    except socket.gaierror:
+        return "dns", "-", "-"
+    except socket.timeout:
+        return "timeout", "-", "-"
+    except OSError as error:
+        return REASONS.get(error.errno, "error"), "-", "-"
+    serial = "-"
+    try:
+        with context(False, present).wrap_socket(raw) as tls:
+            certificate = tls.getpeercert()
+            serial = certificate.get("serialNumber", "-")
+            if identity_of(app) not in uris(certificate):
+                return "wrong-server", "-", serial
+            tls.sendall(b"HELLO\n")
+            answer = tls.recv(256).decode(errors="replace").split()
+    except ssl.SSLError as error:
+        return "tls-" + str(error.reason or "error").lower(), "-", serial
+    except socket.timeout:
+        return "timeout", "-", serial
+    except OSError as error:
+        return REASONS.get(error.errno, errno.errorcode.get(error.errno, "error").lower()), "-", serial
+    finally:
+        raw.close()
+    if not answer:
+        return "closed", "-", serial
+    if answer[0] == "OK" and len(answer) > 1:
+        return "ok", answer[1], serial
+    if answer[0] == "FORBIDDEN":
+        return "forbidden", "-", serial
+    return "other", "-", serial
+
+
+def round_line(name, run, seq):
+    own = own_identity()
+    host = PEER_HOST or PEER + "." + own.split("/ns/", 1)[1].split("/", 1)[0] + ".internal"
+    ok, client_serial, server_serial = ask(host, PEER_PORT, PEER, True)
+    anon, _, _ = ask(host, PEER_PORT, PEER, False)
+    # Its own certificate is a valid cluster identity, but not its peer's.
+    wrong, _, _ = ask("127.0.0.1", PORT, name, True)
+    return (f"SOAKMTLS {name} {run} {seq} {int(time.time())} ok={ok} anon={anon} wrong={wrong} "
+            f"cserial={client_serial} sserial={server_serial}")
+
+
+def main():
+    # The identity files appear once the council has signed the CSR.
+    while not all(os.path.exists(path(name)) for name in ("cert.pem", "key.pem", "ca.pem", "token")):
+        time.sleep(1)
+    name = own_identity().rsplit("/", 1)[1]
+    threading.Thread(target=serve, args=(PORT, handle), daemon=True).start()
+    threading.Thread(target=serve, args=(HEALTH_PORT, health), daemon=True).start()
+    run = os.urandom(6).hex()
+    seq = 0
+    while True:
+        seq += 1
+        try:
+            line = round_line(name, run, seq)
+        except Exception as error:
+            line = f"SOAKMTLS {name} {run} {seq} {int(time.time())} error={type(error).__name__}"
+        print(line, flush=True)
+        if ROUNDS and seq >= ROUNDS:
+            return
+        time.sleep(EVERY)
+
+
+main()
+''']
+port = 8443
+replicas = "*"
+memory = "16Mi-64Mi"
+env = { SOAK_MTLS_PEER = "soak-mtls-b" }
+
+[app.soak-mtls-a.health]
+path = "/health"
+port = 8080
+interval = 2
+
+[app.soak-mtls-b]
+namespace = "soak-mtls"
+image = "public.ecr.aws/docker/library/python@sha256:e81548ac35b07a3bd4805f275107592ef458b1e893c0e04d45aedaa19416cca5"
+command = ["python3", "-c", '''
+import base64, errno, json, os, signal, socket, ssl, threading, time
+
+DIRECTORY = os.environ.get("SOAK_IDENTITY_DIR", "/run/reliaburger/identity")
+PEER = os.environ["SOAK_MTLS_PEER"]
+PEER_HOST = os.environ.get("SOAK_MTLS_PEER_HOST")
+PORT = int(os.environ.get("SOAK_MTLS_PORT", "8443"))
+PEER_PORT = int(os.environ.get("SOAK_MTLS_PEER_PORT", str(PORT)))
+HEALTH_PORT = int(os.environ.get("SOAK_MTLS_HEALTH_PORT", "8080"))
+EVERY = float(os.environ.get("SOAK_MTLS_EVERY", "5"))
+ROUNDS = int(os.environ.get("SOAK_MTLS_ROUNDS", "0"))
+# A peer that refuses the handshake may answer with an alert, or just close.
+REASONS = {errno.EPERM: "eperm", errno.ECONNREFUSED: "refused", errno.ECONNRESET: "reset", errno.EPIPE: "reset",
+           errno.ETIMEDOUT: "timeout", errno.EHOSTUNREACH: "unreachable", errno.ENETUNREACH: "unreachable"}
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+
+
+def path(name):
+    return os.path.join(DIRECTORY, name)
+
+
+def own_identity():
+    # The token's subject is the workload's SPIFFE ID; the trust domain in
+    # it is the cluster's name.
+    payload = open(path("token")).read().strip().split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["sub"]
+
+
+def identity_of(app):
+    return own_identity().rsplit("/", 1)[0] + "/" + app
+
+
+def uris(certificate):
+    return [value for kind, value in certificate.get("subjectAltName", ()) if kind == "URI"]
+
+
+def context(server_side, present=True):
+    for attempt in range(3):
+        try:
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if server_side else ssl.PROTOCOL_TLS_CLIENT)
+            tls.check_hostname = False
+            tls.verify_mode = ssl.CERT_REQUIRED
+            tls.load_verify_locations(cafile=path("ca.pem"))
+            if present:
+                tls.load_cert_chain(path("cert.pem"), path("key.pem"))
+            return tls
+        except (OSError, ssl.SSLError):
+            # Bun replaces cert.pem, then key.pem: a load between the two
+            # finds them mismatched.
+            if attempt == 2:
+                raise
+            time.sleep(0.2)
+
+
+def handle(connection):
+    try:
+        connection.settimeout(10)
+        with context(True).wrap_socket(connection, server_side=True) as tls:
+            certificate = tls.getpeercert()
+            tls.recv(64)
+            if identity_of(PEER) in uris(certificate):
+                tls.sendall(("OK " + certificate["serialNumber"] + "\n").encode())
+            else:
+                tls.sendall(("FORBIDDEN " + (",".join(uris(certificate)) or "-") + "\n").encode())
+    except (OSError, ValueError, KeyError):
+        pass
+    finally:
+        connection.close()
+
+
+def health(connection):
+    try:
+        connection.settimeout(5)
+        connection.recv(1024)
+        connection.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n")
+    except OSError:
+        pass
+    finally:
+        connection.close()
+
+
+def serve(port, handler):
+    listener = socket.create_server(("", port), backlog=32)
+    while True:
+        connection, _ = listener.accept()
+        threading.Thread(target=handler, args=(connection,), daemon=True).start()
+
+
+def ask(host, port, app, present):
+    # One exchange: the verdict, the serial the server saw, the server's serial.
+    try:
+        raw = socket.create_connection((host, port), timeout=4)
+    except socket.gaierror:
+        return "dns", "-", "-"
+    except socket.timeout:
+        return "timeout", "-", "-"
+    except OSError as error:
+        return REASONS.get(error.errno, "error"), "-", "-"
+    serial = "-"
+    try:
+        with context(False, present).wrap_socket(raw) as tls:
+            certificate = tls.getpeercert()
+            serial = certificate.get("serialNumber", "-")
+            if identity_of(app) not in uris(certificate):
+                return "wrong-server", "-", serial
+            tls.sendall(b"HELLO\n")
+            answer = tls.recv(256).decode(errors="replace").split()
+    except ssl.SSLError as error:
+        return "tls-" + str(error.reason or "error").lower(), "-", serial
+    except socket.timeout:
+        return "timeout", "-", serial
+    except OSError as error:
+        return REASONS.get(error.errno, errno.errorcode.get(error.errno, "error").lower()), "-", serial
+    finally:
+        raw.close()
+    if not answer:
+        return "closed", "-", serial
+    if answer[0] == "OK" and len(answer) > 1:
+        return "ok", answer[1], serial
+    if answer[0] == "FORBIDDEN":
+        return "forbidden", "-", serial
+    return "other", "-", serial
+
+
+def round_line(name, run, seq):
+    own = own_identity()
+    host = PEER_HOST or PEER + "." + own.split("/ns/", 1)[1].split("/", 1)[0] + ".internal"
+    ok, client_serial, server_serial = ask(host, PEER_PORT, PEER, True)
+    anon, _, _ = ask(host, PEER_PORT, PEER, False)
+    # Its own certificate is a valid cluster identity, but not its peer's.
+    wrong, _, _ = ask("127.0.0.1", PORT, name, True)
+    return (f"SOAKMTLS {name} {run} {seq} {int(time.time())} ok={ok} anon={anon} wrong={wrong} "
+            f"cserial={client_serial} sserial={server_serial}")
+
+
+def main():
+    # The identity files appear once the council has signed the CSR.
+    while not all(os.path.exists(path(name)) for name in ("cert.pem", "key.pem", "ca.pem", "token")):
+        time.sleep(1)
+    name = own_identity().rsplit("/", 1)[1]
+    threading.Thread(target=serve, args=(PORT, handle), daemon=True).start()
+    threading.Thread(target=serve, args=(HEALTH_PORT, health), daemon=True).start()
+    run = os.urandom(6).hex()
+    seq = 0
+    while True:
+        seq += 1
+        try:
+            line = round_line(name, run, seq)
+        except Exception as error:
+            line = f"SOAKMTLS {name} {run} {seq} {int(time.time())} error={type(error).__name__}"
+        print(line, flush=True)
+        if ROUNDS and seq >= ROUNDS:
+            return
+        time.sleep(EVERY)
+
+
+main()
+''']
+port = 8443
+replicas = 1
+memory = "16Mi-64Mi"
+env = { SOAK_MTLS_PEER = "soak-mtls-a" }
+
+[app.soak-mtls-b.health]
+path = "/health"
+port = 8080
+interval = 2

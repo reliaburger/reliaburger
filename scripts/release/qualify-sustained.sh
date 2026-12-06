@@ -1856,8 +1856,8 @@ catalogue_pulse() {
     output=$evidence/snapshots/pulse-$(date +%s).json
     say 'catalogue pulse'
     open_window pulse
-    # Five groups, four at a time, 300 s each at most.
-    rel_budget=1800 rel --output json test --profile full-runc --filter volumes,image-registry,workload-identity,ingress,deployments \
+    # Six groups, four at a time, 300 s each at most.
+    rel_budget=1800 rel --output json test --profile full-runc --filter volumes,image-registry,workload-identity,ingress,deployments,firewall \
         --timeout 300s > "$output" 2>"$output.err" || result=$?
     event --phase pulse --exit "$result" --verdict "$([ "$result" -eq 0 ] && echo ok || echo fail)" --detail "${output##*/}"
     [ "$result" -eq 0 ] || record_failure pulse \

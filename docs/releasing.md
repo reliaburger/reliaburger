@@ -2171,6 +2171,19 @@ the real `curl … | sh` install against it on every host we advertise.
    on any node, cut or merge feature workloads before the final, since the
    gate tests the VM size users get.
 
+   The `network` feature (chunk B, on probation) runs probes that log a
+   line every 5 s, read at each heavy check: a caller `allow_from` lets
+   into another namespace and one it doesn't, on every node; an egress
+   probe that dials its own listed and unlisted ports and an outside
+   address; and an mTLS pair, `soak-mtls-a` and `soak-mtls-b`, that use
+   only their workload identity files. The record's Feature coverage rows
+   fail on an allowed path down for more than 60 s outside fault windows,
+   on any refused path that connects (faults included), on the allowed
+   caller missing a node, on too few refusals or exchanges (one every 20 s
+   of the run) and on fewer certificate renewals under live mTLS than one
+   an hour. The catalogue pulse runs the `firewall` group of `relish test`
+   too.
+
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
    `/v1/metrics`, and the checker fails the tier (`agent-loop-turn`) on any

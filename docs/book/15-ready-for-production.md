@@ -620,6 +620,77 @@ The test that matters most here is the dullest one: with no feature files, every
 it was. The workloads the harness applies are byte for byte the template's, `--plan` prints
 the same lines, and the record has no new section. Features may only add.
 
+### Who may connect, every five seconds
+
+The first feature to use those files is `network`: namespace isolation with `allow_from`,
+egress allowlists, and mutual TLS between two workloads. All three are rules about who may
+talk to whom, so they share one idea. Something tries every five seconds, from every node,
+and logs what happened.
+
+`soak-net-target` lives in namespace `soak-net` and lets one app in from outside it,
+`soak-callers/soak-net-allowed`. Two busybox callers in `soak-callers`, one per node, dial
+`soak-net-target.soak-net.internal:8080` with `wget` and log a verdict: `ok`, `eperm`,
+`refused`, `dns`, `timeout`, `http` or `other`. The allowed caller has to get through.
+The denied one has to get `eperm`, the error the connect hook returns when it refuses a
+connection on purpose. That distinction matters more than it looks. A denied caller that
+fails because DNS is down hasn't shown isolation working; it has shown nothing. So the
+record counts the EPERMs, and a run with too few of them fails the row, even if nothing
+ever connected.
+
+Egress took a detour. The plan said to list the target's VIP in the probe's allowlist and
+check that an unlisted VIP was refused. Reading `onion_connect.bpf.c` first saved us from
+writing a check that could only fail: the connect hook applies the allowlist to every
+destination *except* a VIP. A VIP is namespace isolation's business. So `soak-egress`
+dials its own container address instead, where it runs two listeners. Port 8080 is on its
+list (`10.0.0.0/8:8080`) and 8081 isn't. Both are its own, which isolation always allows,
+so whatever refuses 8081 can only be the allowlist. It also dials `1.1.1.1:443`, which it
+doesn't list. The hook refuses that at `connect()`, before a packet leaves, so the check
+doesn't need the internet. And it resolves a name each round, because an allowlist always
+lets the workload reach the node's DNS responder.
+
+The mTLS pair was the most interesting to build, because it's the first thing in the soak
+that uses a workload certificate the way a user would. Reliaburger puts a SPIFFE identity
+in `/run/reliaburger/identity/`: `cert.pem` and `key.pem` to present, `ca.pem` to verify
+the peer. The identity is the certificate's URI SAN, `spiffe://CLUSTER/ns/NS/app/NAME`,
+and there's no DNS name in it. That rules out the obvious tools. `curl` checks a host
+name, and won't check a URI. nginx can verify an upstream's name with `proxy_ssl_name`,
+but cuts the name at its first colon, as if it were a port, so `spiffe://…` becomes
+`spiffe`. Python's `ssl` module gets it right: verify the chain, turn host name checking
+off, and compare the peer's URI SAN from `getpeercert()` with the identity you expect.
+
+So `soak-mtls-a` (one per node) and `soak-mtls-b` (one) run the same short Python script.
+Each serves TLS on 8443 and admits only the other. Each round it makes three connections:
+to its peer with its certificate, which must answer `OK`; to its peer with no certificate,
+which must be refused; and to itself over loopback with its own certificate. That last one
+is a valid cluster identity, just not the one it admits, so it must answer `FORBIDDEN`. The
+script builds a new TLS context for every connection, reading the files as they are at
+that moment. A renewed certificate, or a trust bundle holding two Workload CAs during a CA
+rotation, is used at once, with nothing to reload. The server answers `OK` with the serial
+of the certificate it saw, so when that serial changes inside one run of the client, a
+renewal has gone through under live mTLS. The record counts those renewals.
+
+The checker's side has two jobs that sound simple. The first is not counting a line twice.
+The harness reads each probe's lines at every heavy check, with `relish logs --since` from
+two minutes before the last read, so the reads overlap on purpose. Every line carries a
+random run id (one per start) and a sequence number, so the checker keeps the highest
+sequence it has seen per run, skips anything at or below it, and counts a jump as missed
+lines. The second is "for more than 60 seconds outside fault windows". The checker only
+sees a window at its own checks, so the module keeps windows as intervals: from the last
+check before it saw one open until the harness's `window_closed_at`. A window that opened
+and closed between two checks shows up only as a newer `window_closed_at`, and becomes an
+interval too. A failure streak is then judged by the longest stretch of it that no window
+covers. A denied caller that connects, or a peer admitted without the right identity, gets
+no such grace: it fails at once, inside a window or not.
+
+The tests run the workloads' own scripts on the host. The busybox probes run with stand-in
+`wget`, `ip` and `httpd` commands, and a `sleep` that ends the loop after one round, and the
+mTLS script runs against a throwaway PKI shaped like the cluster's: a root, a Workload CA,
+leaves with only a URI SAN. They check the pair completes mutual TLS, refuses a peer signed
+by a CA outside the bundle and a server with the wrong identity, and picks up a renewed
+certificate from a second CA without a restart. The pulse also runs `relish test`'s
+`firewall` group now, which checks a listed and an unlisted caller, a changed list and a
+caller on another node at every pulse. Like every new check in 0.4.0's gate, the feature is on probation.
+
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
 process, not just a container. You tell it a binary path and it runs it. Obviously you don't
