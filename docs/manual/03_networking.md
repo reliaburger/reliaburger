@@ -242,7 +242,8 @@ lowest id, so the same command reaches the same instance every time. Without
 a namespace, the app is in `--namespace`'s (`default`). The ports are
 `<local>:<remote>`, `<port>` for the same port on both ends, or `:<remote>`
 for any free local one. The local port listens on `127.0.0.1`; `--address`
-changes that.
+changes that, and anyone who can reach the address you give it then uses
+the instance with your token's authority.
 
 It prints where it listens and which instance on which node it reaches,
 then runs until you press Ctrl-C. Every connection you make to the local
