@@ -189,12 +189,13 @@ jobs-shared-containers` and its siblings rerun them on your own cluster, and
 release, 0.2.0 ran 12 hours on a three-VM laptop cluster with apps, faults
 and upgrades at 4,600 accepted jobs a second, against 1,158 for 100 million a
 day ([record](qualification/2026-10-17-v0.2.0-job-qualification.md), [#668](https://github.com/reliaburger/reliaburger/issues/668)).
-0.2.8 ran host jobs for one real 24-hour day on three 4-vCPU VMs and accepted
-2,649,391,295 no-op tasks, 30,654 a second, with every node's Bun memory levelled off
-under its target and its leak check passing
-([record](qualification/2026-11-14-v0.2.8-memory-run.md)). The growth before
-it levelled was free memory the allocator kept after log queries, not live
-heap ([#1417](https://github.com/reliaburger/reliaburger/issues/1417)).
+0.3.5 ran host jobs for one real 24-hour day on three 4-vCPU VMs and accepted
+2,357,254,429 no-op tasks, 27,274 a second, with every node's Bun memory under
+its target and its leak check passing
+([record](qualification/2026-12-05-v0.3.5-day-run.md)). That's about 11% fewer
+than 0.2.8's day ([record](qualification/2026-11-14-v0.2.8-memory-run.md)), with
+Bun using more memory; the gap is under investigation
+([#2663](https://github.com/reliaburger/reliaburger/issues/2663)).
 
 **Self-upgrade.** `relish upgrade start` rolls a new `bun` across the cluster:
 workers first, then council members one at a time, leader last. The new binary
