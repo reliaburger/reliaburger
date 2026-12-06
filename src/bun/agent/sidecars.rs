@@ -540,6 +540,16 @@ struct SidecarRun {
     /// parked: never due again until its instance restarts with it, and its
     /// status says why. The app keeps running.
     refused: Option<String>,
+    /// The cgroup its current runtime runs in, once the firewall sync has
+    /// read it (#2727). Asking runc is a journalled `runc state` with an
+    /// fsync, too dear for every tick. Forgotten whenever the runtime may
+    /// have changed: a restarted sidecar is a new container in a new
+    /// cgroup.
+    #[cfg_attr(
+        not(any(test, all(feature = "ebpf", target_os = "linux"))),
+        allow(dead_code)
+    )]
+    cgroup: Option<u64>,
 }
 
 /// Every instance's sidecars on this node, and the restarts in flight.
@@ -635,6 +645,7 @@ impl Sidecars {
                     restarted_at: None,
                     relaunching: None,
                     refused: None,
+                    cgroup: None,
                 }
             })
             .collect();
@@ -683,6 +694,7 @@ impl Sidecars {
                 token.cancel();
             }
             run.due = None;
+            run.cgroup = None;
         }
     }
 
@@ -692,6 +704,7 @@ impl Sidecars {
         for run in self.by_parent.get_mut(parent).into_iter().flatten() {
             run.due = None;
             run.refused = None;
+            run.cgroup = None;
         }
     }
 
@@ -729,6 +742,7 @@ impl Sidecars {
         if run.due.is_some() || run.relaunching.is_some() {
             return false;
         }
+        run.cgroup = None;
         // Crashes far apart aren't a crash loop: the backoff starts over.
         if run
             .restarted_at
@@ -761,6 +775,7 @@ impl Sidecars {
     pub(super) fn begin_relaunch(&mut self, sidecar: &InstanceId, token: CancellationToken) {
         if let Some(run) = self.run_mut(sidecar) {
             run.relaunching = Some(token);
+            run.cgroup = None;
         }
     }
 
@@ -781,6 +796,7 @@ impl Sidecars {
             .relaunching
             .take()
             .is_some_and(|token| token.is_cancelled());
+        run.cgroup = None;
         run.restarts = run.restarts.saturating_add(1);
         run.restarted_at = succeeded.then_some(now);
         run.due = (!succeeded && !cancelled).then(|| now + sidecar_backoff(run.restarts));
@@ -794,6 +810,32 @@ impl Sidecars {
         if let Some(run) = self.run_mut(sidecar) {
             run.due = None;
             run.refused = Some(reason.to_string());
+            run.cgroup = None;
+        }
+    }
+
+    /// The cgroup `sidecar`'s current runtime runs in, if the firewall sync
+    /// has read it since that runtime started (#2727).
+    #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+    pub(super) fn cgroup_of(&self, sidecar: &InstanceId) -> Option<u64> {
+        self.by_parent
+            .values()
+            .flatten()
+            .find(|run| &run.id == sidecar)
+            .and_then(|run| run.cgroup)
+    }
+
+    /// Remember that `sidecar`'s current runtime runs in `cgroup`, until
+    /// that runtime changes. Ignored unless it should be running: a sidecar
+    /// that's down, restarting or parked has no current runtime to name.
+    #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+    pub(super) fn remember_cgroup(&mut self, sidecar: &InstanceId, cgroup: u64) {
+        if let Some(run) = self.run_mut(sidecar)
+            && run.due.is_none()
+            && run.relaunching.is_none()
+            && run.refused.is_none()
+        {
+            run.cgroup = Some(cgroup);
         }
     }
 
@@ -889,6 +931,27 @@ impl Sidecars {
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
+    /// The cgroup `sidecar` runs in, for the firewall sync: the one
+    /// remembered since its runtime started, or else the runtime's answer,
+    /// remembered from now on (#2727). An instance's own cgroup comes from
+    /// its egress binding; a sidecar has none, and asking runc on every
+    /// tick ran a journalled `runc state`, with an fsync, per sidecar per
+    /// sync. `None` means the runtime has no cgroup for it yet.
+    #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+    pub(super) async fn sidecar_cgroup(
+        &mut self,
+        sidecar: &InstanceId,
+    ) -> Result<Option<u64>, crate::grill::GrillError> {
+        if let Some(cgroup) = self.sidecars.cgroup_of(sidecar) {
+            return Ok(Some(cgroup));
+        }
+        let cgroup = self.supervisor.grill().workload_cgroup(sidecar).await?;
+        if let Some(cgroup) = cgroup {
+            self.sidecars.remember_cgroup(sidecar, cgroup);
+        }
+        Ok(cgroup)
+    }
+
     /// Register `parent`'s sidecars, with the definitions it launches them
     /// from, before the first is created. Answers the deploy worker's
     /// `RegisterSidecars`.
@@ -1657,5 +1720,48 @@ mod tests {
             .unwrap();
         assert_eq!(sidecars.running_beside(&parent), vec![proxy]);
         assert_eq!(sidecars.due(now), vec![(parent, logs)]);
+    }
+
+    /// #2727: a sidecar's cgroup is remembered only while that runtime
+    /// runs. Every change of runtime forgets it: an exit, a restart alone,
+    /// its instance stopping or restarting it, a refusal, a new
+    /// registration.
+    #[test]
+    fn a_sidecars_cgroup_is_forgotten_whenever_its_runtime_changes() {
+        let mut sidecars = Sidecars::default();
+        let (parent, proxy) = (id("web-0"), id("web-0__sidecar-proxy"));
+        sidecars.register(&parent, &proxy_spec()).unwrap();
+        let now = Instant::now();
+        let remembered = |sidecars: &mut Sidecars| {
+            sidecars.remember_cgroup(&proxy, 4101);
+            sidecars.cgroup_of(&proxy)
+        };
+
+        assert_eq!(remembered(&mut sidecars), Some(4101));
+        sidecars.mark_exited(&proxy, now);
+        assert_eq!(sidecars.cgroup_of(&proxy), None, "exited");
+        assert_eq!(remembered(&mut sidecars), None, "down: nothing to remember");
+        sidecars.begin_relaunch(&proxy, CancellationToken::new());
+        assert_eq!(remembered(&mut sidecars), None, "restarting");
+        sidecars.finish_relaunch(&proxy, true, now);
+        assert_eq!(sidecars.cgroup_of(&proxy), None, "restarted alone");
+
+        assert_eq!(remembered(&mut sidecars), Some(4101));
+        sidecars.cancel_relaunches(&parent);
+        assert_eq!(sidecars.cgroup_of(&proxy), None, "its instance stopped");
+
+        assert_eq!(remembered(&mut sidecars), Some(4101));
+        sidecars.started_with(&parent);
+        assert_eq!(sidecars.cgroup_of(&proxy), None, "started with its instance");
+
+        assert_eq!(remembered(&mut sidecars), Some(4101));
+        sidecars.park(&proxy, "refused");
+        assert_eq!(sidecars.cgroup_of(&proxy), None, "parked");
+        assert_eq!(remembered(&mut sidecars), None, "parked: not running");
+
+        sidecars.register(&parent, &proxy_spec()).unwrap();
+        assert_eq!(remembered(&mut sidecars), Some(4101));
+        sidecars.register(&parent, &proxy_spec()).unwrap();
+        assert_eq!(sidecars.cgroup_of(&proxy), None, "registered again");
     }
 }
