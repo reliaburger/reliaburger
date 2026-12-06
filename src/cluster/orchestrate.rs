@@ -3749,7 +3749,8 @@ const DEPLOY_TERMINAL_TIMEOUT: Duration = Duration::from_secs(300);
 /// a health wait, a drain and the stop hooks for every replica, twice over, since an aborted
 /// rollout restores the previous spec at the same pace (#692). A fixed five
 /// minutes gave up on a ten-replica share with a one-minute health timeout
-/// while it was still rolling.
+/// while it was still rolling. Each replacement may also wait up to a
+/// claim's patience for job work to give back its room (#2699).
 fn deploy_terminal_timeout(spec: &AppSpec) -> Duration {
     let config = crate::meat::deploy_types::DeployConfig::for_app(spec);
     let share = spec.replica_ordinals().len() as u32;
@@ -3763,7 +3764,8 @@ fn deploy_terminal_timeout(spec: &AppSpec) -> Duration {
     let per_replica = config
         .health_timeout
         .saturating_add(config.drain_timeout)
-        .saturating_add(stop);
+        .saturating_add(stop)
+        .saturating_add(crate::bun::execution_budget::CLAIM_PATIENCE);
     DEPLOY_TERMINAL_TIMEOUT.saturating_add(per_replica.saturating_mul(share.saturating_mul(2)))
 }
 
@@ -6436,13 +6438,14 @@ image = "web:v1"
             ))
             .unwrap()
         };
+        // Health 60 s, drain 30 s and a claim's 60 s patience, twice over.
         assert_eq!(
             deploy_terminal_timeout(&spec(1)),
-            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(180)
+            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(300)
         );
         assert_eq!(
             deploy_terminal_timeout(&spec(10)),
-            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(1800)
+            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(3000)
         );
     }
 
@@ -6458,7 +6461,7 @@ image = "web:v1"
         .unwrap();
         assert_eq!(
             deploy_terminal_timeout(&spec),
-            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(2 * (60 + 30 + 45 + 15))
+            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(2 * (60 + 30 + 45 + 15 + 60))
         );
     }
 

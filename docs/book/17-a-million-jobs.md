@@ -6043,6 +6043,121 @@ at placement: the cluster harness runs apps on the process runtime, which
 can't enforce resource limits and so refuses an app with requests before it
 gets to the budget. The agent test is where admission is proven.
 
+### Rolling replacements come first too
+
+"Apps first" covered every way an app replica lands on a node except one. The
+soak coverage plan's third fast pass on 0.3.5 found it (#2699). Its job
+campaign filled every node's budget from ten minutes in: 1,404 to 1,436 MiB of
+1,438 MiB, nearly all of it executors. From then on, every rolling replacement
+that landed on a full node failed straight away:
+
+```text
+RolloutFailed on rb-2ccb9c7e1d2e-3: node capacity cannot admit cpu=0m mem=16Mi;
+available cpu=445m mem=10Mi; rolled back — old instances preserved
+```
+
+A 16 MiB replacement, rolled back, on a node whose room was all job work. The
+soak's own rollouts got zero samples and five failures.
+
+Can you see why, from the last section? A fresh placement goes through
+`create_app_instances`, which asks `claim_for_app` what kind of refusal it is.
+A rolling or blue-green replacement goes through `reserve_rolling_instance`,
+which calls `Supervisor::reserve_execution`, and that one we'd left alone on
+purpose. Its comment said so: "A rolling replacement that can't start rolls
+back, so a refusal here is always a full one: it claims nothing." That was
+true of the code around it. The deploy worker turned any refusal into an
+abort, so a claim would only have held job work back for a rollout that had
+already given up. We wrote the rule down instead of questioning it.
+
+The fix has two halves. `reserve_execution` now does what fresh placement
+does:
+
+```rust
+let Some(lease) = self.budget.try_acquire_app(app, resources) else {
+    let available = self.budget.available();
+    return Err(BunError::Capacity {
+        requested: resources,
+        available,
+        kind: self.budget.claim_for_app(app, resources),
+    });
+};
+```
+
+`let ... else` is Rust's guard clause: if the pattern on the left doesn't
+match (here, if `try_acquire_app` returned `None`), the `else` block runs, and
+it must leave the function, so `lease` is always bound below it. The claim is
+`resources`, one replacement's request, not the whole share: a rolling deploy
+starts one replacement at a time, and the old replica it replaces is already
+counted among the apps. So the claim asks job work for exactly what the next
+step needs and nothing more.
+
+The other half is in the deploy worker, which used to give up on the first
+`Err`. `reserve_replacement` now asks again while the answer is `Yielding`:
+
+```rust
+let BunError::Capacity {
+    kind: CapacityRefusalKind::Yielding,
+    ..
+} = error
+else {
+    return Err(/* the refusal, and why the wait ended if there was one */);
+};
+// ...cancellation check, one progress line...
+tokio::time::sleep(YIELDING_ROOM_RETRY).await;
+```
+
+Every ask is an in-memory check on the agent's loop, so it asks every 500 ms
+rather than every 5 s as the placement reconciler does: the rollout is
+already waiting with someone watching it, and the claim keeps queued attempts
+out of the room in the meantime. What bounds the loop? The claim itself. It lapses `CLAIM_PATIENCE` after the first refusal,
+the next refusal is `Full` (the app is on cooldown), and the worker gives up
+with that refusal plus "job work on this node did not give back the room
+within 60s". The rollout then rolls back as it always did. A refusal that job
+work leaving couldn't fix, because other apps hold the room, is `Full` on the
+first ask and rolls back at once, also as before.
+
+One case needed thought: a deploy cancelled mid-wait. Its claim would sit
+there until it lapsed, and a lapsed claim puts the app on a five-minute
+cooldown, so the operator's next rollout, the one they cancelled to make,
+would be refused in full. So the worker holds the node's `ExecutionBudget`
+too, an `Arc` clone like the one the executors share, and calls
+`withdraw_app_claim` when it sees the cancellation. A claim withdrawn before
+it lapses leaves no cooldown.
+
+The leader's patience grew to match. `deploy_terminal_timeout` already gave
+each replica a health wait, a drain and its stop hooks, twice over for a
+rollback; it now adds `CLAIM_PATIENCE` to each, so a slow-yielding node isn't
+taken for a stalled deploy.
+
+Nothing about job work changes. The claim makes idle executors retire and busy
+ones retire after their command, exactly as for a fresh placement, and no
+running attempt is stopped. That's the answer to "does a task get lost or run
+twice?": nothing is pre-empted, so nothing is requeued, and `max_retries`
+never hears about it. `job_work_yielding_to_a_rolling_replacement_admits_every_attempt_once`
+checks the queue side. A running attempt holds the room and a second attempt
+waits behind it. The rollout claims the room; the running attempt ends; the
+replacement, not the queued attempt, gets the room (if the attempt had taken
+it, the replacement would wait out its claim and the test would fail on the
+rollback). The queued attempt is then admitted exactly once, when the old
+replica retires.
+
+The other tests follow the issue. `a_rolling_replacement_on_a_node_full_of_job_work_waits_for_it_to_yield`
+is the soak's failure in miniature: a replica of `web` and a running attempt
+fill a node, and a roll to `web:v2` must finish, after claiming exactly 500m
+and 64 MiB. Before the fix it rolled back at once. `a_rolling_replacement_with_no_job_work_to_yield_rolls_back_at_once`
+puts another app where the attempt was and checks the old behaviour holds:
+a full refusal, an immediate rollback, no wait and no claim. Two tests drive
+the worker by hand, answering its ops themselves:
+`a_replacement_job_work_never_makes_room_for_gives_up_with_the_reason` runs on
+the paused clock and answers yielding, yielding, full, and
+`a_cancelled_rollout_stops_waiting_for_job_work_and_drops_its_claim` checks
+the claim goes and leaves no cooldown behind.
+
+The lesson is about comments that state rules. "Always a full one" was a
+fact about the caller, written as if it were a fact about the world. When the
+caller's rule changed in #1967, the comment didn't, and it took a soak to
+notice.
+
 ### Retiring the batch engine from Chapter 12
 
 [Chapter 12](12-squeezing-every-drop.md) wired a batch engine: a leader-side `BatchTracker`,

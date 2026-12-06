@@ -603,10 +603,18 @@ retire when their command ends, and no new attempt or executor starts into the
 claimed room. Its placement reconciler retries every five seconds, and the
 replica starts as soon as the room is free. Running attempts are never stopped.
 
+A rolling or blue-green replacement gets the same treatment. When job work
+holds the room for the next replacement, the node claims that one
+replacement's request and the rollout waits, saying `waiting for job work on
+this node to make room for ...`, instead of rolling back. It goes on as soon as
+the room is free. If job work doesn't give it back within the minute, the
+rollout rolls back as before, and its error ends `job work on this node did not
+give back the room within 60s`. Cancelling the deploy drops the claim.
+
 If job work can't free enough (other apps hold the room, or the claim lapses
 after a minute), the agent reports the refusal and the leader moves the
 replica to another node; that node won't claim for the same app again for five
-minutes. The same report covers a replica that loses the race: jobs taking a
+minutes. A rollout that other apps leave no room for rolls back at once. The same report covers a replica that loses the race: jobs taking a
 node's room between the leader placing it and the node starting it. Capacity a
 job held returns to the budget only once its attempt has positively retired.
 
@@ -789,8 +797,8 @@ after old executors retire at startup. Losing the source binding stops its
 original runtime owner.
 
 Local packing is non-preemptive. Existing applications have reserved requests;
-rolling replacements also need free capacity. A refused new replica makes job
-work yield its room at the next task boundary (see "Apps and jobs share each
+rolling replacements also need free capacity. A refused new replica or rolling
+replacement makes job work yield its room at the next task boundary (see "Apps and jobs share each
 node"), but nothing running is stopped for it, and there's no DRF tenant
 fairness. Batch admission uses FIFO waiting so smaller tasks cannot repeatedly overtake
 a larger waiting request. This can leave capacity idle behind a large request. Reserve service capacity and allow

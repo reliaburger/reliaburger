@@ -166,6 +166,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             init_wait: self.init_wait,
             egress: self.egress_resolver(),
             secrets: self.secret_providers.clone(),
+            budget: self.execution_budget(),
         };
         let worker_task = tokio::spawn(async move {
             worker.run_deploy(config, forward_tx).await;

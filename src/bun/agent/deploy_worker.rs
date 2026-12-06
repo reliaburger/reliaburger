@@ -17,6 +17,13 @@ const INIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis
 /// process owner isn't helped by being asked twenty times a second.
 const INIT_UNANSWERED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// The pause before a rolling or blue-green replacement asks again for room
+/// job work on this node is giving back to it (#2699). Each ask is an
+/// in-memory check on the loop; the claim's own patience,
+/// [`CLAIM_PATIENCE`](crate::bun::execution_budget::CLAIM_PATIENCE), bounds
+/// how long the asking goes on.
+pub(super) const YIELDING_ROOM_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// How an init container's state reads ended, short of its deadline.
 enum InitEnd {
     /// It stopped: `None` if it exited 0, or why it failed.
@@ -51,6 +58,9 @@ pub(super) struct DeployWorker<G: Grill> {
     pub(super) egress: launch_evidence::EgressResolver,
     /// The node's secret providers, for `PROVIDER[...]` env values (#1123).
     pub(super) secrets: crate::sesame::secret_provider::SecretProviders,
+    /// The node's execution budget, so a cancelled deploy can drop the
+    /// claim its replacement left while job work made room (#2699).
+    pub(super) budget: std::sync::Arc<crate::bun::execution_budget::ExecutionBudget>,
 }
 
 /// The replacement instances a rollout, or the restoration of an aborted
@@ -1435,6 +1445,81 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         std::ops::ControlFlow::Continue(())
     }
 
+    /// Reserve room for the rolling or blue-green replacement `new_id`.
+    ///
+    /// Apps come first on node memory (#1967), and a replacement is an app
+    /// replica like any other (#2699). When job work holds the room, the
+    /// refusal is `Yielding` and the app holds a claim on just this
+    /// replacement's request: idle executors retire, busy ones retire when
+    /// their command ends, and no new job work starts into it. Nothing
+    /// running is stopped, so no task is retried or lost for it. This asks
+    /// again every [`YIELDING_ROOM_RETRY`] until the room is admitted. A
+    /// claim lapses [`CLAIM_PATIENCE`] after the first refusal, and the
+    /// next refusal is `Full`, so the wait is bounded; a `Full` refusal
+    /// (or any other error) ends it, and the rollout rolls back as before.
+    /// A cancelled deploy drops the claim and stops waiting.
+    ///
+    /// [`CLAIM_PATIENCE`]: crate::bun::execution_budget::CLAIM_PATIENCE
+    pub(super) async fn reserve_replacement(
+        &self,
+        new_id: &InstanceId,
+        app_name: &str,
+        namespace: &str,
+        spec: &AppSpec,
+        events: &mpsc::Sender<ApplyEvent>,
+    ) -> Result<Option<u16>, String> {
+        use crate::bun::execution_budget::{CLAIM_PATIENCE, CapacityRefusalKind};
+        let mut waited = false;
+        loop {
+            let error = match self
+                .ops
+                .reserve_rolling_instance(new_id, app_name, namespace, spec)
+                .await
+            {
+                Ok(port) => return Ok(port),
+                Err(error) => error,
+            };
+            let BunError::Capacity {
+                kind: CapacityRefusalKind::Yielding,
+                ..
+            } = error
+            else {
+                return Err(if waited && matches!(error, BunError::Capacity { .. }) {
+                    format!(
+                        "{error}; job work on this node did not give back the room within {}s",
+                        CLAIM_PATIENCE.as_secs()
+                    )
+                } else {
+                    error.to_string()
+                });
+            };
+            if self
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.cancellation_requested())
+            {
+                self.budget
+                    .withdraw_app_claim(&crate::meat::AppId::new(app_name, namespace));
+                return Err(format!(
+                    "deploy cancellation requested while job work made room for {}",
+                    new_id.0
+                ));
+            }
+            if !waited {
+                waited = true;
+                let _ = events
+                    .send(ApplyEvent::Progress {
+                        message: format!(
+                            "waiting for job work on this node to make room for {}: {error}",
+                            new_id.0
+                        ),
+                    })
+                    .await;
+            }
+            tokio::time::sleep(YIELDING_ROOM_RETRY).await;
+        }
+    }
+
     /// Start one rolling replacement under `new_id` from `spec`, wait for its
     /// health check, and publish it as a backend. Everything it reserves or
     /// learns goes into `started`, so an abort can clean it up. `Err` carries
@@ -1451,10 +1536,8 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         events: &mpsc::Sender<ApplyEvent>,
     ) -> Result<(), String> {
         let host_port = self
-            .ops
-            .reserve_rolling_instance(new_id, app_name, namespace, spec)
-            .await
-            .map_err(|error| error.to_string())?;
+            .reserve_replacement(new_id, app_name, namespace, spec, events)
+            .await?;
 
         started.ports.insert(new_id.clone(), host_port);
         started.prepared.push(new_id.clone());
@@ -2100,16 +2183,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 .await;
 
             let host_port = match self
-                .ops
-                .reserve_rolling_instance(&new_id, app_name, namespace, spec)
+                .reserve_replacement(&new_id, app_name, namespace, spec, events)
                 .await
             {
                 Ok(port) => port,
-                Err(error) => {
+                Err(message) => {
                     let _ = events
                         .send(ApplyEvent::Error {
                             status: None,
-                            message: error.to_string(),
+                            message,
                         })
                         .await;
                     new_failed = true;

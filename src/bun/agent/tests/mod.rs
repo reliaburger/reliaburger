@@ -925,6 +925,171 @@ async fn agent_with_web_beside_another_apps_lease() -> (
     (agent, grill, job)
 }
 
+/// An agent whose 1000m budget runs one 500m replica of `web`, with a
+/// running task attempt holding the other 500m: a node full of job work.
+/// Returns the attempt's lease; dropping it is the attempt ending.
+async fn agent_with_web_beside_a_job_attempt() -> (
+    TestAgent,
+    MockGrill,
+    crate::bun::execution_budget::ResourceLease,
+) {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    let budget = agent.execution_budget();
+    budget.set_capacity(crate::meat::Resources::new(1000, 1 << 30, 0));
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await);
+    let attempt = budget
+        .acquire(
+            crate::meat::Resources::new(500, 1 << 29, 0),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    (agent, grill, attempt)
+}
+
+/// Let the running attempt `attempt` end once `web` claims room on
+/// `budget`, as an attempt ends at its command's end, and return the claim
+/// it saw. `None` means no claim came within five seconds: the attempt is
+/// let go then anyway, so a test that expected one still finishes.
+async fn end_attempt_once_web_claims(
+    budget: std::sync::Arc<crate::bun::execution_budget::ExecutionBudget>,
+    attempt: crate::bun::execution_budget::ResourceLease,
+) -> Option<crate::meat::Resources> {
+    let web = crate::meat::AppId::new("web", "default");
+    let claim = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(claim) = budget.claim_of(&web) {
+                return claim;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .ok();
+    drop(attempt);
+    claim
+}
+
+fn waited_for_job_work(events: &[ApplyEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(event, ApplyEvent::Progress { message } if message.contains("waiting for job work"))
+    })
+}
+
+/// #2699: a rolling replacement on a node whose spare room job work held
+/// was refused as full and rolled back at once, however soon that job
+/// work would end. Now it claims the room as a fresh placement does
+/// (#1967), just one replacement's request, and waits: the running
+/// attempt isn't stopped, and the replacement starts once it ends.
+#[tokio::test]
+async fn a_rolling_replacement_on_a_node_full_of_job_work_waits_for_it_to_yield() {
+    let (mut agent, _grill, attempt) = agent_with_web_beside_a_job_attempt().await;
+    let budget = agent.execution_budget();
+    let ended = tokio::spawn(end_attempt_once_web_claims(budget.clone(), attempt));
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+    expect_complete(&events);
+    assert!(waited_for_job_work(&events), "{events:?}");
+    assert_eq!(
+        ended.await.unwrap(),
+        Some(crate::meat::Resources::new(500, 64 << 20, 0)),
+        "the replacement claims exactly its own request"
+    );
+    assert_eq!(
+        web_instances(&agent)
+            .into_iter()
+            .map(|(_, image)| image)
+            .collect::<Vec<_>>(),
+        vec!["web:v2".to_string()]
+    );
+    assert!(reported_refusals(&mut agent).await.is_empty());
+    assert_eq!(
+        budget.claim_of(&crate::meat::AppId::new("web", "default")),
+        None,
+        "admission drops the claim"
+    );
+}
+
+/// #2699: job work yields to a rolling replacement without losing or
+/// repeating a task. The running attempt runs to its own end: nothing
+/// stops it, so it is never retried. The attempt queued behind it doesn't
+/// take the room the replacement claims (if it did, the replacement
+/// would wait out its claim and roll back), and it isn't dropped either:
+/// it is admitted once, when the old replica retires and gives its room
+/// back.
+#[tokio::test]
+async fn job_work_yielding_to_a_rolling_replacement_admits_every_attempt_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (mut agent, _grill, running) = agent_with_web_beside_a_job_attempt().await;
+    let budget = agent.execution_budget();
+    let admissions = std::sync::Arc::new(AtomicUsize::new(0));
+    let request = crate::meat::Resources::new(500, 64 << 20, 0);
+    let queued = tokio::spawn({
+        let budget = budget.clone();
+        let admissions = admissions.clone();
+        async move {
+            let lease = budget.acquire(request, &CancellationToken::new()).await;
+            admissions.fetch_add(1, Ordering::SeqCst);
+            lease
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !budget.has_waiters() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the second attempt never queued");
+    let ended = tokio::spawn(end_attempt_once_web_claims(budget.clone(), running));
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+    expect_complete(&events);
+    assert!(ended.await.unwrap().is_some(), "no claim was made");
+
+    let lease = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+        .await
+        .expect("the queued attempt was never admitted")
+        .unwrap();
+    assert!(lease.is_some(), "the queued attempt was dropped");
+    assert_eq!(admissions.load(Ordering::SeqCst), 1);
+    assert_eq!(budget.job_reservations(), request);
+}
+
+/// #2699: only job work yields. With another app holding the room, no job
+/// work leaving would make the replacement fit, so the refusal is full:
+/// the rollout rolls back at once, without waiting, and leaves no claim
+/// holding job work back.
+#[tokio::test]
+async fn a_rolling_replacement_with_no_job_work_to_yield_rolls_back_at_once() {
+    let (mut agent, _grill, _other_app) = agent_with_web_beside_another_apps_lease().await;
+    let budget = agent.execution_budget();
+    let before = live_web_ids(&agent);
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+    assert!(
+        events.iter().any(|event| matches!(event,
+            ApplyEvent::Error { message, .. } if message.contains("node capacity cannot admit"))),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ApplyEvent::RolloutAborted {
+                rolled_back: true,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(!waited_for_job_work(&events), "{events:?}");
+    assert_eq!(live_web_ids(&agent), before);
+    assert_eq!(
+        budget.claim_of(&crate::meat::AppId::new("web", "default")),
+        None
+    );
+}
+
 /// An agent whose 1000m budget another app's lease holds whole, so a fresh
 /// deploy of `web` is refused outright. Returns the lease.
 async fn agent_with_a_full_budget() -> (
@@ -1892,6 +2057,142 @@ async fn producer_agent_releases_process_ports_and_exact_runc_addresses_only_aft
     }
 }
 
+/// A deploy worker on `agent`'s budget whose ops arrive on the returned
+/// receiver, for a test to answer by hand.
+fn worker_with_hand_driven_ops(
+    agent: &TestAgent,
+    grill: MockGrill,
+    operation: Option<crate::bun::deploy_operations::DeployOperationHandle>,
+) -> (DeployWorker<MockGrill>, mpsc::Receiver<DeployOp>) {
+    let (ops_tx, ops_rx) = mpsc::channel(64);
+    let worker = DeployWorker {
+        grill,
+        ops: DeployOps { tx: ops_tx },
+        drains: agent.drains.clone(),
+        operation,
+        stop_confirmation_timeout: agent.stop_confirmation_timeout,
+        init_wait: agent.init_wait,
+        egress: agent.egress_resolver(),
+        secrets: agent.secret_providers.clone(),
+        budget: agent.execution_budget(),
+    };
+    (worker, ops_rx)
+}
+
+fn capacity_refusal(kind: crate::bun::execution_budget::CapacityRefusalKind) -> BunError {
+    BunError::Capacity {
+        requested: crate::meat::Resources::new(500, 64 << 20, 0),
+        available: crate::meat::Resources::default(),
+        kind,
+    }
+}
+
+/// #2699: a replacement waits only while its refusal is yielding. Once the
+/// claim lapses unmet the node refuses it in full, and the rollout gives up
+/// with a reason that says job work didn't make room in time, after one
+/// progress line saying it was waiting.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_job_work_never_makes_room_for_gives_up_with_the_reason() {
+    use crate::bun::execution_budget::CapacityRefusalKind;
+    let (agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let (worker, mut ops_rx) = worker_with_hand_driven_ops(&agent, grill, None);
+    let spec = budgeted_web("web:v2", 1).app.remove("web").unwrap();
+    let id = crate::grill::InstanceIdentity::canary("default", "web", 1, 0).instance_id();
+    let (events_tx, mut events_rx) = mpsc::channel(16);
+    let mut answers = [
+        CapacityRefusalKind::Yielding,
+        CapacityRefusalKind::Yielding,
+        CapacityRefusalKind::Full,
+    ]
+    .into_iter();
+    let started = tokio::time::Instant::now();
+    let reserve = worker.reserve_replacement(&id, "web", "default", &spec, &events_tx);
+    tokio::pin!(reserve);
+    let mut asked = 0;
+    let result = loop {
+        tokio::select! {
+            result = &mut reserve => break result,
+            Some(op) = ops_rx.recv() => match op {
+                DeployOp::ReserveRollingInstance { reply, .. } => {
+                    asked += 1;
+                    let _ = reply.send(Err(capacity_refusal(answers.next().unwrap())));
+                }
+                other => panic!("unexpected op {}", other.name()),
+            },
+        }
+    };
+
+    let message = result.unwrap_err();
+    assert!(
+        message.ends_with("job work on this node did not give back the room within 60s"),
+        "{message}"
+    );
+    assert_eq!(asked, 3);
+    assert!(started.elapsed() >= super::deploy_worker::YIELDING_ROOM_RETRY * 2);
+    let mut progress = Vec::new();
+    while let Ok(event) = events_rx.try_recv() {
+        progress.push(event);
+    }
+    assert!(
+        matches!(progress.as_slice(), [ApplyEvent::Progress { message }] if message.contains("waiting for job work")),
+        "{progress:?}"
+    );
+}
+
+/// #2699: a deploy cancelled while its replacement waits for job work stops
+/// waiting and drops the claim, so job work isn't held back for a rollout
+/// that is no longer coming, and the app's next rollout isn't refused on a
+/// lapsed claim's cooldown.
+#[tokio::test]
+async fn a_cancelled_rollout_stops_waiting_for_job_work_and_drops_its_claim() {
+    use crate::bun::execution_budget::CapacityRefusalKind;
+    let (agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let budget = agent.execution_budget();
+    budget.set_capacity(crate::meat::Resources::new(1000, 1 << 30, 0));
+    let _attempt = budget
+        .acquire(
+            crate::meat::Resources::new(1000, 1 << 29, 0),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let web = crate::meat::AppId::new("web", "default");
+    let request = crate::meat::Resources::new(500, 64 << 20, 0);
+    assert_eq!(
+        budget.claim_for_app(&web, request),
+        CapacityRefusalKind::Yielding
+    );
+    let config = budgeted_web("web:v2", 1);
+    let tracker = crate::bun::deploy_operations::DeployOperationTracker::default();
+    let operation = tracker.start(&config).await.unwrap();
+    tracker.request_cancellation(operation.id()).await.unwrap();
+    let (worker, mut ops_rx) = worker_with_hand_driven_ops(&agent, grill, Some(operation));
+    let spec = config.app.get("web").unwrap().clone();
+    let id = crate::grill::InstanceIdentity::canary("default", "web", 1, 0).instance_id();
+    let (events_tx, _events_rx) = mpsc::channel(16);
+    let reserve = worker.reserve_replacement(&id, "web", "default", &spec, &events_tx);
+    tokio::pin!(reserve);
+    let result = loop {
+        tokio::select! {
+            result = &mut reserve => break result,
+            Some(op) = ops_rx.recv() => match op {
+                DeployOp::ReserveRollingInstance { reply, .. } => {
+                    let _ = reply.send(Err(capacity_refusal(CapacityRefusalKind::Yielding)));
+                }
+                other => panic!("unexpected op {}", other.name()),
+            },
+        }
+    };
+
+    assert!(result.unwrap_err().contains("cancellation"));
+    assert_eq!(budget.claim_of(&web), None);
+    assert_eq!(
+        budget.claim_for_app(&web, request),
+        CapacityRefusalKind::Yielding,
+        "a withdrawn claim leaves no cooldown behind"
+    );
+}
+
 fn pending_release() -> BunError {
     BunError::ProducerReleasePending {
         instance_id: InstanceId("default__web-0".into()),
@@ -2003,6 +2304,7 @@ async fn a_batch_of_retirements_waits_out_the_patience_once() {
         init_wait: agent.init_wait,
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
+        budget: agent.execution_budget(),
     };
     let ids: Vec<InstanceId> = (0..6)
         .map(|n| InstanceId(format!("default__web-{n}")))
@@ -2062,6 +2364,7 @@ async fn a_failed_retirement_in_a_batch_leaves_the_others_retired() {
         init_wait: agent.init_wait,
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
+        budget: agent.execution_budget(),
     };
     let retire = worker.retire_old_instances(&ids, std::time::Duration::ZERO);
     tokio::pin!(retire);
@@ -3468,6 +3771,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             init_wait: self.init_wait,
             egress: self.egress_resolver(),
             secrets: self.secret_providers.clone(),
+            budget: self.execution_budget(),
         };
         let events = events.clone();
         let mut task = tokio::spawn(async move { worker.run_deploy(config, events).await });
