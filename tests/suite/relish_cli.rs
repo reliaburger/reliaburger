@@ -678,6 +678,72 @@ spec:
     assert!(String::from_utf8_lossy(&output.stdout).contains("[app.web]"));
 }
 
+/// #2110: `relish import` reads a Compose file by its `services:` key, prints
+/// TOML that `relish apply` accepts, and reports the rest on stderr.
+#[cfg(feature = "kubernetes")]
+#[test]
+fn import_reads_a_compose_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let compose = dir.path().join("compose.yaml");
+    std::fs::write(
+        &compose,
+        r#"
+services:
+  web:
+    image: nginx:1.27
+    ports: ["8080:80"]
+    cap_add: [NET_ADMIN]
+"#,
+    )
+    .unwrap();
+    let path = compose.to_str().unwrap();
+
+    let output = run(&["import", "-f", path]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let toml = String::from_utf8_lossy(&output.stdout);
+    let config = reliaburger::config::Config::parse(&toml).unwrap();
+    assert_eq!(config.app["web"].port, Some(80));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("service/web → [app.web]"), "{stderr}");
+    assert!(stderr.contains("service/web cap_add"), "{stderr}");
+
+    let strict = run(&["import", "--strict", "-f", path]);
+    assert_eq!(strict.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(stderr.contains("1 dropped"), "{stderr}");
+}
+
+/// Compose merges override files in its own order, so `relish import` takes
+/// one Compose file at a time, and never beside Kubernetes YAML.
+#[cfg(feature = "kubernetes")]
+#[test]
+fn import_refuses_a_compose_file_beside_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let compose = dir.path().join("compose.yaml");
+    std::fs::write(&compose, "services:\n  web:\n    image: nginx:1.27\n").unwrap();
+    let service = dir.path().join("service.yaml");
+    std::fs::write(
+        &service,
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n",
+    )
+    .unwrap();
+
+    let output = run(&[
+        "import",
+        "-f",
+        compose.to_str().unwrap(),
+        "-f",
+        service.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("one Compose file at a time"), "{stderr}");
+}
+
 /// #1132: `export --strict` is the same CI gate as `import --strict`: a job
 /// whose egress rules Kubernetes can't carry must fail it, and the error says
 /// how many lines of each kind the report has.

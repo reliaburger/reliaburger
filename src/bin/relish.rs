@@ -1014,10 +1014,10 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Convert Kubernetes YAML manifests to Reliaburger TOML.
+    /// Convert Kubernetes YAML manifests or a Compose file to Reliaburger TOML.
     #[cfg(feature = "kubernetes")]
     Import {
-        /// Kubernetes YAML files to import.
+        /// Kubernetes YAML files, or one Compose file, to import.
         #[arg(short = 'f', long = "file", required = true)]
         files: Vec<PathBuf>,
         /// Exit non-zero if anything is approximated or dropped.
@@ -3272,7 +3272,9 @@ async fn main() -> ExitCode {
         } => commands::diff(path_a, path_b.as_deref(), cli.output),
         Command::Fmt { ref path, check } => commands::fmt(path, check, cli.output),
         #[cfg(feature = "kubernetes")]
-        Command::Import { ref files, strict } => commands::import_k8s(files, strict, cli.output),
+        Command::Import { ref files, strict } => {
+            commands::import_manifests(files, strict, cli.output)
+        }
         #[cfg(feature = "kubernetes")]
         Command::Export { ref file, strict } => commands::export_k8s(file, strict, cli.output),
         Command::Images { action: None } => commands::images(cli.output).await,

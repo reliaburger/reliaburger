@@ -1,0 +1,68 @@
+---
+source: src/relish/compose_import.rs
+expression: "render(&import(&fixture(\"web-postgres.yaml\")))"
+---
+[app.db]
+image = "postgres:16"
+replicas = 1
+
+[app.db.env]
+POSTGRES_DB = "shop"
+POSTGRES_PASSWORD = "shop"
+POSTGRES_USER = "shop"
+
+[[app.db.volumes]]
+path = "/var/lib/postgresql/data"
+
+[app.web]
+image = "ghcr.io/example/shop-web:1.4.2"
+args = [
+    "gunicorn",
+    "--bind",
+    "0.0.0.0:8000",
+    "shop.wsgi",
+]
+replicas = 2
+port = 8000
+
+[app.web.health]
+path = "/healthz"
+protocol = "http"
+interval = 15
+timeout = 3
+threshold_unhealthy = 5
+initial_delay = 20
+
+[app.web.env]
+DATABASE_URL = "postgres://shop:shop@db:5432/shop"
+DJANGO_DEBUG = "false"
+WORKERS = "4"
+
+[job.migrate]
+image = "ghcr.io/example/shop-web:1.4.2"
+command = [
+    "python",
+    "manage.py",
+    "migrate",
+    "--noinput",
+]
+run_before = ["app.web"]
+
+[job.migrate.env]
+DATABASE_URL = "postgres://shop:shop@db:5432/shop"
+
+# --- report ---
+Converted:
+  + service/web → [app.web]
+  + service/migrate → [job.migrate], run before app.web
+  + service/db → [app.db]
+
+Approximated (review recommended):
+  ~ service/web — healthcheck `curl -f http://localhost:8000/healthz` runs in the container; the node probes HTTP /healthz on port 8000 instead
+  ~ service/web — ports 8000:8000: the host port 8000 is not published; inside the cluster call it web:8000, and from outside add [app.web.ingress] for HTTP
+  ~ service/db — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.db] port if anything connects to it
+
+Dropped (no Reliaburger equivalent):
+  - service/web depends_on db: (service_healthy) Reliaburger starts apps independently: it routes to db only once db passes its health check, and restarts web if it exits, so web must retry until db answers
+  - service/migrate depends_on db: (service_healthy) Reliaburger starts apps independently: it routes to db only once db passes its health check, and restarts migrate if it exits, so migrate must retry until db answers
+  - service/db healthcheck: `pg_isready -U shop` runs a command in the container; Reliaburger health checks are HTTP probes from the node, so add [health] path by hand if the app serves one

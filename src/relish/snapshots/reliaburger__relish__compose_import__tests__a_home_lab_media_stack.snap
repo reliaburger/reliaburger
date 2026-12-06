@@ -1,0 +1,97 @@
+---
+source: src/relish/compose_import.rs
+expression: "render(&import(&fixture(\"media-stack.yaml\")))"
+---
+[app.jellyfin]
+image = "lscr.io/linuxserver/jellyfin:10.10.3"
+replicas = 1
+port = 8096
+
+[app.jellyfin.env]
+PGID = "${PGID:-1000}"
+PUID = "${PUID:-1000}"
+TZ = "Europe/London"
+
+[[app.jellyfin.volumes]]
+path = "/config"
+source = "/srv/stack/config/jellyfin"
+
+[[app.jellyfin.volumes]]
+path = "/data/media"
+source = "/srv/media"
+
+[app.qbittorrent]
+image = "lscr.io/linuxserver/qbittorrent:5.0.2"
+replicas = 1
+port = 8080
+
+[app.qbittorrent.env]
+PGID = "${PGID:-1000}"
+PUID = "${PUID:-1000}"
+TZ = "Europe/London"
+WEBUI_PORT = "8080"
+
+[[app.qbittorrent.volumes]]
+path = "/config"
+source = "/srv/stack/config/qbittorrent"
+
+[[app.qbittorrent.volumes]]
+path = "/downloads"
+
+[app.sonarr]
+image = "lscr.io/linuxserver/sonarr:4.0.11"
+replicas = 1
+port = 8989
+
+[app.sonarr.env]
+PGID = "${PGID:-1000}"
+PUID = "${PUID:-1000}"
+TZ = "Europe/London"
+
+[[app.sonarr.volumes]]
+path = "/config"
+source = "/srv/stack/config/sonarr"
+
+[[app.sonarr.volumes]]
+path = "/data/media"
+source = "/srv/media"
+
+[[app.sonarr.volumes]]
+path = "/downloads"
+
+# --- report ---
+Converted:
+  + service/jellyfin → [app.jellyfin]
+  + service/sonarr → [app.sonarr]
+  + service/qbittorrent → [app.qbittorrent]
+
+Approximated (review recommended):
+  ~ service/jellyfin — environment[0] uses ${PUID:-1000}: Compose fills that in from the shell or .env, but the TOML keeps it as written, so replace it with the value
+  ~ service/jellyfin — environment[1] uses ${PGID:-1000}: Compose fills that in from the shell or .env, but the TOML keeps it as written, so replace it with the value
+  ~ service/sonarr — environment[0] uses ${PUID:-1000}: Compose fills that in from the shell or .env, but the TOML keeps it as written, so replace it with the value
+  ~ service/sonarr — environment[1] uses ${PGID:-1000}: Compose fills that in from the shell or .env, but the TOML keeps it as written, so replace it with the value
+  ~ service/qbittorrent — environment[0] uses ${PUID:-1000}: Compose fills that in from the shell or .env, but the TOML keeps it as written, so replace it with the value
+  ~ service/qbittorrent — environment[1] uses ${PGID:-1000}: Compose fills that in from the shell or .env, but the TOML keeps it as written, so replace it with the value
+  ~ service/jellyfin — volume ./config/jellyfin:/config mounts the host directory /srv/stack/config/jellyfin: it must exist on every node that may run the app, and each node must allow it in [storage] allowed_host_paths
+  ~ service/jellyfin — volume /srv/media:/data/media:ro is read-only in Compose; Reliaburger mounts it read-write
+  ~ service/jellyfin — volume /srv/media:/data/media:ro mounts the host directory /srv/media: it must exist on every node that may run the app, and each node must allow it in [storage] allowed_host_paths
+  ~ service/jellyfin — ports 8096:8096: the host port 8096 is not published; inside the cluster call it jellyfin:8096, and from outside add [app.jellyfin.ingress] for HTTP
+  ~ service/sonarr — volume ./config/sonarr:/config mounts the host directory /srv/stack/config/sonarr: it must exist on every node that may run the app, and each node must allow it in [storage] allowed_host_paths
+  ~ service/sonarr — volume /srv/media:/data/media mounts the host directory /srv/media: it must exist on every node that may run the app, and each node must allow it in [storage] allowed_host_paths
+  ~ service/sonarr — ports 8989:8989: the host port 8989 is not published; inside the cluster call it sonarr:8989, and from outside add [app.sonarr.ingress] for HTTP
+  ~ service/qbittorrent — volume ./config/qbittorrent:/config mounts the host directory /srv/stack/config/qbittorrent: it must exist on every node that may run the app, and each node must allow it in [storage] allowed_host_paths
+  ~ service/qbittorrent — ports 8080:8080: the host port 8080 is not published; inside the cluster call it qbittorrent:8080, and from outside add [app.qbittorrent.ingress] for HTTP
+  ~ service/sonarr — volume downloads is shared with service/qbittorrent: each app gets its own managed directory, so they no longer see each other's files; mount one host directory in both instead
+  ~ service/qbittorrent — volume downloads is shared with service/sonarr: each app gets its own managed directory, so they no longer see each other's files; mount one host directory in both instead
+
+Dropped (no Reliaburger equivalent):
+  - compose name: the apps go into the default namespace; set `namespace` on each to keep this project apart
+  - compose networks.media: every app in a namespace reaches every other; separate apps with namespaces and `allow_from`
+  - service/jellyfin labels: apps have no labels; a reverse proxy's routing labels become [app.jellyfin.ingress]
+  - service/jellyfin devices: capabilities, devices and sysctls go in [app.jellyfin.runtime], which needs host-exec and a node that allows them
+  - service/jellyfin ports 8920:8920: an app has one port
+  - service/jellyfin ports 7359:7359/udp: Reliaburger services are TCP only
+  - service/jellyfin ports 1900:1900/udp: Reliaburger services are TCP only
+  - service/qbittorrent networks media: every app in a namespace reaches every other by name; separate apps with namespaces and `allow_from`
+  - service/qbittorrent ports 6881:6881: an app has one port
+  - service/qbittorrent ports 6881:6881/udp: Reliaburger services are TCP only
