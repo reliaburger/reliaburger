@@ -636,8 +636,8 @@ promises more, each with its issue.
   ([#1679](https://github.com/reliaburger/reliaburger/issues/1679)). Candidate 2 passed the full gate
   with two accepted agent-loop turns, one in each jobs soak, of 1,061 ms and
   1,221 ms against the 1 s budget
-  ([#2565](https://github.com/reliaburger/reliaburger/issues/2565), which
-  moves to 0.4.1); candidate 1's build failed on a dependency yanked after
+  ([#2565](https://github.com/reliaburger/reliaburger/issues/2565), closed
+  by the blocking-call rule that shipped in 0.3.5); candidate 1's build failed on a dependency yanked after
   the freeze
   ([closure](qualification/2026-12-03-v0.3.5-release-closure.md)). The Wyse
   lab's exit test
