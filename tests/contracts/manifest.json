@@ -9417,7 +9417,8 @@
       "supported_paths": [
         "With no free room on any node, the leader places the replica on the node with the most room after apps (placement.jobs_yield_to_apps).",
         "A node that refuses an app it could fit by draining job work claims the room: idle executors retire, busy ones retire after their command, and no new job work takes it; the refusal isn't reported, and the reconciler retries every 5 s.",
-        "The claim ends when the app is admitted or leaves, or lapses 60 s after the first refusal into a reported full refusal and a 5-minute cooldown."
+        "The claim ends when the app is admitted or leaves, or lapses 60 s after the first refusal into a reported full refusal and a 5-minute cooldown.",
+        "A rolling or blue-green replacement refused for room job work holds claims one replacement's request and waits for it, rolling back only once the claim lapses (#2699)."
       ],
       "refused_paths": [
         "Room other apps hold never yields: a node full of apps is still no room.",

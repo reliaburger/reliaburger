@@ -226,10 +226,14 @@ impl<G: Grill> WorkloadSupervisor<G> {
         self.budget.clone()
     }
 
-    /// Reserve an adopted execution before enabling new task admission.
+    /// Reserve a rolling or blue-green replacement's request.
     ///
-    /// A rolling replacement that can't start rolls back, so a refusal
-    /// here is always a full one: it claims nothing.
+    /// A refusal job work could make room for claims that room, as a fresh
+    /// placement's does (#1967, #2699): the refusal is `Yielding`, and the
+    /// deploy worker asks again while job work gives the room back. The
+    /// claim names this one replacement's request, all the rollout needs
+    /// here at a time. A refusal job work leaving couldn't fix is `Full`
+    /// and claims nothing.
     pub(crate) fn reserve_execution(
         &mut self,
         id: InstanceId,
@@ -239,14 +243,14 @@ impl<G: Grill> WorkloadSupervisor<G> {
         if self.resource_leases.contains_key(&id) {
             return Ok(());
         }
-        let lease = self
-            .budget
-            .try_acquire_app(app, resources)
-            .ok_or(BunError::Capacity {
+        let Some(lease) = self.budget.try_acquire_app(app, resources) else {
+            let available = self.budget.available();
+            return Err(BunError::Capacity {
                 requested: resources,
-                available: self.budget.available(),
-                kind: super::execution_budget::CapacityRefusalKind::Full,
-            })?;
+                available,
+                kind: self.budget.claim_for_app(app, resources),
+            });
+        };
         self.resource_leases.insert(id, lease);
         Ok(())
     }

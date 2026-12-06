@@ -1629,6 +1629,12 @@ off to 300 s. The leader places apps on free room first. Only when no node has
 free room for a replica does its yield pass count job reservations as free,
 skip nodes that refused the app outright, and place the replica on the node
 with the most room after apps (decision rule `placement.jobs_yield_to_apps`).
+A rolling or blue-green replacement refused for room job work holds claims
+that one replacement's request the same way (#2699); the deploy worker asks
+again every 500 ms until it's admitted, the claim lapses into a full refusal
+and the rollout rolls back, or the deploy is cancelled, which withdraws the
+claim. The leader's wait for a node's deploy allows each replica a claim's
+patience on top of its health, drain and stop time.
 
 Workers persist control provenance (recovery epoch, leadership term, committed
 log index) and highest chunk generation. Task outcomes stream into checksummed
