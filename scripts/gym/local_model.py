@@ -548,6 +548,7 @@ def main():
             "cost_usd": 0,
             "cost_note": "a local model: no API spend",
             **session.meta(),
+            "num_turns": session.turns,
         }
         Path(os.environ["GYM_SOLVER_META"]).write_text(json.dumps(meta, indent=2) + "\n")
     if stop == "timeout":
