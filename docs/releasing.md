@@ -1859,6 +1859,22 @@ the real `curl … | sh` install against it on every host we advertise.
    `probation=true` for a check's first gate, when it's recorded as
    `FAIL (probation)` and the install goes on. `--agent` runs none of them.
 
+   `staged/20-agent.sh` (chunk H1, on probation for 0.4.0) is the agent
+   steps: agent tokens (a read-only and a deployer agent token, each refused
+   a direct `apply`, the refusals audited as an agent's), `relish agent`
+   (`context`, `diagnose`, `logs`, `manual search` and `source grep` answer
+   `ok` inside 24 KiB with no `source_mismatch:`), `relish mcp` (driven by
+   [`staged_mcp_client.py`](../scripts/release/staged_mcp_client.py): its
+   tools, none that writes, `diagnose` under the token it made for itself,
+   and a `propose` call with the read-only token refused), `relish agent
+   report` against `gate-leaky`'s planted secrets, `relish agent setup` in a
+   throwaway `HOME`, a proposal to scale `frontend` approved and undone, the
+   timeline after a `relish fault kill`, and `relish gym run --solver
+   baseline` on one scenario (`AGENT_GYM_SCENARIOS` names others). It calls
+   no model, adds several minutes, and leaves the cluster as the tour did.
+   [`staged_agent_check.py`](../scripts/release/staged_agent_check.py) turns
+   what each step saved into its verdicts.
+
    Run it at least twice for V04: once with nothing cached (the script
    always starts empty) and again for repeatability.
 
