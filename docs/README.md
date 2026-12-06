@@ -231,7 +231,7 @@ at your own cluster (`relish test`), and a soak that installs the signed
 release the way you would on three VMs and then breaks it for hours. A
 [Beta](https://reliaburger.com/features#agents-agent-gym) agent gym breaks
 throwaway clusters in ways it knows and scores whatever diagnoses them, an AI
-agent included, against the ground truth (`make test-gym`, from 0.2.7; Claude Code plugs in with `scripts/gym/claude_code.py`, and an open model in Ollama with `scripts/gym/local_model.py`).
+agent included, against the ground truth (`make test-gym`, from 0.2.7; Claude Code plugs in with `scripts/gym/claude_code.py`, and an open model in Ollama or llama.cpp with `scripts/gym/local_model.py`).
 `relish gym run` runs the same scenarios against your
 own agent in a staging namespace of your own cluster, and cleans up after
 itself ([testing your agent](manual/05_chaos.md#testing-your-agent-on-your-cluster)). CI
