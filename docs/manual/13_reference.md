@@ -516,7 +516,7 @@ can't run the command at all, with an `error:` line on stderr.
 It prints at most 1 MiB of the command's output; longer output is cut and
 ends with the line `[output cut at 1 MiB]`.
 
-`relish port-forward` exits `0` when you stop it with Ctrl-C, and `1` with
+`relish port-forward` (0.3.6, not in 0.3.5) exits `0` when you stop it with Ctrl-C, and `1` with
 `error: the forward has closed: ...` when its instance stops or is replaced.
 It exits `1` before it listens when it can't find a running instance, when
 the node refuses (`403` for a token that can't exec into the app, `400` for
@@ -636,6 +636,7 @@ See [networking and ingress](03_networking.md).
 
 - `relish resolve <NAME>`: Resolve a service name to its VIP and backends
 - `relish routes`: Show ingress routing table
+- `relish port-forward <TARGET> <PORTS>`: Forward a local port to a port of one running instance, tunnelled over the API connection. TCP only; it runs until Ctrl-C, or until the instance stops or is replaced *(0.3.6, not in 0.3.5)*
 
 ### Watch what's running
 
