@@ -1632,6 +1632,7 @@ exec, attach or port-forward, from the solver's account, allowed or refused.
 | Command | What it does |
 |---|---|
 | `scripts/gym/k8s/lab.sh tools`, then `create` | Download and check the pinned tools, then create the VMs (once). `GYM_LAB_PREFIX=bench-gymk8s` names them `bench-gymk8s-1` to `-3` instead of `gymk8s-*`; set it for `gym.py` too |
+| `GYM_INSTANCE=N lab.sh create`, then `gym.py run\|bench --instance N` | One of several passes at once on one host (#1679): instance N (2 to 9) gets VMs `gymk8s-N-1` to `-3`, API server port 16443 + N − 1, Reliaburger ports from 29400 + 100 × (N − 1) and its own planted build; no instance is instance 1, today's names |
 | `gym.py run --platform k8s --solver SOLVER --runs 5 --out DIR` | The ports on the lab; `SOLVER` is `scripted`, or `command:` with `scripts/gym/claude_code.py` (`GYM_PLATFORM=k8s` is set for it) |
 | `gym.py compare --out RECORD RESULTS...` | One table per scenario, every solver on both platforms, with timings, cost and transcript links |
 

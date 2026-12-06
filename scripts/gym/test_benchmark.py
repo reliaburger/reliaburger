@@ -47,7 +47,7 @@ def agent_solver():
     return solvers.CommandSolver([sys.executable, str(AGENT)])
 
 
-def bench_on_fakes(platform, scenario_ids, out, solver=None, audit=()):
+def bench_on_fakes(platform, scenario_ids, out, solver=None, audit=(), **extra):
     """`gym.bench` with the fake cluster and the scripted agent."""
     directory = Path(out).parent
     if platform == "k8s":
@@ -70,6 +70,7 @@ def bench_on_fakes(platform, scenario_ids, out, solver=None, audit=()):
         make_cluster=lambda nodes, work_dir: next(clusters), relish=relish, tools=tools,
         timeout=60, sleep=lambda seconds: None,
         versions={"k3s": "v1.37.2+k3s1"} if platform == "k8s" else {"relish": "relish 0.0.0-test"},
+        **extra,
     )
 
 
@@ -232,6 +233,28 @@ class DryRun(unittest.TestCase):
         self.assertEqual(plan["runs_per_scenario"], 2)
         self.assertIn(code, (0, 1))
 
+    def test_the_dry_run_plans_the_instances_own_ports_and_build(self):
+        with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": "/t/target"}):
+            os.environ.pop("GYM_INSTANCE", None)
+            _, alone = self.dry_run(*self.binaries())
+            _, second = self.dry_run("--instance", "2", *self.binaries())
+        self.assertEqual(alone["instance"], {"id": 1, "port_base": 29400,
+                                             "plant_target_dir": "/t/target-planted"})
+        self.assertEqual(second["instance"], {"id": 2, "port_base": 29500,
+                                              "plant_target_dir": "/t/target-planted-2"})
+
+    def test_the_k8s_dry_run_plans_the_instances_own_lab(self):
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("GYM_INSTANCE", None)
+            os.environ.pop("GYM_LAB_PREFIX", None)
+            _, alone = self.dry_run("--platform", "k8s")
+            _, third = self.dry_run("--platform", "k8s", "--instance", "3")
+        self.assertEqual(alone["instance"], {"id": 1, "lab_vms": ["gymk8s-1", "gymk8s-2", "gymk8s-3"],
+                                             "api_server": "https://127.0.0.1:16443"})
+        self.assertEqual(third["instance"], {"id": 3,
+                                             "lab_vms": ["gymk8s-3-1", "gymk8s-3-2", "gymk8s-3-3"],
+                                             "api_server": "https://127.0.0.1:16445"})
+
 
 class Settings(unittest.TestCase):
     """--effort, --budget-usd and --binary-source on `gym.py bench` (#2558)."""
@@ -322,6 +345,17 @@ class Bench(unittest.TestCase):
         self.assertEqual(written["summary"]["crash-loop"]["correct"], 1)
         self.assertTrue((out / "results.json").is_file())
         self.assertTrue((out / "record.md").is_file())
+
+    def test_the_result_records_the_platform_instance_it_ran_on(self):
+        alone, problems = bench_on_fakes("reliaburger", ["crash-loop"], self.directory / "alone")
+        self.assertEqual(problems, [])
+        self.assertEqual(alone["host"]["instance"], 1)
+        shared, problems = bench_on_fakes("k8s", ["crash-loop"], self.directory / "shared",
+                                          instance=3)
+        self.assertEqual(problems, [])
+        self.assertEqual(shared["host"]["instance"], 3)
+        record = (self.directory / "shared" / "record.md").read_text()
+        self.assertIn("platform instance 3", record)
 
     def test_the_same_agent_runs_the_same_task_on_kubernetes(self):
         document, problems = bench_on_fakes("k8s", ["crash-loop"], self.directory / "k8s")

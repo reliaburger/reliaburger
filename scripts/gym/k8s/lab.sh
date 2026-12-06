@@ -6,8 +6,11 @@
 # are gym-1, gym-2 and gym-3, as on the gym's Reliaburger clusters. The
 # solver reaches the API server at https://127.0.0.1:16443 with a read-only
 # service account (rbac.yaml); the admin kubeconfig never leaves gymk8s-1.
+# GYM_INSTANCE (1 to 9) gives several benchmark passes a lab each on one
+# host: instance N runs gymk8s-N-1 to -3 with its API server on 16443 + N - 1
+# (instance 1, or none, is the lab above), as scripts/gym/instance.py derives.
 # GYM_LAB_PREFIX renames the VMs (bench-gymk8s gives bench-gymk8s-1 to -3);
-# k8s_cluster.py reads the same variable.
+# k8s_cluster.py reads the same variables.
 #
 #   lab.sh tools              download and check kubectl, the Kubernetes MCP
 #                             server, k3s and its images into $GYM_K8S_HOME
@@ -32,7 +35,21 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GYM_K8S_HOME=${GYM_K8S_HOME:-$HOME/github/rb-wt/gym-k8s}
 LIMACTL=${GYM_LIMACTL:-limactl}
 DRY_RUN=${GYM_LAB_DRY_RUN:-}
-PREFIX=${GYM_LAB_PREFIX:-gymk8s}
+# The instance names everything this lab owns that another lab on the same
+# host would otherwise share: the VMs, the API server's host port and the
+# workload image's copy in $GYM_K8S_HOME. The downloaded tools stay shared.
+INSTANCE=${GYM_INSTANCE:-1}
+case "$INSTANCE" in
+    [1-9]) ;;
+    *) echo "lab: refusing GYM_INSTANCE=$INSTANCE: use a number from 1 to 9" >&2; exit 1 ;;
+esac
+if [ "$INSTANCE" = 1 ]; then
+    PREFIX=${GYM_LAB_PREFIX:-gymk8s}
+    GYM_IMAGE_TAR=$GYM_K8S_HOME/k3s/gym-image.tar
+else
+    PREFIX=${GYM_LAB_PREFIX:-gymk8s-$INSTANCE}
+    GYM_IMAGE_TAR=$GYM_K8S_HOME/k3s/gym-image-$INSTANCE.tar
+fi
 # A plain lowercase name, so it can't smuggle a shell word into a command or
 # name the shared reliaburger-* development VMs.
 case "$PREFIX" in
@@ -40,7 +57,7 @@ case "$PREFIX" in
 esac
 SERVER=$PREFIX-1
 VMS=("$PREFIX-1" "$PREFIX-2" "$PREFIX-3")
-API_PORT=16443
+API_PORT=$((16443 + INSTANCE - 1))
 # The kubelet's grace before the node controller marks a silent node
 # NotReady, set rather than left to the default, so the partition
 # scenario's settle (70 s) is long enough on any k3s.
@@ -181,9 +198,9 @@ command_create() {
     # One k3s install to pull the workload image, exported for every reset.
     command_reset_nodes 1
     on "$SERVER" "k3s ctr images pull $GYM_IMAGE && k3s ctr images export /opt/gym/images/gym-image.tar $GYM_IMAGE"
-    run "$LIMACTL" copy "$SERVER:/opt/gym/images/gym-image.tar" "$GYM_K8S_HOME/k3s/gym-image.tar"
+    run "$LIMACTL" copy "$SERVER:/opt/gym/images/gym-image.tar" "$GYM_IMAGE_TAR"
     for vm in "${VMS[@]:1}"; do
-        run "$LIMACTL" copy "$GYM_K8S_HOME/k3s/gym-image.tar" "$vm:/tmp/gym-image.tar"
+        run "$LIMACTL" copy "$GYM_IMAGE_TAR" "$vm:/tmp/gym-image.tar"
         on "$vm" "install -m 0644 /tmp/gym-image.tar /opt/gym/images/gym-image.tar"
     done
     say "created ${VMS[*]}; the API server is at https://127.0.0.1:$API_PORT"
@@ -276,5 +293,5 @@ case "${1:-}" in
         command_reset_nodes "${3:-}" ;;
     versions) command_versions ;;
     delete) command_delete ;;
-    *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

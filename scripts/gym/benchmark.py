@@ -255,11 +255,14 @@ def gym_commit(repository=REPOSITORY):
     return head.stdout.strip() + ("-dirty" if dirty.stdout.strip() else "")
 
 
-def host():
+def host(instance=1):
+    """The machine a pass ran on, and its platform instance there (instance.py):
+    above 1, other passes may have run on the same host at the same time."""
     return {
         "machine": platform_module.machine(),
         "system": f"{platform_module.system()} {platform_module.release()}",
         "python": platform_module.python_version(),
+        "instance": instance,
     }
 
 
@@ -499,7 +502,7 @@ def build(document, pass_dir, scenarios, set_name, solver_spec, solver_kind, ver
             "budgets_usd": dict(sorted(budgets.items())),
             "cost_reported_by": reported_by,
         },
-        "host": host(),
+        "host": host(context.get("instance", 1)),
         "date": date or context.get("date"),
         "runs": runs,
         "summary": summarise(runs),
