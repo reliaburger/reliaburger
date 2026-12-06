@@ -329,7 +329,7 @@ class JobQualification(unittest.TestCase):
     def test_node_faults_reach_every_node_within_the_fast_hour(self):
         code,lines,_=self.plan("--tier","fast")
         self.assertEqual(code,0)
-        placed=[(line[3],line[5]) for line in lines[1:] if line[2]=="node-fault"]
+        placed=[(line[3],line[5]) for line in lines[1:] if line[0]=="cycle" and line[2]=="node-fault"]
         self.assertEqual([kind for kind,_ in placed],["delay","disk-full","slow-fsync"]*2)
         # The first three put one kind on each node; the next three move each kind on.
         self.assertEqual({node for _,node in placed[:3]},{"1","2","3"})
@@ -348,8 +348,8 @@ class JobQualification(unittest.TestCase):
         self.assertEqual(code,0)
         header=dict(zip(lines[0][::2],lines[0][1::2]))
         self.assertEqual((header["tier"],header["schedule"],header["duration"],header["target-rate"]),("final","full","28800","2000"))
-        self.assertEqual(sum(1 for line in lines[1:] if line[2]=="node-fault"),8)
-        specials=[line[3] for line in lines[1:] if line[2]=="special"]
+        self.assertEqual(sum(1 for line in lines[1:] if line[0]=="cycle" and line[2]=="node-fault"),8)
+        specials=[line[3] for line in lines[1:] if line[0]=="cycle" and line[2]=="special"]
         self.assertEqual(sorted(set(specials)),["all-off","graceful-stop","quorum-loss"])
 
     def test_the_final_plans_cycles_and_run_budget_fit_together(self):
