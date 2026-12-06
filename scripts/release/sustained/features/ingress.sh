@@ -45,7 +45,7 @@ ingress_ws_manifest() {
     sed "s/@VERSION@/$1/" <<'TOML'
 [app.soak-ws]
 image = "ghcr.io/stefanprodan/podinfo@sha256:ec73780a8425f59ea49f5bc8cdff0d598805a224fbaa1f86c67a244f250fa9da"
-args = ["--port=9898"]
+command = ["./podinfo", "--port=9898"]
 port = 9898
 replicas = 2
 memory = "32Mi-64Mi"
