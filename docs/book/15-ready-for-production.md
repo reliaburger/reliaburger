@@ -616,6 +616,25 @@ tour's own `step` helper, which adds a Tour row, and reports each thing it prove
 `feature_check FEATURE CHECK PASS|FAIL`, which adds a row to a "Feature steps" table and
 fails the install on a FAIL.
 
+The first real step file is `staged/20-agent.sh`, and it's the agent's side of the tour.
+Everything an AI agent meets gets tried on the candidate's own cluster: a read-only agent
+token that reads but can't apply, and a deployer one that can't either; `relish agent`'s
+envelope from five commands; `relish mcp` through a client; a bug report drafted against
+`gate-leaky`, an app that logs a token and keeps a made-up API key in its environment;
+`relish agent setup` in a throwaway `HOME`; a proposal to scale `frontend`, approved, then
+undone; a Smoker kill that the timeline has to explain; and one gym scenario with the
+scripted baseline. No model runs, and nothing costs money.
+
+Two choices there are worth a sentence each. The MCP client is a page of standard-library
+Python (`staged_mcp_client.py`), not an SDK: MCP over stdio is JSON-RPC with one message a
+line, and a client we wrote ourselves can't paper over a protocol slip the way a forgiving
+library might. And the tokens never appear on a command line. The step passes them in
+`RELIABURGER_TOKEN`, because the Tour table copies each command line into a record that
+ends up in `docs/qualification/`, and a secret in a public repository is the kind of leak
+that doesn't come back. The step also puts the cluster back as it found it (tokens
+revoked, `frontend` at three, `gate-leaky` gone), so a `--keep` run still hands the soak
+the cluster it expects.
+
 The test that matters most here is the dullest one: with no feature files, everything is as
 it was. The workloads the harness applies are byte for byte the template's, `--plan` prints
 the same lines, and the record has no new section. Features may only add.
