@@ -228,6 +228,16 @@ A sidecar is a container that runs beside every instance of an app for the
 instance's whole life: a proxy in front of it, a log shipper reading its
 files, an adapter for a protocol it doesn't speak.
 
+> **Known issue in 0.3.5
+> ([#2693](https://github.com/reliaburger/reliaburger/issues/2693)), fixed in
+> 0.4.0.** On a Linux node with eBPF, a node running an app with a sidecar
+> can't restart Bun: after a crash, a `systemctl restart` or `relish upgrade`,
+> every start fails with `cannot restore workload ownership: kernel source
+> entries have no original ownership`. Until 0.4.0, don't run sidecars on
+> eBPF nodes you need to keep. A node already stuck comes back only when it's
+> wiped and enrolled again, or with a fresh cluster; 0.4.0 starts a fresh
+> cluster anyway.
+
 ```toml
 [app.api]
 image = "ghcr.io/example/api:1.4.2"

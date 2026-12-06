@@ -808,6 +808,12 @@ What's still missing, with its issue where one exists. The
 [whitepaper](whitepaper.md) describes the full vision; this page tracks only
 what's shipped and what's scheduled.
 
+- **Sidecars and Bun restarts (0.3.5).** On an eBPF node running an app with
+  a sidecar, Bun can't restart after a crash, a restart or `relish upgrade`:
+  the sidecar's isolation entries in the kernel have no ownership record
+  ([#2693](https://github.com/reliaburger/reliaburger/issues/2693)). The fix
+  is on the 0.4.0 train; until then, keep sidecars off eBPF nodes you need.
+
 - **Acceptance gates 0.1.0 didn't close.** V01, the live catalogue on three
   independent runc nodes
   ([#286](https://github.com/reliaburger/reliaburger/issues/286)), missed
