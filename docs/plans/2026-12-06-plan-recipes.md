@@ -14,176 +14,139 @@ a recipe that doesn't hold together, and the order we'd build it in.
 ## What a burger is today
 
 Every node runs one binary, and every subsystem in it, named after a burger
-part (whitepaper §4). Some of them can already be left off, scattered over
-the node config:
+part (whitepaper §4). A review of this plan's first draft (6 December 2026)
+found that more of it is already a choice than the draft said:
 
-| Part | What it does | Can you leave it off today? |
+| Part | What it does | A choice today? |
 |---|---|---|
-| Bun | The agent on every node | No |
-| Meat | Scheduler | No |
-| Grill | Runtimes | No (you pick which runtime) |
-| Mustard | Gossip | No |
-| Council | Raft state | No (`council` size has a cap) |
-| Sesame | mTLS, identity, tokens | No |
-| Onion | Service routing, `.internal` DNS | Partly: `[dns] enabled` and `[ebpf] enabled` default to `false` |
-| Wrapper | Ingress | Yes: `[ingress] enabled` defaults to `false` |
-| Lettuce | GitOps | Yes: off unless `[gitops]` is configured |
-| Pickle | Registry on every node | No |
-| Mayo | Metrics | Partly: `[metrics] alerts_enabled`, intervals, retention |
-| Ketchup | Logs | Partly: retention and limits |
-| Brioche | Web dashboard | No |
-| Smoker | Fault injection | No, only limits (`[smoker]`) |
-| Relish | CLI and TUI | It's the client, not on the burger |
+| Bun, Meat, Grill, Mustard, Council, Sesame | Agent, scheduler, runtimes, gossip, Raft, mTLS | No, and they stay that way |
+| Pickle | Registry on every node | No. Grill pulls layers into its blob store (`src/grill/oci_pull.rs`), the scheduler checks signatures against its catalogue (`src/meat/scheduler.rs`), and every cluster upgrade fetches Bun from it (`src/upgrade/`). It's core |
+| Onion | Service routing, `.internal` DNS | Per node: `[dns] enabled` and `[ebpf] enabled`, off by default, gossiped as capabilities (`src/bun/capabilities.rs`) and used by placement |
+| Wrapper | Ingress | Per node: `[ingress] enabled`, off by default, gossiped as a capability |
+| Lettuce | GitOps | Cluster-wide: the configuration in Raft wins, a node's `[gitops]` only seeds it, and `relish gitops disable` turns it off |
+| Smoker | Fault injection | Yes: every fault goes through `[testing] allowed_operations`, which is empty by default (`src/testkit/safety.rs`), so faults are refused unless someone allows them |
+| Mayo | Metrics | Partly: intervals, retention, `alerts_enabled`. Turning it off reaches far (below) |
+| Ketchup | Logs | Partly: retention and limits. Grill's output capture writes into its store |
+| Brioche | Web dashboard | No. It's routes on the API (`src/bun/api.rs`), with no idle memory of its own |
 
 `--profile lite` (`[resources] profile`, the 1 December plan) already
-shrinks a node for 1 GiB of RAM. So the idea isn't new; what's missing is a
-single place that says what's on this cluster's burger, and a rule that
-stops you taking off something another part needs.
+shrinks a node for 1 GiB of RAM, by writing node config at setup.
+
+So the burger is already customisable, per node, where it makes sense
+(ingress on edge nodes, DNS where workloads want it) and cluster-wide where
+it has to be (GitOps, the fault policy). What's missing is smaller than the
+first draft thought: one switch, one preset and one place to see it all.
 
 ## Does it make sense?
 
-Three reasons it does:
+Yes, for small reasons:
 
-- **Smaller machines.** A Wyse 3040 or a Pi has 2 GiB. Every subsystem
-  that runs but isn't used costs memory, threads and disk writes on eMMC.
-- **A smaller attack surface.** A production cluster that never runs chaos
-  experiments shouldn't have a fault injector that a stolen admin token can
-  use. A cluster run only from the CLI doesn't need a web dashboard
-  listening.
-- **Plugging into what you have.** A team with Prometheus and Loki already
-  wants Reliaburger to export to them (OpenTelemetry export exists) and not
-  run its own metrics and log stores as well. That's one of the 0.4.x
-  headlines.
+- **Attack surface.** A cluster run only from the CLI or GitOps doesn't
+  need a dashboard answering on the API. Faults are already refused by
+  default, so Smoker needs documenting, not a new switch.
+- **Smaller machines,** but measure before promising. An idle Bun is about
+  200 MB, and the parts people want to leave off first hold almost nothing
+  idle: Brioche and Smoker are code paths, and Mayo's buffer is 10–20 MB.
+  The real cost on a Wyse or a Pi is Mayo and Ketchup writing to eMMC, and
+  those are the hardest parts to leave off.
+- **Plugging into what you have** (Prometheus, Loki, a vendor) needs
+  OpenTelemetry export first. That's #1091, not built yet, and it belongs to
+  0.4.2's "plug into what you have". A `bring-your-own` recipe waits for it.
 
-Three reasons to keep it small:
-
-- **The test matrix.** Fifteen parts with an on/off switch each is 32,768
-  burgers. We test a handful, and an untested combination is a bug report
-  waiting to happen.
-- **Half-features.** `relish logs` on a cluster without Ketchup must say
-  "logs are off on this cluster", not print nothing. Every switch has a
-  dependents list, and each dependent needs a clear answer.
-- **One binary stays one binary.** Leaving a part off is a run-time choice.
-  The crate split plan rejected Cargo features for the same reason it
-  applies here: `#[cfg]` on every edge and feature unification hiding the
-  mistakes. Code you left off is still in the binary, just never started.
+And no, for the big version the first draft proposed. A cluster-wide recipe
+in council state would be a second source of truth beside node config, as
+GitOps already shows (a node's `[gitops]` that disagrees with Raft earns a
+warning), and it's the wrong shape for parts that are per node by design.
+Four recipes tested in CI would cost about four times the portable suite's
+CI time, and the suite's registry, ingress and service-discovery cases would
+need skipping per recipe.
 
 ## Where the line goes
 
 **The bun and the patty are the burger.** Bun, Meat, Grill, Mustard,
-Council and Sesame can't come off: without them nothing gets scheduled,
-nobody finds anybody, nothing is stored, and nothing is trusted. Sesame is
-the one people will ask about. The answer is still no: mTLS between nodes
-is what makes the rest safe to leave on a LAN.
+Council, Sesame and Pickle never come off. Sesame is the one people ask
+about: mTLS between nodes is what makes the rest safe on a LAN. Pickle is
+the surprise: images, signatures and upgrades all go through it.
 
-**Toppings can come off, if nothing on the plate needs them.** Each topping
-declares what depends on it, and the cluster refuses a recipe, or an app,
-that would leave a dependent hanging:
+**Toppings come off where it's already safe:** Wrapper and Onion per node,
+Lettuce and Smoker per cluster, and Brioche once it has a switch.
 
-| Topping | What needs it | Leave it off and... |
-|---|---|---|
-| Lettuce (GitOps) | Nothing | `relish gitops` says it's off |
-| Wrapper (ingress) | Apps with an `ingress` block, ACME | `relish apply` refuses those apps |
-| Onion DNS | Apps that resolve `.internal` names | Apps use VIPs or addresses |
-| Brioche (dashboard) | Nothing | The API's dashboard routes answer 404 with a reason |
-| Smoker (faults) | `relish fault`, `relish test --chaos`, the gym's faults | Those commands refuse with "faults are off on this cluster" |
-| Mayo (metrics) | Autoscaling, alerts, `relish top`, part of `wtf` | `apply` refuses `autoscale`; `[alerts]` is refused; `wtf` skips its metric checks and says so |
-| Ketchup (logs) | `relish logs`, `relish agent diagnose`'s log evidence | Those say logs are off; OpenTelemetry export can still ship them if configured |
-| Pickle (registry) | In-cluster builds, the pull-through cache, image distribution between nodes | Every image comes from an external registry; `[build.*]` is refused |
-
-Pickle is the hard one: the appliance and every air-gapped cluster need it,
-and "every node pulls from outside" is a different product. It's a
-question for the maintainer below.
+**Mayo and Ketchup stay on for now.** Leaving Mayo off would take, at
+least: the autoscaler's rollups (through the reporting tree to the
+council), `relish metrics`, `relish top`, the TUI's and the dashboard's
+charts, the alerts in `relish status`, the loop-stall histogram and the
+job-failure webhooks (whose code lives in `mayo::webhook`); Bun refuses to
+start today if Mayo's store won't open. Leaving Ketchup off needs a drain
+for Grill's output capture, and `wtf` and the portable suite read logs.
+That's a release's work, and it only pays once OpenTelemetry export gives
+the data somewhere else to go.
 
 **Extra cheese means portions, not more parts.** Five slices of cheddar is
-a reasonable order; two schedulers isn't. Portions are the quantities a
-cluster already has knobs for: council size, metric and log retention,
-scrape intervals, rollup retention, the registry's cache size. A recipe can
-set them within the limits the config already checks. It can't add a
-second copy of a core part.
+a reasonable order: retention, scrape intervals, council size, the
+registry's cache. Those knobs exist and their limits are checked. Two
+schedulers isn't on the menu.
 
 ## The design
 
-### A recipe is cluster-wide
+### A `lean` preset
 
-Leaving Smoker off on two nodes out of five is worse than useless, because
-`relish fault` then works on some nodes. The recipe lives in council state,
-so every node and every `relish apply` see the same one. Node-level sizing
-stays where it is (`[resources] profile`).
+`relish setup --quickstart`, `--ssh` and `relish bare-metal` take
+`--recipe lean`, which writes node config the way `--profile lite` does:
+no dashboard, no DNS responder unless asked, and the shorter retention the
+lite profile uses. It's node config, so there's no new state, nothing in
+the council and no `CURRENT` bump. `classic` (today's defaults) stays the
+default.
 
-```toml
-[recipe]
-base = "classic"          # the default: what every cluster gets today
-leave_off = ["smoker", "brioche"]
+### A Brioche switch
 
-[recipe.portions]
-metrics_retention_days = 30
-logs_retention_days = 7
-```
+`[dashboard] enabled = false` (the same shape as `[ingress]` and `[dns]`) stops the API serving the dashboard's routes;
+they answer 404 with "the dashboard is off on this node". It's gossiped as
+a capability, so `relish dashboard` can send you to a node that has it.
 
-`relish recipe show` prints the burger and what each topping's absence
-means. `relish recipe set recipe.toml` checks it and writes it through the
-council, with a proposal if an agent asks. `relish status` names the
-recipe.
+### `relish recipe show`
 
-### Named recipes are the tested ones
-
-| Recipe | What's on it | For |
-|---|---|---|
-| `classic` | Everything, as today | The default |
-| `lean` | No Smoker, no Brioche | Production clusters run from the CLI or GitOps |
-| `edge` | No Smoker, no Brioche, short retention, no Lettuce | Wyses, Pis, shop back rooms |
-| `bring-your-own` | No Mayo store, no Ketchup store, OpenTelemetry export on | Teams with Prometheus, Loki or a vendor |
-
-Each named recipe gets a CI run of the portable suite against a cluster
-that uses it, and a line in the release gate. A custom recipe that passes
-the dependency check is allowed, with a warning in `relish recipe show`
-that it isn't one of the tested ones.
-
-### The check is code, not prose
-
-One `Topping` enum, one function `dependents(topping) -> &[Dependent]`, and
-one check that runs on `relish recipe set` (against the recipe) and on
-`relish apply` (against the app). A proptest generates recipes and apps
-and checks the invariant: nothing accepted uses a topping that's off. The
-same table renders the manual's page, so the docs can't drift from the
-check.
+Read-only: what's on this cluster's burger, built from what already
+exists: each node's gossiped capabilities and profile, the GitOps state in
+Raft, the fault policy, and whether the dashboard is on. Each line says
+what having that part off means ("faults are refused unless
+`[testing] allowed_operations` allows them"). Nothing to set, so nothing to
+get out of step.
 
 ## Steps
 
 One PR each, failing tests first:
 
-0. **Measure.** On a 1 GiB lite node and a 2 GiB Wyse, the memory, threads
-   and disk writes each topping costs when idle. If a topping costs nothing
-   measurable, leaving it off is only about attack surface, and the docs
-   say so instead of promising savings.
-1. **The table and the check.** `Topping`, `dependents`, the validation on
-   `apply`, typed refusals, the proptest.
-2. **Off switches that don't exist yet**: Smoker and Brioche, each with a
-   test that the subsystem doesn't start and its API answers with the
-   reason.
-3. **The cluster recipe**: council state, `relish recipe show` and `set`,
-   `relish status`, a proposal path for agents. A `make test-cluster` test
-   that turns Smoker off and checks every node refuses a fault.
-4. **Named recipes and CI**: the four recipes, the CI matrix, the release
-   gate line.
-5. **Docs and the book**: a recipes section in the manual, a "can you leave
-   it off?" column in the whitepaper's naming table, and the book's "The
-   Full Package" chapter on why the line sits where it does, in the same
-   PRs as the code.
+0. **Measure.** On a 1 GiB lite node and a 2 GiB Wyse: memory, threads and
+   disk writes with each optional part on and off. If a part saves nothing
+   measurable, the docs say its reason is attack surface only.
+1. **Document what exists.** The manual gets a "Your burger" section:
+   which parts are per node, which per cluster, how to turn each off, and
+   the Smoker policy. The whitepaper's naming table gets a "can you leave
+   it off?" column.
+2. **The Brioche switch,** with a test that the routes answer 404 with the
+   reason and the capability is gossiped.
+3. **`relish recipe show`,** with insta snapshots for a classic, a lean and
+   a mixed cluster.
+4. **`--recipe lean`** on the three setup paths, with the same tests the
+   lite profile has.
+5. **The book:** "The Full Package" on why the line sits where it does, in
+   the same PRs as the code.
+
+Later, with #1091 in 0.4.2: `bring-your-own`, and the work to leave Mayo
+and Ketchup off.
 
 ## Compatibility
 
-The recipe is new council state, so step 3 bumps `state` in `CURRENT`
-(`src/compatibility.rs`): an older cluster starts fresh, as every format
-change does before 1.0.
+No council state, no wire change: the Brioche capability is a new field in
+a gossiped struct, and if that struct's format is strict, that PR bumps
+`protocol` in `CURRENT`.
 
 ## What this leaves out
 
-- **Compile-time toppings.** One binary for every recipe.
-- **Per-node toppings.** Revisit only if a measured case needs, say,
-  Wrapper on three edge nodes and nowhere else (node labels and placement
-  may already cover that).
+- **A cluster-wide recipe in council state.** Revisit if `relish recipe
+  show` finds clusters drifting into states nobody meant.
+- **Compile-time toppings.** One binary for every recipe, for the reasons
+  the crate split plan rejected Cargo features.
 - **Swapping a core part.** etcd instead of Council, or Consul instead of
   Mustard, is a different project.
 
@@ -191,11 +154,10 @@ change does before 1.0.
 
 Each has a default the plan assumes:
 
-1. Can Pickle come off at all? Default: no, not before the "plug into what
-   you have" release looks at external registries.
-2. The name, `recipe`, and the burger names in user-facing output (`leave_off
-   = ["smoker"]`) or plain ones (`["faults"]`)? Default: burger names in
-   config, plain words beside them in `relish recipe show`.
-3. Ship `lean` as the default for new production clusters set up over SSH?
-   Default: no, `classic` stays the default until the four recipes have a
-   release of CI behind them.
+1. The flag's name: `--recipe lean` beside `--profile lite`, or fold both
+   into one? Default: keep them apart; the profile sizes a node, the recipe
+   picks its parts.
+2. Should `lean` become the default for clusters set up over SSH?
+   Default: no, not before step 0's numbers.
+3. Mayo and Ketchup off: part of 0.4.2's "plug into what you have", or
+   later? Default: 0.4.2, after #1091.
