@@ -620,6 +620,49 @@ The test that matters most here is the dullest one: with no feature files, every
 it was. The workloads the harness applies are byte for byte the template's, `--plan` prints
 the same lines, and the record has no new section. Features may only add.
 
+### Secrets the record never sees
+
+The secrets feature was the first to need something the layer doesn't hand it: a
+manifest that can't exist until the cluster does. An `ENC[AGE:...]` value is sealed to
+*this* cluster's public key, and the cluster's key is born at `relish init`. So
+`features/secrets.toml` holds only the namespace (`[namespace.soak-secret]` with
+`secret_key = true`), and the `applied` hook writes the two apps itself. `soak-secret` runs
+one instance per node in `default`, with `SOAK_SECRET` sealed to the cluster key and
+`SOAK_PROVIDED = "PROVIDER[soak:value]"`, which a little shell script on each node answers
+from a root-only file. `soak-secret-ns` runs in the opted-in namespace, sealed to its key.
+
+The awkward part is proving a secret arrived without writing it down. The record is a
+public document, and the evidence directory gets copied around. So the plaintexts are
+random hex the harness keeps in the isolated home, outside the evidence, and nothing
+that crosses the API is ever a value. Each read is an exec that hashes the environment of
+the instance's first process (`/proc/1/environ`) and prints digests, the node's `boot_id`
+and the generation. The checker compares the digests with `secrets/expected.json`.
+
+Those reads go to each node's own `/v1/exec`, not through `relish exec`. That's on
+purpose. `relish exec` asks every node which instances it runs and execs on the first one,
+by name, that has the app. For an app with an instance everywhere, that's always node 1,
+whichever node's endpoint you gave it. Fine for a person; useless for "every instance".
+
+Then the feature makes the values move. Every cycle slot gives all three values new
+plaintexts, writes the provider's file on each node, rolls both apps and times how long
+the new digests take to reach every instance (300 s at most). Once a tier it rotates the
+cluster key and the namespace's key together, finalises too early (refused, and the
+refusal has to name the app), re-seals the same plaintexts, rolls, finalises and rolls
+again, so the last start happens with only the new keys left. Once a tier it checks the
+other direction: a value sealed for one namespace mustn't start in the other, a read-only
+token mustn't exec, and a deployer token for `default` mustn't exec in `soak-secret`.
+That last check has a control. The same token must be able to exec in `default`, or a
+refusal proves nothing.
+
+At the end it reads the apps back through the API as an admin, then searches for every
+plaintext it ever made: in every file of the evidence (gzip files decompressed) and in
+each node's Bun journal. The scan reports paths, never what it found. The guest gets the
+values on standard input and keeps them in a root-only file under `/run`, because a
+command-line argument shows up in anyone's `ps`.
+
+All of it is on probation in 0.4.0's gate. A setup that fails leaves a note and failing
+rows, not a stopped soak.
+
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
 process, not just a container. You tell it a binary path and it runs it. Obviously you don't

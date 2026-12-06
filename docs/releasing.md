@@ -2171,6 +2171,24 @@ the real `curl … | sh` install against it on every host we advertise.
    on any node, cut or merge feature workloads before the final, since the
    gate tests the VM size users get.
 
+   The secrets feature (`features/secrets.*`, `soak_features/secrets.py`)
+   runs `soak-secret` on every node, with an `ENC[AGE:...]` value and a
+   `PROVIDER[soak:value]` reference that a provider script on each node
+   answers, and `soak-secret-ns` in a namespace with its own key. Every
+   heavy check reads the digest of each instance's values through that
+   node's own `/v1/exec`; each cycle slot gives the values new plaintexts
+   and rolls the apps, which must show them within 300 s; one slot a tier
+   (cycle 1 compressed, 3 on the full schedule) rotates both keys,
+   finalises too early, re-seals and finalises; and one (cycle 0 or 2)
+   checks that neither namespace decrypts the other's value and that a
+   read-only token, or a deployer token for another namespace, can't exec.
+   The catalogue pulse runs the `secrets-config` group too. The plaintexts
+   stay in the isolated home, and at the end the harness looks for each one
+   in every evidence file and each node's Bun journal. The record's Feature
+   coverage rows give the reads, the updates, the isolation checks, the
+   rotations and the provider reads after a reboot; all are on probation in
+   0.4.0.
+
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
    `/v1/metrics`, and the checker fails the tier (`agent-loop-turn`) on any
