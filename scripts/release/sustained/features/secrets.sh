@@ -577,6 +577,12 @@ print(json.dumps({"checks": {item.rsplit("=", 1)[0]: item.rsplit("=", 1)[1] == "
     feature_done secrets isolation 'both namespaces refused the other one'"'"'s value; both tokens were refused'
 }
 
+# Dropped at setup (feature-layer.sh): both apps go. The cycle's thieves
+# and tokens never existed, since no cycle ran.
+feature_secrets_teardown() {
+    feature_delete secrets soak-secret "$secrets_namespace/soak-secret-ns"
+}
+
 feature_secrets_cycle() {
     local index=$1 status=0 public
     public=$(secrets_public)

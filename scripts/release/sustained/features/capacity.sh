@@ -223,3 +223,9 @@ feature_capacity_collect() {
 feature_capacity_finish() {
     capacity_clean
 }
+
+# Dropped at setup (feature-layer.sh): capacity.toml's two apps go too.
+feature_capacity_teardown() {
+    capacity_clean
+    feature_delete capacity soak-quota/soak-quota-fits soak-autoscale
+}

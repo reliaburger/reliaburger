@@ -943,5 +943,16 @@ write_record
         self.assertIn("the installer prints where the backup and its identity are | FAIL (probation) |", record)
 
 
+class Teardown(unittest.TestCase):
+    """Rotation applies no app or job, so it has nothing to tear down when
+    it's dropped at setup."""
+
+    def test_rotation_applies_nothing_and_has_no_teardown(self):
+        self.assertFalse((RELEASE / "sustained" / "features" / "rotation.toml").exists())
+        source = FEATURE_SH.read_text()
+        self.assertNotRegex(source, r"\brel(_on [^ ]+)? apply\b")
+        self.assertNotIn("feature_rotation_teardown", source)
+
+
 if __name__ == "__main__":
     unittest.main()

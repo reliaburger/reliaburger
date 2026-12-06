@@ -596,5 +596,17 @@ class Plan(unittest.TestCase):
                     self.assertGreaterEqual(planned.get(item, 0), need, item)
 
 
+class Teardown(unittest.TestCase):
+    """Dropped at setup, capacity deletes its two apps and the over-quota one."""
+
+    def test_teardown_deletes_every_app_capacity_applies(self):
+        deleted, result = layer.teardown_deletes("capacity")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        over = subprocess.run(["bash", "-c", f'. "{HOOKS}"; capacity_over_manifest'], capture_output=True, text=True)
+        applied = layer.workloads_in((FEATURES / "capacity.toml").read_text()) | layer.workloads_in(over.stdout)
+        self.assertEqual(len(applied), 3)
+        self.assertEqual(deleted, applied)
+
+
 if __name__ == "__main__":
     unittest.main()

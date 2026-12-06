@@ -750,5 +750,21 @@ class Hooks(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class Teardown(unittest.TestCase):
+    """Dropped at setup, ingress deletes both apps its manifests apply."""
+
+    def test_teardown_deletes_every_app_ingress_applies(self):
+        import test_soak_feature_layer as layer
+        deleted, result = layer.teardown_deletes("ingress")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        applied = set()
+        for manifest in ("ingress_ws_manifest g1", "ingress_bg_manifest g1"):
+            text = subprocess.run(["bash", "-c", f'. "{HOOKS}"; {manifest}'], capture_output=True, text=True,
+                                  check=True).stdout
+            applied |= layer.workloads_in(text)
+        self.assertEqual(applied, {("default", "soak-ws"), ("default", "soak-bluegreen")})
+        self.assertEqual(deleted, applied)
+
+
 if __name__ == "__main__":
     unittest.main()

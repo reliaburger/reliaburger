@@ -822,5 +822,24 @@ class Workloads(unittest.TestCase):
         self.assertIn("secrets-config", re.search(r"--filter (\S+)", pulse).group(1).split(","))
 
 
+class Teardown(unittest.TestCase):
+    """Dropped at setup, secrets deletes both apps its manifest applies."""
+
+    def test_teardown_deletes_every_app_secrets_applies(self):
+        deleted, result = layer_tests.teardown_deletes("secrets")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            public = Path(directory) / "secrets"
+            public.mkdir()
+            for name, text in (("generation", "1"), ("enc.enc", "ENC[AGE:a]"), ("namespace.enc", "ENC[AGE:b]")):
+                (public / name).write_text(text + "\n")
+            manifest = subprocess.run(["bash", "-c", f'evidence={directory}; . "{HOOKS}"; secrets_write_manifest; '
+                                       'cat "$evidence/secrets/workloads.toml"'],
+                                      capture_output=True, text=True, check=True).stdout
+        applied = layer_tests.workloads_in(manifest)
+        self.assertEqual(applied, {("default", "soak-secret"), ("soak-secret", "soak-secret-ns")})
+        self.assertEqual(deleted, applied)
+
+
 if __name__ == "__main__":
     unittest.main()
