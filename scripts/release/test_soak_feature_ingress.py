@@ -653,6 +653,10 @@ class Hooks(unittest.TestCase):
                 self.assertEqual(spec["replicas"], 2)
                 self.assertIn(version, json.dumps(spec["env"]))
         ws = self.manifest("ws", "g0")["app"]["soak-ws"]
+        # podinfo's image has no Entrypoint, so `args` alone replaces its Cmd
+        # and runc is asked to run `--port=9898` (#2689): name the binary.
+        self.assertEqual(ws["command"][0], "./podinfo")
+        self.assertNotIn("args", ws)
         self.assertTrue(ws["ingress"]["websocket"])
         self.assertEqual(ws["ingress"]["host"], "ws.soak.localhost")
         bg = self.manifest("bg", "g0")["app"]["soak-bluegreen"]
