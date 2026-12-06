@@ -126,7 +126,7 @@ FD_ARMED_AFTER = FD_WARMUP + (FD_RISES + 1) * FD_BUCKET
 # Snapshot kinds that collect the guest inventories (collect in qualify-sustained.sh).
 INVENTORY_KINDS = ("settle", "heavy")
 LEAK_KINDS = ("runc", "netns", "lease", "veth", "cgroup", "bpf", "listen")
-# The agent loop's turn budget (docs/plans/2026-09-30-agent-loop-review.md,
+# The agent loop's turn budget (docs/plans/archive/2026-09-30-agent-loop-review.md,
 # decision 1): a tier fails if any node runs one turn longer than this. Bun
 # exports its turns as the histogram bun_agent_loop_turn_seconds, and 1 s is
 # one of its bucket bounds, so `+Inf` minus `le="1"` counts the turns over.

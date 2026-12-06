@@ -173,6 +173,11 @@ command = ["migrate", "up"]
 
 Init containers run one after another before the app starts, each to
 completion; a failure (or 300 seconds without finishing) fails the instance.
+A runtime that's slow to say how an init container is doing doesn't: Bun asks
+again, and fails the instance only when the runtime hasn't answered for 60
+seconds in a row, with "no state read answered for ..." in the reason.
+`relish cancel-deploy` stops a deploy that is waiting on an init container
+at once, and kills the init.
 Each runs its own `image` (pulled, trust-checked and pinned to a digest like
 the app's), or the app's when it has none. It gets the app's environment,
 with secrets decrypted, and the app's volume and config-file mounts, so a
@@ -929,7 +934,9 @@ running.
 In a cluster a failed rollout also marks the app `RolloutFailed`. The leader
 keeps the desired spec as you applied it but stops handing it to nodes: the
 nodes that already run it keep it, the rest stay on the previous version, and
-nothing retries it. `relish apps web` prints the node and the reason under
+nothing retries it. A node that loses its replicas while the app is marked,
+to a restart or a power cut, starts them again on the previous version.
+`relish apps web` prints the node and the reason under
 its instances (`relish apps` gives the same reason, shorter, under the app's
 row):
 
@@ -1205,7 +1212,9 @@ replica somewhere else. When every node is full of job work, the replica goes
 where apps hold least, and that node's job work gives the room back as its
 tasks finish, within about a minute. When job work can't free enough, the
 node's agent reports the refusal, and the leader moves the replica to another
-node instead of waiting there. Running attempts are never stopped to make room
+node instead of waiting there. A rolling or blue-green update waits the same
+way for job work to give back the room for each new instance, for up to a
+minute, before it rolls back. Running attempts are never stopped to make room
 for an app.
 
 Directory defaults support `image`, `memory`, `cpu`, `[env]` and `[deploy]`. Child directories override individual fields; environment and deployment tables merge by key, and explicit workload values win. Common fields apply to jobs too, while deployment strategies apply to apps. Unknown defaults keys fail compilation.

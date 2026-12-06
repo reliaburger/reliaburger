@@ -1,6 +1,6 @@
 //! Durable namespace and egress ownership before any kernel policy mutation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 
@@ -11,6 +11,8 @@ use crate::sesame::egress::EgressDestination;
 
 const CHECKPOINT_FILE: &str = "egress-owners.checkpoint";
 const MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
+/// The checkpoint's format. 3 records each owner's sidecar cgroups (#2693).
+const SCHEMA: u32 = 3;
 
 /// Kernel identity, independent of the Bun process or any workload PID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +37,13 @@ pub(super) struct EgressBinding {
     pub cgroup_id: u64,
     /// Original namespace identity, including workloads without an egress policy.
     pub source_namespace: Option<u32>,
+    /// The cgroups of the instance's sidecars that its namespace identity
+    /// (and its `allow_from` grants) may be written for (#2693). Each runs
+    /// in a cgroup of its own beside the instance's, so the kernel holds a
+    /// source entry for each, and the owner answers for it. A cgroup is
+    /// recorded before its first entry is written and dropped only once
+    /// its entries are gone.
+    pub sidecar_cgroups: BTreeSet<u64>,
     /// Original allowlist, re-resolved periodically while the instance is live.
     pub allow: Vec<String>,
     /// Runtime responsible for proving execution and retirement.
@@ -72,6 +81,9 @@ fn validate(owners: &HashMap<InstanceId, EgressBinding>) -> io::Result<()> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
             || owner.cgroup_id == 0
+            || owner.sidecar_cgroups.contains(&0)
+            || owner.sidecar_cgroups.contains(&owner.cgroup_id)
+            || (!owner.sidecar_cgroups.is_empty() && owner.source_namespace.is_none())
             || owner.boot_id.0 == [0; 16]
             || (owner.allow.is_empty() && owner.source_namespace.is_none())
             || owner.allow.iter().any(String::is_empty)
@@ -102,7 +114,7 @@ pub(super) fn load(directory: &Path) -> io::Result<HashMap<InstanceId, EgressBin
     else {
         return Ok(HashMap::new());
     };
-    if checkpoint.schema != 2 {
+    if checkpoint.schema != SCHEMA {
         return Err(io::Error::other("unsupported egress ownership schema"));
     }
     let mut owners = HashMap::new();
@@ -130,7 +142,10 @@ pub(super) fn persist(
         })
         .collect();
     owners.sort_by(|left, right| left.instance_id.0.cmp(&right.instance_id.0));
-    let bytes = serde_json::to_vec(&Checkpoint { schema: 2, owners })?;
+    let bytes = serde_json::to_vec(&Checkpoint {
+        schema: SCHEMA,
+        owners,
+    })?;
     if bytes.len() as u64 > MAX_CHECKPOINT_BYTES {
         return Err(io::Error::other("egress ownership checkpoint is too large"));
     }
@@ -170,6 +185,74 @@ pub(super) fn boot_id() -> io::Result<KernelBootId> {
     Ok(KernelBootId(bytes))
 }
 
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+impl EgressBinding {
+    /// Every cgroup whose kernel source entries this owner answers for:
+    /// the instance's own and its sidecars'.
+    pub(super) fn source_cgroups(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.cgroup_id).chain(self.sidecar_cgroups.iter().copied())
+    }
+}
+
+/// The kernel source cgroups this boot's owners answer for: each owned
+/// source binding's own cgroup and its sidecars' (#2693). An owner from an
+/// earlier boot answers for nothing here, because cgroup ids restart with
+/// the kernel.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn owned_sources(
+    owners: &HashMap<InstanceId, EgressBinding>,
+    boot: KernelBootId,
+) -> std::collections::HashSet<u64> {
+    owners
+        .values()
+        .filter(|owner| {
+            owner.phase == PolicyPhase::Owned
+                && owner.boot_id == boot
+                && owner.source_namespace.is_some()
+        })
+        .flat_map(EgressBinding::source_cgroups)
+        .collect()
+}
+
+/// Refuse kernel source entries no original owner accounts for. A
+/// `cgroup_namespace_map` key must be an owned source or a delegated
+/// namespace's root; a `firewall_map` grant's source must be an owned
+/// source, since a namespace root authorises no application grant.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn account_kernel_sources(
+    owned: &std::collections::HashSet<u64>,
+    delegated: impl IntoIterator<Item = u64>,
+    namespace_keys: &std::collections::HashSet<u64>,
+    mut grant_sources: impl Iterator<Item = u64>,
+) -> io::Result<()> {
+    let known: std::collections::HashSet<u64> = owned.iter().copied().chain(delegated).collect();
+    if !namespace_keys.is_subset(&known) || grant_sources.any(|source| !owned.contains(&source)) {
+        return Err(io::Error::other(
+            "kernel source entries have no original ownership",
+        ));
+    }
+    Ok(())
+}
+
+/// The sidecar cgroups an owner must record before its sidecars' source
+/// entries are written: every `live` one, plus each it recorded before
+/// whose entries the kernel may still hold (`published`). A cgroup leaves
+/// the record only once its entries are gone, so a crash at any point
+/// leaves no entry the checkpoint doesn't account for (#2693).
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn sidecar_cgroups_to_record(
+    recorded: &BTreeSet<u64>,
+    live: &BTreeSet<u64>,
+    published: &std::collections::HashSet<u64>,
+) -> BTreeSet<u64> {
+    recorded
+        .iter()
+        .copied()
+        .filter(|cgroup| published.contains(cgroup))
+        .chain(live.iter().copied())
+        .collect()
+}
+
 /// An owned binding for `default__web-0`, for tests elsewhere in Bun.
 #[cfg(test)]
 pub(super) fn owned_test_binding(cgroup_id: u64, allow: Vec<String>) -> EgressBinding {
@@ -189,6 +272,7 @@ pub(super) fn owned_test_binding(cgroup_id: u64, allow: Vec<String>) -> EgressBi
         phase: PolicyPhase::Owned,
         cgroup_id,
         source_namespace: None,
+        sidecar_cgroups: BTreeSet::new(),
         allow,
         runtime: RuntimeKind::Runc,
         original_spec,
@@ -220,6 +304,7 @@ mod tests {
                 phase: PolicyPhase::Owned,
                 cgroup_id: 42,
                 source_namespace: None,
+                sidecar_cgroups: BTreeSet::new(),
                 allow: vec!["203.0.113.1:443".into()],
                 runtime: RuntimeKind::Runc,
                 original_spec,
@@ -290,6 +375,93 @@ mod tests {
         invalid.values_mut().next().unwrap().cgroup_id = 0;
         assert!(persist(root.path(), invalid).is_err());
         assert_eq!(load(root.path()).unwrap(), original);
+    }
+
+    /// Node 3's state from #2693: `default/soak-kitchen` instance 2 runs in
+    /// cgroup 10625 and its sidecar `helper` in 10726, and the namespace's
+    /// own cgroup 7266 is a delegated job namespace's root.
+    fn kitchen_owner(sidecars: &[u64]) -> HashMap<InstanceId, EgressBinding> {
+        let mut owners = owners();
+        let owner = owners.values_mut().next().unwrap();
+        owner.cgroup_id = 10625;
+        owner.allow.clear();
+        owner.source_namespace = Some(crate::onion::vip::name_to_id("default"));
+        owner.sidecar_cgroups = sidecars.iter().copied().collect();
+        owners
+    }
+
+    #[test]
+    fn a_sidecars_kernel_source_is_accounted_for_by_its_instances_owner() {
+        let kernel = std::collections::HashSet::from([10625, 10726, 7266]);
+        let recorded = owned_sources(&kitchen_owner(&[10726]), KernelBootId([1; 16]));
+        assert!(account_kernel_sources(&recorded, [7266], &kernel, [10726].into_iter()).is_ok());
+        // Before #2693 the owner recorded only its own cgroup, and the
+        // sidecar's entry refused every restart.
+        let unrecorded = owned_sources(&kitchen_owner(&[]), KernelBootId([1; 16]));
+        let refused = account_kernel_sources(&unrecorded, [7266], &kernel, std::iter::empty());
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "kernel source entries have no original ownership"
+        );
+    }
+
+    #[test]
+    fn a_namespace_root_authorises_no_grant_and_another_boot_owns_nothing() {
+        let owners = kitchen_owner(&[10726]);
+        let owned = owned_sources(&owners, KernelBootId([1; 16]));
+        let kernel = std::collections::HashSet::from([10625, 7266]);
+        assert!(account_kernel_sources(&owned, [7266], &kernel, [7266].into_iter()).is_err());
+        assert!(owned_sources(&owners, KernelBootId([2; 16])).is_empty());
+        let mut retired = owners;
+        retired.values_mut().next().unwrap().phase = PolicyPhase::Retired;
+        assert!(owned_sources(&retired, KernelBootId([1; 16])).is_empty());
+    }
+
+    #[test]
+    fn a_relaunched_sidecars_old_cgroup_stays_recorded_until_its_entry_is_gone() {
+        let recorded = BTreeSet::from([10726]);
+        let live = BTreeSet::from([11001]);
+        let published = std::collections::HashSet::from([10625, 10726]);
+        assert_eq!(
+            sidecar_cgroups_to_record(&recorded, &live, &published),
+            BTreeSet::from([10726, 11001])
+        );
+        let published = std::collections::HashSet::from([10625, 11001]);
+        assert_eq!(
+            sidecar_cgroups_to_record(&BTreeSet::from([10726, 11001]), &live, &published),
+            BTreeSet::from([11001])
+        );
+        // A stopped sidecar's cgroup is recorded while its entry remains.
+        assert_eq!(
+            sidecar_cgroups_to_record(&live, &BTreeSet::new(), &published),
+            live
+        );
+        assert!(
+            sidecar_cgroups_to_record(&live, &BTreeSet::new(), &std::collections::HashSet::new())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sidecar_cgroups_survive_the_checkpoint_and_need_a_source_namespace() {
+        let root = tempfile::tempdir().unwrap();
+        let expected = kitchen_owner(&[10726]);
+        persist(root.path(), expected.clone()).unwrap();
+        assert_eq!(load(root.path()).unwrap(), expected);
+        let mut sourceless = expected.clone();
+        let owner = sourceless.values_mut().next().unwrap();
+        owner.source_namespace = None;
+        owner.allow = vec!["203.0.113.1:443".into()];
+        assert!(persist(root.path(), sourceless).is_err());
+        let mut itself = expected.clone();
+        itself
+            .values_mut()
+            .next()
+            .unwrap()
+            .sidecar_cgroups
+            .insert(10625);
+        assert!(persist(root.path(), itself).is_err());
+        assert_eq!(load(root.path()).unwrap(), expected);
     }
 
     #[cfg(unix)]

@@ -784,6 +784,14 @@ class TrainAndQueueTests(unittest.TestCase):
         rebuild = next(index for index, step in enumerate(blocks) if "cargo build --locked --bins" in step)
         self.assertLess(build, extract)
         self.assertLess(extract, rebuild)
+        # Its lib tests peak at about 15.6 GB like every other job's, and
+        # without swap the runner froze and kept no log (#2664), so it gets
+        # the same top-up before the first build, and a step limit on them.
+        swap = next(index for index, step in enumerate(blocks) if "scripts/ci/give-swap 8388608 /" in step)
+        tests = next(index for index, step in enumerate(blocks) if "cargo test --locked --lib --features embed-source" in step)
+        self.assertLess(swap, build)
+        self.assertIn("swapon --show", blocks[swap])
+        self.assertIn("timeout-minutes:", blocks[tests])
         self.assertIn('"$RUNNER_TEMP/source-bundle"', blocks[extract])
         # Extraction never asks a cluster: the runner has none (#1571).
         self.assertIn("--offline", blocks[extract])

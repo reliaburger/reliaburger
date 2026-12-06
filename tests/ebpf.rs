@@ -4857,6 +4857,149 @@ async fn agent_adoption_restores_durable_egress_ownership_before_live_checks() {
     );
 }
 
+/// #2693: a sidecar runs in a cgroup of its own, and its namespace entry is
+/// recorded under its instance's source owner before it's written. A Bun
+/// that restarts with the pinned maps kept adopts the instance instead of
+/// refusing to start over an entry nobody owns, and retiring the instance
+/// removes the sidecar's entry with its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries() {
+    use reliaburger::bun::agent::{AgentCommand, ApplyEvent};
+    use reliaburger::config::Config;
+    use reliaburger::grill::{InstanceId, mock::MockGrill, port::PortAllocator};
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, mpsc, oneshot};
+    assert!(ebpf_tests_enabled());
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    std::fs::create_dir(&records).unwrap();
+    let ebpf = Arc::new(Mutex::new(
+        OnionEbpf::load_embedded(CGROUP_PATH.as_ref()).unwrap(),
+    ));
+    let grill = MockGrill::new();
+    grill.set_honours_cgroup_path(true);
+    grill.set_pid(std::process::id());
+    let (commands, receiver) = mpsc::channel(64);
+    let mut agent = test_agent(
+        grill.clone(),
+        PortAllocator::new(43500, 43600),
+        receiver,
+        CancellationToken::new(),
+        &root.path().join("volumes"),
+    );
+    agent.set_records_dir(records.clone());
+    agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let task = tokio::spawn(async move { agent.run().await });
+    let name = root_app_name("sidecar-adoption", root.path());
+    let _cgroups = AppCgroups::new("default", &name);
+    let config = Config::parse(&format!(
+        "[app.{name}]\nimage = 'mock:image'\ncommand = ['sleep', '600']\n\
+         [[app.{name}.sidecar]]\nname = 'helper'\n",
+    ))
+    .unwrap();
+    let (events, mut results) = mpsc::channel(64);
+    commands
+        .send(AgentCommand::Deploy { config, events })
+        .await
+        .unwrap();
+    while let Some(event) = results.recv().await {
+        assert!(!matches!(event, ApplyEvent::Error { .. }), "{event:?}");
+    }
+
+    // The mock runtime runs nothing, so the sidecar's cgroup is made here,
+    // where the runtime would put it.
+    let sidecar = grill
+        .calls()
+        .into_iter()
+        .find(|(op, id)| op == "create" && id.0.ends_with("__sidecar-helper"))
+        .map(|(_, id)| id)
+        .expect("the agent never created the sidecar");
+    let path = grill
+        .created_spec(&sidecar)
+        .and_then(|spec| spec.linux.host_cgroup_path())
+        .expect("the sidecar has no cgroup path");
+    std::fs::create_dir_all(&path).unwrap();
+    let sidecar_cgroup = reliaburger::sesame::egress::cgroup_id_of_path(&path).unwrap();
+    let namespace_keys = || async {
+        let mut e = ebpf.lock().await;
+        reliaburger::sesame::firewall::list_cgroup_namespace_keys(&mut e.bpf).unwrap()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let bound = loop {
+        let bound = namespace_keys().await.contains(&sidecar_cgroup);
+        if bound || tokio::time::Instant::now() > deadline {
+            break bound;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let id = InstanceId(format!("default__{name}-0"));
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(records.join("egress-owners.checkpoint")).unwrap())
+            .unwrap();
+    let recorded = document["owners"].as_array().unwrap().iter().any(|entry| {
+        entry["instance_id"] == id.0
+            && entry["binding"]["sidecar_cgroups"]
+                .as_array()
+                .is_some_and(|cgroups| cgroups.contains(&sidecar_cgroup.into()))
+    });
+
+    // Bun dies; the pinned maps and the workloads stay.
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    grill.set_adopt_result(&id, true);
+    grill.set_adopt_result(&sidecar, true);
+    let shutdown = CancellationToken::new();
+    let (commands, receiver) = mpsc::channel(64);
+    let mut restored = test_agent(
+        grill,
+        PortAllocator::new(43500, 43600),
+        receiver,
+        shutdown.clone(),
+        &root.path().join("volumes"),
+    );
+    restored.set_records_dir(records.clone());
+    restored.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let adopted = restored.adopt_recorded_instances().await;
+    let task = tokio::spawn(async move { restored.run().await });
+    let (response, retired) = oneshot::channel();
+    commands
+        .send(AgentCommand::Retire {
+            app_name: name.clone(),
+            namespace: "default".into(),
+            response,
+        })
+        .await
+        .unwrap();
+    let retired = retired.await.unwrap();
+    let left = namespace_keys().await;
+    shutdown.cancel();
+    task.await.unwrap();
+    {
+        let mut e = ebpf.lock().await;
+        reliaburger::sesame::firewall::delete_cgroup_firewall_state(&mut e.bpf, sidecar_cgroup)
+            .ok();
+    }
+    ebpf.lock().await.detach().unwrap();
+    assert!(
+        bound,
+        "the sidecar's cgroup was never bound to its namespace"
+    );
+    assert!(
+        recorded,
+        "the sidecar's kernel entry was written without a durable owner"
+    );
+    assert!(
+        adopted.is_ok(),
+        "a restart refused an instance with a sidecar: {adopted:?}"
+    );
+    retired.unwrap();
+    assert!(
+        !left.contains(&sidecar_cgroup),
+        "retirement left the sidecar's namespace entry behind"
+    );
+}
+
 struct EgressRecoveryFixture {
     root: tempfile::TempDir,
     /// The deployed app, named after `root` so its cgroup is this run's own.
@@ -6199,6 +6342,12 @@ async fn uncertain_initialiser_preserves_parent_policy_until_confirmed_retiremen
     );
     agent.set_records_dir(root.path().join("records"));
     agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    // The runtime never answers about the init, so the deploy gives up on
+    // it once its patience runs out (#2293). A short one keeps this fast.
+    agent.set_init_wait(reliaburger::bun::agent::InitWait {
+        patience: Duration::from_secs(1),
+        ..Default::default()
+    });
     let task = tokio::spawn(async move { agent.run().await });
     let name = root_app_name("init-retirement-boundary", root.path());
     let _cgroups = AppCgroups::new("default", &name);

@@ -209,7 +209,7 @@ let pause = match read {
 
 `error @ GrillError::StateUnavailable { .. }` is a *binding pattern*: the arm matches only that variant, and `error` binds the whole value so the arm can still use it. `{ .. }` ignores the fields. The exit code read goes through the same match, because a runtime that has said the workload exited can still miss the next question, what it exited with. Any other error, such as `NotFound`, still ends the attempt at once: that's an answer, and a bad one.
 
-Asking again can't go on for ever. A runtime that has really lost the instance would hold the attempt, and its slot, until the job's own timeout, and a job may not have one. `UnansweredPolls` counts the misses in a row and remembers when the first one came back, and any answer resets both. The attempt becomes `Unknown` once the polls have gone unanswered for `EXIT_POLL_PATIENCE`, 60 s, and at least `EXIT_POLL_MIN_MISSES`, three, have missed. The longest owner stall we've seen was 27 s, in #1902, so 60 s is twice that with room to spare. The minimum count means one read that hangs for a minute can't do it alone. After a miss the loop waits 100 ms instead of 10 ms, so a struggling owner isn't asked a hundred times a second. The outcome's reason, which the event carries, says what happened:
+Asking again can't go on for ever. A runtime that has really lost the instance would hold the attempt, and its slot, until the job's own timeout, and a job may not have one. `UnansweredPolls` (now `UnansweredReads`) counts the misses in a row and remembers when the first one came back, and any answer resets both. The attempt becomes `Unknown` once the polls have gone unanswered for `EXIT_POLL_PATIENCE`, 60 s, and at least three have missed. The longest owner stall we've seen was 27 s, in #1902, so 60 s is twice that with room to spare. The minimum count means one read that hangs for a minute can't do it alone. After a miss the loop waits 100 ms instead of 10 ms, so a struggling owner isn't asked a hundred times a second. The outcome's reason, which the event carries, says what happened:
 
 ```text
 no exit poll answered for 60.4s (31 in a row); last: container ... state unavailable: process owner request timed out
@@ -217,7 +217,7 @@ no exit poll answered for 60.4s (31 in a row); last: container ... state unavail
 
 The price is that a runtime that really has lost track takes a minute to say so, where it used to take 2 s. We'll take that: the old way turned healthy runs on a busy host into replays.
 
-The init container wait in `deploy_worker.rs` has the same `?` on its state and exit code reads, so one late answer fails a deploy. We left it alone for now. A test there injects an initialiser the runtime never answers about and expects the deploy to fail promptly, so asking again changes what a lost init costs a deploy, from one read to the init's whole 300 s bound. That's a decision of its own, not a copy of this one.
+The init container wait in `deploy_worker.rs` had the same `?` on its state and exit code reads, so one late answer failed a deploy. We left it alone at first. A test there injects an initialiser the runtime never answers about and expects the deploy to fail promptly, so asking again changed what a lost init costs a deploy, from one read to the init's whole 300 s bound. That was a decision of its own, not a copy of this one. 0.4.0 made it ([#2293](https://github.com/reliaburger/reliaburger/issues/2293)): `UnansweredPolls` became `UnansweredReads` in `src/bun/unanswered.rs`, shared by both loops, and the init wait gives up on 60 s of unanswered reads, well inside its 300 s. Chapter 1 has the details.
 
 Three tests in `src/bun/task_runtime.rs` use `MockGrill::set_state_unavailable_times`, which answers the next *n* state reads with `StateUnavailable`. `an_exit_poll_the_runtime_did_not_answer_is_asked_again` misses four polls and then lets the workload exit with code 3. The attempt must end `Exited { code: 3 }`; before the fix it ended `Unknown`. `an_exit_code_read_the_runtime_did_not_answer_is_asked_again` does the same for the exit code read. `exit_polls_unanswered_past_the_patience_end_the_attempt_unknown` cuts the patience to 200 ms and misses ten polls in a row: the attempt must end `Unknown`, with a reason that says for how long and why.
 
@@ -5852,7 +5852,7 @@ What do the others do? Kubernetes, Nomad and Slurm all pre-empt: they evict or
 kill lower-priority work to make room, and Kubernetes notes that the freed
 room can still go to someone else in the gap. Our FIFO was exactly that gap.
 We wrote the options up in a plan before touching any code
-(`docs/plans/2026-11-16-plan-app-memory-priority.md`), and the maintainer
+(`docs/plans/archive/2026-11-16-plan-app-memory-priority.md`), and the maintainer
 settled three questions in it: apps come first on every cluster, with no
 setting; a node waits a minute for its jobs to make room; and the leader picks
 the node with the most room after apps. The fix has three parts, and none of
@@ -6042,6 +6042,121 @@ waited in "no node that can run it has room" until the test gave up. It stops
 at placement: the cluster harness runs apps on the process runtime, which
 can't enforce resource limits and so refuses an app with requests before it
 gets to the budget. The agent test is where admission is proven.
+
+### Rolling replacements come first too
+
+"Apps first" covered every way an app replica lands on a node except one. The
+soak coverage plan's third fast pass on 0.3.5 found it (#2699). Its job
+campaign filled every node's budget from ten minutes in: 1,404 to 1,436 MiB of
+1,438 MiB, nearly all of it executors. From then on, every rolling replacement
+that landed on a full node failed straight away:
+
+```text
+RolloutFailed on rb-2ccb9c7e1d2e-3: node capacity cannot admit cpu=0m mem=16Mi;
+available cpu=445m mem=10Mi; rolled back — old instances preserved
+```
+
+A 16 MiB replacement, rolled back, on a node whose room was all job work. The
+soak's own rollouts got zero samples and five failures.
+
+Can you see why, from the last section? A fresh placement goes through
+`create_app_instances`, which asks `claim_for_app` what kind of refusal it is.
+A rolling or blue-green replacement goes through `reserve_rolling_instance`,
+which calls `Supervisor::reserve_execution`, and that one we'd left alone on
+purpose. Its comment said so: "A rolling replacement that can't start rolls
+back, so a refusal here is always a full one: it claims nothing." That was
+true of the code around it. The deploy worker turned any refusal into an
+abort, so a claim would only have held job work back for a rollout that had
+already given up. We wrote the rule down instead of questioning it.
+
+The fix has two halves. `reserve_execution` now does what fresh placement
+does:
+
+```rust
+let Some(lease) = self.budget.try_acquire_app(app, resources) else {
+    let available = self.budget.available();
+    return Err(BunError::Capacity {
+        requested: resources,
+        available,
+        kind: self.budget.claim_for_app(app, resources),
+    });
+};
+```
+
+`let ... else` is Rust's guard clause: if the pattern on the left doesn't
+match (here, if `try_acquire_app` returned `None`), the `else` block runs, and
+it must leave the function, so `lease` is always bound below it. The claim is
+`resources`, one replacement's request, not the whole share: a rolling deploy
+starts one replacement at a time, and the old replica it replaces is already
+counted among the apps. So the claim asks job work for exactly what the next
+step needs and nothing more.
+
+The other half is in the deploy worker, which used to give up on the first
+`Err`. `reserve_replacement` now asks again while the answer is `Yielding`:
+
+```rust
+let BunError::Capacity {
+    kind: CapacityRefusalKind::Yielding,
+    ..
+} = error
+else {
+    return Err(/* the refusal, and why the wait ended if there was one */);
+};
+// ...cancellation check, one progress line...
+tokio::time::sleep(YIELDING_ROOM_RETRY).await;
+```
+
+Every ask is an in-memory check on the agent's loop, so it asks every 500 ms
+rather than every 5 s as the placement reconciler does: the rollout is
+already waiting with someone watching it, and the claim keeps queued attempts
+out of the room in the meantime. What bounds the loop? The claim itself. It lapses `CLAIM_PATIENCE` after the first refusal,
+the next refusal is `Full` (the app is on cooldown), and the worker gives up
+with that refusal plus "job work on this node did not give back the room
+within 60s". The rollout then rolls back as it always did. A refusal that job
+work leaving couldn't fix, because other apps hold the room, is `Full` on the
+first ask and rolls back at once, also as before.
+
+One case needed thought: a deploy cancelled mid-wait. Its claim would sit
+there until it lapsed, and a lapsed claim puts the app on a five-minute
+cooldown, so the operator's next rollout, the one they cancelled to make,
+would be refused in full. So the worker holds the node's `ExecutionBudget`
+too, an `Arc` clone like the one the executors share, and calls
+`withdraw_app_claim` when it sees the cancellation. A claim withdrawn before
+it lapses leaves no cooldown.
+
+The leader's patience grew to match. `deploy_terminal_timeout` already gave
+each replica a health wait, a drain and its stop hooks, twice over for a
+rollback; it now adds `CLAIM_PATIENCE` to each, so a slow-yielding node isn't
+taken for a stalled deploy.
+
+Nothing about job work changes. The claim makes idle executors retire and busy
+ones retire after their command, exactly as for a fresh placement, and no
+running attempt is stopped. That's the answer to "does a task get lost or run
+twice?": nothing is pre-empted, so nothing is requeued, and `max_retries`
+never hears about it. `job_work_yielding_to_a_rolling_replacement_admits_every_attempt_once`
+checks the queue side. A running attempt holds the room and a second attempt
+waits behind it. The rollout claims the room; the running attempt ends; the
+replacement, not the queued attempt, gets the room (if the attempt had taken
+it, the replacement would wait out its claim and the test would fail on the
+rollback). The queued attempt is then admitted exactly once, when the old
+replica retires.
+
+The other tests follow the issue. `a_rolling_replacement_on_a_node_full_of_job_work_waits_for_it_to_yield`
+is the soak's failure in miniature: a replica of `web` and a running attempt
+fill a node, and a roll to `web:v2` must finish, after claiming exactly 500m
+and 64 MiB. Before the fix it rolled back at once. `a_rolling_replacement_with_no_job_work_to_yield_rolls_back_at_once`
+puts another app where the attempt was and checks the old behaviour holds:
+a full refusal, an immediate rollback, no wait and no claim. Two tests drive
+the worker by hand, answering its ops themselves:
+`a_replacement_job_work_never_makes_room_for_gives_up_with_the_reason` runs on
+the paused clock and answers yielding, yielding, full, and
+`a_cancelled_rollout_stops_waiting_for_job_work_and_drops_its_claim` checks
+the claim goes and leaves no cooldown behind.
+
+The lesson is about comments that state rules. "Always a full one" was a
+fact about the caller, written as if it were a fact about the world. When the
+caller's rule changed in #1967, the comment didn't, and it took a soak to
+notice.
 
 ### Retiring the batch engine from Chapter 12
 

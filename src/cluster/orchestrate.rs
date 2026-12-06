@@ -2812,23 +2812,7 @@ pub fn retain_live_assignments(
                     None
                 }
             });
-        let active = statuses
-            .iter()
-            .filter(|instance| {
-                &instance.app_name == name
-                    && &instance.namespace == namespace
-                    && matches!(
-                        instance.state.as_str(),
-                        "pending"
-                            | "preparing"
-                            | "initialising"
-                            | "starting"
-                            | "health-wait"
-                            | "running"
-                            | "unhealthy"
-                    )
-            })
-            .count();
+        let active = active_instances(statuses, name, namespace);
         if expected.is_some_and(|expected| active == expected as usize) {
             continue;
         }
@@ -2838,6 +2822,50 @@ pub fn retain_live_assignments(
             }
             _ => AssignmentState::Pending,
         };
+    }
+}
+
+/// How many of `statuses` are instances of `name` in `namespace` that are
+/// starting, running or unhealthy: the ones a deploy would replace.
+fn active_instances(
+    statuses: &[crate::bun::agent::InstanceStatus],
+    name: &str,
+    namespace: &str,
+) -> usize {
+    statuses
+        .iter()
+        .filter(|instance| {
+            instance.app_name == name
+                && instance.namespace == namespace
+                && matches!(
+                    instance.state.as_str(),
+                    "pending"
+                        | "preparing"
+                        | "initialising"
+                        | "starting"
+                        | "health-wait"
+                        | "running"
+                        | "unhealthy"
+                )
+        })
+        .count()
+}
+
+/// Whether the local agent answered that it runs no active instance of
+/// `key`. No answer within `io_timeout` counts as "it may run some".
+async fn runs_no_instance_of(
+    cmd_tx: &mpsc::Sender<AgentCommand>,
+    key: &(String, String),
+    io_timeout: Duration,
+) -> bool {
+    let ask = async {
+        let (response, answer) = tokio::sync::oneshot::channel();
+        cmd_tx.send(AgentCommand::Status { response }).await.ok()?;
+        answer.await.ok()
+    };
+    match tokio::time::timeout(io_timeout, ask).await {
+        Ok(Some(statuses)) => active_instances(&statuses, &key.0, &key.1) == 0,
+        _ => false,
     }
 }
 
@@ -3176,8 +3204,14 @@ fn spawn_placement_reconciler_with_io_timeout(
                 {
                     continue; // already converged; don't redeploy
                 }
-                if assignment.held && !held_assignment_applies(applied.get(&key), &spec) {
-                    continue; // the rollout hasn't reached this node yet
+                if assignment.held {
+                    // A pending entry with nothing running is a share this
+                    // node lost, to a restart or a power-off (#2700).
+                    let lost = matches!(applied.get(&key), Some(AssignmentState::Pending))
+                        && runs_no_instance_of(&cmd_tx, &key, io_timeout).await;
+                    if !held_assignment_applies(applied.get(&key), &spec, lost) {
+                        continue; // the rollout hasn't reached this node yet
+                    }
                 }
                 // The leader commits a placement and its service allocation in
                 // separate writes, so an answer can place an app whose
@@ -3387,8 +3421,15 @@ fn spawn_placement_reconciler_with_io_timeout(
 /// and only the replica count or ordinals changed. Anything else (a deploy
 /// in flight or halted, a newer version) stays as it is until the rollout
 /// reaches this node.
-fn held_assignment_applies(state: Option<&AssignmentState>, held: &AppSpec) -> bool {
+///
+/// `lost` says the entry is pending and the agent runs no instance of the
+/// app: the node lost its share, to a restart or a power-off, and runs
+/// nothing a held deploy would replace. That is a first placement again.
+/// Without it, an app whose rollout failed stayed down on that node until
+/// someone ran `relish rollback` (#2700).
+fn held_assignment_applies(state: Option<&AssignmentState>, held: &AppSpec, lost: bool) -> bool {
     state.is_none()
+        || (lost && matches!(state, Some(AssignmentState::Pending)))
         || converged_on_version(state, &crate::meat::deploy_types::rollout_fingerprint(held))
 }
 
@@ -3749,7 +3790,8 @@ const DEPLOY_TERMINAL_TIMEOUT: Duration = Duration::from_secs(300);
 /// a health wait, a drain and the stop hooks for every replica, twice over, since an aborted
 /// rollout restores the previous spec at the same pace (#692). A fixed five
 /// minutes gave up on a ten-replica share with a one-minute health timeout
-/// while it was still rolling.
+/// while it was still rolling. Each replacement may also wait up to a
+/// claim's patience for job work to give back its room (#2699).
 fn deploy_terminal_timeout(spec: &AppSpec) -> Duration {
     let config = crate::meat::deploy_types::DeployConfig::for_app(spec);
     let share = spec.replica_ordinals().len() as u32;
@@ -3763,7 +3805,8 @@ fn deploy_terminal_timeout(spec: &AppSpec) -> Duration {
     let per_replica = config
         .health_timeout
         .saturating_add(config.drain_timeout)
-        .saturating_add(stop);
+        .saturating_add(stop)
+        .saturating_add(crate::bun::execution_budget::CLAIM_PATIENCE);
     DEPLOY_TERMINAL_TIMEOUT.saturating_add(per_replica.saturating_mul(share.saturating_mul(2)))
 }
 
@@ -4565,6 +4608,127 @@ mod tests {
             let seen = assert_refused_scale_up_is_retried_not_reported(true, roll).await;
             assert!(seen.redeployed_the_old_share, "{roll:?}");
         }
+    }
+
+    /// What a node did with `web`, held on v1 (#692), after a restart:
+    /// the checkpoint holds `entry`, and the agent runs `running` instances
+    /// of `web`. Returns the image of every deploy it was asked for.
+    async fn held_share_after_restart(entry: AssignmentState, running: usize) -> Vec<String> {
+        // The leader holds the app on v1: its v2 rollout failed.
+        let held = spec_from_toml(SCALED_WEB);
+        let leader = ScriptedLeader::serve(NodeAssignments {
+            apps: vec![NodeAssignment {
+                held: true,
+                name: "web".into(),
+                namespace: "default".into(),
+                ordinals: vec![0, 1],
+                spec: held,
+            }],
+            ..Default::default()
+        })
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
+        let key = ("web".to_string(), "default".to_string());
+        crate::cluster::applied::save(&checkpoint, &[(key, entry)].into_iter().collect()).unwrap();
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
+        let statuses: Vec<_> = (0..running)
+            .map(|ordinal| crate::bun::agent::InstanceStatus {
+                id: format!("default__web-{ordinal}"),
+                app_name: "web".into(),
+                namespace: "default".into(),
+                state: "running".into(),
+                restart_count: 0,
+                host_port: None,
+                exit_code: None,
+                pid: Some(42),
+                runtime_unknown: false,
+                status_age_ms: None,
+                age_seconds: None,
+                image: None,
+                data_on_node: false,
+                sidecars: Vec::new(),
+                reason: None,
+            })
+            .collect();
+        let deploys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = deploys.clone();
+        let agent = tokio::spawn(async move {
+            while let Some(command) = received.recv().await {
+                let command = match command {
+                    AgentCommand::Status { response } => {
+                        let _ = response.send(statuses.clone());
+                        continue;
+                    }
+                    AgentCommand::AdoptedPlacementMatches { response, .. } => {
+                        let _ = response.send(false);
+                        continue;
+                    }
+                    other => other,
+                };
+                let Some(AgentCommand::Deploy { config, events }) = answer_housekeeping(command)
+                else {
+                    continue;
+                };
+                let image = config
+                    .app
+                    .values()
+                    .next()
+                    .and_then(|spec| spec.image.clone())
+                    .unwrap_or_default();
+                recorded.lock().unwrap().push(image);
+                drop(events);
+            }
+        });
+        let _ = tokio::time::timeout(RECONCILE_INTERVAL * 3, async {
+            while deploys.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        reconciler.abort();
+        let _ = reconciler.await;
+        agent.abort();
+        leader.server.abort();
+        deploys.lock().unwrap().clone()
+    }
+
+    /// `web`'s full share of v1, as the checkpoint records a node converged
+    /// on it.
+    fn converged_on_v1() -> AssignmentState {
+        let mut share = spec_from_toml(SCALED_WEB);
+        share.replicas = Replicas::Fixed(2);
+        share.ordinals = Some(vec![0, 1]);
+        AssignmentState::Applied {
+            fingerprint: serde_json::to_string(&share).unwrap(),
+        }
+    }
+
+    /// #2700: an app held on v1 after its v2 rollout failed ran both
+    /// replicas here. The node was powered off and came back with neither.
+    /// It must start them again, on v1, not wait for `relish rollback`.
+    #[tokio::test]
+    async fn a_held_app_restarts_the_share_a_power_off_lost() {
+        let deployed = held_share_after_restart(converged_on_v1(), 0).await;
+        assert_eq!(deployed.first().map(String::as_str), Some("app:v1"));
+    }
+
+    /// As above, for a node that went down mid-deploy: the checkpoint says
+    /// pending, and nothing runs.
+    #[tokio::test]
+    async fn a_held_app_restarts_a_pending_share_with_nothing_running() {
+        let deployed = held_share_after_restart(AssignmentState::Pending, 0).await;
+        assert_eq!(deployed.first().map(String::as_str), Some("app:v1"));
+    }
+
+    /// A pending entry with instances still running is a deploy that halted
+    /// part-way, maybe on a newer version: a held assignment leaves it as it
+    /// is (#692).
+    #[tokio::test]
+    async fn a_held_app_leaves_a_pending_share_that_still_runs() {
+        let deployed = held_share_after_restart(AssignmentState::Pending, 1).await;
+        assert!(deployed.is_empty(), "deployed over it: {deployed:?}");
     }
 
     /// V02 (#251 follow-up): a placement that had left this node waited for
@@ -6122,7 +6286,7 @@ image = "web:v1"
 
         let entry = &applied[&key];
         assert_ne!(*entry, AssignmentState::Pending);
-        assert!(held_assignment_applies(Some(entry), &spec));
+        assert!(held_assignment_applies(Some(entry), &spec, false));
         assert_ne!(
             *entry,
             AssignmentState::Applied {
@@ -6436,13 +6600,14 @@ image = "web:v1"
             ))
             .unwrap()
         };
+        // Health 60 s, drain 30 s and a claim's 60 s patience, twice over.
         assert_eq!(
             deploy_terminal_timeout(&spec(1)),
-            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(180)
+            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(300)
         );
         assert_eq!(
             deploy_terminal_timeout(&spec(10)),
-            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(1800)
+            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(3000)
         );
     }
 
@@ -6458,7 +6623,7 @@ image = "web:v1"
         .unwrap();
         assert_eq!(
             deploy_terminal_timeout(&spec),
-            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(2 * (60 + 30 + 45 + 15))
+            DEPLOY_TERMINAL_TIMEOUT + Duration::from_secs(2 * (60 + 30 + 45 + 15 + 60))
         );
     }
 
@@ -6473,18 +6638,39 @@ image = "web:v1"
             fingerprint: serde_json::to_string(spec).unwrap(),
         };
         let held = spec("web:v1", 2);
-        assert!(held_assignment_applies(None, &held));
+        assert!(held_assignment_applies(None, &held, false));
         assert!(held_assignment_applies(
             Some(&applied(&spec("web:v1", 1))),
-            &held
+            &held,
+            false
         ));
         assert!(!held_assignment_applies(
             Some(&applied(&spec("web:v2", 2))),
-            &held
+            &held,
+            false
         ));
         assert!(!held_assignment_applies(
             Some(&AssignmentState::Pending),
-            &held
+            &held,
+            false
+        ));
+        // A lost share never lets a held deploy replace a version that runs.
+        assert!(!held_assignment_applies(
+            Some(&applied(&spec("web:v2", 2))),
+            &held,
+            true
+        ));
+    }
+
+    /// #2700: a pending entry with nothing running is a share the node lost,
+    /// and a held assignment starts it again like a first placement.
+    #[test]
+    fn a_held_assignment_restarts_a_lost_share() {
+        let held: AppSpec = toml::from_str("image = \"web:v1\"\nreplicas = 2\n").unwrap();
+        assert!(held_assignment_applies(
+            Some(&AssignmentState::Pending),
+            &held,
+            true
         ));
     }
 

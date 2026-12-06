@@ -2276,7 +2276,7 @@ for instance in self.supervisor.list_instances() {
     let key = (instance.namespace.clone(), instance.app_name.clone());
     if sidecars::runs_beside(instance.state) {
         for sidecar in self.sidecars.running_beside(&instance.id) {
-            sidecar_ids.push((key.clone(), sidecar));
+            sidecar_ids.push((key.clone(), instance.id.clone(), sidecar));
         }
     }
     pairs.push((key, instance.id.clone(), instance.is_being_created()));
@@ -2289,6 +2289,97 @@ less. A sidecar whose cgroup isn't there yet, because it's still being
 created or has just been restarted, keeps the sync stale, so the next tick
 tries again; and a finished sidecar restart marks it stale too, because its
 new cgroup has a new id.
+
+That "no owner to retire" didn't stay true. Later releases made Bun's kernel
+policy durable: the eBPF maps are pinned in bpffs, so they outlive the Bun
+that wrote them, and every instance's namespace identity has an owner in
+`egress-owners.checkpoint`, written before the kernel entry is. A restarted
+Bun reads that checkpoint, lists `cgroup_namespace_map` and `firewall_map`,
+and refuses to start if the kernel holds a source entry no owner accounts
+for. It can't just delete one, because a cgroup the map doesn't know is a
+cgroup the hook lets go anywhere: deleting the wrong entry opens a hole,
+and refusing keeps it shut.
+
+The sidecar's entry had no owner. The reconcile wrote it straight from the
+runtime's answer, and the checkpoint only recorded each instance's own
+cgroup. Nothing noticed until a soak of the 0.4.0 train killed Bun with
+`SIGKILL` on a node running an app with a sidecar (#2693). Every start after
+that failed with
+
+```
+Error: cannot restore workload ownership: kernel source entries have no original ownership
+```
+
+and systemd restarted it 120 times in five minutes. The node's map held 13
+entries and the checkpoint 11 owners. One extra was
+`default/soak-kitchen/2-sidecar-helper`. The other was
+`/reliaburger/default`, the namespace's own cgroup, which a job's delegated
+runtime binds while it runs; that one has its own journal,
+`batch-namespaces.json`, and adoption already counted it. A graceful restart
+and `relish upgrade` hit the same wall, because neither touches the pinned
+maps: shutdown stops the workloads and leaves the policy, and an upgrade
+`execv`s the new binary over the same data directory.
+
+So the owner answers for its sidecars now. `EgressBinding` grew a field:
+
+```rust
+pub sidecar_cgroups: BTreeSet<u64>,
+```
+
+A `BTreeSet` rather than a `HashSet` because it serialises in order, so the
+same owners always write the same bytes. The rule for what goes in it is one
+small function:
+
+```rust
+pub(super) fn sidecar_cgroups_to_record(
+    recorded: &BTreeSet<u64>,
+    live: &BTreeSet<u64>,
+    published: &std::collections::HashSet<u64>,
+) -> BTreeSet<u64> {
+    recorded
+        .iter()
+        .copied()
+        .filter(|cgroup| published.contains(cgroup))
+        .chain(live.iter().copied())
+        .collect()
+}
+```
+
+Every live sidecar cgroup, plus every one recorded before whose entry the
+kernel may still hold. `reconcile_namespace_firewall` hands the live ones to
+`record_sidecar_sources`, which checkpoints the owner whenever that set
+changes and binds a sidecar's cgroup only once the checkpoint that names it
+has landed. A write still in flight at the turn's deadline leaves the
+sidecar unbound and the sync stale, and the next tick looks again, the same
+way an instance's start waits for its own owner (#1263). A sidecar that
+restarts gets a new cgroup, so for one sync the record holds both: the new
+one is written, the reconcile deletes the old one's entry, and the next sync
+drops it from the record. Whenever Bun dies, the record is a superset of
+what the kernel holds.
+
+Adoption counts the sidecars through `owned_sources`, and the check itself
+moved into `account_kernel_sources` so a portable test can drive it with
+node 3's numbers. Retirement goes the other way: `clear_egress` deletes the
+kernel state of the instance's cgroup and each of its sidecars', skipping
+any a co-tenant still owns, then records the owner `Retired` with an empty
+sidecar set. Retirement kills the sidecars before it clears the policy, so
+none runs unbound.
+
+The checkpoint's format changed, so its schema went from 2 to 3 and
+`CURRENT.state` in `src/compatibility.rs` from 78 to 79. A node with a
+schema 2 checkpoint refuses it; before 1.0 there's no migration, and the
+node starts from a fresh cluster.
+
+Three portable tests in `src/bun/egress_owners.rs` cover the accounting:
+`a_sidecars_kernel_source_is_accounted_for_by_its_instances_owner` builds
+node 3's owner, sidecar and namespace root, and shows the same map refused
+when the sidecar isn't recorded; `a_relaunched_sidecars_old_cgroup_stays_recorded_until_its_entry_is_gone`
+walks a restart; and a checkpoint round trip refuses a sidecar cgroup on an
+owner with no namespace. `a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries`,
+in `tests/ebpf.rs`, does it for real under `make test-linux`: it deploys an
+app with a sidecar, waits for the sidecar's entry, checks the checkpoint
+names it, aborts the agent with the maps still loaded, adopts with a fresh
+one, retires the app and checks the entry is gone.
 
 The requests, meanwhile, are simple arithmetic in `app_requests`, the one
 function placement, quotas and a node's own admission all call:

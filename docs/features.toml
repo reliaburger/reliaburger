@@ -91,14 +91,13 @@ evidence = "Documented in docs/linux-servers.md. The gate's clusters are built b
 
 [[group.feature]]
 name = "Agent-guided setup"
-status = "alpha"
+status = "beta"
 since = "0.2.7"
 summary = "Paste one line into a coding agent and it follows a playbook: asks where the cluster should run, then installs and builds it."
-restrictions = "The agent does the typing and you make the decisions. On a cloud, it checks prices and asks before creating anything that costs money. The setup report's `teardown` is the one command that removes the cluster, for an SSH cluster too from 0.3.5."
+restrictions = "The agent does the typing and you make the decisions. On a cloud, it checks prices and asks before creating anything that costs money. The setup report's `teardown` is the one command that removes the cluster, for an SSH cluster too from 0.3.5. No agent has run the SSH or cloud path yet."
 issues = []
 docs = ["docs/manual/16_working-with-an-ai-agent.md#setting-up-a-cluster-for-your-human"]
 evidence = "New in 0.2.7 (homepage install section, agents page). Since 0.3.5 a portable test checks that every report field the playbook names is in both setups' `-o json` reports, and that step 6 quotes the report's `teardown` command (#2557, #2574). On 30 November 2026 Claude Code ran the playbook end to end on a laptop cluster against the published 0.3.4: it asked where and before installing, built with `-o json`, quoted the report's `root_backup` and `teardown`, stopped before every fault in the tour and never showed a token (qualification/2026-11-30-v0.3.5-pre-agent-setup-real-agent.md). No agent has run the SSH or cloud path."
-needs_maintainer = "Alpha until you decide: one recorded agent run on a laptop passes #2557's checks, with the tour's first steps batched into one turn; no agent run over SSH or on a cloud exists. Beta if that's enough."
 
 [[group.feature]]
 name = "Council: Raft and gossip in the agent"
@@ -139,18 +138,16 @@ restrictions = "The CLI only, on a Mac with Apple silicon or on Linux; `relish s
 issues = []
 docs = ["docs/quickstart.md", "docs/releasing.md#the-homebrew-tap"]
 evidence = "The homepage install box offers it (#1714), with bottles (#1713, #1712 fixed in 0.2.8). The release gate's staged installs use the install line, not Homebrew."
-needs_maintainer = "Beta or Alpha? The site offers it from 0.2.8, with bottles, but the release gate never installs through Homebrew."
 
 [[group.feature]]
 name = "Bare metal in an hour"
-status = "alpha"
+status = "beta"
 since = "0.3.0"
 summary = "An appliance OS, `relish netboot` and claiming machines over the LAN, with signed weekly OS builds and A/B updates; from 0.3.2 `relish netboot --stream-logs` shows an appliance's boot logs as it installs, and from 0.3.3 `--stream-logs=units` shows only the boot units, `relish os boot-logs` turns the logs on and off on a claimed cluster, and tty1 shows a read-only console dashboard."
-restrictions = "x86_64 and arm64 machines with UEFI network boot and a wired card the installer has a driver for. Built for the Dell Wyse 3040; other firmware may still have surprises. New in 0.3.0, so its shape may still change."
+restrictions = "x86_64 and arm64 machines with UEFI network boot and a wired card the installer has a driver for. Built for the Dell Wyse 3040; other firmware may still have surprises. New in 0.3.0, so its shape may still change. A once-a-minute job still writes 22 to 88 GB a day to the eMMC, which wears it out sooner (#2628)."
 issues = [2628]
 docs = ["docs/manual/17_appliance.md"]
 evidence = "CI netboots, claims, seeds and updates QEMU appliances on every image change (x86_64; boot test only on aarch64), and a train's gate PR into main waits for those tests to pass (#2484); the release soaks don't cover it. The Wyse lab exit test (#407) ran on 0.3.0's candidate 4 and on 0.3.2; 0.3.3 and 0.3.4 went out before it. Lab builds of the 0.3.5 train (`1cc46fa`, then wave 8a at `5486b83`) passed it on three Wyse 3040s from 30 November to 2 December 2026, not the released build (the S6 verdict is go, `docs/qualification/2026-11-20-wyse-3040.md`, closing #407); a once-a-minute cron job still writes 22 to 88 GB a day to the eMMC (#2628). Claiming over the LAN (#405) and `relish netboot` itself (#404) are done. The console's dashboard shipped in 0.3.3 and passed on the hardware on a 0.3.5 lab build (#2150). Since 0.3.4 `relish netboot` gives a machine's install ticket only to the address its DHCP request came from (#2389). Since 0.3.5 `relish os upgrade` refuses an image whose Bun has other cluster formats (#2566), so a format change still means a reinstall."
-needs_maintainer = "The Wyse lab exit test now has its record, with a go verdict on 0.3.5's wave 8a build (#407 closed), and #2143, #2245 and #2484 are fixed. Beta, or Alpha until the eMMC writes (#2628) are understood?"
 
 [[group.feature]]
 name = "Raspberry Pi 4 and 5"
@@ -1023,14 +1020,13 @@ evidence = "#1717 (0.2.8). Nothing is posted on its own (manual 16). No gate ste
 
 [[group.feature]]
 name = "Proving a fix on a throwaway cluster"
-status = "alpha"
+status = "beta"
 since = "0.2.7"
 summary = "`relish agent patch` extracts the source, builds and tests a change, and boots a throwaway cluster from the patched binaries."
-restrictions = "The binaries it builds are unsigned and stay on the throwaway cluster."
+restrictions = "The binaries it builds are unsigned and stay on the throwaway cluster. No recorded agent session has run `relish agent patch` itself yet."
 issues = []
 docs = ["docs/manual/16_working-with-an-ai-agent.md#proving-a-fix"]
-evidence = "#1691 (diff) and #1726 (flake in the patch try test) in 0.2.8, and `patch apply` (#1703). A gym run with `--check-patch` on the 0.3.5 train, 30 November 2026: Claude Code found the planted bug through `relish agent source` and its patch made both reverted tests pass in 5 of 5 runs (qualification/2026-11-30-v0.3.5-pre-gym-check-patch.md). The gym's sessions may not run `patch build`, `test` or `try`, so that record checks the diagnosis and the diff, not the throwaway cluster. It stays Alpha because no recorded agent session has run `relish agent patch` itself."
-needs_maintainer = "Alpha until an agent's own `relish agent patch` run (build, test and a throwaway cluster) is recorded. Beta if you've run it yourself and want to say so."
+evidence = "#1691 (diff) and #1726 (flake in the patch try test) in 0.2.8, and `patch apply` (#1703). A gym run with `--check-patch` on the 0.3.5 train, 30 November 2026: Claude Code found the planted bug through `relish agent source` and its patch made both reverted tests pass in 5 of 5 runs (qualification/2026-11-30-v0.3.5-pre-gym-check-patch.md). The gym's sessions may not run `patch build`, `test` or `try`, so that record checks the diagnosis and the diff, not the throwaway cluster."
 
 [[group.feature]]
 name = "Wiring up your agent"
@@ -1044,7 +1040,7 @@ evidence = "New in 0.2.7; not part of the release gate."
 
 [[group.feature]]
 name = "Agent gym"
-status = "alpha"
+status = "beta"
 since = "0.2.7"
 summary = "Breaks throwaway clusters in known ways and scores whatever diagnoses them, an AI agent included."
 restrictions = "From a checkout, `make test-gym` builds its own throwaway clusters; from 0.2.8, `relish gym run` runs the scenarios against your agent in a staging namespace of your own cluster, and cleans up after itself. Three runs a scenario measure an agent coarsely."
@@ -1252,13 +1248,13 @@ evidence = "docs/README 'Scope and limits'; F02 #360 in Later. The gated suite `
 
 [[group.feature]]
 name = "Process runtime"
-status = "alpha"
+status = "beta"
 since = "0.1.0"
 summary = "`bun --runtime process` supervises allowlisted host binaries with no container runtime, on macOS or Linux."
 restrictions = "Foreground processes only, no isolation, and no images. A cooperative supervision contract, not a security boundary, by design: it isn't a flaw that will be fixed."
 issues = [360, 2646]
 docs = ["docs/README.md#processgrill-built-in-fallback", "docs/manual/00_getting-started.md#from-source-without-containers"]
-evidence = "docs/README 'ProcessGrill (built-in fallback)'. The maintainer decided (4 December 2026) that no containment is the design, not a gap, so the row can be Ready once the release gate runs a node with `--runtime process` (the soaks run runc nodes; their process jobs are host jobs, not this runtime; #2646)."
+evidence = "docs/README 'ProcessGrill (built-in fallback)'. The maintainer decided (4 December 2026) that no containment is the design, not a gap, so the row is Beta (5 December 2026) and can be Ready once the release gate runs a node with `--runtime process` (the soaks run runc nodes; their process jobs are host jobs, not this runtime; #2646)."
 
 [[group.feature]]
 name = "Apple Container"
