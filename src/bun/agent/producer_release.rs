@@ -1,5 +1,6 @@
 //! Retain runtime addresses, host ports and original records until committed remote release.
 
+use super::runtime_inventory::InventoryRead;
 use super::{BunAgent, BunError, DiscoveryOwnership, Grill, InstanceId};
 use crate::cluster::producer::ProducerRelease;
 use crate::onion::producer::ProducerReleaseConfirmation;
@@ -101,11 +102,26 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         {
             return Ok(None);
         }
-        let launches = self
-            .complete_runtime_inventory(super::LOOP_RUNTIME_INVENTORY_TIMEOUT, |reason| {
-                refuse(format!("producer {reason}"))
-            })
-            .await?;
+        // A read that runs out of time says nothing about the launch, so it's
+        // pending like an unanswered leader, not refused. A turn that has
+        // spent its budget times the read out at once, which is what failed
+        // a blue-green finalisation on a node just back from a reboot, and
+        // each retry started another green fleet (#2710).
+        let launches = match self
+            .read_runtime_inventory(super::LOOP_RUNTIME_INVENTORY_TIMEOUT)
+            .await?
+        {
+            InventoryRead::Answered(Some(launches)) => launches,
+            InventoryRead::Answered(None) => {
+                return Err(refuse("producer runtime inventory is incomplete".into()));
+            }
+            InventoryRead::TimedOut => {
+                return Err(BunError::ProducerReleasePending {
+                    instance_id: id.clone(),
+                    reason: "the runtime inventory did not answer in time",
+                });
+            }
+        };
         let mut originals = launches.iter().filter(|launch| launch.instance_id == *id);
         let original = originals
             .next()

@@ -2175,3 +2175,33 @@ for chunk in ids.chunks(RETIREMENT_CONCURRENCY) {
 `join_all` polls every future in the chunk on the deploy task, the way `tokio::join!` polls two, so a chunk costs its slowest retirement, not the sum. Our first version used a stream's `buffered(16)`, which keeps all 16 slots busy instead of waiting for a whole chunk. It didn't compile, with "implementation of `FnOnce` is not general enough", pointing at the `tokio::spawn` that starts the deploy task. `tokio::spawn` needs a future that's `Send`, and the compiler has to prove that for every lifetime of the borrowed `id`. With the closure stored inside a stream adapter it can't, a known limit of today's trait solver. Chunks lose a little overlap and keep the borrow checker happy. Now 100 replicas cost seven waits, not a hundred. Why 16 and not all of them? Each waiting retirement asks through the agent loop every 500 ms, and each stop drives the runtime.
 
 A rolling step still retires one old instance at a time, on purpose: `max_unavailable` is what decides how many may be down at once, and the rollout already waits on it. Scale-down changed in one more way. One failure used to stop the loop, and the rest weren't touched. Now they've all been stopped by the time we see the failure, so the worker finishes the bookkeeping for every one that stopped, then reports the first failure (`a_failed_retirement_in_a_batch_leaves_the_others_retired`). `a_batch_of_retirements_waits_out_the_patience_once` retires six instances while the loop's side answers "pending" for ever. On the serial code it took 27 seconds of paused tokio time. Now it's one patience.
+
+### "I don't know" isn't "no"
+
+The 0.4.0 integration soak found one more way for a release to sink a rollout (#2710). It rolled a blue-green app back on a node that had booted two minutes earlier, after the harness cut power to the whole cluster. The green fleet came up healthy and took the traffic, and blue stopped. Then the finalisation, the one op that swaps the bookkeeping over, failed:
+
+```text
+rollout finalisation failed: cannot retire artifacts for default__soak-bluegreen-1:
+producer runtime inventory timed out; started replacements retained for cleanup
+```
+
+The release after the stop has to prove which launch held the old instance's address, so `confirm_producer_release` reads the runtime's launch inventory first. On the loop that read ends with the turn's deadline (#418). Every finalise turn on that node had already spent its 500 ms on journal writes and a firewall sync, so the read timed out before the runtime got a chance to answer. The journal's own meter says so: "runtime inventory 1 ms" in a turn that took 500.
+
+A timeout came back as `RetirementState`, the error for "this retirement can't go ahead". `finalise_rolling_deploy` deferred only `ProducerReleasePending` and `StillRunning`, so `?` failed the whole rollout. The orchestrator retried it, and a retry is a new deploy. The retained greens counted as instances to replace, so each attempt started another green fleet, retired the last one (taking traffic away from instances that served it; the ingress answered `502` 71 times meanwhile) and failed on the same timeout. When the run ended, the node held greens from three attempts, the newest still starting.
+
+But a read that ran out of time doesn't tell you anything about the launch. It's "I don't know", not "no". So `confirm_producer_release` now asks for the read in a form that keeps the two apart:
+
+```rust
+pub(super) enum InventoryRead {
+    Answered(Option<Vec<RuntimeLaunch>>),
+    TimedOut,
+}
+```
+
+and turns `TimedOut` into `ProducerReleasePending`, the same answer an unanswered leader gives. Every caller already knew what to do with that one. A rolling step asks again for up to five seconds and then defers. The pre-stop wait does the same and stops the instance anyway. Finalisation defers the retirement, and the rollout completes. The old instance stays stopped, withdrawn and owned, keeping its address, and the health tick's `drive_deferred_retirements` finishes the release in a later turn, one with time for the read.
+
+Could we have matched on the error's text instead, `reason.contains("timed out")`? It would have worked until somebody reworded the message. A variant is something the compiler checks. That's the same reason `Option<bool>` beat a pair of booleans above: the type says which questions have answers.
+
+What about an inventory that never answers? The rollout doesn't wait for it any more, so there's nothing for it to time out. The old instance stays a deferred retirement for as long as the runtime is wedged. That's an owned, stopped instance with its address held, which is exactly right: until something proves which launch held that address, reusing it is the bug the producer release exists to prevent.
+
+The tests are in `src/bun/agent/tests/finalise_inventory.rs`. `a_rollout_completes_when_the_runtime_inventory_answers_late` rolls a one-replica app, rolling and blue-green, with an inventory slower than the loop's patience. The rollout completes with one replacement started, the old instance is deferred with its port held, a second tick that times out changes nothing, and the tick after the inventory answers releases the port. `a_rollout_completes_and_keeps_owning_the_old_instance_while_the_inventory_never_answers` keeps the inventory slow throughout and checks that the rollout finishes within a bound, that it started one replacement, and that a later rollout doesn't count the deferred instance among those to replace. `a_rollout_with_a_prompt_inventory_retires_the_old_instance_at_once` is the control: a prompt inventory retires the old instance in the finalisation, as before. Both slow-inventory tests failed on the old code with the soak's error.

@@ -230,6 +230,8 @@ A retiring old instance also has to keep running until no node routes to it (#13
 4. Stop the instance (pre-stop, `SIGTERM`, grace, `SIGKILL`).
 5. Release its addresses once the leader confirms again, which is immediate when step 3 got a confirmation; otherwise the agent loop finishes the release later (deferred retirement).
 
+Step 5 reads the runtime's launch inventory first, to prove which launch held the addresses. On the agent loop that read ends with the turn's deadline, and a read that times out is unknown, not refused: `confirm_producer_release` answers `ProducerReleasePending`, as for an unanswered leader, so the retirement is deferred and the rollout completes (#2710). Before, the timeout failed finalisation, and each orchestrator retry started another replacement fleet over the retained one.
+
 A node that never sends its receipt costs the rollout at most the 5 s patience, after which the instance stops anyway; the leader discharges that node when its view lease lapses, and step 5 still keeps the addresses until the leader confirms. An unreachable leader or uncertain discovery ownership gets the same bounded wait, logged. Without a cluster or durable discovery there is nothing to ask and no wait. No wire or state format changes: step 2 is the release request the producer always sent, only earlier, and re-fencing an execution is idempotent. `a_rolling_retirement_stops_the_old_instance_only_after_other_nodes_drop_it` in the agent tests checks that every release request before the confirmation arrives while the old instance is still running. The in-process cluster test fixture can't cover it: it runs plain HTTP without durable discovery, and the producer release refuses both.
 
 ---
