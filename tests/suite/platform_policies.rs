@@ -14,6 +14,9 @@ use reliaburger::sesame::types::ApiRole;
 const PLATFORM: &str = include_str!("../../examples/policies/platform.toml");
 const SOAK_WORKLOADS: &str = include_str!("../../scripts/release/sustained/soak-workloads.toml");
 const SOAK_JOBS: &str = include_str!("../../scripts/release/sustained/soak-jobs.toml");
+/// The capacity soak feature's workloads (#2646, chunk A2), which the harness
+/// appends to the soak's own.
+const SOAK_CAPACITY: &str = include_str!("../../scripts/release/sustained/features/capacity.toml");
 
 /// Judge `workloads` under the policies in `policies`, as an admin's apply.
 fn judge(policies: &str, workloads: &str) -> Evaluation {
@@ -210,5 +213,26 @@ fn the_soak_policies_judge_only_soak_workloads() {
             .filled
             .iter()
             .all(|fill| fill.app.name == "soak-extra")
+    );
+}
+
+#[test]
+fn the_capacity_feature_validates_and_the_soak_policies_admit_it() {
+    // As the harness writes it: the soak's workloads, then the feature's.
+    let file = format!("{SOAK_WORKLOADS}\n{SOAK_CAPACITY}");
+    let config = Config::parse(&file).unwrap();
+    config.validate().unwrap();
+    let evaluation = judge(&file, &file);
+    assert!(
+        evaluation.verdict.is_allowed(),
+        "a soak policy refuses a capacity workload: {:?}",
+        evaluation.verdict.denials
+    );
+    let autoscale = config.app["soak-autoscale"].autoscale.as_ref().unwrap();
+    assert_eq!((autoscale.min, autoscale.max), (1, 3));
+    assert_eq!(config.namespace["soak-quota"].max_replicas, Some(2));
+    assert_eq!(
+        config.app["soak-quota-fits"].namespace.as_deref(),
+        Some("soak-quota")
     );
 }

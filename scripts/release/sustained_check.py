@@ -62,6 +62,7 @@ import loop_stalls
 import malloc_points
 import job_soak
 import job_soak_inventory
+import smoker_soak
 import soak_charts
 import soak_slo
 
@@ -2109,6 +2110,15 @@ DRAIN_ITEM = "job campaign drained in its final two minutes"
 QUIET_ITEM = "quiet tail with no faults, walks or specials"
 SLOT_FAULTS = ("fault:bun-kill-follower", "fault:bun-kill-leader", "fault:deploy-kill", "fault:power-off")
 SPECIALS = ("special:graceful-stop", "special:quorum-loss", "special:all-off")
+# Smoker's node and disk faults, one a cycle in this order (smoker_kinds in
+# sustained/smoker-faults.sh), and the faults the jobs tiers put on the job
+# campaign's runs, one a cycle in turn (the soak coverage plan's chunk E).
+SMOKER_KINDS = smoker_soak.SMOKER_KINDS
+JOB_FAULT_KINDS = job_soak.JOB_FAULT_KINDS
+# Both are new to 0.4.0's gate, so they start on probation (maintainer
+# decision, 5 December 2026): a missing item or a failed effect check is
+# recorded and fails nothing. Set this to False to gate them.
+NEW_FAULTS_ON_PROBATION = True
 
 
 def required_execution(metadata):
@@ -2116,8 +2126,9 @@ def required_execution(metadata):
 
     A final tier is held to the 8-hour full schedule with upgrade walks
     whatever its metadata says about schedule, length or soak build, so
-    relabelling a shorter run can't lower the bar. Node faults are required
-    when the run says it injected them. Other tiers get the schedule they
+    relabelling a shorter run can't lower the bar. Node faults, and the
+    job faults with them, are required when the run says it injected them;
+    Smoker's node and disk faults by every run with cycles. Other tiers get the schedule they
     say they ran; their inventory is recorded, not gated. The counts are the
     cycles every run completes (min_cycles in the harness), so a run whose
     slots overran still owes them. Each fault kind is owed once; walks,
@@ -2140,6 +2151,7 @@ def required_execution(metadata):
     slots = {phase: 0 for phase in SLOT_FAULTS}
     specials = {phase: 0 for phase in SPECIALS}
     node_kinds = {}
+    new_faults = {}
     pulses = exports = chaos_rounds = 0
     for index in range(cycles):
         slots["fault:bun-kill-follower"] += 1
@@ -2155,6 +2167,8 @@ def required_execution(metadata):
         if metadata.get("node_faults") is True:
             kind = "fault:node-" + job_soak.NODE_FAULT_KINDS[index % 3]
             node_kinds[kind] = 1
+            new_faults["fault:job-" + JOB_FAULT_KINDS[index % len(JOB_FAULT_KINDS)]] = 1
+        new_faults["fault:smoker-" + SMOKER_KINDS[index % len(SMOKER_KINDS)]] = 1
         if (plan["pulse_every"] and index % plan["pulse_every"] == 0) or (schedule == "compressed" and index == 0):
             pulses += 1
         if index % plan["export_every"] == plan["export_every"] - 1:
@@ -2176,6 +2190,7 @@ def required_execution(metadata):
     for round_index in range(min(chaos_rounds, len(CHAOS_KINDS))):
         required["fault:chaos-" + CHAOS_KINDS[round_index]] = 1
     required.update(node_kinds)
+    required.update(sorted(new_faults.items()))
     required.update({phase: count for phase, count in specials.items() if count})
     if pulses:
         required[PULSE_ITEM] = pulses
@@ -2188,6 +2203,13 @@ def required_execution(metadata):
         del required[WALK_ITEM]
     required.update(feature_required(metadata))
     return required
+
+
+def new_fault_probation_items(metadata):
+    """The Smoker and job-fault items a run owes, while they are on probation."""
+    if not NEW_FAULTS_ON_PROBATION:
+        return set()
+    return {item for item in required_execution(metadata) if item.startswith(("fault:smoker-", "fault:job-"))}
 
 
 def candidate_verified(evidence, metadata):
@@ -2467,7 +2489,7 @@ def render(evidence, record):
                 job_missing.append(node+" lacks a complete empty owner inventory after campaign drain")
         gates.append(("mixed job campaign and positive drain",str(len(job_missing))+" missing/failing checks","0","FAIL" if job_missing else "PASS"))
     inventory = execution_inventory(evidence, metadata, events, job_report)
-    probation_items = feature_probation_items(metadata)
+    probation_items = feature_probation_items(metadata) | new_fault_probation_items(metadata)
     missing = [item for item, need, done in inventory if done < need and item not in probation_items]
     # The final and day tiers gate on their inventory and leak-checker exposure.
     final_tier = metadata.get("tier") in ("final", "day")
@@ -2575,7 +2597,8 @@ def render(evidence, record):
         lines += ["", "The bounded campaign shares the app soak's fault schedule. These counts are reliability evidence, not a saturation rate or a 100-million-per-day qualification.", ""]
         lines += ["- "+problem for problem in job_missing]
         lines += ["- Independent verifier execution attempts: "+str((job_report or {}).get("totals",{}).get("audit_attempts",0)),
-                  "- Explicit test-operator acknowledgements for known replay-safe fenced fixtures: "+str((job_report or {}).get("totals",{}).get("operator_replay_decisions",0)), ""]
+                  "- Explicit test-operator acknowledgements for known replay-safe fenced fixtures: "+str((job_report or {}).get("totals",{}).get("operator_replay_decisions",0))]
+        lines += job_fault_lines(job_soak.job_fault_report(job_report), metadata) + [""]
         for node, sample in state.get("job_resources",{}).items():
             lines.append(f"- {node}: latest complete job storage (KiB) {sample.get('storage_kb')}; free {sample.get('available_kb')} KiB; live/peak owners {sample.get('live_owners')}/{sample.get('peak_owners')}; peak storage {sample.get('peak_storage_kb')}")
         lines += ["", f"Instance storage limit: {INSTANCE_STORAGE_LIMIT_MIB} MiB per node (data/instances, allocated, outside fault windows; #1418)."]
@@ -2641,6 +2664,9 @@ def render(evidence, record):
                 symptom += f" (state at failure: `failures/{row['number']}/{row['captured']}`)"
             lines.append(f"| {row['number']} | {seen} | {row.get('check', '')} | {symptom} | {row.get('class', 'unclassified')} | "
                          f"{row.get('cause', 'open')} | {row.get('action', 'open')} |")
+        if any(row.get("disposition") == "probation" for row in failures):
+            lines += ["", "A failure of class `probation` is a new check's (Smoker's node and disk faults, the job "
+                          "faults): recorded, and it fails nothing at this gate."]
     else:
         lines.append("None.")
     lines.append("")
@@ -2650,6 +2676,24 @@ def render(evidence, record):
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text("\n".join(lines) + "\n")
     return 0 if result == "PASS" else 1
+
+
+def job_fault_lines(report, metadata):
+    """The job faults' lines in the record's Jobs section (the soak coverage
+    plan's chunk E): what hit the campaign's runs, the retries after it, and
+    whether every task of each run it hit was accounted for exactly once."""
+    if metadata.get("node_faults") is not True and not any(report["injected"].values()):
+        return []
+    injected = ", ".join(f"{count} {kind}" for kind, count in report["injected"].items())
+    probation = " (probation: recorded, not gated)" if NEW_FAULTS_ON_PROBATION else ""
+    lines = [f"- Job faults{probation}: {injected}; {report['runs_checked']} faulted runs checked task by task, "
+             f"retries caused by job faults {report['retries']}"
+             + (f"; {report['unchecked']} hit a run that had already drained" if report["unchecked"] else "")]
+    if report["problems"]:
+        lines += [f"  - {problem}" for problem in report["problems"]]
+    elif report["runs_checked"]:
+        lines[-1] += "; every task accounted for exactly once"
+    return lines
 
 
 def job_qualification(job_report, state, metadata, elapsed):
