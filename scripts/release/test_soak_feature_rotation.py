@@ -735,6 +735,7 @@ class Hooks(unittest.TestCase):
 evidence={evidence}; home={home}; repository={RELEASE.parent.parent}; schedule={schedule}
 vm=(none node-1 node-2 node-3); down=(0 0 0 0); api_port=29117; ca={root}/root.pem; window_label={window}
 CALLS={calls}
+. "{RELEASE / "sustained" / "feature-layer.sh"}"
 . "{FEATURE_SH}"
 date() {{ echo $(( {NOW} + ${{CLOCK:-0}} )); }}
 sleep() {{ CLOCK=$(( ${{CLOCK:-0}} + $1 )); }}

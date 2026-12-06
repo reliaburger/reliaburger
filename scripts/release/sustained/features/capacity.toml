@@ -18,7 +18,7 @@ image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d77
 command = ["/bin/sh", "-c", "trap 'exit 0' TERM; while true; do sleep 5; done"]
 replicas = 1
 cpu = "10m"
-memory = "16Mi"
+memory = "4Mi-16Mi"
 
 [app.soak-quota-fits.env]
 SOAK_GENERATION = "0"
@@ -49,7 +49,7 @@ done
 ''']
 replicas = 1
 cpu = "50m"
-memory = "16Mi"
+memory = "4Mi-16Mi"
 
 [app.soak-autoscale.autoscale]
 metric = "cpu"

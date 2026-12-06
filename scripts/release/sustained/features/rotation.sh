@@ -139,7 +139,7 @@ rotation_ca() {
     echo "$now" > "$public/$role.rotated"
     rotation_note "ROTATE at=$now role=$role result=begun old=$old detail=$(rotation_one_line "$output")"
     feature_done rotation "rotate-$role" "cycle $index"
-    [ "$role" != node ] || rotation_finalise node "$(rotation_wait)"
+    [ "$role" != node ] || rotation_finalise node "$(feature_wait "$(rotation_wait)")"
 }
 
 # Try to finalise ROLE's rotation, for up to WAIT seconds. A refusal that
@@ -297,8 +297,8 @@ feature_rotation_cycle() {
     local index=$1 public status=0 rel_budget=90
     public=$(rotation_public)
     [ -d "$public" ] || feature_rotation_applied || return 1
-    rotation_finalise node "$(rotation_wait)" || status=1
-    rotation_finalise workload "$(rotation_wait)" || status=1
+    rotation_finalise node "$(feature_wait "$(rotation_wait)")" || status=1
+    rotation_finalise workload "$(feature_wait "$(rotation_wait)")" || status=1
     if [ "$index" -ge "$(rotation_due jwt)" ] && [ ! -f "$public/jwt.rotated" ]; then
         rotation_jwt "$index" || status=1
     fi

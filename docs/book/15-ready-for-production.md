@@ -811,8 +811,10 @@ injects nine kinds of chaos, and already drives the CPUs hard enough to fire `cp
 Nobody was looking. The `observe` feature looks.
 
 The cache check reads each node's `/v1/images` at every heavy check and wants every pinned
-upstream image the soak applied under `cache/<registry>/…`, with both `linux/amd64` and
-`linux/arm64`. The list of images isn't written down anywhere: the hook greps the workloads
+upstream image the soak applied under `cache/<registry>/…`, with the layers of the platform
+that node pulls (it asks each guest `uname -m` once). The other platforms may be index
+entries only: the cache stores a platform's layers when a node of that architecture first
+pulls it. The list of images isn't written down anywhere: the hook greps the workloads
 the harness just wrote, so an image another feature adds gets checked too.
 
 The events check runs at the settle after each fault. It finds the harness's own record of
@@ -1136,6 +1138,76 @@ pre-rotation token has always expired before its key retires. What the soak can 
 is that it's accepted while it's valid, refused after the retirement, and that the JWKS
 stops serving the old key on time. Rotating the root itself (#362) and the Ingress CA,
 whose finalise waits 90 days, stay out of the gate.
+
+### The third fast pass: the budget nobody added up
+
+The features' third fast tier ran on 6 December 2026, and its first ten-minute cycle took
+24 minutes. The second took an hour. By the time we stopped it, most of the failed rows
+traced back to one line in a rollout's error:
+
+```text
+RolloutFailed on rb-…-3: node capacity cannot admit cpu=0m mem=16Mi; available cpu=445m mem=10Mi
+```
+
+The guest had more than 480 MiB of RAM free. What it didn't have was admission room. Bun
+admits work against a budget, the node's memory less `[resources] reserved_memory`, which
+on a 2 GiB quickstart guest is 1,950 − 512 = 1,438 MiB. Every app replica's memory
+request goes in, and so does every task attempt and reusable executor the job campaign
+holds. Add up the soak's own apps and every feature's, and the worst node asks for about
+250 MiB. The job campaign asked for 1,240: sixteen process executors and five shared runc
+ones for the target load, plus three long runs at 64 MiB a task. Every node sat at 1,404 to
+1,436 MiB from the campaign's first minutes.
+
+That alone wasn't the bug. A fresh placement that doesn't fit makes job work yield
+(#1967): the app gets a claim, idle executors retire, and it starts a few seconds later. A
+rolling replacement doesn't. Its refusal is a full one, by design, and the rollout rolls
+back. So every soak generation, every soak-ws roll and every blue-green switch on a full
+node failed, and soak-bluegreen, pinned to node 3, then lost its old instances to a
+power-off and never got them back. Nothing had ever added the numbers up, so nothing
+noticed the soak had outgrown its nodes.
+
+Now a test does, `test_soak_admission_budget.py`. It reads every manifest the soak applies
+(the soak's, each feature's, the ones hooks write, the tour's), places them the pessimistic
+way (one replica per node for `"*"`, pinned apps on their labelled node, every other
+replica on the same node), adds one rolling surge for every app at once, adds what the job
+campaign's six standing runs hold at their per-node concurrency, and asks for the total
+to fit in 1,438 MiB. To make it fit we halved the process executors to eight (they ran
+about 8,000 tasks a second, against a 1,390 target), dropped the long runs to 40 MiB, and
+gave the tiny busybox apps request ranges like `4Mi-16Mi`: the request is what admission
+counts, the top of the range is the limit. Blue-green keeps both replicas on node 3,
+because a cluster rolls one node at a time and two nodes would serve two versions for a
+whole rollout. The budget just has room for its green now.
+
+The same run had a Bash bug of the kind this chapter warned about. Bash's dynamic scoping
+lets a hook append to the harness's `settings` array. It also lets a hook hide one. The
+capacity hook declared `local ... up='' down=''` for its scale-down time, and the harness
+keeps an array called `down`, one flag per powered-off node, which `api_node` reads as
+`${down[i]}`. Inside the hook, `down` was an empty string, `${down[1]}` was unset, and
+`set -u` killed every sample with `down[i]: unbound variable`. The sample ran in a `$(...)`
+subshell, so the hook carried on, read "unknown", and reported that the app "had unknown
+replicas before any load". The tests stubbed `api_node`, so they never saw it. Now one
+test runs the harness's real `api_node` under the hook, and another refuses any `local`
+in a feature hook that reuses a harness global's name.
+
+The overrun also needed a rule. A feature slot now has a budget, three minutes on the
+compressed schedule and ten on the full one unless the feature says otherwise
+(`feature_NAME_budget`). Hooks bound their waits with `feature_wait`, and one that runs
+out of time records that it gave up, rather than a failure it didn't measure. The harness
+writes each slot's length as a `slot:feature-NAME` event, and the record's "Faults and
+slots" table shows it, `overrun` counted as failed. The capacity feature, the slowest,
+runs its seven-minute autoscaling episode once in a fast tier, not every other cycle.
+
+Three checks misread what they saw, and each one taught the same lesson as the
+`Err(_)` section below: know what a failure means before you count it. The pull-through
+cache check wanted `linux/amd64` and `linux/arm64` layers on every node, but the cache
+keeps only the platforms its nodes pull, plus the index entries of the rest, and the arm64
+entries said `linux/arm64/v8`. It now asks each node which platform it pulls. The secrets
+isolation probe counted a thief app that was refused for room as one that wasn't refused
+for its secret; a probe that gets no answer either way is now inconclusive, and runs again
+next cycle. And the key rotation sent `relish secret rotate` to whichever node answered
+first, which after a leader kill was a follower that said "not the leader". The hook
+now asks the leader, as the CA rotation already did, and the follower's refusal is a
+product issue of its own.
 
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host

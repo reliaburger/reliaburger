@@ -614,6 +614,7 @@ def hooks(body, extra=""):
         script = f"""set -euo pipefail
 evidence={directory}; repository={RELEASE.parent.parent}; ingress_port=1; LOG={log}
 mkdir -p "$evidence/ingress"
+. "{RELEASE / "sustained" / "feature-layer.sh"}"
 . "{HOOKS}"
 mkdir -p "$evidence/meta"
 meta() {{ echo "meta $*" >> "$LOG"; echo "${{2#json:}}" > "$evidence/meta/$1"; }}

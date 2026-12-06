@@ -40,6 +40,9 @@
 #   feature_NAME_cycle INDEX      a slot at the end of cycle INDEX, after its
 #                                 special, outside fault windows; a failure
 #                                 is a harness-error event and the soak goes on
+#   feature_NAME_budget INDEX     how many seconds cycle INDEX's slot may
+#                                 take (feature_budget). Without it, a slot
+#                                 gets FEATURE_SLOT_SECONDS
 #   feature_NAME_plan INDEX       for --plan: print the inventory items
 #                                 (feature:NAME:WHAT) the cycle slot completes
 #                                 at INDEX. It must touch nothing
@@ -80,6 +83,43 @@
 # hooks, manifests or plan lines run. metadata.json's `skipped_features`
 # lists them, and the checker records each as MISSING (skipped), so a final
 # tier with a skipped feature fails.
+
+# A cycle slot has a budget, so one slow feature can't push every later
+# fault and check back (6 December's fast tier spent 24 minutes on its first
+# ten-minute cycle). A hook bounds each wait by `feature_time_left` and
+# records it when it gives up; the harness records each slot's length as a
+# `slot:feature-NAME` event, `overrun` when it went past its budget. Outside
+# a slot (setup, collect, finish) there is no deadline.
+FEATURE_SLOT_SECONDS_COMPRESSED=180
+FEATURE_SLOT_SECONDS_FULL=600
+feature_deadline=
+
+# feature_budget NAME INDEX: the seconds NAME's slot in cycle INDEX may take.
+feature_budget() {
+    if declare -F "feature_${1}_budget" > /dev/null; then
+        "feature_${1}_budget" "$2"
+    elif [ "${schedule:-full}" = compressed ]; then
+        echo "$FEATURE_SLOT_SECONDS_COMPRESSED"
+    else
+        echo "$FEATURE_SLOT_SECONDS_FULL"
+    fi
+}
+
+# feature_time_left: the seconds the running slot has left (never below 0),
+# or a day outside a slot.
+feature_time_left() {
+    local left
+    [ -n "${feature_deadline:-}" ] || { echo 86400; return 0; }
+    left=$(( feature_deadline - $(date +%s) ))
+    echo $(( left > 0 ? left : 0 ))
+}
+
+# feature_wait SECONDS: SECONDS, or less when the slot has less left.
+feature_wait() {
+    local left
+    left=$(feature_time_left)
+    echo $(( $1 < left ? $1 : left ))
+}
 
 # feature_names DIRECTORY...: every feature name in the directories, once
 # each, in name order. Fails on a file whose name can't be a feature's.

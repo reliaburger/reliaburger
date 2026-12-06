@@ -377,6 +377,8 @@ event() {{ echo "event $*" >> "$calls"; }}
 meta() {{ echo "meta $1 $2" >> "$calls"; }}
 sleep() {{ :; }}
 node_index() {{ case $1 in rb-a-1) echo 1 ;; rb-a-2) echo 2 ;; rb-a-3) echo 3 ;; *) return 1 ;; esac; }}
+current_leader() {{ echo 2; }}
+api_node() {{ echo 1; }}
 gsh_in() {{ echo "gsh_in $*" >> "$calls"; cat > "{directory}/guest-$1.sh"; }}
 {extra}
 {body}
@@ -542,6 +544,15 @@ class Rotation(unittest.TestCase):
                            extra=FAKE_RELISH + 'secrets_wait() { echo wait >> "$calls"; }\n' + extra)
         return result, calls(directory.name), Path(directory.name)
 
+    def test_every_rotate_and_finalise_runs_on_the_leader(self):
+        # A follower answers "not the leader" (6 December's fast tier, where
+        # the leader had moved to node 2 and both rotations failed).
+        result, log, _ = self.rotate(extra='rel_on() { echo "rel_on $1 ${*:2}" >> "$calls"; shift; rel "$@"; }')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rotates = [line for line in log if line.startswith("rel_on ") and " secret rotate" in line]
+        self.assertEqual(len(rotates), 6)
+        self.assertTrue(all(line.startswith("rel_on 2 secret rotate") for line in rotates), rotates)
+
     def metadata(self, log):
         line = next(line for line in log if line.startswith("meta secrets_rotation json:"))
         return json.loads(line[len("meta secrets_rotation json:"):])
@@ -650,6 +661,18 @@ class Update(unittest.TestCase):
         self.assertIn("event --phase feature:secrets:update --verdict fail --detail cycle 2: could not make and seal new values",
                       log)
 
+    def test_an_update_the_slot_ran_out_of_time_for_gives_up_and_says_so(self):
+        result, log, _ = self.update(before='feature_deadline=$(( $(date +%s) + 30 )); ',
+                                     extra='secrets_wait() { echo "wait $1" >> "$calls"; secrets_problem="rb-a-1: stale"; return 1; }')
+        self.assertEqual(result.returncode, 1)
+        wait = next(line for line in log if line.startswith("wait "))
+        self.assertLessEqual(int(wait.split()[1]), 30)
+        self.assertIn('meta secrets_updates+ {"cycle": 2, "ok": false, "gave_up": true}', log)
+        self.assertTrue(any(line.startswith("event --phase feature:secrets:update --verdict gave-up") for line in log))
+        rows = secrets.gates({}, dict(tier="fast", secrets_updates=['{"cycle": 2, "ok": false, "gave_up": true}']), 600)
+        row = next(row for row in rows if row["check"].startswith("an updated value"))
+        self.assertEqual(row["observed"], "0 updates, 0 failed, slowest 0 s, 1 gave up when the slot ran out of time")
+
     def test_a_node_that_is_down_skips_the_update(self):
         result, log, _ = self.update(extra="down=(0 0 1 0)")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -659,7 +682,7 @@ class Update(unittest.TestCase):
 class Isolation(unittest.TestCase):
     """Both namespaces refuse the other's value, and both tokens are refused."""
 
-    def isolate(self, apps, statuses="403 200 403"):
+    def isolate(self, apps, statuses="403 200 403", before=""):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -684,7 +707,7 @@ secrets_exec_status() {{
         setup = ('echo clusterkey1 > "$evidence/.cluster-key"; echo nskey1 > "$evidence/.ns-key"; secrets_init; '
                  'mkdir -p "$evidence/secrets"; echo "ENC[AGE:ns]" > "$evidence/secrets/namespace.enc"; '
                  'echo "ENC[AGE:cluster]" > "$evidence/secrets/enc.enc"; ')
-        result = run_hooks(setup + "secrets_isolation", directory.name, extra=extra)
+        result = run_hooks(setup + before + "secrets_isolation", directory.name, extra=extra)
         return result, calls(directory.name), root
 
     REFUSED = [{"namespace": "default", "app": "soak-secret-thief", "running": 0,
@@ -726,7 +749,30 @@ secrets_exec_status() {{
 
     def test_a_deployer_token_that_cannot_exec_where_it_may_proves_nothing(self):
         _, log, _ = self.isolate(self.REFUSED, statuses="403 403 403")
-        self.assertFalse(self.checks(log)["a deployer token for default cannot exec in soak-secret"])
+        self.assertEqual(self.checks(log)["a deployer token for default cannot exec in soak-secret"], "inconclusive")
+
+    def test_a_thief_refused_for_room_is_inconclusive_and_the_probe_runs_again(self):
+        # 6 December's fast tier: soak-secret-thief-ns never ran, refused for
+        # room rather than for its secret, and the check read it as a value
+        # that decrypted where it shouldn't.
+        apps = [self.REFUSED[0], dict(self.REFUSED[1], reason="RolloutFailed on rb-a-1: node capacity cannot "
+                                                              "admit cpu=0m mem=4Mi; available cpu=345m mem=2Mi")]
+        result, log, root = self.isolate(apps, before='touch "$evidence/secrets/isolation.done"; '
+                                                      'feature_deadline=$(( $(date +%s) + 1 )); ')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        checks = self.checks(log)
+        self.assertIs(checks["a value sealed to soak-secret's key does not decrypt in default"], True)
+        self.assertEqual(checks["a value sealed to the cluster key does not decrypt in soak-secret"], "inconclusive")
+        self.assertTrue(any(line.startswith("event --phase feature:secrets:isolation --verdict inconclusive")
+                            for line in log))
+        self.assertFalse((root / "evidence" / "secrets" / "isolation.done").exists())
+        self.assertIn("rel delete soak-secret-thief-ns --namespace soak-secret", log)
+
+    def test_an_inconclusive_probe_is_named_in_the_row_and_does_not_pass(self):
+        checks = {"a": True, "b": "inconclusive", "c": True, "d": True}
+        rows = secrets.gates({}, dict(tier="fast", secrets_isolation=dict(checks=checks)), 600)
+        row = next(row for row in rows if row["check"].startswith("never readable"))
+        self.assertEqual((row["observed"], row["verdict"]), ("3 of 4 refused, 1 inconclusive (b)", "FAIL"))
 
 
 class CollectAndFinish(unittest.TestCase):

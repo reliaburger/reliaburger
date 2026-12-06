@@ -434,6 +434,57 @@ class Hooks(unittest.TestCase):
                 self.assertEqual("feature:capacity:autoscale-up" in plan, expected)
                 self.assertEqual(plan[0], "feature:capacity:quota-probe")
 
+    def test_samples_go_through_the_harnesss_own_api_node(self):
+        # The stubbed api_node hid it: capacity.sh's `local ... down=''` hid
+        # the harness's `down` array, the real api_node died on `down[i]:
+        # unbound variable` in every sample, and the episode read "unknown
+        # replicas before any load" (6 December's fast tier).
+        api_node = layer.define(layer.shell_functions("qualify-sustained.sh"), "api_node")
+        extra = (f"down=(0 0 0 0); avoid=0; vm=(none rb-a-1 rb-a-2 rb-a-3); ca=/dev/null; api_port=29117\n"
+                 f"curl() {{ return 7; }}\n{api_node}")
+        timings = "CAPACITY_BURN_SECONDS=0; CAPACITY_HOLD_SECONDS=0"
+        result, log, files = self.run_hooks(f"{timings}; capacity_autoscale_episode 2", ["1", "1", "2", "2", "1", "1"],
+                                            extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("unbound variable", result.stderr)
+        events = [line.split()[2] for line in log.splitlines() if line.startswith("event")]
+        self.assertEqual(events, ["feature:capacity:autoscale-up", "feature:capacity:autoscale-down"])
+
+    def test_an_unreadable_answer_is_asked_again_before_it_counts(self):
+        result, log, files = self.run_hooks("CAPACITY_UP_SECONDS=0; capacity_autoscale_episode 0", ["junk", "junk", "1"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("rel exec soak-autoscale touch /tmp/burn", log)
+        result, log, files = self.run_hooks("capacity_autoscale_episode 0", ["junk"] * 5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("exec", log)
+        entries = self.timeline(files, "autoscale-0.jsonl")
+        self.assertEqual(entries[-1]["event"], "unreadable")
+        self.assertEqual(sum(1 for entry in entries if entry.get("unknown")), 4)
+        self.assertEqual(capacity.judge_autoscale(entries)["problems"],
+                         ["the council's replicas for soak-autoscale couldn't be read before the burn"])
+
+    def test_an_episode_gives_up_when_its_slot_runs_out_of_time(self):
+        result, log, files = self.run_hooks('feature_deadline=$(date +%s); capacity_autoscale_episode 0', ["1"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entries = self.timeline(files, "autoscale-0.jsonl")
+        self.assertEqual(entries[-1]["event"], "gave-up")
+        problems = capacity.judge_autoscale(entries)["problems"]
+        self.assertTrue(problems[0].startswith("not scaled up when the slot ran out of time"), problems)
+
+    def test_a_compressed_run_owes_one_episode_and_skips_the_rest(self):
+        result, log, files = self.run_hooks('mkdir -p "$evidence/feature-capacity"; '
+                                            'touch "$evidence/feature-capacity/autoscale.passed"; '
+                                            'feature_capacity_budget 2; feature_capacity_cycle 2',
+                                            ["blocked", "blocked", "gone"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("feature-capacity/pending/autoscale-2.jsonl", files)
+        self.assertIn("event --phase feature:capacity --verdict skipped --detail cycle 2: autoscaling already passed", log)
+        self.assertEqual(result.stdout.split()[0], "300")
+
+    def test_the_slot_budget_covers_a_typical_episode(self):
+        result, _, _ = self.run_hooks("feature_capacity_budget 0; feature_capacity_budget 1")
+        self.assertEqual(result.stdout.split(), ["600", "300"])
+
     def test_collect_writes_the_councils_view_and_moves_each_timeline_once(self):
         body = """mkdir -p "$evidence/snapshot" "$evidence/feature-capacity/pending"
 echo '{}' > "$evidence/feature-capacity/pending/quota-4.jsonl"

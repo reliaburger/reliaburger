@@ -41,9 +41,13 @@ def delivery(name, status, peer="10.0.0.1", received=NOW, timestamp=None, labels
     return dict(received=received, peer=peer, valid=valid, signed=signed, size=100, payload=payload)
 
 
-def listing(*images):
+def listing(*images, index_only=()):
+    """A `/v1/images` answer; a platform in INDEX_ONLY is listed with no
+    layers, as the cache lists the index entries of platforms no node pulled."""
     return {"images": [dict(repository="cache/" + repository, digest=digest, tags=[], layers=0, total_size=1,
-                            platforms=[dict(platform=platform, digest=DIGEST_B, layers=1, total_size=1)
+                            platforms=[dict(platform=platform, digest=DIGEST_B,
+                                            layers=0 if platform in index_only else 1,
+                                            total_size=0 if platform in index_only else 1)
                                        for platform in platforms])
                        for repository, digest, platforms in images], "unpacked": {}}
 
@@ -155,7 +159,8 @@ class Receiver(unittest.TestCase):
 
 class PullThroughCache(unittest.TestCase):
     """Every heavy check: each pinned upstream image the soak applies is
-    cached under cache/<registry>/..., both platforms, on every node."""
+    cached under cache/<registry>/..., with the layers of the platform each
+    node pulls, on every node."""
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -163,9 +168,11 @@ class PullThroughCache(unittest.TestCase):
         self.expected = f"{BUSYBOX}@{DIGEST_A}\n{REDIS}@{DIGEST_B}\n"
         self.both = ("linux/amd64", "linux/arm64")
 
-    def check(self, state, listings, fault_window=False, name="s"):
+    def check(self, state, listings, fault_window=False, name="s", platform="linux/arm64"):
         files = {"observe-expected-images.txt": self.expected}
         files.update({f"observe-images-{node}.json": value for node, value in listings.items()})
+        if platform:
+            files.update({f"observe-platform-{node}.txt": platform + "\n" for node in listings})
         return observe().cache_findings(state, snapshot(Path(self.directory.name) / name, files), fault_window)
 
     def test_every_image_cached_with_both_platforms_passes(self):
@@ -181,9 +188,33 @@ class PullThroughCache(unittest.TestCase):
         short = listing((BUSYBOX, DIGEST_A, ("linux/amd64",)))
         found = self.check(state, {"rb-a-1": short})
         self.assertEqual([item["severity"] for item in found], ["fail", "fail"])
-        self.assertIn("no linux/arm64", found[0]["detail"])
+        self.assertIn("no linux/arm64 layers", found[0]["detail"])
         self.assertIn("not cached", found[1]["detail"])
         self.assertEqual(observe().cache_gate(state)["verdict"], "FAIL")
+
+    def test_an_arm64_cluster_holds_arm64_layers_and_only_amd64_s_index_entry(self):
+        # 6 December's fast tier on arm64 Lima guests: redis's amd64 entry had
+        # no layers, and its arm64 one said linux/arm64/v8. That's the cache
+        # working as documented, not a gap.
+        state = {}
+        whole = listing((BUSYBOX, DIGEST_A, ("linux/amd64", "linux/arm64/v8")),
+                        (REDIS, DIGEST_B, ("linux/amd64", "linux/arm64")), index_only=("linux/amd64",))
+        self.assertEqual(self.check(state, {node: whole for node in NODES}), [])
+        self.assertEqual(observe().cache_gate(state)["verdict"], "PASS")
+
+    def test_an_amd64_node_needs_amd64_layers(self):
+        state = {}
+        arm_only = listing((BUSYBOX, DIGEST_A, self.both), (REDIS, DIGEST_B, self.both), index_only=("linux/amd64",))
+        found = self.check(state, {"rb-a-1": arm_only}, platform="linux/amd64")
+        self.assertEqual(len(found), 2)
+        self.assertIn("rb-a-1: no linux/amd64 layers", found[0]["detail"])
+
+    def test_a_node_whose_platform_is_unknown_needs_some_platforms_layers(self):
+        state = {}
+        index_only = listing((BUSYBOX, DIGEST_A, self.both), (REDIS, DIGEST_B, self.both), index_only=self.both)
+        found = self.check(state, {"rb-a-1": index_only}, platform=None)
+        self.assertEqual(len(found), 2)
+        self.assertIn("no platform's layers", found[0]["detail"])
 
     def test_a_short_listing_in_a_fault_window_is_recorded_not_failed(self):
         state = {}
@@ -349,6 +380,18 @@ class Alerts(unittest.TestCase):
         self.assertEqual(row["verdict"], "FAIL")
         self.assertIn("1 unresolved: cpu_throttle from 10.0.0.1", row["observed"])
 
+    def test_an_unresolved_firing_in_a_run_that_never_drained_says_the_wait_never_ran(self):
+        # 6 December's fast tier was stopped before its drain: memory_high and
+        # cpu_throttle, the job campaign's load, never had their resolve wait.
+        state = {}
+        self.check(state, {"rb-a-1": [self.job(7, NOW + 20), delivery("cpu_throttle", "firing")]},
+                   [(7, "Failed", NOW)], NOW + 1000)
+        stopped = observe().alert_gates(state, 1800, {})[2]
+        self.assertEqual(stopped["verdict"], "FAIL")
+        self.assertIn("the run stopped before the job campaign drained", stopped["observed"])
+        drained = observe().alert_gates(state, 1800, {"job_stop_at": NOW + 900})[2]
+        self.assertNotIn("drained", drained["observed"])
+
     def test_a_receiver_down_at_one_check_keeps_what_was_read_before(self):
         state = {}
         self.check(state, {"rb-a-1": [self.job(7, NOW + 20)]}, [(7, "Failed", NOW)], NOW + 100)
@@ -427,7 +470,7 @@ vm=('' rb-a-1 rb-a-2 rb-a-3); address=('' 10.0.0.1 10.0.0.2 10.0.0.3); down=('' 
 with_timeout() {{ shift; "$@"; }}
 limactl() {{ echo "limactl $*" >> "$LOG"; }}
 gsh_in() {{ echo "gsh_in $*" >> "$LOG"; cat > "$evidence/guest-$1.sh"; }}
-gsh() {{ echo "gsh $1" >> "$LOG"; }}
+gsh() {{ echo "gsh $1" >> "$LOG"; [ "$2" != "uname -m" ] || echo aarch64; }}
 meta() {{ echo "meta $1" >> "$LOG"; }}
 meta_get() {{ :; }}
 event() {{ echo "event $*" >> "$LOG"; }}
@@ -523,7 +566,9 @@ mkdir -p "$evidence/light"; feature_observe_collect "$evidence/light" settle
         log = files["log"].splitlines()
         self.assertEqual([line for line in log if line.startswith("api_get")],
                          ["api_get 1 /v1/images", "api_get 2 /v1/images", "api_get 2 /v1/jobs/definitions"])
-        self.assertEqual([line for line in log if line.startswith("gsh ")], ["gsh 1", "gsh 2"])
+        # Each live node's platform is asked once, then its receiver log is read.
+        self.assertEqual([line for line in log if line.startswith("gsh ")], ["gsh 1", "gsh 2", "gsh 1", "gsh 2"])
+        self.assertEqual(files["observe-platform-rb-a-1.txt"], "linux/arm64\n")
         self.assertIn("observe-alerts-rb-a-1.jsonl", files)
         self.assertNotIn("observe-alerts-rb-a-3.jsonl", files)
 

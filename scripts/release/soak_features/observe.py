@@ -25,8 +25,9 @@ import sustained_check
 
 PROBATION = True
 
-# Each upstream image is cached as one multi-platform index with these.
-PLATFORMS = ("linux/amd64", "linux/arm64")
+# The cache keeps an upstream image's whole index, and the layers of each
+# platform a node pulled (docs/manual/11_images-and-volumes.md). A node must
+# hold its own platform's layers; the others may be index entries only.
 # The job that fails on purpose (sustained/features/observe.toml) and its
 # schedule's period.
 FIXTURE = "soak-observe-fail"
@@ -60,7 +61,7 @@ def findings(state, snapshot, now, fault_window):
 
 
 def gates(state, metadata, elapsed):
-    return [cache_gate(state), events_gate(state)] + alert_gates(state, elapsed)
+    return [cache_gate(state), events_gate(state)] + alert_gates(state, elapsed, metadata)
 
 
 # --- fault windows -------------------------------------------------------------
@@ -92,17 +93,29 @@ def expected_images(text):
     return sorted(images)
 
 
-def cached(listing, repository, digest):
-    """What's missing of REPOSITORY@DIGEST in a `/v1/images` LISTING, or None."""
+def os_and_architecture(platform):
+    """`linux/arm64/v8` is `linux/arm64`: the variant doesn't change what a
+    node of that architecture pulls."""
+    return "/".join(str(platform or "").split("/")[:2])
+
+
+def cached(listing, repository, digest, platform=None):
+    """What's missing of REPOSITORY@DIGEST in a `/v1/images` LISTING for a
+    node that pulls PLATFORM (any platform when unknown), or None."""
     images = listing.get("images") if isinstance(listing, dict) else None
     if not isinstance(images, list):
         return "no image listing"
     for image in images:
         if not isinstance(image, dict) or image.get("repository") != "cache/" + repository or image.get("digest") != digest:
             continue
-        platforms = {entry.get("platform") for entry in image.get("platforms") or () if isinstance(entry, dict)}
-        lacking = [platform for platform in PLATFORMS if platform not in platforms]
-        return f"no {', '.join(lacking)}" if lacking else None
+        entries = [entry for entry in image.get("platforms") or () if isinstance(entry, dict)]
+        if not entries:
+            # A single-platform image has no `platforms`: its own layers count.
+            return None if image.get("layers") else "no layers"
+        held = {os_and_architecture(entry.get("platform")) for entry in entries if entry.get("layers")}
+        if platform:
+            return None if platform in held else f"no {platform} layers"
+        return None if held else "no platform's layers"
     return "not cached"
 
 
@@ -119,7 +132,8 @@ def cache_findings(state, snapshot, fault_window):
         lacking = []
         for node, path in listings.items():
             listing = sustained_check.read_json(snapshot, path.name)
-            reason = cached(listing, repository, digest)
+            platform = (sustained_check.read(snapshot, f"observe-platform-{node}.txt") or "").strip() or None
+            reason = cached(listing, repository, digest, platform)
             if reason:
                 lacking.append(f"{node}: {reason}")
         if lacking:
@@ -140,7 +154,7 @@ def cache_findings(state, snapshot, fault_window):
 def cache_gate(state):
     own = state.get("cache", {})
     last = own.get("last")
-    row = dict(feature="Pull-through cache", check="every upstream soak image cached, every platform, on every node",
+    row = dict(feature="Pull-through cache", check="every upstream soak image cached, with each node's platform, on every node",
                required="all, at every check outside a fault window")
     if not last:
         return dict(row, observed="never checked", verdict="FAIL")
@@ -313,7 +327,7 @@ def alert_findings(state, snapshot, now):
     return result
 
 
-def alert_gates(state, elapsed):
+def alert_gates(state, elapsed, metadata=None):
     summary = state.get("alerts", {}).get("summary") or {}
     floor = max(1, int(elapsed // FIXTURE_PERIOD) // 2)
     feature = "Alerts and webhooks"
@@ -331,6 +345,12 @@ def alert_gates(state, elapsed):
     resolved_observed = f"{summary.get('firings', 0)} firings, {len(unresolved)} unresolved"
     if unresolved:
         resolved_observed += ": " + ", ".join(unresolved[:5])
+    # The node alerts (cpu_throttle, memory_high) fire under the job
+    # campaign's load, and the last heavy check waits for their resolves once
+    # the campaign drains (observe_wait_resolved). A run that stopped before
+    # the drain never had that wait.
+    if unresolved and not (metadata or {}).get("job_stop_at"):
+        resolved_observed += "; the run stopped before the job campaign drained, so the wait for resolves never ran"
     return [
         dict(feature=feature, check="every delivery HMAC-signed and verified",
              observed=f"{deliveries} deliveries, {bad} bad", required="≥ 1, 0 bad",

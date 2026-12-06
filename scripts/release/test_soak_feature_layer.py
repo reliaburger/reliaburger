@@ -199,7 +199,51 @@ setup_fail() {{ echo "setup_fail $*" >> {log}; exit 7; }}
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(log.splitlines(), [
             "cycle 3", "event --phase feature:fixture:tick --verdict ok --detail cycle 3",
+            "event --phase slot:feature-fixture --verdict ok --duration 0 --detail cycle 3: 0 s of a 600 s budget",
             "event --phase feature:fixture --verdict skipped --detail cycle 4: inside the power-off window"])
+
+    def test_a_slot_has_a_budget_its_hook_can_read_and_an_overrun_is_recorded(self):
+        # 6 December's fast tier spent 24 minutes on a ten-minute cycle, 8 of
+        # them in feature slots; a slot now has a budget and a recorded length.
+        extra = """CLOCK=1000
+date() { echo "$CLOCK"; }
+feature_fixture_budget() { echo 100; }
+feature_fixture_cycle() { echo "left $(feature_time_left) wait $(feature_wait 300)" >> "$FIXTURE_LOG"; CLOCK=$(( CLOCK + ${TAKES:-0} )); }
+"""
+        log, result = self.run_harness(("feature_cycle",), "window_label=\nfeature_cycle fixture 1\n"
+                                                           "TAKES=200 feature_cycle fixture 2\n"
+                                                           'echo "after $(feature_time_left)" >> "$FIXTURE_LOG"',
+                                       extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), [
+            "left 100 wait 100",
+            "event --phase slot:feature-fixture --verdict ok --duration 0 --detail cycle 1: 0 s of a 100 s budget",
+            "left 100 wait 100",
+            "event --phase slot:feature-fixture --verdict overrun --duration 200 --detail cycle 2: 200 s of a 100 s budget",
+            "after 86400"])
+
+    def test_the_default_budget_follows_the_schedule(self):
+        log, result = self.run_harness((), 'schedule=compressed; feature_budget fixture 0 >> "$FIXTURE_LOG"\n'
+                                           'schedule=full; feature_budget fixture 0 >> "$FIXTURE_LOG"\n'
+                                           'feature_wait 30 >> "$FIXTURE_LOG"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.split(), ["180", "600", "30"])
+
+    def test_no_feature_hook_hides_a_harness_global_behind_a_local(self):
+        # capacity.sh's `local ... down=''` hid the harness's `down` array from
+        # api_node, so every autoscale sample died on `down[i]: unbound
+        # variable` (6 December's fast tier).
+        harness_globals = {"down", "vm", "address", "want", "settings", "soak_features", "evidence", "home",
+                           "ca", "api_port", "schedule", "window_label", "current_slot", "avoid"}
+        for path in sorted((RELEASE / "sustained" / "features").glob("*.sh")):
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                match = re.match(r"\s*local\s+(.*)", line)
+                if not match:
+                    continue
+                names = {re.match(r"[A-Za-z_][A-Za-z0-9_]*", word).group(0)
+                         for word in match.group(1).split() if re.match(r"[A-Za-z_]", word)}
+                with self.subTest(file=path.name, line=number):
+                    self.assertFalse(names & harness_globals, line)
 
     def test_collect_calls_every_feature_with_the_snapshot_and_its_kind(self):
         self.assertIn('features_collect "$directory" "$kind"', self.bodies["collect"])

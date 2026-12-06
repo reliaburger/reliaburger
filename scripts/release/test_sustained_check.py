@@ -1738,6 +1738,17 @@ class Record(Evidence):
             directory.mkdir(parents=True)
             (directory / "summary.json").write_text(json.dumps({"ts": NOW + 100, "check": "settle", "detail": detail}))
 
+    def test_each_feature_slot_is_a_row_with_its_length_and_an_overrun_counts_as_failed(self):
+        self.write_run()
+        checker.append_event(self.evidence, ts=NOW + 500, phase="slot:feature-capacity", verdict="ok", duration=40)
+        checker.append_event(self.evidence, ts=NOW + 1100, phase="slot:feature-capacity", verdict="overrun",
+                             duration=700)
+        record = self.evidence / "record.md"
+        checker.render(self.evidence, record)
+        text = record.read_text()
+        self.assertIn("| slot:feature-capacity | 2 | 1 | 1 | 0 | 700 s / 700 s |", text)
+        self.assertIn("Settle or slot length (median / max)", text)
+
     def test_a_clean_run_renders_pass_with_counts(self):
         self.write_run()
         record = self.evidence / "record.md"

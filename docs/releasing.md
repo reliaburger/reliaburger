@@ -2228,7 +2228,21 @@ the real `curl … | sh` install against it on every host we advertise.
    `skipped_features`, the record's feature section names them, and the
    execution inventory shows each as `feature:NAME` `MISSING (skipped)`: a
    fast tier records it, a final tier fails on it. A resumed run skips what
-   it skipped when it started. The leak checker counts a sidecar's runc
+   it skipped when it started. Each feature's cycle slot has a budget:
+   180 s on the compressed schedule and 600 s on the full one, unless its
+   hooks define `feature_NAME_budget INDEX` (capacity's autoscaling cycle
+   takes 600 s, kitchen's roll 360 s). Hooks bound their waits by it and
+   record when they gave up; the harness writes a `slot:feature-NAME` event
+   with the slot's length, and the record's "Faults and slots" table counts
+   one past its budget, plus a minute's grace, as `overrun`.
+   `scripts/release/test_soak_admission_budget.py` keeps every soak app's
+   memory request, a rolling surge of all of them and the job campaign's
+   target-load executors inside a 2 GiB quickstart node's 1,438 MiB
+   admission budget: a rolling replacement that doesn't fit rolls back
+   rather than making job work yield, as the 6 December 2026 fast tier
+   found. A new feature app that breaks the sum needs a smaller request (a
+   range like `4Mi-16Mi` admits the lower number) or a smaller job load.
+   The leak checker counts a sidecar's runc
    container (`INSTANCE__sidecar-NAME`) as its live instance's. The record's Data
    section also gives each node's lowest `MemAvailable` outside fault
    windows, recorded and not gated; if a fast tier shows less than 384 MiB

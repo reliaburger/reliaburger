@@ -60,8 +60,13 @@ DEFAULT_TARGET_RATE = 1390
 # containers can't approach the target, so their runs keep the calibration mix.
 # Five shared-runc executors at 56 MiB each (#1958) reserve less than 0.2.8's
 # eight at 40 MiB did, leaving the soak's apps room to be re-placed after a
-# quorum loss or power-off.
-TARGET_CAPS = {"shared-runc": 5, "process": 16}
+# quorum loss or power-off. Eight process executors, not sixteen: at sixteen
+# the campaign held every MiB a soak node's apps didn't, and a rolling
+# replacement, which doesn't make job work yield, had no room and rolled back
+# (6 December 2026's fast tier; test_soak_admission_budget.py keeps the sum).
+# Sixteen ran about 8,000 process tasks a second, so eight still clears the
+# 1,390 target several times over.
+TARGET_CAPS = {"shared-runc": 5, "process": 8}
 MILLION = 1 << 20
 # The day run (#1032): 2 billion accepted host-job tasks in one real day on
 # three nodes is 23,148.1 a second, so 23,149; a billion, the floor, is 11,575.
@@ -492,7 +497,11 @@ class Campaign:
         count = 512 if profile == "long" else 262144
         chunk = 1 if profile == "long" else 64
         script = "sleep 20" if profile == "long" else "sleep 0.02"
-        template = dict(runtime=mode, cpu="25m-1", memory="64Mi" if profile == "long" else "32Mi", namespace="default")
+        # Two resource profiles a runtime, so each runtime runs two executor
+        # shapes side by side. Long runs asked 64 MiB until the soak node's
+        # admission budget ran out (test_soak_admission_budget.py); their
+        # `sleep 20` needs no more than 32, and runc init fits in that (#1957).
+        template = dict(runtime=mode, cpu="25m-1", memory="40Mi" if profile == "long" else "32Mi", namespace="default")
         tasks = dict(count=count, chunk_size=chunk, max_attempts=3, task_timeout_secs=60,
                      per_node_concurrency=CAPS[mode]-1 if profile == "long" else 1)
         if self.targeted(intent):
