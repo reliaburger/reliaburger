@@ -566,7 +566,7 @@ deadline=$(( $(date +%s) + 60 ))
 # proves the built image runs, the ingress routes to the counter and the
 # counter found all six layers by name.
 until burger=$(curl -fsS -H 'Host: burger.localhost' -H 'Accept: application/json' "$ingress/" 2>>"$evidence/tour.log") \
-        && printf '%s\n' "$burger" | grep -q '"complete":true'; do
+        && grep -q '"complete":true' <<< "$burger"; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
         fail "no whole burger through $ingress after 60 s"
     fi
