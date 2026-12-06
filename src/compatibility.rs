@@ -350,6 +350,10 @@ pub struct Compatibility {
 /// The node's egress ownership checkpoint (`egress-owners.checkpoint`,
 /// schema 3) records each owner's sidecar cgroups, and refuses a schema 2
 /// checkpoint (#2693).
+/// `DeploymentRecord` carries a `sequence`, the order deployments began in,
+/// so a re-apply of an earlier manifest after a later one is a new
+/// deployment; the record refuses unknown fields, so an older replica can't
+/// read it (#2637).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

@@ -38,6 +38,10 @@ pub struct DeploymentRecord {
     pub finished_at: Option<u64>,
     /// Admission time supplied in the write.
     pub submitted_at_epoch_secs: u64,
+    /// Admission order: higher than every receipt retained when this one
+    /// began. A later deployment of the same workload makes an earlier one
+    /// stale, so applying its manifest again runs it again (#2637).
+    pub sequence: u64,
 }
 impl DeploymentRecord {
     /// Whether cancellation was requested.
@@ -59,6 +63,27 @@ impl DeploymentRecord {
                 spec.namespace.as_deref().unwrap_or("default") == namespace
                     && (!self.apps_committed || self.job_runs.contains_key(name))
             })
+    }
+    /// Whether the two deployments name one app or job in common.
+    pub fn shares_workload(&self, other: &DeploymentRecord) -> bool {
+        self.workloads()
+            .any(|(name, namespace)| other.workloads().any(|o| o == (name, namespace)))
+    }
+    /// Every app and job this deployment names, as (name, namespace).
+    fn workloads(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        let app = self.config.app.iter().map(|(name, spec)| {
+            (
+                name.as_str(),
+                spec.namespace.as_deref().unwrap_or("default"),
+            )
+        });
+        let job = self.config.job.iter().map(|(name, spec)| {
+            (
+                name.as_str(),
+                spec.namespace.as_deref().unwrap_or("default"),
+            )
+        });
+        app.chain(job)
     }
     /// Run identities pinned until the deployment is positively settled.
     pub fn runs(&self) -> impl Iterator<Item = u64> + '_ {
@@ -590,5 +615,153 @@ mod tests {
         store.prune(10_000);
         assert!(store.get(1).is_some());
         assert!(store.deployment(OP).is_some());
+    }
+
+    /// A job-only manifest whose one job runs `exec`, as `relish apply`
+    /// sends it (#2637).
+    fn job_manifest(job: &str, exec: &str) -> Config {
+        Config::parse(&format!("[job.{job}]\nruntime='process'\nexec='{exec}'")).unwrap()
+    }
+
+    /// Apply `config` the way the apply handler does with no
+    /// `Idempotency-Key`: take the identity the store names, begin, and
+    /// return that identity with the store's runs.
+    fn begin_apply(store: &mut TaskArrays, config: &Config, next: &mut u64) -> String {
+        let operation_id = store.deployment_identity(config, &BTreeMap::new()).unwrap();
+        apply(
+            store,
+            TaskArrayWrite::DeployBegin {
+                operation_id: operation_id.clone(),
+                config: Box::new(config.clone()),
+                declared_images: BTreeMap::new(),
+                now_epoch_secs: 10,
+            },
+            next,
+        );
+        operation_id
+    }
+
+    /// Run a job-only deployment to its settled receipt: publish, finish
+    /// its one ordinary run, release. Returns the run.
+    fn settle_apply(store: &mut TaskArrays, operation_id: &str, next: &mut u64) -> u64 {
+        apply(
+            store,
+            TaskArrayWrite::DeployCommitted {
+                operation_id: operation_id.into(),
+                now_epoch_secs: 10,
+            },
+            next,
+        );
+        let run = *store
+            .deployments()
+            .find(|(id, _)| *id == operation_id)
+            .unwrap()
+            .1
+            .job_runs
+            .values()
+            .next()
+            .unwrap();
+        finish(store, run, true, next);
+        apply(
+            store,
+            TaskArrayWrite::DeployRelease {
+                operation_id: operation_id.into(),
+            },
+            next,
+        );
+        run
+    }
+
+    /// #2637: applying A, then B, then A again runs A again. The third
+    /// apply's content matches the first's settled receipt, but B came
+    /// between, so it's a new deployment with a new run, not a no-op.
+    #[test]
+    fn reapplying_an_earlier_manifest_after_another_starts_a_new_run() {
+        let mut store = TaskArrays::default();
+        let mut next = 0;
+        let a = job_manifest("report", "/bin/true");
+        let b = job_manifest("report", "/usr/bin/true");
+
+        let first = begin_apply(&mut store, &a, &mut next);
+        let first_run = settle_apply(&mut store, &first, &mut next);
+        let second = begin_apply(&mut store, &b, &mut next);
+        settle_apply(&mut store, &second, &mut next);
+        let third = begin_apply(&mut store, &a, &mut next);
+
+        assert_ne!(third, first, "the third apply is a new deployment");
+        let third_run = settle_apply(&mut store, &third, &mut next);
+        assert_ne!(third_run, first_run, "the third apply ran the job again");
+        assert_eq!(
+            store
+                .jobs()
+                .definition("default", "report")
+                .unwrap()
+                .definition
+                .template
+                .exec
+                .as_deref(),
+            Some(std::path::Path::new("/bin/true")),
+            "the job is A's again"
+        );
+
+        // A fourth A, a fifth B and a sixth A keep alternating.
+        let fourth = begin_apply(&mut store, &b, &mut next);
+        assert_ne!(fourth, second);
+        settle_apply(&mut store, &fourth, &mut next);
+        let fifth = begin_apply(&mut store, &a, &mut next);
+        assert!(![first.as_str(), third.as_str()].contains(&fifth.as_str()));
+    }
+
+    /// #2637: a retried apply stays a no-op, whether the retry comes while
+    /// the deployment runs or after it settled, and whether or not the
+    /// apply is itself a re-apply of an earlier manifest.
+    #[test]
+    fn a_retried_apply_names_the_same_deployment_and_admits_nothing() {
+        let mut store = TaskArrays::default();
+        let mut next = 0;
+        let a = job_manifest("report", "/bin/true");
+        let b = job_manifest("report", "/usr/bin/true");
+        let identity =
+            |store: &TaskArrays| store.deployment_identity(&a, &BTreeMap::new()).unwrap();
+
+        let first = begin_apply(&mut store, &a, &mut next);
+        assert_eq!(identity(&store), first, "a retry while it runs");
+        settle_apply(&mut store, &first, &mut next);
+        assert_eq!(identity(&store), first, "a retry after it settled");
+
+        let second = begin_apply(&mut store, &b, &mut next);
+        settle_apply(&mut store, &second, &mut next);
+        let third = begin_apply(&mut store, &a, &mut next);
+        assert_eq!(identity(&store), third, "a retry of the re-apply");
+        let before = store.clone();
+        let retried = begin_apply(&mut store, &a, &mut next);
+        assert_eq!(retried, third);
+        assert_eq!(store, before, "the retry admitted nothing");
+        settle_apply(&mut store, &third, &mut next);
+        assert_eq!(
+            identity(&store),
+            third,
+            "a retry after the re-apply settled"
+        );
+    }
+
+    /// #2637: only a later deployment of one of the same workloads makes
+    /// an earlier one stale. Deploying another job in between leaves the
+    /// repeated apply a no-op.
+    #[test]
+    fn a_deployment_of_other_workloads_does_not_make_an_apply_run_again() {
+        let mut store = TaskArrays::default();
+        let mut next = 0;
+        let a = job_manifest("report", "/bin/true");
+        let other = job_manifest("cleanup", "/bin/true");
+
+        let first = begin_apply(&mut store, &a, &mut next);
+        settle_apply(&mut store, &first, &mut next);
+        let between = begin_apply(&mut store, &other, &mut next);
+        settle_apply(&mut store, &between, &mut next);
+        assert_eq!(
+            store.deployment_identity(&a, &BTreeMap::new()).unwrap(),
+            first
+        );
     }
 }
