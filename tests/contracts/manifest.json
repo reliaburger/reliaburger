@@ -5158,6 +5158,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts",
+          "binary": "reliaburger::ebpf",
+          "test": "a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-agent_adoption_restores_durable_egress_ownership_before_live_checks",
           "binary": "reliaburger::ebpf",
           "test": "agent_adoption_restores_durable_egress_ownership_before_live_checks",
