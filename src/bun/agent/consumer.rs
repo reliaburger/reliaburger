@@ -484,6 +484,52 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             || self.consumer_syncs.pending_publication().is_some_and(names)
     }
 
+    /// Whether the newest committed catalogue this node has received names
+    /// every one of `replacements` (an instance and its host port) as a
+    /// healthy backend of `namespace/app_name` on this node (#2714).
+    ///
+    /// That is the moment other nodes can route to them: the leader
+    /// committed them, and any later catalogue that withdraws an old
+    /// instance still holds them. Without a cluster catalogue (a standalone
+    /// node, or discovery ownership disabled) this node's own routing table
+    /// is all that routes, and publishing already changed it.
+    pub(super) fn committed_view_routes(
+        &self,
+        namespace: &str,
+        app_name: &str,
+        replacements: &[(crate::grill::InstanceId, u16)],
+    ) -> bool {
+        if replacements.is_empty() || !self.consumer_controls_views() {
+            return true;
+        }
+        // Views controlled, but ownership uncertain: nothing is proven yet.
+        let Some(owner) = self.consumer_owner() else {
+            return false;
+        };
+        let Some(view) = owner
+            .publications
+            .iter()
+            .max_by_key(|publication| publication.generation)
+        else {
+            return false;
+        };
+        let Some(service) = view.catalog.resolve(&ServiceId::new(namespace, app_name)) else {
+            return false;
+        };
+        let node = &owner.identity.node_id.0;
+        replacements.iter().all(|(id, host_port)| {
+            service.backends.iter().any(|backend| {
+                backend.healthy
+                    && backend.node_id == *node
+                    && backend.host_port == *host_port
+                    && backend
+                        .execution
+                        .as_ref()
+                        .is_none_or(|execution| execution.instance_id == *id)
+            })
+        })
+    }
+
     /// Extend the view lease after publishing a leader's answer to a request
     /// sent at `requested_at_ns` on the boot clock.
     pub(super) async fn renew_view_lease(&mut self, requested_at_ns: u64) {

@@ -9030,6 +9030,33 @@
       ]
     },
     {
+      "id": "issue-2714-blue-green-switch-keeps-a-healthy-backend",
+      "issue": 2714,
+      "promise": "A blue-green switch, and the rollback after it, keeps a healthy backend for the service in every node's service view and ingress route throughout, with both replicas pinned to one node.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with each new spec written straight to the council"
+      ],
+      "cases": [
+        {
+          "id": "issue-2714-blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node",
+          "binary": "reliaburger::cluster_failover",
+          "test": "blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "Blue does not begin retiring until the committed catalogue names every green backend healthy, or the 30 s patience runs out."
+      ],
+      "boundaries": [
+        "The in-process cluster runs without durable discovery, so it never fences an execution; the order against the leader's fence is pinned by the agent tests in src/bun/agent/tests/cutover.rs, not by this case."
+      ]
+    },
+    {
       "id": "issue-695-interrupted-snapshot-is-cleaned-up",
       "issue": 695,
       "promise": "A volume snapshot whose create was cut between the Btrfs subvolume and its metadata never leaks a hidden subvolume: the next start deletes it, and a metadata-less subvolume without an intent is reported, never silently skipped.",

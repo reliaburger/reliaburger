@@ -2043,6 +2043,33 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         stop_runtime_instance(&self.grill, id, &stop, self.stop_confirmation_timeout).await
     }
 
+    /// Retire `old` once the cluster routes to `replacements` (an instance
+    /// and its host port each), which are already published on this node.
+    /// One outcome per old instance, as [`Self::retire_old_instances`]
+    /// gives.
+    ///
+    /// The order is the blue-green promise (#2714): green is in every
+    /// node's routing before blue leaves any of it. Other nodes route by
+    /// the leader's catalogue, which hears of green only through this
+    /// node's next report, while retiring blue fences it out of the
+    /// catalogue at once. So the cut-over first waits, up to
+    /// [`super::deploy_ops::REPLACEMENT_ROUTING_PATIENCE`], until the
+    /// committed catalogue this node holds names every green backend
+    /// healthy; then it withdraws, drains and stops blue.
+    pub(super) async fn cut_over(
+        &self,
+        app_name: &str,
+        namespace: &str,
+        replacements: &[(InstanceId, u16)],
+        old: &[InstanceId],
+        drain_timeout: std::time::Duration,
+    ) -> Vec<Result<(), BunError>> {
+        self.ops
+            .await_replacements_routed(app_name, namespace, replacements)
+            .await;
+        self.retire_old_instances(old, drain_timeout).await
+    }
+
     /// Retire a batch of old instances, each as [`Self::retire_old_instance`]
     /// does, up to [`RETIREMENT_CONCURRENCY`] at a time. Returns one outcome
     /// per instance, in the order given; one failure doesn't stop the rest.
@@ -2394,9 +2421,24 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 return std::ops::ControlFlow::Break(());
             }
         }
-        // All of blue retires at once, so its waits overlap (#1440).
+        // Blue leaves the cluster's routing only once green is in it (#2714),
+        // then all of blue retires at once, so its waits overlap (#1440).
+        let routed: Vec<(InstanceId, u16)> = if spec.port.is_some() {
+            new_ids
+                .iter()
+                .filter_map(|id| Some((id.clone(), new_ports.get(id).copied().flatten()?)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let outcomes = self
-            .retire_old_instances(&existing, deploy_config.drain_timeout)
+            .cut_over(
+                app_name,
+                namespace,
+                &routed,
+                &existing,
+                deploy_config.drain_timeout,
+            )
             .await;
         if let Some(error) = outcomes.into_iter().find_map(Result::err) {
             {
