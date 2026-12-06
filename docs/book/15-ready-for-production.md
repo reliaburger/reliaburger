@@ -2728,6 +2728,38 @@ the 1 s interval, and an instance is only given up on after 60 such probes,
 which is about three minutes. The lane runs the profile with
 `--timeout 300s`, and the manual now says why.
 
+One node couldn't run everything. Eight of the profile's required cases
+need several nodes: three replicas spread over at least two of them, an app
+pinned to a labelled node, a service resolving to backends on different
+nodes, a rolling deploy, and the council and membership checks. The first
+lane listed them as "not run on one host". The maintainer's answer was that
+the process runtime isn't Ready until the gate runs them too, so the lane
+grew a `--nodes 3` mode.
+
+Three Buns on one runner would fight over ports: each node's API, gossip
+and Raft ports, and the host ports their process workloads bind. Linux has
+a cheap answer in network namespaces. Each one is a separate network stack,
+with its own loopback and its own port numbers, so `ip netns add` three
+times gives three machines' worth of networking on one host. A `veth` pair
+is a virtual cable: one end goes into the namespace as its `eth0`, and the
+other plugs into a bridge, a virtual switch that also holds the host's own
+address, 10.88.0.254. That's how `relish` on the host reaches every node's
+API at 10.88.0.1 to .3.
+
+Two details mattered. First, Bun refuses to listen anywhere but loopback
+while its token store is empty, so node 1 starts on 127.0.0.1, the lane
+makes the first admin token inside node 1's namespace, and then node 1
+restarts on every address. Second, `ip netns exec` needs root, but Bun as
+root on Linux runs its nftables perimeter, which the one-node lane doesn't
+have. So `setpriv` drops back to the user's uid before Bun starts, and all
+three nodes run the same way the one-node lane runs its one.
+
+We checked that none of the eight cases should be dropped instead. Five
+deploy the `bun testapp` exec workload, which is exactly what the process
+runtime runs. The three membership cases deploy nothing at all. The
+placement case does need a label on some node, or it reports "unknown", so
+node 1 carries one.
+
 What we didn't do is move release builds onto the new quiet host. It's tempting, since it's
 fast and it's ours, but a release build is the one place where "who could have touched this
 machine?" must have a boring answer. Hosted runners give that.

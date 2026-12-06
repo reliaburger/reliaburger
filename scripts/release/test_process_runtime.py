@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -20,6 +21,13 @@ WORKFLOW = HERE.parent.parent / ".github" / "workflows" / "process-runtime.yml"
 INIT_CONFIG = """\
 [node]
 name = "gate-1"
+
+[node.labels]
+
+[cluster]
+name = "default"
+join = []
+gossip_port = 9443
 
 [storage]
 data = "/var/lib/reliaburger/data"
@@ -40,8 +48,14 @@ registry_port = 5050
 [process_workloads]
 allowed_binaries = []
 
+[network.port_range]
+start = 10000
+end = 32767
+
 [security]
 master_key_path = "init/default-master.key"
+bootstrap_path = "init/default-security-bootstrap.json"
+identity_dir = "init/identity"
 require_mtls = true
 
 [testing]
@@ -91,6 +105,48 @@ class NodeConfigTests(unittest.TestCase):
     def test_a_config_without_a_section_it_rewrites_is_refused(self):
         with self.assertRaises(ValueError):
             process_runtime.node_config("[node]\nname = \"x\"\n", Path("/tmp/lane"), [])
+
+
+class ClusterConfigTests(unittest.TestCase):
+    """Three nodes, one per network namespace: node 1 from `relish init`,
+    nodes 2 and 3 from node 1's config with their own name, address, state
+    and identity, seeded from node 1's gossip address."""
+
+    def lane(self):
+        return process_runtime.node_config(INIT_CONFIG, Path("/tmp/lane/n1"), ["/usr/bin/python3"])
+
+    def test_the_first_node_advertises_its_address_and_carries_the_label(self):
+        config = tomllib.loads(process_runtime.cluster_config(
+            self.lane(), name="gate-1", address="10.88.0.1", root=Path("/tmp/lane/n1"), label=True))
+        self.assertEqual(config["network"]["advertise_address"], "10.88.0.1")
+        self.assertEqual(config["network"]["port_range"], {"start": 10000, "end": 32767})
+        # schedule_respects_required_placement_label is unknown without one.
+        self.assertEqual(config["node"]["labels"], {"lane": "labelled"})
+        self.assertEqual(config["cluster"]["join"], [])
+        self.assertEqual(config["security"]["bootstrap_path"], "init/default-security-bootstrap.json")
+
+    def test_a_joining_node_gets_its_own_name_address_state_and_identity(self):
+        config = tomllib.loads(process_runtime.cluster_config(
+            self.lane(), name="gate-2", address="10.88.0.2", root=Path("/tmp/lane/n2"),
+            seed="10.88.0.1:9443"))
+        self.assertEqual(config["node"]["name"], "gate-2")
+        self.assertEqual(config["node"]["labels"], {})
+        self.assertEqual(config["network"]["advertise_address"], "10.88.0.2")
+        self.assertEqual(config["cluster"]["join"], ["10.88.0.1:9443"])
+        self.assertEqual(config["storage"]["data"], "/tmp/lane/n2/state/data")
+        self.assertEqual(config["security"]["identity_dir"], "/tmp/lane/n2/identity")
+        # A joiner enrols with a join token; the bootstrap state is node 1's.
+        self.assertNotIn("bootstrap_path", config["security"])
+        self.assertEqual(config["security"]["master_key_path"], "init/default-master.key")
+        self.assertEqual(config["process_workloads"]["mount_isolation"], False)
+
+    def test_one_copy_of_each_image_is_still_enough_with_three(self):
+        # Three nodes could hold two copies, but nothing in process-grill
+        # needs them, and a push shouldn't wait on a second node.
+        config = tomllib.loads(process_runtime.cluster_config(
+            self.lane(), name="gate-3", address="10.88.0.3", root=Path("/tmp/lane/n3"),
+            seed="10.88.0.1:9443"))
+        self.assertEqual(config["images"]["redundancy"], 1)
 
 
 class CandidateTests(unittest.TestCase):
@@ -155,6 +211,23 @@ class VerdictTests(unittest.TestCase):
         self.assertTrue(ok, lines)
         self.assertIn("not run on one host: all_nodes_report_alive", lines)
 
+    def test_three_nodes_allow_no_required_skip(self):
+        ok, lines = process_runtime.verdict(
+            {"profile": "process-grill",
+             "results": [case("process_workload_reports_running"),
+                         case("all_nodes_report_alive", "skipped", capability="multi_node")]},
+            one_host=False)
+        self.assertFalse(ok)
+        self.assertIn("required but skipped: all_nodes_report_alive (multi_node)", lines)
+
+    def test_three_nodes_that_ran_everything_pass(self):
+        ok, lines = process_runtime.verdict(
+            {"profile": "process-grill",
+             "results": [case("process_workload_reports_running"), case("all_nodes_report_alive")]},
+            one_host=False)
+        self.assertTrue(ok, lines)
+        self.assertEqual(lines, [])
+
     def test_any_other_required_skip_fails(self):
         ok, lines = self.verdict(
             case("process_workload_reports_running"),
@@ -192,6 +265,11 @@ class ScriptTests(unittest.TestCase):
     def setUp(self):
         self.script = SCRIPT.read_text()
 
+    @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck is not installed")
+    def test_shellcheck_is_clean(self):
+        result = subprocess.run(["shellcheck", "-x", str(SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_it_runs_the_process_grill_profile_with_room_for_the_startup_grace(self):
         # A hanging probe takes its timeout plus the interval, so the startup
         # grace (60 failed probes) outlasts `relish test`'s default 120 s.
@@ -216,6 +294,33 @@ class ScriptTests(unittest.TestCase):
             self.assertIn(f'"{step}"', self.script)
         self.assertIn("needs a container runtime", self.script)
         self.assertIn('"container runtime" in', self.script)
+
+    def test_three_nodes_live_in_network_namespaces_on_one_bridge(self):
+        for fragment in ('sudo ip netns add "$namespace"', 'type bridge', 'master "$bridge"',
+                         '10.88.0.$index/24', 'sudo ip netns del'):
+            self.assertIn(fragment, self.script)
+
+    def test_bun_runs_as_the_user_not_root_inside_a_namespace(self):
+        # As root on Linux, Bun would run its nftables perimeter; the one-node
+        # lane runs it as the user, and so do the three.
+        self.assertIn('setpriv --reuid="$(id -u)"', self.script)
+
+    def test_nodes_2_and_3_enrol_with_join_tokens_against_a_pinned_ca(self):
+        self.assertIn('join-token create --node-id "gate-$index"', self.script)
+        self.assertIn('join --token-file', self.script)
+        self.assertIn('--ca-fingerprint "$fingerprint"', self.script)
+
+    def test_each_nodes_bun_log_is_kept(self):
+        self.assertIn('cp "$work"/bun*.log "$evidence"/', self.script)
+
+    def test_the_three_node_verdict_allows_no_skips(self):
+        self.assertIn('verdict "$evidence/relish-test.json" --nodes "$nodes"', self.script)
+
+    def test_only_one_or_three_nodes(self):
+        result = subprocess.run(["bash", str(SCRIPT), "--nodes", "2"],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--nodes is 1 or 3", result.stderr)
 
     def test_an_unknown_argument_is_refused(self):
         result = subprocess.run(["bash", str(SCRIPT), "--nope"],
@@ -243,6 +348,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("ubuntu-24.04\n", self.workflow)
         self.assertIn("ubuntu-24.04-arm\n", self.workflow)
         self.assertIn("      fail-fast: false\n", self.workflow)
+
+    def test_it_runs_one_node_and_three_on_each_architecture(self):
+        # Both as axes: an include that set arch would overwrite another's.
+        self.assertIn("arch: [x86_64, arm64]", self.workflow)
+        self.assertIn("nodes: [1, 3]", self.workflow)
+        self.assertIn('--nodes "${{ matrix.nodes }}"', self.workflow)
+        self.assertIn("process-runtime-linux-${{ matrix.arch }}-${{ matrix.nodes }}-node", self.workflow)
 
     def test_a_candidate_can_be_named_and_pinned(self):
         self.assertIn("  workflow_dispatch:\n", self.workflow)

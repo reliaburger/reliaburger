@@ -5,8 +5,11 @@ name: Process runtime
 # container runtime. scripts/release/qualify-process-runtime.sh does the
 # work: it checks bun and relish against candidate.json, runs an exec app
 # through a restart, a roll and an image refusal, then
-# `relish test --profile process-grill`. Its record and logs come back as
-# one artefact per architecture, for docs/qualification/.
+# `relish test --profile process-grill`. It runs once on one node and once
+# on three, each in its own network namespace on the runner, so the
+# profile's multi-node cases run too (the three-node lane, #2646). Its
+# record and logs come back as one artefact per architecture and node
+# count, for docs/qualification/.
 
 # A pull request that changes the lane runs it against the latest published
 # release, so a change is measured before it merges. For the gate, dispatch
@@ -31,12 +34,15 @@ permissions:
 
 jobs:
   process-runtime:
-    name: process runtime on Linux ${{ matrix.arch }}
+    name: process runtime on Linux ${{ matrix.arch }}, ${{ matrix.nodes }} node(s)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      # arch and nodes are the axes; include only adds each arch's runner.
       matrix:
+        arch: [x86_64, arm64]
+        nodes: [1, 3]
         include:
           - arch: x86_64
             runner: ubuntu-24.04
@@ -52,11 +58,12 @@ jobs:
           scripts/release/qualify-process-runtime.sh
           --base-url "$BASE_URL"
           ${QUALIFIED_DIGEST:+--qualified-digest "$QUALIFIED_DIGEST"}
+          --nodes "${{ matrix.nodes }}"
           --evidence "$RUNNER_TEMP/process-runtime"
       - name: Keep the evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: process-runtime-linux-${{ matrix.arch }}
+          name: process-runtime-linux-${{ matrix.arch }}-${{ matrix.nodes }}-node
           path: ${{ runner.temp }}/process-runtime
           if-no-files-found: error

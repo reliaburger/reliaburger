@@ -12,10 +12,14 @@ place, so one node can run `bun --cluster --runtime process` and pass
 - `[images] redundancy = 1`, as one node holds one copy of each image;
 - `[testing]` lets `relish test` lease isolated workloads, and nothing more.
 
+`cluster FILE OUT NAME ADDRESS ROOT [SEED]` writes OUT, one node of the
+three-node lane, from FILE, the config `config` rewrote for node 1: see
+`cluster_config`.
+
 `verify RECORD NAME FILE` checks FILE against the asset RECORD (a
 candidate.json) names NAME. `identity RECORD` prints its version and commit.
-`summary REPORT` prints its counts, and `verdict REPORT` judges a `relish test --profile process-grill -o json`
-report: see `verdict`.
+`summary REPORT` prints its counts, and `verdict REPORT [--nodes 1|3]` judges a
+`relish test --profile process-grill -o json` report: see `verdict`.
 """
 import hashlib
 import json
@@ -69,6 +73,31 @@ def node_config(text, root, binaries):
     return text
 
 
+def cluster_config(text, name, address, root, seed=None, label=False):
+    """Node config for one member of the three-node lane, from node 1's.
+
+    Every node advertises its namespace's ADDRESS. Node 1 (no SEED) keeps
+    its bootstrap state and, with LABEL, carries the label
+    `schedule_respects_required_placement_label` targets. A joining node
+    gets its own name, storage and identity under ROOT, joins through SEED
+    (node 1's gossip address) and has no bootstrap state: it enrols with a
+    join token instead. All three share the master key.
+    """
+    text = re.sub(r'(?m)^name = ".*"$', f"name = {json.dumps(name)}", text, count=1)
+    text = replace_section(text, "node.labels", 'lane = "labelled"' if label else "")
+    text = text.rstrip("\n") + f"\n\n[network]\nadvertise_address = {json.dumps(address)}\n"
+    if seed is not None:
+        text = set_key(text, "cluster", "join", toml_list([seed]))
+        for key in STORAGE_KEYS:
+            text = set_key(text, "storage", key, json.dumps(str(Path(root) / "state" / key)))
+        text = set_key(text, "security", "identity_dir", json.dumps(str(Path(root) / "identity")))
+        start, end = section(text, "security")
+        table = re.sub(r"(?m)^bootstrap_path = .*\n", "", text[start:end])
+        text = text[:start] + table + text[end:]
+    tomllib.loads(text)
+    return text
+
+
 def identity(record):
     candidate = json.loads(Path(record).read_text())
     return candidate["version"], candidate["commit"]
@@ -92,14 +121,16 @@ def verify_asset(record, name, path):
 ONE_HOST_GAPS = ("multi_node",)
 
 
-def verdict(report):
+def verdict(report, one_host=True):
     """(ok, lines) for a `relish test -o json` report of the process-grill profile.
 
     It passes when nothing failed or is unknown, every cleanup is confirmed,
-    something passed, and every required case passed, or was skipped only
-    for a capability one host can't have. The lines name those cases, so the
-    record says what didn't run instead of counting it as passed.
+    something passed, and every required case passed. On one host a required
+    case may also be skipped for a capability one host can't have; the lines
+    name those cases, so the record says what didn't run instead of counting
+    it as passed. Three nodes (ONE_HOST=False) may skip nothing required.
     """
+    gaps = ONE_HOST_GAPS if one_host else ()
     lines = []
     ok = True
     if report.get("profile") != "process-grill":
@@ -114,7 +145,7 @@ def verdict(report):
             ok = False
             lines.append(f"{status}: {name}: {outcome.get('reason', '')}")
         elif status == "skipped" and result["required"]:
-            if outcome["capability"] in ONE_HOST_GAPS:
+            if outcome["capability"] in gaps:
                 lines.append(f"not run on one host: {name}")
             else:
                 ok = False
@@ -141,6 +172,10 @@ def main(arguments):
             case ["config", file, root, *binaries]:
                 path = Path(file)
                 path.write_text(node_config(path.read_text(), root, binaries))
+            case ["cluster", file, out, name, address, root, *seed]:
+                Path(out).write_text(cluster_config(
+                    Path(file).read_text(), name, address, root,
+                    seed=seed[0] if seed else None, label=not seed))
             case ["verify", record, name, file]:
                 verify_asset(record, name, file)
                 print(f"{name}: matches the candidate")
@@ -148,8 +183,9 @@ def main(arguments):
                 print(*identity(record))
             case ["summary", report]:
                 print(summary(json.loads(Path(report).read_text())))
-            case ["verdict", report]:
-                ok, lines = verdict(json.loads(Path(report).read_text()))
+            case ["verdict", report, *nodes] if nodes in ([], ["--nodes", "1"], ["--nodes", "3"]):
+                ok, lines = verdict(json.loads(Path(report).read_text()),
+                                    one_host=nodes != ["--nodes", "3"])
                 print(*lines, sep="\n")
                 return 0 if ok else 1
             case _:
