@@ -103,7 +103,7 @@ use identity::{
 };
 use internal::{
     endpoint_withdrawal_receipt_handler, node_decommission_handler, placements_handler,
-    producer_retirement_handler, refuse_retired_tls_peer, rollout_failed_handler,
+    producer_retirement_handler, refuse_stale_tls_peer, rollout_failed_handler,
     workload_csr_handler,
 };
 use join::{
@@ -1036,7 +1036,7 @@ pub fn router_with_upgrade(
         .layer(axum::middleware::from_fn(keep_node_routes_node_only))
         .layer(axum::middleware::from_fn_with_state(
             state,
-            refuse_retired_tls_peer,
+            refuse_stale_tls_peer,
         ))
 }
 

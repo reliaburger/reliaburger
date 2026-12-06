@@ -2012,6 +2012,31 @@ The test that matters most is in `tests/cluster_gossip.rs`, run by `make test-cl
 
 It failed three times in its first nine runs, and not because of the rotation. A watcher task recorded the order in which nodes moved by polling every 50 ms, and the test sometimes checked the order the instant the last node moved, before the watcher's next poll. The fix was to wait for the watcher too. A test that's flaky for its own reasons teaches you nothing about the code, so it's worth running a new cluster test in a loop before you trust it.
 
+### The connection that outlived its CA
+
+That test had a blind spot, and the cluster found it for us (#2713). Its app traffic built a client with `pool_max_idle_per_host(0)`, a fresh handshake per request, so every request checked the leaves in force at that moment. Bun's own clients don't work like that. The placement reconciler polls the leader every two seconds through a pooled `reqwest` client, and a pool keeps a connection open for as long as it's being used. A TLS handshake checks the client's certificate once, when the connection opens. When a node renews, its live identity presents the new leaf on the *next* handshake, but the connection it pooled an hour ago still carries the old one.
+
+During the rotation that doesn't matter, because both CAs are trusted. Finalise retires the old one, and from then on the leader's placement handler, which re-checks the connection's leaf against the council's trust set (`validate_peer`), answered 403 to every poll on that connection. A 403 doesn't close anything, so the node kept reusing the connection, kept failing, and 60 seconds later its view lease lapsed. It then routed only to its own backends, and a node with none answered 503 for up to two minutes. Even the leader lost touch with itself, since it polls its own API like everyone else.
+
+There were two places to fix it. The client could drop its pool whenever its identity changes, but `reqwest` has no call that empties a pool, and Bun builds a cluster client in half a dozen places. The server already looks at the leaf on every request, so we fixed it there. `refuse_stale_tls_peer`, the API router's outermost layer, used to refuse only the leaves of decommissioned nodes. Now it also checks the leaf against the council's current trust set, and when nothing vouches for it any more, it answers:
+
+```rust
+(
+    StatusCode::FORBIDDEN,
+    [(axum::http::header::CONNECTION, "close")],
+    "this connection's client certificate is no longer trusted; reconnect with the current one",
+)
+    .into_response()
+```
+
+A tuple of a status, an array of header pairs and a body converts into a response through axum's `IntoResponse` trait: axum implements the trait for tuples whose first part is a status and whose last is a body, so the compiler checks the shape for us. The status is the 403 the handlers further in would have given anyway, so nothing that tells a refused identity from an accepted one changes. What's new is `Connection: close`. hyper closes the connection once it has written the response, and the client won't return it to its pool. The node's next poll opens a fresh connection, its handshake presents the new leaf, and the node has lost one poll out of the thirty in its lease.
+
+We first tried 421 Misdirected Request ("this connection can't answer that, another one might"), which describes the situation better. Five tests that hand the router a certificate from another cluster, and expect it refused with 403, disagreed: to the layer, a leaf from a CA that was retired a second ago and one from a CA it never trusted look the same. Keeping 403 kept their meaning, and the header does the work.
+
+The middleware reads both things it needs, whether the node is retired and the trust set, from one `read_desired` call, then checks the signatures after the read has returned, so it doesn't hold the state machine's lock while it verifies them.
+
+`a_connection_pooled_before_a_renewal_is_replaced_once_its_node_ca_is_retired` in `tests/suite/node_renewal.rs` reproduces this below the cluster: the real API router behind `serve_router_over_tls`, a node's pooled cluster client, a renewal, and a finalise. Before the fix, every poll after finalise answered 403. The cluster test now polls the leader from every node through Bun's pooled client throughout the rotation, and fails if any node goes more than two polls without an answer.
+
 Four things went into the Raft log, the snapshot and a node-to-node body (`PendingIntermediate`, `trust_generation`, two `RaftRequest` variants and the acknowledgement), so the protocol and state generations in `src/compatibility.rs` went up by one each.
 
 ## Certificate revocation

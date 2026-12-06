@@ -106,8 +106,20 @@ pub(super) async fn node_decommission_handler(
     }
 }
 
-/// Existing TLS connections must observe an identity retirement too.
-pub(super) async fn refuse_retired_tls_peer(
+/// Existing TLS connections must observe an identity retirement, and a
+/// Node CA retirement, too.
+///
+/// A connection's client leaf is checked once, at the handshake. A node
+/// that renews keeps the connections its client pooled before, and they go
+/// on carrying the leaf it renewed away from. Once a finalised Node CA
+/// rotation retires that leaf's CA, every handler that checks the peer
+/// would refuse every request on such a connection, and nothing makes the
+/// client open a new one: its placement polls failed until the connection
+/// happened to close, its view lease lapsed, and cross-node routing stopped
+/// (#2713). So a leaf no trusted Node CA vouches for any more is refused
+/// here, and the connection closed with it, so the client's next request
+/// handshakes again with the leaf it holds now.
+pub(super) async fn refuse_stale_tls_peer(
     State(state): State<ApiState>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -126,13 +138,22 @@ pub(super) async fn refuse_retired_tls_peer(
             )
                 .into_response();
         };
-        let mut retired = false;
-        for node in uris
+        let nodes: Vec<&str> = uris
             .iter()
             .filter_map(|uri| crate::sesame::ca::node_id_from_spiffe_uri(uri))
-        {
-            retired |= council.is_node_retired(node).await;
-        }
+            .collect();
+        // Copy both out of one read; the signature checks run after it.
+        let (retired, trust) = council
+            .read_desired(|desired| {
+                let security = &desired.security_state;
+                (
+                    nodes
+                        .iter()
+                        .any(|node| security.crl.retired_nodes.contains_key(*node)),
+                    crate::sesame::trust::TrustSet::from_state(security),
+                )
+            })
+            .await;
         if retired {
             return (
                 StatusCode::FORBIDDEN,
@@ -140,8 +161,26 @@ pub(super) async fn refuse_retired_tls_peer(
             )
                 .into_response();
         }
+        // A council not yet seeded has no trust set to judge by; the
+        // handshake's own check stands.
+        if let Some(trust) = trust
+            && trust.validate_node_leaf(&peer.0).is_err()
+        {
+            return reconnect_with_a_current_leaf();
+        }
     }
     next.run(request).await
+}
+
+/// The refusal the handlers would give, plus `Connection: close`: the server
+/// closes the connection after this answer, and the client doesn't pool it.
+fn reconnect_with_a_current_leaf() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(axum::http::header::CONNECTION, "close")],
+        "this connection's client certificate is no longer trusted; reconnect with the current one",
+    )
+        .into_response()
 }
 
 /// Receipts must reach the leader directly, preserving the consumer's TLS identity.

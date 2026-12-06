@@ -1459,6 +1459,8 @@ unwraps the new key too (§5.12 is the plan for rotating the master key).
    - *Ingress:* the resolver reload (R2) re-mints route certificates from the new CA within 5 s.
 5. **Finalise** (`POST /v1/ca/rotation/finalize {role}`, `relish ca rotate --role R --finalize`). For the Node CA, refused while any live (not decommissioned) node hasn't acknowledged the active generation or still has a latest leaf from the retiring CA, naming the nodes. For Workload and Ingress, refused until the retiring window ends (an hour, 90 days). Then the retiring CA is removed.
 
+   A renewal swaps the leaf a node presents on its next handshake, not on the connections its clients already pooled: those still carry the leaf the node renewed away from. After finalise, no trusted Node CA vouches for that leaf, so every API handler that checks the TLS peer would refuse each request on such a connection, and the connection would stay open. That's what took cross-node routing down in #2713: the placement polls failed until the pooled connection happened to close, and the view lease lapsed after 60 s. So the API's outermost layer (`refuse_stale_tls_peer`) re-checks each request's TLS peer leaf against the council's current trust set, and refuses a leaf nothing trusts any more with 403 and `Connection: close`. The client's next request handshakes again with its current leaf, so a node loses one poll, not its lease.
+
 All three admin routes need an unscoped Admin user (never the service principal) with the cluster-wide `admin` permission, and must reach the leader: a follower answers 421 naming it. Each step records an audit event (`ca.rotation_prepared`, `ca.rotation_begun`, `ca.rotation_finalised`).
 
 **Root CA rotation (`relish ca rotate --root`):**

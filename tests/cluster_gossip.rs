@@ -1366,6 +1366,17 @@ struct TrafficLog {
     replicas: std::collections::BTreeMap<String, BTreeSet<String>>,
 }
 
+/// What one node's placement polls to the leader have seen (#2713).
+#[derive(Default)]
+struct LeaderContact {
+    /// Polls answered 200 since the rotation was finalised.
+    ok_since_finalise: u64,
+    /// Failed polls in a row right now, and the longest such run.
+    run: u32,
+    longest_run: u32,
+    failures: Vec<String>,
+}
+
 /// One app replica per node: a required-mTLS listener on the node's live
 /// identity, answering with an id fixed when it started. If anything
 /// restarted it, the id would change.
@@ -1624,6 +1635,59 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
         "traffic did not start flowing"
     );
 
+    // Every node also polls the leader for its placements, the way Bun's
+    // placement reconciler does: through the cluster client, whose pool
+    // keeps the connection, and the leaf it handshook with, across the
+    // node's renewal (#2713). Unlike the app traffic above, these
+    // connections outlive the rotation.
+    let finalised_at = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let contacts: Vec<Arc<std::sync::Mutex<LeaderContact>>> = (0..3)
+        .map(|_| Arc::new(std::sync::Mutex::new(LeaderContact::default())))
+        .collect();
+    for index in 0..3 {
+        let client = reliaburger::sesame::mtls::build_live_cluster_http_client(
+            &nodes[index].2,
+            CrlHandle::default(),
+            Some("renewal-test-token"),
+        )
+        .unwrap();
+        let url = format!(
+            "https://{}/v1/placements/{}",
+            members[leader].address, names[index]
+        );
+        let contact = contacts[index].clone();
+        let finalised = finalised_at.clone();
+        let stop = traffic_stop.clone();
+        traffic_tasks.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = ticker.tick() => {}
+                }
+                let answer = match client.get(&url).send().await {
+                    Ok(response) if response.status().is_success() => Ok(()),
+                    Ok(response) => Err(format!("status {}", response.status())),
+                    Err(error) => Err(format!("{error:?}")),
+                };
+                let mut contact = contact.lock().unwrap();
+                match answer {
+                    Ok(()) => {
+                        contact.run = 0;
+                        if finalised.load(Ordering::SeqCst) {
+                            contact.ok_since_finalise += 1;
+                        }
+                    }
+                    Err(error) => {
+                        contact.run += 1;
+                        contact.longest_run = contact.longest_run.max(contact.run);
+                        contact.failures.push(error);
+                    }
+                }
+            }
+        });
+    }
+
     // Record the order the nodes move onto the new CA.
     let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     {
@@ -1753,6 +1817,7 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(finalised, "finalise stayed refused after every node moved");
+    finalised_at.store(true, Ordering::SeqCst);
     assert!(
         wait_until(Duration::from_secs(15), || {
             nodes
@@ -1788,6 +1853,22 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
                 "the app replica on {name} restarted"
             );
         }
+    }
+
+    // Every node kept in touch with the leader: a connection whose leaf
+    // came from the retired CA is closed and replaced at its next poll, so
+    // no node goes more than a poll or two without an answer.
+    for (index, contact) in contacts.iter().enumerate() {
+        let contact = contact.lock().unwrap();
+        assert!(
+            contact.ok_since_finalise > 0 && contact.longest_run <= 2,
+            "{} lost the leader during the rotation: {} answers since finalise, \
+             longest failing run {}, failures {:?}",
+            names[index],
+            contact.ok_since_finalise,
+            contact.longest_run,
+            contact.failures
+        );
     }
 
     // Raft still replicates over the rotated mTLS transport.
