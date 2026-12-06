@@ -817,6 +817,58 @@ command-line argument shows up in anyone's `ps`.
 All of it is on probation in 0.4.0's gate. A setup that fails leaves a note and failing
 rows, not a stopped soak.
 
+### Traffic that has to keep flowing
+
+Ingress traffic was one of the first features to move in: WebSockets, streaming and
+blue-green deploys. They share a problem the rest of the soak doesn't have. A writer that
+loses a line leaves a hole in a file you can read later. A WebSocket that hangs for ten
+seconds leaves nothing at all, unless something was on the other end, watching.
+
+So the feature runs a client. `soak_ingress_probe.py` lives on the Mac, beside the
+harness, and goes through the same Lima port forward to node 1's ingress that a user's
+browser would. One thread holds a WebSocket to podinfo's `/ws/echo` and sends a counter
+every second; each echo has to come back, in order, within ten seconds. Another asks a
+tiny blue-green app which version it is, once a second, or five times a second while the
+harness is switching it. A third fetches podinfo's `/chunked/5` every two minutes, which
+sends its headers, waits five seconds and then sends the body: the headers have to arrive
+first, or the ingress is buffering what it claims to stream. It's all standard-library
+Python, so the WebSocket handshake and framing are written out by hand, a page of code,
+including the rule people forget: a client must mask every frame it sends, with a fresh
+four-byte key.
+
+The probe writes an event only when something happens (a close, a reconnect, a version
+change, a run of failed requests), never one per request, so eight hours fit in a few
+hundred lines. Each event carries the fault window that was open at that moment, which it
+reads from the checker's `state.json`. That's how `soak_features/ingress.py` tells a
+WebSocket that died because we powered off node 1 from one that died for no reason. A
+close during a `soak-ws` roll has to be a Close frame with code 1001 (Going Away), and the
+socket has to be back within ten seconds. A close anywhere else, outside a fault, fails
+the check. A wrong echo fails it whatever was going on.
+
+A process that outlives the soak is worse than one that never started: it keeps
+hammering a cluster that's gone, and the next run's probe finds it there. So the probe
+holds the harness's PID and quits within a second of it vanishing, however the harness
+died. The harness stops it by PID at the end, and it checks first that the PID still
+belongs to the probe, with `ps`, because a PID the kernel has handed to something else is
+not ours to kill.
+
+Two decisions came out of reading how deploys actually work. The feature's apps aren't in
+a `features/ingress.toml`, though that's what the file layout is for, because the soak
+applies those files again at every generation. After a `relish rollback`, the next apply
+would quietly roll the app forward again, and inside the deploy-kill window it would roll
+both apps while a node was being killed. So these two get their own manifests, applied
+only by the feature's cycle slot, outside fault windows. And both blue-green replicas run
+on one node. A cluster rolls a new spec out one node at a time, so with replicas on two
+nodes, two versions serve for as long as one node's rollout takes. That's by design, but
+it would turn "the version switches once and never flips back" into noise. On one node,
+the only overlap is the moment between publishing green and draining blue. The record
+shows how long that was, and the check fails only if blue answers after the switch is
+over.
+
+Every check here is new, so it's on probation in its first gate. If the soak finds, say,
+that a WebSocket to an instance on another node ends without its 1001, the record says so,
+the feature stays Beta, and we have a bug report with timestamps.
+
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
 process, not just a container. You tell it a binary path and it runs it. Obviously you don't

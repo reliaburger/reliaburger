@@ -2261,6 +2261,23 @@ the real `curl … | sh` install against it on every host we advertise.
    rotations and the provider reads after a reboot; all are on probation in
    0.4.0.
 
+   The `ingress` feature (chunk D) adds `soak-ws` (podinfo, a WebSocket
+   route) and `soak-bluegreen` (busybox, blue-green, both replicas on node
+   3 by the node label `soak-bluegreen`), applied from their own manifests
+   so the soak's applies never roll them. `soak_ingress_probe.py` runs on
+   the host from the setup to the end, through the ingress forward: a
+   WebSocket echo every second, a blue-green poll every second (every
+   200 ms during a switch) and podinfo's `/chunked/5` every two minutes,
+   with its files in `ingress/` in the evidence. Each cycle slot rolls
+   `soak-ws` and switches `soak-bluegreen` (forward on even cycles,
+   `relish rollback` on odd ones, a green that fails its health check on
+   cycle 2). Outside fault windows the record wants every echo right, every
+   close during a roll a 1001 with a reconnect within 10 s, no other drop,
+   every stream whole and unbuffered, no failed request and no old version
+   after a switch, and the bad green never answering; a final owes 4 rolls
+   and 4 switches, a fast tier 1. A probe whose harness was killed stops
+   itself within a second of the harness's PID going.
+
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
    `/v1/metrics`, and the checker fails the tier (`agent-loop-turn`) on any
