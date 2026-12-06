@@ -523,9 +523,14 @@ TOML
     local default_refused=inconclusive namespace_refused=inconclusive started_any=false
     if rel apply -f "$public/thieves.toml" > "$public/thieves-apply.log" 2>&1; then
         deadline=$(( $(date +%s) + $(feature_wait 120) ))
-        while [ "$(date +%s)" -lt "$deadline" ]; do
+        # Always look at least once: under load the apply can use up the
+        # slot, and a thief already refused for its secret is an answer.
+        while :; do
             listing=$public/thieves-apps.json
-            rel --output json apps > "$listing" 2>/dev/null || { sleep 5; continue; }
+            if ! rel --output json apps > "$listing" 2>/dev/null; then
+                [ "$(date +%s)" -lt "$deadline" ] || break
+                sleep 5; continue
+            fi
             result=$(python3 - "$listing" "$secrets_namespace" <<'PY'
 import json, re, sys
 rows = {(row.get("namespace"), row.get("app")): row for row in json.load(open(sys.argv[1]))}
@@ -546,6 +551,7 @@ PY
             [ "${result% *}" != refused ] || default_refused=true
             [ "${result#* }" != refused ] || namespace_refused=true
             if [ "$default_refused" = true ] && [ "$namespace_refused" = true ]; then break; fi
+            [ "$(date +%s)" -lt "$deadline" ] || break
             sleep 5
         done
     fi

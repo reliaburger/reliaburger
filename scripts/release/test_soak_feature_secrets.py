@@ -751,6 +751,14 @@ secrets_exec_status() {{
         _, log, _ = self.isolate(self.REFUSED, statuses="403 403 403")
         self.assertEqual(self.checks(log)["a deployer token for default cannot exec in soak-secret"], "inconclusive")
 
+    def test_a_thief_already_refused_is_counted_even_with_no_time_left(self):
+        # Under load the apply can use up the slot before the first look; a
+        # refusal already listed is still an answer, not inconclusive.
+        _, log, _ = self.isolate(self.REFUSED, before='feature_deadline=$(( $(date +%s) - 1 )); ')
+        checks = self.checks(log)
+        self.assertIs(checks["a value sealed to soak-secret's key does not decrypt in default"], True)
+        self.assertIs(checks["a value sealed to the cluster key does not decrypt in soak-secret"], True)
+
     def test_a_thief_refused_for_room_is_inconclusive_and_the_probe_runs_again(self):
         # 6 December's fast tier: soak-secret-thief-ns never ran, refused for
         # room rather than for its secret, and the check read it as a value
