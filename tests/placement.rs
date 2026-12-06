@@ -1891,6 +1891,7 @@ async fn autoscaler_scales_up_from_real_collector_cpu() {
         let stop = shutdown.clone();
         tokio::spawn(async move {
             let mut collector = reliaburger::mayo::collector::SystemCollector::new();
+            let mut cgroups = reliaburger::mayo::job_metrics::CgroupCpu::default();
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
@@ -1899,7 +1900,7 @@ async fn autoscaler_scales_up_from_real_collector_cpu() {
                 }
                 collector.refresh();
                 let samples = collector
-                    .collect_agent_instance_metrics(&agent, &name)
+                    .collect_agent_instance_metrics(&agent, &name, &mut cgroups)
                     .await;
                 let mut store = mayo.write().await;
                 for sample in &samples {

@@ -5,9 +5,11 @@
 //! platform-specific code.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use sysinfo::{Disks, Networks, Pid, System};
 
+use super::job_metrics::CgroupCpu;
 use super::types::MetricKey;
 
 /// Collected metric: a key + value pair ready for insertion into MayoStore.
@@ -30,6 +32,10 @@ pub struct InstanceProcess<'a> {
     pub app: &'a str,
     /// Instance id, e.g. `default__web-0`.
     pub instance: &'a str,
+    /// The instance's cgroup v2 directory, when it may have one. The
+    /// collector measures the instance there, every process in it, and
+    /// falls back to `pid` when the directory can't be read.
+    pub cgroup: Option<&'a Path>,
 }
 
 /// Collects system and per-process metrics via sysinfo.
@@ -152,7 +158,14 @@ impl SystemCollector {
 
     /// Collect per-app process metrics for a batch of running instances.
     ///
-    /// Instances without a PID are skipped. Metrics are labelled
+    /// Instances without a PID are skipped. An instance whose cgroup reads
+    /// is measured there: `process_cpu_percent` is then the CPU of every
+    /// process in it, and `process_memory_bytes` its `memory.current`.
+    /// Runc's pid is its `runc run` launcher, which idles while the
+    /// container works, so the pid alone never showed a busy container
+    /// (#2722). `cgroups` keeps each group's last reading, since CPU
+    /// is a difference of two; its CPU is missing on a group's first tick.
+    /// Any other instance is measured by its process. Metrics are labelled
     /// `namespace/app` under the `app` key, the shape the per-app query
     /// endpoint and autoscaler filter on, plus `namespace`, `instance` and
     /// `node`, the same labels scraped app metrics carry, so a chart can
@@ -163,12 +176,17 @@ impl SystemCollector {
         &self,
         instances: &[InstanceProcess<'_>],
         node: &str,
+        cgroups: &mut CgroupCpu,
     ) -> Vec<CollectedMetric> {
         let mut metrics = Vec::new();
         for instance in instances {
             let Some(pid) = instance.pid else { continue };
             let app_label = format!("{}/{}", instance.namespace, instance.app);
-            for mut metric in self.collect_process_metrics(pid, &app_label) {
+            let measured = match instance.cgroup.and_then(|path| cgroups.read(path)) {
+                Some((cpu, memory)) => usage_metrics(pid, &app_label, cpu, memory),
+                None => self.collect_process_metrics(pid, &app_label),
+            };
+            for mut metric in measured {
                 let labels = &mut metric.key.labels;
                 labels.insert("namespace".to_string(), instance.namespace.to_string());
                 labels.insert("instance".to_string(), instance.instance.to_string());
@@ -176,6 +194,7 @@ impl SystemCollector {
                 metrics.push(metric);
             }
         }
+        cgroups.forget_unseen();
         metrics
     }
 
@@ -189,6 +208,7 @@ impl SystemCollector {
         &self,
         agent: &tokio::sync::mpsc::Sender<crate::bun::agent::AgentCommand>,
         node: &str,
+        cgroups: &mut CgroupCpu,
     ) -> Vec<CollectedMetric> {
         let (response, statuses) = tokio::sync::oneshot::channel();
         if agent
@@ -201,16 +221,22 @@ impl SystemCollector {
         let Ok(statuses) = statuses.await else {
             return Vec::new();
         };
+        let paths: Vec<Option<PathBuf>> = statuses
+            .iter()
+            .map(|s| instance_cgroup(&s.namespace, &s.app_name, &s.id))
+            .collect();
         let instances: Vec<InstanceProcess<'_>> = statuses
             .iter()
-            .map(|s| InstanceProcess {
+            .zip(&paths)
+            .map(|(s, cgroup)| InstanceProcess {
                 pid: s.pid,
                 namespace: &s.namespace,
                 app: &s.app_name,
                 instance: &s.id,
+                cgroup: cgroup.as_deref(),
             })
             .collect();
-        self.collect_instance_metrics(&instances, node)
+        self.collect_instance_metrics(&instances, node, cgroups)
     }
 
     /// CPU (percent of one core) and resident memory of one process, or
@@ -245,6 +271,40 @@ impl SystemCollector {
             },
         ]
     }
+}
+
+/// The cgroup Bun gives an app instance on Linux, or `None` elsewhere and
+/// for an id that isn't an app instance's (a job attempt's, say).
+fn instance_cgroup(namespace: &str, app: &str, instance: &str) -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    crate::grill::cgroup::instance_cgroup_path(
+        namespace,
+        app,
+        &crate::grill::InstanceId(instance.to_string()),
+    )
+    .ok()
+}
+
+/// The two per-instance samples, from a cgroup's reading: CPU only once
+/// there is one to give.
+fn usage_metrics(pid: u32, app_label: &str, cpu: Option<f64>, memory: u64) -> Vec<CollectedMetric> {
+    let mut labels = BTreeMap::new();
+    labels.insert("app".to_string(), app_label.to_string());
+    labels.insert("pid".to_string(), pid.to_string());
+    let mut metrics = Vec::new();
+    if let Some(cpu) = cpu {
+        metrics.push(CollectedMetric {
+            key: MetricKey::with_labels("process_cpu_percent", labels.clone()),
+            value: cpu,
+        });
+    }
+    metrics.push(CollectedMetric {
+        key: MetricKey::with_labels("process_memory_bytes", labels),
+        value: memory as f64,
+    });
+    metrics
 }
 
 impl Default for SystemCollector {
@@ -450,7 +510,8 @@ mod tests {
         let collector = SystemCollector::new();
         let pid = std::process::id();
         let instances = [process(Some(pid), "web")];
-        let metrics = collector.collect_instance_metrics(&instances, "node-a");
+        let metrics =
+            collector.collect_instance_metrics(&instances, "node-a", &mut CgroupCpu::default());
         assert_eq!(metrics.len(), 2, "cpu + memory for the one live instance");
         for m in &metrics {
             assert_eq!(m.key.labels.get("app").unwrap(), "prod/web");
@@ -469,7 +530,8 @@ mod tests {
             process(Some(pid), "live"),          // collected
             process(Some(999_999_999), "ghost"), // no such process → empty
         ];
-        let metrics = collector.collect_instance_metrics(&instances, "node-a");
+        let metrics =
+            collector.collect_instance_metrics(&instances, "node-a", &mut CgroupCpu::default());
         // Only the live instance contributes (2 metrics).
         assert_eq!(metrics.len(), 2);
         assert!(
@@ -482,7 +544,11 @@ mod tests {
     #[test]
     fn instance_metrics_empty_input_is_empty() {
         let collector = SystemCollector::new();
-        assert!(collector.collect_instance_metrics(&[], "node-a").is_empty());
+        assert!(
+            collector
+                .collect_instance_metrics(&[], "node-a", &mut CgroupCpu::default())
+                .is_empty()
+        );
     }
 
     fn process(pid: Option<u32>, app: &str) -> InstanceProcess<'_> {
@@ -491,7 +557,75 @@ mod tests {
             namespace: "prod",
             app,
             instance: "web-0",
+            cgroup: None,
         }
+    }
+
+    fn value_of(metrics: &[CollectedMetric], name: &str) -> Option<f64> {
+        metrics
+            .iter()
+            .find(|m| m.key.name.as_str() == name)
+            .map(|m| m.value)
+    }
+
+    /// #2722: runc reports its `runc run` launcher as an instance's
+    /// pid, and that process idles while the container works, so CPU
+    /// autoscaling never saw a container busy. An instance with a cgroup is
+    /// measured there: all of its processes, not the one the runtime names.
+    #[test]
+    fn instance_metrics_read_the_instance_cgroup_not_its_pid() {
+        let cgroup = tempfile::tempdir().unwrap();
+        std::fs::write(cgroup.path().join("memory.current"), "4096\n").unwrap();
+        std::fs::write(
+            cgroup.path().join("cpu.stat"),
+            "usage_usec 1000\nuser_usec 900\n",
+        )
+        .unwrap();
+        let collector = SystemCollector::new();
+        let mut cgroups = CgroupCpu::default();
+        let instance = InstanceProcess {
+            cgroup: Some(cgroup.path()),
+            ..process(Some(std::process::id()), "web")
+        };
+
+        // The first reading has no earlier one to take CPU from.
+        let first = collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups);
+        assert_eq!(value_of(&first, "process_memory_bytes"), Some(4096.0));
+        assert_eq!(value_of(&first, "process_cpu_percent"), None);
+
+        // Ten CPU-seconds in well under ten seconds: over 100% of a core,
+        // which this test's own idle process never reads.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(
+            cgroup.path().join("cpu.stat"),
+            "usage_usec 10001000\nuser_usec 900\n",
+        )
+        .unwrap();
+        let second = collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups);
+        let cpu = value_of(&second, "process_cpu_percent").unwrap();
+        assert!(cpu > 100.0, "cgroup CPU read as {cpu}%");
+        for m in &second {
+            assert_eq!(m.key.labels.get("app").unwrap(), "prod/web");
+            assert_eq!(m.key.labels.get("instance").unwrap(), "web-0");
+            assert_eq!(m.key.labels.get("node").unwrap(), "node-a");
+        }
+    }
+
+    /// A cgroup that isn't there (a runtime that doesn't place instances in
+    /// one, or a node without cgroup v2) falls back to the process.
+    #[test]
+    fn instance_metrics_fall_back_to_the_pid_without_a_cgroup() {
+        let missing = tempfile::tempdir().unwrap();
+        let gone = missing.path().join("gone");
+        let collector = SystemCollector::new();
+        let mut cgroups = CgroupCpu::default();
+        let instance = InstanceProcess {
+            cgroup: Some(gone.as_path()),
+            ..process(Some(std::process::id()), "web")
+        };
+        let metrics = collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups);
+        assert_eq!(metrics.len(), 2, "cpu + memory from the process");
+        assert!(value_of(&metrics, "process_memory_bytes").unwrap() > 4096.0);
     }
 
     #[test]

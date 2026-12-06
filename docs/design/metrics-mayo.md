@@ -298,10 +298,10 @@ Note: `node_memory_usage_percent` and `node_disk_usage_percent` (which the built
 
 | Metric | Source | Labels |
 |--------|--------|--------|
-| `process_cpu_percent` | `sysinfo` process CPU, percent of one core (two busy cores read 200) | `app` = `"{namespace}/{app}"`, `pid` |
-| `process_memory_bytes` | `sysinfo` process RSS | `app` = `"{namespace}/{app}"`, `pid` |
+| `process_cpu_percent` | The instance's cgroup `cpu.stat` `usage_usec` between two ticks, percent of one core (two busy cores read 200); without a readable cgroup, `sysinfo` process CPU | `app` = `"{namespace}/{app}"`, `pid` |
+| `process_memory_bytes` | The instance's cgroup `memory.current`; without a readable cgroup, `sysinfo` process RSS | `app` = `"{namespace}/{app}"`, `pid` |
 
-Instances without a PID are skipped. There are no counters here, no restart/OOM/throttle metrics, and no cgroup-derived limits.
+Instances without a PID are skipped. The cgroup is `/sys/fs/cgroup/reliaburger/{namespace}/{app}/{instance}` on Linux, so every process in the instance counts; runc's reported pid is its `runc run` launcher, which idles while the container works (#2722). A cgroup's first tick has no CPU sample, since CPU is the difference of two readings. There are no counters here, no restart/OOM/throttle metrics, and no cgroup-derived limits.
 
 **Job metrics: implemented (#684).** Array tasks and job singletons run in the task executor, outside the supervisor, so they have no instance status and no `process_*` samples. Instead each node's executor feeds a `JobTelemetry` (`src/mayo/job_metrics.rs`) every time the leader syncs it, with each run's live counters on that node, and the collection loop exports it. Labels are fixed: `namespace`, `definition` (job or array name), `profile` (a manifest's resource profile, `default` otherwise) and `node`, plus `le` on histogram buckets. A task index or run id is never a label, and a node keeps at most 1,024 label sets (the longest-idle set without running attempts goes first). A set with nothing running is exported for 15 minutes after its last activity (`IDLE_SERIES_AFTER`) and then left out of the samples; its totals stay, so the counters carry on if it runs again. Before this, every array a node had ever run was re-exported every 10 s: the 0.2.3 day run named each array afresh, and its metrics export grew from 6 to 42 MiB an hour over the day (#1417). The counters live on the node that ran the attempts, so a leader change doesn't reset them; a node restart does, like any Prometheus counter.
 
