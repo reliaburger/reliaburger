@@ -288,6 +288,92 @@ pub(crate) fn resize_terminal(fd: &impl AsRawFd, size: TerminalSize) -> io::Resu
     Ok(())
 }
 
+/// Start `command` as Bun's own child, for a runtime with no process
+/// owners (the ownerless process runtime tests and embedded nodes use).
+///
+/// It leads a process group of its own, or with a terminal a session of its
+/// own with the terminal as its controlling terminal. Ending the session
+/// kills that whole group. Bun dying would leave it running, which is why
+/// the production runtimes hand the command to an owner instead.
+pub(crate) fn spawn_unowned(
+    argv: &[String],
+    environment: std::collections::BTreeMap<String, String>,
+    request: &AttachRequest,
+) -> io::Result<ExecSession> {
+    let (program, arguments) = argv
+        .split_first()
+        .ok_or_else(|| io::Error::other("no command specified"))?;
+    let (local, [stdin, stdout, stderr]) = command_stdio(request)?;
+    let terminal = request.terminal.is_some();
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(arguments)
+        .env_clear()
+        .envs(environment)
+        .stdin(std::process::Stdio::from(stdin))
+        .stdout(std::process::Stdio::from(stdout))
+        .stderr(std::process::Stdio::from(stderr))
+        .kill_on_drop(true);
+    if terminal {
+        command.env("TERM", "xterm");
+        // SAFETY: the closure runs in the forked child before `exec` and
+        // calls only `setsid` and `ioctl`, both async-signal-safe; it
+        // allocates nothing. Descriptor 0 is the terminal by then.
+        unsafe {
+            command.pre_exec(|| {
+                if nix::libc::setsid() == -1
+                    || nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else {
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    // The `Command` holds Bun's copies of the command's stdio; only the
+    // command may hold them now, or its output would never end.
+    drop(command);
+    let group = child
+        .id()
+        .map(|pid| Some(nix::unistd::Pid::from_raw(pid as i32)));
+    let exit = async move {
+        // Killing the leader alone would leave what it started; the guard
+        // kills the group when the session drops this future. Until `wait`
+        // reaps the leader, its id can't name another group.
+        let mut group = group.map(GroupKiller);
+        let status = child.wait().await;
+        if let Some(group) = group.as_mut() {
+            group.disarm();
+        }
+        Ok(ExecExit {
+            code: status?.code(),
+        })
+    };
+    Ok(spawn_fd_session(local, exit))
+}
+
+/// Kills a process group when dropped, unless disarmed first.
+struct GroupKiller(Option<nix::unistd::Pid>);
+
+impl GroupKiller {
+    /// The leader has been reaped: its id may name another group soon.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKiller {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            // The group may be gone already; nothing to report either way.
+            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
 /// Read what `fd` holds now, waiting until it holds something. `Ok(0)` is
 /// the end of the stream. A terminal whose other side has closed answers
 /// EIO on Linux, which is its end of stream too.
@@ -632,6 +718,51 @@ mod tests {
         let stat = String::from_utf8_lossy(&output.stdout);
         let stat = stat.trim();
         stat.is_empty() || stat.starts_with('Z')
+    }
+
+    #[tokio::test]
+    async fn an_unowned_session_runs_with_a_terminal_and_its_group_dies_with_it() {
+        let request = AttachRequest {
+            command: vec![],
+            terminal: Some(TerminalSize { rows: 20, cols: 70 }),
+            stdin: true,
+        };
+        let argv: Vec<String> = [
+            "/bin/sh",
+            "-c",
+            "stty size; sleep 300 & echo \"bg=$!\"; wait",
+        ]
+        .map(String::from)
+        .to_vec();
+        let mut session = spawn_unowned(&argv, Default::default(), &request).unwrap();
+        let mut seen = Vec::new();
+        let pid = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(ExecEvent::Output { bytes, .. }) = session.events.recv().await {
+                    seen.extend(bytes);
+                }
+                let text = String::from_utf8_lossy(&seen).into_owned();
+                if let Some(line) = text.lines().find(|line| line.starts_with("bg=")) {
+                    assert!(text.contains("20 70"), "{text:?}");
+                    break line
+                        .trim_start_matches("bg=")
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(session);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !gone_or_zombie(pid) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the background job outlived its session"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[test]

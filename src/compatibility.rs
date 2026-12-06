@@ -350,6 +350,12 @@ pub struct Compatibility {
 /// The node's egress ownership checkpoint (`egress-owners.checkpoint`,
 /// schema 3) records each owner's sidecar cgroups, and refuses a schema 2
 /// checkpoint (#2693).
+/// A process owner's exec helper record carries `stdio`, the stdio a
+/// streaming exec handed in, and refuses unknown fields; owners take an
+/// `attach` request with descriptors beside it. On the wire, `POST /v1/exec`
+/// takes an `instance`, and `GET /v1/ws/exec` (relayed as
+/// `/v1/nodes/{node}/relay/v1/ws/exec`) is new; this release's state bump
+/// already keeps an older node out of the cluster (#710, #2682).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

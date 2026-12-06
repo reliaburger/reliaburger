@@ -51,7 +51,7 @@ Reading the cluster:
 | `upgrade status` | `scope` (`cluster` or `node`) and the run record as the node keeps it, under `state` |
 | `verify` | the `verdict` (`verified`, `mismatch`, `unknown`), the `reasons`, each node's and `relish`'s `sha256`, `published_sha256`, `hash` and `signature` checks, the `metadata` sources and the `trusted_keys` |
 | `secret pubkey` | `public_key`, and the `namespace` it belongs to |
-| `exec` | `exit_code` and the command's `output`, an `untrusted` object; relish still exits with that code |
+| `exec` | `exit_code` and the command's `output`, an `untrusted` object; relish still exits with that code. Always the one-shot exec: `-i` and `-t` are refused |
 
 Changing it:
 
@@ -122,8 +122,9 @@ asks you to compare each machine's claim key with its console), or serve or
 listen until stopped (`netboot`, `machines logs`), so there's nothing to print as data. Bare `relish -o json` is
 `relish -o json tui`, so it refuses too. `setup --quickstart` and `setup
 --ssh` aren't among them: they never ask, so they print what they built, and
-an agent that ran them can quote it. `exec` isn't one of them either: it runs a
-command once, with no stdin and no terminal, and prints what it said. `-f` on
+an agent that ran them can quote it. `exec` isn't one of them either: with
+`-o json` it runs a command once, with no stdin and no terminal, and prints
+what it said, where a person at a terminal gets the output as it comes. `-f` on
 `logs` refuses `-o json` until a followed line carries its time and stream.
 
 ## Looking at the cluster
@@ -509,9 +510,18 @@ prints a failed envelope with `"command": "local status"` and `error.code`
 
 `relish exec` exits with the remote command's own exit code, so
 `relish exec web ls /ready` works in a shell `if`. It exits `1` when it
-can't run the command at all, with an `error:` line on stderr.
-It prints at most 1 MiB of the command's output; longer output is cut and
-ends with the line `[output cut at 1 MiB]`.
+can't run the command at all, with an `error:` line on stderr, and when a
+signal killed the command, with a line saying so. It exits `130` when you end
+a session without a terminal with Ctrl-C. With `-o json` it prints at most
+1 MiB of the command's output; longer output is cut and ends with the line
+`[output cut at 1 MiB]`. A session streams everything.
+
+| `relish exec` flag | What it does |
+|---|---|
+| `-i`, `--interactive` | Send your stdin to the command; its end is the command's end of input |
+| `-t`, `--tty` | Give the command a terminal of your terminal's size; with `-i`, your terminal goes raw for the session. Needs stdin to be a terminal |
+| `--instance NAME` | Run in this instance. Without it: an instance on the node you're connected to, or else on the lowest-named node with one |
+| `--namespace NS` | The app's namespace (default `default`) |
 
 ## Terminal UI keys
 
@@ -590,7 +600,7 @@ See [deploy an app](01_deploy-an-app.md) and [writing a controller](15_writing-a
 - `relish status`: Is the cluster all right? One screen: a verdict, then one line per part of the cluster with the command that lists the detail
 - `relish apps [NAME]`: List apps with their state, problems first; with NAME, that app's instances
 - `relish inspect <NAME>`: Show every instance of an app across the cluster, with its node
-- `relish exec <APP> [COMMAND]...`: Run a command once inside a running instance and exit with its exit code. Not interactive: no stdin and no terminal
+- `relish exec <APP> [COMMAND]...`: Run a command inside a running instance, streaming its output, and exit with its exit code. `-it` gives it your terminal: `relish exec -it web -- sh` is a shell
 - `relish deploy <PATH>`: Trigger a rolling deploy for an app
 - `relish cancel-deploy <OPERATION_ID>`: Cancel a node-local deploy and wait for its current work to finish
 - `relish history <APP>`: Show deploy history for an app, from every node

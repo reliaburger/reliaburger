@@ -43,7 +43,7 @@ Relish can target any node in the cluster. It doesn't need to know which node is
 The `relish exec` command requires the Bun agent running on the target node. Bun handles:
 
 - Container namespace entry for `exec` (entering the container's PID, mount, and network namespaces) and running the command there.
-- Streaming the exec session's stdin/stdout/stderr over the API connection.
+- Streaming the exec session's stdin/stdout/stderr over the API connection: a WebSocket on `GET /v1/ws/exec/{app}/{namespace}` (#710; protocol under "Interactive Commands" below).
 
 The `exec --debug`, `exec --privileged` and `exec --node` variants (debug containers, firewall bypass, host-level execution) are **not yet implemented**.
 
@@ -172,7 +172,7 @@ The API client is a thin wrapper around `reqwest` configured with:
 - **HTTP or HTTPS** to the Bun agent. With `--ca-cert` (or `RELIABURGER_CA_CERT`) the client trusts the cluster root CA and uses HTTPS; otherwise it talks plaintext HTTP to the local agent. There is no client-certificate file on disk.
 - **Token authentication** via a `Bearer <token>` header from `--token` or `RELIABURGER_TOKEN`.
 - **Endpoint:** `--endpoint` / `RELIABURGER_ENDPOINT` first, then the laptop cluster's saved context, then `http://127.0.0.1:9117` (manual 13). There is no automatic multi-node endpoint discovery.
-- **Plain HTTP for streams:** `relish logs -f` reads a streamed HTTP response, and `exec` is a plain `POST /v1/exec/{app}/{namespace}`.
+- **Plain HTTP for streams, a WebSocket for exec:** `relish logs -f` reads a streamed HTTP response. `relish exec` at a terminal opens a WebSocket (`GET /v1/ws/exec/{app}/{namespace}`), since a session sends as well as receives; `relish -o json exec` is a plain `POST /v1/exec/{app}/{namespace}`.
 - **No automatic retries** on ordinary requests. A few calls retry a specific answer themselves (a fault clear retries a 504 within a budget, for example), and write calls that take an `Idempotency-Key` are safe for the caller to repeat.
 - **Request timeout:** 300 s for a request that answers in one go, and for the wait until a streaming response starts. Once it streams (`relish logs -f`, the apply and rollback progress streams), a response ends after 60 s of silence, and the agent sends an SSE keep-alive comment every 15 s. A deploy's progress stream also stops after 30 minutes, with an error saying the deploy may still be running.
 
@@ -1302,22 +1302,85 @@ and actors, and `--since`, are **planned — not yet implemented**.
 
 #### Interactive Commands
 
-**`relish exec <app> <cmd...>`**
+**`relish exec [-i] [-t] [--instance NAME] <app> [--] <cmd...>`**
 
-Runs a command once inside a running instance of an app, on the node that runs
-it, which enters the container's namespaces and executes it. Takes a **bare app
-name** and the command as trailing arguments (no `--` separator is required);
-`--namespace` scopes the lookup.
+Runs a command inside a running instance of an app, on the node that runs
+it, which enters the container's namespaces (or, for a host app, the app's
+own environment) and executes it. Takes a **bare app name** and the command
+as trailing arguments (no `--` separator is required, but a flag after the
+app name belongs to the command); `--namespace` scopes the lookup.
 
-It is one-shot: no stdin and no terminal, and the output comes back when the
-command ends (D34). `POST /v1/exec/{app}/{namespace}` answers `200` with
-`{"output", "exit_code"}` whatever the code, and relish exits with that code.
-Only failing to run the command is an HTTP error: `404` when no instance is
-running, `504` when it outlives its limit, `500` otherwise. The limit is the
-body's optional `timeout_seconds`, held between 1 s and five minutes; without
-one it's five minutes, which is what `relish exec` gets. `relish test` asks
-for at most 55 s (#2128).
-Interactive, streaming exec is #710 (0.4.0).
+**Which instance.** `--instance NAME` names one. Without it, relish uses the
+node it's connected to when that node runs a running instance of the app,
+and otherwise the lowest-named node that does; that node picks any running
+instance of its own (#2682). The request carries the name either way, so the
+node runs it in exactly that instance or answers `404`.
+
+**One-shot (`-o json`, and agents).** `POST /v1/exec/{app}/{namespace}` with
+`{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`
+with `{"output", "exit_code"}` whatever the code, and relish exits with that
+code (D34). Only failing to run the command is an HTTP error: `404` when no
+instance is running, `504` when it outlives its limit, `500` otherwise. The
+limit is `timeout_seconds`, held between 1 s and five minutes; without one it's
+five minutes. `relish test` asks for at most 55 s (#2128). The MCP server and
+`relish agent` use this path, and `relish -o json exec` refuses `-i` and `-t`.
+
+**A session (a person at a terminal, #710).** `relish exec` without `-o`
+opens a WebSocket:
+
+```text
+GET /v1/ws/exec/web/default?command=sh&command=-c&command=ls&stdin=true&tty=true&rows=24&cols=80&instance=default__web-0
+```
+
+`command` repeats once per argument, in order (32 KiB in all). `stdin` and
+`tty` default to false; `rows` and `cols` (default 24 by 80, each held to
+1–1000) only matter with `tty`; `instance` is as above. An unknown parameter is
+a `400`. The node checks exactly what a one-shot exec checks (Deployer role,
+the token's scope, the `exec` permission) and starts the command **before**
+it upgrades, so a refusal is a `403`, an unknown app a `404`, a node already
+running 16 sessions a `429`, all as ordinary HTTP answers.
+
+Once upgraded, the socket carries two kinds of message:
+
+| Direction | Message | Meaning |
+|---|---|---|
+| client → node | binary, first byte `0` | stdin bytes |
+| client → node | text `{"type":"resize","rows":R,"cols":C}` | the terminal's new size |
+| client → node | text `{"type":"stdin_eof"}` | no more stdin; closes the command's stdin (ignored with a terminal, where Ctrl-D is a byte) |
+| node → client | text `{"type":"started","instance":I,"node":N}` | first message: where the command runs |
+| node → client | binary, first byte `1` | stdout bytes (the terminal's output with `tty`) |
+| node → client | binary, first byte `2` | stderr bytes (never with `tty`) |
+| node → client | text `{"type":"exit","code":C}` | the command exited, after all its output; `code` is `null` when a signal killed it |
+| node → client | text `{"type":"error","message":M}` | the session failed or the node ended it; the command has been killed |
+
+Control messages are a tagged serde enum (`bun::exec_wire::ClientControl`
+and `ServerControl`) that refuses unknown types and fields. The node sends
+`started`, then output as the command writes it, then exactly one `exit` or
+`error`, then closes. A client closing the socket, or going away, ends the
+session and the node kills the command. So do 30 minutes with no input and
+no output, and the token that opened the session being revoked or expiring
+(`error` says which). Every queue between the command and the socket is
+bounded: a client that doesn't read stops the command at its next write, and
+a command that doesn't read stops the client's input at the socket.
+
+Relish copies stdout and stderr to its own, exits with the command's code (`1`
+when a signal killed it, with a line saying so), and with `-t` and `-i` puts
+the local terminal in raw mode for the session, restoring it on every way
+out. Without `-t`, Ctrl-C closes the session and relish exits `130`. `-t`
+needs stdin to be a terminal. Window-size changes (SIGWINCH) become `resize`
+messages.
+
+Through the node relay, a session is `GET
+/v1/nodes/{node}/relay/v1/ws/exec/{app}/{namespace}?...`: the relay checks
+the same role, scope and permission, passes the handshake to the target
+under the caller's own credential (the key and version untouched, extensions
+dropped), and copies bytes both ways until either side closes. The target
+repeats every check and audits the session.
+
+Each session writes two audit records on the node that runs it,
+`app.exec_session_started` and `app.exec_session_ended`, with the principal,
+app, namespace, instance, command and, at the end, how it ended and its exit
+code; never what crossed the socket.
 
 The `--debug`, `--privileged` and `--node` variants are **Status: planned — not
 yet implemented.** `exec` runs a command in the app's own container only; there

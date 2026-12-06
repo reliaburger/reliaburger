@@ -20,10 +20,12 @@ send every per-node request through the node you're connected to
 from a laptop whose VMs sit behind Lima's private network. The relay forwards
 only the handful of read-only diagnostic calls these commands make, plus two
 `POST`s: the path probe (`POST /v1/path`) and `relish exec` into an instance
-on another node (`POST /v1/exec/<app>/<namespace>`). Each target repeats every
+on another node (`POST /v1/exec/<app>/<namespace>`). An exec session (`relish
+exec` at a terminal) is a WebSocket, which the relay passes through as it is
+(`GET /v1/ws/exec/<app>/<namespace>`). Each target repeats every
 authentication and authorisation check, so an exec through the relay needs
 the same Deployer role and `exec` permission as one sent straight to the
-node. The relay builds the target's path one segment at a time and refuses a
+node; the relay checks them too before it opens a session to another node. The relay builds the target's path one segment at a time and refuses a
 path that would need any percent-encoding, and a node-only route on the
 target refuses a relayed request. A relayed request ends within 30 seconds,
 body included, or answers 504, and the relay refuses a followed event stream

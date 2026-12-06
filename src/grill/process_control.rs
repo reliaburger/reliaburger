@@ -764,6 +764,7 @@ impl ProcessControl {
         if request_line.len() > process_owner::exec::REQUEST_LIMIT {
             return Err(io::Error::other("exec request exceeds size limit"));
         }
+        // BLOCKING-OK: opens /dev/null, a character device with no disk behind it
         let (local, child) = super::exec_stream::command_stdio(request)?;
         let socket = tokio::time::timeout(
             OWNER_ATTACH_TIMEOUT,
