@@ -294,6 +294,15 @@ jobs:
         with:
           shared-key: linux-debug
           save-if: false
+      - name: Give the build swap
+        # The lib tests below peak at about 15.6 GB, as in every job that
+        # builds them (#2622). Without swap this job's runner froze in that
+        # build three times on 5 December 2026 and again on 6 December: it
+        # outlived even the step's own limit and kept no log (#2664).
+        # give-swap uses zram on a device-mapper root.
+        run: |
+          scripts/ci/give-swap 8388608 /
+          swapon --show
       # Debug builds read the checkout instead of embedding the bundle, so
       # a book or test edit doesn't rebuild the crate; the feature embeds it.
       - name: Build relish with the source embedded
