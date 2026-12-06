@@ -305,9 +305,8 @@ class JobQualification(unittest.TestCase):
         result=subprocess.run([str(self.release/"qualify-jobs-sustained.sh"),*arguments,"--plan"],
                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=60,
                               env=dict(__import__("os").environ,RELIABURGER_SOAK_CAFFEINATED="1"))
-        # The soak features' line (`plan: features NAME`) is shorter than the slot lines these tests index.
-        return result.returncode,[line.split()[1:] for line in result.stdout.splitlines()
-                                  if line.startswith("plan: ") and not line.startswith("plan: features ")],result.stderr
+        # `plan: features NAME...` lists the soak features, which no test here counts.
+        return result.returncode,[line.split()[1:] for line in result.stdout.splitlines() if line.startswith("plan: ") and not line.startswith("plan: features ")],result.stderr
 
     def test_fast_tier_plans_every_fault_kind_and_special_within_an_hour(self):
         # #991: the fast tiers went from 90 minutes to one hour (maintainer, 17 October 2026).

@@ -1876,6 +1876,26 @@ the real `curl … | sh` install against it on every host we advertise.
    quickstart's own VMs get KVM. The first record is
    [2026-11-12-v04-cold-installs-linux.md](qualification/2026-11-12-v04-cold-installs-linux.md).
 
+   The process runtime has a lane of its own (#2646), since every soak
+   node runs runc. Dispatch the `Process runtime` workflow
+   (`process-runtime.yml`) with the staging pre-release's download URL as
+   `base_url` and the qualified digest. On a fresh GitHub-hosted runner for
+   each of x86_64 and arm64, with no VM,
+   `scripts/release/qualify-process-runtime.sh`:
+   - checks the candidate's `bun` and `relish` against `candidate.json`;
+   - makes a one-node cluster with `relish init`;
+   - starts `bun --cluster --runtime process` with an `allowed_binaries`
+     list;
+   - runs an `exec` app through a kill and restart and a roll to a new
+     command, and checks that an image app is refused (#914);
+   - runs `relish test --profile process-grill --timeout 300s`.
+
+   The per-case timeout is longer than the default because a probe that
+   hangs from the start takes about three minutes to give up on. Each
+   architecture's `record.md` and logs come back as an artefact. Copy them
+   into a `DATE-vX.Y.Z-process-runtime.md` record. A pull request that
+   changes the lane runs it against the latest published release.
+
 4. **Soak it (V02)** on Apple silicon, in two tiers
    ([plan](plans/2026-09-25-v02-sustained.md), D3). When
    [`freeze-check`](#code-freeze) passes, the matching nightly has already
@@ -2170,6 +2190,22 @@ the real `curl … | sh` install against it on every host we advertise.
    windows, recorded and not gated; if a fast tier shows less than 384 MiB
    on any node, cut or merge feature workloads before the final, since the
    gate tests the VM size users get.
+
+   The `kitchen` feature (chunk A1) runs `soak-kitchen` and `soak-pantry`,
+   one of each per node, from one template. Each node's `node.toml` allows
+   the host path `/srv/soak-kitchen` and the knobs `CAP_IPC_OWNER`,
+   `net.core.somaxconn` and `/dev/fuse`. At the end of every cycle,
+   outside fault windows, the kitchen rolls a generation of its own
+   (inventory item `feature:kitchen:roll`, owed once a cycle). At each heavy
+   check it reads every instance through `relish exec` and each node's
+   journals on the host path. Its rows, on probation in 0.4.0: Sidecars
+   (helper beside every instance, never restarted while its app runs, and
+   Bun restarts spanned), Stop signals and pre-stop (every rolled instance
+   logged `PRESTOP`, `SIGNAL USR1` and `EXIT` within its 10 s grace),
+   Runtime knobs (all three in every read, at least one read after a
+   restart), Templates (every apply succeeded and every instance runs its
+   generation), Init containers and Host-path volumes. The last two stay
+   Beta until #2293 and #2644 land.
 
    The `capacity` feature (namespace quotas and autoscaling, on probation
    in 0.4.0) runs two probes in each cycle's slot. The quota probe applies
