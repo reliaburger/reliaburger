@@ -1812,6 +1812,26 @@ evidence directory ([plan](plans/archive/2026-10-17-soak-charts.md)). The
 homepage shows the released version's final soak charts
 ([how](website/README.md#soak-charts)).
 
+**Soak features.** A feature joins the soak from its own files, so the core
+harness doesn't change for each one
+(the soak coverage plan's chunk 0,
+[#2646](https://github.com/reliaburger/reliaburger/issues/2646)): its workloads in
+`scripts/release/sustained/features/NAME.toml`, its hooks in `NAME.sh` beside
+them ([`feature-layer.sh`](../scripts/release/sustained/feature-layer.sh)
+lists them), and its checks in `scripts/release/soak_features/NAME.py`
+(`findings`, `required` and `gates`, described in `sustained_check.py`). Its
+gates land in the record's "Feature coverage (gated)" section, and a FAIL
+fails the run, unless the module is on probation for its first gate. The
+staged install sources `scripts/release/staged/NN-NAME.sh` after the burger
+step, and each `feature_check` there is a row in its "Feature steps" table.
+Each feature's checks get a `scripts/release/test_soak_feature_NAME.py` with
+snapshot fixtures for a pass and a fail, which `make test-ci-scripts` runs;
+[`test_soak_feature_layer.py`](../scripts/release/test_soak_feature_layer.py)
+tests the layer itself with a feature that lives in `testdata/`, and checks
+that no features change nothing. Every soak record also shows each node's
+lowest `MemAvailable` outside fault windows, recorded and not gated, so a
+feature's memory cost on the 2 GiB VMs shows up in the fast tiers.
+
 ### Loops on one Mac
 
 [`qualify-v02-loops-local.sh`](../scripts/release/qualify-v02-loops-local.sh)

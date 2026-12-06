@@ -1,0 +1,589 @@
+"""The soak's feature layer: features in their own files reach the soak, its
+record and the staged install, and no features change nothing (the soak
+coverage plan's chunk 0, #2646).
+
+The test feature lives in testdata/soak-feature/, never under the real
+sustained/features/, soak_features/ or staged/ directories, so the gate
+never runs it. Tests that drive the harness copy scripts/release into a
+temporary tree and add the test feature there."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import sustained_check as checker
+import test_sustained_check
+
+RELEASE = Path(__file__).resolve().parent
+FIXTURE = RELEASE / "testdata" / "soak-feature"
+NOW = 1_790_000_000
+NODES = ["rb-a-1", "rb-a-2", "rb-a-3"]
+TICK = "feature:fixture:tick"
+SOAK_ENV = dict(os.environ, RELIABURGER_SOAK_CAFFEINATED="1")
+
+
+def shell_functions(script):
+    """Each `name() {` ... `}` function in SCRIPT, by name."""
+    source = (RELEASE / script).read_text()
+    bodies = {}
+    for header in re.finditer(r"\n([a-z_]+)\(\) \{\n", source):
+        body = source[header.end():]
+        bodies[header.group(1)] = body[:body.index("\n}\n")]
+    return bodies
+
+
+def define(bodies, *names):
+    return "".join(f"{name}() {{\n{bodies[name]}\n}}\n" for name in names)
+
+
+def bash(script, **kwargs):
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, **kwargs)
+
+
+@contextlib.contextmanager
+def feature_checks(directory):
+    """sustained_check loads its feature modules from DIRECTORY."""
+    saved = checker.FEATURE_DIRECTORY
+    checker.FEATURE_DIRECTORY = Path(directory)
+    try:
+        yield checker.feature_modules()
+    finally:
+        checker.FEATURE_DIRECTORY = saved
+        checker.forget_feature_modules()
+
+
+def release_tree(destination, features=False):
+    """A copy of scripts/release under DESTINATION/scripts/release, with the
+    test feature added where the harness looks for features when FEATURES."""
+    release = Path(destination) / "scripts" / "release"
+    shutil.copytree(RELEASE, release, ignore=shutil.ignore_patterns("__pycache__", "testdata", "test_*.py"))
+    # Only the test feature: the real ones, once there are any, aren't this test's.
+    for directory in ("sustained/features", "soak_features", "staged"):
+        shutil.rmtree(release / directory, ignore_errors=True)
+    if features:
+        shutil.copytree(FIXTURE / "sustained" / "features", release / "sustained" / "features")
+        shutil.copytree(FIXTURE / "soak_features", release / "soak_features")
+        shutil.copytree(FIXTURE / "staged", release / "staged")
+    return release
+
+
+class FeatureNames(unittest.TestCase):
+    """feature_names finds every feature once, in name order, whichever of
+    its three files it has."""
+
+    def names(self, *directories):
+        layer = RELEASE / "sustained" / "feature-layer.sh"
+        arguments = " ".join(f'"{directory}"' for directory in directories)
+        return bash(f'. "{layer}"\nfeature_names {arguments}')
+
+    def test_a_feature_is_named_once_whichever_files_it_has(self):
+        result = self.names(FIXTURE / "sustained" / "features", FIXTURE / "soak_features")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ["another", "fixture"])
+
+    def test_missing_directories_mean_no_features(self):
+        result = self.names("/nonexistent/features", "/nonexistent/checks")
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+
+    def test_the_real_tree_has_no_test_feature(self):
+        result = self.names(RELEASE / "sustained" / "features", RELEASE / "soak_features")
+        self.assertNotIn("fixture", result.stdout.split())
+
+    def test_a_name_that_cannot_be_a_function_or_a_module_is_refused(self):
+        for bad in ("Kitchen.toml", "my-feature.sh", "2fast.py"):
+            with self.subTest(file=bad), tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / bad).write_text("")
+                result = self.names(directory)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(bad, result.stderr)
+
+    def test_private_and_test_modules_are_not_features(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("__init__.py", "_helpers.py", "test_kitchen.py", "kitchen.py"):
+                (Path(directory) / name).write_text("")
+            self.assertEqual(self.names(directory).stdout.split(), ["kitchen"])
+
+
+class HarnessHooks(unittest.TestCase):
+    """qualify-sustained.sh calls each hook where the layer says it does."""
+
+    bodies = shell_functions("qualify-sustained.sh")
+
+    def run_harness(self, functions, body, features=("another", "fixture"), extra=""):
+        """Run BODY with the harness's FUNCTIONS and the test feature loaded;
+        return the fixture log and the shell's result."""
+        layer = RELEASE / "sustained" / "feature-layer.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "log"
+            log.touch()
+            names = " ".join(features)
+            script = f"""set -euo pipefail
+FIXTURE_LOG={log}; evidence={directory}; features_dir={FIXTURE / "sustained" / "features"}
+. "{layer}"
+soak_features=({names})
+feature_load
+event() {{ echo "event $*" >> {log}; }}
+setup_fail() {{ echo "setup_fail $*" >> {log}; exit 7; }}
+{extra}
+{define(self.bodies, *functions)}
+{body}
+"""
+            result = bash(script)
+            return log.read_text(), result
+
+    def test_configure_adds_each_features_settings_for_the_node(self):
+        log, result = self.run_harness((), 'settings=(a=1)\nfeatures_configure 2\necho "${settings[*]}" >> "$FIXTURE_LOG"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), ["configure 2", "a=1 fixture.enabled=true"])
+
+    def test_the_harness_configures_features_before_it_writes_node_toml(self):
+        body = self.bodies["configure_nodes"]
+        self.assertLess(body.index('features_configure "$node"'),
+                        body.index('check toml-set "$evidence/config/node-$node.soak.toml"'))
+
+    def test_a_feature_that_cannot_configure_a_node_stops_the_setup(self):
+        extra = 'feature_another_configure() { return 3; }'
+        log, result = self.run_harness((), "features_configure 1", extra=extra)
+        self.assertEqual(result.returncode, 7)
+        self.assertIn("setup_fail feature another could not configure", log)
+
+    def test_the_cycle_hook_runs_after_the_special_and_outside_windows(self):
+        body = self.bodies["run_cycle"]
+        self.assertLess(body.index("run_slot special_for_cycle"), body.index("run_slot feature_cycle"))
+        log, result = self.run_harness(("feature_cycle",), "window_label=\nfeature_cycle fixture 3\n"
+                                                           "window_label=power-off\nfeature_cycle fixture 4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), [
+            "cycle 3", "event --phase feature:fixture:tick --verdict ok --detail cycle 3",
+            "event --phase feature:fixture --verdict skipped --detail cycle 4: inside the power-off window"])
+
+    def test_collect_calls_every_feature_with_the_snapshot_and_its_kind(self):
+        self.assertIn('features_collect "$directory" "$kind"', self.bodies["collect"])
+        log, result = self.run_harness((), 'mkdir -p "$evidence/snap"\nfeatures_collect "$evidence/snap" heavy\n'
+                                            'cat "$evidence/snap/fixture.txt" >> "$FIXTURE_LOG"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), ["collect heavy", "ok"])
+
+    def test_a_failing_collect_is_a_harness_error_not_the_end_of_the_check(self):
+        extra = 'feature_another_collect() { return 2; }'
+        log, result = self.run_harness((), 'mkdir -p "$evidence/snap"\nfeatures_collect "$evidence/snap" settle',
+                                       extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), [
+            "event --phase harness-error --target feature-another --exit 2 --detail collect settle", "collect settle"])
+
+    def test_finish_runs_each_feature_once_the_soak_is_over_and_before_teardown(self):
+        body = self.bodies["finish"]
+        self.assertLess(body.index("features_finish"), body.index("teardown_cluster"))
+        self.assertIn('[ "${features_ready:-false}" != true ] || features_finish', body)
+        log, result = self.run_harness((), "features_finish")
+        self.assertEqual((result.returncode, log), (0, "finish\n"), result.stderr)
+
+    def test_no_features_call_nothing(self):
+        log, result = self.run_harness(("feature_cycle",), "settings=()\nwant=()\nfeatures_configure 1\n"
+                                       "features_want\nfeatures_applied\nfeatures_collect /tmp heavy\nfeatures_finish\n"
+                                       'echo "${#settings[@]} ${#want[@]}" >> "$FIXTURE_LOG"', features=())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log, "0 0\n")
+
+
+class FeatureWorkloads(unittest.TestCase):
+    """soak_workloads appends each feature's TOML, and its policies land in
+    the policy manifest through the existing split."""
+
+    bodies = shell_functions("qualify-sustained.sh")
+
+    def workloads(self, features):
+        layer = RELEASE / "sustained" / "feature-layer.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            (evidence / "jobs").mkdir()
+            names = " ".join(features)
+            script = f"""set -euo pipefail
+evidence={evidence}; repository={RELEASE.parent.parent}; features_dir={FIXTURE / "sustained" / "features"}
+workloads_template={RELEASE / "sustained" / "soak-workloads.toml"}; tier=fast; generation=5; slo_generation=2
+. "{layer}"
+soak_features=({names})
+meta_get() {{ :; }}
+{define(self.bodies, "jobs_applied", "soak_workloads", "write_workloads")}
+soak_workloads > "$evidence/all.toml"
+write_workloads
+"""
+            result = bash(script)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return tuple((evidence / name).read_text() for name in ("all.toml", "workloads.toml", "policies.toml"))
+
+    def test_feature_workloads_follow_the_soak_workloads_in_name_order(self):
+        everything, workloads, policies = self.workloads(("another", "fixture"))
+        self.assertLess(everything.index("[app.soak-slo]"), everything.index("[app.soak-another]"))
+        self.assertLess(everything.index("[app.soak-another]"), everything.index("[app.soak-fixture]"))
+        self.assertIn("[app.soak-fixture]", workloads)
+        self.assertNotIn("[policy.soak-fixture-policy]", workloads)
+        self.assertIn("[policy.soak-fixture-policy]", policies)
+        self.assertNotIn("[app.soak-fixture]", policies)
+
+    def test_a_features_generation_rolls_with_the_soaks(self):
+        everything, _, _ = self.workloads(("fixture",))
+        fixture = everything[everything.index("[app.soak-fixture]"):]
+        self.assertIn('SOAK_GENERATION = "5"', fixture)
+
+    def test_no_features_leave_the_workloads_as_they_were(self):
+        everything, _, _ = self.workloads(())
+        template = (RELEASE / "sustained" / "soak-workloads.toml").read_text()
+        expected = re.sub(r'SOAK_GENERATION = "[0-9]*"', 'SOAK_GENERATION = "5"', template)
+        expected = re.sub(r'SOAK_SLO_GENERATION = "[0-9]*"', 'SOAK_SLO_GENERATION = "2"', expected)
+        self.assertEqual(everything, expected)
+
+
+class FeatureWant(unittest.TestCase):
+    """apply_workloads waits for the soak's own apps and every feature's,
+    then runs the applied hooks."""
+
+    bodies = shell_functions("qualify-sustained.sh")
+
+    def apply(self, running, features=("fixture",), tier="fast"):
+        layer = RELEASE / "sustained" / "feature-layer.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "log"
+            log.touch()
+            clock = Path(directory) / "clock"
+            clock.write_text("1000\n")
+            instances = [dict(app_name=app, state="running", node="n") for app, count in running.items()
+                         for _ in range(count)]
+            (Path(directory) / "instances.json").write_text(json.dumps(instances))
+            names = " ".join(features)
+            script = f"""set -euo pipefail
+FIXTURE_LOG={log}; evidence={directory}; features_dir={FIXTURE / "sustained" / "features"}
+podinfo=/dev/null; tier={tier}; generation=0; checker={RELEASE / "sustained_check.py"}
+mkdir -p "$evidence/config"
+. "{layer}"
+soak_features=({names})
+feature_load
+{self.soak_want_line()}
+write_workloads() {{ :; }}
+apply_soak_manifests() {{ :; }}
+rel() {{ echo '[]'; }}
+check() {{ :; }}
+fail() {{ echo "fail $*" >> {log}; exit 8; }}
+setup_fail() {{ echo "setup_fail $*" >> {log}; exit 7; }}
+event() {{ echo "event $*" >> {log}; }}
+sleep() {{ :; }}
+date() {{ now=$(( $(cat {clock}) + 200 )); echo "$now" > {clock}; echo "$now"; }}
+instances_json() {{ cat {directory}/instances.json; }}
+{define(self.bodies, "apply_workloads")}
+apply_workloads
+"""
+            result = bash(script)
+            return log.read_text(), result
+
+    def soak_want_line(self):
+        source = (RELEASE / "qualify-sustained.sh").read_text()
+        return re.search(r"^soak_want=\(.*\)$", source, re.M).group(0)
+
+    SOAK = {"soak-writer": 1, "soak-redis": 1, "soak-redis-client": 1, "soak-spammer": 1, "soak-identity": 3,
+            "soak-slo": 3, "frontend": 3, "backend": 1, "redis": 1, "loadgen": 1}
+
+    def test_the_soaks_own_counts_are_unchanged(self):
+        log, result = self.apply(self.SOAK, features=())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("event --phase configure --target workloads --verdict ok", log)
+        log, result = self.apply(dict(self.SOAK, **{"soak-identity": 2}), features=())
+        self.assertEqual(result.returncode, 7, log)
+
+    def test_the_day_tier_still_waits_for_its_quiet_logger(self):
+        log, result = self.apply(self.SOAK, features=(), tier="day")
+        self.assertEqual(result.returncode, 7, log)
+        log, result = self.apply(dict(self.SOAK, **{"soak-quiet": 1}), features=(), tier="day")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_feature_adds_its_own_count(self):
+        log, result = self.apply(dict(self.SOAK, **{"soak-fixture": 2}))
+        self.assertEqual(result.returncode, 7, log)
+        self.assertIn("setup_fail soak workloads not running after 600 s", log)
+        self.assertNotIn("applied", log.splitlines())
+
+    def test_applied_runs_once_everything_is_running(self):
+        log, result = self.apply(dict(self.SOAK, **{"soak-fixture": 3}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = log.splitlines()
+        self.assertEqual(lines[0], "want")
+        self.assertLess(lines.index("applied"), lines.index(next(line for line in lines if "--target workloads" in line)))
+
+
+class FeaturePlan(unittest.TestCase):
+    """--plan prints the feature slots, and they owe what the checker requires."""
+
+    def plan(self, tier, features=True, script="qualify-jobs-sustained.sh"):
+        with tempfile.TemporaryDirectory() as directory:
+            release = release_tree(directory, features)
+            result = subprocess.run([str(release / script), "--tier", tier, "--plan"], capture_output=True,
+                                    text=True, timeout=60, env=SOAK_ENV)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+    def planned_items(self, text):
+        planned = {}
+        for line in text.splitlines():
+            words = line.split()
+            if line.startswith("plan: cycle ") and words[3] == "feature":
+                for item in words[5:]:
+                    planned[item] = planned.get(item, 0) + 1
+        return planned
+
+    def test_the_plan_names_the_features_and_a_slot_for_each_cycle_hook(self):
+        text = self.plan("fast")
+        self.assertIn("plan: features another fixture\n", text)
+        slots = [line for line in text.splitlines() if " feature " in line]
+        # Six compressed cycles in the hour; only fixture has a cycle hook.
+        self.assertEqual(slots, [f"plan: cycle {index} feature fixture {TICK}" for index in range(6)])
+
+    def test_a_feature_slot_comes_after_the_cycles_special(self):
+        lines = self.plan("fast").splitlines()
+        self.assertLess(lines.index("plan: cycle 1 special graceful-stop"), lines.index(f"plan: cycle 1 feature fixture {TICK}"))
+
+    def test_the_plan_owes_every_inventory_item_a_feature_requires(self):
+        for tier in ("fast", "final"):
+            with self.subTest(tier=tier):
+                planned = self.planned_items(self.plan(tier))
+                metadata = dict(tier=tier, node_faults=True, features=["another", "fixture"],
+                                schedule="compressed" if tier == "fast" else "full", duration_target=3600)
+                with feature_checks(FIXTURE / "soak_features"):
+                    required = checker.required_execution(metadata)
+                features = {item: need for item, need in required.items() if item.startswith("feature:")}
+                self.assertEqual(features, {TICK: 8 if tier == "final" else 4})
+                for item, need in features.items():
+                    self.assertGreaterEqual(planned.get(item, 0), need, item)
+
+    def test_the_day_tier_runs_no_features(self):
+        text = self.plan("day")
+        self.assertNotIn("feature", text)
+
+    def test_features_only_add_lines_to_the_plan(self):
+        for tier in ("fast", "final"):
+            with self.subTest(tier=tier):
+                without = self.plan(tier, features=False)
+                self.assertNotIn("feature", without)
+                with_features = [line for line in self.plan(tier).splitlines()
+                                 if not line.startswith("plan: features ") and " feature " not in line]
+                self.assertEqual(with_features, without.splitlines())
+
+
+class FeatureChecks(unittest.TestCase):
+    """A feature's findings, required items and gates reach the verdict and
+    the record."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.evidence = Path(self.temp.name)
+        checker.save_state(self.evidence, {"nodes": NODES})
+        test_sustained_check.quiet_slo_samples(self.evidence)
+        self.count = 0
+        context = feature_checks(FIXTURE / "soak_features")
+        self.modules = context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+
+    def metadata(self, **fields):
+        # A custom run: nothing but the features decides its verdict.
+        metadata = dict(schedule="compressed", started_at=NOW, finished_at=NOW + 1200,
+                        duration_target=3600, cycles=6, features=["another", "fixture"],
+                        soak_bun="not supplied: upgrade slots skipped")
+        metadata.update(fields)
+        (self.evidence / "metadata.json").write_text(json.dumps(metadata))
+
+    def snapshot(self, fixture=None, kind="light"):
+        self.count += 1
+        directory = self.evidence / "snapshots" / str(self.count)
+        directory.mkdir(parents=True)
+        (directory / "meta.json").write_text(json.dumps({"ts": NOW + self.count, "kind": kind}))
+        if fixture is not None:
+            (directory / "fixture.txt").write_text(fixture)
+        return directory
+
+    def evaluate(self, directory):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = checker.evaluate(self.evidence, directory)
+        return code, json.loads((directory / "verdict.json").read_text()), output.getvalue()
+
+    def render(self):
+        self.count += 1
+        record = self.evidence / f"out-{self.count}" / "record.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = checker.render(self.evidence, record)
+        return code, record.read_text()
+
+    def test_a_features_failing_finding_fails_the_check(self):
+        self.metadata()
+        code, verdict, output = self.evaluate(self.snapshot("torn"))
+        self.assertEqual(code, 1)
+        failing = [item for item in verdict["findings"] if item["severity"] == "fail"]
+        self.assertEqual([(item["check"], item["feature"]) for item in failing], [("fixture", "fixture")])
+        self.assertIn("fail: fixture rb-a-1: fixture.txt says 'torn'", output)
+
+    def test_inside_a_fault_window_the_feature_decides(self):
+        self.metadata()
+        checker.save_state(self.evidence, {"nodes": NODES, "window": "power-off"})
+        code, verdict, _ = self.evaluate(self.snapshot("torn"))
+        self.assertEqual(code, 0)
+        self.assertEqual([item["severity"] for item in verdict["findings"] if item["check"] == "fixture"], ["info"])
+
+    def test_each_feature_keeps_its_own_state(self):
+        self.metadata()
+        for _ in range(3):
+            self.evaluate(self.snapshot("ok"))
+        self.assertEqual(checker.load_state(self.evidence)["features"], {"fixture": {"reads": 3}})
+
+    def test_a_feature_the_run_did_not_list_is_not_checked(self):
+        self.metadata(features=["another"])
+        code, verdict, _ = self.evaluate(self.snapshot("torn"))
+        self.assertEqual(code, 0)
+        self.assertNotIn("fixture", [item["check"] for item in verdict["findings"]])
+
+    def test_a_feature_check_that_raises_fails_the_check_instead_of_the_checker(self):
+        self.metadata()
+        self.modules["fixture"].findings = lambda *arguments: 1 / 0
+        self.addCleanup(checker.forget_feature_modules)
+        code, verdict, _ = self.evaluate(self.snapshot("ok"))
+        self.assertEqual(code, 1)
+        failing = [item for item in verdict["findings"] if item["severity"] == "fail"]
+        self.assertEqual(failing[0]["check"], "feature:fixture")
+        self.assertIn("ZeroDivisionError", failing[0]["detail"])
+
+    def test_the_gates_land_in_the_feature_coverage_section_and_the_verdict(self):
+        self.metadata()
+        self.evaluate(self.snapshot("ok"))
+        self.evaluate(self.snapshot("ok"))
+        code, text = self.render()
+        self.assertEqual(code, 0, text)
+        self.assertTrue(text.startswith("# Sustained soak (V02): PASS"), text[:200])
+        self.assertIn("## Feature coverage (gated)", text)
+        self.assertIn("| Feature | Check | Observed | Required | Verdict |", text)
+        self.assertIn("| Fixture | fixture.txt read at every check | 2 | ≥ 2 | PASS |", text)
+        self.assertNotIn("| Fixture | fixture.txt read at every check | 2 | ≥ 2 | FAIL |", text)
+
+    def test_a_failing_gate_fails_the_run(self):
+        self.metadata()
+        self.evaluate(self.snapshot("ok"))
+        code, text = self.render()
+        self.assertEqual(code, 1)
+        self.assertTrue(text.startswith("# Sustained soak (V02): FAIL"), text[:200])
+        self.assertIn("| Fixture | fixture.txt read at every check | 1 | ≥ 2 | FAIL |", text)
+
+    def test_on_probation_a_failure_is_recorded_and_fails_nothing(self):
+        self.metadata()
+        self.modules["fixture"].PROBATION = True
+        self.addCleanup(checker.forget_feature_modules)
+        code, verdict, output = self.evaluate(self.snapshot("torn"))
+        self.assertEqual(code, 0)
+        self.assertEqual([(item["severity"], item["detail"]) for item in verdict["findings"] if item["check"] == "fixture"],
+                         [("warn", "probation: fixture.txt says 'torn'")])
+        code, text = self.render()
+        self.assertIn("| Fixture | fixture.txt read at every check | 1 | ≥ 2 | FAIL (probation) |", text)
+        self.assertIn("- fixture (probation): `fixture` on rb-a-1 failed 1 time", text)
+        self.assertEqual(code, 0, text)
+
+    def test_a_final_owes_the_features_inventory_items(self):
+        self.metadata(tier="final", schedule="full", duration_target=8 * 3600)
+        required = checker.required_execution(json.loads((self.evidence / "metadata.json").read_text()))
+        self.assertEqual(required[TICK], 8)
+        for index in range(5):
+            checker.append_event(self.evidence, ts=NOW + index, phase=TICK, verdict="ok")
+        checker.append_event(self.evidence, ts=NOW + 6, phase=TICK, verdict="fail")
+        _, text = self.render()
+        self.assertIn(f"| {TICK} | 8 | 5 | MISSING |", text)
+        self.assertIn(f"missing from the execution inventory: ", text)
+        self.assertIn(TICK, text[text.index("missing from the execution inventory"):])
+
+    def test_a_probation_features_missing_items_do_not_hold_up_a_final(self):
+        self.metadata(tier="final", schedule="full", duration_target=8 * 3600)
+        self.modules["fixture"].PROBATION = True
+        self.addCleanup(checker.forget_feature_modules)
+        _, text = self.render()
+        self.assertIn(f"| {TICK} | 8 | 0 | MISSING (probation) |", text)
+        line = next((line for line in text.splitlines() if "missing from the execution inventory" in line), "")
+        self.assertNotIn(TICK, line)
+
+    def test_no_features_leave_the_record_as_it_was(self):
+        self.metadata(features=[])
+        self.evaluate(self.snapshot("torn"))
+        _, without = self.render()
+        self.assertNotIn("Feature coverage", without)
+        self.assertNotIn("feature:", without)
+        with feature_checks("/nonexistent/soak_features"):
+            self.metadata()
+            _, nothing_loaded = self.render()
+        self.assertEqual(without, nothing_loaded)
+
+
+class StagedSteps(unittest.TestCase):
+    """qualify-staged-install.sh sources staged/NN-NAME.sh in order after the
+    burger step, and each feature step lands in the record."""
+
+    bodies = shell_functions("qualify-staged-install.sh")
+
+    def run_steps(self, verdict="PASS", probation="false", steps=FIXTURE / "staged"):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "log"
+            log.touch()
+            relish = Path(directory) / "relish"
+            relish.write_text("#!/bin/sh\necho relish-fake\n")
+            relish.chmod(0o755)
+            script = f"""set -euo pipefail
+FIXTURE_LOG={log}; FIXTURE_VERDICT={verdict}; FIXTURE_PROBATION={probation}
+evidence={directory}; relish={relish}; staged_steps_dir={steps}
+tour_rows=; feature_rows=; stage=; agent=false; result=PASS; record={directory}/record.md
+base_url=https://example.invalid; bootstrap=install.sh; install_seconds=1; teardown=kept; setup_args=()
+fail() {{ printf 'qualify: %s\\n' "$*" >&2; exit 1; }}
+{define(self.bodies, "step", "feature_check", "staged_step_files", "run_staged_steps", "host_details",
+        "write_record")}
+run_staged_steps
+write_record
+"""
+            result = bash(script)
+            record = (Path(directory) / "record.md").read_text() if (Path(directory) / "record.md").exists() else ""
+            return log.read_text(), record, result
+
+    def test_numbered_steps_run_in_name_order_and_nothing_else_runs(self):
+        log, _, result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), ["10-first", "50-fixture", "50-fixture after"])
+
+    def test_each_step_adds_tour_rows_and_feature_rows(self):
+        _, record, result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| `relish --version` |", record)
+        self.assertIn("## Feature steps\n\n| Feature | Check | PASS or FAIL |\n|---|---|---|\n"
+                      "| First | relish answers | PASS |\n| Fixture | the fixture check | PASS |\n", record)
+
+    def test_a_failed_feature_check_fails_the_staged_install(self):
+        log, _, result = self.run_steps(verdict="FAIL")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Fixture: the fixture check: a detail", result.stderr)
+        self.assertNotIn("50-fixture after", log)
+
+    def test_on_probation_a_failed_check_is_recorded_and_the_install_goes_on(self):
+        log, record, result = self.run_steps(verdict="FAIL", probation="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("50-fixture after", log)
+        self.assertIn("| Fixture | the fixture check | FAIL (probation) |", record)
+
+    def test_no_steps_leave_the_record_as_it_was(self):
+        _, record, result = self.run_steps(steps="/nonexistent/staged")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Feature steps", record)
+
+    def test_the_steps_run_after_the_burger_and_before_the_install_passes(self):
+        source = (RELEASE / "qualify-staged-install.sh").read_text()
+        main = source[source.index("stage='a whole burger through the ingress'"):]
+        self.assertLess(main.index('step "remove the demo app\'s $app" delete "$app"'), main.index("run_staged_steps"))
+        self.assertLess(main.index("run_staged_steps"), main.index("result=PASS"))
+
+
+if __name__ == "__main__":
+    unittest.main()

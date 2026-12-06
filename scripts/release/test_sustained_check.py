@@ -647,6 +647,7 @@ class DayHookApply(unittest.TestCase):
             script = f"""set -eu
 evidence={evidence}; repository={self.release.parent.parent}; workloads_template={template}
 day_workloads={evidence / "day.toml"}; tier=day; generation=4; slo_generation=7; hook_applies=0
+. {self.release / "sustained" / "feature-layer.sh"}; soak_features=()
 rel() {{ echo "rel $*" >> {evidence}/calls; }}
 event() {{ echo "event $*" >> {evidence}/calls; }}
 meta_get() {{ echo "{stop_at or ''}"; }}
@@ -1665,6 +1666,37 @@ class GuestClock(Evidence):
         self.assertIn("- Guest clock steps by Lima's guest agent: rb-a-1 3", record.read_text())
 
 
+class GuestMemory(Evidence):
+    """The record shows each node's lowest MemAvailable outside fault
+    windows, from the heavy checks' memory reports: recorded, not gated
+    (the soak coverage plan's resource budget)."""
+
+    def meminfo(self, available_kb):
+        return f"## meminfo\nMemTotal:        1997476 kB\nMemAvailable:     {available_kb} kB\n## processes by RSS (KiB)\n"
+
+    def test_the_lowest_reading_outside_fault_windows_is_kept(self):
+        self.evaluate(self.snapshot(ts=NOW, kind="light", **{"memory-rb-a-1.txt": self.meminfo(900_000)},
+                                    **{"memory-rb-a-2.txt": self.meminfo(800_000)}))
+        self.evaluate(self.snapshot(ts=NOW + 300, kind="light", **{"memory-rb-a-1.txt": self.meminfo(606_332)}))
+        self.evaluate(self.snapshot(ts=NOW + 600, kind="light", **{"memory-rb-a-1.txt": self.meminfo(700_000)}))
+        checker.main(["window", str(self.evidence), "open", "power-off"])
+        self.evaluate(self.snapshot(ts=NOW + 900, kind="light", **{"memory-rb-a-1.txt": self.meminfo(100_000)}))
+        lowest = checker.load_state(self.evidence)["guest_memory_low"]
+        self.assertEqual(lowest, {"rb-a-1": {"available_kb": 606_332, "ts": NOW + 300},
+                                  "rb-a-2": {"available_kb": 800_000, "ts": NOW}})
+        line = checker.guest_memory_line(checker.load_state(self.evidence))
+        self.assertEqual(line, "- Lowest guest MemAvailable outside fault windows (recorded, not gated): "
+                               f"rb-a-1 592 MiB at {time.strftime('%H:%M', time.gmtime(NOW + 300))} UTC, "
+                               f"rb-a-2 781 MiB at {time.strftime('%H:%M', time.gmtime(NOW))} UTC")
+
+    def test_a_low_reading_fails_nothing(self):
+        code, verdict = self.evaluate(self.snapshot(kind="light", **{"memory-rb-a-1.txt": self.meminfo(1024)}))
+        self.assertEqual((code, self.failures(verdict)), (0, []))
+
+    def test_without_reports_the_record_says_not_measured(self):
+        self.assertIn("not measured", checker.guest_memory_line({}))
+
+
 class Record(Evidence):
     def write_run(self, failures=()):
         (self.evidence / "metadata.json").write_text(json.dumps({
@@ -2113,6 +2145,9 @@ class ExecutionInventory(unittest.TestCase):
                 names = ["fault:node-" + line[3]]
             elif slot == "special":
                 names = ["special:" + line[3]]
+            elif slot == "feature":
+                # A soak feature's slot: the inventory items its plan hook names.
+                names = line[4:]
             else:
                 names = [slot]
             for name in names:
@@ -2130,6 +2165,10 @@ class ExecutionInventory(unittest.TestCase):
             self.assertGreaterEqual(planned.get("fault:node-" + kind, 0), required["fault:node-" + kind], kind)
         for slot in ("follower-kill", "leader-kill", "deploy-kill", "power-off"):
             self.assertGreaterEqual(planned.get(slot, 0), 1, slot)
+        # Each soak feature's items (test_soak_feature_layer checks a test feature's).
+        for item, need in required.items():
+            if item.startswith("feature:"):
+                self.assertGreaterEqual(planned.get(item, 0), need, item)
 
 
 class FinalTierDriver(unittest.TestCase):
@@ -3325,7 +3364,8 @@ class LogStoreAB(Evidence):
         function = function[:function.index("\n}\n") + 3]
         prelude = (f"tier={tier} generation=0 slo_generation=0 "
                    f"workloads_template={self.release / 'sustained' / 'soak-workloads.toml'} "
-                   f"day_workloads={self.release / 'sustained' / 'soak-workloads-day.toml'}\n")
+                   f"day_workloads={self.release / 'sustained' / 'soak-workloads-day.toml'}\n"
+                   f". {self.release / 'sustained' / 'feature-layer.sh'}; soak_features=()\n")
         out = subprocess.run(["bash", "-c", prelude + function + "soak_workloads"], stdout=subprocess.PIPE,
                              text=True, check=True).stdout
         return tomllib.loads(out)["app"]

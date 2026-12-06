@@ -43,6 +43,7 @@ import base64
 import calendar
 import hashlib
 import http.client
+import importlib.util
 import json
 import math
 import os
@@ -63,6 +64,11 @@ import job_soak
 import job_soak_inventory
 import soak_charts
 import soak_slo
+
+# A soak feature's checks (soak_features/NAME.py) import this module by name.
+# Run as a script, it's __main__, so the name points here rather than at a
+# second copy with its own feature cache.
+sys.modules.setdefault("sustained_check", sys.modules[__name__])
 
 # Thresholds from section 4 of the plan (seconds unless stated).
 NODE_CERT_MARGIN = 300
@@ -1180,6 +1186,7 @@ def evaluate(evidence, snapshot):
             findings += certificate_findings(check, served.get("not_after"), now, margin, node)
             findings += served_serial_findings(state, kind, node, served.get("serial"), now)
         loop_stalls.append(evidence, node, now, loop_stalls.extract(read(snapshot, f"loop_stalls-{node}.txt")))
+        guest_memory_low(state, node, read(snapshot, f"memory-{node}.txt"), now, fault_window)
         text = read(snapshot, f"inventory-{node}.txt")
         if text is not None:
             inventory = parse_inventory(text)
@@ -1250,6 +1257,8 @@ def evaluate(evidence, snapshot):
         for problem in registry.get("unavailable", []):
             findings.append(finding("registry", "info" if fault_window else "fail", problem))
 
+    findings += feature_findings(state, metadata, snapshot, now, fault_window)
+
     clean = None
     if meta.get("kind") in ("settle", "heavy"):
         # Without status the leak check couldn't run, so the node isn't known to be clean.
@@ -1283,6 +1292,186 @@ def suppress_repeats(state, findings, now):
                 reported[key] = now
         result.append(item)
     return result
+
+
+# --- soak features (the soak coverage plan's chunk 0) -------------------------
+#
+# A soak feature's checks live in soak_features/NAME.py; its workloads and
+# hooks in sustained/features/ (sustained/feature-layer.sh). A run checks the
+# features its metadata lists (`features`, written by the harness); the day
+# tier lists none. Each module may define:
+#
+#   findings(state, snapshot, now, fault_window) -> [finding(...), ...]
+#       at every check: STATE is the feature's own dict in state.json, kept
+#       between checks; SNAPSHOT the snapshot directory (a Path; its
+#       meta.json has the kind, and read()/read_json() fetch its files); a
+#       `fail` finding fails the check, as any other does
+#   required(metadata) -> {"feature:NAME:WHAT": count, ...}
+#       execution inventory items, completed by `feature:NAME:WHAT` events
+#       with verdict ok (feature_done in the harness); gated in a final
+#   gates(state, metadata, elapsed) -> [dict(feature=..., check=...,
+#           observed=..., required=..., verdict="PASS" or "FAIL"), ...]
+#       rows for the record's "Feature coverage (gated)" section; a FAIL
+#       fails the run
+#
+# PROBATION = True in a module (or probation=True on one finding or row)
+# records a failure without failing the run: a new check's first gate keeps
+# its feature at Beta instead (maintainer decision, 5 December 2026).
+
+FEATURE_DIRECTORY = Path(__file__).resolve().parent / "soak_features"
+FEATURE_NAME = re.compile(r"[a-z][a-z0-9_]*")
+_feature_modules = {}
+
+
+def feature_modules():
+    """Every soak_features/NAME.py in FEATURE_DIRECTORY, by name, imported once."""
+    directory = Path(FEATURE_DIRECTORY)
+    if str(directory) in _feature_modules:
+        return _feature_modules[str(directory)]
+    modules = {}
+    for path in sorted(directory.glob("*.py")) if directory.is_dir() else ():
+        if path.stem.startswith(("_", "test_")):
+            continue
+        if not FEATURE_NAME.fullmatch(path.stem):
+            raise SystemExit(f"soak feature {path}: a name is lower-case letters, digits and underscores")
+        spec = importlib.util.spec_from_file_location(f"soak_features.{path.stem}", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        modules[path.stem] = module
+    _feature_modules[str(directory)] = modules
+    return modules
+
+
+def forget_feature_modules():
+    """Import the feature modules afresh next time (for the tests)."""
+    _feature_modules.clear()
+
+
+def active_features(metadata):
+    """(name, module) for each feature the run lists that has checks, in name order."""
+    modules = feature_modules()
+    return [(name, modules[name]) for name in sorted(metadata.get("features") or ()) if name in modules]
+
+
+def on_probation(module, item=None):
+    default = getattr(module, "PROBATION", False) is True
+    return bool((item or {}).get("probation", default))
+
+
+def feature_findings(state, metadata, snapshot, now, fault_window):
+    """Each listed feature's findings for SNAPSHOT. A failure on probation is
+    kept in state (feature_probation) and reported as a warning."""
+    result = []
+    for name, module in active_features(metadata):
+        if not hasattr(module, "findings"):
+            continue
+        own = state.setdefault("features", {}).setdefault(name, {})
+        try:
+            found = list(module.findings(own, Path(snapshot), now, fault_window))
+        except Exception as error:  # a broken check fails the check, not every check after it
+            found = [finding(f"feature:{name}", "fail", f"the {name} feature's findings raised {error!r}")]
+        for item in found:
+            item = dict(item, feature=name)
+            if item.get("severity") == "fail" and on_probation(module, item):
+                key = f"{item['check']}|{item.get('target') or ''}"
+                entry = state.setdefault("feature_probation", {}).setdefault(name, {}).setdefault(
+                    key, dict(check=item["check"], target=item.get("target"), first=now, count=0))
+                entry["count"] += 1
+                entry["last"] = item["detail"]
+                item = dict(item, severity="warn", detail="probation: " + item["detail"])
+            result.append(item)
+    return result
+
+
+def feature_required(metadata):
+    """The listed features' inventory items, as {item: count}."""
+    required = {}
+    for name, module in active_features(metadata):
+        if hasattr(module, "required"):
+            required.update(module.required(metadata))
+    return required
+
+
+def feature_probation_items(metadata):
+    """Inventory items owed by features on probation: missing, they fail nothing."""
+    items = set()
+    for name, module in active_features(metadata):
+        if hasattr(module, "required") and on_probation(module):
+            items.update(module.required(metadata))
+    return items
+
+
+def feature_gates(state, metadata, elapsed):
+    """Each listed feature's rows for the record, with a `probation` flag."""
+    rows = []
+    for name, module in active_features(metadata):
+        if not hasattr(module, "gates"):
+            continue
+        try:
+            produced = list(module.gates(state.get("features", {}).get(name, {}), metadata, elapsed))
+        except Exception as error:  # a broken gate is a FAIL row, not a missing record
+            produced = [dict(feature=name, check="gates", observed=f"raised {error!r}", required="no error",
+                             verdict="FAIL")]
+        rows += [dict(row, probation=on_probation(module, row)) for row in produced]
+    return rows
+
+
+def feature_lines(state, metadata, rows):
+    """The record's feature coverage section, or nothing when the run has no features."""
+    names = [name for name, _ in active_features(metadata)]
+    if not names:
+        return []
+    lines = ["## Feature coverage (gated)", "",
+             f"Soak features: {', '.join(names)} (`scripts/release/soak_features/`). A FAIL fails the run; on "
+             "probation it's recorded, the run doesn't fail, and the feature stays Beta.", "",
+             "| Feature | Check | Observed | Required | Verdict |", "|---|---|---|---|---|"]
+    for row in rows:
+        verdict = row.get("verdict", "FAIL")
+        if verdict == "FAIL" and row["probation"]:
+            verdict = "FAIL (probation)"
+        cells = [str(row.get(key, "")).replace("|", "/") for key in ("feature", "check", "observed", "required")]
+        lines.append("| " + " | ".join(cells) + f" | {verdict} |")
+    if not rows:
+        lines.append("| none | no feature reported a measure | | | |")
+    lines.append("")
+    probation = state.get("feature_probation", {})
+    for name in names:
+        for entry in probation.get(name, {}).values():
+            where = f" on {entry['target']}" if entry.get("target") else ""
+            times = "time" if entry["count"] == 1 else "times"
+            first = time.strftime("%H:%M:%S", time.gmtime(entry["first"]))
+            detail = str(entry.get("last", "")).replace("\n", " ")[:300]
+            lines.append(f"- {name} (probation): `{entry['check']}`{where} failed {entry['count']} {times}, "
+                         f"first at {first} UTC: {detail}")
+    if any(probation.get(name) for name in names):
+        lines.append("")
+    return lines
+
+
+# --- guest memory ----------------------------------------------------------------
+
+MEM_AVAILABLE = re.compile(r"^MemAvailable:\s+(\d+)\s*kB", re.M)
+
+
+def guest_memory_low(state, node, text, now, fault_window):
+    """Keep NODE's lowest MemAvailable seen outside fault windows: recorded,
+    not gated (the soak coverage plan's resource budget)."""
+    match = MEM_AVAILABLE.search(text or "")
+    if match is None or fault_window:
+        return
+    available = int(match.group(1))
+    lowest = state.setdefault("guest_memory_low", {})
+    if node not in lowest or available < lowest[node]["available_kb"]:
+        lowest[node] = dict(available_kb=available, ts=now)
+
+
+def guest_memory_line(state):
+    lowest = state.get("guest_memory_low", {})
+    if not lowest:
+        return "- Lowest guest MemAvailable outside fault windows (recorded, not gated): not measured"
+    return "- Lowest guest MemAvailable outside fault windows (recorded, not gated): " + ", ".join(
+        f"{node} {entry['available_kb'] // 1024} MiB at {time.strftime('%H:%M', time.gmtime(entry['ts']))} UTC"
+        for node, entry in sorted(lowest.items()))
 
 
 # --- policies (#1311) --------------------------------------------------------
@@ -1997,6 +2186,7 @@ def required_execution(metadata):
     required[DRAIN_ITEM] = 1
     if not required[WALK_ITEM]:
         del required[WALK_ITEM]
+    required.update(feature_required(metadata))
     return required
 
 
@@ -2036,6 +2226,8 @@ def completed_execution(evidence, metadata, events, job_report):
     for phase in phases | set(SLOT_FAULTS) | set(SPECIALS):
         if phase.startswith(("fault:", "special:")) and phase != "special:quorum-back":
             completed[phase] = min(injected(phase), count(phase, verdict="settled"))
+        elif phase.startswith("feature:"):
+            completed[phase] = count(phase, verdict="ok")
     completed["special:quorum-loss"] = min(completed["special:quorum-loss"], count("special:quorum-back", verdict="ok"))
     report = job_report if isinstance(job_report, dict) else {}
     stop = report.get("stop_requested_at")
@@ -2275,7 +2467,8 @@ def render(evidence, record):
                 job_missing.append(node+" lacks a complete empty owner inventory after campaign drain")
         gates.append(("mixed job campaign and positive drain",str(len(job_missing))+" missing/failing checks","0","FAIL" if job_missing else "PASS"))
     inventory = execution_inventory(evidence, metadata, events, job_report)
-    missing = [item for item, need, done in inventory if done < need]
+    probation_items = feature_probation_items(metadata)
+    missing = [item for item, need, done in inventory if done < need and item not in probation_items]
     # The final and day tiers gate on their inventory and leak-checker exposure.
     final_tier = metadata.get("tier") in ("final", "day")
     day = job_soak.report(job_report).get("day") if metadata.get("tier") == "day" and job_report else None
@@ -2287,8 +2480,11 @@ def render(evidence, record):
     slo_failed = bool(soak_slo.failures(slo_rows))
     # The council history (#1399): a violation, or a check owed and missing, fails the run.
     history_failed, history_lines = council_history_section(evidence, metadata)
+    # Each soak feature's own rows; a FAIL on probation fails nothing.
+    feature_rows = feature_gates(state, metadata, elapsed)
+    feature_failed = any(row.get("verdict") != "PASS" and not row["probation"] for row in feature_rows)
     gate_failed = (any(row[3] == "FAIL" for row in gates) or (final_tier and bool(missing or exposure))
-                   or slo_failed or history_failed)
+                   or slo_failed or history_failed or feature_failed)
     open_failures = [row for row in failures if row.get("disposition", "open") == "open"]
     result = metadata.get("result") or ("FAIL" if open_failures or gate_failed else "PASS")
     if (open_failures or gate_failed) and result == "PASS":
@@ -2300,7 +2496,7 @@ def render(evidence, record):
     lines += [f"{time.strftime('%-d %B %Y', time.gmtime(started))}. {tier} tier, {schedule_text} "
               f"schedule, {duration_text(elapsed)} of soak on a three-node quickstart cluster.", ""]
     # The acceptance line tells a failed check apart from a run that was clean but incomplete.
-    clean_apart_from_inventory = "FAIL" if open_failures or metadata.get("result") == "FAIL" or slo_failed or history_failed or any(
+    clean_apart_from_inventory = "FAIL" if open_failures or metadata.get("result") == "FAIL" or slo_failed or history_failed or feature_failed or any(
         row[3] == "FAIL" for row in gates) else "PASS"
     lines += [acceptance_line(metadata, clean_apart_from_inventory, elapsed, missing if final_tier else (),
                               job_final_ran(metadata, job_report, missing), exposure if final_tier else (), day), ""]
@@ -2354,7 +2550,9 @@ def render(evidence, record):
               "What the run completed, from its events and kept bytes, against what its schedule owes. "
               "A fault counts once it was injected and the cluster settled after it.", "",
               "| Item | Required | Completed | Verdict |", "|---|---|---|---|"]
-    lines += [f"| {item} | {need} | {done} | {'ok' if done >= need else 'MISSING'} |" for item, need, done in inventory]
+    lines += [f"| {item} | {need} | {done} | "
+              f"{'ok' if done >= need else 'MISSING (probation)' if item in probation_items else 'MISSING'} |"
+              for item, need, done in inventory]
     lines.append("")
     effects = [event for event in events if event.get("phase", "").startswith("effect:")]
     if effects:
@@ -2366,6 +2564,7 @@ def render(evidence, record):
     lines += ["## Renewals and rotations", "", "| Measure | Observed | Required | Verdict |", "|---|---|---|---|"]
     lines += [f"| {label} | {observed} | {need} | {verdict} |" for label, observed, need, verdict in gates]
     lines.append("")
+    lines += feature_lines(state, metadata, feature_rows)
     lines += soak_slo.table_lines(slo_rows, slo_data)
     progress = state.get("progress", {})
     if metadata.get("job_soak") is True:
@@ -2412,6 +2611,7 @@ def render(evidence, record):
     else:
         lines.append("- Soak policies checked in force: not measured")
     clock_steps = state.get("clock_steps", {})
+    lines.append(guest_memory_line(state))
     lines.append("- Guest clock steps by Lima's guest agent: " + (", ".join(
         f"{node} {count}" for node, count in sorted(clock_steps.items())) or "none"))
     lines.append(f"- Checks evaluated: {state.get('checks', 0)} ({', '.join(f'{kind} {n}' for kind, n in sorted(state.get('check_counts', {}).items()))})")
