@@ -2207,6 +2207,22 @@ the real `curl … | sh` install against it on every host we advertise.
    generation), Init containers and Host-path volumes. The last two stay
    Beta until #2293 and #2644 land.
 
+   The `capacity` feature (namespace quotas and autoscaling, on probation
+   in 0.4.0) runs two probes in each cycle's slot. The quota probe applies
+   `soak-quota-over`, three replicas into `soak-quota`'s room for two, and
+   expects it accepted, blocked and never placed, with `soak-quota-fits`
+   running, then deletes it (a blocked app left in place would fail the
+   tier through `relish wtf`'s `quota-blocked` warning). The autoscale
+   episode, every cycle of a full schedule and every other one of a
+   compressed one, has `soak-autoscale` spin for 240 s and expects it at
+   two replicas within 300 s of the spin's start, back at one within 900 s
+   of its end, within 1–3 and without a rise after a fall. Every settle and
+   heavy check also fails on an over-quota instance, the in-quota app not
+   running, or the autoscaled app above one with no load (the last two only
+   outside fault windows). A final owes four of each probe; fast tiers
+   owe one episode and two quota probes. An episode takes about seven
+   minutes of the slot.
+
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
    `/v1/metrics`, and the checker fails the tier (`agent-loop-turn`) on any

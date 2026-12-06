@@ -1,0 +1,63 @@
+# The capacity feature (the soak coverage plan's chunk A2, #2646): namespace
+# quotas and autoscaling. Its hooks are in capacity.sh beside this file and
+# its checks in scripts/release/soak_features/capacity.py.
+#
+# soak-quota has room for two replicas. soak-quota-fits takes one of them and
+# runs all soak long; once a cycle the harness applies soak-quota-over (three
+# replicas, never in this file) and expects it accepted, blocked by the quota
+# and never placed, then deletes it. A blocked app is a `quota-blocked`
+# warning in `relish wtf`, which fails the soak after ten minutes, so the
+# over-quota app only lives for the minute or two of its probe.
+[namespace.soak-quota]
+max_apps = 2
+max_replicas = 2
+
+[app.soak-quota-fits]
+namespace = "soak-quota"
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "trap 'exit 0' TERM; while true; do sleep 5; done"]
+replicas = 1
+cpu = "10m"
+memory = "16Mi"
+
+[app.soak-quota-fits.env]
+SOAK_GENERATION = "0"
+
+# Scales on CPU between one and three replicas. It idles until the harness
+# creates /tmp/burn with `relish exec`, then spins for CAPACITY_BURN_SECONDS
+# (capacity.sh holds the same number). The cgroup caps the spin at its 50m
+# limit, which is also its request, so the burning replica runs at 100% of
+# its request and the app averages 100% with one replica and 50% with two.
+# Against the 60% target that's two replicas, and two stay two: scaling down
+# waits for 48% (the default 0.8 threshold) and scaling up needs over 60%.
+# So one burner moves the app 1 -> 2 -> 1 and no further, and a third
+# replica, or a 2 -> 1 -> 2 while it burns, is a flap. The short window and
+# cooldown keep an episode to about seven minutes.
+[app.soak-autoscale]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", '''
+trap 'exit 0' TERM
+while true; do
+  if [ -f /tmp/burn ]; then
+    rm -f /tmp/burn
+    echo "BURN start"
+    timeout 240 sh -c 'while :; do :; done'
+    echo "BURN end"
+  fi
+  sleep 1
+done
+''']
+replicas = 1
+cpu = "50m"
+memory = "16Mi"
+
+[app.soak-autoscale.autoscale]
+metric = "cpu"
+target = "60%"
+min = 1
+max = 3
+evaluation_window = "60s"
+cooldown = "60s"
+
+[app.soak-autoscale.env]
+SOAK_GENERATION = "0"
