@@ -213,7 +213,12 @@ moves the protocol to 61, so a 0.3.1 cluster starts afresh on 0.3.2;
 and 0.3.5 moves both to 63/78, so a 0.3.4 cluster starts afresh on 0.3.5
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)). A release with other cluster formats, or a
 rollback to a version some node doesn't hold, is refused before anything is
-recorded.
+recorded. To start afresh without re-applying everything by hand,
+`relish cluster export DIR --seal-to KEY` writes the old cluster's apps,
+scheduled jobs, namespaces, quotas, permissions, policies and sealed secrets
+as `relish apply` TOML, and says what it left out; `relish cluster import DIR
+--key FILE` applies them to the new cluster (from 0.3.6,
+[manual](manual/12_operations.md#carrying-your-configuration-to-a-fresh-cluster)).
 
 **Diagnostics built for incidents.** `relish wtf` correlates cluster health into
 a table of checks with what's wrong; `--short` prints only the problems and
