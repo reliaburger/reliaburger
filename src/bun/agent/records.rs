@@ -100,8 +100,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         } else {
             evidence.pid
         };
+        // No pid almost always means the process had already exited (#2689).
         let Some(pid) = pid else {
-            return Err(fail("runtime process identity is unavailable"));
+            return Err(fail(
+                "it has no running process to record: it exited as it started, \
+                 or the runtime couldn't read its pid",
+            ));
         };
         let Some(pid_started_at) = crate::grill::records::process_start_time(pid) else {
             return Err(fail("runtime process identity could not be observed"));
@@ -244,9 +248,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         } else {
             instance.launch.pid
         }
+        // The runtime names a pid for every instance whose process runs, so
+        // none almost always means it had already exited (#2689).
         .ok_or_else(|| {
             fail(
-                "runtime did not expose a process identity for durable replacement adoption".into(),
+                "the replacement has no running process to record for adoption: \
+                 it exited as it started, or the runtime couldn't read its pid"
+                    .into(),
             )
         })?;
         let pid_started_at = crate::grill::records::process_start_time(pid).ok_or_else(|| {

@@ -932,6 +932,53 @@ async fn a_memory_request_smaller_than_runc_init_does_not_hold_the_start() {
     assert_eq!(memory_max.unwrap().trim(), (64u64 << 20).to_string());
 }
 
+/// A program runc can't execute fails the start, naming the program. An
+/// image with no `Entrypoint` whose app sets only `args` (podinfo's, in a
+/// soak) runs its first argument as the program. runc refused it, but the
+/// start reported success with no process behind it, and the deploy failed
+/// later for want of a pid to record (#2689).
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn a_program_runc_cannot_execute_fails_the_start_naming_it() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let mut specification = spec(root.path(), "exit 0");
+    specification.process.args = vec!["--port=9898".into()];
+    runtime.create(&id, &specification).await.unwrap();
+    install_fixture(root.path(), &id);
+    let started = runtime.start(&id).await;
+    let _ = runtime.kill(&id).await;
+    assert_absent(root.path(), &id);
+    let error = started.expect_err("runc ran nothing, so the start failed");
+    assert_eq!(
+        error.launch_problem(),
+        Some(&reliaburger::grill::LaunchProblem::BinaryNotFound(
+            "--port=9898".into()
+        )),
+        "{error}"
+    );
+}
+
+/// A workload that runs and exits non-zero on its own still started: its
+/// exit is the supervisor's to handle, not a failed start (#2689).
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn a_workload_that_exits_on_its_own_still_started() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    runtime
+        .create(&id, &spec(root.path(), "echo bye >&2; exit 3"))
+        .await
+        .unwrap();
+    install_fixture(root.path(), &id);
+    let started = runtime.start(&id).await;
+    let _ = runtime.kill(&id).await;
+    assert_absent(root.path(), &id);
+    started.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
 async fn recovered_source_identity_belongs_to_the_container_not_its_launcher() {
