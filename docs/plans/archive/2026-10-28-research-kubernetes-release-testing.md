@@ -5,7 +5,7 @@
 What does the Kubernetes project do before it ships a release that we don't?
 Is any of it worth copying at our size? This page answers both, and is the
 source of the "How each release is tested" section on the
-[Kubernetes comparison page](../website/compare/kubernetes.html#testing).
+[Kubernetes comparison page](../../website/compare/kubernetes.html#testing).
 Every Kubernetes claim links to its source. Where we couldn't find a current
 document, we say so.
 
@@ -52,14 +52,14 @@ and gives the go/no-go
 
 We decide on one signed candidate: built once, staged as a private
 pre-release, installed with `curl | sh`, soaked, and promoted byte for byte
-([releasing.md](../releasing.md)). Every check must be green on that build,
+([releasing.md](../../releasing.md)). Every check must be green on that build,
 and one invariant breach fails it.
 
 ## Side by side
 
 | Area | Kubernetes | Reliaburger |
 |---|---|---|
-| Unit and integration | `make test`, with a stress mode ([testing.md](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-testing/testing.md)) | nextest unit tests, the `tests/suite` binary, proptest, insta, doctests, doc snippets checked against the real parser ([testing.md](../testing.md)) |
+| Unit and integration | `make test`, with a stress mode ([testing.md](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-testing/testing.md)) | nextest unit tests, the `tests/suite` binary, proptest, insta, doctests, doc snippets checked against the real parser ([testing.md](../../testing.md)) |
 | End to end | Ginkgo suites labelled `[Slow]`, `[Serial]`, `[Disruptive]`, `[Flaky]`, `[Conformance]`, plus node e2e ([e2e-tests.md](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-testing/e2e-tests.md)); clusters from [kubetest2](https://github.com/kubernetes-sigs/kubetest2/blob/master/README.md) deployers such as kind | Gated suites (cluster, Linux, rootless, upgrade, slow acceptance, standard registry clients) plus manual Apple and GPU runs; every `#[ignore]` names who runs it |
 | Conformance | GA-only, portable tests, reliable for two weeks before promotion ([conformance-tests.md](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/conformance-tests.md)); CNCF certifies distributions ([k8s-conformance](https://github.com/cncf/k8s-conformance/blob/master/README.md)) | `relish test` runs live checks on the user's own cluster; no frozen subset, no certification |
 | Scale | Up to 5,000 nodes and 150,000 pods ([large clusters](https://kubernetes.io/docs/setup/best-practices/cluster-large/)), measured with [ClusterLoader2](https://github.com/kubernetes/perf-tests/blob/master/clusterloader2/README.md) and trended on [perf-dash](https://github.com/kubernetes/perf-tests/blob/master/perfdash/README.md); [Kubemark](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-scalability/kubemark-guide.md) runs a real control plane against hollow nodes | Criterion benches (gossip to 1,000 nodes, scheduling over 10,000), a regression gate on task arrays, three real VMs, and the 24-hour day run for job throughput |
@@ -71,7 +71,7 @@ and one invariant breach fails it.
 | Static analysis | golangci-lint through `hack/verify-*` ([verify-golangci-lint.sh](https://github.com/kubernetes/kubernetes/blob/master/hack/verify-golangci-lint.sh)) | clippy with `-D warnings`, rustfmt, a rule against inline awaits in the agent loop, a coverage floor |
 | Dependency advisories | A scheduled scan reported on TestGrid ([community PR 5853](https://github.com/kubernetes/community/pull/5853), 2021; today's tool unverified) | `cargo audit` on every PR and weekly, dated exceptions, Dependabot |
 | CI | [Prow and Tide](https://docs.prow.k8s.io/docs/overview/), TestGrid | GitHub Actions, merge trains and a merge queue, one evidence gate that requires every test owner |
-| Flaky tests | Zero-flake policy, no automatic retries, `kind/flake` issues, `[Flaky]` quarantine ([flaky-tests.md](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-testing/flaky-tests.md)) | Retries are 0, every flake goes in the [register](../flakes.md) the same day; no quarantine |
+| Flaky tests | Zero-flake policy, no automatic retries, `kind/flake` issues, `[Flaky]` quarantine ([flaky-tests.md](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-testing/flaky-tests.md)) | Retries are 0, every flake goes in the [register](../../flakes.md) the same day; no quarantine |
 
 ## What we should copy
 
@@ -129,7 +129,7 @@ council serving hundreds of hollow Buns first.
 
 - **Upgrade and version-skew jobs.** No compatibility before 1.0 is a
   maintainer decision (28 September 2026). From 1.0, the published-to-published
-  rolling walk in [releasing.md](../releasing.md) becomes a gate, and an n−1
+  rolling walk in [releasing.md](../../releasing.md) becomes a gate, and an n−1
   skew lane is worth a look then.
 - **Public alphas, betas and RCs.** `stage.yml` already makes a pre-release;
   we'd only stop keeping it private. Worth doing when outside users would test
@@ -179,10 +179,10 @@ Kubernetes and etcd, all read on 27 October 2026:
 - Fuzzing: [OSS-Fuzz Kubernetes project](https://github.com/google/oss-fuzz/blob/master/projects/kubernetes/project.yaml), [OSS-Fuzz Rust guide](https://google.github.io/oss-fuzz/getting-started/new-project-guide/rust-lang/), [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html)
 - etcd: [robustness tests](https://github.com/etcd-io/etcd/blob/main/tests/robustness/README.md); [Porcupine](https://github.com/anishathalye/porcupine)
 
-Reliaburger: [testing.md](../testing.md), [releasing.md](../releasing.md),
-[flakes.md](../flakes.md), [test-harness.md](../design/test-harness.md),
-[`.config/nextest.toml`](../../.config/nextest.toml),
-[`security.yml`](../../.github/workflows/security.yml),
-[`soak.yml`](../../.github/workflows/soak.yml),
-[`v02-loops.yml`](../../.github/workflows/v02-loops.yml) and
-[`scripts/release/`](../../scripts/release/).
+Reliaburger: [testing.md](../../testing.md), [releasing.md](../../releasing.md),
+[flakes.md](../../flakes.md), [test-harness.md](../../design/test-harness.md),
+[`.config/nextest.toml`](../../../.config/nextest.toml),
+[`security.yml`](../../../.github/workflows/security.yml),
+[`soak.yml`](../../../.github/workflows/soak.yml),
+[`v02-loops.yml`](../../../.github/workflows/v02-loops.yml) and
+[`scripts/release/`](../../../scripts/release/).

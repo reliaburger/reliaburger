@@ -1,6 +1,6 @@
 # Plan: spike S5, the Dell Wyse 3040s
 
-*Written 1 October 2026, before the hardware run, and rewritten on 3 October around the 0.3.0 train (`release-1-3-0`): `relish netboot` from the Mac and claiming over the network instead of `netboot-server.sh` and `seed-fleet.sh`; cut to the three gated Wyses on 7 October; the Raspberry Pi replaced on 8 October by two setups, the home router or the Mac as an isolated lab's router. The checklist is research §9.7; the lab and the reasons behind it are the [Wyse lab plan](2026-10-02-plan-appliance-wyse-lab.md); the commands are the [manual's appliance chapter](../manual/17_appliance.md). What to record at each step is in **Record**; it all goes into `docs/qualification/<date>-wyse-3040.md`.*
+*Written 1 October 2026, before the hardware run, and rewritten on 3 October around the 0.3.0 train (`release-1-3-0`): `relish netboot` from the Mac and claiming over the network instead of `netboot-server.sh` and `seed-fleet.sh`; cut to the three gated Wyses on 7 October; the Raspberry Pi replaced on 8 October by two setups, the home router or the Mac as an isolated lab's router. The checklist is research §9.7; the lab and the reasons behind it are the [Wyse lab plan](2026-10-02-plan-appliance-wyse-lab.md); the commands are the [manual's appliance chapter](../../manual/17_appliance.md). What to record at each step is in **Record**; it all goes into `docs/qualification/<date>-wyse-3040.md`.*
 
 > **6 November 2026:** the [lab checklist](2026-11-06-wyse-lab-checklist.md) has this runbook's commands in the order you type them, starting with one Wyse end to end before the three.
 >
@@ -23,7 +23,7 @@ DHCP, DNS, NAT         ├─ wyse-1  192.168.1.11
                        └─ wyse-3  192.168.1.13
 ```
 
-**B. Isolated, the Mac as the router** ([`image/lab/mac/README.md`](../../image/lab/mac/README.md)):
+**B. Isolated, the Mac as the router** ([`image/lab/mac/README.md`](../../../image/lab/mac/README.md)):
 
 ```
 home Wi-Fi ── en0  M2 MacBook Pro  en7 10.77.0.1 ── switch ─┬─ wyse-1  10.77.0.11
@@ -49,7 +49,7 @@ Which one: B keeps the test off the home network, and the cluster depends on the
 
 - **The home router** (A) gives out the addresses, with a reservation for each Wyse and one for the Mac's adapter, and takes the lab to the internet. It must not answer PXE; `relish netboot` refuses to start if it does. Time comes from Ubuntu's NTP servers through it (the image runs `systemd-timesyncd`), or from the router if its DHCP names one.
 - **The Mac** runs `relish netboot`, a ProxyDHCP beside the router's DHCP: it adds the boot file to the conversation and never hands out an address. `--mac` keeps it away from everything else on the home network that network-boots. That's the topology CI tests (`image/tests/relish-netboot-install.sh`). There's no `--dhcp` mode, and the lab doesn't need one (maintainer, 3 October 2026).
-- **The Mac as the router** (B): a fixed address on the adapter, dnsmasq for DHCP, and pf NAT out through the Wi-Fi, set up and undone by [`image/lab/mac/README.md`](../../image/lab/mac/README.md). relish refuses to start in B if anything else on the switch hands out addresses.
+- **The Mac as the router** (B): a fixed address on the adapter, dnsmasq for DHCP, and pf NAT out through the Wi-Fi, set up and undone by [`image/lab/mac/README.md`](../../../image/lab/mac/README.md). relish refuses to start in B if anything else on the switch hands out addresses.
 - **The switch**, any gigabit switch (a Netgear JGS524E in our lab), plugged into the home router in A and into nothing but the Mac and the Wyses in B, with spanning tree off. In A, four free ports on the router itself do as well. STP's listening delay outlasts PXE's DHCP timeout. Turn "green Ethernet" (EEE) off too if links flap.
 - **Ten Wyse 3040s** in the lab: x86_64, 2 GB, 8 GB eMMC, UEFI PXE on a Realtek RTL8111/8168. Some still hold ThinOS, some are blank. The gated run uses three of them, each with its own power supply (batches differ, 5 V or 12 V barrel).
 
@@ -190,7 +190,7 @@ relish wtf              # nothing to fix
 
 ## 5. Tour, then pull a cord
 
-The [five-minute tour](../manual/08_five-minute-tour.md) from `relish apply`, with the manual's two differences (ingress on port 80 of every node, say `curl -H 'Host: podinfo.localhost' http://192.168.1.11/`; pull a power cord instead of `relish local stop`). There are no workers to pull, so pull the cord of a voter that isn't the leader (`relish council` names the leader): two of three still make a majority, and the cluster carries on without an election. Wait a minute, plug it back, and wait until `relish nodes` shows three alive again before step 6 starts.
+The [five-minute tour](../../manual/08_five-minute-tour.md) from `relish apply`, with the manual's two differences (ingress on port 80 of every node, say `curl -H 'Host: podinfo.localhost' http://192.168.1.11/`; pull a power cord instead of `relish local stop`). There are no workers to pull, so pull the cord of a voter that isn't the leader (`relish council` names the leader): two of three still make a majority, and the cluster carries on without an election. Wait a minute, plug it back, and wait until `relish nodes` shows three alive again before step 6 starts.
 
 **Record:** the time per tour step against the laptop quickstart (deploy and image pull especially); which node you pulled; how long it took to come back and rejoin; whether the reboot hung (`dw_dmac`: a clean `systemctl reboot` on two units counts).
 
