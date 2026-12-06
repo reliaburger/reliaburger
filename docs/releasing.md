@@ -2044,8 +2044,9 @@ the real `curl … | sh` install against it on every host we advertise.
    soak ([#991](https://github.com/reliaburger/reliaburger/issues/991),
    above). `qualify-jobs-sustained.sh` runs it through the same soak,
    with the job campaign at the target load and a node-level fault in every
-   cycle (inter-node delay, a full disk, slow fsync). Faults stay node-level in
-   0.2.0 (D19-B): nothing targets an individual job. While slow fsync caps a
+   cycle (inter-node delay, a full disk, slow fsync). Faults stayed node-level in
+   0.2.0 (D19-B): nothing targeted an individual job until 0.4.0's job faults
+   (above). While slow fsync caps a
    node's writes at 20 IOPS, that node's agent-loop turns over the 1 s budget
    are recorded as info, not failures: a turn that journals there is slow by
    construction (#972). Every other node's turns, and that node's once the
@@ -2190,6 +2191,28 @@ the real `curl … | sh` install against it on every host we advertise.
    windows, recorded and not gated; if a fast tier shows less than 384 MiB
    on any node, cut or merge feature workloads before the final, since the
    gate tests the VM size users get.
+
+   From 0.4.0 every tier with cycles also runs one of Smoker's node and
+   disk faults a cycle, after the chaos slot and in turn: `relish fault
+   disk-io` on `soak-writer` at 1 Mbit/s, `node-pressure` (40% of the CPUs,
+   memory use up to 70%), `node-drain` and `node-kill`, each on a follower,
+   held for the schedule's fault hold, cleared by id and settled like any
+   other fault. The compressed schedule's four cycles and the final's eight
+   reach all four (`fault:smoker-*` in the inventory). Each records what it
+   did as an `effect:` event: the throttled `io.max`, the pressure helper's
+   cgroup, the killed node seen as anything but `alive`, and no new instance
+   placed on the drained node. The jobs tiers add a job fault after each
+   node fault, a kill of two running attempts of a long work run and a
+   30-second pause in turn (`fault:job-*`); the controller then reads every
+   result of the run it hit and checks each task finished exactly once, from
+   one grant, and that a kill was followed by a retry. The record's Jobs
+   section counts the job faults and the retries after them. The node gets
+   `saturate_capacity` and the pressure limits in `node.toml`, a deviation
+   the record lists. In 0.4.0's gate all of this is on probation
+   (`NEW_FAULTS_ON_PROBATION` in `sustained_check.py`): a missing item, an
+   effect not seen or a job-fault accounting problem is recorded, a failure
+   of class `probation`, and fails nothing. The settle after each fault and
+   the soak's own data checks are not on probation.
 
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from

@@ -620,6 +620,69 @@ The test that matters most here is the dullest one: with no feature files, every
 it was. The workloads the harness applies are byte for byte the template's, `--plan` prints
 the same lines, and the record has no new section. Features may only add.
 
+### Breaking a node the way Smoker does
+
+The soak had broken nodes for months: SIGKILL on Bun, power cuts, netem delay, a full disk,
+throttled fsync. None of those went through Smoker. The harness did them itself, with
+`limactl` and `tc` and `systemctl`, so the gate said nothing about whether `relish fault
+node-kill` does what the manual says. Smoker's node and disk faults sat at Beta for exactly
+that reason. The fix is the obvious one: make the soak use them.
+
+So every cycle now has a Smoker slot after the chaos slot, and it takes the four kinds in
+turn: `disk-io` on the volume writer, then `node-pressure`, `node-drain` and `node-kill` on
+a follower. Four cycles of the compressed schedule reach all four, and the final's eight
+reach each twice. The plan asked for two a cycle on the compressed schedule; one is enough,
+because the harness always finishes at least four compressed cycles, and a fast tier that
+waits less is a fast tier that stays fast. Node faults never aim at the leader. Smoker's
+own rail refuses that without `--include-leader`, and the leader-kill slot already covers
+losing it.
+
+Injecting a fault proves very little. A refused request would show up, but a fault that's
+accepted and then does nothing wouldn't. So each kind is read back from the node while it's
+held. A disk throttle shows up as a byte rate in some cgroup's `io.max`. Node pressure leaves
+its helper's cgroup under `/sys/fs/cgroup/reliaburger-chaos`. A killed node has to be seen
+by the others as something other than `alive`, so the harness asks another node's API every
+five seconds. A drained node must take no new instance: the harness lists every instance
+when the drain starts and again during it, and a new instance id on the drained node is a
+failure. (A restart keeps its id, so only a placement counts.) Each reading becomes an
+`effect:` event, which lands in the record's "Observed fault effects" table.
+
+Then the fault is cleared by its id, not left to expire, and the cluster has to settle
+under the soak's ordinary rules. That's the real test. A node that comes back from
+`node-kill` has been declared dead by its peers, which may have replaced its instances; the
+writer's data checks, the Redis counter and the policy checks all have to hold through
+that, exactly as they do after a power cut. The harness registers each instance on the
+killed node as a restart it may cause, so a crash-loop finding doesn't blame the product
+for the harness's own fault.
+
+The job campaign got its own faults. Until now nothing in the gate targeted a job: faults
+hit nodes, and jobs suffered along with everything else. In the jobs tiers, after each node
+fault, the harness picks a long work run from the controller's snapshot and either kills
+two of its running attempts or pauses it for 30 seconds. A kill goes to a run in a reusable
+executor, where a killed command is a failed attempt that retries under `max_attempts`. A
+runc run killed would become `Unknown` and wait for an operator's replay, which the power
+cuts already exercise. The harness writes a line to `jobs/job-faults.jsonl`, the
+controller attaches it to the run along with the run's retry count, and when the run
+drains the controller reads every one of its results, not the usual sample, and checks
+each task is there exactly once, from one grant, with a retry after every kill. The
+record's Jobs section says how many faults hit, how many runs were checked task by task and
+how many retries followed.
+
+All of it is new to 0.4.0's gate, so all of it starts on probation, the same rule the
+feature layer follows. The new inventory items show as `MISSING (probation)` rather than
+`MISSING`, and an effect that isn't seen, a fault that can't be injected or a problem in a
+faulted run's accounting is a failure of class `probation`: it's in the record, with its
+evidence bundle, and it fails nothing. What isn't on probation is the settle and the data
+checks. If a node that `node-kill` let back loses the writer's data, that's a bug in a
+feature we already call Ready, and the gate should stop on it.
+
+Some of this can only be judged in a real soak. Whether Lima's guests throttle a virtio
+disk through `io.max`, whether a node-kill's clear reaches the quiesced node through
+another node's API, and how long gossip takes to call a quiesced node dead are all facts
+about the running system, not the harness. The unit tests stub `relish` and the guests and
+check the slots ask for the right things in the right order; the first fast tier answers
+the rest.
+
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
 process, not just a container. You tell it a binary path and it runs it. Obviously you don't
