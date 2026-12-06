@@ -943,6 +943,12 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts",
+    "binary": "reliaburger::ebpf",
+    "test": "a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "confirmed_egress_retirement_survives_interrupted_adoption_record_cleanup",
     "binary": "reliaburger::ebpf",
     "test": "confirmed_egress_retirement_survives_interrupted_adoption_record_cleanup"
