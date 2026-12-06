@@ -731,6 +731,49 @@ One wrinkle for the record: `relish apps` shows an autoscaled app's `desired` as
 `replicas`, not the autoscaler's count, so the checker reads `scheduled_replicas` from
 `/v1/diagnostics/apps` instead. That's where the council keeps what it actually placed.
 
+### Checking what the soak already does
+
+Three Beta rows needed almost nothing new running: the pull-through cache, the event
+stream, and alerts. The soak already pulls BusyBox, Redis and podinfo from upstream, already
+injects nine kinds of chaos, and already drives the CPUs hard enough to fire `cpu_throttle`.
+Nobody was looking. The `observe` feature looks.
+
+The cache check reads each node's `/v1/images` at every heavy check and wants every pinned
+upstream image the soak applied under `cache/<registry>/…`, with both `linux/amd64` and
+`linux/arm64`. The list of images isn't written down anywhere: the hook greps the workloads
+the harness just wrote, so an image another feature adds gets checked too.
+
+The events check runs at the settle after each fault. It finds the harness's own record of
+the fault in `events.jsonl` and asks `relish events -o json` what the cluster recorded: a
+`fault` event for the right app and fault type after a chaos fault, a `deploy` event for
+`soak-identity` after a deploy-kill. For a Bun kill or a power-off it can only ask that
+every node answers, because the cluster records no event for either, and a restarted
+node's in-memory ring starts empty. That's a gap in the product, not in the check.
+
+Alerts needed a listener. `soak_alert_receiver.py` is a couple of hundred lines of
+standard-library Python that runs as a systemd unit on each guest. It verifies
+`X-Mayo-Signature-256`, writes one line per delivery and calls `fsync` before it answers,
+because the soak cuts power to these machines on purpose and a delivery Bun was told had
+arrived mustn't vanish. Each node posts to all three receivers, its own first. Why that
+order? Bun posts to its destinations one after another, three attempts each, so a
+powered-off receiver at the head of the list would hold every other delivery back by half a
+minute. A node's own receiver is up whenever the node is.
+
+Something has to fail on purpose, too. A job, `soak-observe-fail`, runs `false` every 15
+minutes, and every failed run in its history must reach a receiver as `job_run_failed`
+within 5 minutes. A run that ended within two minutes of a fault window is excused: a new
+leader doesn't announce runs that finished before it took over, and the leader-kill slot
+makes a new leader every cycle. The job campaign had to learn one rule for it. The drained
+cluster must hold no job's resources, so the drain disables `soak-observe-fail` alongside
+the campaign's own cron fixtures. And at the very last heavy check, once the drain has
+taken the load away, the hook waits up to 5 minutes for every firing alert to send its
+resolve.
+
+Matching deliveries took one more idea. Three receivers and three retries mean a single
+transition can arrive six times or more. The checker groups deliveries by sender, rule and
+labels, sorts them by the timestamp the sender stamped, and collapses repeats of the same
+status. What's left is the alert's real history, and its last word has to be `resolved`.
+
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
 process, not just a container. You tell it a binary path and it runs it. Obviously you don't
