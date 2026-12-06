@@ -678,5 +678,15 @@ class MtlsScript(unittest.TestCase):
         self.assertEqual((lines[-1]["ok"], lines[-1]["cserial"], lines[-1]["sserial"]), ("ok", renewed_a, renewed_b))
 
 
+class Teardown(unittest.TestCase):
+    """Dropped at setup, network deletes every app in network.toml, each in its namespace."""
+
+    def test_teardown_deletes_every_app_network_applies(self):
+        import test_soak_feature_layer as layer
+        deleted, result = layer.teardown_deletes("network")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(deleted, layer.workloads_in(FEATURE_TOML.read_text()))
+
+
 if __name__ == "__main__":
     unittest.main()

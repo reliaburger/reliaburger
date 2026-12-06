@@ -111,6 +111,13 @@ feature_observe_applied() {
     done
 }
 
+# Dropped at setup (feature-layer.sh): the job that fails on purpose goes,
+# so its failures stop. The receivers stay: the nodes' node.toml still
+# names them.
+feature_observe_teardown() {
+    feature_delete observe soak-observe-fail
+}
+
 feature_observe_collect() {
     local directory=$1 kind=$2
     observe_events "$directory"

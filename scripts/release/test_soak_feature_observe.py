@@ -563,5 +563,16 @@ mkdir -p "$evidence/again"; feature_observe_collect "$evidence/again" heavy
         self.assertEqual(result.returncode, 0, result.stdout)
 
 
+class Teardown(unittest.TestCase):
+    """Dropped at setup, observe deletes the job it fails on purpose."""
+
+    def test_teardown_deletes_the_job_observe_applies(self):
+        import test_soak_feature_layer as layer
+        deleted, result = layer.teardown_deletes("observe")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(deleted, layer.workloads_in(FEATURE_TOML.read_text()))
+        self.assertEqual(deleted, {("default", "soak-observe-fail")})
+
+
 if __name__ == "__main__":
     unittest.main()

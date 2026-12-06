@@ -2206,7 +2206,18 @@ the real `curl … | sh` install against it on every host we advertise.
    any other check, and its inventory items gate the final. In 0.4.0's gate
    a new check can be on probation (`PROBATION = True` in its module,
    maintainer decision, 5 December 2026): its failures are recorded and the
-   feature stays Beta, but the release doesn't fail. The record's Data
+   feature stays Beta, but the release doesn't fail. That holds at setup
+   too. A feature on probation whose `configure`, `want` or `applied` hook
+   fails is dropped, not fatal: the harness records a failure of class
+   `probation` (`feature-NAME`), lists the feature in the metadata's
+   `dropped_features` with the stage and the reason, and runs none of its
+   hooks again. The core's applies leave its TOML out. Once the cluster
+   runs, its `finish` hook runs and then `feature_NAME_teardown`, which
+   deletes the apps and jobs it applied, so a half-deployed app doesn't fail
+   the soak's own checks. The record gives the feature one row, "feature
+   dropped at setup: REASON", as FAIL (probation); its inventory items show
+   as `MISSING (probation)`, and its findings aren't evaluated. A feature
+   that isn't on probation still stops the setup. The record's Data
    section also gives each node's lowest `MemAvailable` outside fault
    windows, recorded and not gated; if a fast tier shows less than 384 MiB
    on any node, cut or merge feature workloads before the final, since the

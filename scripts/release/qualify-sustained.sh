@@ -2392,6 +2392,8 @@ if [ "$resume" = true ]; then
     discover
     [ "$(meta_get job_soak)" = True ] || fail '--resume needs a job-enabled campaign; start a fresh qualification for this harness'
     [ ! -f "$evidence/jobs/stop" ] || fail 'cannot resume a campaign already asked to drain'
+    # A feature dropped at setup stays dropped.
+    features_forget_dropped
     generation=$(meta_get generation); generation=${generation:-0}
     slo_generation=$(meta_get slo_generation); slo_generation=${slo_generation:-0}
     first_cycle=$(meta_get cycles); first_cycle=${first_cycle:-0}

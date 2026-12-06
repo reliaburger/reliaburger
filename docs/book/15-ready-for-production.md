@@ -610,6 +610,29 @@ the record now shows each node's lowest `MemAvailable` outside fault windows, re
 the heavy checks' memory reports. It's recorded, not gated: a fast pass below 384 MiB
 means cutting workloads before the final, not a failed release.
 
+Probation turned out to need a second half. The first fast soak with every feature in it
+stopped seven minutes in: the ingress feature's `applied` hook deploys two apps of its own,
+a product bug made one rollout fail (#2689), and the layer treated any setup failure as the
+end of the soak. One new check, on probation, had thrown away the whole run. So a setup
+failure now asks the same question a finding does. If the feature's module sets
+`PROBATION = True` (the shell greps for that line, the same one the checker reads), the
+harness drops the feature instead of stopping. It records a failure of class `probation`,
+takes the name out of the `soak_features` array, so none of its hooks runs again and the
+core's applies leave its TOML out, and lists it in the metadata's `dropped_features`. The
+checker then skips its findings, owes its inventory items on probation and gives it one
+row: "feature dropped at setup", with the reason, as `FAIL (probation)`.
+
+Dropping a feature mid-setup leaves something behind: the apps it already applied. A
+half-deployed app is exactly what `relish wtf` and the soak's own checks complain about,
+so a dropped feature would fail the run by the back door. Each feature that applies
+anything now has a `feature_NAME_teardown` hook, which calls `feature_delete` with the apps
+and jobs it owns. Each feature's tests run that hook against a fake `relish` and compare
+what it deleted with what its manifests apply, and that comparison found a bug straight
+away: the capacity teardown named `soak-autoscale` in the quota namespace, where it isn't.
+The configure stage is simpler, since nothing runs yet. The hook's settings for that node
+are taken back, which is another use of dynamic scoping: the layer saves the caller's
+`settings` array, and if the hook fails it assigns the saved copy back.
+
 The staged install got the same treatment in miniature. After the burger step it sources
 each `staged/NN-NAME.sh` under `scripts/release` in name order. A step file runs commands with the
 tour's own `step` helper, which adds a Tour row, and reports each thing it proves with

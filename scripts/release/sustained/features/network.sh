@@ -10,6 +10,12 @@ feature_network_want() {
     want+=(soak-net-target=2 soak-net-allowed=3 soak-net-denied=3 soak-egress=3 soak-mtls-a=3 soak-mtls-b=1)
 }
 
+# Dropped at setup (feature-layer.sh): every app in network.toml goes.
+feature_network_teardown() {
+    feature_delete network soak-net/soak-net-target soak-callers/soak-net-allowed soak-callers/soak-net-denied \
+        soak-net/soak-egress soak-mtls/soak-mtls-a soak-mtls/soak-mtls-b
+}
+
 # At each heavy check, every probe's lines since the last whole read, one
 # file per app. The checker drops lines it has already seen, so the reads
 # overlap rather than risk a gap.

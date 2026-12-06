@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 import sustained_check as checker
@@ -44,6 +45,42 @@ def define(bodies, *names):
 
 def bash(script, **kwargs):
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, **kwargs)
+
+
+def workloads_in(text):
+    """{(namespace, name)} for each app and job a manifest applies."""
+    config = tomllib.loads(text)
+    return {(table.get("namespace", "default"), name)
+            for kind in ("app", "job") for name, table in config.get(kind, {}).items()}
+
+
+def teardown_deletes(feature, extra=""):
+    """Run feature_FEATURE_teardown from the real feature's hooks with a fake
+    relish; return {(namespace, name)} for each `relish delete` it ran, and
+    the shell's result. EXTRA runs before the hook."""
+    layer = RELEASE / "sustained" / "feature-layer.sh"
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / "rel.log"
+        log.touch()
+        script = f"""set -euo pipefail
+evidence={directory}; features_dir={RELEASE / "sustained" / "features"}
+feature_checks_dir={RELEASE / "soak_features"}
+. "{layer}"
+soak_features=({feature})
+feature_load
+rel() {{ echo "$*" >> {log}; }}
+{extra}
+feature_{feature}_teardown
+"""
+        result = bash(script)
+        deleted = set()
+        for line in log.read_text().splitlines():
+            words = line.split()
+            if words[:1] != ["delete"]:
+                continue
+            namespace = words[words.index("--namespace") + 1] if "--namespace" in words else "default"
+            deleted.add((namespace, words[1]))
+        return deleted, result
 
 
 @contextlib.contextmanager
@@ -125,6 +162,7 @@ class HarnessHooks(unittest.TestCase):
             names = " ".join(features)
             script = f"""set -euo pipefail
 FIXTURE_LOG={log}; evidence={directory}; features_dir={FIXTURE / "sustained" / "features"}
+feature_checks_dir={FIXTURE / "soak_features"}
 . "{layer}"
 soak_features=({names})
 feature_load
@@ -193,6 +231,190 @@ setup_fail() {{ echo "setup_fail $*" >> {log}; exit 7; }}
         self.assertEqual(log, "0 0\n")
 
 
+def probation_checks(directory, *names):
+    """A soak_features directory in DIRECTORY where each of NAMES is on probation."""
+    checks = Path(directory) / "checks"
+    checks.mkdir()
+    for name in names:
+        (checks / f"{name}.py").write_text("# on probation\nPROBATION = True  # first gate\n")
+    return checks
+
+
+class ProbationSetup(unittest.TestCase):
+    """A feature on probation whose setup fails is dropped for the rest of the
+    run and recorded; any other feature's setup failure still stops the soak."""
+
+    bodies = shell_functions("qualify-sustained.sh")
+    harness = (RELEASE / "qualify-sustained.sh").read_text()
+    meta_function = re.search(r"^meta\(\) \{.*?^\}$", harness, re.M | re.S).group(0)
+
+    def run_layer(self, body, probation=("fixture",), features=("another", "fixture"), extra="", functions=()):
+        """Run BODY with the layer, the test feature and the harness's real
+        `meta`; return the log, the metadata and the shell's result."""
+        layer = RELEASE / "sustained" / "feature-layer.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "log"
+            log.touch()
+            checks = probation_checks(directory, *probation)
+            script = f"""set -euo pipefail
+FIXTURE_LOG={log}; evidence={directory}; features_dir={FIXTURE / "sustained" / "features"}
+feature_checks_dir={checks}
+. "{layer}"
+soak_features=({" ".join(features)})
+feature_load
+{self.meta_function}
+event() {{ echo "event $*" >> {log}; }}
+record_failure() {{ echo "record_failure $*" >> {log}; }}
+setup_fail() {{ echo "setup_fail $*" >> {log}; exit 7; }}
+rel() {{ echo "rel $*" >> {log}; }}
+{extra}
+{define(self.bodies, *functions)}
+{body}
+"""
+            result = bash(script)
+            metadata = Path(directory) / "metadata.json"
+            return log.read_text(), json.loads(metadata.read_text()) if metadata.exists() else {}, result
+
+    def test_on_probation_means_the_module_sets_probation_true(self):
+        log, _, result = self.run_layer(
+            'for name in fixture another missing; do\n'
+            '  if feature_on_probation "$name"; then echo "$name yes" >> "$FIXTURE_LOG"; '
+            'else echo "$name no" >> "$FIXTURE_LOG"; fi\ndone')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), ["fixture yes", "another no", "missing no"])
+
+    def test_a_probation_line_in_a_comment_or_set_false_is_not_probation(self):
+        layer = RELEASE / "sustained" / "feature-layer.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            for text in ("# PROBATION = True\n", "PROBATION = False\n", "PROBATION = Truthy\n"):
+                with self.subTest(text=text):
+                    (Path(directory) / "kitchen.py").write_text(text)
+                    result = bash(f'. "{layer}"\nfeature_checks_dir={directory}\nfeature_on_probation kitchen')
+                    self.assertNotEqual(result.returncode, 0)
+
+    def test_every_real_feature_is_on_probation_in_the_shells_eyes(self):
+        layer = RELEASE / "sustained" / "feature-layer.sh"
+        for module in sorted((RELEASE / "soak_features").glob("[a-z]*.py")):
+            with self.subTest(feature=module.stem):
+                result = bash(f'. "{layer}"\nfeature_checks_dir={RELEASE / "soak_features"}\n'
+                              f'feature_on_probation {module.stem}')
+                self.assertEqual(result.returncode, 0)
+
+    def test_a_probation_feature_that_fails_applied_is_dropped_and_the_setup_goes_on(self):
+        extra = 'feature_fixture_applied() { echo "applied" >> "$FIXTURE_LOG"; return 1; }'
+        log, metadata, result = self.run_layer(
+            'features_applied\necho "left ${soak_features[*]}" >> "$FIXTURE_LOG"', extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = log.splitlines()
+        self.assertNotIn("setup_fail", log)
+        self.assertEqual(lines[0], "applied")
+        self.assertTrue(lines[1].startswith(
+            "record_failure feature-fixture dropped at setup (applied): "
+            "feature fixture failed once the workloads were running"), lines[1])
+        self.assertTrue(lines[1].endswith(" probation"), lines[1])
+        self.assertIn("event --phase feature:fixture --verdict fail --detail dropped at setup (applied): "
+                      "feature fixture failed once the workloads were running", lines)
+        self.assertEqual(lines[-1], "left another")
+        self.assertEqual(metadata["dropped_features"], {"fixture": {
+            "stage": "applied", "reason": "feature fixture failed once the workloads were running"}})
+
+    def test_a_dropped_feature_finishes_then_tears_down_once_the_cluster_runs(self):
+        extra = 'feature_fixture_applied() { return 1; }'
+        log, _, result = self.run_layer("features_applied", extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = log.splitlines()
+        self.assertLess(lines.index("finish"), lines.index("teardown"))
+
+    def test_a_failing_teardown_is_a_harness_error_not_the_end_of_the_setup(self):
+        extra = 'feature_fixture_applied() { return 1; }\nfeature_fixture_teardown() { return 4; }'
+        log, _, result = self.run_layer('features_applied\necho survived >> "$FIXTURE_LOG"', extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("event --phase harness-error --target feature-fixture --exit 4 --detail teardown", log)
+        self.assertEqual(log.splitlines()[-1], "survived")
+
+    def test_a_dropped_features_later_hooks_never_run(self):
+        extra = 'feature_fixture_applied() { return 1; }'
+        log, _, result = self.run_layer(
+            'features_applied\n: > "$FIXTURE_LOG"\nwant=()\nfeatures_want\nfeatures_applied\n'
+            'features_collect "$evidence" heavy\nfeatures_finish\nfeatures_with cycle >> "$FIXTURE_LOG"\n'
+            'feature_manifests >> "$FIXTURE_LOG"\necho "want ${#want[@]}" >> "$FIXTURE_LOG"', extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), [f"{FIXTURE / 'sustained' / 'features' / 'another.toml'}", "want 0"])
+
+    def test_a_feature_not_on_probation_still_stops_the_setup(self):
+        extra = 'feature_another_applied() { return 1; }'
+        log, metadata, result = self.run_layer("features_applied", extra=extra)
+        self.assertEqual(result.returncode, 7)
+        self.assertIn("setup_fail feature another failed once the workloads were running", log)
+        self.assertNotIn("record_failure", log)
+        self.assertNotIn("dropped_features", metadata)
+
+    def test_a_probation_feature_that_cannot_configure_is_dropped_and_its_settings_with_it(self):
+        extra = 'feature_fixture_configure() { settings+=(fixture.half=1); return 1; }'
+        log, metadata, result = self.run_layer(
+            'settings=(a=1)\nfeatures_configure 2\necho "settings ${settings[*]}" >> "$FIXTURE_LOG"\n'
+            'echo "left ${soak_features[*]}" >> "$FIXTURE_LOG"', extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("settings a=1", log.splitlines())
+        self.assertIn("left another", log.splitlines())
+        self.assertEqual(metadata["dropped_features"]["fixture"]["stage"], "configure")
+        # Before the cluster runs there's nothing to finish or tear down.
+        self.assertNotIn("finish", log.splitlines())
+        self.assertNotIn("teardown", log.splitlines())
+
+    def test_a_probation_feature_whose_want_fails_is_dropped_and_its_counts_with_it(self):
+        extra = 'feature_fixture_want() { want+=(soak-fixture=3); return 1; }'
+        log, metadata, result = self.run_layer(
+            'want=(soak-writer=1)\nfeatures_want\necho "want ${want[*]}" >> "$FIXTURE_LOG"', extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("want soak-writer=1", log.splitlines())
+        self.assertEqual(metadata["dropped_features"]["fixture"]["stage"], "want")
+        self.assertIn("teardown", log.splitlines())
+
+    def test_each_drop_is_kept_beside_the_others(self):
+        _, metadata, result = self.run_layer(
+            'feature_drop fixture applied "one"\nfeature_drop another configure "two"', probation=("fixture", "another"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(metadata["dropped_features"], {"fixture": {"stage": "applied", "reason": "one"},
+                                                        "another": {"stage": "configure", "reason": "two"}})
+
+    def test_a_resumed_run_leaves_out_the_features_it_dropped(self):
+        log, _, result = self.run_layer(
+            'meta dropped_features \'json:{"fixture": {"stage": "applied", "reason": "r"}}\'\n'
+            'features_forget_dropped\necho "left ${soak_features[*]}" >> "$FIXTURE_LOG"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), ["left another"])
+        resume = self.harness[self.harness.index('if [ "$resume" = true ]; then'):self.harness.index("    start_run\n")]
+        self.assertIn("features_forget_dropped", resume)
+
+    def test_the_generation_reapply_leaves_a_dropped_features_manifest_out(self):
+        functions = ("jobs_applied", "soak_workloads", "write_workloads")
+        extra = (f"workloads_template={RELEASE / 'sustained' / 'soak-workloads.toml'}; tier=fast; generation=5; "
+                 f"slo_generation=2; repository={RELEASE.parent.parent}\nmkdir -p \"$evidence/jobs\"\nmeta_get() {{ :; }}")
+        log, _, result = self.run_layer(
+            'feature_drop fixture applied "rollout failed"\nwrite_workloads\n'
+            'cat "$evidence/workloads.toml" "$evidence/policies.toml" >> "$FIXTURE_LOG"',
+            extra=extra, functions=functions)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[app.soak-another]", log)
+        self.assertNotIn("[app.soak-fixture]", log)
+        self.assertNotIn("[policy.soak-fixture-policy]", log)
+        # Every core apply writes its manifest through soak_workloads, the
+        # generation roll's and the SLO rollout's among them.
+        self.assertIn("feature_manifests", self.bodies["soak_workloads"])
+        self.assertIn("write_workloads", self.bodies["slot_deploy_kill"])
+        self.assertIn("soak_workloads >", self.bodies["slo_rollout"])
+
+    def test_feature_delete_deletes_each_workload_in_its_namespace_and_tries_them_all(self):
+        extra = 'rel() { echo "rel $*" >> "$FIXTURE_LOG"; [ "$2" != broken ]; }'
+        log, _, result = self.run_layer(
+            'status=0\nfeature_delete fixture soak-a broken ns/soak-b || status=$?\n'
+            'echo "status $status" >> "$FIXTURE_LOG"', extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), ["rel delete soak-a", "rel delete broken",
+                                            "rel delete soak-b --namespace ns", "status 1"])
+
+
 class FeatureWorkloads(unittest.TestCase):
     """soak_workloads appends each feature's TOML, and its policies land in
     the policy manifest through the existing split."""
@@ -247,9 +469,10 @@ class FeatureWant(unittest.TestCase):
 
     bodies = shell_functions("qualify-sustained.sh")
 
-    def apply(self, running, features=("fixture",), tier="fast"):
+    def apply(self, running, features=("fixture",), tier="fast", probation=(), extra=""):
         layer = RELEASE / "sustained" / "feature-layer.sh"
         with tempfile.TemporaryDirectory() as directory:
+            checks = probation_checks(directory, *probation)
             log = Path(directory) / "log"
             log.touch()
             clock = Path(directory) / "clock"
@@ -261,6 +484,7 @@ class FeatureWant(unittest.TestCase):
             script = f"""set -euo pipefail
 FIXTURE_LOG={log}; evidence={directory}; features_dir={FIXTURE / "sustained" / "features"}
 podinfo=/dev/null; tier={tier}; generation=0; checker={RELEASE / "sustained_check.py"}
+feature_checks_dir={checks}
 mkdir -p "$evidence/config"
 . "{layer}"
 soak_features=({names})
@@ -276,6 +500,9 @@ event() {{ echo "event $*" >> {log}; }}
 sleep() {{ :; }}
 date() {{ now=$(( $(cat {clock}) + 200 )); echo "$now" > {clock}; echo "$now"; }}
 instances_json() {{ cat {directory}/instances.json; }}
+meta() {{ echo "meta $*" >> {log}; }}
+record_failure() {{ echo "record_failure $*" >> {log}; }}
+{extra}
 {define(self.bodies, "apply_workloads")}
 apply_workloads
 """
@@ -314,6 +541,22 @@ apply_workloads
         lines = log.splitlines()
         self.assertEqual(lines[0], "want")
         self.assertLess(lines.index("applied"), lines.index(next(line for line in lines if "--target workloads" in line)))
+
+    def test_a_probation_feature_that_fails_applied_is_dropped_and_the_workloads_are_ready(self):
+        extra = 'feature_fixture_applied() { echo "applied" >> "$FIXTURE_LOG"; return 1; }'
+        log, result = self.apply(dict(self.SOAK, **{"soak-fixture": 3}), probation=("fixture",), extra=extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = log.splitlines()
+        self.assertNotIn("setup_fail", log)
+        self.assertTrue(any(line.startswith("record_failure feature-fixture dropped at setup (applied)")
+                            for line in lines), log)
+        self.assertLess(lines.index("teardown"), lines.index(next(line for line in lines if "--target workloads" in line)))
+
+    def test_a_failing_applied_hook_off_probation_still_stops_the_setup(self):
+        extra = 'feature_fixture_applied() { return 1; }'
+        log, result = self.apply(dict(self.SOAK, **{"soak-fixture": 3}), extra=extra)
+        self.assertEqual(result.returncode, 7, log)
+        self.assertIn("setup_fail feature fixture failed once the workloads were running", log)
 
 
 class FeaturePlan(unittest.TestCase):
@@ -508,6 +751,46 @@ class FeatureChecks(unittest.TestCase):
         self.assertIn(f"| {TICK} | 8 | 0 | MISSING (probation) |", text)
         line = next((line for line in text.splitlines() if "missing from the execution inventory" in line), "")
         self.assertNotIn(TICK, line)
+
+    DROPPED = {"fixture": {"stage": "applied", "reason": "feature fixture failed once the workloads were running"}}
+
+    def test_a_dropped_features_findings_are_not_evaluated(self):
+        self.metadata(dropped_features=self.DROPPED)
+        code, verdict, _ = self.evaluate(self.snapshot("torn"))
+        self.assertEqual(code, 0)
+        self.assertNotIn("fixture", [item["check"] for item in verdict["findings"]])
+        self.assertNotIn("fixture", checker.load_state(self.evidence).get("features", {}))
+
+    def test_a_dropped_feature_has_one_gate_row_saying_why_and_it_fails_nothing(self):
+        self.metadata(dropped_features=self.DROPPED)
+        code, text = self.render()
+        self.assertIn("| fixture | setup (applied) | feature dropped at setup: feature fixture failed once the "
+                      "workloads were running | set up | FAIL (probation) |", text)
+        self.assertNotIn("fixture.txt read at every check", text)
+        self.assertIn("- fixture (probation): dropped at setup (applied): feature fixture failed once the "
+                      "workloads were running", text)
+        self.assertEqual(code, 0, text)
+        self.assertTrue(text.startswith("# Sustained soak (V02): PASS"), text[:200])
+
+    def test_a_dropped_features_items_are_missing_on_probation_in_a_final(self):
+        self.metadata(tier="final", schedule="full", duration_target=8 * 3600, dropped_features=self.DROPPED)
+        _, text = self.render()
+        self.assertIn(f"| {TICK} | 8 | 0 | MISSING (probation) |", text)
+        line = next((line for line in text.splitlines() if "missing from the execution inventory" in line), "")
+        self.assertNotIn(TICK, line)
+
+    def test_a_dropped_features_setup_failure_is_a_probation_failure_in_the_record(self):
+        self.metadata(dropped_features=self.DROPPED)
+        failure = self.evidence / "failures" / "1"
+        failure.mkdir(parents=True)
+        (failure / "summary.json").write_text(json.dumps(dict(
+            ts=NOW + 5, check="feature-fixture", detail="dropped at setup (applied): the rollout failed", slot="",
+            snapshot="", **{"class": "probation"}, cause="open", action="recorded on probation",
+            disposition="probation")))
+        code, text = self.render()
+        self.assertIn("| feature-fixture | dropped at setup (applied): the rollout failed | probation |", text)
+        self.assertIn("a soak feature's on probation", text)
+        self.assertEqual(code, 0, text)
 
     def test_no_features_leave_the_record_as_it_was(self):
         self.metadata(features=[])

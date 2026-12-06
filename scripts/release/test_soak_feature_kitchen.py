@@ -621,5 +621,15 @@ class Plan(unittest.TestCase):
                 self.assertGreaterEqual(len(slots), kitchen.required(metadata)["feature:kitchen:roll"])
 
 
+class Teardown(unittest.TestCase):
+    """Dropped at setup, the kitchen deletes both apps its template makes."""
+
+    def test_teardown_deletes_every_app_the_kitchen_applies(self):
+        import test_soak_feature_layer as layer
+        deleted, result = layer.teardown_deletes("kitchen")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(deleted, {("default", app) for app in expanded()["app"]})
+
+
 if __name__ == "__main__":
     unittest.main()

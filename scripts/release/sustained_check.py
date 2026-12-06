@@ -1318,6 +1318,11 @@ def suppress_repeats(state, findings, now):
 # PROBATION = True in a module (or probation=True on one finding or row)
 # records a failure without failing the run: a new check's first gate keeps
 # its feature at Beta instead (maintainer decision, 5 December 2026).
+#
+# A feature on probation whose setup failed is dropped for the rest of the
+# run (feature-layer.sh): metadata's `dropped_features` names it, with the
+# stage and the reason. Its findings aren't evaluated, its inventory items
+# are owed on probation, and its gates are one FAIL (probation) row saying why.
 
 FEATURE_DIRECTORY = Path(__file__).resolve().parent / "soak_features"
 FEATURE_NAME = re.compile(r"[a-z][a-z0-9_]*")
@@ -1354,6 +1359,12 @@ def active_features(metadata):
     return [(name, modules[name]) for name in sorted(metadata.get("features") or ()) if name in modules]
 
 
+def dropped_features(metadata):
+    """{name: {"stage": ..., "reason": ...}} for each feature dropped at setup."""
+    dropped = metadata.get("dropped_features")
+    return dropped if isinstance(dropped, dict) else {}
+
+
 def on_probation(module, item=None):
     default = getattr(module, "PROBATION", False) is True
     return bool((item or {}).get("probation", default))
@@ -1363,8 +1374,9 @@ def feature_findings(state, metadata, snapshot, now, fault_window):
     """Each listed feature's findings for SNAPSHOT. A failure on probation is
     kept in state (feature_probation) and reported as a warning."""
     result = []
+    dropped = dropped_features(metadata)
     for name, module in active_features(metadata):
-        if not hasattr(module, "findings"):
+        if not hasattr(module, "findings") or name in dropped:
             continue
         own = state.setdefault("features", {}).setdefault(name, {})
         try:
@@ -1396,8 +1408,9 @@ def feature_required(metadata):
 def feature_probation_items(metadata):
     """Inventory items owed by features on probation: missing, they fail nothing."""
     items = set()
+    dropped = dropped_features(metadata)
     for name, module in active_features(metadata):
-        if hasattr(module, "required") and on_probation(module):
+        if hasattr(module, "required") and (on_probation(module) or name in dropped):
             items.update(module.required(metadata))
     return items
 
@@ -1405,7 +1418,14 @@ def feature_probation_items(metadata):
 def feature_gates(state, metadata, elapsed):
     """Each listed feature's rows for the record, with a `probation` flag."""
     rows = []
+    dropped = dropped_features(metadata)
     for name, module in active_features(metadata):
+        if name in dropped:
+            setup = dropped[name]
+            rows.append(dict(feature=name, check=f"setup ({setup.get('stage', 'unknown')})",
+                             observed=f"feature dropped at setup: {setup.get('reason', 'no reason given')}",
+                             required="set up", verdict="FAIL", probation=True))
+            continue
         if not hasattr(module, "gates"):
             continue
         try:
@@ -1436,7 +1456,12 @@ def feature_lines(state, metadata, rows):
         lines.append("| none | no feature reported a measure | | | |")
     lines.append("")
     probation = state.get("feature_probation", {})
+    dropped = dropped_features(metadata)
     for name in names:
+        if name in dropped:
+            reason = str(dropped[name].get("reason", "")).replace("\n", " ")[:300]
+            lines.append(f"- {name} (probation): dropped at setup ({dropped[name].get('stage', 'unknown')}): "
+                         f"{reason}. Its hooks stopped there and its findings weren't evaluated.")
         for entry in probation.get(name, {}).values():
             where = f" on {entry['target']}" if entry.get("target") else ""
             times = "time" if entry["count"] == 1 else "times"
@@ -1444,7 +1469,7 @@ def feature_lines(state, metadata, rows):
             detail = str(entry.get("last", "")).replace("\n", " ")[:300]
             lines.append(f"- {name} (probation): `{entry['check']}`{where} failed {entry['count']} {times}, "
                          f"first at {first} UTC: {detail}")
-    if any(probation.get(name) for name in names):
+    if any(probation.get(name) or name in dropped for name in names):
         lines.append("")
     return lines
 
@@ -2666,7 +2691,8 @@ def render(evidence, record):
                          f"{row.get('cause', 'open')} | {row.get('action', 'open')} |")
         if any(row.get("disposition") == "probation" for row in failures):
             lines += ["", "A failure of class `probation` is a new check's (Smoker's node and disk faults, the job "
-                          "faults): recorded, and it fails nothing at this gate."]
+                          "faults, or a soak feature's on probation whose setup failed): recorded, and it fails "
+                          "nothing at this gate."]
     else:
         lines.append("None.")
     lines.append("")

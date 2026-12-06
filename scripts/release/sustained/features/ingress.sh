@@ -296,3 +296,9 @@ feature_ingress_collect() {
 feature_ingress_finish() {
     ingress_probe stop --dir "$evidence/ingress"
 }
+
+# Dropped at setup (feature-layer.sh), after the finish has stopped the
+# probe: both apps go, so a failed rollout doesn't fail the soak's own checks.
+feature_ingress_teardown() {
+    feature_delete ingress soak-ws soak-bluegreen
+}

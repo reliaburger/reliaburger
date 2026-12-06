@@ -35,3 +35,7 @@ feature_fixture_collect() {
 feature_fixture_finish() {
     echo "finish" >> "$FIXTURE_LOG"
 }
+
+feature_fixture_teardown() {
+    echo "teardown" >> "$FIXTURE_LOG"
+}

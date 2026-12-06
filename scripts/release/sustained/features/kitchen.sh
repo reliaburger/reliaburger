@@ -146,6 +146,12 @@ feature_kitchen_plan() {
     echo feature:kitchen:roll
 }
 
+# Dropped at setup (feature-layer.sh): both apps go, so a half-rolled
+# kitchen can't fail the soak's own checks.
+feature_kitchen_teardown() {
+    feature_delete kitchen soak-kitchen soak-pantry
+}
+
 # At each heavy check: the rolls so far, and from every node that's up the
 # probe of its soak-kitchen instance and the node's own view.
 feature_kitchen_collect() {
