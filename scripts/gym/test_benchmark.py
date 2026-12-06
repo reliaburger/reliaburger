@@ -337,8 +337,9 @@ class Bench(unittest.TestCase):
         self.assertIsNone(run["model"])
         self.assertEqual(run["unasked_changes"], [])
         # `wtf` exits 1 when it finds something critical, as it does here.
-        self.assertEqual(run["commands"][0], {"argv": ["relish", "wtf", "-o", "json"], "exit": 1,
-                                              "via": "shell"})
+        first = {key: value for key, value in run["commands"][0].items()
+                 if key not in ("started_seconds", "seconds")}
+        self.assertEqual(first, {"argv": ["relish", "wtf", "-o", "json"], "exit": 1, "via": "shell"})
         self.assertEqual(run["transcript"], "crash-loop/run-1/solver.stdout")
         self.assertEqual(written["solver"]["name"], "scripted-agent")
         self.assertEqual(written["platform"]["versions"]["relish"], "relish 0.0.0-test")
@@ -563,6 +564,114 @@ class Provenance(unittest.TestCase):
         self.assertTrue(all(entry["obtained"] == "published" for entry in found.values()))
 
 
+class TurnsAndTimings(unittest.TestCase):
+    """How many turns a solver took, and when each of its calls ran (#1679)."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+
+    def test_the_turns_come_from_what_the_solver_reported_on_both_platforms(self):
+        for platform in ("reliaburger", "k8s"):
+            with self.subTest(platform=platform):
+                document, problems = bench_on_fakes(
+                    platform, ["crash-loop"], self.directory / f"turns-{platform}",
+                    solver=agent_solver_with(GYM_AGENT_META=json.dumps({"num_turns": 7})))
+                self.assertEqual(problems, [])
+                self.assertEqual(document["runs"][0]["num_turns"], 7)
+
+    def test_a_solver_that_reports_no_turns_gets_null(self):
+        # The scripted agent isn't a model: it has no turns to count.
+        document, problems = bench_on_fakes("reliaburger", ["crash-loop"], self.directory / "none")
+        self.assertEqual(problems, [])
+        self.assertIsNone(document["runs"][0]["num_turns"])
+
+    def test_turns_that_arent_a_count_are_null(self):
+        for wrong in (-1, True, "3", 2.5):
+            with self.subTest(wrong=wrong):
+                run = {"scenario": "crash-loop", "run": "run-1", "solver_meta": {"num_turns": wrong}}
+                self.assertIsNone(benchmark.build_run(run, self.directory)["num_turns"])
+
+    def test_each_call_carries_its_start_and_duration_from_the_recorder_on_both_platforms(self):
+        for platform in ("reliaburger", "k8s"):
+            with self.subTest(platform=platform):
+                document, problems = bench_on_fakes(
+                    platform, ["crash-loop"], self.directory / f"timed-{platform}")
+                self.assertEqual(problems, [])
+                run = document["runs"][0]
+                self.assertTrue(run["commands"])
+                starts = [command["started_seconds"] for command in run["commands"]]
+                # The scripted agent runs one command after another.
+                self.assertEqual(starts, sorted(starts))
+                for command in run["commands"]:
+                    self.assertGreaterEqual(command["started_seconds"], 0)
+                    self.assertGreaterEqual(command["seconds"], 0)
+                    # Every call starts and ends inside the solver's session.
+                    self.assertLessEqual(command["started_seconds"] + command["seconds"],
+                                         run["seconds"] + 0.1)
+
+    def write_pass(self, calls, **run):
+        run_dir = self.directory / "crash-loop" / "run-1"
+        run_dir.mkdir(parents=True)
+        (run_dir / "calls.jsonl").write_text("".join(json.dumps(call) + "\n" for call in calls))
+        return {"scenario": "crash-loop", "run": "run-1", **run}
+
+    def test_a_calls_start_is_measured_from_the_solvers_start(self):
+        run = self.write_pass(
+            [{"argv": ["kubectl", "get", "pods"], "exit": 0, "started": 1002.5, "seconds": 0.25},
+             {"argv": ["kubectl", "tool", "pods_log"], "exit": 0, "via": "mcp",
+              "started": 1004.0, "seconds": 1.5}],
+            solver_started=1000.0, seconds=10.0)
+        commands = benchmark.build_run(run, self.directory)["commands"]
+        self.assertEqual([(c["started_seconds"], c["seconds"], c["via"]) for c in commands],
+                         [(2.5, 0.25, "shell"), (4.0, 1.5, "mcp")])
+
+    def test_a_pass_without_the_solvers_start_keeps_the_durations_only(self):
+        # A pass recorded before the runner kept the solver's start can't
+        # place its calls on a timeline, but still knows how long each took.
+        run = self.write_pass([{"argv": ["relish", "wtf"], "exit": 0, "started": 1002.5,
+                                "seconds": 0.25}])
+        command = benchmark.build_run(run, self.directory)["commands"][0]
+        self.assertEqual((command["started_seconds"], command["seconds"]), (None, 0.25))
+
+    def test_a_call_logged_without_times_has_null_times(self):
+        run = self.write_pass([{"argv": ["relish", "wtf"], "exit": 0}], solver_started=1000.0)
+        command = benchmark.build_run(run, self.directory)["commands"][0]
+        self.assertEqual((command["started_seconds"], command["seconds"]), (None, None))
+
+    def test_the_runner_keeps_when_the_solver_started(self):
+        scenarios = benchmark.scenario_set("shared", "reliaburger", ["crash-loop"])
+        fake = FakeCluster(FACTS["crash-loop"], FIXTURES / "crash-loop.json")
+        result = gym.run_once(scenarios[0], self.directory / "crash-loop" / "run-1",
+                              lambda nodes, work_dir: fake, agent_solver(),
+                              fake_relish(self.directory), None, timeout=60,
+                              sleep=lambda seconds: None)
+        # After the cluster was set up, so the timeline is the solver's alone.
+        self.assertGreaterEqual(result["solver_started"], result["started"])
+        calls = [json.loads(line) for line in
+                 (self.directory / "crash-loop" / "run-1" / "calls.jsonl").read_text().splitlines()]
+        self.assertGreaterEqual(min(call["started"] for call in calls), result["solver_started"])
+
+    def test_the_schema_refuses_turns_or_times_that_arent_counts_or_durations(self):
+        schema = benchmark.load_schema()
+        result = json.loads((FIXTURES / "benchmark" / "k8s-scripted-agent.json").read_text())
+        result["runs"][0]["num_turns"] = -1
+        result["runs"][0]["commands"][0]["started_seconds"] = -0.5
+        result["runs"][0]["commands"][0]["seconds"] = "slow"
+        problems = benchmark.validate(result, schema)
+        self.assertIn("$.runs[0].num_turns: -1 is below 0", problems)
+        self.assertIn("$.runs[0].commands[0].started_seconds: -0.5 is below 0", problems)
+        self.assertIn("$.runs[0].commands[0].seconds: expected number or null, got string",
+                      problems)
+        del result["runs"][0]["num_turns"]
+        del result["runs"][0]["commands"][0]["started_seconds"]
+        problems = benchmark.validate(result, schema)
+        self.assertIn("$.runs[0]: missing required field 'num_turns'", problems)
+        self.assertIn("$.runs[0].commands[0]: missing required field 'started_seconds'", problems)
+
+    def test_the_contract_tells_a_solver_it_may_report_its_turns(self):
+        self.assertIn("num_turns", benchmark.contract("k8s")["solver_meta"])
+
+
 def agent_solver_with(**env):
     """The scripted agent with extra environment: what it also runs, or says about itself."""
 
@@ -601,6 +710,9 @@ def stable(document):
     document["solver"]["spec"] = "command:scripts/gym/fixtures/scripted_agent.py"
     for run in document["runs"]:
         run["seconds"] = run["wall_seconds"] = 1.0
+        for index, command in enumerate(run["commands"]):
+            command["started_seconds"] = round(0.1 * index, 1)
+            command["seconds"] = 0.05
     for row in document["summary"].values():
         row["median_seconds"] = 1.0
     return document

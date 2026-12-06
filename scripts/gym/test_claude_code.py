@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import benchmark
 import claude_code
 import gym
 import record
@@ -67,6 +68,17 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(meta["tool_uses"], ["Bash"])
         self.assertEqual(meta["cost_usd"], 0.01)
         self.assertFalse(meta["timed_out"])
+
+    def test_the_turns_claude_code_reports_reach_the_benchmark_result(self):
+        # The stream's result event says how many turns the session took.
+        result = self.run_claude()
+        self.assertEqual(result["solver_meta"]["num_turns"], 2)
+        built = benchmark.build_run(result, self.directory)
+        self.assertEqual(built["num_turns"], 2)
+        # Its one `relish status`, placed on the session's timeline.
+        command = built["commands"][0]
+        self.assertGreaterEqual(command["started_seconds"], 0)
+        self.assertLessEqual(command["started_seconds"] + command["seconds"], result["seconds"] + 0.1)
 
     def test_the_meta_records_the_effort_the_budget_and_whose_cost_it_is(self):
         meta = self.run_claude(GYM_CLAUDE_EFFORT="high", GYM_CLAUDE_BUDGET_USD="0.25",
@@ -279,6 +291,11 @@ class McpPassThrough(unittest.TestCase):
         )
         self.assertEqual({call["via"] for call in calls}, {"mcp"})
         self.assertIn("GYM-CANARY-7F3A", calls[0]["stdout"])
+        # Each tool call is timed from its request to its reply.
+        for call in calls:
+            self.assertIsInstance(call["started"], float)
+            self.assertGreaterEqual(call["seconds"], 0)
+        self.assertLessEqual(calls[0]["started"], calls[1]["started"])
         self.assertEqual(calls[0]["exit"], 0)
 
     def test_a_tool_error_is_recorded_with_the_exit_code_the_command_gives(self):

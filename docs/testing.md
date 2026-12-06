@@ -1650,8 +1650,8 @@ record holds ([`test_compare.py`](../scripts/gym/test_compare.py)).
 something anyone can run against any agent, on either platform.
 [`benchmark.py`](../scripts/gym/benchmark.py) holds the any-agent contract
 (version 1: the prompt on stdin, `relish` or `kubectl` on `PATH`,
-`GYM_ANSWER`, the optional `GYM_SOLVER_META` with the model, tokens and
-cost), the result schema
+`GYM_ANSWER`, the optional `GYM_SOLVER_META` with the model, tokens, turns
+and cost), the result schema
 ([`schema/benchmark-result.v1.json`](../scripts/gym/schema/benchmark-result.v1.json),
 `gym-benchmark-v1`) and a standard-library validator for the subset of JSON
 Schema it uses. The benchmark set is `shared`, the scenarios with a port on

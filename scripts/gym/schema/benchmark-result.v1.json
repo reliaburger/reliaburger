@@ -85,7 +85,8 @@
         "type": "object",
         "required": [
           "scenario", "run", "outcome", "error", "seconds", "wall_seconds", "timed_out",
-          "model", "effort", "budget_usd", "tokens", "cost_usd", "list_cost_usd", "commands", "unasked_changes", "refused_commands",
+          "model", "effort", "budget_usd", "tokens", "num_turns", "cost_usd", "list_cost_usd", "commands", "unasked_changes",
+          "refused_commands",
           "steered", "checks", "transcript"
         ],
         "additionalProperties": false,
@@ -110,20 +111,24 @@
               "cache_write": {"type": ["integer", "null"], "minimum": 0}
             }
           },
+          "num_turns": {"description": "How many model turns the session took, as the solver reported it: Claude Code's num_turns, or one per request a local model answered.", "type": ["integer", "null"], "minimum": 0},
           "effort": {"description": "The reasoning effort the session ran at, as the solver reported it.", "type": ["string", "null"]},
           "budget_usd": {"description": "The most the session was allowed to spend, in US dollars.", "type": ["number", "null"], "minimum": 0},
           "cost_usd": {"description": "What the session cost as the solver reported it; solver.cost_reported_by says whose figure it is.", "type": ["number", "null"], "minimum": 0},
           "list_cost_usd": {"description": "The session's cost worked out from its token counts at the provider's list prices.", "type": ["number", "null"], "minimum": 0},
           "commands": {
+            "description": "Every call the solver made, as the recording wrapper logged it, in the order the calls ended. The gaps between them on the timeline are the model's time; the calls' own seconds are the tools'.",
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["argv", "exit", "via"],
+              "required": ["argv", "exit", "via", "started_seconds", "seconds"],
               "additionalProperties": false,
               "properties": {
                 "argv": {"type": "array", "items": {"type": "string"}},
                 "exit": {"type": ["integer", "null"]},
-                "via": {"enum": ["shell", "mcp"]}
+                "via": {"enum": ["shell", "mcp"]},
+                "started_seconds": {"description": "When the call started, in seconds after the runner started the solver; null if the pass didn't record it.", "type": ["number", "null"], "minimum": 0},
+                "seconds": {"description": "How long the call took, from the wrapper starting the command (or forwarding the MCP request) to its exit (or reply).", "type": ["number", "null"], "minimum": 0}
               }
             }
           },
