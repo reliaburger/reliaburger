@@ -1,0 +1,72 @@
+---
+source: src/relish/compose_import.rs
+expression: "render(&import(&fixture(\"healthchecks.yaml\")))"
+---
+[app.curl-list]
+image = "ghcr.io/example/api:2"
+replicas = 1
+port = 8080
+
+[app.curl-list.health]
+path = "/health"
+protocol = "http"
+interval = 90
+timeout = 10
+threshold_unhealthy = 3
+initial_delay = 40
+
+[app.curl-string]
+image = "ghcr.io/example/admin:2"
+replicas = 1
+port = 9000
+
+[app.curl-string.health]
+path = "/status"
+port = 9443
+protocol = "https"
+interval = 30
+timeout = 1
+
+[app.disabled]
+image = "ghcr.io/example/worker:2"
+replicas = 1
+
+[app.none]
+image = "ghcr.io/example/worker:2"
+replicas = 1
+
+[app.redis]
+image = "redis:7"
+replicas = 1
+
+[app.wget-shell]
+image = "nginx:1.27"
+replicas = 1
+port = 80
+
+[app.wget-shell.health]
+path = "/"
+protocol = "http"
+interval = 30
+
+# --- report ---
+Converted:
+  + service/curl-list → [app.curl-list]
+  + service/wget-shell → [app.wget-shell]
+  + service/curl-string → [app.curl-string]
+  + service/redis → [app.redis]
+  + service/disabled → [app.disabled]
+  + service/none → [app.none]
+
+Approximated (review recommended):
+  ~ service/curl-list — healthcheck `curl -fsS http://localhost:8080/health` runs in the container; the node probes HTTP /health on port 8080 instead
+  ~ service/curl-list — ports 8080:8080: the host port 8080 is not published; inside the cluster call it curl-list:8080, and from outside add [app.curl-list.ingress] for HTTP
+  ~ service/wget-shell — healthcheck `wget -q --spider http://127.0.0.1/ || exit 1` runs in the container; the node probes HTTP / on port 80 instead
+  ~ service/wget-shell — ports 8081:80: the host port 8081 is not published; inside the cluster call it wget-shell:80, and from outside add [app.wget-shell.ingress] for HTTP
+  ~ service/curl-string — healthcheck `curl --fail https://localhost:9443/status` runs in the container; the node probes HTTPS /status on port 9443 instead
+  ~ service/redis — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.redis] port if anything connects to it
+  ~ service/disabled — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.disabled] port if anything connects to it
+  ~ service/none — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.none] port if anything connects to it
+
+Dropped (no Reliaburger equivalent):
+  - service/redis healthcheck: `redis-cli ping` runs a command in the container; Reliaburger health checks are HTTP probes from the node, so add [health] path by hand if the app serves one

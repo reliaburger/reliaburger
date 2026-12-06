@@ -1,0 +1,24 @@
+# Environment from files beside the Compose file, with `environment`
+# overriding them, as Compose does.
+services:
+  api:
+    image: ghcr.io/example/api:3
+    env_file:
+      - common.env
+      - api.env
+    environment:
+      LOG_LEVEL: debug
+    ports: ["3000:3000"]
+
+  worker:
+    image: ghcr.io/example/api:3
+    command: npm run worker
+    env_file: common.env
+
+  optional:
+    image: ghcr.io/example/api:3
+    env_file:
+      - path: common.env
+      - path: local.env
+        required: false
+      - missing.env
