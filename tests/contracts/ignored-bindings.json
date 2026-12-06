@@ -931,6 +931,12 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries",
+    "binary": "reliaburger::ebpf",
+    "test": "a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "confirmed_egress_retirement_survives_interrupted_adoption_record_cleanup",
     "binary": "reliaburger::ebpf",
     "test": "confirmed_egress_retirement_survives_interrupted_adoption_record_cleanup"

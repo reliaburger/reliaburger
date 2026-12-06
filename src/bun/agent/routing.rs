@@ -294,12 +294,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // `allow_from` grants (#1426). Only sidecars that should be running
         // beside a started instance are asked about.
         let mut pairs: Vec<((String, String), InstanceId, bool)> = Vec::new();
-        let mut sidecar_ids: Vec<((String, String), InstanceId)> = Vec::new();
+        let mut sidecar_ids: Vec<((String, String), InstanceId, InstanceId)> = Vec::new();
         for instance in self.supervisor.list_instances() {
             let key = (instance.namespace.clone(), instance.app_name.clone());
             if sidecars::runs_beside(instance.state) {
                 for sidecar in self.sidecars.running_beside(&instance.id) {
-                    sidecar_ids.push((key.clone(), sidecar));
+                    sidecar_ids.push((key.clone(), instance.id.clone(), sidecar));
                 }
             }
             pairs.push((key, instance.id.clone(), instance.is_being_created()));
@@ -347,12 +347,22 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // just restarted) is bound on a later tick: until then it keeps the
         // sync stale, so the tick tries again.
         let mut sidecar_unbound = false;
-        for (key, id) in sidecar_ids {
+        let mut live_sidecars: std::collections::HashMap<
+            InstanceId,
+            ((String, String), std::collections::BTreeSet<u64>),
+        > = std::collections::HashMap::new();
+        for (key, parent, id) in sidecar_ids {
             let cgroup =
                 tokio::time::timeout_at(deadline, self.supervisor.grill().workload_cgroup(&id))
                     .await;
             match cgroup {
-                Ok(Ok(Some(cgroup))) => cgroup_ids.entry(key).or_default().push(cgroup),
+                Ok(Ok(Some(cgroup))) => {
+                    live_sidecars
+                        .entry(parent)
+                        .or_insert_with(|| (key, std::collections::BTreeSet::new()))
+                        .1
+                        .insert(cgroup);
+                }
                 Ok(Ok(None)) | Ok(Err(crate::grill::GrillError::NotFound { .. })) => {
                     sidecar_unbound = true;
                 }
@@ -368,6 +378,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     );
                     return;
                 }
+            }
+        }
+        match self
+            .record_sidecar_sources(live_sidecars, &mut cgroup_ids, deadline)
+            .await
+        {
+            Ok(pending) => sidecar_unbound |= pending,
+            Err(error) => {
+                crate::diag!("sesame: sidecar source ownership was not recorded: {error}");
+                return;
             }
         }
 
@@ -455,6 +475,82 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             self.namespace_firewall_stale = sidecar_unbound;
         }
         self.apply_isolation_rules(isolation);
+    }
+
+    /// Bind each instance's live sidecar cgroups (`live`) under its app's
+    /// identity in `cgroup_ids`, once its source owner records them
+    /// (#2693). The owner records a sidecar's cgroup before its first
+    /// entry is written, and keeps an old one until reconciliation has
+    /// deleted its entries, so a restarted Bun accounts for every entry it
+    /// finds. An instance with no source owner has nothing to record them
+    /// under, and its sidecars are bound as its own cgroup is. `true` means
+    /// something is left for a later sync: a sidecar whose record hasn't
+    /// landed yet, or a departed cgroup still to drop from a record.
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    async fn record_sidecar_sources(
+        &mut self,
+        mut live: std::collections::HashMap<
+            InstanceId,
+            ((String, String), std::collections::BTreeSet<u64>),
+        >,
+        cgroup_ids: &mut std::collections::HashMap<(String, String), Vec<u64>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, BunError> {
+        use super::discovery_ownership::Landing;
+        // Owners with sidecar cgroups recorded and none live, too: a record
+        // shrinks only here.
+        let mut parents: Vec<InstanceId> = live.keys().cloned().collect();
+        parents.extend(
+            self.egress_bindings
+                .iter()
+                .filter(|(id, owner)| {
+                    owner.phase == PolicyPhase::Owned
+                        && !owner.sidecar_cgroups.is_empty()
+                        && !live.contains_key(*id)
+                })
+                .map(|(id, _)| id.clone()),
+        );
+        let mut pending = false;
+        for parent in parents {
+            let (key, sidecars) = live.remove(&parent).unwrap_or_default();
+            let Some(mut owner) = self
+                .egress_bindings
+                .get(&parent)
+                .filter(|owner| {
+                    owner.phase == PolicyPhase::Owned && owner.source_namespace.is_some()
+                })
+                .cloned()
+            else {
+                cgroup_ids.entry(key).or_default().extend(sidecars);
+                continue;
+            };
+            let record = crate::bun::egress_owners::sidecar_cgroups_to_record(
+                &owner.sidecar_cgroups,
+                &sidecars,
+                &self.cgroup_ns_bpf_keys,
+            );
+            pending |= !record.is_subset(&sidecars);
+            if record != owner.sidecar_cgroups {
+                owner.sidecar_cgroups = record;
+                let landing = self
+                    .checkpoint_egress_owner(&parent, Some(owner), Some(deadline))
+                    .await?;
+                pending |= landing == Landing::InFlight;
+            }
+            let recorded = self
+                .egress_bindings
+                .get(&parent)
+                .map(|owner| owner.sidecar_cgroups.clone())
+                .unwrap_or_default();
+            for cgroup in sidecars {
+                if recorded.contains(&cgroup) {
+                    cgroup_ids.entry(key.clone()).or_default().push(cgroup);
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        Ok(pending)
     }
 
     /// Every local workload address and its owner: each instance with its
