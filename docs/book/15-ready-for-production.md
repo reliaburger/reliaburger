@@ -620,6 +620,56 @@ The test that matters most here is the dullest one: with no feature files, every
 it was. The workloads the harness applies are byte for byte the template's, `--plan` prints
 the same lines, and the record has no new section. Features may only add.
 
+### Quotas and autoscaling, under load and on schedule
+
+The first features through the new door were namespace quotas and autoscaling (the
+`capacity` feature). The plan said: put a quota on a namespace, park an over-quota app in it
+for the whole soak, and burn CPU in an autoscaled app with `relish fault cpu`. Both halves
+fell over as soon as we read the code.
+
+The over-quota app first. `relish apply` accepts an app that doesn't fit its namespace's
+quota; the scheduler just doesn't place it, and `relish wtf` raises a `quota-blocked`
+warning. The soak fails on any warning that lasts ten minutes. A permanently blocked app
+would have failed every soak, on purpose. So the over-quota app lives for a minute: once a
+cycle the harness applies `soak-quota-over` (three replicas into a namespace with room for
+two), samples until the council says the quota blocks it, looks once more to be sure the
+next scheduling pass didn't place it, then deletes it. Its sibling `soak-quota-fits`, one
+replica, runs the whole soak, and every settle and heavy check makes sure it's running and
+that nothing in `soak-quota` runs more than two instances. An over-quota instance fails the
+check even inside a fault window: a quota that leaks while a leader dies is exactly the bug
+we're looking for.
+
+Then the CPU fault. `relish fault cpu web 50%` sounds like "burn half a core in `web`", and
+the chaos chapter of the manual says "burn CPU in the cgroup". It doesn't burn anything.
+Smoker lowers the cgroup's `cpu.max`, so the app gets *less* CPU. That's a fine fault (a
+starved app) and a useless load generator: an autoscaler that sees less usage scales down,
+if anything. So the app makes its own load. `soak-autoscale` idles until a file called
+`/tmp/burn` appears, then spins for four minutes, and the harness creates the file with
+`relish exec soak-autoscale touch /tmp/burn`.
+
+The numbers are chosen so the right answer is exactly one scale-up. The app asks for 50
+millicores and is limited to the same, so the spinning replica runs at 100% of its request.
+With one replica the average is 100%; with two it's 50%. The target is 60%: one replica is
+over it, so the autoscaler wants `ceil(1 × 100 / 60) = 2`. Two replicas are under it, but a
+scale-down needs the average below 80% of the target (48%), so two stay two. When the spin
+stops, the average drops to nothing and the app goes back to one. A third replica, or a
+two-one-two while it spins, is a flap, and the checker counts every rise that follows a
+fall. A spin at 5% of one core costs the 2 GiB VMs nothing, which matters when eight
+features share them.
+
+The slot waits for all this with the harness's own `wait_until`, which keeps the heavy
+checks and the certificate rotations on schedule while the probe sleeps, and writes what it
+saw to a timeline file, one JSON object a line. The shell decides nothing: it knows when to
+stop waiting, and that's all. The finished timeline moves into the next snapshot, where
+`soak_features/capacity.py` judges it once (up within five minutes of the spin starting,
+back to one within fifteen of it ending) and counts it for the record's four rows. A
+compressed run does an autoscale episode every other cycle, since each one takes about
+seven minutes of a ten-minute cycle; the hourly schedule does one every cycle.
+
+One wrinkle for the record: `relish apps` shows an autoscaled app's `desired` as the file's
+`replicas`, not the autoscaler's count, so the checker reads `scheduled_replicas` from
+`/v1/diagnostics/apps` instead. That's where the council keeps what it actually placed.
+
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
 process, not just a container. You tell it a binary path and it runs it. Obviously you don't
