@@ -290,6 +290,17 @@ with a registry entry naming its process and that process's start time.
 Give a new test's namespaces one of those prefixes and claim them. The
 library's unit tests include the same file under `#[cfg(test)]`.
 
+### The shared Lima VM
+
+On the maintainer's Macs, the Lima VM `reliaburger-test` runs the Linux suites
+and the release lanes that need a Linux kernel. One user at a time: hold
+`flock /Users/miko/github/rb-wt/lima.lock` for as long as you use it. Inside,
+build with at most 4 jobs. Never change its sysctls, huge pages, AppArmor or
+packages, because the next user's results would then describe a different
+machine. Clean up what you add: a lane that makes network namespaces, a
+bridge or `/usr/local/bin/bun` removes them on exit, as
+`qualify-process-runtime.sh --nodes 3` does.
+
 ### Who runs an ignored test
 
 Every `#[ignore = "..."]` reason names its owner, and `make check-ignored`
