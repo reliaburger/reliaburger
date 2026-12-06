@@ -110,6 +110,7 @@ a read-only token of its own, so an agent never holds admin credentials.
 - **Ingress with TLS:** host-based routing, WebSockets, streaming and connection draining.
 - **Security on by default:** mTLS between nodes, join tokens, encrypted secrets, scoped API tokens and signed images.
 - **Tenants kept apart:** namespaces can't reach each other unless you let them, and egress has allowlists.
+- **A way in for operators:** `relish exec` runs a command in an instance, and `relish port-forward` tunnels a local port to one instance's port over the API, with exec's authorisation and an audit record.
 - **An audit log:** who applied, deleted, exec'd, upgraded or broke what, and from where.
 - **A registry on every node:** Pickle stores, caches and builds OCI images inside the cluster.
 - **Metrics, logs and alerts:** scraped, captured and exported by the agent, with nothing else to install. Alerts are four built-in node rules for now ([#1773](https://github.com/reliaburger/reliaburger/issues/1773)).

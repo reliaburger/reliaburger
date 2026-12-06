@@ -120,8 +120,10 @@ fn snapshot_meta(namespace: &str, app: &str, name: &str) -> crate::grill::snapsh
 }
 
 /// Answer the agent commands the routing paths use from a fixed script.
+#[allow(clippy::too_many_arguments)]
 fn spawn_fake_agent(
     name: String,
+    members: Vec<String>,
     instances: Vec<InstanceStatus>,
     desired: Vec<crate::bun::diagnostics::DesiredAppEvidence>,
     injected: Injected,
@@ -144,6 +146,55 @@ fn spawn_fake_agent(
                 }
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(desired.clone());
+                }
+                AgentCommand::Nodes { response, .. } => {
+                    let nodes = members
+                        .iter()
+                        .map(|member| crate::bun::agent::NodeStatus {
+                            node_id: member.clone(),
+                            address: String::new(),
+                            api_address: None,
+                            state: "alive".to_string(),
+                            incarnation: 1,
+                            is_council: false,
+                            is_leader: false,
+                            labels: Default::default(),
+                        })
+                        .collect();
+                    let _ = response.send(nodes);
+                }
+                // Each instance has its own address, loopback, so a tunnel
+                // reaches whatever listens on the port it names.
+                AgentCommand::PortForwardTarget {
+                    app_name,
+                    namespace,
+                    instance,
+                    generation,
+                    port,
+                    response,
+                } => {
+                    let candidates: Vec<_> = instances
+                        .iter()
+                        .filter(|candidate| {
+                            candidate.app_name == app_name && candidate.namespace == namespace
+                        })
+                        .map(|candidate| crate::bun::port_forward::Candidate {
+                            instance: candidate.id.clone(),
+                            running: candidate.state == "running",
+                            container_ip: Some(std::net::Ipv4Addr::LOCALHOST),
+                            host_port: None,
+                            generation: 1,
+                        })
+                        .collect();
+                    let _ = response.send(crate::bun::port_forward::choose_target(
+                        &candidates,
+                        &app_name,
+                        &namespace,
+                        None,
+                        instance.as_deref(),
+                        generation,
+                        port,
+                    ));
                 }
                 AgentCommand::SnapshotCreate {
                     namespace,
@@ -292,6 +343,7 @@ async fn start_cluster_with_desired(
             std::time::Instant::now(),
         )
         .await;
+    let members: Vec<String> = layout.iter().map(|(name, _)| name.to_string()).collect();
     let membership = Arc::new(RwLock::new(membership));
     let mut nodes = Vec::new();
     for ((name, instances), listener) in layout.into_iter().zip(listeners) {
@@ -300,6 +352,7 @@ async fn start_cluster_with_desired(
         let snapshots: SnapshotLog = Arc::default();
         spawn_fake_agent(
             name.to_string(),
+            members.clone(),
             instances,
             desired.clone(),
             Arc::clone(&injected),
@@ -1406,4 +1459,113 @@ fn the_relay_forwards_each_nodes_summary_share_for_relish_nodes() {
         &axum::http::Method::POST,
         "v1/cluster/summary/node"
     ));
+}
+
+/// #2111: on a laptop cluster `relish` reaches only the first node, so a
+/// forward to an instance on another node streams through the first node's
+/// relay. The tunnel is opened on the node that runs the instance (node-1
+/// runs none of `web`, so a tunnel opened there would be refused), with the
+/// caller's own credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_streams_through_the_relay_to_the_node_that_runs_the_instance() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let cluster = start_cluster(vec![
+        ("node-1", vec![instance("default/api-0", "api", "running")]),
+        ("node-2", vec![instance("default__web-0", "web", "running")]),
+    ])
+    .await;
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = stream.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+                let _ = write.shutdown().await;
+            });
+        }
+    });
+
+    let entry =
+        crate::relish::client::BunClient::new(&cluster.nodes[0].url).with_token(&cluster.operator);
+    let spec =
+        crate::relish::port_forward::ForwardTargetSpec::parse("default/web", "default").unwrap();
+    let located = crate::relish::port_forward::locate(&entry, &spec, port)
+        .await
+        .unwrap();
+    assert_eq!(located.node, "node-2");
+    assert_eq!(located.target.instance, "default__web-0");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let forward = tokio::spawn(async move {
+        crate::relish::port_forward::serve(listener, &spec, &located, async move {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    let mut stream = tokio::net::TcpStream::connect(local).await.unwrap();
+    stream.write_all(b"through the relay").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_to_end(&mut echoed),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(echoed, b"through the relay");
+
+    let _ = stop.send(());
+    assert_eq!(
+        forward.await.unwrap(),
+        crate::relish::port_forward::ForwardEnd::Stopped
+    );
+}
+
+/// The streamed relay passes back the far node's refusal as it was given,
+/// so a read-only caller hears `403` from the node that judged it.
+#[tokio::test]
+async fn the_streamed_relay_passes_back_a_refusal() {
+    let cluster = start_cluster(vec![
+        ("node-1", vec![]),
+        ("node-2", vec![instance("default__web-0", "web", "running")]),
+    ])
+    .await;
+    let reader = crate::relish::client::BunClient::new(&cluster.nodes[0].url)
+        .with_token(&cluster.api_reader)
+        .via_node("node-2")
+        .unwrap();
+    let query = crate::bun::port_forward::ForwardQuery {
+        port: Some(80),
+        instance: None,
+        generation: None,
+    };
+    let refused = reader.ws_port_forward("web", "default", &query).await;
+    assert!(
+        matches!(
+            refused,
+            Err(crate::relish::RelishError::ApiError { status: 403, .. })
+        ),
+        "{:?}",
+        refused.err()
+    );
+    // A path the streamed relay doesn't carry is refused by the entry node.
+    let logs = crate::relish::client::BunClient::new(&cluster.nodes[0].url)
+        .with_token(&cluster.operator)
+        .via_node("node-2")
+        .unwrap()
+        .ws_logs("web", "default", 10)
+        .await;
+    assert!(
+        matches!(
+            logs,
+            Err(crate::relish::RelishError::ApiError { status: 404, .. })
+        ),
+        "{:?}",
+        logs.err()
+    );
 }

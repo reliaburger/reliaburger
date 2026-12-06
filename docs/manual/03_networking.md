@@ -220,6 +220,72 @@ one path from `shop` into `storage` and shows a third namespace refused, and
 `examples/phase-1/container-egress.toml` is a job that resolves and reaches the
 one host its allowlist names and is refused everywhere else.
 
+## Reaching one instance from your machine
+
+Sometimes you want to talk to one instance yourself: poke an admin page,
+point `psql` at a database, curl a service nobody published. Host ports
+answer cluster members only, and putting a debug page behind ingress for
+five minutes is a lot of ceremony. `relish port-forward` tunnels a local
+port to a port of one running instance, over the connection `relish`
+already has to the API:
+
+```sh
+relish port-forward shop/api 8080:80       # localhost:8080 reaches port 80 of an api instance
+relish port-forward storage/db:1 5432      # instance 1 of db, the same port on both ends
+relish port-forward shop/api :80           # any free local port; it prints which
+```
+
+The target is `<namespace>/<app>[:instance]`. Name the instance by its id
+(`shop__api-1`), by its id without the namespace (`api-1`), or by its
+ordinal (`1`). Leave it out and you get the running instance with the
+lowest id, so the same command reaches the same instance every time. Without
+a namespace, the app is in `--namespace`'s (`default`). The ports are
+`<local>:<remote>`, `<port>` for the same port on both ends, or `:<remote>`
+for any free local one. The local port listens on `127.0.0.1`; `--address`
+changes that.
+
+It prints where it listens and which instance on which node it reaches,
+then runs until you press Ctrl-C. Every connection you make to the local
+port gets its own tunnel, so a browser opening six connections at once is
+fine. It's TCP only.
+
+The tunnel runs to the node that runs the instance, not to whichever node
+`relish` talks to. On a laptop cluster, where only the first node's API is
+reachable, it goes through that node's relay, like `relish exec` does (see
+the diagnostics chapter). The node then connects to the instance:
+
+- a container on rootful runc has an address of its own, and the tunnel
+  reaches any port inside its network namespace, not just its `port`;
+- an `exec` or `script` app, or anything else sharing the node's network,
+  is reached on loopback and only on its own `port`: any other port there
+  belongs to some other process on the node, so the node refuses it.
+
+Nothing is published and nothing is left behind. The node's half of a
+tunnel is one connection to the instance, and it closes when your side
+does. Stopping the command closes every tunnel. When the instance stops or
+is replaced (a rollout, a reschedule), the open tunnels close, and the
+command ends with the reason and exit `1`:
+
+```text
+error: the forward has closed: instance shop__api-1 was replaced since the forward started
+```
+
+Run it again to reach the new instance.
+
+A forward is an operator's way into an instance, like `relish exec`, so it
+needs what exec needs: a Deployer token whose scope covers the app, and the
+`exec` action if the token has a `[permission]` block. A read-only token is
+refused with `403` before anything is opened. Each tunnelled connection is
+audited as `app.port_forward`, with the instance and port.
+
+The connection into the instance comes from Bun on that node, not from a
+workload, so namespace isolation and `allow_from` don't apply to it: they
+govern what workloads may reach, and Bun is outside them (see above). The
+`exec` permission is the gate instead. An app's egress allowlist doesn't
+apply either, because the instance doesn't open the connection; it answers
+one. If you can exec into an app, you could already reach its ports from
+inside it, so a forward gives you nothing exec didn't.
+
 ## Ingress
 
 The Wrapper proxy routes external HTTP and HTTPS to apps by host name and path:
