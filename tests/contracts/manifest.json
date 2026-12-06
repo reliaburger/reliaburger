@@ -5134,6 +5134,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries",
+          "binary": "reliaburger::ebpf",
+          "test": "a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-agent_adoption_restores_durable_egress_ownership_before_live_checks",
           "binary": "reliaburger::ebpf",
           "test": "agent_adoption_restores_durable_egress_ownership_before_live_checks",

@@ -345,13 +345,19 @@ pub struct Compatibility {
 /// (`DesiredState::unschedulable`) and in `RaftRequest::Unschedulable`: no
 /// node that could run a host app has its port free (#2611).
 ///
+/// 0.4.0 (63/79): one bump for the whole release, made by its first wire or
+/// state change. Each later 0.4.0 change adds its line below this one.
+/// The node's egress ownership checkpoint (`egress-owners.checkpoint`,
+/// schema 3) records each owner's sidecar cgroups, and refuses a schema 2
+/// checkpoint (#2693).
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
     protocol: 63,
-    state: 78,
+    state: 79,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.
