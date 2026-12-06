@@ -1876,6 +1876,26 @@ the real `curl … | sh` install against it on every host we advertise.
    quickstart's own VMs get KVM. The first record is
    [2026-11-12-v04-cold-installs-linux.md](qualification/2026-11-12-v04-cold-installs-linux.md).
 
+   The process runtime has a lane of its own (#2646), since every soak
+   node runs runc. Dispatch the `Process runtime` workflow
+   (`process-runtime.yml`) with the staging pre-release's download URL as
+   `base_url` and the qualified digest. On a fresh GitHub-hosted runner for
+   each of x86_64 and arm64, with no VM,
+   `scripts/release/qualify-process-runtime.sh`:
+   - checks the candidate's `bun` and `relish` against `candidate.json`;
+   - makes a one-node cluster with `relish init`;
+   - starts `bun --cluster --runtime process` with an `allowed_binaries`
+     list;
+   - runs an `exec` app through a kill and restart and a roll to a new
+     command, and checks that an image app is refused (#914);
+   - runs `relish test --profile process-grill --timeout 300s`.
+
+   The per-case timeout is longer than the default because a probe that
+   hangs from the start takes about three minutes to give up on. Each
+   architecture's `record.md` and logs come back as an artefact. Copy them
+   into a `DATE-vX.Y.Z-process-runtime.md` record. A pull request that
+   changes the lane runs it against the latest published release.
+
 4. **Soak it (V02)** on Apple silicon, in two tiers
    ([plan](plans/2026-09-25-v02-sustained.md), D3). When
    [`freeze-check`](#code-freeze) passes, the matching nightly has already

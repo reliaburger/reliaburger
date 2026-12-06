@@ -1,0 +1,62 @@
+name: Process runtime
+
+# The process-runtime lane (#2646): a candidate's `bun --runtime process` on
+# a fresh GitHub-hosted Linux runner, x86_64 and arm64, with no VM and no
+# container runtime. scripts/release/qualify-process-runtime.sh does the
+# work: it checks bun and relish against candidate.json, runs an exec app
+# through a restart, a roll and an image refusal, then
+# `relish test --profile process-grill`. Its record and logs come back as
+# one artefact per architecture, for docs/qualification/.
+
+# A pull request that changes the lane runs it against the latest published
+# release, so a change is measured before it merges. For the gate, dispatch
+# it with the staged candidate's base URL and its qualified digest.
+on:
+  pull_request:
+    paths:
+      - scripts/release/qualify-process-runtime.sh
+      - scripts/release/process_runtime.py
+      - .github/workflows/process-runtime.yml
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: Where the candidate's files are (a staging pre-release's download URL)
+        default: https://github.com/reliaburger/reliaburger/releases/latest/download
+      qualified_digest:
+        description: The SHA-256 candidate.json must have (empty to skip)
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  process-runtime:
+    name: process runtime on Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the lane
+        env:
+          BASE_URL: ${{ inputs.base_url || 'https://github.com/reliaburger/reliaburger/releases/latest/download' }}
+          QUALIFIED_DIGEST: ${{ inputs.qualified_digest }}
+        run: >-
+          scripts/release/qualify-process-runtime.sh
+          --base-url "$BASE_URL"
+          ${QUALIFIED_DIGEST:+--qualified-digest "$QUALIFIED_DIGEST"}
+          --evidence "$RUNNER_TEMP/process-runtime"
+      - name: Keep the evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: process-runtime-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/process-runtime
+          if-no-files-found: error
