@@ -26,10 +26,11 @@ SOAK_GENERATION = "0"
 # Scales on CPU between one and three replicas. It idles until the harness
 # creates /tmp/burn with `relish exec`, then spins for CAPACITY_BURN_SECONDS
 # (capacity.sh holds the same number). The spin runs in the instance's main
-# shell, with builtins only: the autoscaler reads the CPU of that one
-# process, not its cgroup, so a spin in a child process (`timeout 240 sh -c`,
-# until the fourth fast pass) never scaled it. Only the clock check forks,
-# once a round. The cgroup caps the spin at its 50m
+# shell, with builtins only; only the clock check forks, once a round. Up to
+# v0.3.5 that didn't matter: Mayo's collector measured the pid runc reports,
+# its idle `runc run` launcher, so no burn ever scaled a runc app (#2722,
+# and #2711 for children). From the fix it reads the instance's cgroup, which
+# counts the shell wherever the spin runs. The cgroup caps the spin at its 50m
 # limit, which is also its request, so the burning replica runs at 100% of
 # its request and the app averages 100% with one replica and 50% with two.
 # Against the 60% target that's two replicas, and two stay two: scaling down
