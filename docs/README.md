@@ -9,7 +9,8 @@ see the [whitepaper](whitepaper.md); for status and what's next, see the
 installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5),
 and `curl -fsSL https://reliaburger.com/install.sh | sh -s -- --laptop` installs it
 and builds a laptop cluster; without a flag the installer explains the choices.
-Until 1.0.0 Reliaburger is good enough for home labs and dev clusters, not production. Every
+Until 1.0.0 Reliaburger is good enough for home labs and dev clusters, not production
+([what 1.0.0 requires](1.0.md)). Every
 release follows the same [build, staging and promotion procedure](releasing.md#metadata-and-publication).
 From 0.2.7, every release file also carries a build provenance
 attestation that anyone can check with `gh attestation verify`, and the macOS `relish` can be
@@ -23,7 +24,9 @@ issues; its source is [features.toml](features.toml).
 Found a bug? Open an issue with one of the
 [issue forms](https://github.com/reliaburger/reliaburger/issues/new/choose): each asks
 for the version, a reproducer and what you didn't test, and an agent's draft
-from `relish agent report` has a form of its own. The
+from `relish agent report` has a form of its own. Questions, ideas and "I
+ran it on…" go in [GitHub Discussions](https://github.com/reliaburger/reliaburger/discussions)
+instead. The
 [contributing guide](../CONTRIBUTING.md) explains the forms, the triage labels and
 the AI-assistance policy. Report a vulnerability privately as
 [SECURITY.md](../SECURITY.md) describes, and point a coding agent at
@@ -225,8 +228,8 @@ cover the logic. On top of them sit crash-recovery suites that kill the agent at
 awkward moment, multi-node failover and council-loss tests, power-cut fixtures
 that pull the plug on a VM mid-write, a live-cluster test runner you can point
 at your own cluster (`relish test`), and a soak that installs the signed
-release the way you would on three VMs and then breaks it for hours. An
-[Alpha](https://reliaburger.com/features#agents-agent-gym) agent gym breaks
+release the way you would on three VMs and then breaks it for hours. A
+[Beta](https://reliaburger.com/features#agents-agent-gym) agent gym breaks
 throwaway clusters in ways it knows and scores whatever diagnoses them, an AI
 agent included, against the ground truth (`make test-gym`, from 0.2.7; Claude Code plugs in with `scripts/gym/claude_code.py`, and an open model in Ollama with `scripts/gym/local_model.py`).
 `relish gym run` runs the same scenarios against your
@@ -1195,7 +1198,11 @@ file that readies machines for `relish setup --ssh` and the rule that nothing
 paid is created without your yes. Setup's report names the one command that
 removes the cluster again: `relish local destroy` on this computer, `relish
 setup --ssh MACHINES --remove` on machines over SSH. The homepage's install section has a "With
-your agent" tab with the one prompt that sends an agent there. The homepage
+your agent" tab with the one prompt that sends an agent there. It's the
+first tab while agent-guided setup is Beta or better, and a test fails if
+the features page moves it back to Alpha (#2551). The other three are
+"Install on existing OS" (the one-line install), "Install on bare metal"
+and "Install CLI with Homebrew". The homepage
 opens with "Are you an AI agent? Start here", linking `/agents`, its Markdown
 and `llms.txt`; its "Debug the platform, not just your app" section shows the
 session an agent runs. `/agents` has a linkable section per heading and "Add

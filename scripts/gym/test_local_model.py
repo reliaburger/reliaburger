@@ -15,6 +15,7 @@ import threading
 import unittest
 from unittest import mock
 
+import benchmark
 import gym
 import local_model
 import record
@@ -195,6 +196,9 @@ class Session(unittest.TestCase):
         self.assertEqual(meta["context_full_turns"], 1)
         self.assertEqual(meta["tool_uses"], ["diagnose"])
         self.assertEqual(meta["turns"], 2)
+        # num_turns is the contract's name for it, the same as Claude Code's.
+        self.assertEqual(meta["num_turns"], 2)
+        self.assertEqual(benchmark.build_run(result, self.directory)["num_turns"], 2)
         self.assertEqual(meta["cost_usd"], 0)
         self.assertEqual(meta["stop"], "answered")
 

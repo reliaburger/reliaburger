@@ -565,7 +565,17 @@ mod tests {
         // The owner's own files sit beside its helpers and aren't helpers.
         std::fs::write(parent.path().join("owner.json"), "{}").unwrap();
 
-        let report = describe_helpers(parent.path());
+        // Wait until the `sleep` is asleep, not just present: one only just
+        // spawned can still be running (`R`) or loading its binary (`D`).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            let report = describe_helpers(parent.path());
+            let asleep = !cfg!(target_os = "linux") || report.contains("(sleep) S");
+            if asleep || Instant::now() >= deadline {
+                break report;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let _ = sleeper.kill();
         let _ = sleeper.wait();
 

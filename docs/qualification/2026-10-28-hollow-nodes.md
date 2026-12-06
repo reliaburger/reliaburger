@@ -1,7 +1,7 @@
 # Hollow nodes: a real council in front of 100, 500 and 1,000 agents (28 October 2026)
 
 First record of the hollow-node harness ([#1401](https://github.com/reliaburger/reliaburger/issues/1401),
-plan: `docs/plans/2026-10-28-research-kubernetes-release-testing.md`, item 4).
+plan: `docs/plans/archive/2026-10-28-research-kubernetes-release-testing.md`, item 4).
 The numbers are measurements, not a gate. Nothing here changes a published
 claim; the [claims section](#what-the-measurements-say-about-our-claims) lists
 the ones the numbers bear on, for the maintainer to decide.

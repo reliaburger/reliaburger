@@ -23,6 +23,8 @@ and verified. Until 1.0.0 every release is a development release: an incompatibl
 change bumps the compatibility generation and needs a fresh cluster, with no
 migration and no feature gate
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)).
+[What 1.0.0 requires](1.0.md) lists the criteria for the first release that
+promises more, each with its issue.
 
 - [x] **0.1.0: the first release.** Released on 29 September 2026: signed
   binaries, a managed three-node laptop cluster from one `curl | sh`, and the
@@ -634,8 +636,8 @@ migration and no feature gate
   ([#1679](https://github.com/reliaburger/reliaburger/issues/1679)). Candidate 2 passed the full gate
   with two accepted agent-loop turns, one in each jobs soak, of 1,061 ms and
   1,221 ms against the 1 s budget
-  ([#2565](https://github.com/reliaburger/reliaburger/issues/2565), which
-  moves to 0.4.0); candidate 1's build failed on a dependency yanked after
+  ([#2565](https://github.com/reliaburger/reliaburger/issues/2565), closed
+  by the blocking-call rule that shipped in 0.3.5); candidate 1's build failed on a dependency yanked after
   the freeze
   ([closure](qualification/2026-12-03-v0.3.5-release-closure.md)). The Wyse
   lab's exit test

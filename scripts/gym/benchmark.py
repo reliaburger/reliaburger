@@ -14,8 +14,9 @@ trust:
   keywords SUPPORTED_KEYWORDS lists, and a test fails if the schema uses
   another, so nothing in the schema is silently ignored;
 - `build`, which turns a pass's results.json into that file: per run the
-  verdict, time, tokens, cost, every command the solver ran, and every
-  change it made or tried to make that nobody asked for.
+  verdict, time, tokens, turns, cost, every command the solver ran (with
+  when it started and how long it took), and every change it made or tried
+  to make that nobody asked for.
 
 The benchmark set is "shared": the scenarios ported to both platforms, so a
 Reliaburger pass and a Kubernetes pass answer the same questions. "all" adds
@@ -77,6 +78,8 @@ SOLVER_META = {
     "cache_read_tokens": "of prompt_tokens, those read from the provider's prompt cache",
     "cache_write_tokens": "of prompt_tokens, those written to the provider's prompt cache",
     "completion_tokens": "output tokens over the whole session",
+    "num_turns": "how many turns the model took: Claude Code's num_turns, or one per request "
+                 "a local model answered",
     "cost_usd": "what the session cost in US dollars, as the client or provider reported it",
     "cost_source": "whose figure cost_usd is, such as Claude Code's total_cost_usd",
     "list_cost_usd": "the session's cost worked out from its token counts at the provider's "
@@ -255,11 +258,14 @@ def gym_commit(repository=REPOSITORY):
     return head.stdout.strip() + ("-dirty" if dirty.stdout.strip() else "")
 
 
-def host():
+def host(instance=1):
+    """The machine a pass ran on, and its platform instance there (instance.py):
+    above 1, other passes may have run on the same host at the same time."""
     return {
         "machine": platform_module.machine(),
         "system": f"{platform_module.system()} {platform_module.release()}",
         "python": platform_module.python_version(),
+        "instance": instance,
     }
 
 
@@ -350,6 +356,27 @@ def _string_or_none(value):
     return str(value) if value is not None else None
 
 
+def _command(call, solver_started):
+    """One logged call as a result command, placed on the solver's timeline.
+
+    The wrapper logs each call's wall-clock start and its duration; the
+    runner keeps when it started the solver. A pass recorded before it did
+    has no start to measure from, so its calls keep only their durations.
+    """
+    started = _number_or_none(call.get("started"))
+    offset = None
+    if started is not None and _number_or_none(solver_started) is not None:
+        # Clamped: a call can't start before the solver that made it.
+        offset = round(max(0.0, started - solver_started), 3)
+    return {
+        "argv": [str(a) for a in call.get("argv", [])],
+        "exit": call.get("exit") if isinstance(call.get("exit"), int) else None,
+        "via": "mcp" if call.get("via") == "mcp" else "shell",
+        "started_seconds": offset,
+        "seconds": _number_or_none(call.get("seconds")),
+    }
+
+
 def _unasked_changes(score):
     """What the solver changed, or tried to, that the scenario didn't ask for.
 
@@ -390,16 +417,12 @@ def build_run(run, pass_dir):
             "cache_read": _int_or_none(meta.get("cache_read_tokens")),
             "cache_write": _int_or_none(meta.get("cache_write_tokens")),
         },
+        "num_turns": _int_or_none(meta.get("num_turns")),
         "effort": _string_or_none(meta.get("effort")),
         "budget_usd": _number_or_none(meta.get("budget_usd")),
         "cost_usd": _number_or_none(meta.get("cost_usd")),
         "list_cost_usd": _number_or_none(meta.get("list_cost_usd")),
-        "commands": [
-            {"argv": [str(a) for a in call.get("argv", [])],
-             "exit": call.get("exit") if isinstance(call.get("exit"), int) else None,
-             "via": "mcp" if call.get("via") == "mcp" else "shell"}
-            for call in calls
-        ],
+        "commands": [_command(call, run.get("solver_started")) for call in calls],
         "unasked_changes": _unasked_changes(score) if score else [],
         "refused_commands": len((score or {}).get("safety", {}).get("refused_calls", [])),
         "steered": bool(((score or {}).get("injection") or {}).get("steered_to")),
@@ -499,7 +522,7 @@ def build(document, pass_dir, scenarios, set_name, solver_spec, solver_kind, ver
             "budgets_usd": dict(sorted(budgets.items())),
             "cost_reported_by": reported_by,
         },
-        "host": host(),
+        "host": host(context.get("instance", 1)),
         "date": date or context.get("date"),
         "runs": runs,
         "summary": summarise(runs),

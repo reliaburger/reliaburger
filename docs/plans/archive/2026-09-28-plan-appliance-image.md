@@ -1,8 +1,8 @@
 # Plan: appliance image, spike stage S1 (image in CI)
 
 *Started 27–28 September 2026. The spike is approved. This file is the working plan and log for **S1 only**: building the image in GitHub Actions. The spike as a whole (S1–S6), and the research behind it, live on the `research/appliance-os` branch (draft PR #218):*
-- *[spike plan](https://github.com/reliaburger/reliaburger/blob/research/appliance-os/docs/plans/2026-09-27-plan-appliance-spike.md), the one source of truth for stages, success criteria and decisions;*
-- *[research note](https://github.com/reliaburger/reliaburger/blob/research/appliance-os/docs/plans/2026-09-26-research-appliance-os.md): §7 covers weekly builds and updates, §8 the Mac lab, §9 the Wyse 3040.*
+- *[spike plan](https://github.com/reliaburger/reliaburger/blob/research/appliance-os/docs/plans/archive/2026-09-27-plan-appliance-spike.md), the one source of truth for stages, success criteria and decisions;*
+- *[research note](https://github.com/reliaburger/reliaburger/blob/research/appliance-os/docs/plans/archive/2026-09-26-research-appliance-os.md): §7 covers weekly builds and updates, §8 the Mac lab, §9 the Wyse 3040.*
 
 ## Constraints
 
