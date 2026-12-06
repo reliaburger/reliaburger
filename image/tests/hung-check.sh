@@ -54,7 +54,9 @@
 # is already stopped. It passes when the check, not the deadline, reboots
 # each try within 10 s of saying the try failed, and the third boot starts
 # with the entry out of tries (#2143): a failed try ends at its budget, so
-# the Wyse model in test_fallback_limit.py holds.
+# the Wyse model in test_fallback_limit.py holds. The 10 s run to the last
+# line the try's boot printed, as the reset can swallow the kernel's
+# "Restarting system" (boot_console.py, #2626).
 #
 # --third-try is --failing's check on the third try of an update that 0.3.0
 # to 0.3.2 staged with three tries (rb+1-2.efi, which systemd-boot renames
@@ -393,12 +395,10 @@ case "$mode" in
         failed=$(seen "reliaburger: counted boot failed, rebooting")
         forced=$(seen "reliaburger: counted boot not complete .* forcing a reboot")
         left=$(entries)
-        # Kernel seconds from each try's "counted boot failed" to its
-        # "reboot: Restarting system".
-        gaps=$(grep -a -e 'reliaburger: counted boot failed, rebooting' -e 'reboot: Restarting system' "$log" \
-            | awk -F'[][]' '{ t = $2 + 0 }
-                /reboot: Restarting system/ && failed != "" { printf "%s%d", sep, t - failed; sep = " "; failed = "" }
-                /counted boot failed/ { failed = t }')
+        # Kernel seconds from each try's "counted boot failed" to the last
+        # line its boot printed: the reset can swallow the console's last
+        # lines, "reboot: Restarting system" among them (#2626).
+        gaps=$(python3 "$here/boot_console.py" gaps "$log" || true)
         slow=$(for gap in $gaps; do [ "$gap" -le 10 ] || echo "$gap"; done)
         detail="$boots boots, $failed failed tries rebooted by the check (after ${gaps:-no} s), $forced by the deadline, ESP entries $(entries)"
         if [ "$result" = pass ] && { [ "$failed" -ne 2 ] || [ "$forced" -ne 0 ] \
@@ -477,7 +477,18 @@ case "$mode" in
         title="Journal of a hung boot after a reset"
         ;;
 esac
+# A boot that ended before any of Reliaburger's units printed a line reset
+# before the boot check ran: on a counted boot, a try spent by something
+# else (#2626).
+early=$(python3 "$here/boot_console.py" early "$log" 2>/dev/null || echo 0)
+[ "$early" -eq 0 ] || detail="$detail; $early boots reset before Reliaburger's units ran"
 echo "--- serial console ---"
-grep -a -e "Linux version" -e "hung-check:" -e "reliaburger:" -e "reboot:" -e "os-stage:" "$log" || true
+if [ "$result" = pass ]; then
+    grep -a -e "Linux version" -e "hung-check:" -e "reliaburger:" -e "reboot:" -e "os-stage:" \
+        -e "Rebooting immediately" -e "FAILED" "$log" || true
+else
+    # All of it, so a failure says what reset the VM, not just that it did.
+    cat -v "$log"
+fi
 echo "### $title on $version: $result: $detail" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 [ "$result" = pass ]
