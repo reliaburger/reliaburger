@@ -1,0 +1,103 @@
+# The soak kitchen (the soak coverage plan's chunk A1): two small apps that
+# use the app features the rest of the soak doesn't, so the gate proves
+# they keep working through its faults. kitchen.sh drives them and
+# soak_features/kitchen.py checks them.
+#
+# soak-kitchen, one per node:
+#   - a sidecar, `helper`, serving a nonce it picks at start on
+#     127.0.0.1:8081; the app fetches it every 5 s;
+#   - pre_stop, stop_signal = "SIGUSR1" and stop_grace = "10s": the hook
+#     logs PRESTOP, the app's trap logs SIGNAL USR1, takes 2 s and logs EXIT;
+#   - runtime knobs: CAP_IPC_OWNER, net.core.somaxconn = 1234 and /dev/fuse,
+#     which each node's [runtime] allows (kitchen.sh);
+#   - a host-path volume, /srv/soak-kitchen, where the harness leaves a
+#     token for the node and the app writes its journal and a heartbeat.
+# soak-pantry, one per node: an init container that writes its generation
+# and the time to the host path, which the app reads at start. It is its
+# own app so that a failed init (#2293) can't stop the kitchen's rolls.
+#
+# Both are one template. This file only declares it: the core applies it
+# at every soak generation, and it expands to nothing there. kitchen.sh
+# adds the `[use.soak-kitchen]` with the kitchen's own generation and
+# applies both at setup and at the end of each cycle, outside fault
+# windows, never with the deploy-kill slot's Bun kill under it.
+#
+# The template's body is a literal string, so nothing in it is a TOML
+# escape; its shell has no `${`, which would be a placeholder.
+
+[template.soak-kitchen]
+params = { generation = "int" }
+body = '''
+[app.soak-kitchen]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+replicas = "*"
+cpu = "10m-200m"
+memory = "8Mi-32Mi"
+env = { SOAK_KITCHEN_GENERATION = "${generation}" }
+stop_signal = "SIGUSR1"
+stop_grace = "10s"
+pre_stop = ["/bin/sh", "-c", 'read nonce generation < /tmp/kitchen-id; echo "$(date +%s) PRESTOP $nonce" >> /kitchen/kitchen.log']
+pre_stop_timeout = "5s"
+command = ["/bin/sh", "-c", """
+nonce=$(cut -c1-8 /proc/sys/kernel/random/uuid)
+echo "$nonce $SOAK_KITCHEN_GENERATION" > /tmp/kitchen-id
+journal=/kitchen/kitchen.log
+echo "$(date +%s) START $nonce gen=$SOAK_KITCHEN_GENERATION" >> $journal
+trap 'echo "$(date +%s) SIGNAL $nonce USR1" >> $journal; sleep 2; echo "$(date +%s) EXIT $nonce" >> $journal; exit 0' USR1
+trap 'echo "$(date +%s) SIGNAL $nonce TERM" >> $journal; exit 0' TERM
+while true; do
+  helper=$(wget -q -T 3 -O - http://127.0.0.1:8081/nonce 2>/dev/null)
+  [ -n "$helper" ] || helper=fail
+  echo "$(date +%s) $helper" > /tmp/helper-last
+  echo "$(date +%s) $nonce" > /kitchen/heartbeat
+  sleep 5 &
+  wait $!
+done
+"""]
+
+[[app.soak-kitchen.volumes]]
+path = "/kitchen"
+source = "/srv/soak-kitchen"
+
+[app.soak-kitchen.runtime]
+capabilities = ["IPC_OWNER"]
+sysctls = { "net.core.somaxconn" = "1234" }
+devices = [{ path = "/dev/fuse", permissions = "rw" }]
+
+[[app.soak-kitchen.sidecar]]
+name = "helper"
+cpu = "5m-100m"
+memory = "4Mi-16Mi"
+command = ["/bin/sh", "-c", """
+mkdir -p /tmp/helper
+cut -c1-8 /proc/sys/kernel/random/uuid > /tmp/helper/nonce
+trap 'exit 0' TERM
+httpd -f -p 127.0.0.1:8081 -h /tmp/helper &
+wait $!
+"""]
+
+[app.soak-pantry]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+replicas = "*"
+cpu = "5m-100m"
+memory = "4Mi-16Mi"
+env = { SOAK_KITCHEN_GENERATION = "${generation}" }
+command = ["/bin/sh", "-c", """
+nonce=$(cut -c1-8 /proc/sys/kernel/random/uuid)
+init=$(cat /kitchen/pantry-init 2>/dev/null)
+[ -n "$init" ] || init=none
+echo "$(date +%s) START $nonce gen=$SOAK_KITCHEN_GENERATION init=$init" >> /kitchen/pantry.log
+trap 'exit 0' TERM
+while true; do
+  sleep 5 &
+  wait $!
+done
+"""]
+
+[[app.soak-pantry.init]]
+command = ["/bin/sh", "-c", 'echo "$SOAK_KITCHEN_GENERATION $(date +%s)" > /kitchen/pantry-init']
+
+[[app.soak-pantry.volumes]]
+path = "/kitchen"
+source = "/srv/soak-kitchen"
+'''
