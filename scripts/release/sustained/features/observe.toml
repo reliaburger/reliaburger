@@ -1,0 +1,16 @@
+# The `observe` soak feature (the soak coverage plan's chunk F): a job that
+# fails on purpose, so every node's alert webhooks have a job_run_failed to
+# deliver at a known time. One attempt, every 15 minutes (UTC), `false` in
+# the soak's pinned BusyBox. The job campaign leaves it out of its accounting
+# and disables it with its own cron fixtures when the drain starts
+# (job_soak.py, FEATURE_FIXTURES), so the drained cluster's inventory finds
+# no run of it. sustained/features/observe.sh sets up the receivers, and
+# soak_features/observe.py checks that each failed run's alert arrived.
+[job.soak-observe-fail]
+runtime = "runc"
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/busybox", "false"]
+cpu = "25m-1"
+memory = "32Mi"
+schedule = "*/15 * * * *"
+max_attempts = 1

@@ -1917,6 +1917,12 @@ class ExecutionInventory(unittest.TestCase):
             for kind in NODE_FAULT_KINDS:
                 if "fault:node-" + kind not in drop:
                     self.settled("fault:node-" + kind, dict(exit=0, command=kind, target="rb-a-1"))
+            for kind in checker.JOB_FAULT_KINDS:
+                if "fault:job-" + kind not in drop:
+                    self.settled("fault:job-" + kind, dict(exit=0, command=kind, target="soak-c-1", verdict="ok"))
+        for kind in checker.SMOKER_KINDS:
+            if "fault:smoker-" + kind not in drop:
+                self.settled("fault:smoker-" + kind, dict(exit=0, command=kind, target="rb-a-2", verdict="ok"))
         for _ in range(4 - (1 if "walk" in drop else 0)):
             self.event("upgrade:upgrade", verdict="ok", duration=200)
             self.event("upgrade:rollback", verdict="ok", duration=200)
@@ -2143,6 +2149,8 @@ class ExecutionInventory(unittest.TestCase):
                 names = ["fault:chaos-" + kind for kind in line[3:]]
             elif slot == "node-fault":
                 names = ["fault:node-" + line[3]]
+            elif slot in ("smoker", "job-fault"):
+                names = [("fault:smoker-" if slot == "smoker" else "fault:job-") + line[3]]
             elif slot == "special":
                 names = ["special:" + line[3]]
             elif slot == "feature":
@@ -2165,6 +2173,11 @@ class ExecutionInventory(unittest.TestCase):
             self.assertGreaterEqual(planned.get("fault:node-" + kind, 0), required["fault:node-" + kind], kind)
         for slot in ("follower-kill", "leader-kill", "deploy-kill", "power-off"):
             self.assertGreaterEqual(planned.get(slot, 0), 1, slot)
+        # Smoker's node and disk faults and the job faults (the soak coverage plan's chunk E).
+        for kind in checker.SMOKER_KINDS:
+            self.assertGreaterEqual(planned.get("fault:smoker-" + kind, 0), required["fault:smoker-" + kind], kind)
+        for kind in checker.JOB_FAULT_KINDS:
+            self.assertGreaterEqual(planned.get("fault:job-" + kind, 0), required["fault:job-" + kind], kind)
         # Each soak feature's items (test_soak_feature_layer checks a test feature's).
         for item, need in required.items():
             if item.startswith("feature:"):
