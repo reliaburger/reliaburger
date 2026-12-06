@@ -7,7 +7,7 @@ takes, how long an app takes to start, how long a rolling update takes to
 be ready, and how long a job task waits before it starts. Kubernetes
 publishes the same kind of SLO (API call p99 <= 1 s, pod start-up p99 <=
 5 s) and measures each release against it with ClusterLoader2; see
-docs/plans/2026-10-28-research-kubernetes-release-testing.md.
+docs/plans/archive/2026-10-28-research-kubernetes-release-testing.md.
 
 Every sample is taken outside fault windows. Samples go into a bucketed
 histogram in EVIDENCE/slo.json, so a day-long run stays a few kilobytes,

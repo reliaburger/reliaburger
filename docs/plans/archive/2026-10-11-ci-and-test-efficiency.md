@@ -35,11 +35,11 @@ The train is moving: recheck each finding against its implementation base and
 open fixes before assigning work. This document does not claim these changes
 have reached `main`.
 
-The review read the [testing guide](../testing.md),
-[harness design](../design/test-harness.md), [release runbook](../releasing.md),
+The review read the [testing guide](../../testing.md),
+[harness design](../../design/test-harness.md), [release runbook](../../releasing.md),
 critical test bodies, workflows, soak drivers and checkers, and completed CI
 reports. It did not run a new qualification campaign. It builds on the
-[September CI plan](2026-09-23-ci-feedback-loop.md); shared archives, the
+[September CI plan](../2026-09-23-ci-feedback-loop.md); shared archives, the
 single portable integration binary, and removal of repeated no-default test
 runs have already shipped and are not new tasks here.
 
@@ -148,7 +148,7 @@ issue until new evidence appears.
 | Q3 cancel superseded work | **Done**, [#1054](https://github.com/reliaburger/reliaburger/issues/1054) for closed PRs | `ci.yml` cancels older runs on PR updates and train pushes, and now on `closed`: a closed PR's run is a no-op in the same concurrency group, so its older run (the #768 case) is cancelled. The benchmark gate's separate treatment is done (#857, #859, #865) |
 | Q4 duplicate 65,536-chunk fixture | **Proposed** | `src/meat/task_array_state.rs` still calls `run_one_task_chunks_on_ten_nodes` from both tests |
 | Q5 consolidate upgrade walks | **Done** ([#1055](https://github.com/reliaburger/reliaburger/issues/1055)) | Retention starts on v0.4 and makes one real upgrade; the rolling walk submits through a follower and the separate forwarding walk is retired |
-| B1 merge queue | Partly done; **proposed, urgent** | `ci.yml` handles `merge_group` and binds evidence to its head SHA. But the only queue ruleset targets `refs/heads/release-0-2-1` by name, so `release-0-2-2` has no rules at all: its PRs merge after the light checks alone, though [releasing.md](../releasing.md) and [testing.md](../testing.md) say every train has a queue |
+| B1 merge queue | Partly done; **proposed, urgent** | `ci.yml` handles `merge_group` and binds evidence to its head SHA. But the only queue ruleset targets `refs/heads/release-0-2-1` by name, so `release-0-2-2` has no rules at all: its PRs merge after the light checks alone, though [releasing.md](../../releasing.md) and [testing.md](../../testing.md) say every train has a queue |
 | B2 manual-clock cron capacity | **Done** | `tests/cluster_task_arrays.rs` uses `CronClock::manual`; the leadership test keeps the real UTC clock (#748, #868) |
 | B2 placement sleeps | **Proposed** | `tests/placement.rs` still has fixed 3 s and 6 s settle sleeps |
 | B2 upgrade rejection matrices and proxy/Council deadlines | **Proposed**, as one issue | Each rejection case still starts a real `ClusterHarness`; the proxy inactivity tests use production timeouts |

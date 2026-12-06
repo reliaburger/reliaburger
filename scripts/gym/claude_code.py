@@ -408,7 +408,7 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "started": started,
         "seconds": round(seconds, 1),
         "timed_out": timed_out,
-        "turns": result.get("num_turns"),
+        "num_turns": result.get("num_turns"),
         "effort": _flag(argv, "--effort"),
         "budget_usd": float(_flag(argv, "--max-budget-usd")) if "--max-budget-usd" in argv else None,
         "cost_usd": result.get("total_cost_usd"),

@@ -1483,6 +1483,18 @@
   },
   {
     "source": "tests/owned_runc.rs",
+    "function": "a_program_runc_cannot_execute_fails_the_start_naming_it",
+    "binary": "reliaburger::owned_runc",
+    "test": "a_program_runc_cannot_execute_fails_the_start_naming_it"
+  },
+  {
+    "source": "tests/owned_runc.rs",
+    "function": "a_workload_that_exits_on_its_own_still_started",
+    "binary": "reliaburger::owned_runc",
+    "test": "a_workload_that_exits_on_its_own_still_started"
+  },
+  {
+    "source": "tests/owned_runc.rs",
     "function": "runc_container_paused_by_smoker_takes_its_stop_signal_at_once",
     "binary": "reliaburger::owned_runc",
     "test": "runc_container_paused_by_smoker_takes_its_stop_signal_at_once"

@@ -1200,6 +1200,38 @@ async fn a_rolling_replacements_sidecar_records_name_its_pinned_image() {
     assert_eq!(proxy.image, "envoy:1.31", "proxy names its own image");
 }
 
+/// #2689: a rolling replacement whose process was gone by the time it was
+/// read fails its rollout saying the process exited, not that the runtime
+/// keeps no process identity, which sent a soak's reader looking for a bug
+/// in adoption.
+#[tokio::test]
+async fn a_rolling_replacement_with_no_process_fails_saying_it_exited() {
+    let records = tempfile::tempdir().unwrap();
+    let (mut agent, grill, _) = deployed_with_records(records.path()).await;
+    let web = id(WEB);
+    let instance = agent.supervisor.get_instance(&web).unwrap();
+    let oci_spec = instance.oci_spec.clone().unwrap();
+    let host_port = instance.host_port;
+    let spec = agent.deployed_specs[&("web".to_string(), "default".to_string())].clone();
+    let mut launch = launch_evidence::LaunchEvidence::read(&grill, &web).await;
+    launch.pid = None;
+    let replacement = RollingInstance {
+        instance_id: web.clone(),
+        app_name: "web".to_string(),
+        namespace: "default".to_string(),
+        spec,
+        oci_spec,
+        host_port,
+        launch,
+    };
+    let error = agent
+        .persist_rolling_instance(&replacement)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("exited as it started"), "{error}");
+}
+
 /// #2336: a crash's write of the backoff and a restart's write of the
 /// whole record land in the order they were queued. They used to race in
 /// separate tasks, and a crash's write that read the record before the

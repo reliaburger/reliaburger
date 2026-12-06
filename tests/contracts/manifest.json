@@ -3589,6 +3589,60 @@
       ]
     },
     {
+      "id": "issue-2689-legacy-oci-owned_runc-a_program_runc_cannot_execute_fails_the_start_naming_it",
+      "issue": 2689,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-a_program_runc_cannot_execute_fails_the_start_naming_it",
+          "binary": "reliaburger::owned_runc",
+          "test": "a_program_runc_cannot_execute_fails_the_start_naming_it",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-2689-legacy-oci-owned_runc-a_workload_that_exits_on_its_own_still_started",
+      "issue": 2689,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-a_workload_that_exits_on_its_own_still_started",
+          "binary": "reliaburger::owned_runc",
+          "test": "a_workload_that_exits_on_its_own_still_started",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2041-legacy-oci-owned_runc-runc_container_paused_by_smoker_takes_its_stop_signal_at_once",
       "issue": 2041,
       "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
