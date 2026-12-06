@@ -5070,7 +5070,8 @@ async fn a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts() {
     let first = reliaburger::sesame::egress::cgroup_id_of_path(&path).unwrap();
     let owner = format!("default__{name}-0");
     let checkpoint = records.join("egress-owners.checkpoint");
-    let bound = sidecar_cgroups_settle(&ebpf, &checkpoint, &owner, &HashSet::from([first]), None).await;
+    let bound =
+        sidecar_cgroups_settle(&ebpf, &checkpoint, &owner, &HashSet::from([first]), None).await;
 
     // Steady state: a few ticks, each reconciling the maps.
     let reads_when_bound = grill.workload_cgroup_reads(&sidecar);

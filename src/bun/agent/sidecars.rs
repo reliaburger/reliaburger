@@ -1752,7 +1752,11 @@ mod tests {
 
         assert_eq!(remembered(&mut sidecars), Some(4101));
         sidecars.started_with(&parent);
-        assert_eq!(sidecars.cgroup_of(&proxy), None, "started with its instance");
+        assert_eq!(
+            sidecars.cgroup_of(&proxy),
+            None,
+            "started with its instance"
+        );
 
         assert_eq!(remembered(&mut sidecars), Some(4101));
         sidecars.park(&proxy, "refused");

@@ -1354,7 +1354,11 @@ async fn a_sidecar_restarted_with_its_app_has_its_new_cgroup_read() {
     );
     grill.set_state(&proxy, ContainerState::Running);
     grill.set_workload_cgroup(&proxy, 4303);
-    assert_eq!(agent.sidecars.cgroup_of(&proxy), None, "restarted with its app");
+    assert_eq!(
+        agent.sidecars.cgroup_of(&proxy),
+        None,
+        "restarted with its app"
+    );
 
     assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4303));
     assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4303));
