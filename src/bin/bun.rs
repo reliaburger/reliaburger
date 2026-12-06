@@ -943,9 +943,13 @@ fn main() -> anyhow::Result<()> {
     if let Err(error) = reliaburger::diag::start() {
         eprintln!("bun: warning: diagnostics write directly to stderr: {error}");
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
+    // Before any worker runs: a page of Bun's code that the kernel evicts
+    // under memory pressure holds whichever worker runs it next (#2726).
+    // Only the node agent: the testapp and appliance steps have no loop.
+    if cli.command.is_none() {
+        reliaburger::bun::resident_code::keep_code_resident();
+    }
+    let runtime = reliaburger::bun::runtime_threads::agent_runtime()
         .map_err(|error| anyhow::anyhow!("failed to construct Tokio runtime: {error}"))?;
     let result = runtime.block_on(run_agent(cli));
     // The tasks the runtime stops on its way down may still print.
