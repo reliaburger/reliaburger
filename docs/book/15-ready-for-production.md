@@ -550,6 +550,76 @@ stops if it reads the terminal, so the child swaps a terminal standard input for
 script. The test runs a shell that ignores `SIGALRM` and `SIGTERM` and leaves a grandchild
 holding standard output, and expects status 124 within the deadline.
 
+### One feature, one set of files
+
+By December 2026 the soak proved the cluster stayed up, kept its data and renewed its
+certificates. It said nothing about most of what the cluster can *do*. Forty-odd rows in
+`docs/features.toml` sat at Beta for one reason: nothing in the release gate touched them.
+Sidecars, egress allowlists, secret rotation, blue-green deploys, WebSockets. The plan to
+fix that (the soak coverage plan, [#2646](https://github.com/reliaburger/reliaburger/issues/2646)) splits the work into a
+dozen pull requests for agents working in parallel, and almost every one of them wanted to
+edit the same three files: the harness, the checker and the workload manifest. Eight PRs
+rewriting one 2,400-line Bash script at once is a week of merge conflicts.
+
+So the first PR changes nothing the gate checks. It gives every feature its own files, all
+under `scripts/release`:
+
+- `sustained/features/NAME.toml`: the feature's apps, namespaces and
+  policies. The harness appends them, in name order, after `soak-workloads.toml` every time
+  it applies the workloads, and the existing split sends `[policy.*]` tables to the policy
+  manifest.
+- `sustained/features/NAME.sh`: hooks. The harness calls
+  `feature_NAME_configure NODE` while it writes each `node.toml`, `feature_NAME_want` and
+  `feature_NAME_applied` around the first deploy, `feature_NAME_cycle INDEX` in a slot at
+  the end of each cycle, `feature_NAME_collect DIR KIND` at every settle and heavy check,
+  and `feature_NAME_finish` once at the end. Each is optional.
+- `soak_features/NAME.py`: the checker's side. `findings` judges each
+  snapshot, `required` adds items to the execution inventory, and `gates` adds rows to a new
+  record section, "Feature coverage (gated)".
+
+There's no list of features anywhere. The directories are the list: a name becomes a
+feature by having a file, and `feature_names` sorts and checks the names, since each one
+ends up inside a shell function name and a Python module name. We thought about an
+environment variable to point the harness at another features directory, for the tests.
+We didn't add one: a gate that a stray variable can reconfigure is a gate you have to
+audit before you trust its record. The tests copy `scripts/release` into a temporary
+directory and drop a test feature in there instead.
+
+The `configure` hook shows a Bash habit worth knowing. Bash variables are dynamically
+scoped: a function sees the `local` variables of whoever called it. So the harness keeps
+its `node.toml` settings in a `local settings=(...)` array, calls each feature's hook, and
+the hook just writes `settings+=('section.key=value')`. No return values, no temporary
+files. The setup's wait for running instances works the same way: the counts it used to
+hard-code in a Python dictionary are now a `want` array that `feature_NAME_want` appends
+`APP=COUNT` to. It's convenient, and it's also why every hook name carries its feature's
+name: one flat namespace, shared by everything the harness sources.
+
+The Python side had its own small puzzle. A feature module wants `finding()` and `read()`
+from `sustained_check.py`, so it imports `sustained_check`. But the harness runs the checker
+as a script, and a script is the module `__main__`. An `import sustained_check` from inside
+it would load the file a second time, as a separate module with its own state. One line
+near the top fixes it: `sys.modules.setdefault("sustained_check", sys.modules[__name__])`
+tells Python that the module it's looking for is already loaded.
+
+Two more decisions came from the maintainer. A brand-new check in its first gate is on
+probation: a module that sets `PROBATION = True` records its failures (as warnings, as
+`FAIL (probation)` rows and as `MISSING (probation)` inventory items) without failing the
+release. The feature just stays at Beta. A check that finds a bug in a Ready feature
+doesn't get that grace. And because every feature adds a few containers to VMs of 2 GiB,
+the record now shows each node's lowest `MemAvailable` outside fault windows, read from
+the heavy checks' memory reports. It's recorded, not gated: a fast pass below 384 MiB
+means cutting workloads before the final, not a failed release.
+
+The staged install got the same treatment in miniature. After the burger step it sources
+each `staged/NN-NAME.sh` under `scripts/release` in name order. A step file runs commands with the
+tour's own `step` helper, which adds a Tour row, and reports each thing it proves with
+`feature_check FEATURE CHECK PASS|FAIL`, which adds a row to a "Feature steps" table and
+fails the install on a FAIL.
+
+The test that matters most here is the dullest one: with no feature files, everything is as
+it was. The workloads the harness applies are byte for byte the template's, `--plan` prints
+the same lines, and the record has no new section. Features may only add.
+
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
 process, not just a container. You tell it a binary path and it runs it. Obviously you don't

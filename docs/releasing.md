@@ -1850,6 +1850,15 @@ the real `curl … | sh` install against it on every host we advertise.
    debugging (then `relish local destroy --yes` and `relish uninstall --yes`
    with the same `RELIABURGER_HOME`).
 
+   After the burger step it sources each `scripts/release/staged/NN-NAME.sh`
+   in name order: the feature steps (the soak coverage plan,
+   [#2646](https://github.com/reliaburger/reliaburger/issues/2646)). A step runs its commands
+   with `step`, each a row in the Tour table, and reports what it proved with
+   `feature_check FEATURE CHECK PASS|FAIL`, a row in the record's Feature
+   steps table. A FAIL fails the staged install, unless the step file sets
+   `probation=true` for a check's first gate, when it's recorded as
+   `FAIL (probation)` and the install goes on. `--agent` runs none of them.
+
    Run it at least twice for V04: once with nothing cached (the script
    always starts empty) and again for repeatability.
 
@@ -2139,6 +2148,28 @@ the real `curl … | sh` install against it on every host we advertise.
    compare it with the committed reports
    (`relish bench --scenario jobs-host-processes --compare docs/qualification/…/r1-jobs-host-processes.json`);
    `--compare` fails on a drop larger than `--tolerance` (10% by default).
+
+   Soak features bring their own workloads, hooks and checks without
+   changing the soak's core files (soak coverage plan,
+   [#2646](https://github.com/reliaburger/reliaburger/issues/2646), chunk 0). A feature NAME is
+   any of `scripts/release/sustained/features/NAME.toml` (apps, namespaces
+   and policies, applied after `soak-workloads.toml` at every generation),
+   `NAME.sh` beside it (hooks for node configuration, the setup's expected
+   instances, a slot at the end of each cycle, each settle and heavy check,
+   and the end of the run; [`feature-layer.sh`](../scripts/release/sustained/feature-layer.sh)
+   lists them) and `scripts/release/soak_features/NAME.py` (findings at each
+   check, execution inventory items, and rows for the record's "Feature
+   coverage (gated)" section). Every tier but the day runs them, `--plan`
+   names them and their cycle slots, and the metadata lists them
+   (`features`). A feature's failing finding or FAIL row fails the tier like
+   any other check, and its inventory items gate the final. In 0.4.0's gate
+   a new check can be on probation (`PROBATION = True` in its module,
+   maintainer decision, 5 December 2026): its failures are recorded and the
+   feature stays Beta, but the release doesn't fail. The record's Data
+   section also gives each node's lowest `MemAvailable` outside fault
+   windows, recorded and not gated; if a fast tier shows less than 384 MiB
+   on any node, cut or merge feature workloads before the final, since the
+   gate tests the VM size users get.
 
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from

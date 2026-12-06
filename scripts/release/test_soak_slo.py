@@ -433,7 +433,7 @@ class Harness(unittest.TestCase):
         self.assertNotIn("/etc", app.split("[app.soak-slo.health]")[0].split("command =")[1])
         generations = self.script[self.script.index("soak_workloads() {"):self.script.index("write_workloads() {")]
         self.assertIn("SOAK_SLO_GENERATION", generations)
-        self.assertIn('"soak-slo": 3', self.script)
+        self.assertIn('soak-slo=3', self.script)
 
     def test_the_waits_run_a_quiet_rolling_update_on_their_own_cadence(self):
         wait = self.script[self.script.index("wait_until() {"):self.script.index("run_slot() {")]

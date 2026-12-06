@@ -31,6 +31,14 @@
 #                           which `relish local status` finds no cluster
 #   SETUP_ARGS              extra `relish setup --quickstart` options, such as
 #                           --api-port when another cluster holds the defaults
+#
+# After the burger step the tour sources each scripts/release/staged/NN-NAME.sh
+# in name order (not with --agent). A step file runs `step LABEL ARGS...` for
+# each relish command, a row in the Tour table, and `feature_check FEATURE
+# CHECK PASS|FAIL [DETAIL]` for each thing it proves, a row in the record's
+# Feature steps table. A FAIL, or a step's command failing, fails the staged
+# install; with `probation=true` set in the file, a FAIL is recorded as
+# FAIL (probation) and the install goes on.
 set -euo pipefail
 
 usage() { sed -n '3,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
@@ -42,6 +50,7 @@ qualified_digest=
 bootstrap=https://reliaburger.com/install.sh
 manifest=$repository/examples/kubernetes/podinfo.yaml
 demo_app=$repository/examples/demo/burger/burger.toml
+staged_steps_dir=$repository/scripts/release/staged
 record=
 keep=false
 agent=false
@@ -106,6 +115,7 @@ stage=preparing
 result=FAIL
 install_seconds=
 tour_rows=
+feature_rows=
 teardown=skipped
 
 # Run one tour command, keeping its output and duration.
@@ -118,6 +128,38 @@ step() {
     "$relish" "$@" 2>&1 | tee -a "$evidence/tour.log" || status=$?
     tour_rows+="| \`relish $*\` | $(( $(date +%s) - started )) s | $status |"$'\n'
     return "$status"
+}
+
+# One feature step's verdict: a row in the record's Feature steps table. A
+# FAIL fails the run, unless the step file set probation=true.
+feature_check() {
+    local verdict=$3
+    if [ "$verdict" != PASS ] && [ "${probation:-false}" = true ]; then verdict='FAIL (probation)'; fi
+    feature_rows+="| $1 | $2 | $verdict |"$'\n'
+    printf '%s: %s: %s%s\n' "$verdict" "$1" "$2" "${4:+: $4}" | tee -a "$evidence/tour.log"
+    case $verdict in PASS|'FAIL (probation)') ;; *) fail "$1: $2${4:+: $4}" ;; esac
+}
+
+# The staged install's feature steps, NN-NAME.sh, in name order.
+staged_step_files() {
+    local file
+    for file in "$1"/[0-9][0-9]-*.sh; do
+        if [ -f "$file" ]; then printf '%s\n' "$file"; fi
+    done | LC_ALL=C sort
+}
+
+# Source each feature step after the tour's own. A step file shares the
+# tour's shell: step, feature_check, $relish, $evidence and ingress_origin.
+run_staged_steps() {
+    local file files=()
+    while IFS= read -r file; do files+=("$file"); done < <(staged_step_files "$staged_steps_dir")
+    for file in ${files[@]+"${files[@]}"}; do
+        probation=false
+        stage="feature step ${file##*/}"
+        # shellcheck source=/dev/null
+        . "$file"
+    done
+    probation=false
 }
 
 # The demo app's apps from one image, all running: three counters, the
@@ -237,6 +279,9 @@ write_record() {
             fi
         else
             printf '\n## Tour\n\n| Command | Time | Exit |\n|---|---|---|\n%s\n' "$tour_rows"
+            if [ -n "$feature_rows" ]; then
+                printf '## Feature steps\n\n| Feature | Check | PASS or FAIL |\n|---|---|---|\n%s\n' "$feature_rows"
+            fi
         fi
         printf '## Teardown\n\n%s\n\n' "$teardown"
         printf 'Evidence (logs, timings, candidate record): `%s`\n' "$evidence"
@@ -535,4 +580,5 @@ tour_rows+="| \`curl http://burger.localhost/\` (through $ingress) | | 0 |"$'\n'
 for app in $burger_apps; do
     step "remove the demo app's $app" delete "$app"
 done
+run_staged_steps
 result=PASS
