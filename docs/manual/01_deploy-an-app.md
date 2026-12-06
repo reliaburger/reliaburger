@@ -934,7 +934,9 @@ running.
 In a cluster a failed rollout also marks the app `RolloutFailed`. The leader
 keeps the desired spec as you applied it but stops handing it to nodes: the
 nodes that already run it keep it, the rest stay on the previous version, and
-nothing retries it. `relish apps web` prints the node and the reason under
+nothing retries it. A node that loses its replicas while the app is marked,
+to a restart or a power cut, starts them again on the previous version.
+`relish apps web` prints the node and the reason under
 its instances (`relish apps` gives the same reason, shorter, under the app's
 row):
 
