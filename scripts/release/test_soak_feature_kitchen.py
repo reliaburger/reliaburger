@@ -494,12 +494,13 @@ class InTheChecker(unittest.TestCase):
 class Hooks(unittest.TestCase):
     """kitchen.sh's hooks, with the harness's helpers replaced by stubs that log."""
 
-    def run_hooks(self, body, started="kitchen 2 pantry 2 ", apply_status=0, exec_status=0):
+    def run_hooks(self, body, started="kitchen 2 pantry 2 ", apply_status=0, exec_status=0,
+                  exec_answer='{"output": "nonce=n1\\ntoken=t1\\n", "exit_code": 0}'):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "log"
             log.touch()
             script = f"""set -euo pipefail
-evidence={directory}; features_dir={FEATURES}; LOG={log}
+evidence={directory}; features_dir={FEATURES}; LOG={log}; ca=/ca.pem; api_port=9200
 vm=(none rb-a-1 rb-a-2 rb-a-3); down=(0 0 0 1); settings=()
 . "{HOOKS}"
 gsh() {{
@@ -509,7 +510,12 @@ gsh() {{
     esac
 }}
 rel() {{ echo "rel $*" >> "$LOG"; [ "$1" != apply ] || cp "$3" "$LOG.manifest"; return {apply_status}; }}
-rel_on() {{ echo "rel_on $1 $2 $3 $4 budget=$rel_budget" >> "$LOG"; echo probe; return {exec_status}; }}
+rel_on() {{ echo "rel_on $*" >> "$LOG"; }}
+curl() {{
+    echo "curl $*" >> "$LOG"; cat > "$LOG.body"
+    [ {exec_status} -eq 0 ] || {{ echo "curl: (22) The requested URL returned error: 404" >&2; return {exec_status}; }}
+    printf '%s' '{exec_answer}'
+}}
 meta() {{ echo "meta $*" >> "$LOG"; }}
 meta_get() {{ echo "${{META_GET:-}}"; }}
 event() {{ echo "event $*" >> "$LOG"; }}
@@ -589,18 +595,45 @@ sleep() {{ :; }}
             'mkdir -p "$evidence/kitchen" "$evidence/snap"\necho rolls > "$evidence/kitchen/rolls.txt"\n'
             'feature_kitchen_collect "$evidence/snap" settle\nfeature_kitchen_collect "$evidence/snap" heavy')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([line for line in log.splitlines() if line.startswith("rel_on")],
-                         ["rel_on 1 exec soak-kitchen sh budget=60", "rel_on 2 exec soak-kitchen sh budget=60"])
+        self.assertEqual(len([line for line in log.splitlines() if line.startswith("curl")]), 2)
         self.assertEqual(files["kitchen-rolls.txt"], "rolls\n")
-        self.assertEqual(files["kitchen-probe-rb-a-1.txt"], "probe\n")
+        self.assertEqual(kitchen.keys(files["kitchen-probe-rb-a-1.txt"]), {"nonce": "n1", "token": "t1"})
         self.assertEqual(files["kitchen-node-rb-a-2.txt"], "node-report\n")
         self.assertNotIn("kitchen-probe-rb-a-3.txt", files)
 
+    def test_each_node_is_probed_through_its_own_api_not_relish_exec(self):
+        # `relish exec` runs on the lowest-named node with an instance,
+        # whichever node it's sent to (#2682): every node would read node 1's
+        # host path. A node's own /v1/exec runs only its local instance.
+        result, log, files = self.run_hooks('mkdir -p "$evidence/snap"\nfeature_kitchen_collect "$evidence/snap" heavy')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("rel_on", log)
+        calls = [line for line in log.splitlines() if line.startswith("curl")]
+        for node, call in zip((1, 2), calls):
+            self.assertIn(f"--connect-to rb-a-{node}:9117:127.0.0.1:{9199 + node} ", call)
+            self.assertTrue(call.endswith(f"https://rb-a-{node}:9117/v1/exec/soak-kitchen/default"), call)
+            self.assertIn("--cacert /ca.pem", call)
+        body = json.loads(files["log.body"])
+        self.assertEqual(body["command"][:2], ["/bin/sh", "-c"])
+        self.assertIn("cat /kitchen/token", body["command"][2])
+
     def test_a_failed_exec_says_so_in_the_probe(self):
         result, _, files = self.run_hooks('mkdir -p "$evidence/snap"\nfeature_kitchen_collect "$evidence/snap" heavy',
-                                          exec_status=3)
+                                          exec_status=22)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(kitchen.keys(files["kitchen-probe-rb-a-1.txt"])["probe_error"], "exit 3")
+        self.assertEqual(kitchen.keys(files["kitchen-probe-rb-a-1.txt"])["probe_error"], "exit 22")
+
+    def test_a_probe_that_exits_non_zero_says_so_in_the_probe(self):
+        result, _, files = self.run_hooks('mkdir -p "$evidence/snap"\nfeature_kitchen_collect "$evidence/snap" heavy',
+                                          exec_answer='{"output": "sh: oops\\n", "exit_code": 2}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(kitchen.keys(files["kitchen-probe-rb-a-1.txt"])["probe_error"], "the probe exited 2")
+
+    def test_an_answer_that_is_not_json_says_so_in_the_probe(self):
+        result, _, files = self.run_hooks('mkdir -p "$evidence/snap"\nfeature_kitchen_collect "$evidence/snap" heavy',
+                                          exec_answer="<html>")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(kitchen.keys(files["kitchen-probe-rb-a-1.txt"])["probe_error"], "the exec answer is not JSON")
 
 
 class Plan(unittest.TestCase):

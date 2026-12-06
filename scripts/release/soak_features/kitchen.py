@@ -5,7 +5,8 @@ kitchen.sh rolls them once a cycle and collects, at every heavy check:
 
   kitchen-rolls.txt         every apply of the template's use:
                             `EPOCH apply gen=G ok|fail SECONDS WHY: DETAIL`
-  kitchen-probe-NODE.txt    `relish exec` in NODE's soak-kitchen instance:
+  kitchen-probe-NODE.txt    the probe in NODE's soak-kitchen instance, run
+                            through NODE's own /v1/exec (#2682):
                             key=value lines (nonce, generation, capeff,
                             somaxconn, fuse, helper, helper_last, token, now),
                             or probe_error=... when the exec failed
@@ -233,7 +234,7 @@ def judge_probe(state, node, probe, node_keys, expected, fault_window):
     if probe.get("probe_error") or not probe.get("nonce"):
         if not fault_window:
             bump(state, "probe_misses")
-        fail("kitchen-probe", "no soak-kitchen instance answered `relish exec`: "
+        fail("kitchen-probe", "no soak-kitchen instance answered the probe: "
              + (probe.get("probe_error") or "no nonce"), always=False)
         return found
     nonce, generation = probe["nonce"], number(probe.get("generation"))

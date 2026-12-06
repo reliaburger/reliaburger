@@ -133,6 +133,12 @@ rel() {{
         *"fault clear"*) {"return 1" if answers.get("clear") == "fail" else "return 0"} ;;
         *" nodes") echo '[{{"node_id": "rb-a-2", "state": "{nodes_state}"}}]' ;;
         *"fault "*) touch "$evidence/.injected"
+                    for ended in {" ".join(answers.get("ended", [])) or "none"}; do
+                        case " $* " in *" $ended "*)
+                            echo "error: API error (status 400): {{\"error\":\"fault rejected: no running instances of $ended\"}}"
+                            return 1 ;;
+                        esac
+                    done
                     {"echo 'Error: refused'; return 1" if answers.get("inject") == "refused" else 'cat "$evidence/inject.json"'} ;;
     esac
 }}
@@ -274,6 +280,42 @@ rel() {{
         self.assertEqual(marks, "")
         self.assertTrue(any(line.startswith("record_failure job-kill") and line.endswith("disposition=probation")
                             for line in log), log)
+
+    def runc_runs(self):
+        snapshot = self.snapshot()
+        snapshot["active"].append(dict(snapshot["active"][1], id=13, name="soak-c-13"))
+        return snapshot
+
+    def test_a_job_fault_on_a_run_that_ended_moves_to_another_run(self):
+        log, result, marks = self.run_slot("job_fault_index=1\nslot_job_fault", snapshot=self.runc_runs(),
+                                           rel_answers=dict(ended=["soak-c-12"]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line for line in log if line.startswith("rel --output json fault")],
+                         ["rel --output json fault pause soak-c-12 --duration 30s --acknowledge --reason v02",
+                          "rel --output json fault pause soak-c-13 --duration 30s --acknowledge --reason v02"])
+        self.assertIn("event --phase fault:job-pause --target soak-c-13 --exit 0 --command pause "
+                      "--detail runc run 13 (soak-c-12 had no commands running) --verdict ok", log)
+        self.assertEqual([json.loads(line)["run"] for line in marks.splitlines()], ["soak-c-13"])
+        self.assertFalse([line for line in log if line.startswith("record_failure")])
+        self.assertEqual(log.count("open_window job-pause"), 1)
+
+    def test_a_job_fault_that_finds_every_run_it_tries_ended_is_skipped(self):
+        log, result, marks = self.run_slot("job_fault_index=1\nslot_job_fault", snapshot=self.runc_runs(),
+                                           rel_answers=dict(ended=["soak-c-11", "soak-c-12", "soak-c-13"]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([line for line in log if line.startswith("rel --output json fault")]), 3)
+        self.assertIn("event --phase fault:job-pause --verdict skipped --detail every run it tried had no "
+                      "commands running when the fault landed: soak-c-12 soak-c-13 soak-c-11", log)
+        self.assertEqual(marks, "")
+        self.assertFalse([line for line in log if line.startswith("record_failure")])
+
+    def test_a_refusal_of_a_run_still_running_is_not_retried(self):
+        log, result, marks = self.run_slot("job_fault_index=1\nslot_job_fault", snapshot=self.runc_runs(),
+                                           rel_answers=dict(inject="refused"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([line for line in log if line.startswith("rel --output json fault")]), 1)
+        self.assertEqual(marks, "")
+        self.assertTrue(any(line.startswith("record_failure job-pause") for line in log), log)
 
     def test_no_run_to_hit_skips_the_job_fault(self):
         log, result, marks = self.run_slot("slot_job_fault")

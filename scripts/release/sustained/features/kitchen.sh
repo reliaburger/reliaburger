@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# shellcheck disable=SC2154  # vm, down, evidence and features_dir are qualify-sustained.sh's
+# shellcheck disable=SC2154  # vm, down, evidence, features_dir, ca and api_port are qualify-sustained.sh's
 # The soak kitchen's hooks (the soak coverage plan's chunk A1; kitchen.toml
 # says what the two apps do, soak_features/kitchen.py what the checker
 # proves). Sourcing this file defines functions and does nothing else.
@@ -14,7 +14,7 @@
 kitchen_host_path=/srv/soak-kitchen
 # How long a roll may take before it counts as failed.
 kitchen_roll_budget=300
-# The probe `relish exec` runs in each soak-kitchen instance: what the
+# The probe each node's /v1/exec runs in its soak-kitchen instance: what the
 # instance is (its start nonce and generation), its runtime knobs, its
 # sidecar's nonce and the app's last fetch of it, and the node's token as
 # the host path shows it. One `key=value` a line.
@@ -43,6 +43,39 @@ tail -n 2000 $d/kitchen.log 2>/dev/null
 echo "@@ pantry.log"
 tail -n 2000 $d/pantry.log 2>/dev/null
 true'
+
+# The JSON body of an exec that runs the probe.
+kitchen_probe_request() {
+    python3 -c 'import json, sys; print(json.dumps({"command": ["/bin/sh", "-c", sys.argv[1]]}))' "$kitchen_probe"
+}
+
+# The probe's lines from an exec's JSON answer on stdin, then probe_error=...
+# when the probe didn't run cleanly.
+kitchen_probe_lines() {
+    python3 -c '
+import json, sys
+try:
+    answer = json.load(sys.stdin)
+except ValueError:
+    answer = None
+if not isinstance(answer, dict):
+    print("probe_error=the exec answer is not JSON"); raise SystemExit
+sys.stdout.write(str(answer.get("output") or ""))
+if answer.get("exit_code") != 0:
+    print("\nprobe_error=the probe exited %s" % answer.get("exit_code"))'
+}
+
+# Run the probe in NODE's soak-kitchen instance through NODE's own API, which
+# runs only its local instances. `relish exec` would run it on the
+# lowest-named node with an instance, whichever node it's sent to (#2682), so
+# every node would read node 1's host path. Prints the agent's JSON answer.
+kitchen_exec() {
+    local node=$1
+    kitchen_probe_request | curl -fsS --max-time 60 --cacert "$ca" -H @"$evidence/.auth-header" \
+        -H 'Content-Type: application/json' --data-binary @- \
+        --connect-to "${vm[node]}:9117:127.0.0.1:$(( api_port + node - 1 ))" \
+        "https://${vm[node]}:9117/v1/exec/soak-kitchen/default"
+}
 
 # Each node allows the kitchen's host path and knobs, and gets an empty
 # host path with a token naming the node. /dev/fuse must be there: the
@@ -158,15 +191,19 @@ feature_kitchen_teardown() {
 # At each heavy check: the rolls so far, and from every node that's up the
 # probe of its soak-kitchen instance and the node's own view.
 feature_kitchen_collect() {
-    local directory=$1 kind=$2 node status
+    local directory=$1 kind=$2 node status answer probe
     [ "$kind" = heavy ] || return 0
     [ ! -f "$evidence/kitchen/rolls.txt" ] || cp "$evidence/kitchen/rolls.txt" "$directory/kitchen-rolls.txt"
     for node in 1 2 3; do
         [ "${down[node]:-0}" = 0 ] || continue
         status=0
-        rel_budget=60 rel_on "$node" exec soak-kitchen sh -c "$kitchen_probe" \
-            > "$directory/kitchen-probe-${vm[node]}.txt" 2>&1 || status=$?
-        [ "$status" -eq 0 ] || echo "probe_error=exit $status" >> "$directory/kitchen-probe-${vm[node]}.txt"
+        probe=$directory/kitchen-probe-${vm[node]}.txt
+        answer=$(kitchen_exec "$node" 2> "$probe") || status=$?
+        if [ "$status" -eq 0 ]; then
+            printf '%s' "$answer" | kitchen_probe_lines > "$probe"
+        else
+            echo "probe_error=exit $status" >> "$probe"
+        fi
         gsh "$node" "$kitchen_node_report" > "$directory/kitchen-node-${vm[node]}.txt" 2>/dev/null \
             || rm -f "$directory/kitchen-node-${vm[node]}.txt"
     done

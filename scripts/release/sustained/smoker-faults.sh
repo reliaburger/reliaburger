@@ -188,29 +188,58 @@ smoker_clear() {
 # task by task when it drains (job_soak.py: account_job_faults).
 job_fault_kinds=(kill pause)
 job_fault_index=0
+# How many runs a fault tries. The controller's snapshot is a few seconds old,
+# so the run it picks may have finished its last commands before the fault
+# lands; Bun then rejects the fault for "no running instances", and the slot
+# moves to another run.
+job_fault_tries=3
 job_fault_kind() { echo "${job_fault_kinds[$1 % ${#job_fault_kinds[@]}]}"; }
 
 slot_job_fault() {
-    local kind target name id mode result=0 output
+    local kind target name id mode result output missed=() try exclude=() note='' landed=''
     kind=$(job_fault_kind "$job_fault_index")
     job_fault_index=$(( job_fault_index + 1 ))
-    output=$evidence/snapshots/job-fault-$kind-$job_fault_index.log
-    if ! target=$(python3 "$job_controller" fault-target "$evidence/jobs" "$kind"); then
-        event --phase "fault:job-$kind" --verdict skipped --detail 'no long work run had attempts running'
+    for (( try = 1; try <= job_fault_tries; try++ )); do
+        exclude=()
+        [ "${#missed[@]}" -eq 0 ] || for name in "${missed[@]}"; do exclude+=(--exclude "$name"); done
+        if ! target=$(python3 "$job_controller" fault-target "$evidence/jobs" "$kind" ${exclude[@]+"${exclude[@]}"}); then
+            if [ "${#missed[@]}" -eq 0 ]; then
+                event --phase "fault:job-$kind" --verdict skipped --detail 'no long work run had attempts running'
+                return 0
+            fi
+            break
+        fi
+        read -r name id mode <<< "$target"
+        output=$evidence/snapshots/job-fault-$kind-$job_fault_index.log
+        [ "$try" -eq 1 ] || output=$evidence/snapshots/job-fault-$kind-$job_fault_index-try$try.log
+        say "fault: job $kind on $mode run $name"
+        [ "$try" -gt 1 ] || open_window "job-$kind"
+        result=0
+        case $kind in
+            kill) rel --output json fault kill "$name" --count 2 --acknowledge --reason v02 > "$output" 2>&1 || result=$? ;;
+            pause) rel --output json fault pause "$name" --duration 30s --acknowledge --reason v02 > "$output" 2>&1 || result=$? ;;
+        esac
+        # A run that ended under the fault is a miss, not a refusal: Bun had
+        # nothing of it to signal. Any other refusal is the fault's failure.
+        if [ "$result" -ne 0 ] && grep -qE "no running instances of $name([^-0-9a-z]|\$)" "$output"; then
+            missed+=("$name")
+            continue
+        fi
+        landed=1
+        [ "${#missed[@]}" -eq 0 ] || note=" (${missed[*]} had no commands running)"
+        [ "$result" -ne 0 ] || python3 "$job_controller" fault-mark "$evidence/jobs" "$kind" "$name" "$id" "$mode" \
+            || event --phase harness-error --target jobs --detail "could not mark the $kind on $name"
+        event --phase "fault:job-$kind" --target "$name" --exit "$result" --command "$kind" --detail "$mode run $id$note" \
+            --verdict "$([ "$result" -eq 0 ] && echo ok || echo fail)"
+        [ "$result" -eq 0 ] || smoker_failure "job-$kind" "could not $kind $name: $(tail -n 2 "$output" | tr '\n' ' ' | cut -c1-200)"
+        break
+    done
+    if [ -z "$landed" ]; then
+        event --phase "fault:job-$kind" --verdict skipped \
+            --detail "every run it tried had no commands running when the fault landed: ${missed[*]}"
+        settle "fault:job-$kind" 300 || true
         return 0
     fi
-    read -r name id mode <<< "$target"
-    say "fault: job $kind on $mode run $name"
-    open_window "job-$kind"
-    case $kind in
-        kill) rel --output json fault kill "$name" --count 2 --acknowledge --reason v02 > "$output" 2>&1 || result=$? ;;
-        pause) rel --output json fault pause "$name" --duration 30s --acknowledge --reason v02 > "$output" 2>&1 || result=$? ;;
-    esac
-    [ "$result" -ne 0 ] || python3 "$job_controller" fault-mark "$evidence/jobs" "$kind" "$name" "$id" "$mode" \
-        || event --phase harness-error --target jobs --detail "could not mark the $kind on $name"
-    event --phase "fault:job-$kind" --target "$name" --exit "$result" --command "$kind" --detail "$mode run $id" \
-        --verdict "$([ "$result" -eq 0 ] && echo ok || echo fail)"
-    [ "$result" -eq 0 ] || smoker_failure "job-$kind" "could not $kind $name: $(tail -n 2 "$output" | tr '\n' ' ' | cut -c1-200)"
     # The pause lifts itself after 30 s; the clear is a backstop.
     [ "$kind" != pause ] || wait_until $(( $(date +%s) + 35 ))
     rel fault clear "$name" > /dev/null 2>&1 || true

@@ -1081,16 +1081,21 @@ def consume_faults(campaign):
 
 # --- faults on the campaign's runs (the soak coverage plan's chunk E) ---------
 
-def job_fault_target(snapshot, kind):
+def job_fault_target(snapshot, kind, exclude=()):
     """The long work run a job fault of `kind` should hit, from the
     controller's snapshot: admitted, not finished, with attempts running, in
-    JOB_FAULT_MODES order. None when no run qualifies."""
+    JOB_FAULT_MODES order, and within a mode one with commands running before
+    one only holding executors. Runs named in `exclude` (ones the fault found
+    already ended) are passed over. None when no run qualifies."""
     candidates={}
     for intent in (snapshot or {}).get("active",[]):
         last=intent.get("previous") or {}
         if intent.get("purpose")!="work" or intent.get("profile")!="long" or type(intent.get("id")) is not int: continue
         if last.get("done") is not False or not (last.get("active_commands") or last.get("held")): continue
-        candidates.setdefault(intent.get("mode"),intent)
+        if intent.get("name") in exclude: continue
+        chosen=candidates.get(intent.get("mode"))
+        if chosen is None or (last.get("active_commands") and not (chosen.get("previous") or {}).get("active_commands")):
+            candidates[intent.get("mode")]=intent
     return next((candidates[mode] for mode in JOB_FAULT_MODES[kind] if mode in candidates),None)
 
 
@@ -1396,6 +1401,8 @@ def main():
                         "every mode on its node; exit 3, naming the modes still missing, if the wait runs out" % OVERLAP_WAIT_SECS)
     target=commands.add_parser("fault-target",help="print the long work run a job fault should hit as NAME ID MODE; exit 3 when none")
     target.add_argument("directory",type=Path); target.add_argument("kind",choices=JOB_FAULT_KINDS)
+    target.add_argument("--exclude",action="append",default=[],metavar="NAME",
+                        help="pass over this run, which the fault found already ended (repeatable)")
     fault=commands.add_parser("fault-mark",help="tell the controller a job fault hit a run")
     fault.add_argument("directory",type=Path); fault.add_argument("kind",choices=JOB_FAULT_KINDS)
     fault.add_argument("run"); fault.add_argument("id",type=int); fault.add_argument("mode",choices=MODES)
@@ -1419,7 +1426,7 @@ def main():
     if options.command=="fault-target":
         try: snapshot=json.loads(options.directory.joinpath("snapshot.json").read_text())
         except (OSError,ValueError): snapshot={}
-        intent=job_fault_target(snapshot,options.kind)
+        intent=job_fault_target(snapshot,options.kind,set(options.exclude))
         if intent is None: return 3
         print(intent["name"],intent["id"],intent["mode"]); return 0
     if options.command=="fault-mark":
