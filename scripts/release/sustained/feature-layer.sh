@@ -74,6 +74,12 @@
 # [DETAIL]` records that the feature completed inventory item
 # feature:NAME:WHAT, which its Python's `required` may owe. The day tier
 # runs no features.
+#
+# `--skip-features NAME[,NAME...]` (or SOAK_SKIP_FEATURES) leaves features
+# out of a run before anything else happens (feature_skip): none of their
+# hooks, manifests or plan lines run. metadata.json's `skipped_features`
+# lists them, and the checker records each as MISSING (skipped), so a final
+# tier with a skipped feature fails.
 
 # feature_names DIRECTORY...: every feature name in the directories, once
 # each, in name order. Fails on a file whose name can't be a feature's.
@@ -113,10 +119,10 @@ features_with() {
     done
 }
 
-# The feature names as a JSON list, for metadata.json.
+# features_json NAME...: the names as a JSON list, for metadata.json.
 features_json() {
     local name separator= json='['
-    for name in ${soak_features[@]+"${soak_features[@]}"}; do
+    for name in "$@"; do
         json+="$separator\"$name\""
         separator=', '
     done
@@ -157,6 +163,34 @@ feature_forget() {
         [ "$each" = "$1" ] || kept+=("$each")
     done
     soak_features=(${kept[@]+"${kept[@]}"})
+}
+
+# feature_skip NAME[,NAME...]: leave each named feature out of the run, by
+# request, and list it in the array `skipped_features`. Fails on a name that
+# isn't one of soak_features.
+skipped_features=()
+feature_skip() {
+    local name names
+    IFS=, read -r -a names <<< "$1"
+    for name in ${names[@]+"${names[@]}"}; do
+        [ -n "$name" ] || continue
+        if ! [[ " ${soak_features[*]-} " == *" $name "* ]]; then
+            printf 'soak feature %s: no such feature to skip\n' "$name" >&2
+            return 1
+        fi
+        feature_forget "$name"
+        skipped_features+=("$name")
+    done
+    if [ "${#skipped_features[@]}" -gt 0 ]; then
+        # shellcheck disable=SC2207  # feature names have no spaces or globs
+        skipped_features=($(printf '%s\n' "${skipped_features[@]}" | LC_ALL=C sort -u))
+    fi
+}
+
+# The features a resumed run skipped when it started, comma-separated.
+features_skipped_before() {
+    python3 -c 'import json, sys; print(",".join(json.load(open(sys.argv[1])).get("skipped_features") or ()))' \
+        "$evidence/metadata.json" 2> /dev/null
 }
 
 # feature_drop NAME STAGE REASON: record the failure on probation, forget

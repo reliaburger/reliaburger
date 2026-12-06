@@ -74,6 +74,11 @@
 #                           in order (default: a new random seed, #1062)
 #   --plan                  print the fault schedule these options give and
 #                           exit, touching nothing
+#   --skip-features N[,N]   leave these soak features out of the run (default:
+#                           $SOAK_SKIP_FEATURES): none of their hooks,
+#                           workloads or checks run. The record lists each as
+#                           MISSING (skipped), so a final tier with a skipped
+#                           feature fails
 #
 # Soak features add their own workloads, hooks and checks without changing
 # this script: sustained/features/NAME.toml and NAME.sh, and
@@ -142,6 +147,7 @@ target_rate=
 node_faults=
 seed=
 plan=false
+skip_features=${SOAK_SKIP_FEATURES:-}
 while [ "$#" -gt 0 ]; do
     case $1 in
         --base-url) base_url=${2:-}; shift 2 ;;
@@ -160,6 +166,7 @@ while [ "$#" -gt 0 ]; do
         --node-faults) node_faults=true; shift ;;
         --seed) seed=${2:-}; shift 2 ;;
         --plan) plan=true; shift ;;
+        --skip-features) skip_features=${2:-}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; fail "unknown argument: $1" ;;
     esac
@@ -175,6 +182,12 @@ if [ "$resume" = true ] && [ -f "${evidence:-.}/metadata.json" ]; then
     [ -n "$job_load" ] || job_load=$(started_with job_load)
     [ -n "$target_rate" ] || target_rate=$(started_with target_rate)
     [ -n "$node_faults" ] || { [ "$(started_with node_faults)" != True ] || node_faults=true; }
+    # So are the features it skipped.
+    started_skip=$(features_skipped_before)
+    asked_skip=$(printf '%s' "$skip_features" | tr , '\n' | sed '/^$/d' | LC_ALL=C sort -u | paste -sd , -)
+    [ -z "$asked_skip" ] || [ "$asked_skip" = "$started_skip" ] \
+        || fail "--skip-features $skip_features: the run started skipping '${started_skip}'"
+    skip_features=$started_skip
 fi
 : "${job_load:=calibration}" "${node_faults:=false}"
 case $job_load in
@@ -229,9 +242,11 @@ walks=false
 if [ -n "$soak_bun" ] || { [ "$plan" = true ] && [ "$tier" = final ]; }; then walks=true; fi
 # The day tier is the throughput record's, with nothing beside the jobs.
 soak_features=()
+skipped_features=()
 if [ "$tier" != day ]; then
     feature_list=$(feature_names "$features_dir" "$feature_checks_dir") || fail 'a soak feature file has a name no feature can have'
     for feature in $feature_list; do soak_features+=("$feature"); done
+    feature_skip "$skip_features" || fail "--skip-features $skip_features: name only this run's features (${soak_features[*]-none})"
 fi
 feature_load
 
@@ -2300,7 +2315,8 @@ start_run() {
     meta job_load "$job_load"
     [ -z "$target_rate" ] || meta target_rate "$target_rate"
     meta node_faults "json:$node_faults"
-    meta features "json:$(features_json)"
+    meta features "json:$(features_json ${soak_features[@]+"${soak_features[@]}"})"
+    meta skipped_features "json:$(features_json ${skipped_features[@]+"${skipped_features[@]}"})"
     meta ingress_rotation_secs "json:$rotation"
     [ -z "$base_url" ] || meta base_url "<$base_url>"
     meta candidate_digest "\`${qualified_digest:-not checked}\`"
@@ -2368,6 +2384,10 @@ if [ "$plan" = true ]; then
     [ "$hook_every" -eq 0 ] || printf 'plan: hook-apply every %s s: the job fixtures again at unchanged generations, so every deploy hook and after job runs while the controller watches\n' "$hook_every"
     printf 'plan: %s\n' "$job_runs"
     [ "${#soak_features[@]}" -eq 0 ] || printf 'plan: features %s\n' "${soak_features[*]}"
+    if [ "${#skipped_features[@]}" -gt 0 ]; then
+        printf 'plan: skipped features %s (by request%s)\n' "${skipped_features[*]}" \
+            "$([ "$tier" != final ] || echo '; a final tier with skipped features fails')"
+    fi
     printf 'plan: seed %s for every fault and node choice\n' "${seed:-random}"
     [ "$tier" = day ] || printf 'plan: council-history %s clients, checked for linearizability after the soak\n' "$history_clients"
     for (( index = 0; index < plan_cycles; index++ )); do run_cycle "$index" 0; done

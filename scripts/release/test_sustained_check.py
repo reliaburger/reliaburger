@@ -783,6 +783,24 @@ class Leaks(Evidence):
         self.assertIn("leak-runc", self.failures(verdict))
         self.assertIn("leak-netns", self.failures(verdict))
 
+    def test_a_live_instances_sidecar_container_is_not_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + "runc default__web-0__sidecar-helper\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_sidecar_whose_instance_is_gone_is_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + "runc default__old-0__sidecar-helper\n"}))
+        self.assertIn("leak-runc", self.failures(verdict))
+
+    def test_a_sidecar_of_an_instance_on_another_node_is_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-2", "id": "default__api-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + "runc default__api-0__sidecar-helper\n"}))
+        self.assertIn("leak-runc", self.failures(verdict))
+
     def test_extra_veths_beyond_new_instances_are_leaks(self):
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],

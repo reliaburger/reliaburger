@@ -633,6 +633,26 @@ The configure stage is simpler, since nothing runs yet. The hook's settings for 
 are taken back, which is another use of dynamic scoping: the layer saves the caller's
 `settings` array, and if the hook fails it assigns the saved copy back.
 
+Sometimes we know before the run starts that a feature can't pass. The kitchen's sidecar
+is the example: on published 0.3.5, a Bun restart on a node that runs a sidecar leaves the
+node unable to start anything again
+([#2693](https://github.com/reliaburger/reliaburger/issues/2693)), and the soak restarts
+Bun on purpose every cycle. Dropping the feature at setup wouldn't help, because its setup
+succeeds; the damage comes later and takes the whole node with it. So the harness takes
+`--skip-features kitchen` (or `SOAK_SKIP_FEATURES=kitchen` from a driver script). The layer's
+`feature_skip` takes each name out of `soak_features` before the hooks are even sourced, so
+nothing of the feature runs, and `--plan` says `plan: skipped features kitchen (by
+request)`. A name that isn't a feature stops the run before it starts, since a typo that
+skips nothing would be worse than no option at all.
+
+Skipping is honest, but it mustn't be quiet. The metadata lists the names in
+`skipped_features`, the record's feature section says which features were skipped by
+request, and the execution inventory owes each one an item, `feature:NAME`, that never
+completes. It shows as `MISSING (skipped)`. A fast tier only records its inventory, so it
+passes; a final gates on it, so a final with a skipped feature fails. We thought about a
+`--rehearsal` flag that would let a final pass anyway, and decided against it: a final that
+skipped a feature hasn't proved what the release claims, and the record should say so.
+
 The staged install got the same treatment in miniature. After the burger step it sources
 each `staged/NN-NAME.sh` under `scripts/release` in name order. A step file runs commands with the
 tour's own `step` helper, which adds a Tour row, and reports each thing it proves with
@@ -698,6 +718,16 @@ restarted under a running instance and adopted its sidecar. If the sidecar's non
 and the app's didn't, the sidecar restarted on its own, which is a failure. `relish apps`
 says the same thing through each sidecar's `restart_count`, and the checker reads that as
 well. Two witnesses that agree are worth more than one that's never been doubted.
+
+The sidecar also tripped one of the soak's oldest checks. The leak checker compares each
+node's runc containers with the cluster's instances, and any container without an instance
+is a leak. Bun names a sidecar's container `{instance}__sidecar-{name}`
+(`sidecar_instance_id` in `src/grill/oci.rs`), and `relish apps` lists sidecars inside their
+instance, not as instances of their own. So the second fast soak reported
+`default__soak-kitchen-0__sidecar-helper has no instance` on every node. The fix is a single
+helper, `sidecar_owner`, that splits the name at the last `__sidecar-` the way Bun does. A
+sidecar container counts as its instance's, if that instance is live on the same node.
+An orphan sidecar, whose instance has gone, is still a leak.
 
 The generation was the fiddly part. The soak's own `SOAK_GENERATION` rolls in the
 deploy-kill slot, with Bun killed under the deploy on purpose. That's the wrong moment to

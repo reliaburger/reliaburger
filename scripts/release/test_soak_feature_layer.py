@@ -378,6 +378,47 @@ rel() {{ echo "rel $*" >> {log}; }}
         self.assertEqual(metadata["dropped_features"], {"fixture": {"stage": "applied", "reason": "one"},
                                                         "another": {"stage": "configure", "reason": "two"}})
 
+    def test_a_skipped_feature_is_out_of_the_run_and_listed_as_skipped(self):
+        log, _, result = self.run_layer(
+            'feature_skip fixture\necho "left ${soak_features[*]}" >> "$FIXTURE_LOG"\n'
+            'echo "skipped ${skipped_features[*]}" >> "$FIXTURE_LOG"\n'
+            'features_json ${skipped_features[@]+"${skipped_features[@]}"} >> "$FIXTURE_LOG"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), ["left another", "skipped fixture", '["fixture"]'])
+
+    def test_skipping_takes_a_comma_separated_list_and_ignores_empty_names(self):
+        log, _, result = self.run_layer(
+            'feature_skip "fixture,,another,"\necho "left ${soak_features[*]-}" >> "$FIXTURE_LOG"\n'
+            'echo "skipped ${skipped_features[*]}" >> "$FIXTURE_LOG"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), ["left ", "skipped another fixture"])
+
+    def test_skipping_nothing_changes_nothing(self):
+        log, _, result = self.run_layer(
+            'feature_skip ""\necho "left ${soak_features[*]} skipped ${#skipped_features[@]}" >> "$FIXTURE_LOG"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), ["left another fixture skipped 0"])
+
+    def test_skipping_a_feature_that_does_not_exist_fails(self):
+        _, _, result = self.run_layer('feature_skip fixture,kitchn')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("kitchn", result.stderr)
+
+    def test_a_skipped_features_hooks_never_run(self):
+        log, _, result = self.run_layer(
+            'feature_skip fixture\nfeatures_finish\nfeature_manifests >> "$FIXTURE_LOG"',
+            extra="feature_fixture_finish() { echo fixture-finish >> \"$FIXTURE_LOG\"; }")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("fixture", log)
+
+    def test_a_resumed_run_skips_what_it_skipped_before(self):
+        log, _, result = self.run_layer(
+            'meta skipped_features \'json:["fixture"]\'\necho "before $(features_skipped_before)" >> "$FIXTURE_LOG"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.splitlines(), ["before fixture"])
+        resume = self.harness[self.harness.index("# A resumed run keeps the tier"):self.harness.index("soak_features=()")]
+        self.assertIn("features_skipped_before", resume)
+
     def test_a_resumed_run_leaves_out_the_features_it_dropped(self):
         log, _, result = self.run_layer(
             'meta dropped_features \'json:{"fixture": {"stage": "applied", "reason": "r"}}\'\n'
@@ -562,13 +603,13 @@ apply_workloads
 class FeaturePlan(unittest.TestCase):
     """--plan prints the feature slots, and they owe what the checker requires."""
 
-    def plan(self, tier, features=True, script="qualify-jobs-sustained.sh"):
+    def plan(self, tier, features=True, script="qualify-jobs-sustained.sh", arguments=(), env=None, status=0):
         with tempfile.TemporaryDirectory() as directory:
             release = release_tree(directory, features)
-            result = subprocess.run([str(release / script), "--tier", tier, "--plan"], capture_output=True,
-                                    text=True, timeout=60, env=SOAK_ENV)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return result.stdout
+            result = subprocess.run([str(release / script), "--tier", tier, "--plan", *arguments],
+                                    capture_output=True, text=True, timeout=60, env=dict(SOAK_ENV, **(env or {})))
+            self.assertEqual(result.returncode, status, result.stderr)
+            return result.stdout + result.stderr
 
     def planned_items(self, text):
         planned = {}
@@ -602,6 +643,28 @@ class FeaturePlan(unittest.TestCase):
                 self.assertEqual(features, {TICK: 8 if tier == "final" else 4})
                 for item, need in features.items():
                     self.assertGreaterEqual(planned.get(item, 0), need, item)
+
+    def test_a_skipped_feature_has_no_slots_and_the_plan_says_it_was_skipped(self):
+        for script in ("qualify-jobs-sustained.sh", "qualify-sustained.sh"):
+            for arguments, env in ((("--skip-features", "fixture"), None), ((), {"SOAK_SKIP_FEATURES": "fixture"})):
+                with self.subTest(script=script, arguments=arguments, env=env):
+                    text = self.plan("fast", script=script, arguments=arguments, env=env)
+                    self.assertIn("plan: features another\n", text)
+                    self.assertIn("plan: skipped features fixture (by request)", text)
+                    self.assertNotIn(" feature fixture ", text)
+
+    def test_the_option_wins_over_the_environment(self):
+        text = self.plan("fast", arguments=("--skip-features", "another"), env={"SOAK_SKIP_FEATURES": "fixture"})
+        self.assertIn("plan: features fixture\n", text)
+        self.assertIn("plan: skipped features another (by request)", text)
+
+    def test_skipping_an_unknown_feature_refuses_to_start(self):
+        text = self.plan("fast", arguments=("--skip-features", "kitchn"), status=1)
+        self.assertIn("kitchn", text)
+
+    def test_a_final_with_skipped_features_says_it_cannot_pass(self):
+        text = self.plan("final", arguments=("--skip-features", "fixture"))
+        self.assertIn("plan: skipped features fixture (by request; a final tier with skipped features fails)", text)
 
     def test_the_day_tier_runs_no_features(self):
         text = self.plan("day")
@@ -791,6 +854,31 @@ class FeatureChecks(unittest.TestCase):
         self.assertIn("| feature-fixture | dropped at setup (applied): the rollout failed | probation |", text)
         self.assertIn("a soak feature's on probation", text)
         self.assertEqual(code, 0, text)
+
+    def test_a_skipped_feature_is_missing_skipped_and_named_in_the_feature_section(self):
+        self.metadata(features=["another"], skipped_features=["fixture"])
+        code, text = self.render()
+        self.assertEqual(code, 0, text)
+        self.assertTrue(text.startswith("# Sustained soak (V02): PASS"), text[:200])
+        self.assertIn("| feature:fixture | 1 | 0 | MISSING (skipped) |", text)
+        section = text[text.index("## Feature coverage (gated)"):]
+        self.assertIn("- Skipped by request: fixture.", section)
+
+    def test_the_feature_section_names_skipped_features_when_none_ran(self):
+        self.metadata(features=[], skipped_features=["fixture", "another"])
+        _, text = self.render()
+        self.assertIn("## Feature coverage (gated)", text)
+        self.assertIn("- Skipped by request: another, fixture.", text)
+
+    def test_a_final_with_a_skipped_feature_fails(self):
+        self.metadata(tier="final", schedule="full", duration_target=8 * 3600, features=["another"],
+                      skipped_features=["fixture"])
+        code, text = self.render()
+        self.assertEqual(code, 1, text)
+        self.assertTrue(text.startswith("# Sustained soak (V02): FAIL"), text[:200])
+        self.assertIn("| feature:fixture | 1 | 0 | MISSING (skipped) |", text)
+        line = next(line for line in text.splitlines() if "missing from the execution inventory" in line)
+        self.assertIn("feature:fixture", line)
 
     def test_no_features_leave_the_record_as_it_was(self):
         self.metadata(features=[])

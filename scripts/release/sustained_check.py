@@ -492,6 +492,16 @@ def rotation_findings(state, node, rotation_state, now):
     return []
 
 
+def sidecar_owner(container):
+    """The instance a runc container belongs to.
+
+    Bun names a sidecar's container `{instance}__sidecar-{name}`
+    (`sidecar_instance_id` in `src/grill/oci.rs`), so it is accounted for by
+    its instance."""
+    instance, marker, _ = container.rpartition("__sidecar-")
+    return instance if marker else container
+
+
 def leak_findings(baseline, current, baseline_instances, current_instances, node, job_inventory=None,
                   lingering=()):
     """Resources beyond the baseline plus the node's current instances.
@@ -508,7 +518,8 @@ def leak_findings(baseline, current, baseline_instances, current_instances, node
     instances = set(current_instances)
     for kind, prefix in (("runc", ""), ("netns", "rb-"), ("lease", "")):
         for value in current.get(kind, []):
-            if not value.startswith(prefix) or value[len(prefix):] not in instances:
+            owner = sidecar_owner(value) if kind == "runc" else value[len(prefix):]
+            if not value.startswith(prefix) or owner not in instances:
                 findings.append(finding("leak-" + kind, "fail", f"{value} has no instance", node))
     extra_instances = len(instances) - len(set(baseline_instances))
     for kind in ("veth", "cgroup"):
@@ -1365,6 +1376,11 @@ def dropped_features(metadata):
     return dropped if isinstance(dropped, dict) else {}
 
 
+def skipped_features(metadata):
+    """The features the run left out by request (`--skip-features`), sorted."""
+    return sorted(metadata.get("skipped_features") or ())
+
+
 def on_probation(module, item=None):
     default = getattr(module, "PROBATION", False) is True
     return bool((item or {}).get("probation", default))
@@ -1440,12 +1456,16 @@ def feature_gates(state, metadata, elapsed):
 def feature_lines(state, metadata, rows):
     """The record's feature coverage section, or nothing when the run has no features."""
     names = [name for name, _ in active_features(metadata)]
-    if not names:
+    skipped = skipped_features(metadata)
+    if not names and not skipped:
         return []
     lines = ["## Feature coverage (gated)", "",
-             f"Soak features: {', '.join(names)} (`scripts/release/soak_features/`). A FAIL fails the run; on "
-             "probation it's recorded, the run doesn't fail, and the feature stays Beta.", "",
-             "| Feature | Check | Observed | Required | Verdict |", "|---|---|---|---|---|"]
+             f"Soak features: {', '.join(names) or 'none'} (`scripts/release/soak_features/`). A FAIL fails the run; "
+             "on probation it's recorded, the run doesn't fail, and the feature stays Beta.", ""]
+    if skipped:
+        lines += [f"- Skipped by request: {', '.join(skipped)}. None of their hooks, workloads or checks ran; "
+                  "each is MISSING (skipped) in the execution inventory, so a final tier fails.", ""]
+    lines += ["| Feature | Check | Observed | Required | Verdict |", "|---|---|---|---|---|"]
     for row in rows:
         verdict = row.get("verdict", "FAIL")
         if verdict == "FAIL" and row["probation"]:
@@ -2318,7 +2338,17 @@ def execution_inventory(evidence, metadata, events, job_report):
     """Rows of (item, required, completed) in the order the record lists them."""
     required = required_execution(metadata)
     completed = completed_execution(evidence, metadata, events, job_report)
-    return [(item, need, completed.get(item, 0)) for item, need in required.items()]
+    # A feature skipped by request owes one item it never completes.
+    return ([(item, need, completed.get(item, 0)) for item, need in required.items()]
+            + [(f"feature:{name}", 1, 0) for name in skipped_features(metadata)])
+
+
+def inventory_verdict(item, need, done, probation_items, skipped):
+    if done >= need:
+        return "ok"
+    if item in skipped:
+        return "MISSING (skipped)"
+    return "MISSING (probation)" if item in probation_items else "MISSING"
 
 
 def job_final_ran(metadata, job_report, missing):
@@ -2514,6 +2544,7 @@ def render(evidence, record):
                 job_missing.append(node+" lacks a complete empty owner inventory after campaign drain")
         gates.append(("mixed job campaign and positive drain",str(len(job_missing))+" missing/failing checks","0","FAIL" if job_missing else "PASS"))
     inventory = execution_inventory(evidence, metadata, events, job_report)
+    skipped = {f"feature:{name}" for name in skipped_features(metadata)}
     probation_items = feature_probation_items(metadata) | new_fault_probation_items(metadata)
     missing = [item for item, need, done in inventory if done < need and item not in probation_items]
     # The final and day tiers gate on their inventory and leak-checker exposure.
@@ -2598,7 +2629,7 @@ def render(evidence, record):
               "A fault counts once it was injected and the cluster settled after it.", "",
               "| Item | Required | Completed | Verdict |", "|---|---|---|---|"]
     lines += [f"| {item} | {need} | {done} | "
-              f"{'ok' if done >= need else 'MISSING (probation)' if item in probation_items else 'MISSING'} |"
+              f"{inventory_verdict(item, need, done, probation_items, skipped)} |"
               for item, need, done in inventory]
     lines.append("")
     effects = [event for event in events if event.get("phase", "").startswith("effect:")]

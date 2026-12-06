@@ -12,7 +12,7 @@
 # Usage:
 #   scripts/release/qualify-jobs-sustained.sh --tier fast|final|day [--target-rate R]
 #       [qualify-sustained.sh options: --base-url, --qualified-digest, --record,
-#        --soak-bun, --evidence, --resume, --keep, --plan]
+#        --soak-bun, --evidence, --resume, --keep, --plan, --skip-features]
 #
 #   --tier fast    compressed schedule, one hour: every fault kind in the
 #                  first cycles, for the fix-and-rerun loop and CI hosts
