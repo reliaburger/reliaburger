@@ -1521,9 +1521,37 @@ pub trait ChallengePublisher {
 
 `impl Future + Send` in a trait says "each implementation returns its own future type, and it's `Send`", so the order can run on any tokio worker. Unlike instant-acme's `HttpClient`, nothing stores a `dyn ChallengePublisher`, so we don't need the box. `order_certificate` withdraws every challenge it published before it returns, whether the order worked or not.
 
+#### Issuing, and serving on every node
+
+With an account and a way to answer challenges, the leader's job is a loop. Every tick it asks one question of council state: which `acme` host needs an order now? `needs_order` says yes when there's no certificate, when the certificate came from another CA, or when it's two-thirds of the way through its life, and no for a host whose last failure is still backing off. Two-thirds, not "30 days before expiry", because Let's Encrypt's certificates are getting shorter: 90 days now, 64 from February 2027, 45 from February 2028. The test pins all three. One order runs at a time for the whole cluster, which is the cheapest way to never hit a CA's rate limits from three directions at once.
+
+What comes back goes into council state in one entry: the chain, and the key sealed the moment it leaves the order. A failure goes in too, with how many in a row and when to try again, so a new leader doesn't start hammering the CA the moment it's elected.
+
+Serving is the part that has to be fast. rustls asks for a certificate on every handshake, synchronously, and unsealing a key is AES-GCM plus parsing a PKCS#8 blob. So `AcmeCertificates` does that work when council state changes, not when a client connects. It follows the same `watch` channel the challenges come from, and when the stored certificates differ from what it loaded, it unseals them all in `spawn_blocking` (a tokio call that runs a closure on a thread meant for blocking work, so the async workers keep serving) and swaps in a new map:
+
+```rust
+let unsealed =
+    tokio::task::spawn_blocking(move || unseal_all(&unsealing, &wrapping_key)).await;
+if let Ok((served, errors)) = unsealed {
+    self.publish(served);
+    // ...
+}
+```
+
+The closure is `move`, so it owns its own `Arc` of the state and its own copy of the 32-byte key: `spawn_blocking` may run it on another thread after the caller has moved on, and Rust won't let it borrow anything that might not live that long. A handshake then does what `CertificateModes` does: clone an `Arc` out of a `std::sync::RwLock` and look the host up.
+
+`RouteCertResolver` gets one more arm. An `acme` host with a valid stored certificate gets it; one without gets the cluster Ingress CA's leaf, because a site with a browser warning beats a site that's down while the first order runs or fails:
+
+```rust
+(Some(TlsMode::Acme), Some(host)) if self.acme_key(host).is_some() => CertificateSource::Acme,
+(Some(TlsMode::Acme), _) if self.cluster.is_some() => CertificateSource::Cluster,
+```
+
+That fallback needed one change elsewhere: the Ingress CA resolver only mints leaves for hosts on its allowlist, so a stray SNI can't make it sign forever. `acme` hosts joined the list. Renewal needs nothing new at all. The leader orders again at two-thirds, the new certificate replaces the old in council state, every node reloads its map, and the next handshake gets the new one.
+
 #### Testing against a real CA
 
-Mocking an ACME server would test our mock. [Pebble](https://github.com/letsencrypt/pebble) is Let's Encrypt's own small test CA, one Go binary, with a companion DNS server. `make test-acme` downloads a pinned release, checks its SHA-256, and runs `tests/acme_pebble.rs`. Each test makes a fresh root, serves Pebble's directory under it, points Pebble's DNS at a server that answers every name with 127.0.0.1, and tells Pebble to validate HTTP-01 on the ingress's plain port. Pebble injects bad nonces and random validation delays by default to shake out clients; our suite runs with retries at zero, so the test turns both off. The test seeds the settings, applies an `acme` app, lets the leader create the account, reopens it from council state the way a new leader would, and orders a certificate, with Pebble fetching the challenge from the ingress.
+Mocking an ACME server would test our mock. [Pebble](https://github.com/letsencrypt/pebble) is Let's Encrypt's own small test CA, one Go binary, with a companion DNS server. `make test-acme` downloads a pinned release, checks its SHA-256, and runs `tests/acme_pebble.rs`. Each test makes a fresh root, serves Pebble's directory under it, points Pebble's DNS at a server that answers every name with 127.0.0.1, and tells Pebble to validate HTTP-01 on the ingress's plain port. Pebble injects bad nonces and random validation delays by default to shake out clients; our suite runs with retries at zero, so the test turns both off. The first test seeds the settings, applies an `acme` app, lets the leader create the account, reopens it from council state the way a new leader would, and orders a certificate, with Pebble fetching the challenge from the ingress. The second builds a three-node council on the real TCP Raft transport, gives each node its own ingress, and points Pebble at node 2's plain port, so the challenge has to travel through Raft to a follower before the CA can see it. Then it checks that all three nodes serve the certificate to a client that trusts nothing but Pebble's root, and that before the order, none did.
 
 ## What we learned
 

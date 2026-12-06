@@ -220,6 +220,8 @@ pub struct BoundProxy {
     https_listener: TcpListener,
     tls_acceptor: tokio_rustls::TlsAcceptor,
     file_cert_resolver: Option<Arc<super::tls::FileCertResolver>>,
+    /// The ACME certificates the listener serves and the state they follow.
+    acme_certificates: Option<(Arc<super::acme::AcmeCertificates>, super::acme::IngressAcme)>,
     /// Bounds concurrent TLS handshakes so a slow-handshake flood can't
     /// pile up tasks (ING2).
     handshake_limit: Arc<Semaphore>,
@@ -295,13 +297,15 @@ pub async fn bind_proxy_with_tls(
 ///
 /// With `acme`, the plain-HTTP listener answers
 /// `/.well-known/acme-challenge/<token>` for a token the leader put in
-/// council state, under the host it was issued for, and nothing else.
+/// council state, under the host it was issued for, and nothing else; and a
+/// `tls = "acme"` host is served the certificate council state holds for it,
+/// or the Ingress CA's leaf until there is one.
 pub async fn bind_proxy_with_acme(
     config: WrapperConfig,
     routing_table: Arc<RwLock<RoutingTable>>,
     drains: Option<super::draining::SharedDrains>,
     cert_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
-    acme: Option<tokio::sync::watch::Receiver<Arc<super::acme::AcmeState>>>,
+    acme: Option<super::acme::IngressAcme>,
     view_lease: Option<Arc<crate::onion::lease::ViewLease>>,
     shutdown: CancellationToken,
 ) -> Result<BoundProxy, WrapperError> {
@@ -334,7 +338,7 @@ pub async fn bind_proxy_with_acme(
         drains,
         view_lease,
         empty_pool_log: Default::default(),
-        acme,
+        acme: acme.as_ref().map(|acme| acme.updates.clone()),
     });
 
     let http_listener = bind(config.http_port).await?;
@@ -361,6 +365,12 @@ pub async fn bind_proxy_with_acme(
         self_signed_key,
     )
     .map_err(|e| WrapperError::ProxyFailed(format!("failed to build TLS resolver: {e}")))?;
+    let acme_certificates =
+        acme.map(|acme| (Arc::new(super::acme::AcmeCertificates::default()), acme));
+    let resolver = match &acme_certificates {
+        Some((certificates, _)) => resolver.with_acme(Arc::clone(certificates)),
+        None => resolver,
+    };
     let tls_config = super::tls::build_tls_config_with_resolver(Arc::new(resolver))
         .map_err(|e| WrapperError::ProxyFailed(format!("failed to build TLS config: {e}")))?;
     let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
@@ -375,6 +385,7 @@ pub async fn bind_proxy_with_acme(
         https_listener,
         tls_acceptor,
         file_cert_resolver,
+        acme_certificates,
         handshake_limit: Arc::new(Semaphore::new(config.max_tls_handshakes)),
         handshake_sources: HandshakeSources::new(config.max_tls_handshakes_per_source),
         handshake_timeout: config.tls_handshake_timeout,
@@ -475,7 +486,16 @@ impl BoundProxy {
             }
             Ok::<(), WrapperError>(())
         };
-        tokio::try_join!(http, https, reload)?;
+        let acme = async {
+            match self.acme_certificates {
+                Some((certificates, acme)) => {
+                    certificates.follow(acme, self.shutdown.clone()).await
+                }
+                None => self.shutdown.cancelled().await,
+            }
+            Ok::<(), WrapperError>(())
+        };
+        tokio::try_join!(http, https, reload, acme)?;
         Ok(())
     }
 }
@@ -2560,7 +2580,10 @@ mod tests {
             Arc::new(RwLock::new(table)),
             None,
             None,
-            Some(acme_rx),
+            Some(crate::wrapper::acme::IngressAcme {
+                updates: acme_rx,
+                wrapping_key: None,
+            }),
             None,
             shutdown.clone(),
         )

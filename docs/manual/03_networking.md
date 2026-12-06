@@ -262,12 +262,33 @@ it never gets a cluster certificate. `relish apply` and `relish lint` refuse
 `auto` and any other unknown mode. The listener's self-signed fallback is for
 development, not a substitute for either mode.
 
-`tls = "acme"`, a publicly trusted certificate from Let's Encrypt or another
-ACME CA, is being built for 0.4.0 (#1667). It needs `acme_contact` in the
-council nodes' `[ingress]` section, and `relish apply` refuses an `acme` route
-until the cluster has one. `acme_directory` names a CA other than Let's
-Encrypt, and `acme_ca_root` is a PEM file of extra roots to trust for that
-CA's directory, such as a test CA's. The [ingress design](../design/ingress-wrapper.md)
+`tls = "acme"` gets a publicly trusted certificate from Let's Encrypt or
+another ACME CA (#1667, coming in 0.4.0). The cluster's leader orders one
+certificate per host, proves the name with an HTTP-01 challenge that every
+node answers on port 80, and stores the certificate in council state, so
+every node serves it. Until it's issued, and while orders fail, the host is
+served the cluster CA's certificate, so clients see a warning, not an outage.
+The leader orders a new one two-thirds of the way through each certificate's
+life. The host must be a DNS name whose address is one of your nodes, with
+port 80 reachable from the internet.
+
+Set it up in the `[ingress]` section of the council nodes' `node.toml`,
+before the cluster starts; the leader copies it into the cluster once:
+
+```toml
+[ingress]
+enabled = true
+acme_contact = "ops@example.com"
+# acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
+# acme_ca_root = "/etc/reliaburger/test-ca.pem"
+```
+
+Setting `acme_contact` agrees to the CA's terms of service for the
+cluster's account. `acme_directory` names a CA other than Let's Encrypt
+production, and `acme_ca_root` is a PEM file of extra roots to trust for
+that CA's directory, such as a test CA's. `relish apply` refuses an `acme`
+route until the cluster has a contact. Watch the leader's log for
+`acme: stored a certificate for <host>`, or for the order's error. The [ingress design](../design/ingress-wrapper.md)
 §5.3 says what works so far and how to try it against Pebble, Let's Encrypt's
 test CA.
 

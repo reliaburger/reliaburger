@@ -2527,7 +2527,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         ingress_cluster_tls_ready = ingress_resolver.is_some();
         // Every node answers the leader's ACME challenges on port 80 from
         // its own replica (#1667).
-        let acme_updates = api_council.as_ref().map(|council| council.acme_updates());
+        let acme_updates =
+            api_council
+                .as_ref()
+                .map(|council| reliaburger::wrapper::acme::IngressAcme {
+                    updates: council.acme_updates(),
+                    wrapping_key: council.wrapping_ikm().copied(),
+                });
         let bound = reliaburger::wrapper::proxy::bind_proxy_with_acme(
             wrapper_config,
             routing_table,

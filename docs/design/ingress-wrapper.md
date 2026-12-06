@@ -572,7 +572,7 @@ implicit TLS default.
 
 ### 5.3 ACME Certificates (#1667, being built)
 
-> The plan is [`docs/plans/2026-11-06-plan-f08-acme.md`](../plans/2026-11-06-plan-f08-acme.md). It's built in four steps: (1) the account and the challenge route, with Pebble in CI; (2) issuance and serving on every node; (3) renewal, ARI and the `relish wtf` checks; (4) a run against Let's Encrypt staging on the appliance lab. Step 1 is on the `0-4-0/acme` branch; this section says which parts are there.
+> The plan is [`docs/plans/2026-11-06-plan-f08-acme.md`](../plans/2026-11-06-plan-f08-acme.md). It's built in four steps: (1) the account and the challenge route, with Pebble in CI; (2) issuance and serving on every node; (3) renewal, ARI and the `relish wtf` checks; (4) a run against Let's Encrypt staging on the appliance lab. Steps 1 and 2 are on the `0-4-0/acme` branch; this section says which parts are there.
 
 **Who does what.** The leader is the cluster's one ACME client (`bun::acme::AcmeLeader`, a loop every node runs and only the leader acts in). It holds one account per cluster, places one order per host at a time, and writes each HTTP-01 challenge into council state. Every node answers the challenge on port 80 from its own replica, so the CA can validate against whichever node the host's DNS points at. HTTP-01 only: every node already listens on 80, and TLS-ALPN-01 or DNS-01 would add code to the TLS hot path or a DNS provider API per provider.
 
@@ -586,11 +586,14 @@ implicit TLS default.
 
 **One order** (`wrapper::acme::order::order_certificate`) creates the order for one DNS name, skips any authorisation the CA already holds as valid (Pebble reuses half of them, Let's Encrypt some), publishes and readies the HTTP-01 challenge for the rest, polls the order for up to 90 seconds, finalises with a CSR for a fresh P-256 key, and downloads the chain. The returned key never prints through `Debug`.
 
-**Still to build** (steps 2 and 3):
+**Issuance.** Each tick, the leader looks for the first `acme` host that needs an order (`wrapper::acme::schedule::needs_order`): no certificate, a certificate from another directory, or one two-thirds of the way through its life, and no failure backoff still running. It runs one order at a time for the whole cluster. A certificate goes into council state with `AcmeChange::Certificate`: the chain as PEM, and the key sealed under `reliaburger-acme-certificate-key-wrap-v1`. A failure goes in with `AcmeChange::Failed`: the error, how many in a row, and when to try again, from one minute doubling to six hours. The leader logs `acme: ordering a certificate for <host> from <directory>`, then `acme: stored a certificate for <host>, valid until <time>` or `acme: the order for <host> failed (<n> in a row), retrying in <s>s: <error>`.
 
-- the leader ordering on its own for every `acme` host, storing the chain and the sealed key (`AcmeChange::Certificate`), and recording failures with backoff that honours `Retry-After` (`AcmeChange::Failed`);
-- every node serving the stored certificate by SNI, and the cluster Ingress CA's leaf meanwhile, so a host whose first order failed works with a browser warning rather than not at all;
-- renewal by ACME Renewal Information where the CA offers it, otherwise two-thirds of the way through the certificate's life, never assuming 90 days;
+**Serving.** Each node's ingress follows the same `watch` the challenges come from (`wrapper::acme::serving::AcmeCertificates`). When the stored certificates change, it unseals their keys off the runtime, once, and swaps in a map from host to rustls `CertifiedKey`; a handshake only looks a host up. `RouteCertResolver` gives a `tls = "acme"` host its stored certificate while it's valid, and otherwise the cluster Ingress CA's leaf (the Ingress CA resolver mints for `acme` hosts for this), so a host whose order hasn't worked yet is served with a browser warning rather than not at all. With neither, it gets the self-signed certificate and one warning. Renewal is the same path: the leader orders a fresh certificate at two-thirds, the new one replaces the old in council state, and every node switches on its next handshake.
+
+**Still to build** (step 3):
+
+- ACME Renewal Information where the CA offers it, ahead of the two-thirds rule, and `Retry-After` from a rate-limited CA;
+- a `relish` command to change the settings, which are seeded once today;
 - `relish wtf` naming a host whose order fails, warning once a third of the remaining life is gone, and going critical at seven days left;
 - nodes with no Raft seat: they hold no replica, so they'd need the challenges and certificates in the leader's security view. Three-node clusters are all voters.
 
@@ -625,7 +628,7 @@ To try it by hand on a cluster:
    tls = "acme"
    ```
 
-5. Look for, on the leader's stderr: `acme: created the cluster's account https://…/my-account/1 with https://…/dir`. A failure logs `acme: creating an account with …: <the CA's problem>; retrying in 30s`. Pebble's own log shows the account, the order, and `Validation … status valid` once the challenge was fetched from a node. With step 2, the leader also stores the certificate and logs the host's issue, and `curl --cacert <Pebble's issuing root> https://shop.example.com/` succeeds against every node. Pebble's issuing root comes from its management port, `GET https://<pebble>:15000/roots/0`, and changes every time Pebble starts.
+5. Look for, on the leader's stderr: `acme: created the cluster's account https://…/my-account/1 with https://…/dir`. A failure logs `acme: creating an account with …: <the CA's problem>; retrying in 30s`. Pebble's own log shows the account, the order, and `Validation … status valid` once the challenge was fetched from a node. Then `acme: ordering a certificate for shop.example.com from https://…/dir` and `acme: stored a certificate for shop.example.com, valid until …`; Pebble's log shows the HTTP-01 validation as valid. `curl --cacert <Pebble's issuing root> --resolve shop.example.com:443:<node address> https://shop.example.com/` then succeeds against every node. Before the certificate is stored, the host is served the cluster Ingress CA's leaf, so that `curl` fails with an unknown issuer. Pebble's issuing root comes from its management port, `GET https://<pebble>:15000/roots/0`, and changes every time Pebble starts.
 
 ### 5.4 Certificate Renewal (required follow-up)
 
@@ -1014,6 +1017,7 @@ Routing table rebuilds (triggered by service map changes) are O(n) where n is th
 | Unconfigured / missing SNI | Connect with an SNI that has no route, and with no SNI. Verify the self-signed default is served (not a minted cluster leaf) and nothing is cached, so an arbitrary SNI can't drive CA signing. |
 | Certificate hot-swap | Load a certificate, verify it is served. Replace with a new certificate. Verify new certificate is served without connection drops. |
 | ACME HTTP-01 challenge response | Unit tests (`wrapper::acme::state`, `wrapper::proxy`): only a token in council state, under its own host, before it expires, on the plain listener, is answered; every other path redirects. `make test-acme`: Pebble validates the host by fetching the challenge from the ingress. |
+| ACME issuance and serving | Unit tests (`wrapper::acme::schedule`, `wrapper::acme::serving`, `wrapper::tls`): when a host is ordered for, that a stored certificate is served only inside its validity, and that an `acme` host gets the cluster leaf until then. `make test-acme`: on a three-node council over TCP Raft, the leader orders on its own, Pebble validates against a follower's ingress, and all three nodes serve the certificate to a client that trusts only Pebble's root. |
 | Cluster CA certificate signing | Integration test: submit a CSR to a mock council member. Verify the returned certificate is valid and signed by the Ingress CA. |
 | Expired certificate detection | Unit test: load a certificate with `not_after` in the past. Verify renewal is triggered immediately. |
 | Certificate cache persistence | Integration test: provision a certificate, restart Wrapper, verify the certificate is loaded from disk without re-provisioning. |

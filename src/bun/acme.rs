@@ -6,7 +6,10 @@
 //!    the cluster has none, as GitOps seeds `[gitops]`;
 //! 2. when an app has a `tls = "acme"` route, makes sure the cluster has an
 //!    account with the configured CA, creating one and storing its sealed
-//!    credentials in council state.
+//!    credentials in council state;
+//! 3. orders a certificate for the first `acme` host that needs one, and
+//!    stores the chain and its sealed key, or the failure and when to try
+//!    again. One order at a time for the whole cluster.
 //!
 //! Followers only warn when their own `[ingress]` disagrees with the
 //! cluster's settings: the cluster's win.
@@ -18,6 +21,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::council::{CouncilNode, CouncilResponse, RaftRequest};
 use crate::wrapper::acme::client::{create_account, open_account};
+use crate::wrapper::acme::order::{IssuedCertificate, order_certificate};
+use crate::wrapper::acme::schedule::{MAX_ORDER_BACKOFF, MIN_ORDER_BACKOFF, backoff, needs_order};
+use crate::wrapper::acme::state::{AcmeCertificate, AcmeHostStatus, CERTIFICATE_KEY_WRAP_INFO};
 use crate::wrapper::acme::{AcmeChange, AcmeSettings};
 
 /// How often the loop looks at council state.
@@ -109,6 +115,99 @@ impl AcmeLeader {
             .await
         {
             self.log_once(format!("acme: {error}"));
+            return;
+        }
+        self.issue_next(&settings, &wrapping_key, now_unix).await;
+    }
+
+    /// Order for the first `acme` host that needs a certificate, if any.
+    async fn issue_next(
+        &mut self,
+        settings: &AcmeSettings,
+        wrapping_key: &[u8; 32],
+        now_unix: i64,
+    ) {
+        let due = self
+            .council
+            .read_desired(|desired| {
+                let ingresses = desired
+                    .apps
+                    .values()
+                    .filter_map(|spec| spec.ingress.as_ref());
+                crate::wrapper::routing::acme_hosts(ingresses)
+                    .into_iter()
+                    .find(|host| {
+                        needs_order(
+                            desired.acme.certificates.get(host),
+                            desired.acme.failing.get(host),
+                            &settings.directory,
+                            now_unix,
+                        )
+                    })
+                    .map(|host| {
+                        let failures = desired.acme.failing.get(&host).map_or(0, |f| f.failures);
+                        (host, failures)
+                    })
+            })
+            .await;
+        let Some((host, failures)) = due else {
+            return;
+        };
+        let Some(account) = self.account().cloned() else {
+            return;
+        };
+        crate::diag_stdout!(
+            "acme: ordering a certificate for {host} from {}",
+            settings.directory
+        );
+        let mut publisher = CouncilChallengePublisher::new(Arc::clone(&self.council));
+        let outcome = order_certificate(&account, &host, &mut publisher)
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|issued| {
+                seal_certificate(issued, wrapping_key, &settings.directory, now_unix)
+            });
+        let change = match outcome {
+            Ok(certificate) => {
+                crate::diag_stdout!(
+                    "acme: stored a certificate for {host}, valid until {}",
+                    unix_to_rfc3339(certificate.not_after_unix)
+                );
+                AcmeChange::Certificate {
+                    host: host.clone(),
+                    certificate,
+                }
+            }
+            Err(error) => {
+                let failures = failures.saturating_add(1);
+                let wait = backoff(failures, MIN_ORDER_BACKOFF, MAX_ORDER_BACKOFF);
+                crate::diag!(
+                    "acme: the order for {host} failed ({failures} in a row), retrying in {}s: {error}",
+                    wait.as_secs()
+                );
+                AcmeChange::Failed {
+                    host: host.clone(),
+                    status: AcmeHostStatus {
+                        failures,
+                        last_error: error,
+                        last_failure_unix: now_unix,
+                        next_attempt_unix: now_unix.saturating_add(wait.as_secs() as i64),
+                    },
+                }
+            }
+        };
+        match self
+            .council
+            .write(RaftRequest::Acme(Box::new(change)))
+            .await
+        {
+            Ok(CouncilResponse::Refused { reason }) => {
+                crate::diag!("acme: council state refused the outcome for {host}: {reason}");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                crate::diag!("acme: could not record the outcome for {host}: {error}");
+            }
         }
     }
 
@@ -315,10 +414,39 @@ impl crate::wrapper::acme::order::ChallengePublisher for CouncilChallengePublish
     }
 }
 
-/// `min` doubled per failure after the first, capped at `max`.
-pub fn backoff(failures: u32, min: Duration, max: Duration) -> Duration {
-    let doublings = failures.saturating_sub(1).min(20);
-    min.saturating_mul(1 << doublings).min(max)
+/// Seal an issued certificate's key for council state. The plaintext key
+/// goes no further than this function.
+fn seal_certificate(
+    issued: IssuedCertificate,
+    wrapping_key: &[u8; 32],
+    directory: &str,
+    now_unix: i64,
+) -> Result<AcmeCertificate, String> {
+    let sealed_key = crate::sesame::crypto::wrap_key(
+        wrapping_key,
+        &issued.key_pkcs8_der,
+        CERTIFICATE_KEY_WRAP_INFO,
+    )
+    .map_err(|error| format!("sealing the certificate key: {error}"))?;
+    Ok(AcmeCertificate {
+        chain_pem: issued.chain_pem,
+        sealed_key,
+        not_before_unix: issued.not_before_unix,
+        not_after_unix: issued.not_after_unix,
+        issued_at_unix: now_unix,
+        directory: directory.to_string(),
+    })
+}
+
+/// A Unix time as RFC 3339, for log lines.
+fn unix_to_rfc3339(unix: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(unix)
+        .ok()
+        .and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| unix.to_string())
 }
 
 /// Run [`AcmeLeader::tick`] every [`ACME_TICK`] until `shutdown`.
@@ -348,18 +476,6 @@ pub async fn run_acme_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn backoff_doubles_from_the_minimum_to_the_cap() {
-        let min = Duration::from_secs(30);
-        let max = Duration::from_secs(3600);
-        assert_eq!(backoff(0, min, max), min);
-        assert_eq!(backoff(1, min, max), min);
-        assert_eq!(backoff(2, min, max), Duration::from_secs(60));
-        assert_eq!(backoff(4, min, max), Duration::from_secs(240));
-        assert_eq!(backoff(8, min, max), max);
-        assert_eq!(backoff(u32::MAX, min, max), max);
-    }
 
     async fn leader_council() -> Arc<CouncilNode> {
         use crate::council::log_store::MemLogStore;
@@ -394,6 +510,41 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Arc::new(node)
+    }
+
+    /// A sealed certificate unseals and serves with the same key, and its
+    /// record never holds the key in clear.
+    #[test]
+    fn a_sealed_certificate_round_trips_to_the_listener() {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["shop.example.com".to_string()]).unwrap();
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(1_000).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(4_000_000_000).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = params.self_signed(&key).unwrap();
+        let issued = IssuedCertificate {
+            chain_pem: leaf.pem(),
+            key_pkcs8_der: key.serialize_der(),
+            not_before_unix: 1_000,
+            not_after_unix: 4_000_000_000,
+        };
+        let wrapping_key = [8; 32];
+        let stored = seal_certificate(issued, &wrapping_key, "https://ca/dir", 2_000).unwrap();
+        assert_eq!(stored.issued_at_unix, 2_000);
+        let json = serde_json::to_string(&stored).unwrap();
+        let der_text = format!("{:?}", key.serialize_der());
+        assert!(!json.contains(&der_text[1..40]), "the key is sealed");
+
+        let mut state = crate::wrapper::acme::AcmeState::default();
+        state
+            .apply(&AcmeChange::Certificate {
+                host: "shop.example.com".to_string(),
+                certificate: stored,
+            })
+            .unwrap();
+        let served = crate::wrapper::acme::AcmeCertificates::default();
+        assert!(served.load(&state, &wrapping_key).is_empty());
+        assert!(served.get("shop.example.com", 3_000).is_some());
     }
 
     fn settings(contact: &str) -> AcmeSettings {
