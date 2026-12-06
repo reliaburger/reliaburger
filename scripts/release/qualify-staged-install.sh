@@ -362,13 +362,17 @@ lima_vms() {
     LIMA_HOME=$home/lima "$limactl" list --format '{{.Name}}' 2>/dev/null || true
 }
 
-# Run a command line in a pseudo-terminal, typing q. util-linux's script
-# takes the command with -c; BSD's, on macOS, after the log file.
+# Run a command line in a 40-row, 160-column pseudo-terminal, typing q after
+# two seconds. util-linux's script takes the command with -c; BSD's, on macOS,
+# after the log file. With its input piped, script gives the program a 0 x 0
+# window, and a q typed at once is read before the first frame: either way a
+# full-screen program draws nothing and still exits 0.
 in_terminal() {
+    local command="stty rows 40 cols 160; $1"
     if script --version >/dev/null 2>&1; then
-        printf q | PATH=$home/bin:$PATH script -qec "$1" /dev/null
+        { sleep 2; printf q; } | PATH=$home/bin:$PATH script -qec "$command" /dev/null
     else
-        printf q | PATH=$home/bin:$PATH script -q /dev/null bash -c "$1"
+        { sleep 2; printf q; } | PATH=$home/bin:$PATH script -q /dev/null bash -c "$command"
     fi
 }
 
