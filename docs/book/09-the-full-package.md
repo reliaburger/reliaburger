@@ -886,6 +886,53 @@ It paid again on its first CI run, less politely. It passed in our VM and failed
 
 The frontend answering while the backend stayed out of reach was already a hint. Container to container traffic leaves one veth and enters another, so the host *forwards* it, and GitHub's runner has Docker installed. Docker sets the iptables FORWARD policy to DROP (so does ufw). Setting `iptables -P FORWARD DROP` in the VM reproduced the failure, and this time the test explained itself: all five containers running, the frontend's log saying `dial tcp 127.128.202.174:6379: i/o timeout`. Name resolution worked. The packets died between two containers. We couldn't fix it in our own nftables table, because netfilter doesn't work that way: an accept in one table just hands the packet to the next table on the same hook, and a drop anywhere is final. So `setup_container_network` now makes sure iptables' own FORWARD chain accepts what our `veth-…` interfaces send, and replies or DNATed published-port traffic towards them, ahead of whatever policy the host has. Every Ubuntu box with Docker or ufw would have hit this on day one. Better it was a CI runner.
 
+### Compose: the same report, a different walk
+
+More home labs have a `compose.yaml` than a Helm chart, so the next way in was obvious (#2110). `relish import -f compose.yaml` writes TOML and the same converted, approximated and dropped report, and `looks_like_compose` picks the importer the way `relish apply` picks Kubernetes: a top-level `services:` line and no `apiVersion:`.
+
+The Kubernetes importer taught us what goes wrong first. It read typed structs, and every field serde didn't map was a field the report never mentioned, until the walk over `serde_json::to_value` caught up with them. Compose has no `k8s-openapi`. There's a JSON Schema, but a typed model of it would have the same blind spot the first Kubernetes importer had. So the Compose importer never builds structs. It reads the file as a `yaml_serde::Value`, applies `<<: *anchor` merges with `Value::apply_merge`, and goes through each service's keys in one `match`:
+
+```rust
+match key {
+    _ if key.starts_with("x-") => {}
+    "image" => match scalar_string(value) {
+        Some(image) => app.image = Some(image),
+        None => self.drop_key(resource, key, "isn't a string"),
+    },
+    "entrypoint" => /* ... */,
+    "command" => /* ... */,
+    // ... one arm per key we map ...
+    other => self.drop_key(resource, other, unsupported_reason(other, &service.key)),
+}
+```
+
+The last arm is the whole design. A Rust `match` must cover every value, and for a `&str` that means a catch-all; here the catch-all reports instead of ignoring. A key nobody planned for, `cap_add` or something Compose adds next year, can only land in the report. The first arm is a *guard* (`_ if ...`): a pattern that matches anything, but only when the condition holds. Compose ignores `x-*` keys because they only hold YAML anchors, so we do too.
+
+The test side leans on that. The issue asked for a test per unsupported key, and forty near-identical functions would bury the point, so a `macro_rules!` macro writes them, one line each:
+
+```rust
+unsupported_service_key! {
+    cap_add_is_reported: "cap_add" => "    cap_add: [NET_ADMIN]\n",
+    a_named_network_is_reported: "networks media" => "    networks: [media]\n",
+    deploy_resources_are_reported: "deploy.resources" => "    deploy:\n      resources:\n        limits: {memory: 512M}\n",
+    // ...
+}
+```
+
+`macro_rules!` is Rust's pattern-matching macro: its rule `$($test:ident: $key:literal => $extra:literal,)*` matches each line as an identifier, a string, `=>` and another string, and the body inside `$( ... )*` is repeated once per match, at compile time, before type checking ever sees it. Each line becomes a `#[test]` with its own name, so a failure says which key went quiet. Six snapshot tests cover real files (a web app with Postgres and a migration, Docker's WordPress sample, a linuxserver.io media stack, every shape of health check, env files, the long forms), and one more feeds every fixture's TOML back through `Config::parse` and `validate()`: an importer whose output `relish apply` refuses hasn't imported anything.
+
+#### `depends_on`, honestly
+
+`depends_on` was the key we most wanted to map and mostly can't. Reliaburger has no start-up graph between apps. It starts them independently, routes to an app only once its health check passes, and restarts an instance that exits. Most Compose files use `depends_on` to paper over exactly the race those three things handle, but not all of them: an app that exits on its first failed connection and never retries will crash-loop until the database is up. That's a behaviour change, and the report says it in the app's own words: `web must retry until db answers`.
+
+There is one ordering, though, and it matches one Compose idiom exactly. A job with `run_before = ["app.web"]` must succeed before web's new revision goes out, and Compose's `condition: service_completed_successfully` means "this one-shot must finish first". That's a migration in both worlds. So the importer looks at every `depends_on` before it converts anything, and a service that something waits for that way becomes a `[job.migrate]` with `run_before` naming everything that waits. We considered the other obvious trick, an init container that loops until the database's port answers, and left it out. It needs a shell and `nc` in some image, it guesses the port, and it writes behaviour the user never asked for. A dropped line with a reason is more honest than a wait loop that looks like a translation.
+
+#### Two things we chose not to do
+
+Interpolation. `${POSTGRES_PASSWORD}` and `${PUID:-1000}` are everywhere in real files, and Compose fills them in from the shell and a `.env` file at `docker compose up`. The importer could read `.env` too, but then the TOML would depend on whose machine ran the import, and a secret from the shell would end up in a file someone commits. So it leaves the text as written, turns `$$` into `$` (Compose's escape) and names every string that uses a variable.
+
+Ports. A Compose service with no `ports` is still reachable on every port by its neighbours, because they share a bridge network. A Reliaburger app is reachable only on its `port`. The importer could guess 5432 for anything called `postgres`, but a guess that's right nine times in ten is the tenth user's mystery outage. It warns instead, and the TOML is one line short until someone adds it.
+
 ### Export: the reverse direction
 
 `relish export` reads a TOML config and produces multi-document K8s YAML. Each app becomes a Deployment + Service (or DaemonSet). Ingress, HPA, ConfigMap, and Secret resources are added when the relevant config sections exist.
