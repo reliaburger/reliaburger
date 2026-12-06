@@ -2530,7 +2530,7 @@ mod tests {
         assert_eq!(after_state, Some(ContainerState::Running));
     }
 
-    /// #AUTOSCALE: runc's pid is its `runc run` launcher, which idles while
+    /// #2722: runc's pid is its `runc run` launcher, which idles while
     /// the container spins, so CPU autoscaling never saw a busy container.
     /// The collector reads the instance's cgroup instead and sees the spin.
     #[tokio::test]

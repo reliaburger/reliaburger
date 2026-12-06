@@ -4260,7 +4260,7 @@
           ]
         },
         {
-          "id": "issue-AUTOSCALE-runc_a_spinning_container_reads_busy_through_its_cgroup",
+          "id": "issue-2722-runc_a_spinning_container_reads_busy_through_its_cgroup",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_a_spinning_container_reads_busy_through_its_cgroup",
           "requires": [

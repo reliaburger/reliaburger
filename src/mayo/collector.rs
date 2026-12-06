@@ -163,7 +163,7 @@ impl SystemCollector {
     /// process in it, and `process_memory_bytes` its `memory.current`.
     /// Runc's pid is its `runc run` launcher, which idles while the
     /// container works, so the pid alone never showed a busy container
-    /// (#AUTOSCALE). `cgroups` keeps each group's last reading, since CPU
+    /// (#2722). `cgroups` keeps each group's last reading, since CPU
     /// is a difference of two; its CPU is missing on a group's first tick.
     /// Any other instance is measured by its process. Metrics are labelled
     /// `namespace/app` under the `app` key, the shape the per-app query
@@ -568,7 +568,7 @@ mod tests {
             .map(|m| m.value)
     }
 
-    /// #AUTOSCALE: runc reports its `runc run` launcher as an instance's
+    /// #2722: runc reports its `runc run` launcher as an instance's
     /// pid, and that process idles while the container works, so CPU
     /// autoscaling never saw a container busy. An instance with a cgroup is
     /// measured there: all of its processes, not the one the runtime names.
