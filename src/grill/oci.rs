@@ -938,7 +938,11 @@ pub fn standard_namespaces(netns_path: Option<&str>) -> Vec<OciNamespace> {
     ]
 }
 
-/// Standard base mounts (/proc, /dev, /sys) for OCI containers.
+/// Standard base mounts (/proc, /dev, /dev/pts, /sys) for OCI containers.
+///
+/// `/dev/pts` is a private devpts instance: `runc exec --tty`, which
+/// `relish exec -t` runs (#710), opens the container's own `/dev/pts/ptmx`
+/// to make the session's terminal, and fails without one.
 pub fn standard_mounts() -> Vec<OciMount> {
     vec![
         OciMount {
@@ -960,6 +964,18 @@ pub fn standard_mounts() -> Vec<OciMount> {
                 "strictatime".to_string(),
                 "mode=755".to_string(),
                 "size=65536k".to_string(),
+            ],
+        },
+        OciMount {
+            destination: PathBuf::from("/dev/pts"),
+            source: Some(PathBuf::from("devpts")),
+            mount_type: Some("devpts".to_string()),
+            options: vec![
+                "nosuid".to_string(),
+                "noexec".to_string(),
+                "newinstance".to_string(),
+                "ptmxmode=0666".to_string(),
+                "mode=0620".to_string(),
             ],
         },
         OciMount {
@@ -2397,6 +2413,8 @@ mod tests {
             .map(|m| m.destination.to_str().unwrap())
             .collect();
         assert!(mount_paths.contains(&"/proc"));
+        // `runc exec --tty` needs the container's own devpts (#710).
+        assert!(mount_paths.contains(&"/dev/pts"));
         assert!(mount_paths.contains(&"/dev"));
         assert!(mount_paths.contains(&"/sys"));
     }

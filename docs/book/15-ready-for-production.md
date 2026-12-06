@@ -12704,7 +12704,11 @@ takes the terminal with the `TIOCSCTTY` ioctl before it `exec`s the command.
 On runc, the command is `runc exec --tty`. runc sees a terminal on its own
 stdio, makes a second one inside the container, and copies between the two.
 That's why `tty` inside a container prints `/dev/pts/0` and not "not a tty":
-the container has a terminal of its own. Resizes arrive the same way they
+the container has a terminal of its own. It needs somewhere to make one,
+though. The first run of the runc test failed with `open /dev/pts/ptmx: no
+such file or directory`: our containers mounted a fresh `/dev` but no
+`/dev/pts`, which only rootless containers had. Every container now gets a
+private devpts instance, as Docker's do. Resizes arrive the same way they
 would at your desk. Bun sets the size of its terminal (`TIOCSWINSZ`), the
 kernel sends `SIGWINCH` to whatever runs in the foreground there, and runc
 passes the new size on.

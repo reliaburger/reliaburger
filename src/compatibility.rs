@@ -355,7 +355,9 @@ pub struct Compatibility {
 /// `attach` request with descriptors beside it. On the wire, `POST /v1/exec`
 /// takes an `instance`, and `GET /v1/ws/exec` (relayed as
 /// `/v1/nodes/{node}/relay/v1/ws/exec`) is new; this release's state bump
-/// already keeps an older node out of the cluster (#710, #2682).
+/// already keeps an older node out of the cluster (#710, #2682). Every
+/// container's OCI spec mounts its own `/dev/pts`, which `runc exec --tty`
+/// needs (#710).
 /// `relish port-forward` (#2111) adds routes and changes no existing format,
 /// so it needs no bump: `GET /v1/port-forward/{app}/{namespace}` and the
 /// `/v1/ws/port-forward/{app}/{namespace}` tunnel, which the node relay now
