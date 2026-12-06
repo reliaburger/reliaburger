@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from unittest import mock
 
 import cluster as cluster_module
 import gym
+import instance as instance_module
 import k8s_cluster
 import scenario
 import score
@@ -312,9 +314,12 @@ class Lab(unittest.TestCase):
         self.assertEqual(found[0]["code"], 403)
 
     def dry_run(self, *args, **env):
+        # The lab's names come from these alone: none inherited from the shell.
+        inherited = {key: value for key, value in os.environ.items()
+                     if key not in ("GYM_INSTANCE", "GYM_LAB_PREFIX")}
         return subprocess.run(
             [str(LAB), *args], capture_output=True, text=True, check=False,
-            env={**os.environ, "GYM_LAB_DRY_RUN": "1", "GYM_K8S_HOME": tempfile.mkdtemp(), **env},
+            env={**inherited, "GYM_LAB_DRY_RUN": "1", "GYM_K8S_HOME": tempfile.mkdtemp(), **env},
         )
 
     def test_the_lab_reset_renders_a_pinned_audited_cluster(self):
@@ -409,6 +414,84 @@ class Lab(unittest.TestCase):
             with self.assertRaises(cluster_module.ClusterError):
                 lab.on("gymk8s-1", "true")
 
+
+    def lab_names(self, steps):
+        """Every VM a rendered step names, and every host port it forwards."""
+        vms = set(re.findall(r"(?:--name|shell|copy|delete --force) (gymk8s[a-z0-9-]*)", steps))
+        vms |= set(re.findall(r" (gymk8s[a-z0-9-]*):/", steps))
+        ports = set(re.findall(r'"hostPort": (\d+)', steps))
+        return vms, ports
+
+    def every_step(self, **env):
+        home = tempfile.mkdtemp()
+        shown = [self.dry_run(*command, GYM_K8S_HOME=home, **env)
+                 for command in (("create",), ("reset", "--nodes", "3"), ("delete",))]
+        for step in shown:
+            self.assertEqual(step.returncode, 0, step.stderr)
+        return "".join(step.stdout for step in shown)
+
+    def test_instance_one_renders_exactly_the_default_lab(self):
+        home = tempfile.mkdtemp()
+        for command in (("create",), ("reset", "--nodes", "3"), ("delete",)):
+            unset = self.dry_run(*command, GYM_K8S_HOME=home).stdout
+            self.assertEqual(self.dry_run(*command, GYM_K8S_HOME=home, GYM_INSTANCE="1").stdout,
+                             unset)
+            self.assertEqual(self.dry_run(*command, GYM_K8S_HOME=home, GYM_INSTANCE="").stdout,
+                             unset)
+        vms, ports = self.lab_names(self.every_step())
+        self.assertEqual(vms, {"gymk8s-1", "gymk8s-2", "gymk8s-3"})
+        self.assertEqual(ports, {"16443"})
+        self.assertIn("k3s/gym-image.tar", self.every_step())
+
+    def test_an_instance_gets_its_own_vms_api_port_and_image_copy(self):
+        steps = self.every_step(GYM_INSTANCE="2")
+        vms, ports = self.lab_names(steps)
+        self.assertEqual(vms, {"gymk8s-2-1", "gymk8s-2-2", "gymk8s-2-3"})
+        self.assertEqual(ports, {"16444"})
+        self.assertIn("k3s/gym-image-2.tar", steps)
+        self.assertNotIn("k3s/gym-image.tar", steps)
+
+    def test_the_lab_and_the_gym_derive_the_same_names(self):
+        for number in (1, 2, 3, instance_module.MAXIMUM):
+            vms, ports = self.lab_names(self.every_step(GYM_INSTANCE=str(number)))
+            self.assertEqual(vms, set(instance_module.lab_vms(number)))
+            self.assertEqual(ports, {str(instance_module.api_port(number))})
+            with mock.patch.dict(os.environ, {"GYM_INSTANCE": str(number)}):
+                os.environ.pop("GYM_LAB_PREFIX", None)
+                self.assertEqual(k8s_cluster.vm_for("gym-3"), instance_module.lab_vms(number)[2])
+                self.assertEqual(k8s_cluster.K3sCluster(self.work_dir(), 1).api_server,
+                                 f"https://127.0.0.1:{instance_module.api_port(number)}")
+
+    def test_three_concurrent_labs_share_no_vm_port_or_file(self):
+        seen_vms, seen_ports, images = set(), set(), set()
+        for number in (1, 2, 3):
+            steps = self.every_step(GYM_INSTANCE=str(number))
+            vms, ports = self.lab_names(steps)
+            self.assertFalse(vms & seen_vms, f"instance {number} reuses {vms & seen_vms}")
+            self.assertFalse(ports & seen_ports, f"instance {number} reuses {ports & seen_ports}")
+            image = set(re.findall(r"k3s/(gym-image[^ ]*\.tar)", steps))
+            self.assertFalse(image & images)
+            seen_vms |= vms
+            seen_ports |= ports
+            images |= image
+
+    def test_an_instance_that_isnt_a_small_number_is_refused_by_the_lab(self):
+        for wrong in ("0", "10", "two", "2;x", "-1"):
+            shown = self.dry_run("create", GYM_INSTANCE=wrong)
+            self.assertNotEqual(shown.returncode, 0, wrong)
+            self.assertNotIn("limactl", shown.stdout)
+            with mock.patch.dict(os.environ, {"GYM_INSTANCE": wrong}):
+                os.environ.pop("GYM_LAB_PREFIX", None)
+                with self.assertRaises(cluster_module.ClusterError):
+                    k8s_cluster.lab_prefix()
+
+    def test_an_explicit_prefix_still_wins_over_the_instance(self):
+        steps = self.dry_run("create", GYM_INSTANCE="2", GYM_LAB_PREFIX="bench-gymk8s").stdout
+        self.assertIn("--name bench-gymk8s-1", steps)
+        self.assertIn('"hostPort": 16444', steps)
+
+    def work_dir(self):
+        return Path(tempfile.mkdtemp())
 
 class Shims(unittest.TestCase):
     def test_the_kubectl_shim_records_kubectl_and_passes_the_answer_through(self):

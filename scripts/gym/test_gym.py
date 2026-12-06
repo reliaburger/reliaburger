@@ -15,6 +15,7 @@ from unittest import mock
 
 import cluster as cluster_module
 import gym
+import instance as instance_module
 import scenario
 import solvers
 
@@ -501,6 +502,110 @@ class Commands(unittest.TestCase):
         self.assertEqual(relative.argv, [os.path.abspath("./agent.sh"), "--fast"])
         with self.assertRaises(ValueError):
             solvers.solver_from_spec("llm")
+
+
+class Instances(unittest.TestCase):
+    """Several passes on one host, each on its own platform instance (#1679)."""
+
+    def test_the_default_instance_keeps_todays_names_and_ports(self):
+        self.assertEqual(instance_module.current({}), 1)
+        self.assertEqual(instance_module.current({"GYM_INSTANCE": ""}), 1)
+        self.assertEqual(instance_module.port_base(1), gym.DEFAULT_PORT_BASE)
+        self.assertEqual(instance_module.lab_prefix(1), "gymk8s")
+        self.assertEqual(instance_module.lab_vms(1), ["gymk8s-1", "gymk8s-2", "gymk8s-3"])
+        self.assertEqual(instance_module.api_port(1), 16443)
+        self.assertEqual(instance_module.plant_target_dir("/t/target/", 1), "/t/target-planted")
+
+    def test_an_instance_derives_its_names_and_ports(self):
+        self.assertEqual(instance_module.current({"GYM_INSTANCE": "2"}), 2)
+        self.assertEqual(instance_module.port_base(2), 29500)
+        self.assertEqual(instance_module.lab_vms(2), ["gymk8s-2-1", "gymk8s-2-2", "gymk8s-2-3"])
+        self.assertEqual(instance_module.api_port(3), 16445)
+        self.assertEqual(instance_module.plant_target_dir("/t/target", 2), "/t/target-planted-2")
+
+    def test_an_instance_that_isnt_a_small_number_is_refused(self):
+        for wrong in ("0", "10", "-1", "two", "2;x", "1.5"):
+            with self.assertRaises(ValueError, msg=wrong):
+                instance_module.current({"GYM_INSTANCE": wrong})
+
+    def test_no_two_instances_share_a_name_a_port_or_a_path(self):
+        instances = range(1, instance_module.MAXIMUM + 1)
+        largest = cluster_module.ports_needed(5)
+        ports = {}
+        for number in instances:
+            base = instance_module.port_base(number)
+            cluster_module.check_port_block(base, 5)
+            for port in [*range(base, base + largest), instance_module.api_port(number)]:
+                self.assertNotIn(port, ports, f"instance {number} reuses {ports.get(port)}'s port {port}")
+                ports[port] = number
+        vms = [vm for number in instances for vm in instance_module.lab_vms(number)]
+        self.assertEqual(len(vms), len(set(vms)))
+        plants = {instance_module.plant_target_dir("/t", number) for number in instances}
+        self.assertEqual(len(plants), len(instances))
+
+    def test_one_instance_never_touches_anothers_vms(self):
+        import k8s_cluster
+
+        for mine in (1, 2, 3):
+            with mock.patch.dict(os.environ, {"GYM_INSTANCE": str(mine)}):
+                os.environ.pop("GYM_LAB_PREFIX", None)
+                lab = k8s_cluster.K3sCluster(tempfile.mkdtemp(), 3, run=None)
+                for other in (1, 2, 3):
+                    for vm in instance_module.lab_vms(other):
+                        if other == mine:
+                            self.assertEqual(lab.on(vm, "true")[2], vm)
+                        else:
+                            with self.assertRaises(cluster_module.ClusterError):
+                                lab.on(vm, "true")
+
+    def run_args(self, *args, env=None):
+        """`gym.py run`'s arguments after main() resolves them, running nothing."""
+        seen = {}
+
+        def keep(parsed):
+            seen["args"] = parsed
+            seen["env"] = os.environ.get("GYM_INSTANCE")
+            return 0
+
+        with mock.patch.dict(os.environ, env or {}), \
+                mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": "/t/target"}), \
+                mock.patch.object(gym, "command_run", keep):
+            if not env:
+                os.environ.pop("GYM_INSTANCE", None)
+            gym.main(["run", "--out", "unused", *args])
+        return seen["args"], seen["env"]
+
+    def test_run_defaults_to_instance_one_as_before(self):
+        args, env = self.run_args()
+        self.assertEqual((args.instance, args.port_base), (1, 29400))
+        self.assertEqual(args.plant_target_dir, "/t/target-planted")
+        self.assertIsNone(env)
+
+    def test_the_instance_option_sets_the_ports_plant_and_environment(self):
+        args, env = self.run_args("--instance", "3")
+        self.assertEqual((args.instance, args.port_base), (3, 29600))
+        self.assertEqual(args.plant_target_dir, "/t/target-planted-3")
+        # lab.sh, run by the pass, reads the instance from its environment.
+        self.assertEqual(env, "3")
+
+    def test_gym_instance_in_the_environment_works_too_and_explicit_ports_win(self):
+        args, _ = self.run_args(env={"GYM_INSTANCE": "2"})
+        self.assertEqual((args.instance, args.port_base), (2, 29500))
+        args, _ = self.run_args("--instance", "2", "--port-base", "31000")
+        self.assertEqual(args.port_base, 31000)
+
+    def test_a_bad_instance_is_refused_before_anything_runs(self):
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            self.run_args("--instance", "12")
+
+    def test_the_record_says_which_instance_a_pass_ran_on(self):
+        solver = solvers.ScriptedSolver()
+        alone = gym._context("reliaburger", solver, 1, {}, instance=1)
+        self.assertEqual(alone["instance"], 1)
+        self.assertNotIn("instance", alone["host"])
+        shared = gym._context("k8s", solver, 1, {}, instance=2)
+        self.assertEqual(shared["instance"], 2)
+        self.assertIn("platform instance 2", shared["host"])
 
 
 class LostVersions(unittest.TestCase):

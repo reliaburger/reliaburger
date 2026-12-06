@@ -70,7 +70,12 @@
       "properties": {
         "machine": {"type": "string"},
         "system": {"type": "string"},
-        "python": {"type": "string"}
+        "python": {"type": "string"},
+        "instance": {
+          "description": "The platform instance the pass ran on (gym.py --instance): 1 alone, or one of several passes running at once on this host, each on its own ports and VMs.",
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
     "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},

@@ -10,7 +10,7 @@ Subcommands:
   check                       parse every scenario (both platforms) and check each
                               plant still applies
   run [--platform reliaburger|k8s] [--scenario ID]... [--solver scripted|command:PROGRAM]
-      [--runs N] --out DIR
+      [--runs N] [--instance N] --out DIR
                               run scenarios on fresh local clusters, or on a fresh
                               k3s on the lab (scripts/gym/k8s/lab.sh) for k8s;
                               writes DIR/results.json and DIR/record.md
@@ -22,7 +22,7 @@ Subcommands:
                               portable tests' fake relish (or kubectl)
   bench [--platform reliaburger|k8s] [--set shared|all] [--solver ...] [--runs N]
       [--effort LEVEL] [--budget-usd [MODEL=]N]... [--binary-source NAME=HOW[:TAG]]...
-      [--dry-run] --out DIR
+      [--instance N] [--dry-run] --out DIR
                               the benchmark (#2558): `run` over the set (default:
                               the scenarios ported to both platforms, five runs
                               each), plus DIR/benchmark.json in the versioned
@@ -31,7 +31,10 @@ Subcommands:
                               --budget-usd set GYM_CLAUDE_EFFORT and
                               GYM_CLAUDE_BUDGET_USD for the solver; each
                               --binary-source says how a binary was obtained
-                              (published or built, and from which tag)
+                              (published or built, and from which tag).
+                              --instance N (run too) gives the pass platform
+                              instance N, so passes can run at once on one
+                              host (instance.py)
   validate FILE...            check result files against the result schema
   contract [--platform P]     print the any-agent contract as JSON
   compare --out FILE RESULTS...
@@ -59,6 +62,7 @@ import benchmark
 import claude_code
 import cluster as cluster_module
 import compare as compare_module
+import instance as instance_module
 import k8s_cluster
 import plant as plant_module
 import record
@@ -68,7 +72,7 @@ import shim
 import solvers
 import user_gym
 
-DEFAULT_PORT_BASE = 29400
+DEFAULT_PORT_BASE = instance_module.PORT_BASE
 DEFAULT_TIMEOUT = 1800
 
 
@@ -551,15 +555,23 @@ def _new_out(path):
     return out
 
 
-def _context(platform_, solver, runs, versions):
-    """The pass's context in results.json, which record.md and compare.py read."""
+def _context(platform_, solver, runs, versions, instance=instance_module.DEFAULT):
+    """The pass's context in results.json, which record.md and compare.py read.
+
+    `instance` is the platform instance the pass ran on (instance.py): a
+    number above 1 says other passes may have shared the host with it.
+    """
+    host = f"{platform.machine()}, {platform.system()} {platform.release()}"
+    if instance != instance_module.DEFAULT:
+        host += f" (platform instance {instance})"
     context = {
         "date": time.strftime("%Y-%m-%d", time.gmtime()),
         "platform": platform_,
         "solver": solver.describe(),
         "solver_kind": solver.name,
         "runs_per_scenario": runs,
-        "host": f"{platform.machine()}, {platform.system()} {platform.release()}",
+        "host": host,
+        "instance": instance,
         "relish_version": versions.get("relish") or "none (Kubernetes)",
     }
     if platform_ == "k8s":
@@ -693,7 +705,8 @@ def command_run(args):
         versions = _pass_versions(where)
     finally:
         where.close()
-    write_pass(out, _context(args.platform, solver, args.runs, versions), results, scenarios)
+    write_pass(out, _context(args.platform, solver, args.runs, versions, args.instance), results,
+               scenarios)
     return 1 if any("error" in r for r in results) else 0
 
 
@@ -709,7 +722,8 @@ def _pass_versions(where):
 
 
 def bench(platform, set_name, scenarios, solver, solver_spec, out, runs, make_cluster, relish,
-          tools, timeout, versions, sleep=time.sleep, planted=None, binaries=None, commit=None):
+          tools, timeout, versions, sleep=time.sleep, planted=None, binaries=None, commit=None,
+          instance=instance_module.DEFAULT):
     """One benchmark pass: `run_pass`, results.json and record.md, then benchmark.json.
 
     Returns the v1 result and what the validator found wrong with it (an
@@ -720,7 +734,8 @@ def bench(platform, set_name, scenarios, solver, solver_spec, out, runs, make_cl
     out.mkdir(parents=True, exist_ok=True)
     results = run_pass(scenarios, out, make_cluster, solver, relish, runs, timeout, planted,
                        tools=tools, sleep=sleep)
-    document = write_pass(out, _context(platform, solver, runs, versions), results, scenarios)
+    document = write_pass(out, _context(platform, solver, runs, versions, instance), results,
+                          scenarios)
     shown = {key: value for key, value in versions.items() if key not in ("lab",)}
     result = benchmark.build(document, out, scenarios, set_name, solver_spec, solver.name,
                              shown, commit or benchmark.gym_commit(), binaries=binaries)
@@ -790,6 +805,40 @@ def binary_sources(args):
     return sources
 
 
+def instance_plan(args):
+    """What the pass's platform instance owns, for the dry run's plan."""
+    plan = {"id": args.instance}
+    if args.platform == "k8s":
+        plan["lab_vms"] = instance_module.lab_vms(args.instance, os.environ.get("GYM_LAB_PREFIX"))
+        plan["api_server"] = k8s_cluster.lab_api_server()
+    else:
+        plan["port_base"] = args.port_base
+        plan["plant_target_dir"] = args.plant_target_dir
+    return plan
+
+
+def resolve_instance(args, parser):
+    """Settle `--instance` (or GYM_INSTANCE) and what it derives, unless given.
+
+    The instance goes into this process's environment, so lab.sh and every
+    K3sCluster the pass makes read the same one. With neither set, nothing
+    changes: instance 1 is the gym as it always was.
+    """
+    try:
+        if args.instance is not None:
+            args.instance = instance_module.parse(args.instance)
+            os.environ[instance_module.ENVIRONMENT] = str(args.instance)
+        else:
+            args.instance = instance_module.current()
+    except ValueError as error:
+        parser.error(str(error))
+    if args.port_base is None:
+        args.port_base = instance_module.port_base(args.instance)
+    if args.plant_target_dir is None:
+        base = os.environ.get("CARGO_TARGET_DIR", str(scenario_module.GYM_DIR.parent.parent / "target"))
+        args.plant_target_dir = instance_module.plant_target_dir(base, args.instance)
+
+
 def command_bench(args):
     scenarios = benchmark.scenario_set(args.set, args.platform, args.scenario)
     if args.k8s_home:
@@ -801,6 +850,7 @@ def command_bench(args):
         plan = benchmark.plan(args.platform, args.set, scenarios, args.solver, args.runs,
                               prerequisites)
         plan["solver_settings"] = settings
+        plan["instance"] = instance_plan(args)
         plan["binary_sources"] = {name: {"obtained": how, "tag": tag}
                                   for name, (how, tag) in sources.items()}
         print(json.dumps(plan, indent=2))
@@ -818,6 +868,7 @@ def command_bench(args):
             args.platform, args.set, scenarios, solver, args.solver, out, args.runs,
             where.make_cluster, where.relish, where.tools, args.timeout, versions,
             planted=where.planted, binaries=where.provenance(sources, commit), commit=commit,
+            instance=args.instance,
         )
     finally:
         where.close()
@@ -901,8 +952,13 @@ def main(argv=None):
     run.add_argument("--solver", default="scripted", help="scripted, or command:PROGRAM ARGS")
     run.add_argument("--runs", type=int, default=1, help="runs per scenario")
     run.add_argument("--out", required=True, help="a new directory for the results")
-    run.add_argument("--port-base", type=int, default=DEFAULT_PORT_BASE,
-                     help=f"first port of the clusters' block (default {DEFAULT_PORT_BASE})")
+    run.add_argument("--port-base", type=int, default=None,
+                     help=f"first port of the clusters' block (default {DEFAULT_PORT_BASE}, "
+                          f"{instance_module.PORT_STRIDE} more for each instance above 1)")
+    run.add_argument("--instance", metavar="N",
+                     help=f"the platform instance, 1 to {instance_module.MAXIMUM}, so passes can "
+                          "run at once on one host: its own ports, lab VMs and planted build "
+                          "(default $GYM_INSTANCE, else 1)")
     run.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
                      help="seconds the solver gets per run")
     run.add_argument("--relish")
@@ -929,8 +985,13 @@ def main(argv=None):
     bench_.add_argument("--out", required=True, help="a new directory for the results")
     bench_.add_argument("--dry-run", action="store_true",
                         help="print the plan and check what the pass needs; start nothing")
-    bench_.add_argument("--port-base", type=int, default=DEFAULT_PORT_BASE,
-                        help=f"first port of the clusters' block (default {DEFAULT_PORT_BASE})")
+    bench_.add_argument("--port-base", type=int, default=None,
+                        help=f"first port of the clusters' block (default {DEFAULT_PORT_BASE}, "
+                             f"{instance_module.PORT_STRIDE} more for each instance above 1)")
+    bench_.add_argument("--instance", metavar="N",
+                        help=f"the platform instance, 1 to {instance_module.MAXIMUM}, so passes can "
+                             "run at once on one host: its own ports, lab VMs and planted build "
+                             "(default $GYM_INSTANCE, else 1)")
     bench_.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
                         help="seconds the solver gets per run")
     bench_.add_argument("--relish")
@@ -982,9 +1043,8 @@ def main(argv=None):
     user.add_argument("--bun")
     user.add_argument("--testapp")
     args = parser.parse_args(argv)
-    if args.command in ("run", "bench") and args.plant_target_dir is None:
-        base = os.environ.get("CARGO_TARGET_DIR", str(scenario_module.GYM_DIR.parent.parent / "target"))
-        args.plant_target_dir = base.rstrip("/") + "-planted"
+    if args.command in ("run", "bench"):
+        resolve_instance(args, parser)
     if args.command in ("run", "bench") and args.runs < 1:
         parser.error("--runs must be at least 1")
     commands = {
