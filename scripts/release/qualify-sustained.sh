@@ -2193,14 +2193,24 @@ run_cycle() {
 }
 
 # A feature's slot in cycle INDEX: never inside a fault window, though the
-# slots before it close theirs.
+# slots before it close theirs. The slot has a budget (feature_budget); its
+# length is recorded either way, as `overrun` past the budget.
 feature_cycle() {
-    local name=$1 index=$2
+    local name=$1 index=$2 budget started status=0 took verdict=ok
     if [ -n "$window_label" ]; then
         event --phase "feature:$name" --verdict skipped --detail "cycle $index: inside the $window_label window"
         return 0
     fi
-    "feature_${name}_cycle" "$index"
+    budget=$(feature_budget "$name" "$index") || budget=$FEATURE_SLOT_SECONDS_FULL
+    started=$(date +%s)
+    feature_deadline=$(( started + budget ))
+    "feature_${name}_cycle" "$index" || status=$?
+    feature_deadline=
+    took=$(( $(date +%s) - started ))
+    # A minute's grace: a step that started in time may finish after it.
+    [ "$took" -le $(( budget + 60 )) ] || verdict=overrun
+    event --phase "slot:feature-$name" --verdict "$verdict" --duration "$took" --detail "cycle $index: $took s of a $budget s budget"
+    return "$status"
 }
 
 # Specials scale with the run: graceful stop/start at each half, quorum loss

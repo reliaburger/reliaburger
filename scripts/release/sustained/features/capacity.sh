@@ -13,8 +13,9 @@
 #   quota      apply soak-quota-over (three replicas into a namespace with
 #              room for two), sample until the council says the quota
 #              blocks it, delete it, sample until it's gone
-#   autoscale  (every cycle of a full schedule, every other one of a
-#              compressed) make soak-autoscale burn for CAPACITY_BURN_SECONDS,
+#   autoscale  (every cycle of a full schedule; every other one of a
+#              compressed until one episode has come back down) make
+#              soak-autoscale burn for CAPACITY_BURN_SECONDS,
 #              sample until it scales up, then until it's back at one, and a
 #              minute more to see it stay there
 #
@@ -34,6 +35,8 @@ CAPACITY_HOLD_SECONDS=60
 # How long the quota probe waits for the block, and for the delete.
 CAPACITY_QUOTA_SECONDS=120
 CAPACITY_SAMPLE_EVERY=15
+# How many times an autoscale episode asks for the replicas before its burn.
+CAPACITY_READ_TRIES=4
 capacity_episode=
 
 capacity_dir() {
@@ -55,7 +58,7 @@ image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d77
 command = ["/bin/sh", "-c", "trap 'exit 0' TERM; while true; do sleep 5; done"]
 replicas = 3
 cpu = "10m"
-memory = "16Mi"
+memory = "4Mi-16Mi"
 TOML
 }
 
@@ -88,6 +91,25 @@ capacity_autoscale_due() {
     [ "$schedule" != compressed ] || [ $(( $1 % 2 )) -eq 0 ]
 }
 
+# A compressed schedule owes one episode: once one has come back down, its
+# later slots leave the seven minutes out.
+capacity_autoscale_owed() {
+    capacity_autoscale_due "$1" || return 1
+    [ "$schedule" != compressed ] || [ ! -f "$evidence/feature-capacity/autoscale.passed" ]
+}
+
+# The slot's budget (feature_budget, feature-layer.sh): the quota probe at
+# its slowest; on an autoscale cycle a typical quota probe (a minute), the
+# burn, four minutes to scale back down and the hold after it. A scale-down
+# slower than that gives up in the timeline, short of the plan's 15 minutes.
+feature_capacity_budget() {
+    if capacity_autoscale_owed "$1"; then
+        echo $(( 60 + CAPACITY_BURN_SECONDS + 240 + CAPACITY_HOLD_SECONDS ))
+    else
+        echo $(( 2 * CAPACITY_QUOTA_SECONDS + 60 ))
+    fi
+}
+
 capacity_quota_probe() {
     local index=$1 directory file status=waiting result=0 deadline
     directory=$(capacity_dir) || return 1
@@ -97,7 +119,9 @@ capacity_quota_probe() {
     capacity_over_manifest > "$directory/quota-over.toml"
     rel apply -f "$directory/quota-over.toml" > "$directory/quota-apply-$index.log" 2>&1 || result=$?
     capacity_note "$file" apply "$result"
-    deadline=$(( $(date +%s) + CAPACITY_QUOTA_SECONDS ))
+    # The delete's wait below isn't bounded by the slot: the over-quota app
+    # must go whatever the time.
+    deadline=$(( $(date +%s) + $(feature_wait "$CAPACITY_QUOTA_SECONDS") ))
     while :; do
         status=$(capacity_sample quota "$file") || status=unknown
         [ "$status" != blocked ] && [ "$(date +%s)" -lt "$deadline" ] || break
@@ -125,13 +149,28 @@ capacity_quota_probe() {
     fi
 }
 
+# Not `down`: a local of that name would hide the harness's `down` array
+# from api_node, which every sample calls (6 December's fast tier, where each
+# sample died on `down[i]: unbound variable` and read as unknown).
 capacity_autoscale_episode() {
-    local index=$1 directory file replicas started now up='' down=''
+    local index=$1 directory file replicas started now up='' back='' tries=0
     directory=$(capacity_dir) || return 1
     file=$directory/autoscale-$index.jsonl
     : > "$file"
     capacity_episode=autoscale
-    replicas=$(capacity_sample autoscale "$file") || replicas=unknown
+    # An answer that doesn't parse (a leader change, a slow node) is asked
+    # again before it counts as anything.
+    while :; do
+        replicas=$(capacity_sample autoscale "$file") || replicas=unknown
+        tries=$(( tries + 1 ))
+        [ "$replicas" = unknown ] && [ "$tries" -lt "$CAPACITY_READ_TRIES" ] || break
+        wait_until $(( $(date +%s) + 5 ))
+    done
+    if [ "$replicas" = unknown ]; then
+        capacity_note "$file" unreadable
+        capacity_close "$file"
+        return 0
+    fi
     if [ "$replicas" != 1 ]; then
         # Not at its minimum before any load: the last episode never came
         # down, or something else scaled it. capacity.py says which.
@@ -156,21 +195,32 @@ capacity_autoscale_episode() {
         fi
         if [ -z "$up" ]; then
             [ "$now" -lt $(( started + CAPACITY_UP_SECONDS )) ] || break
+            capacity_in_time "$file" || break
             continue
         fi
         # Back at one only counts once the burn is over: one while it burns
         # is a flap, which capacity.py finds in the timeline.
-        if [ -z "$down" ] && [ "$replicas" = 1 ] && [ "$now" -ge $(( started + CAPACITY_BURN_SECONDS )) ]; then
-            down=$now
+        if [ -z "$back" ] && [ "$replicas" = 1 ] && [ "$now" -ge $(( started + CAPACITY_BURN_SECONDS )) ]; then
+            back=$now
+            touch "$directory/autoscale.passed"
             feature_done capacity autoscale-down "cycle $index: back to 1 replica $(( now - started - CAPACITY_BURN_SECONDS )) s after the burn"
         fi
-        if [ -n "$down" ]; then
-            [ "$now" -lt $(( down + CAPACITY_HOLD_SECONDS )) ] || break
+        if [ -n "$back" ]; then
+            [ "$now" -lt $(( back + CAPACITY_HOLD_SECONDS )) ] || break
         else
             [ "$now" -lt $(( started + CAPACITY_BURN_SECONDS + CAPACITY_DOWN_SECONDS )) ] || break
+            capacity_in_time "$file" || break
         fi
     done
     capacity_close "$file"
+}
+
+# Whether the slot still has time; once it hasn't, the timeline says the
+# probe gave up there (feature_time_left, feature-layer.sh).
+capacity_in_time() {
+    [ "$(feature_time_left)" -le 0 ] || return 0
+    capacity_note "$1" gave-up
+    return 1
 }
 
 feature_capacity_want() {
@@ -190,8 +240,10 @@ feature_capacity_applied() {
 feature_capacity_cycle() {
     local index=$1 status=0
     capacity_quota_probe "$index" || status=1
-    if capacity_autoscale_due "$index"; then
+    if capacity_autoscale_owed "$index"; then
         capacity_autoscale_episode "$index" || status=1
+    elif capacity_autoscale_due "$index"; then
+        event --phase feature:capacity --verdict skipped --detail "cycle $index: autoscaling already passed in this run"
     fi
     capacity_episode=
     return "$status"

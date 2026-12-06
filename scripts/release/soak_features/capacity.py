@@ -170,6 +170,9 @@ def judge_autoscale(entries):
     problems = result["problems"]
     counts = [(entry["t"], entry["scheduled"]) for entry in entries
               if entry.get("sample") == "autoscale" and isinstance(entry.get("scheduled"), int)]
+    if event(entries, "unreadable"):
+        problems.append("the council's replicas for soak-autoscale couldn't be read before the burn")
+        return result
     if event(entries, "not-at-min"):
         found = counts[0][1] if counts else "unknown"
         problems.append(f"soak-autoscale had {found} replicas before any load, not its minimum {AUTOSCALE_MIN}")
@@ -188,13 +191,21 @@ def judge_autoscale(entries):
     outside = sorted({count for _, count in during if not AUTOSCALE_MIN <= count <= AUTOSCALE_MAX})
     if outside:
         problems.append(f"replicas outside {AUTOSCALE_MIN}–{AUTOSCALE_MAX}: {outside}")
+    gave_up = event(entries, "gave-up")
     up = next((at for at, count in during if count >= 2), None)
     if up is None or up - started > UP_SECONDS:
-        problems.append(f"not scaled up within {UP_SECONDS} s of the burn's start (peak {result['peak']})")
+        if up is None and gave_up and gave_up["t"] - started < UP_SECONDS:
+            problems.append(f"not scaled up when the slot ran out of time, {gave_up['t'] - started} s into the burn "
+                            f"(peak {result['peak']})")
+        else:
+            problems.append(f"not scaled up within {UP_SECONDS} s of the burn's start (peak {result['peak']})")
         return result
     result["up"] = up - started
     down = next((at for at, count in during if at >= max(up, burn_end) and count == AUTOSCALE_MIN), None)
-    if down is None or down - burn_end > DOWN_SECONDS:
+    if down is None and gave_up:
+        problems.append(f"not back to {AUTOSCALE_MIN} when the slot ran out of time, "
+                        f"{max(gave_up['t'] - burn_end, 0)} s after the burn's end (last {during[-1][1]})")
+    elif down is None or down - burn_end > DOWN_SECONDS:
         last = during[-1][1]
         problems.append(f"not back to {AUTOSCALE_MIN} within {DOWN_SECONDS} s of the burn's end (last {last})")
     else:

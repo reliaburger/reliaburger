@@ -142,6 +142,9 @@ feature_kitchen_cycle() {
     fi
 }
 
+# The slot's budget (feature-layer.sh): one roll at its slowest, and a minute.
+feature_kitchen_budget() { echo $(( kitchen_roll_budget + 60 )); }
+
 feature_kitchen_plan() {
     echo feature:kitchen:roll
 }

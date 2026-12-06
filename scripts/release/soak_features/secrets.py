@@ -190,19 +190,29 @@ def gates(state, metadata, elapsed):
 
     done = updates(metadata)
     passed = [entry for entry in done if entry.get("ok")]
-    failed = len(done) - len(passed)
+    # An update whose slot ran out of time before the bound proves nothing
+    # about the bound: it's counted apart, and only a pass counts towards it.
+    gave_up = sum(1 for entry in done if not entry.get("ok") and entry.get("gave_up"))
+    failed = len(done) - len(passed) - gave_up
     slowest = max((entry.get("seconds", 0) for entry in passed), default=0)
     need = required(metadata)[item("update")]
     rows.append(dict(feature="Secrets", check=f"an updated value reaches every instance within {UPDATE_BOUND} s",
-                     observed=f"{len(passed)} updates, {failed} failed, slowest {slowest} s",
+                     observed=f"{len(passed)} updates, {failed} failed, slowest {slowest} s"
+                              + (f", {gave_up} gave up when the slot ran out of time" if gave_up else ""),
                      required=f"≥ {need}, 0 failed",
                      verdict="PASS" if len(passed) >= need and failed == 0 and slowest <= UPDATE_BOUND else "FAIL"))
 
     isolation = metadata.get("secrets_isolation")
     checks = isolation.get("checks", {}) if isinstance(isolation, dict) else {}
     refused = sum(1 for value in checks.values() if value is True)
+    # A probe that never got an answer either way (its thief refused for
+    # room, its token's exec a 404) is inconclusive, and the hook tries again.
+    inconclusive = [name for name, value in checks.items() if value == "inconclusive"]
+    observed = f"{refused} of {len(checks)} refused" if checks else "not run"
+    if inconclusive:
+        observed += f", {len(inconclusive)} inconclusive ({'; '.join(sorted(inconclusive))})"
     rows.append(dict(feature="Secrets", check="never readable in another namespace or without the right scope",
-                     observed=f"{refused} of {len(checks)} refused" if checks else "not run",
+                     observed=observed,
                      required="4 of 4", verdict="PASS" if refused == 4 and len(checks) == 4 else "FAIL"))
 
     rotation = metadata.get("secrets_rotation")

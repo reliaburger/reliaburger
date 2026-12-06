@@ -205,7 +205,26 @@ observe_images() {
     for i in 1 2 3; do
         [ "${down[i]}" = 0 ] || continue
         api_get "$i" /v1/images > "$directory/observe-images-${vm[i]}.json" 2> /dev/null || rm -f "$directory/observe-images-${vm[i]}.json"
+        observe_platform "$i" > "$directory/observe-platform-${vm[i]}.txt" 2> /dev/null || rm -f "$directory/observe-platform-${vm[i]}.txt"
     done
+}
+
+# The platform NODE pulls (linux/arm64 or linux/amd64), asked once. The cache
+# keeps the layers of the platforms its nodes pull, and only the index entry
+# of the rest (docs/manual/11_images-and-volumes.md), so that's what each
+# node's listing must have.
+observe_platform_of=()
+observe_platform() {
+    local node=$1 machine
+    if [ -z "${observe_platform_of[node]:-}" ]; then
+        machine=$(gsh "$node" 'uname -m') || return 1
+        case $machine in
+            aarch64|arm64) observe_platform_of[node]=linux/arm64 ;;
+            x86_64|amd64) observe_platform_of[node]=linux/amd64 ;;
+            *) return 1 ;;
+        esac
+    fi
+    echo "${observe_platform_of[node]}"
 }
 
 # Each live node's receiver log.

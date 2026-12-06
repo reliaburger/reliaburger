@@ -115,6 +115,15 @@ secrets_init() {
 secrets_generation() { cat "$(secrets_public)/generation"; }
 secrets_next_generation() { echo $(( $(secrets_generation) + 1 )) > "$(secrets_public)/generation"; }
 
+# Run relish on the council leader. A follower answers `relish secret rotate`
+# with "not the leader" rather than passing it on (6 December's fast tier:
+# both rotations failed after a leader kill had moved the leader off node 1).
+secrets_on_leader() {
+    local leader
+    leader=$(current_leader) || leader=$(api_node)
+    rel_on "$leader" "$@"
+}
+
 # SCOPE's public key: cluster, or the soak-secret namespace's.
 secrets_pubkey() {
     if [ "$1" = cluster ]; then rel secret pubkey; else rel secret pubkey --namespace "$secrets_namespace"; fi
@@ -363,7 +372,7 @@ feature_secrets_applied() {
 # Give every value a new plaintext, roll the apps and time how long the new
 # digests take to reach every instance.
 secrets_update() {
-    local index=$1 node started
+    local index=$1 node started bound
     for node in 1 2 3; do
         if [ "${down[node]}" = 1 ]; then
             event --phase feature:secrets:update --verdict skipped --detail "cycle $index: ${vm[node]} is down"
@@ -388,8 +397,16 @@ secrets_update() {
         secrets_update_failed "$index"
         return 1
     fi
-    if ! secrets_wait "$secrets_update_bound"; then
+    bound=$(feature_wait "$secrets_update_bound")
+    if ! secrets_wait "$bound"; then
         secrets_write_expected previous
+        if [ "$bound" -lt "$secrets_update_bound" ]; then
+            # Not a missed bound: the slot ran out of time first.
+            secrets_problem="gave up after $bound s, when the slot ran out of time: $secrets_problem"
+            meta secrets_updates+ "{\"cycle\": $index, \"ok\": false, \"gave_up\": true}"
+            event --phase feature:secrets:update --verdict gave-up --detail "cycle $index: $secrets_problem"
+            return 1
+        fi
         secrets_update_failed "$index"
         return 1
     fi
@@ -420,7 +437,7 @@ secrets_rotate() {
     done
     for scope in cluster namespace; do
         old=$(secrets_pubkey "$scope" 2>> "$log") || old=
-        if [ "$scope" = cluster ]; then rel secret rotate >> "$log" 2>&1; else rel secret rotate --namespace "$secrets_namespace" >> "$log" 2>&1; fi \
+        if [ "$scope" = cluster ]; then secrets_on_leader secret rotate >> "$log" 2>&1; else secrets_on_leader secret rotate --namespace "$secrets_namespace" >> "$log" 2>&1; fi \
             && new=$(secrets_pubkey "$scope" 2>> "$log") && [ -n "$new" ] && [ "$new" != "$old" ] \
             && secrets_step "$scope" rotated true
     done
@@ -428,10 +445,10 @@ secrets_rotate() {
     for scope in cluster namespace; do
         if [ "$scope" = cluster ]; then
             offender=default/soak-secret/
-            output=$(rel secret rotate --finalize 2>&1) && { echo "$output" >> "$log"; continue; }
+            output=$(secrets_on_leader secret rotate --finalize 2>&1) && { echo "$output" >> "$log"; continue; }
         else
             offender=$secrets_namespace/soak-secret-ns/
-            output=$(rel secret rotate --finalize --namespace "$secrets_namespace" 2>&1) && { echo "$output" >> "$log"; continue; }
+            output=$(secrets_on_leader secret rotate --finalize --namespace "$secrets_namespace" 2>&1) && { echo "$output" >> "$log"; continue; }
         fi
         echo "$output" >> "$log"
         case $output in *"$offender"*) secrets_step "$scope" early_finalise_refused true ;; esac
@@ -440,21 +457,21 @@ secrets_rotate() {
     if secrets_encrypt enc cluster && secrets_encrypt namespace namespace; then
         secrets_next_generation
         secrets_write_expected
-        if secrets_apply && secrets_wait "$secrets_update_bound"; then
+        if secrets_apply && secrets_wait "$(feature_wait "$secrets_update_bound")"; then
             secrets_step cluster intact_after_reencrypt true
             secrets_step namespace intact_after_reencrypt true
         fi
     fi
     finalised=false
     for scope in cluster namespace; do
-        if [ "$scope" = cluster ]; then rel secret rotate --finalize >> "$log" 2>&1; else rel secret rotate --finalize --namespace "$secrets_namespace" >> "$log" 2>&1; fi \
+        if [ "$scope" = cluster ]; then secrets_on_leader secret rotate --finalize >> "$log" 2>&1; else secrets_on_leader secret rotate --finalize --namespace "$secrets_namespace" >> "$log" 2>&1; fi \
             && secrets_step "$scope" finalised true && finalised=true
     done
     # Every instance starts again with only the new keys left.
     if [ "$finalised" = true ]; then
         secrets_next_generation
         secrets_write_expected
-        if secrets_apply && secrets_wait "$secrets_update_bound"; then
+        if secrets_apply && secrets_wait "$(feature_wait "$secrets_update_bound")"; then
             for scope in cluster namespace; do
                 [ "$(cat "$public/rotation/$scope-finalised")" != true ] || secrets_step "$scope" intact_after_finalise true
             done
@@ -503,9 +520,9 @@ command = $secrets_command
 memory = "4Mi-32Mi"
 env = { SOAK_SECRET = "$(cat "$public/enc.enc")" }
 TOML
-    local default_refused=false namespace_refused=false started_any=false
+    local default_refused=inconclusive namespace_refused=inconclusive started_any=false
     if rel apply -f "$public/thieves.toml" > "$public/thieves-apply.log" 2>&1; then
-        deadline=$(( $(date +%s) + 120 ))
+        deadline=$(( $(date +%s) + $(feature_wait 120) ))
         while [ "$(date +%s)" -lt "$deadline" ]; do
             listing=$public/thieves-apps.json
             rel --output json apps > "$listing" 2>/dev/null || { sleep 5; continue; }
@@ -532,6 +549,8 @@ PY
             sleep 5
         done
     fi
+    # A thief that never ran and was never refused for its secret (refused
+    # for room, say, on 6 December) proves nothing either way: inconclusive.
     if [ "$started_any" = true ]; then default_refused=false; namespace_refused=false; fi
     rel delete soak-secret-thief >> "$public/thieves-apply.log" 2>&1 || true
     rel delete soak-secret-thief-ns --namespace "$secrets_namespace" >> "$public/thieves-apply.log" 2>&1 || true
@@ -540,7 +559,9 @@ PY
 
     # Two short-lived tokens: one read-only, one a deployer for default only.
     # Their secrets stay in the isolated home, beside the plaintexts.
-    local reader=false other=false control=false token
+    # Refused (401, 403) is true and answered (200) false; anything else, a
+    # 404 from a node with no instance say, is inconclusive.
+    local reader=inconclusive other=inconclusive control=false token
     rel_on 1 token revoke soak-secret-reader > /dev/null 2>&1 || true
     rel_on 1 token revoke soak-secret-other > /dev/null 2>&1 || true
     if token=$(rel_on 1 token create --name soak-secret-reader --role read-only --ttl-days 1 2>> "$public/tokens.log") \
@@ -551,7 +572,7 @@ PY
         sleep 6
         status=$(secrets_exec_status 1 soak-secret default "$private/reader.header" 2>> "$public/tokens.log") || true
         echo "read-only token, exec soak-secret: $status" >> "$public/tokens.log"
-        case $status in 401|403) reader=true ;; esac
+        case $status in 401|403) reader=true ;; 200) reader=false ;; esac
         status=$(secrets_exec_status 1 soak-secret default "$private/other.header" 2>> "$public/tokens.log") || true
         echo "default deployer token, exec default/soak-secret: $status" >> "$public/tokens.log"
         [ "$status" != 200 ] || control=true
@@ -559,7 +580,7 @@ PY
         if [ -n "$node" ] && [ "$control" = true ]; then
             status=$(secrets_exec_status "$node" soak-secret-ns "$secrets_namespace" "$private/other.header" 2>> "$public/tokens.log") || true
             echo "default deployer token, exec $secrets_namespace/soak-secret-ns: $status" >> "$public/tokens.log"
-            case $status in 401|403) other=true ;; esac
+            case $status in 401|403) other=true ;; 200) other=false ;; esac
         fi
     fi
     rel_on 1 token revoke soak-secret-reader >> "$public/tokens.log" 2>&1 || true
@@ -570,9 +591,17 @@ PY
 
     meta secrets_isolation "json:$(python3 -c '
 import json, sys
-print(json.dumps({"checks": {item.rsplit("=", 1)[0]: item.rsplit("=", 1)[1] == "true" for item in sys.argv[1:]}}, sort_keys=True))' "${checks[@]}")"
+values = {"true": True, "false": False}
+print(json.dumps({"checks": {item.rsplit("=", 1)[0]: values.get(item.rsplit("=", 1)[1], item.rsplit("=", 1)[1])
+                             for item in sys.argv[1:]}}, sort_keys=True))' "${checks[@]}")"
     case "${checks[*]}" in
         *=false*) event --phase feature:secrets:isolation --verdict fail --detail "$(printf '%s; ' "${checks[@]}")"; return 1 ;;
+        *=inconclusive*)
+            # Try again at the next cycle's slot.
+            rm -f "$public/isolation.done"
+            event --phase feature:secrets:isolation --verdict inconclusive \
+                --detail "$(printf '%s; ' "${checks[@]}")see secrets/thieves-apps.json for why"
+            return 0 ;;
     esac
     feature_done secrets isolation 'both namespaces refused the other one'"'"'s value; both tokens were refused'
 }
@@ -601,6 +630,15 @@ feature_secrets_cycle() {
         secrets_isolation || status=1
     fi
     return "$status"
+}
+
+# One roll a cycle, two more on the rotation's; the isolation probe adds its
+# two minutes on its cycle (and on each one after it until it's conclusive).
+feature_secrets_budget() {
+    local budget=$(( secrets_update_bound + 60 ))
+    [ "$1" -ne "$(secrets_rotation_cycle)" ] || budget=$(( 2 * secrets_update_bound + 60 ))
+    [ "$1" -lt "$(secrets_isolation_cycle)" ] || [ -f "$(secrets_public)/isolation.done" ] || budget=$(( budget + 150 ))
+    echo "$budget"
 }
 
 feature_secrets_plan() {

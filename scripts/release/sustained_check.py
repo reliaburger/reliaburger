@@ -2606,18 +2606,22 @@ def render(evidence, record):
     counts = {}
     for event in events:
         phase = event.get("phase", "")
-        if phase.startswith(("fault:", "upgrade", "special:", "pulse", "tls:", "storage:")):
+        if phase.startswith(("fault:", "upgrade", "special:", "pulse", "tls:", "storage:", "slot:")):
             entry = counts.setdefault(phase, {"runs": 0, "settled": 0, "failed": 0, "skipped": 0, "seconds": []})
             verdict = event.get("verdict", "")
-            # A fault logs its injection, then its settle outcome (with settle_seconds).
+            # A fault logs its injection, then its settle outcome (with
+            # settle_seconds); a feature's slot logs once, with its length.
             if event.get("settle_seconds") is None:
                 entry["runs"] += 1
             else:
                 entry["seconds"].append(event["settle_seconds"])
-            key = {"settled": "settled", "ok": "settled", "fail": "failed", "skipped": "skipped"}.get(verdict)
+            if phase.startswith("slot:") and event.get("duration") is not None:
+                entry["seconds"].append(event["duration"])
+            key = {"settled": "settled", "ok": "settled", "fail": "failed", "overrun": "failed",
+                   "skipped": "skipped"}.get(verdict)
             if key:
                 entry[key] += 1
-    lines += ["## Faults and slots", "", "| Class | Runs | Settled/ok | Failed | Skipped | Settle (median / max) |", "|---|---|---|---|---|---|"]
+    lines += ["## Faults and slots", "", "| Class | Runs | Settled/ok | Failed | Skipped | Settle or slot length (median / max) |", "|---|---|---|---|---|---|"]
     for phase in sorted(counts):
         entry = counts[phase]
         seconds = sorted(entry["seconds"])

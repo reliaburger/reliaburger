@@ -48,7 +48,7 @@ image = "ghcr.io/stefanprodan/podinfo@sha256:ec73780a8425f59ea49f5bc8cdff0d59880
 command = ["./podinfo", "--port=9898"]
 port = 9898
 replicas = 2
-memory = "32Mi-64Mi"
+memory = "16Mi-64Mi"
 env = { SOAK_INGRESS_VERSION = "@VERSION@" }
 
 [app.soak-ws.health]
@@ -83,7 +83,7 @@ wait
 ''']
 port = 8080
 replicas = 2
-memory = "16Mi"
+memory = "4Mi-16Mi"
 env = { SOAK_BG_VERSION = "@VERSION@" }
 
 [app.soak-bluegreen.health]
@@ -105,6 +105,19 @@ health_timeout = "20s"
 auto_rollback = true
 TOML
 }
+
+# ingress_wait SECONDS: how long a wait in the cycle slot may be, bounded by
+# what's left of the slot's budget, and never under 15 s, so a step the slot
+# starts late still gets a fair look (feature_wait, feature-layer.sh).
+ingress_wait() {
+    local seconds
+    seconds=$(feature_wait "$1")
+    echo $(( seconds < 15 ? 15 : seconds ))
+}
+
+# The slot rolls soak-ws, then switches soak-bluegreen: each a minute in a
+# good cycle, the slowest waits above in a bad one.
+feature_ingress_budget() { echo 360; }
 
 # ingress_version ws|bg: the highest version number used so far (metadata,
 # so a resumed run carries on). ingress_next ws|bg: the next one, recorded.
@@ -128,7 +141,7 @@ ingress_apply() {
     file=$evidence/ingress/$app-$version.toml
     "ingress_${app}_manifest" "$version" > "$file" || return 5
     printf '%s apply %s %s\n' "$(date -u +%H:%M:%S)" "$app" "$version" >> "$evidence/ingress/relish.log"
-    rel apply --wait --timeout "${3:-180s}" -f "$file" >> "$evidence/ingress/relish.log" 2>&1 || status=$?
+    rel apply --wait --timeout "${3:-$(ingress_wait 180)s}" -f "$file" >> "$evidence/ingress/relish.log" 2>&1 || status=$?
     return "$status"
 }
 
@@ -203,7 +216,7 @@ ingress_bg_forward() {
     ingress_fast 600
     start=$(date +%s)
     ingress_apply bg "$version" || { status=$?; detail="relish apply --wait exited $status"; }
-    if [ "$status" -eq 0 ] && ! ingress_probe wait-version --dir "$evidence/ingress" --is "$version" --timeout 60 > /dev/null; then
+    if [ "$status" -eq 0 ] && ! ingress_probe wait-version --dir "$evidence/ingress" --is "$version" --timeout "$(ingress_wait 60)" > /dev/null; then
         status=1; detail="the ingress didn't answer $version steadily within 60 s"
     fi
     ingress_fast 0
@@ -216,10 +229,10 @@ ingress_bg_rollback() {
     ingress_fast 600
     start=$(date +%s)
     ingress_rollback || { status=$?; detail="relish rollback exited $status"; }
-    if [ "$status" -eq 0 ] && ! to=$(ingress_probe wait-version --dir "$evidence/ingress" --not "$from" --timeout 120); then
+    if [ "$status" -eq 0 ] && ! to=$(ingress_probe wait-version --dir "$evidence/ingress" --not "$from" --timeout "$(ingress_wait 120)"); then
         status=1; detail="the ingress still answered $from 120 s after the rollback"
     fi
-    if [ "$status" -eq 0 ] && ! ingress_bg_settled 120; then
+    if [ "$status" -eq 0 ] && ! ingress_bg_settled "$(ingress_wait 120)"; then
         status=1; detail="soak-bluegreen didn't settle to its 2 replicas within 120 s"
     fi
     ingress_fast 0
@@ -241,10 +254,10 @@ ingress_bad_green() {
         *) status=1; detail="relish apply --wait exited $applied" ;;
     esac
     if ! ingress_rollback; then status=1; detail="${detail:+$detail; }relish rollback failed"; fi
-    if ! to=$(ingress_probe wait-version --dir "$evidence/ingress" --not "$version" --stable 10 --timeout 120); then
+    if ! to=$(ingress_probe wait-version --dir "$evidence/ingress" --not "$version" --stable 10 --timeout "$(ingress_wait 120)"); then
         status=1; detail="${detail:+$detail; }no steady good version within 120 s of the rollback"
     fi
-    if ! ingress_bg_settled 120; then status=1; detail="${detail:+$detail; }soak-bluegreen didn't settle to its 2 replicas"; fi
+    if ! ingress_bg_settled "$(ingress_wait 120)"; then status=1; detail="${detail:+$detail; }soak-bluegreen didn't settle to its 2 replicas"; fi
     ingress_fast 0
     ingress_record bad-green "$id" "$start" "$status" "$detail" --bad "$version" --from "$from" ${to:+--to "$to"}
 }
