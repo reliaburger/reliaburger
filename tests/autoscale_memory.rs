@@ -145,8 +145,8 @@ async fn running_replicas(client: &BunClient, app: &str) -> usize {
 
 /// A replica whose shell holds 48 MiB of resident memory, against a 16 MiB
 /// request and a 50% target, is six times over target, so the autoscaler
-/// must scale from `min = 1` to `max = 2`. The collector samples the
-/// container's main process (the shell), which is where the string lives.
+/// must scale from `min = 1` to `max = 2`. The collector reads the
+/// instance's cgroup `memory.current`, which holds the shell's string.
 ///
 /// Rollups cover the previous complete minute and the autoscaler evaluates
 /// every 30 seconds, so the signal reaches a decision 60–150 s after the

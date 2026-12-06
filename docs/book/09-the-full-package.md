@@ -209,9 +209,30 @@ The query averages each instance's per-minute mean across the evaluation window,
 
 Third, the tests. The integration test now feeds `process_cpu_percent` with collector-shaped labels. And a second one fakes nothing at all: a ProcessGrill replica runs `while :; do :; done`, each node samples its instances through `SystemCollector::collect_agent_instance_metrics` (the very call Bun's collection loop makes, extracted so the test can share it), the real rollup worker ships the per-minute aggregates to the leader, and the leader scales the app. It's slow, because rollups cover the previous *complete* minute, so it needs up to two minutes before the first signal lands. It's also the only test that would have caught this bug.
 
-Two limits remain, and we'd rather state them than bury them. The collector samples an instance's main process, not its children, so a shell that forks workers under-reports. And direct Apple Container instances (disabled in 0.1.0 anyway) run inside a VM with no host PID, so they produce no per-app metrics and can't autoscale.
+One limit remains, and we'd rather state it than bury it: direct Apple Container instances (disabled in 0.1.0 anyway) run inside a VM with no host PID, so they produce no per-app metrics and can't autoscale.
 
 Memory got its own real-path test later, and writing it taught us something the CPU one couldn't. Memory scaling needs a memory request, and ProcessGrill refuses any app that declares one (it can't enforce the limit). So the portable cluster harness can't run a memory-autoscaled app at all. The memory acceptance test (`tests/autoscale_memory.rs`) runs instead on one real Bun with runc, in the privileged Linux suite: a busybox shell holds 48 MiB in a variable against a 16 MiB request, Bun's own collection loop samples it, the rollup reaches the node's own leader, and the app goes from one replica to two. Nothing writes a metric row by hand.
+
+### The autoscaler that still never scaled
+
+That memory test passed, and it was still measuring the wrong process. We found out from the release soak, which runs an app called `soak-autoscale` on runc: `cpu = "50m"`, a 60% CPU target, one to three replicas. The harness tells it to spin for four minutes and expects a second replica within five. In two soak passes it never got one. The first time, the spin ran in a child of the app's shell, and we blamed the collector for counting only the main process. So the soak moved the spin into the main shell itself. It still sat at one replica.
+
+The utilisation maths was fine: 50m is 5.0 in percent of one core, and a shell pinned at its 50m limit is 100% of its request. The problem was which process the collector measured. It takes each instance's `pid` from Bun's status, and for runc that pid is the `runc run` launcher, not the container. Runc's `pid` returns the launcher Bun started and owns, because that's the process Bun supervises and adopts across its own restarts. The container's shell is that launcher's grandchild, and the launcher sits in `wait` doing nothing. So every runc app read about 0% CPU, whatever it did, and its memory was runc's own resident set. That's why the memory test passed: runc's resident set is bigger than half of the test's 16 MiB request. Chaos had tripped over the same pid before (#2079): a `pause` that froze the launcher left the container running.
+
+The fix measures what the kernel already accounts per instance: its cgroup. Bun puts every app instance in its own cgroup v2 directory, `/sys/fs/cgroup/reliaburger/<namespace>/<app>/<instance>`, to enforce its limits. That directory's `cpu.stat` has `usage_usec`, the microseconds of CPU every process in it has used, and `memory.current` has its memory. The job metrics already read those through `CgroupCpu`, so the collector uses the same reader:
+
+```rust
+let measured = match instance.cgroup.and_then(|path| cgroups.read(path)) {
+    Some((cpu, memory)) => usage_metrics(pid, &app_label, cpu, memory),
+    None => self.collect_process_metrics(pid, &app_label),
+};
+```
+
+`and_then` on an `Option` runs the closure only for `Some`, and the closure's own `Option` becomes the result. So `measured` comes from the cgroup when the instance has a path and the files read, and from the process otherwise: a node without cgroup v2, or ProcessGrill on macOS. CPU from a cgroup is a difference of two readings over the time between them, so `CgroupCpu` remembers each group's last reading. That's why `collect_instance_metrics` now takes `&mut CgroupCpu`: Bun's collection loop owns one and lends it to the collector mutably each tick. On a group's first tick there's no earlier reading, so it reports memory and no CPU.
+
+This also fixes the limit the last section admitted. A cgroup holds every process in the container, so a shell's children, nginx's workers and gunicorn's forks all count now.
+
+Two tests pin it. A unit test points an instance's cgroup at a temporary directory with a hand-written `cpu.stat` and `memory.current`, and checks that the samples come from there and not from the test's own pid. And a runc test in the Linux suite, `runc_a_spinning_container_reads_busy_through_its_cgroup`, starts a container running `while :; do :; done` and reads it both ways: through its cgroup it's about one core, and through the pid runc reports it's nearly idle. That second number is the bug, measured.
 
 ### What about zero?
 

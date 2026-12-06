@@ -2611,6 +2611,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             return;
         };
         let mut job_cgroups = reliaburger::mayo::job_metrics::CgroupCpu::default();
+        let mut instance_cgroups = reliaburger::mayo::job_metrics::CgroupCpu::default();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(collection_interval));
         let mut flush_schedule = reliaburger::mayo::flush_schedule::FlushSchedule::new(
             reliaburger::mayo::flush_schedule::METRICS_FLUSH_INTERVAL,
@@ -2643,7 +2644,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     // and the cluster tests drive this same call.
                     samples.extend(
                         collector
-                            .collect_agent_instance_metrics(&collection_cmd_tx, &collection_node)
+                            .collect_agent_instance_metrics(
+                                &collection_cmd_tx,
+                                &collection_node,
+                                &mut instance_cgroups,
+                            )
                             .await,
                     );
 

@@ -91,6 +91,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_a_spinning_container_reads_busy_through_its_cgroup",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_a_spinning_container_reads_busy_through_its_cgroup"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_a_hostname_change_leaves_live_containers_under_control",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_a_hostname_change_leaves_live_containers_under_control"
