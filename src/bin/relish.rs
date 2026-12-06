@@ -4602,6 +4602,9 @@ mod tests {
         "proposal",
         "undo",
         "exec",
+        // Changes nothing, but opens a way into an instance with exec's
+        // authority, so an unknown command must never be answered with it.
+        "port-forward",
         "stop",
         "scale",
         "delete",
