@@ -6199,6 +6199,12 @@ async fn uncertain_initialiser_preserves_parent_policy_until_confirmed_retiremen
     );
     agent.set_records_dir(root.path().join("records"));
     agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    // The runtime never answers about the init, so the deploy gives up on
+    // it once its patience runs out (#2293). A short one keeps this fast.
+    agent.set_init_wait(reliaburger::bun::agent::InitWait {
+        patience: Duration::from_secs(1),
+        ..Default::default()
+    });
     let task = tokio::spawn(async move { agent.run().await });
     let name = root_app_name("init-retirement-boundary", root.path());
     let _cgroups = AppCgroups::new("default", &name);
