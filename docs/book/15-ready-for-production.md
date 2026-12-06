@@ -620,6 +620,67 @@ The test that matters most here is the dullest one: with no feature files, every
 it was. The workloads the harness applies are byte for byte the template's, `--plan` prints
 the same lines, and the record has no new section. Features may only add.
 
+### The soak kitchen
+
+The first feature to use those files is a kitchen: two small BusyBox apps that between
+them use six features the rest of the soak never touched. `soak-kitchen` runs one instance
+per node with a sidecar, `helper`, that serves a random nonce on `127.0.0.1:8081`. It
+stops with a `pre_stop` hook, `SIGUSR1` and a 10-second grace, and asks for three runtime
+knobs: `CAP_IPC_OWNER`, `net.core.somaxconn = 1234` and `/dev/fuse`. It mounts a host
+path, `/srv/soak-kitchen`, where the harness leaves a token naming the node. `soak-pantry`
+has an init container. Both come out of one `[template.soak-kitchen]`, so templates get
+exercised too.
+
+The plan asked for `CAP_NET_RAW`, and the first thing writing it down showed was that it
+can't work. Bun creates a container's network namespace before runc starts the container,
+so the node's user namespace owns it, and the kernel checks the network capabilities
+against the namespace's owner. Bun refuses `NET_RAW` at parse time for exactly that reason.
+`CAP_IPC_OWNER` is one the container's own user namespace does honour, and it isn't in the
+default set, so seeing its bit in `CapEff` proves the knob was applied.
+
+How do you prove that a stop went the way the app asked? The obvious witness is the
+app's log, but the soak's spammer writes 200 lines a second into a log store capped at
+8 MiB, so a stop from an hour ago is long gone. The kitchen keeps a journal on its host
+path instead. Each start appends `START <nonce> gen=<g>`, the `pre_stop` hook appends
+`PRESTOP`, and the `SIGUSR1` trap appends `SIGNAL <nonce> USR1`, waits 2 seconds and
+appends `EXIT`. The harness reads the file as root on the node, which depends on neither
+the API nor the log store. The checker then knows which instances a roll replaced (the
+next start on that node has a newer generation) and demands all three lines from each, in
+order, inside the grace. A start at the same generation is a restart, after a power-off
+say, and nobody promised it a `pre_stop`.
+
+Nonces do the same job for the sidecar. The app writes its own nonce at start, and the
+sidecar picks one too. At every heavy check, `relish exec` in each instance reads both,
+and the node report adds Bun's `MainPID`. If Bun's PID changed and both nonces didn't, Bun
+restarted under a running instance and adopted its sidecar. If the sidecar's nonce changed
+and the app's didn't, the sidecar restarted on its own, which is a failure. `relish apps`
+says the same thing through each sidecar's `restart_count`, and the checker reads that as
+well. Two witnesses that agree are worth more than one that's never been doubted.
+
+The generation was the fiddly part. The soak's own `SOAK_GENERATION` rolls in the
+deploy-kill slot, with Bun killed under the deploy on purpose. That's the wrong moment to
+judge a stop hook. So the kitchen has a generation of its own, rolled only in its cycle
+slot, outside fault windows. But the harness re-applies every feature's TOML at every soak
+generation, and a file with `generation = 1` in it would undo the kitchen's roll each time.
+The template solves it. `kitchen.toml` declares the template and no `[use.*]`, which
+expands to nothing, so the core's applies carry it harmlessly. `kitchen.sh` appends the
+`use` with the current generation and applies that itself. The generation lives in the
+run's metadata, so a resumed run carries on where it stopped.
+
+The init container got its own app for a reason with an issue number. A single
+unanswered state read during an init container's wait fails the whole deploy
+([#2293](https://github.com/reliaburger/reliaburger/issues/2293)), and the soak's load
+makes unanswered reads likely. If the init lived in `soak-kitchen`, one such failure would
+stall the kitchen's roll and take the stop-signal evidence with it. In `soak-pantry` it
+fails alone. Like the host-path row, which waits on the symlink race of
+[#2644](https://github.com/reliaburger/reliaburger/issues/2644), it stays Beta until its fix
+lands, whatever the soak shows.
+
+Everything the kitchen checks is on probation in 0.4.0's gate. Its six rows (Sidecars,
+Stop signals and pre-stop, Runtime knobs, Templates, Init containers and Host-path
+volumes) land in the record either way, and a FAIL keeps its row at Beta instead of
+failing the release.
+
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
 process, not just a container. You tell it a binary path and it runs it. Obviously you don't

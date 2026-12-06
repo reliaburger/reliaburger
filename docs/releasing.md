@@ -2191,6 +2191,22 @@ the real `curl … | sh` install against it on every host we advertise.
    on any node, cut or merge feature workloads before the final, since the
    gate tests the VM size users get.
 
+   The `kitchen` feature (chunk A1) runs `soak-kitchen` and `soak-pantry`,
+   one of each per node, from one template. Each node's `node.toml` allows
+   the host path `/srv/soak-kitchen` and the knobs `CAP_IPC_OWNER`,
+   `net.core.somaxconn` and `/dev/fuse`. At the end of every cycle,
+   outside fault windows, the kitchen rolls a generation of its own
+   (inventory item `feature:kitchen:roll`, owed once a cycle). At each heavy
+   check it reads every instance through `relish exec` and each node's
+   journals on the host path. Its rows, on probation in 0.4.0: Sidecars
+   (helper beside every instance, never restarted while its app runs, and
+   Bun restarts spanned), Stop signals and pre-stop (every rolled instance
+   logged `PRESTOP`, `SIGNAL USR1` and `EXIT` within its 10 s grace),
+   Runtime knobs (all three in every read, at least one read after a
+   restart), Templates (every apply succeeded and every instance runs its
+   generation), Init containers and Host-path volumes. The last two stay
+   Beta until #2293 and #2644 land.
+
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
    `/v1/metrics`, and the checker fails the tier (`agent-loop-turn`) on any
