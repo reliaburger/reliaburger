@@ -1153,7 +1153,8 @@ enum Command {
         #[command(subcommand)]
         action: TokenAction,
     },
-    /// Create a cluster of bare-metal appliances (`relish manual appliance`).
+    /// Create a cluster of bare-metal appliances (`relish manual appliance`),
+    /// or export a cluster's configuration and import it into another.
     Cluster {
         #[command(subcommand)]
         action: ClusterAction,
@@ -1620,6 +1621,25 @@ enum ClusterAction {
         /// Each machine as MAC@IP, node 1 first.
         #[arg(required = true, value_parser = parse_machine)]
         machines: Vec<(String, std::net::IpAddr)>,
+    },
+    /// Write the cluster's apps, scheduled jobs, namespaces, permissions
+    /// and policies as `relish apply` TOML, to carry them to a fresh
+    /// cluster. Changes nothing on the cluster, and says what it left out.
+    Export {
+        /// Directory to write; it must be empty or not exist yet.
+        directory: PathBuf,
+        /// Seal secrets to this age public key (from `relish secret
+        /// keygen`); without it, secrets are left out.
+        #[arg(long, value_name = "PUBLIC_KEY")]
+        seal_to: Option<String>,
+    },
+    /// Apply a `relish cluster export` directory to this cluster.
+    Import {
+        /// The directory `relish cluster export` wrote.
+        directory: PathBuf,
+        /// The private key the export's secrets are sealed to.
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
     },
 }
 
@@ -2179,6 +2199,15 @@ enum SecretAction {
         /// Read the value from this file instead.
         #[arg(long, conflicts_with = "value")]
         value_file: Option<PathBuf>,
+    },
+    /// Write a new age key pair for `relish cluster export --seal-to`.
+    ///
+    /// The private key goes to the file, readable by you only; the public
+    /// key is printed. `age-keygen` writes the same format.
+    Keygen {
+        /// File for the private key; it must not exist yet.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Rotate the secret encryption key (start or finalise).
     ///
@@ -3397,6 +3426,9 @@ async fn main() -> ExitCode {
                 finalize,
                 namespace,
             } => commands::secret_rotate(*finalize, namespace.as_deref(), cli.output).await,
+            SecretAction::Keygen { out } => reliaburger::relish::cluster_export::keygen(out)
+                .map_err(Into::into)
+                .and_then(|report| reliaburger::relish::output::print_output(&report, cli.output)),
         },
         Command::Gitops { action } => match &action {
             GitopsAction::Status => commands::gitops_status(cli.output).await,
@@ -3644,6 +3676,32 @@ async fn main() -> ExitCode {
                 cli.output,
             ),
         },
+        Command::Cluster {
+            action: ClusterAction::Export { directory, seal_to },
+        } => {
+            let client = reliaburger::relish::client::BunClient::default_local();
+            match reliaburger::relish::cluster_export::export(
+                &client,
+                &directory,
+                seal_to.as_deref(),
+            )
+            .await
+            {
+                Ok(report) => reliaburger::relish::output::print_output(&report, cli.output),
+                Err(error) => Err(error),
+            }
+        }
+        Command::Cluster {
+            action: ClusterAction::Import { directory, key },
+        } => {
+            let client = reliaburger::relish::client::BunClient::default_local();
+            match reliaburger::relish::cluster_export::import(&client, &directory, key.as_deref())
+                .await
+            {
+                Ok(report) => reliaburger::relish::output::print_output(&report, cli.output),
+                Err(error) => Err(error),
+            }
+        }
         Command::Image { action } => match action {
             ImageAction::Download {
                 arches,
