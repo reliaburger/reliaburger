@@ -9,6 +9,8 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::grill::oci::RuncRunFailure;
+
 use super::*;
 use crate::grill::capture::{
     CaptureReader, FOLLOW_POLL, SourceWatch, UNKNOWN_SOURCE_LIMIT, follow_capture,
@@ -377,9 +379,12 @@ impl RuncGrill {
     ///
     /// A launcher that exits non-zero because runc init was OOM-killed in
     /// the container's cgroup fails the start with a reason that names the
-    /// memory limit and the floor (#1959), instead of a bare exit.
+    /// memory limit and the floor (#1959), instead of a bare exit. One that
+    /// exits with runc's own error fails it too, with runc's reason: a
+    /// program runc can't execute is a [`GrillError::LaunchRefused`]
+    /// (#2689).
     pub(super) async fn owned_start(&self, instance: &InstanceId) -> Result<(), GrillError> {
-        let init_oom = self
+        let failure = self
             .owned_operation(instance, |runtime, id, context| async move {
                 let intent = context.intent().await?;
                 let memory_limit = intent
@@ -440,10 +445,15 @@ impl RuncGrill {
                                 return Ok(None);
                             }
                             let stderr = launcher_stderr(&context).await?;
-                            return Ok(crate::grill::oci::explain_runc_init_oom(
-                                &stderr,
-                                memory_limit,
-                            ));
+                            if let Some(reason) =
+                                crate::grill::oci::explain_runc_init_oom(&stderr, memory_limit)
+                            {
+                                return Ok(Some(RuncRunFailure::Failed(reason)));
+                            }
+                            // A workload that ran and exited on its own is
+                            // the supervisor's to handle; runc failing to
+                            // run it at all is a failed start (#2689).
+                            return Ok(crate::grill::oci::runc_run_failure(&stderr));
                         }
                         if tokio::time::Instant::now() >= deadline {
                             return Err(io::Error::new(
@@ -461,8 +471,12 @@ impl RuncGrill {
                 result
             })
             .await?;
-        match init_oom {
-            Some(reason) => Err(GrillError::StartFailed {
+        match failure {
+            Some(RuncRunFailure::Refused(problem)) => Err(GrillError::LaunchRefused {
+                instance: instance.clone(),
+                problem,
+            }),
+            Some(RuncRunFailure::Failed(reason)) => Err(GrillError::StartFailed {
                 instance: instance.clone(),
                 reason,
             }),

@@ -954,6 +954,23 @@ runc init was OOM-killed before the workload started: it runs inside the contain
 
 We match runc's text, which is fragile in principle: a future runc could reword it. The cost of that is small, though. If the match misses, we're back to the old generic failure, not a wrong answer. The pure function is tested on its own with runc's real message, and it works on any platform, like the cgroup helpers above.
 
+An OOM-killed init wasn't the only way `runc run` could fail and leave Bun none the wiser. A soak during 0.4.0 deployed podinfo with `args = ["--port=9898"]` and no `command`. An app's `args` replace the image's `Cmd`, and podinfo has no `Entrypoint`: its program, `./podinfo`, lives in `Cmd`. So runc was asked to run a program called `--port=9898`. It refused, with `runc run failed: unable to start container process: exec: "--port=9898": executable file not found in $PATH`, and exited 1.
+
+`owned_start` only looked for the OOM text, so anything else counted as a start. That's the right call for a workload that ran and then exited: `runc run` passes on the workload's own exit code, and a crash is the supervisor's to handle. Here, though, nothing had run. The start "succeeded" with no process behind it. A moment later Bun tried to write the instance's adoption record, which needs a pid, and the deploy failed with `runtime did not expose a process identity for durable replacement adoption` ([#2689](https://github.com/reliaburger/reliaburger/issues/2689)). Every word of that is true, and none of it helps. It even sent us looking at rolling deploys, which this brand-new app had no business using. It only rolled because its first, fresh attempt had failed the same way and left an instance behind for the retry to replace.
+
+The difference between the two exits is in the text. runc prefixes its own failures with `runc run failed:`; a workload's exit carries no such line. `runc_run_failure` in `src/grill/oci.rs` looks for it and sorts what it finds:
+
+```rust
+pub enum RuncRunFailure {
+    Refused(LaunchProblem),
+    Failed(String),
+}
+```
+
+`Refused` is runc saying `exec: "PROGRAM": executable file not found` (or `no such file or directory`, `permission denied`). It carries the same `LaunchProblem` the process runtime has used since #881, so a container whose program is missing now fails the start with `binary not found: --port=9898`, which is the actual problem, and a fresh instance shows that reason in `relish apps`, as a missing host binary does. `Failed` is any other runc error, passed on in runc's own words. The OOM check still runs first, since its explanation names the limit. A workload that exits on its own with no runc line still counts as started, and an integration test in `tests/owned_runc.rs` (`make test-linux`) holds that line, next to the one that asks runc to run `--port=9898`.
+
+The adoption record's own errors changed too. A missing pid almost always means the process had already exited, so they now say that, instead of sounding like a gap in adoption.
+
 Notice that none of these functions touch the filesystem. They compute values and return them. The actual writing to `/sys/fs/cgroup` happens elsewhere, when we're running on Linux with the right permissions. This separation is deliberate. These functions are pure: same input, same output, no side effects. That makes them testable on any platform: your CI server, your macOS laptop, anywhere. We test the computation now and test the filesystem operations in integration tests on Linux later.
 
 ### A ceiling on processes
