@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 import unittest
 
@@ -276,10 +277,42 @@ class Numbers(unittest.TestCase):
 
     def test_the_burn_lasts_as_long_everywhere(self):
         command = self.workloads["app"]["soak-autoscale"]["command"][2]
-        self.assertIn(f"timeout {capacity.BURN_SECONDS} ", command)
+        self.assertIn(f"$(date +%s) + {capacity.BURN_SECONDS} ))", command)
         self.assertEqual(self.hook_number("CAPACITY_BURN_SECONDS"), capacity.BURN_SECONDS)
         self.assertEqual(self.hook_number("CAPACITY_UP_SECONDS"), capacity.UP_SECONDS)
         self.assertEqual(self.hook_number("CAPACITY_DOWN_SECONDS"), capacity.DOWN_SECONDS)
+
+    def test_the_burn_spins_in_the_instances_own_process(self):
+        # The autoscaler reads process_cpu_percent of each instance's main
+        # process only (mayo::collector), not its cgroup: a spin in a child
+        # (`timeout 240 sh -c ...`, the fourth fast pass) never scaled it.
+        command = self.workloads["app"]["soak-autoscale"]["command"][2]
+        self.assertNotIn("timeout", command)
+        self.assertNotIn("sh -c", command)
+        self.assertRegex(command, r'while \[ "\$i" -lt \d+ \]; do i=\$\(\( i \+ 1 \)\); done')
+
+    def test_the_burn_runs_in_the_main_shell_and_ends(self):
+        # The command under the host's sh, with /tmp/burn in a temporary
+        # directory and the burn shortened to 2 s: it spins in its own PID
+        # (no child is running the loop) and stops.
+        command = self.workloads["app"]["soak-autoscale"]["command"][2]
+        self.assertIn(f"+ {capacity.BURN_SECONDS} ))", command)
+        with tempfile.TemporaryDirectory() as directory:
+            script = command.replace("/tmp/burn", f"{directory}/burn").replace(
+                f"+ {capacity.BURN_SECONDS} ))", "+ 2 ))")
+            Path(directory, "burn").touch()
+            process = subprocess.Popen(["/bin/sh", "-c", script], stdout=subprocess.PIPE, text=True)
+            try:
+                time.sleep(1)
+                # Only the clock check forks, for a moment each round.
+                children = subprocess.run(["pgrep", "-l", "-P", str(process.pid)], capture_output=True, text=True)
+                spinners = [line for line in children.stdout.splitlines() if not line.endswith(" date")]
+                self.assertEqual(spinners, [], "the spin must not run in a child process")
+                time.sleep(3)
+            finally:
+                process.terminate()
+                output, _ = process.communicate(timeout=10)
+            self.assertEqual(output.split("\n")[:2], ["BURN start", "BURN end"])
 
     def test_the_autoscale_bounds_and_the_quota_match(self):
         autoscale = self.workloads["app"]["soak-autoscale"]["autoscale"]

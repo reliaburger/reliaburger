@@ -488,7 +488,7 @@ rel() {{ echo "rel $*" >> {log}; }}
         # generation roll's and the SLO rollout's among them.
         self.assertIn("feature_manifests", self.bodies["soak_workloads"])
         self.assertIn("write_workloads", self.bodies["slot_deploy_kill"])
-        self.assertIn("soak_workloads >", self.bodies["slo_rollout"])
+        self.assertIn("slo_workloads >", self.bodies["slo_rollout"])
 
     def test_feature_delete_deletes_each_workload_in_its_namespace_and_tries_them_all(self):
         extra = 'rel() { echo "rel $*" >> "$FIXTURE_LOG"; [ "$2" != broken ]; }'
@@ -546,6 +546,56 @@ write_workloads
         expected = re.sub(r'SOAK_GENERATION = "[0-9]*"', 'SOAK_GENERATION = "5"', template)
         expected = re.sub(r'SOAK_SLO_GENERATION = "[0-9]*"', 'SOAK_SLO_GENERATION = "2"', expected)
         self.assertEqual(everything, expected)
+
+
+class ApplyManifests(unittest.TestCase):
+    """No core apply sends policies and jobs in one manifest, which the API
+    refuses, with every real feature's TOML in (the fourth fast pass's SLO
+    rollout failed all ten applies on observe's job)."""
+
+    bodies = shell_functions("qualify-sustained.sh")
+
+    def manifests(self, jobs_installed):
+        layer = RELEASE / "sustained" / "feature-layer.sh"
+        features = sorted(path.stem for path in (RELEASE / "sustained" / "features").glob("*.toml"))
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            (evidence / "jobs").mkdir()
+            if jobs_installed:
+                (evidence / "jobs" / "installed").touch()
+            script = f"""set -euo pipefail
+evidence={evidence}; repository={RELEASE.parent.parent}; features_dir={RELEASE / "sustained" / "features"}
+workloads_template={RELEASE / "sustained" / "soak-workloads.toml"}; tier=fast; generation=5; slo_generation=2
+. "{layer}"
+soak_features=({" ".join(features)})
+meta_get() {{ :; }}
+{define(self.bodies, "jobs_applied", "soak_workloads", "write_workloads", "slo_workloads")}
+write_workloads
+slo_workloads > "$evidence/workloads-slo.toml"
+"""
+            result = bash(script)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return {name: tomllib.loads((evidence / name).read_text())
+                    for name in ("workloads.toml", "policies.toml", "workloads-slo.toml")}
+
+    def test_no_apply_holds_both_policies_and_jobs(self):
+        for jobs_installed in (False, True):
+            manifests = self.manifests(jobs_installed)
+            for name, manifest in manifests.items():
+                with self.subTest(manifest=name, jobs_installed=jobs_installed):
+                    self.assertFalse(manifest.get("policy") and manifest.get("job"), sorted(manifest))
+            self.assertTrue(manifests["policies.toml"].get("policy"))
+            # The features do bring a job, so the test has teeth.
+            self.assertIn("soak-observe-fail", manifests["workloads.toml"].get("job", {}))
+
+    def test_the_slo_rollout_applies_every_app_and_no_policy_or_job(self):
+        manifests = self.manifests(True)
+        slo = manifests["workloads-slo.toml"]
+        self.assertNotIn("policy", slo)
+        self.assertNotIn("job", slo)
+        self.assertEqual(slo["app"].keys(), manifests["workloads.toml"]["app"].keys())
+        self.assertEqual(slo.get("namespace", {}).keys(), manifests["workloads.toml"].get("namespace", {}).keys())
+        self.assertIn("soak-slo", slo["app"])
 
 
 class FeatureWant(unittest.TestCase):

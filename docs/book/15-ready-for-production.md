@@ -460,6 +460,15 @@ we had? `soak-identity` was the only multi-instance soak app, and rolling it eve
 would have changed its certificate serials, which is exactly what the identity-rotation gate
 counts. A rollout would have hidden a rotation that had stopped.
 
+That apply sends the apps and nothing else. The soak's workload file carries policies, and
+once the features came, a feature could bring a job too: `observe` has a cron job that fails
+on purpose. The API refuses policies and jobs in one manifest, so the fourth fast pass's ten
+rollouts all failed before they started, and the record had no app start or rolling update
+to judge. The other applies already split the policies into their own manifest; this one
+now leaves both out. The policies are in force and haven't changed, a job applied again
+would run again, and `relish apply` removes nothing a manifest leaves out. A test builds
+every apply's manifest with all the real features in and checks that none holds both.
+
 The app start number was wrong for a while, and the harness wasn't to blame. Every record
 from 0.2.4 to 0.2.8 shows an app start p99 of 1 ms, because each node wrote its history
 entry's start and completion with the same clock read at the end of the deploy
@@ -780,6 +789,15 @@ if anything. So the app makes its own load. `soak-autoscale` idles until a file 
 `/tmp/burn` appears, then spins for four minutes, and the harness creates the file with
 `relish exec soak-autoscale touch /tmp/burn`.
 
+Where it spins matters. The first version ran `timeout 240 sh -c 'while :; do :; done'`,
+and in the fourth fast pass it burned the CPU and never scaled. The autoscaler reads
+`process_cpu_percent`, which Mayo's collector takes from the instance's main process, not
+from its cgroup, and the spin ran in a grandchild while the main shell waited for it. So
+the spin now runs in the main shell itself, a counting loop of shell builtins that forks
+`date` once a round to know when four minutes are up. That an app whose work runs in child
+processes (a shell wrapper, a pre-forking server) never autoscales on CPU is a product gap
+with its own issue.
+
 The numbers are chosen so the right answer is exactly one scale-up. The app asks for 50
 millicores and is limited to the same, so the spinning replica runs at 100% of its request.
 With one replica the average is 100%; with two it's 50%. The target is 60%: one replica is
@@ -942,6 +960,16 @@ over.
 Every check here is new, so it's on probation in its first gate. If the soak finds, say,
 that a WebSocket to an instance on another node ends without its 1001, the record says so,
 the feature stays Beta, and we have a bug report with timestamps.
+
+The fourth fast pass found exactly that. Each soak-ws roll that closed a socket to node 1's
+own instance sent the 1001; each one to an instance on node 2 ended with a bare EOF. Node 1
+drains a remote backend's sockets for up to 30 s, but node 2 stops the container after the
+app's own 5 s drain, so the backend goes first. The same pass found the blue-green switches
+failing requests for three reasons that had nothing to do with each other: a rollout that
+retried after a slow runtime read, a two-second gap at one cut-over, and a five-minute
+outage of every cross-node route that no switch was running in. So the row now says how
+many failed requests fell during a switch and how many outside any, and each of the three
+has its own issue.
 
 ### Who may connect, every five seconds
 
