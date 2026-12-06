@@ -1876,6 +1876,26 @@ the real `curl … | sh` install against it on every host we advertise.
    quickstart's own VMs get KVM. The first record is
    [2026-11-12-v04-cold-installs-linux.md](qualification/2026-11-12-v04-cold-installs-linux.md).
 
+   The process runtime has a lane of its own (#2646), since every soak
+   node runs runc. Dispatch the `Process runtime` workflow
+   (`process-runtime.yml`) with the staging pre-release's download URL as
+   `base_url` and the qualified digest. On a fresh GitHub-hosted runner for
+   each of x86_64 and arm64, with no VM,
+   `scripts/release/qualify-process-runtime.sh`:
+   - checks the candidate's `bun` and `relish` against `candidate.json`;
+   - makes a one-node cluster with `relish init`;
+   - starts `bun --cluster --runtime process` with an `allowed_binaries`
+     list;
+   - runs an `exec` app through a kill and restart and a roll to a new
+     command, and checks that an image app is refused (#914);
+   - runs `relish test --profile process-grill --timeout 300s`.
+
+   The per-case timeout is longer than the default because a probe that
+   hangs from the start takes about three minutes to give up on. Each
+   architecture's `record.md` and logs come back as an artefact. Copy them
+   into a `DATE-vX.Y.Z-process-runtime.md` record. A pull request that
+   changes the lane runs it against the latest published release.
+
 4. **Soak it (V02)** on Apple silicon, in two tiers
    ([plan](plans/2026-09-25-v02-sustained.md), D3). When
    [`freeze-check`](#code-freeze) passes, the matching nightly has already
@@ -2170,6 +2190,76 @@ the real `curl … | sh` install against it on every host we advertise.
    windows, recorded and not gated; if a fast tier shows less than 384 MiB
    on any node, cut or merge feature workloads before the final, since the
    gate tests the VM size users get.
+
+   The `kitchen` feature (chunk A1) runs `soak-kitchen` and `soak-pantry`,
+   one of each per node, from one template. Each node's `node.toml` allows
+   the host path `/srv/soak-kitchen` and the knobs `CAP_IPC_OWNER`,
+   `net.core.somaxconn` and `/dev/fuse`. At the end of every cycle,
+   outside fault windows, the kitchen rolls a generation of its own
+   (inventory item `feature:kitchen:roll`, owed once a cycle). At each heavy
+   check it reads every instance through `relish exec` and each node's
+   journals on the host path. Its rows, on probation in 0.4.0: Sidecars
+   (helper beside every instance, never restarted while its app runs, and
+   Bun restarts spanned), Stop signals and pre-stop (every rolled instance
+   logged `PRESTOP`, `SIGNAL USR1` and `EXIT` within its 10 s grace),
+   Runtime knobs (all three in every read, at least one read after a
+   restart), Templates (every apply succeeded and every instance runs its
+   generation), Init containers and Host-path volumes. The last two stay
+   Beta until #2293 and #2644 land.
+
+   The `capacity` feature (namespace quotas and autoscaling, on probation
+   in 0.4.0) runs two probes in each cycle's slot. The quota probe applies
+   `soak-quota-over`, three replicas into `soak-quota`'s room for two, and
+   expects it accepted, blocked and never placed, with `soak-quota-fits`
+   running, then deletes it (a blocked app left in place would fail the
+   tier through `relish wtf`'s `quota-blocked` warning). The autoscale
+   episode, every cycle of a full schedule and every other one of a
+   compressed one, has `soak-autoscale` spin for 240 s and expects it at
+   two replicas within 300 s of the spin's start, back at one within 900 s
+   of its end, within 1–3 and without a rise after a fall. Every settle and
+   heavy check also fails on an over-quota instance, the in-quota app not
+   running, or the autoscaled app above one with no load (the last two only
+   outside fault windows). A final owes four of each probe; fast tiers
+   owe one episode and two quota probes. An episode takes about seven
+   minutes of the slot.
+
+   The `observe` feature (chunk F, on probation in 0.4.0) checks what the
+   soak already does rather than adding workloads. At every heavy check
+   each live node's `/v1/images` must list every digest-pinned upstream
+   image the soak applies under `cache/<registry>/…`, with `linux/amd64`
+   and `linux/arm64`. At up to six settle and heavy checks after each fault
+   slot, `relish events -o json` must hold the event that slot left: a
+   chaos fault's `fault` event for its app and fault type, a deploy-kill's
+   `deploy` event for `soak-identity`, and, since nothing names a Bun kill
+   or a power-off, every member answering. Every node's `[alerts]
+   destinations` posts HMAC-signed to `soak_alert_receiver.py`, a systemd
+   unit on each guest's private address (TCP 8190, the node's own first),
+   and the job `soak-observe-fail` fails every 15 minutes: every delivery
+   must verify, every failed run must reach a receiver as `job_run_failed`
+   within 300 s of its end (a run that ended within 2 minutes of a fault
+   window is excused, since a new leader doesn't announce older runs), and
+   every firing metric alert must have its resolve by the end. The last
+   heavy check waits up to 5 minutes for those resolves once the drain has
+   stopped the load, and the job campaign disables the fixture with its own
+   cron fixtures (`FEATURE_FIXTURES` in `job_soak.py`).
+
+   The secrets feature (`features/secrets.*`, `soak_features/secrets.py`)
+   runs `soak-secret` on every node, with an `ENC[AGE:...]` value and a
+   `PROVIDER[soak:value]` reference that a provider script on each node
+   answers, and `soak-secret-ns` in a namespace with its own key. Every
+   heavy check reads the digest of each instance's values through that
+   node's own `/v1/exec`; each cycle slot gives the values new plaintexts
+   and rolls the apps, which must show them within 300 s; one slot a tier
+   (cycle 1 compressed, 3 on the full schedule) rotates both keys,
+   finalises too early, re-seals and finalises; and one (cycle 0 or 2)
+   checks that neither namespace decrypts the other's value and that a
+   read-only token, or a deployer token for another namespace, can't exec.
+   The catalogue pulse runs the `secrets-config` group too. The plaintexts
+   stay in the isolated home, and at the end the harness looks for each one
+   in every evidence file and each node's Bun journal. The record's Feature
+   coverage rows give the reads, the updates, the isolation checks, the
+   rotations and the provider reads after a reboot; all are on probation in
+   0.4.0.
 
    The `ingress` feature (chunk D) adds `soak-ws` (podinfo, a WebSocket
    route) and `soak-bluegreen` (busybox, blue-green, both replicas on node
