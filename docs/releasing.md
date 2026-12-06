@@ -1858,6 +1858,10 @@ the real `curl … | sh` install against it on every host we advertise.
    steps table. A FAIL fails the staged install, unless the step file sets
    `probation=true` for a check's first gate, when it's recorded as
    `FAIL (probation)` and the install goes on. `--agent` runs none of them.
+   `staged/10-ca-backup.sh` (chunk G, on probation) runs `relish ca verify`
+   on the root CA backup the installer printed, with the age identity it
+   printed and the fingerprint of the cluster's own `root-ca.crt`, and
+   checks that a wrong fingerprint is refused.
 
    Run it at least twice for V04: once with nothing cached (the script
    always starts empty) and again for repeatability.
@@ -2290,6 +2294,33 @@ the real `curl … | sh` install against it on every host we advertise.
    of the run) and on fewer certificate renewals under live mTLS than one
    an hour. The catalogue pulse runs the `firewall` group of `relish test`
    too.
+
+   The `rotation` feature (chunk G, on probation) adds no workloads. Once a
+   tier it rotates the workload JWT signing key (cycle 0), the Workload CA
+   and the Node CA (cycles 1 and 2 compressed, 2 and 1 on the full
+   schedule), each on the council leader with the root CA backup and
+   identity the quickstart printed. It polls the Node CA's finalise in the
+   slot (60 s compressed, 180 s full) and then at each heavy check outside
+   a window; a final finalises the Workload CA once its hour is up (cycle 3
+   or the first heavy check after) and sees the old JWT key retired 75
+   minutes after its rotation. Each heavy check reads every node's served
+   API certificate and the Node CA beside it, each `soak-mtls` instance's
+   certificate, `ca.pem` and tokens (verified against that node's JWKS with
+   OpenSSL), every node's JWKS, and presents an API token from before the
+   JWT rotation to every node; everything lands in
+   `rotation/observations.log`, and the tokens stay in the isolated home.
+   The rows fail when the Node CA isn't finalised within 20 minutes with
+   all three nodes on one new CA, when a leaf issued after a rotation (its
+   `notBefore` plus the five-minute backdate) comes from the retiring CA,
+   when anything names the retiring CA after a finalise, on any TLS failure
+   or a mTLS outage over 60 s outside windows during a rotation, when the
+   audit log lacks a step, when the JWKS doesn't serve both keys in the
+   overlap or still serves the old one after it, when a token doesn't verify
+   or a new one carries the old key, and when the old token is refused
+   while valid or accepted after the retirement. A final owes all six
+   inventory items (`rotate-jwt`, `rotate-node`, `finalise-node`,
+   `rotate-workload`, `finalise-workload`, `retire-jwt`); a fast tier the
+   first four.
 
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
