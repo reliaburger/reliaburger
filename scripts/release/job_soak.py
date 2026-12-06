@@ -96,6 +96,22 @@ NODE_FAULT_KINDS = ("delay", "disk-full", "slow-fsync")
 # controller's snapshot every OVERLAP_POLL_SECS (it refreshes about that
 # often). The wait fits inside the compressed schedule's 100 s slot.
 GATED_KINDS = FAULT_KINDS + NODE_FAULT_KINDS
+# Faults on the campaign's own runs, through `relish fault` (the soak coverage
+# plan's chunk E, #2646): the jobs tiers kill two running attempts of a long
+# work run, or pause one for 30 s, a cycle at a time, in this order.
+JOB_FAULT_KINDS = ("kill", "pause")
+# The runtimes whose long work run each kind hits, first choice first. A kill
+# hits a command in a reusable executor, which is a failed attempt and retries
+# under max_attempts; a runc long run killed would become Unknown and wait for
+# the operator replay that power-offs already cover. A pause freezes a whole
+# container first.
+JOB_FAULT_MODES = {"kill": ("shared-runc", "process"), "pause": ("runc", "process", "shared-runc")}
+# A faulted run this small has every result read and checked, not a sample.
+JOB_FAULT_FULL_CHECK_TASKS = 4096
+# MAX_RESULT_ROWS in src/bun/task_array_node.rs: the most rows a results page holds.
+RESULT_PAGE = 1000
+# The job-fault problems the campaign keeps (they are on probation: recorded, not gated).
+JOB_FAULT_PROBLEMS = 32
 OVERLAP_WAIT_SECS = 90
 OVERLAP_POLL_SECS = 2
 # How long a drained fixture's result may stay on an unreachable node. A
@@ -695,6 +711,7 @@ class Campaign:
                         receipts=self.ledger_reader(intent["name"])
                         proof=audit_effects(value["total"],receipts)
                         explain_effects([row for _,_,chunk_rows in history for row in chunk_rows],receipts)
+                    if intent.get("job_faults") and not account_job_faults(self,intent,value,now): continue
                     if history is not None: self.record_chunks(intent,history)
                     if intent["purpose"] == "audit":
                         self.state["totals"]["audit_attempts"]=self.state["totals"].get("audit_attempts",0)+proof["attempts"]
@@ -893,6 +910,7 @@ def report(snapshot):
         api_fallbacks=snapshot.get("api_fallbacks") or dict(missed={},answered={}),
         operator_replay_decisions=totals.get("operator_replay_decisions",0),
         fault_markers=totals.get("fault_markers",0),errors=list(snapshot.get("errors",[])),
+        job_faults=job_fault_report(snapshot),
         m8=dict(
             million_task_array_wall_seconds=dict(runs=len(walls),max=max(walls) if walls else None,
                                                  median=sorted(walls)[len(walls)//2] if walls else None),
@@ -1052,6 +1070,120 @@ def consume_faults(campaign):
     campaign.save()
 
 
+# --- faults on the campaign's runs (the soak coverage plan's chunk E) ---------
+
+def job_fault_target(snapshot, kind):
+    """The long work run a job fault of `kind` should hit, from the
+    controller's snapshot: admitted, not finished, with attempts running, in
+    JOB_FAULT_MODES order. None when no run qualifies."""
+    candidates={}
+    for intent in (snapshot or {}).get("active",[]):
+        last=intent.get("previous") or {}
+        if intent.get("purpose")!="work" or intent.get("profile")!="long" or type(intent.get("id")) is not int: continue
+        if last.get("done") is not False or not (last.get("active_commands") or last.get("held")): continue
+        candidates.setdefault(intent.get("mode"),intent)
+    return next((candidates[mode] for mode in JOB_FAULT_MODES[kind] if mode in candidates),None)
+
+
+def mark_job_fault(directory, kind, run, identity, mode, now):
+    """Tell the controller a job fault of `kind` hit run `identity`."""
+    with Path(directory).joinpath("job-faults.jsonl").open("a") as file:
+        file.write(json.dumps(dict(ts=now,kind=kind,run=run,id=identity,mode=mode))+"\n")
+
+
+def note_job_fault_problem(totals, problem):
+    problems=totals.setdefault("job_fault_problems",[])
+    if len(problems)<JOB_FAULT_PROBLEMS: problems.append(problem[:300])
+
+
+def consume_job_faults(campaign):
+    """Attach each new job fault to the run it hit, with the retries that run
+    had before it, so the run's accounting is checked when it drains."""
+    path=campaign.directory/"job-faults.jsonl"
+    if not path.exists(): return
+    totals=campaign.state["totals"]
+    with path.open() as file:
+        file.seek(campaign.state.get("job_fault_offset",0))
+        for line in file.readlines():
+            row=json.loads(line)
+            faults=totals.setdefault("job_faults",{kind:0 for kind in JOB_FAULT_KINDS})
+            faults[row["kind"]]=faults.get(row["kind"],0)+1
+            intent=next((intent for intent in campaign.state["active"].values() if intent.get("id")==row["id"]),None)
+            if intent is None:
+                # It drained between the harness's choice and this read: its
+                # ordinary checks ran, but not the fault's.
+                totals["job_faults_unchecked"]=totals.get("job_faults_unchecked",0)+1
+                continue
+            retried=(intent.get("previous") or {}).get("retried",0)
+            intent.setdefault("job_faults",[]).append(dict(kind=row["kind"],ts=row["ts"],retried_before=retried))
+        campaign.state["job_fault_offset"]=file.tell()
+    campaign.save()
+
+
+def job_fault_problems(faults, value, rows, chunk_size):
+    """What a drained run that job faults hit got wrong: a task missing from
+    its results or there twice, a chunk accepted from two grants, a task that
+    failed or never ran, or a kill that no retry followed."""
+    count=value["total"]
+    indexes=[row.get("index") for row in rows]
+    problems=[]
+    if indexes!=list(range(count)):
+        valid=[index for index in indexes if type(index) is int and 0<=index<count]
+        problems.append(f"results hold {len(set(valid))} of {count} tasks, {len(valid)-len(set(valid))} of them twice"
+                        +(f" and {len(indexes)-len(valid)} rows that are no task" if len(indexes)!=len(valid) else ""))
+    else:
+        for chunk in range(-(-count//chunk_size)):
+            try: check_chunk(chunk,chunk_size,count,rows[chunk*chunk_size:(chunk+1)*chunk_size])
+            except InvalidEvidence as error: problems.append(str(error))
+    if value["succeeded"]!=count or value["failed"] or value["not_run"]:
+        problems.append(f'{value["succeeded"]} of {count} tasks succeeded, {value["failed"]} failed, {value["not_run"]} never ran')
+    kills=[fault["retried_before"] for fault in faults if fault["kind"]=="kill"]
+    if kills and value["retried"]<=min(kills):
+        problems.append(f'a kill left no retry: {value["retried"]} retries, as before it')
+    return problems
+
+
+def account_job_faults(campaign, intent, value, now):
+    """Check a drained run that job faults hit, task by task, and count it.
+
+    Returns False while a node holding its results is unreachable, within
+    RESULT_UNREACHABLE_GRACE, so a later poll reads them again. A problem is
+    recorded, not raised: these checks are on probation for 0.4.0's gate
+    (maintainer decision, 5 December 2026), so they fail nothing yet."""
+    faults=intent["job_faults"]; totals=campaign.state["totals"]
+    count=value["total"]; size=campaign.body(intent)["definition"]["tasks"]["chunk_size"]
+    rows=[]; problems=[]
+    if count>JOB_FAULT_FULL_CHECK_TASKS:
+        problems.append(f"{count} tasks is too many to read every result; only the sampled chunks were checked")
+    while not problems and len(rows)<count:
+        query=f"limit={min(RESULT_PAGE,count-len(rows))}"+(f'&after={rows[-1]["index"]}' if rows else "")
+        page=campaign.api.request("GET",f'/v1/batch/{intent["id"]}/results?{query}')
+        if page.get("unreachable"):
+            since=intent.setdefault("job_fault_unreachable_since",now); campaign.save()
+            if now-since<RESULT_UNREACHABLE_GRACE: return False
+            problems.append("results unreachable on "+", ".join(map(str,page["unreachable"]))+f" for {now-since} s")
+            break
+        if not page.get("rows") or type(page["rows"][-1].get("index")) is not int: break
+        rows+=page["rows"]
+    if not problems: problems=job_fault_problems(faults,value,rows,size)
+    totals["job_fault_runs"]=totals.get("job_fault_runs",0)+1
+    totals["job_fault_retries"]=totals.get("job_fault_retries",0)+value["retried"]-min(f["retried_before"] for f in faults)
+    for problem in problems:
+        note_job_fault_problem(totals,f'{intent["mode"]} {intent["name"]} ({intent["id"]}): {problem}')
+    campaign.save()
+    return True
+
+
+def job_fault_report(snapshot):
+    """The job faults' part of the record: how many hit, how many runs were
+    checked task by task, the retries after them and any problem."""
+    totals=(snapshot or {}).get("totals",{})
+    faults=totals.get("job_faults") or {}
+    return dict(injected={kind:faults.get(kind,0) for kind in JOB_FAULT_KINDS},
+                runs_checked=totals.get("job_fault_runs",0),retries=totals.get("job_fault_retries",0),
+                unchecked=totals.get("job_faults_unchecked",0),problems=list(totals.get("job_fault_problems",[])))
+
+
 NAMED_FIXTURES = {f"soak-job-{kind}-{mode}": (mode, cover) for mode in MODES
                   for kind, cover in (("cron", "cron"), ("hook", "hook"), ("after", "published-job"))}
 OUTCOME_STATUSES = ("Succeeded", "CompletedWithFailures", "Failed", "Cancelled")
@@ -1198,6 +1330,7 @@ def run(options):
             fault=bool(state.get("window"))
             finished=campaign.step(now,fault,stop_requested)
             consume_faults(campaign)
+            consume_job_faults(campaign)
             if now-last_scan>=30 or stop_requested:
                 # Disable first, then enumerate; otherwise a cron occurrence can
                 # be admitted between the scan and disabling its definition.
@@ -1252,6 +1385,11 @@ def main():
     marker.add_argument("directory",type=Path); marker.add_argument("target"); marker.add_argument("kind")
     marker.add_argument("--wait",type=int,nargs="?",const=OVERLAP_WAIT_SECS,help="hold a gated fault up to this many seconds (default %d) for a run of "
                         "every mode on its node; exit 3, naming the modes still missing, if the wait runs out" % OVERLAP_WAIT_SECS)
+    target=commands.add_parser("fault-target",help="print the long work run a job fault should hit as NAME ID MODE; exit 3 when none")
+    target.add_argument("directory",type=Path); target.add_argument("kind",choices=JOB_FAULT_KINDS)
+    fault=commands.add_parser("fault-mark",help="tell the controller a job fault hit a run")
+    fault.add_argument("directory",type=Path); fault.add_argument("kind",choices=JOB_FAULT_KINDS)
+    fault.add_argument("run"); fault.add_argument("id",type=int); fault.add_argument("mode",choices=MODES)
     options=parser.parse_args()
     if options.command=="run":
         # The harness reads this instead of `wait`: macOS bash 3.2 can forget
@@ -1269,6 +1407,14 @@ def main():
                   file=sys.stderr)
             return 1
         return 0
+    if options.command=="fault-target":
+        try: snapshot=json.loads(options.directory.joinpath("snapshot.json").read_text())
+        except (OSError,ValueError): snapshot={}
+        intent=job_fault_target(snapshot,options.kind)
+        if intent is None: return 3
+        print(intent["name"],intent["id"],intent["mode"]); return 0
+    if options.command=="fault-mark":
+        mark_job_fault(options.directory,options.kind,options.run,options.id,options.mode,int(time.time())); return 0
     if options.command=="serve": serve(options.database,options.token_file.read_text().strip(),options.address,options.port)
     elif options.command=="activity":
         import job_soak_inventory
