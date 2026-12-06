@@ -1,4 +1,7 @@
 # shellcheck shell=bash
+# Sourced into qualify-staged-install.sh, which assigns and reads the shared
+# names (SC2034, SC2154).
+# shellcheck disable=SC2034,SC2154
 # Soak-coverage chunk H2: the terminal UI, the web dashboard, and the manual
 # and source inside the binary, each driven the way a person uses it, against
 # the tour's cluster (podinfo's frontend is still running). Sourced by

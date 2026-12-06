@@ -4,6 +4,7 @@ staged/30-ui.sh drives each feature the way the plan says."""
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -164,6 +165,11 @@ class StepFileTest(unittest.TestCase):
 
     def test_shell_syntax(self):
         subprocess.run(["bash", "-n", str(STEP)], check=True)
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck is not installed")
+    def test_shellcheck_is_clean(self):
+        result = subprocess.run(["shellcheck", "-x", str(STEP)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
 
 
 if __name__ == "__main__":
