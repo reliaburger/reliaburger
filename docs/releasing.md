@@ -1890,6 +1890,18 @@ the real `curl … | sh` install against it on every host we advertise.
      command, and checks that an image app is refused (#914);
    - runs `relish test --profile process-grill --timeout 300s`.
 
+   Each architecture runs it twice, with `--nodes 1` and `--nodes 3`. One
+   node can't run the profile's eight multi-node cases (scheduling across
+   nodes, a placement label, service discovery, a rolling deploy and
+   cluster membership), so that run lists them as not run. With
+   `--nodes 3` the lane makes three network namespaces on one bridge
+   (10.88.0.1 to .3) and starts a `bun --cluster` as the user in each.
+   Node 1 comes from `relish init` and carries a node label. Nodes 2 and 3
+   enrol with join tokens against the pinned root CA. Then it runs the
+   profile, and a required case that's skipped fails the run. The process
+   runtime's row needs the three-node run to pass before it can be Ready
+   (maintainer decision, 5 December 2026, #2646).
+
    The per-case timeout is longer than the default because a probe that
    hangs from the start takes about three minutes to give up on. Each
    architecture's `record.md` and logs come back as an artefact. Copy them
