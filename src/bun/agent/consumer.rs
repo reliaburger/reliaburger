@@ -1056,15 +1056,32 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             })
             .collect();
         let mut retiring = std::collections::BTreeMap::new();
+        let mut remote = std::collections::BTreeSet::new();
+        let mut local = std::collections::BTreeSet::new();
         for publication in &owner.publications[..owner.publications.len() - 1] {
             for entry in &publication.effective_services {
                 for backend in &entry.backends {
                     if !published.contains(backend.instance_id.as_str()) {
                         retiring.insert(backend.instance_id.clone(), entry.app_name.clone());
+                        if backend.local {
+                            local.insert(backend.instance_id.clone());
+                        } else {
+                            remote.insert(backend.instance_id.clone());
+                        }
                     }
                 }
             }
         }
+        // Another node stops a withdrawn backend on its own clock: after
+        // its own drain, and once this node's receipt says it has drained,
+        // or its patience runs out. A WebSocket left to this node's longer
+        // drain saw the backend vanish, a bare EOF (#2712). Close those now
+        // with 1001, as the local drain deadline does; ordinary requests keep
+        // the drain, and the receipt can follow as soon as they finish. This
+        // node's own backends are left to its deploy's drain.
+        let remote: Vec<String> = remote.difference(&local).cloned().collect();
+        // LOOP-INLINE: in-memory lock, no I/O
+        self.drains.close_websockets(&remote).await;
         let retiring: Vec<_> = retiring
             .into_iter()
             .map(
