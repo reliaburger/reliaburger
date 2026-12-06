@@ -2967,6 +2967,29 @@ class LoopStalls(Evidence):
         self.assertNotIn("tid 821", text)
         self.assertNotIn("tid 830", text)
 
+    def test_the_record_keeps_pressure_and_blocked_threads_with_fault_counts(self):
+        # #2726's shape: both workers faulting Bun's own code back in, with
+        # no syscall, under memory and I/O pressure, and a blocking-pool
+        # thread in fsync.
+        block = "\n".join([
+            "bun: agent loop stalled 770 ms in health_tick, 270 ms past its turn deadline; thread snapshot (pid 9, 4 threads):",
+            "bun:   pressure memory: some avg10=31.20 avg60=9.48 avg300=2.10 total=81234567; full avg10=24.00",
+            "bun:   pressure io: some avg10=58.31 avg60=20.75 avg300=5.12 total=190345678; full avg10=50.02",
+            "bun:   tid 10 tokio-rt-worker D majflt=1412 wchan=folio_wait_bit_common syscall=not in a syscall [ran the agent loop]",
+            "bun:     filemap_fault+0x5fc/0x998",
+            "bun:   tid 11 tokio-rt-worker S majflt=980 wchan=futex_do_wait syscall=futex(0x1, 0x80, 0x1)",
+            "bun:   tid 12 tokio-blocking D majflt=3 wchan=jbd2_log_wait_commit syscall=fsync(0x5f, 0x0, 0x0) fd 95 -> /data/retired-commands",
+            "bun: end of thread snapshot",
+        ])
+        picked = checker.loop_stalls.notable(block)
+        self.assertEqual(len(picked), 5)
+        self.assertIn("pressure memory: some avg10=31.20", picked[1])
+        self.assertIn("pressure io: some avg10=58.31", picked[2])
+        self.assertIn("tid 10 tokio-rt-worker D majflt=1412", picked[3])
+        self.assertIn("tid 12 tokio-blocking D majflt=3", picked[4])
+        # The old line shape, with no fault count, still parses.
+        self.assertEqual(len(checker.loop_stalls.notable(checker.loop_stalls.extract(STALL_JOURNAL)[0])), 2)
+
     def test_a_run_without_stalls_says_so(self):
         self.assertIn("- None recorded.", checker.loop_stalls.section(self.evidence))
 

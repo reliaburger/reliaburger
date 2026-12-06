@@ -11,7 +11,8 @@ its hourly limit the watchdog writes only the first line, ending
 Each guest report carries the journal's new stall lines (`@@ loop_stalls`);
 the checker appends every block to `<evidence>/loop-stalls.jsonl`, the record
 lists them, and a failure bundle gets `loop-stalls-<vm>.txt` cut from the
-journal it copies. The blocks are the evidence #1707 needs: which thread held
+journal it copies. From #2726 each thread line carries its major page faults
+(`majflt=N`) and the block opens with `/proc/pressure/memory` and `io`. The blocks are the evidence #1707 needs: which thread held
 the loop, and in which syscall.
 """
 import json
@@ -29,7 +30,11 @@ BODY = "bun:   "
 MAX_LINES = 1000
 # Snapshots the record shows; the rest stay in the JSON lines file.
 RECORD_LIMIT = 20
-THREAD = re.compile(r"bun:   tid \d+ .*? ([A-Za-z])(?= wchan=| syscall=| \[|$)")
+# The state letter follows the name; from #2726 a thread's major fault count
+# (` majflt=N`) comes next.
+THREAD = re.compile(r"bun:   tid \d+ .*? ([A-Za-z])(?= majflt=| wchan=| syscall=| \[|$)")
+# From #2726 a snapshot opens with the node's memory and I/O pressure.
+PRESSURE = "bun:   pressure "
 
 
 def extract(text):
@@ -84,11 +89,15 @@ def read(evidence):
 
 
 def notable(block):
-    """The lines of BLOCK worth a record line: the opening one, threads in
-    uninterruptible sleep (`D`), and the thread that ran the loop."""
+    """The lines of BLOCK worth a record line: the opening one, the memory
+    and I/O pressure, threads in uninterruptible sleep (`D`), and the thread
+    that ran the loop."""
     lines = block.splitlines()
     picked = lines[:1]
     for line in lines[1:]:
+        if PRESSURE in line:
+            picked.append(line)
+            continue
         thread = THREAD.search(line.rstrip())
         if thread and (thread.group(1) == "D" or line.rstrip().endswith("[ran the agent loop]")):
             picked.append(line)
