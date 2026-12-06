@@ -893,8 +893,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
         for old_id in existing {
             match self.finish_retire_bookkeeping(old_id).await {
-                // The tick finishes either: one waits on the leader, the
-                // other on disk cleanup running off the loop.
+                // The tick finishes either: one waits on the leader or on a
+                // runtime inventory that didn't answer within the turn
+                // (#2710), the other on disk cleanup running off the loop.
+                // Neither is a reason to fail a rollout whose replacements
+                // already serve: a retry would start another fleet.
                 Err(BunError::ProducerReleasePending { .. } | BunError::StillRunning { .. }) => {
                     self.defer_retirement(old_id)
                 }

@@ -109,7 +109,8 @@ pub enum BunError {
 
     /// The leader hasn't confirmed a producer release yet: its request is
     /// still in flight, or other nodes haven't confirmed the endpoint's
-    /// withdrawal. Asking again shortly is expected to succeed.
+    /// withdrawal, or this node's runtime inventory didn't answer in time
+    /// (#2710). Asking again shortly is expected to succeed.
     #[error("cannot retire artifacts for {instance_id} yet: {reason}")]
     ProducerReleasePending {
         instance_id: InstanceId,
