@@ -1127,6 +1127,23 @@ def named_fixture_coverage(rows, definitions, state, now=0, acknowledge=None):
     return named
 
 
+# Jobs that soak features apply (sustained/features/*.toml) outside the
+# campaign: it neither admits nor judges their runs. The `observe` feature's
+# soak-observe-fail fails on purpose every 15 minutes, so the alert webhooks
+# have a job_run_failed to deliver. Each is disabled with the campaign's own
+# cron fixtures when the drain starts, so none of them runs once it has begun
+# and the drained cluster's owner inventory finds none of theirs.
+FEATURE_FIXTURES = ("soak-observe-fail",)
+
+
+def disable_feature_fixtures(api):
+    """Disable each of FEATURE_FIXTURES that the cluster has. The day tier
+    runs no features, so a definition that isn't there is no error."""
+    for name in FEATURE_FIXTURES:
+        try: api.request("POST", f"/v1/jobs/definitions/{name}/default/disable")
+        except Gone: pass
+
+
 def run(options):
     evidence=options.evidence
     nodes=json.loads(evidence.joinpath("jobs/nodes.json").read_text())
@@ -1186,6 +1203,7 @@ def run(options):
                 # be admitted between the scan and disabling its definition.
                 if stop_requested:
                     for mode in MODES: api.request("POST",f"/v1/jobs/definitions/soak-job-cron-{mode}/default/disable")
+                    disable_feature_fixtures(api)
                 try: campaign.sample_raft(api.request("GET","/v1/cluster/council"),now)
                 except InvalidEvidence: pass
                 rows=api.request("GET","/v1/batch/summaries")["batches"]

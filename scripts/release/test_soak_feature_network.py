@@ -9,6 +9,7 @@ Workload CA, leaves with a SPIFFE URI SAN)."""
 import contextlib
 import importlib.util
 import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -415,7 +416,9 @@ class Workloads(unittest.TestCase):
 
     def test_the_catalogue_pulse_runs_the_firewall_cases(self):
         body = shell_functions("qualify-sustained.sh")["catalogue_pulse"]
-        self.assertIn("deployments,firewall ", body)
+        # Other features add their own groups to the same list.
+        groups = re.search(r"--filter (\S+)", body).group(1).split(",")
+        self.assertIn("firewall", groups)
 
     def test_the_shell_hooks_pass_shellcheck(self):
         if shutil.which("shellcheck") is None:
