@@ -50,6 +50,11 @@ pub(crate) struct ProcessControl {
     inventory_reader: super::inventory::InventoryReader,
     /// Blocking owner operations still running, shared by every clone.
     in_flight: Arc<AtomicUsize>,
+    /// Nonces of generations this process published and flushed, not yet
+    /// started or cancelled, shared by every clone. Their start needn't
+    /// flush the publication again (#2628). A `std` mutex: it is only taken
+    /// on the blocking pool, briefly, and never across an `.await`.
+    published: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// Counts one blocking operation for as long as its closure exists, so a
@@ -76,7 +81,25 @@ impl ProcessControl {
             executable,
             inventory_reader: Default::default(),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            published: Arc::default(),
         }
+    }
+
+    /// Remember that this generation's publication is durable.
+    fn remember_published(&self, nonce: &str) {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(nonce.to_owned());
+    }
+
+    /// Whether this process flushed this generation's publication, forgetting
+    /// it: a nonce is started or cancelled once.
+    fn take_published(&self, nonce: &str) -> bool {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(nonce)
     }
 
     /// Blocking owner operations that have not finished, including ones
@@ -282,7 +305,9 @@ impl ProcessControl {
                     process_owner::persist(temporary.path(), &record)?;
                     std::fs::rename(temporary.path(), &directory)?;
                     let _unpublished_path = temporary.keep();
-                    File::open(&this.root)?.sync_all()
+                    sync_directory(&this.root)?;
+                    this.remember_published(&record.nonce);
+                    Ok(())
                 }
                 Err(error) => Err(error),
                 Ok(_) => {
@@ -330,8 +355,11 @@ impl ProcessControl {
                 ));
             }
             // A prior preparer could have died after rename but before its
-            // directory sync. Re-establish publication before any execution.
-            File::open(&this.root)?.sync_all()?;
+            // directory sync. Re-establish publication before any execution,
+            // unless this process flushed it when it prepared it.
+            if !this.take_published(&record.nonce) {
+                sync_directory(&this.root)?;
+            }
             if process_owner::from_previous_boot(&record)? {
                 return Err(io::Error::other(
                     "process generation belongs to a previous kernel boot",
@@ -575,6 +603,7 @@ impl ProcessControl {
                     "process generation changed before cancellation",
                 ));
             }
+            this.take_published(&nonce);
             this.cancel_locked(&id)
         })
         .await
@@ -821,18 +850,49 @@ fn create_parent_directories(path: &Path) -> io::Result<()> {
 fn create_directory(path: &Path) -> io::Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {
-            File::open(path)?.sync_all()?;
+            sync_directory(path)?;
             if let Some(parent) = path
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
             {
-                File::open(parent)?.sync_all()?;
+                sync_directory(parent)?;
             }
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     validate_directory(path)
+}
+
+/// Flush a directory's entries to disk. Blocking I/O.
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    record_flush(path);
+    File::open(path)?.sync_all()
+}
+
+/// Every directory flushed through [`sync_directory`], so a test can count
+/// the flushes under its own temporary directory while others run.
+#[cfg(test)]
+static FLUSHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_flush(path: &Path) {
+    FLUSHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(path.to_path_buf());
+}
+
+/// How many directory flushes there have been under `root`.
+#[cfg(test)]
+fn flushes_under(root: &Path) -> usize {
+    FLUSHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|path| path.starts_with(root))
+        .count()
 }
 
 /// Serialise operations on one process directory, waiting up to two seconds
@@ -1600,5 +1660,170 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < OWNER_REQUEST_TIMEOUT * 2);
+    }
+
+    /// A command identity that pruning accepts: `command-` and 32 hex digits.
+    fn command_id(n: u8) -> InstanceId {
+        InstanceId(format!("command-{n:032x}"))
+    }
+
+    /// Publish a command that never ran and retire it at once, as a cleanup
+    /// command whose output was read leaves it.
+    async fn retired_command(control: &ProcessControl, n: u8) -> InstanceId {
+        let id = command_id(n);
+        control.prepare(&id, &spec()).await.unwrap();
+        assert!(control.cancel_unstarted(&id).await.unwrap());
+        id
+    }
+
+    /// #2628: every owned command prunes the ones before it. Deleting what
+    /// is already out of the inventory needs no flush, because the next
+    /// pass reaps whatever a crash leaves, so a pass with nothing to prune
+    /// must not flush the disk. On btrfs each flush is a log commit.
+    #[tokio::test]
+    async fn pruning_with_nothing_to_prune_flushes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let control =
+            ProcessControl::new(root.path().join("commands"), PathBuf::from("/bin/false"));
+        // The first pass creates the garbage directory, durably.
+        retired_command(&control, 1).await;
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 1);
+        let before = flushes_under(root.path());
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 0);
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 0);
+        assert_eq!(flushes_under(root.path()), before);
+    }
+
+    /// #2628: a pruned command costs the two flushes that make it leave the
+    /// inventory, not a third for deleting its garbage.
+    #[tokio::test]
+    async fn pruning_a_retired_command_flushes_only_its_removal_from_the_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let control =
+            ProcessControl::new(root.path().join("commands"), PathBuf::from("/bin/false"));
+        // The first pass creates the garbage directory, durably.
+        retired_command(&control, 1).await;
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 1);
+        retired_command(&control, 2).await;
+        retired_command(&control, 3).await;
+        let before = flushes_under(root.path());
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 2);
+        assert_eq!(flushes_under(root.path()) - before, 2 * 2);
+        assert!(control.inventory().await.unwrap().is_empty());
+        let garbage = root.path().join("retired-commands");
+        assert!(std::fs::read_dir(garbage).unwrap().next().is_none());
+    }
+
+    /// The crash the dropped flush allows: the deletion of a pruned
+    /// command is lost, so its garbage comes back after a restart. It never
+    /// reappears in the inventory, and the next pass deletes it.
+    #[tokio::test]
+    async fn garbage_a_crash_brings_back_stays_out_of_the_inventory_and_is_reaped() {
+        let root = tempfile::tempdir().unwrap();
+        let commands = root.path().join("commands");
+        let control = ProcessControl::new(commands.clone(), PathBuf::from("/bin/false"));
+        let id = retired_command(&control, 4).await;
+        let nonce = control.load(&id).unwrap().nonce;
+        let kept = root.path().join("kept");
+        copy_tree(&control.directory(&id).unwrap(), &kept);
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 1);
+        // The rename into the garbage was flushed; the deletion was not.
+        let garbage = root.path().join("retired-commands");
+        std::fs::rename(&kept, garbage.join(format!("{}-{nonce}", id.0))).unwrap();
+
+        let restarted = ProcessControl::new(commands, PathBuf::from("/bin/false"));
+        assert!(restarted.inventory().await.unwrap().is_empty());
+        retired_command(&restarted, 5).await;
+        assert_eq!(restarted.prune_retired_commands().await.unwrap(), 1);
+        assert!(std::fs::read_dir(&garbage).unwrap().next().is_none());
+        assert!(restarted.inventory().await.unwrap().is_empty());
+    }
+
+    /// #2628: an executor pool forgets each executor's process generation
+    /// when it retires it, every run. Deleting the generation once it is out
+    /// of the inventory needs no flush, and an empty garbage directory needs
+    /// none either.
+    #[tokio::test]
+    async fn forgetting_a_retired_generation_flushes_only_its_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let control = ProcessControl::new(root.path().join("owners"), PathBuf::from("/bin/false"));
+        let first = InstanceId("executor-0".into());
+        let second = InstanceId("executor-1".into());
+        for id in [&first, &second] {
+            control.prepare(id, &spec()).await.unwrap();
+            assert!(control.cancel_unstarted(id).await.unwrap());
+        }
+        control.forget_retired(&first, None).await.unwrap();
+        let before = flushes_under(root.path());
+        control.forget_retired(&second, None).await.unwrap();
+        // The owners' directory and the garbage, after the rename.
+        assert_eq!(flushes_under(root.path()) - before, 2);
+        assert_eq!(control.generation(&second).await.unwrap(), None);
+        let garbage = root.path().join("forgotten-process-owners");
+        assert!(std::fs::read_dir(garbage).unwrap().next().is_none());
+    }
+
+    /// How many times `start` flushed `root`'s entries for one command.
+    /// The owner executable here is `/bin/false`, so the start itself fails
+    /// once it has made publication durable; only the flush matters.
+    async fn flushes_starting(control: &ProcessControl, root: &Path, id: &InstanceId) -> usize {
+        let before = flushes_under(root);
+        let _ = control.start(id).await;
+        flushes_under(root) - before
+    }
+
+    /// #2628: an owned command is prepared and started at once, by the
+    /// same Bun. The prepare already flushed its publication, so the start
+    /// needn't flush it again: one filesystem commit fewer per command.
+    #[tokio::test]
+    async fn starting_a_command_this_control_published_does_not_flush_it_again() {
+        let root = tempfile::tempdir().unwrap();
+        let commands = root.path().join("commands");
+        let control = ProcessControl::new(commands.clone(), PathBuf::from("/bin/false"));
+        let id = command_id(1);
+        control.prepare(&id, &spec()).await.unwrap();
+        assert_eq!(flushes_starting(&control, &commands, &id).await, 0);
+    }
+
+    /// The crash the flush in `start` exists for: a preparer that died
+    /// after its rename, before its flush. A restarted Bun, which didn't
+    /// prepare the command itself, flushes before any execution.
+    #[tokio::test]
+    async fn starting_a_command_another_process_published_flushes_it_first() {
+        let root = tempfile::tempdir().unwrap();
+        let commands = root.path().join("commands");
+        let preparer = ProcessControl::new(commands.clone(), PathBuf::from("/bin/false"));
+        let id = command_id(2);
+        preparer.prepare(&id, &spec()).await.unwrap();
+        let restarted = ProcessControl::new(commands.clone(), PathBuf::from("/bin/false"));
+        assert_eq!(flushes_starting(&restarted, &commands, &id).await, 1);
+    }
+
+    /// A generation prepared over a retired one, in place, never flushed
+    /// the directory entry itself, so its start still does.
+    #[tokio::test]
+    async fn starting_a_generation_prepared_in_place_flushes_it_first() {
+        let root = tempfile::tempdir().unwrap();
+        let owners = root.path().join("owners");
+        let control = ProcessControl::new(owners.clone(), PathBuf::from("/bin/false"));
+        let id = InstanceId("executor-0".into());
+        control.prepare(&id, &spec()).await.unwrap();
+        assert!(control.cancel_unstarted(&id).await.unwrap());
+        control.prepare(&id, &spec()).await.unwrap();
+        assert_eq!(flushes_starting(&control, &owners, &id).await, 1);
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir(to).unwrap();
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
     }
 }

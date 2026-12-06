@@ -49,10 +49,10 @@ impl ProcessControl {
                 // terminal record, or reloads its now-absent original path later.
                 // Atomic removal prevents partial deletion in the active inventory.
                 std::fs::rename(&directory, &destination)?;
-                File::open(&this.root)?.sync_all()?;
-                File::open(&garbage)?.sync_all()?;
+                sync_directory(&this.root)?;
+                sync_directory(&garbage)?;
+                // Not flushed: see `reap_garbage`.
                 std::fs::remove_dir_all(destination)?;
-                File::open(&garbage)?.sync_all()?;
                 removed += 1;
             }
             Ok(removed)
@@ -112,10 +112,10 @@ impl ProcessControl {
             // Atomic removal from the inventory first: an interrupted delete
             // leaves a private garbage directory, never a partial record.
             std::fs::rename(&directory, &destination)?;
-            File::open(&this.root)?.sync_all()?;
-            File::open(&garbage)?.sync_all()?;
-            remove_forgotten(&destination)?;
-            File::open(&garbage)?.sync_all()
+            sync_directory(&this.root)?;
+            sync_directory(&garbage)?;
+            // Not flushed: see `reap_forgotten`.
+            remove_forgotten(&destination)
         })
         .await
     }
@@ -126,6 +126,11 @@ impl ProcessControl {
 /// Forgets of different generations run at once (an executor pool forgets
 /// each executor as it goes idle) and share this directory, so an entry can
 /// vanish under one of them while another deletes it.
+///
+/// Deleting garbage is never flushed. A generation in the garbage has
+/// already left the inventory durably, so a crash that undoes a deletion
+/// only brings back garbage, which the next pass deletes again. A flush
+/// here cost every executor retirement a filesystem commit (#2628).
 fn reap_forgotten(directory: &Path) -> io::Result<()> {
     validate_directory(directory)?;
     for entry in std::fs::read_dir(directory)? {
@@ -137,7 +142,7 @@ fn reap_forgotten(directory: &Path) -> io::Result<()> {
         }
         remove_forgotten(&path)?;
     }
-    File::open(directory)?.sync_all()
+    Ok(())
 }
 
 /// Delete one forgotten generation's bytes, even while a concurrent
@@ -182,6 +187,10 @@ fn validate_garbage_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Delete what earlier prunes moved into the garbage. Not flushed, for the
+/// reason [`reap_forgotten`] gives: every owned command prunes the ones
+/// before it, and a flush here cost each of them a filesystem commit even
+/// with nothing to delete (#2628).
 fn reap_garbage(directory: &Path) -> io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
@@ -195,5 +204,5 @@ fn reap_garbage(directory: &Path) -> io::Result<()> {
         // Contents may already be partly removed by an interrupted earlier pass.
         std::fs::remove_dir_all(entry.path())?;
     }
-    File::open(directory)?.sync_all()
+    Ok(())
 }
