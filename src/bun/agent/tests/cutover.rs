@@ -271,3 +271,91 @@ async fn the_wait_for_green_to_be_routed_gives_up_at_its_patience() {
         "waited past its patience: {waited:?}"
     );
 }
+
+/// #2714, the second half: the catalogue counts a backend healthy only when
+/// its node reports the instance `Running`, and a published replacement
+/// reports `Running` only while it's `Starting` or `HealthWait` (#1353).
+/// Rolling moves its replacement to `Starting` before it starts; blue-green
+/// never did, so green stayed `Preparing`, every report called it unknown,
+/// and no catalogue named it healthy until the switch had finished. The
+/// cluster test saw both fleets unhealthy on the other nodes for about
+/// four seconds. Mid-drain, with green published and blue still serving,
+/// green must be `Starting`.
+#[tokio::test]
+async fn a_published_green_instance_is_starting_while_blue_drains() {
+    let (agent, tx, shutdown, _grill) = test_agent_with_grill();
+    let drains = agent.drains_handle();
+    let mut service_maps = agent.service_map_watch();
+    let mut agent = agent;
+    let agent_handle = tokio::spawn(async move {
+        agent.run().await;
+    });
+
+    fn bg_config() -> Config {
+        Config::parse(
+            r#"
+                [app.web]
+                image = "myapp:v1"
+                port = 8080
+
+                [app.web.deploy]
+                strategy = "blue-green"
+                health_timeout = "1s"
+            "#,
+        )
+        .unwrap()
+    }
+
+    expect_complete(&send_deploy(&tx, bg_config()).await);
+    // Hold blue's drain open, so the switch pauses with green published.
+    drains
+        .start_drain(&crate::wrapper::draining::DrainCommand {
+            app_name: "web".to_string(),
+            instance_id: blue_id().0,
+            timeout: std::time::Duration::from_secs(30),
+        })
+        .await;
+    drains.increment_connections(&blue_id().0).await;
+    let redeploy_tx = tx.clone();
+    let redeploy = tokio::spawn(async move { send_deploy(&redeploy_tx, bg_config()).await });
+
+    let green = green_id();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let published = service_maps
+                .borrow_and_update()
+                .resolve_by_name("web")
+                .is_some_and(|entry| entry.backends.iter().any(|b| b.instance_id == green.0));
+            if published {
+                return;
+            }
+            service_maps.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("green was never published");
+
+    let (response, result) = oneshot::channel();
+    tx.send(AgentCommand::Status { response }).await.unwrap();
+    let instances = result.await.unwrap();
+    let state_of = |id: &InstanceId| {
+        instances
+            .iter()
+            .find(|instance| instance.id == id.0)
+            .map(|instance| instance.state.clone())
+    };
+    assert_eq!(
+        state_of(&green).as_deref(),
+        Some("starting"),
+        "{instances:#?}"
+    );
+
+    drains.decrement_connections(&blue_id().0).await;
+    let events = tokio::time::timeout(std::time::Duration::from_secs(5), redeploy)
+        .await
+        .expect("the switch finished")
+        .unwrap();
+    expect_complete(&events);
+    shutdown.cancel();
+    agent_handle.await.unwrap();
+}

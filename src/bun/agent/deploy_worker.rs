@@ -2291,6 +2291,25 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 new_failed = true;
                 break;
             }
+            // `Starting`, as a rolling replacement is before its start: once
+            // published, only a starting instance reports `Running`, and the
+            // leader's catalogue counts nothing else healthy (#1353). Left
+            // `Preparing`, green stayed unhealthy in every other node's view
+            // until the switch had finished (#2714).
+            if let Err(e) = self
+                .ops
+                .transition_state(&new_id, ContainerState::Starting)
+                .await
+            {
+                let _ = events
+                    .send(ApplyEvent::Error {
+                        status: None,
+                        message: format!("failed to initialise {}: {e}", new_id.0),
+                    })
+                    .await;
+                new_failed = true;
+                break;
+            }
             if let Err(e) = self.grill.start(&new_id).await {
                 let _ = events
                     .send(ApplyEvent::Error {
