@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -263,6 +264,11 @@ class VerdictTests(unittest.TestCase):
 class ScriptTests(unittest.TestCase):
     def setUp(self):
         self.script = SCRIPT.read_text()
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck is not installed")
+    def test_shellcheck_is_clean(self):
+        result = subprocess.run(["shellcheck", "-x", str(SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_it_runs_the_process_grill_profile_with_room_for_the_startup_grace(self):
         # A hanging probe takes its timeout plus the interval, so the startup

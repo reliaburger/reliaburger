@@ -107,7 +107,7 @@ test_summary='not run'
 finish() {
     local status=$?
     trap - EXIT
-    if [ "$status" = 0 ] && [ "$stage" = done ]; then
+    if [ "$status" = 0 ] && [ "$stage" = finished ]; then
         result=PASS
     else
         rows+="| $stage | $(( $(date +%s) - ${step_started:-$(date +%s)} )) s | FAIL ($status) |"$'\n'
@@ -127,7 +127,7 @@ finish() {
         printf -- '- **Candidate:** `%s/candidate.json`, SHA-256 `%s`\n' "$base_url" "${candidate_digest:-unknown}"
         printf -- '- **Commit:** `%s`\n' "${commit:-unknown}"
         printf -- '- **Nodes:** %s\n' "$([ "$nodes" = 3 ] && echo 'three, one per network namespace' || echo one)"
-        printf -- '- **Host:** %s, %s\n' "$(uname -srm)" "$(. /etc/os-release && printf '%s' "$PRETTY_NAME")"
+        printf -- '- **Host:** %s, %s\n' "$(uname -srm)" "$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | tr -d '"')"
         printf -- '- **Date:** %s\n\n' "$(date -u +%FT%TZ)"
         printf '| Step | Took | Result |\n|---|---|---|\n%s\n' "$rows"
         printf '`relish test --profile process-grill`: %s\n\n' "$test_summary"
@@ -187,7 +187,10 @@ fetch() {
     "$python" "$here/process_runtime.py" verify "$work/candidate.json" "bun-linux-$arch" "$bun"
     "$python" "$here/process_runtime.py" verify "$work/candidate.json" "relish-linux-$arch" "$relish"
     # candidate.json says `v0.3.5`; `relish --version` says `relish 0.3.5 (6c93075)`.
-    "$relish" --version | tee /dev/stderr | grep -q "relish ${version#v} (${commit:0:7})"
+    local reported
+    reported=$("$relish" --version)
+    printf '%s\n' "$reported" >&2
+    grep -q "relish ${version#v} (${commit:0:7})" <<<"$reported"
 }
 
 place_bun() {
@@ -298,7 +301,7 @@ in_namespace() {
 make_namespaces() {
     local index namespace
     for index in 1 2 3; do
-        if ip netns list | grep -qw "rbpr$index"; then echo "namespace rbpr$index exists already"; return 1; fi
+        if grep -qw "rbpr$index" <<<"$(ip netns list)"; then echo "namespace rbpr$index exists already"; return 1; fi
     done
     if ip link show "$bridge" >/dev/null 2>&1; then echo "$bridge exists already"; return 1; fi
     namespaces_made=true
@@ -392,7 +395,7 @@ acceptance() {
         return 1
     }
     printf '%s\n' "$verdict"
-    [ -z "$verdict" ] || test_summary+=$'\n\n'"$(sed 's/^/- /' <<<"$verdict")"
+    [ -z "$verdict" ] || test_summary+=$'\n\n'"- ${verdict//$'\n'/$'\n'- }"
 }
 
 step "fetch and check the candidate" fetch
@@ -408,4 +411,4 @@ else
     step "image app refused" refuse_image
 fi
 step "relish test --profile process-grill" acceptance
-stage=done
+stage=finished
