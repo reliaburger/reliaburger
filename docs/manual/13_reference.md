@@ -52,6 +52,7 @@ Reading the cluster:
 | `verify` | the `verdict` (`verified`, `mismatch`, `unknown`), the `reasons`, each node's and `relish`'s `sha256`, `published_sha256`, `hash` and `signature` checks, the `metadata` sources and the `trusted_keys` |
 | `secret pubkey` | `public_key`, and the `namespace` it belongs to |
 | `exec` | `exit_code` and the command's `output`, an `untrusted` object; relish still exits with that code |
+| `port-forward` | once it listens: `local_address`, `namespace`, `app`, `instance`, `node` and `port`; then it serves until stopped |
 
 Changing it:
 
@@ -125,7 +126,9 @@ listen until stopped (`netboot`, `machines logs`), so there's nothing to print a
 `relish -o json tui`, so it refuses too. `setup --quickstart` and `setup
 --ssh` aren't among them: they never ask, so they print what they built, and
 an agent that ran them can quote it. `exec` isn't one of them either: it runs a
-command once, with no stdin and no terminal, and prints what it said. `-f` on
+command once, with no stdin and no terminal, and prints what it said. Nor is
+`port-forward`: it prints where it listens and what it reaches, as data, then
+serves until it's stopped. `-f` on
 `logs` refuses `-o json` until a followed line carries its time and stream.
 
 ## Looking at the cluster
@@ -515,6 +518,12 @@ can't run the command at all, with an `error:` line on stderr.
 It prints at most 1 MiB of the command's output; longer output is cut and
 ends with the line `[output cut at 1 MiB]`.
 
+`relish port-forward` (0.3.6, not in 0.3.5) exits `0` when you stop it with Ctrl-C, and `1` with
+`error: the forward has closed: ...` when its instance stops or is replaced.
+It exits `1` before it listens when it can't find a running instance, when
+the node refuses (`403` for a token that can't exec into the app, `400` for
+a port a host app doesn't listen on), or when the local port is taken.
+
 ## Terminal UI keys
 
 `relish tui` (or `relish` with no command) opens the terminal UI. `?` shows
@@ -631,6 +640,7 @@ See [networking and ingress](03_networking.md).
 
 - `relish resolve <NAME>`: Resolve a service name to its VIP and backends
 - `relish routes`: Show ingress routing table
+- `relish port-forward <TARGET> <PORTS>`: Forward a local port to a port of one running instance, tunnelled over the API connection. TCP only; it runs until Ctrl-C, or until the instance stops or is replaced *(0.3.6, not in 0.3.5)*
 
 ### Watch what's running
 

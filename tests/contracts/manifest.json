@@ -3616,6 +3616,33 @@
       ]
     },
     {
+      "id": "issue-2111-legacy-oci-owned_runc-a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+      "issue": 2111,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+          "binary": "reliaburger::owned_runc",
+          "test": "a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2689-legacy-oci-owned_runc-a_workload_that_exits_on_its_own_still_started",
       "issue": 2689,
       "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
@@ -9077,6 +9104,44 @@
       ],
       "boundaries": [
         "The in-process cluster runs without durable discovery, so it never fences an execution; the order against the leader's fence is pinned by the agent tests in src/bun/agent/tests/cutover.rs, not by this case."
+      ]
+    },
+    {
+      "id": "issue-2748-rolling-retires-the-last-old-instance-once-routed",
+      "issue": 2748,
+      "promise": "A rolling update retires the last old instance on its node only once the committed catalogue names every healthy replacement it started, on this node and healthy, or the 30 s patience runs out, so the leader's fence never leaves the catalogue with no healthy backend.",
+      "supported_paths": [
+        "One agent rolling a real redeploy, with the catalogue modelled: the fence drops an old instance at its first release ask, and a replacement enters only through a report"
+      ],
+      "cases": [
+        {
+          "id": "issue-2748-a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed",
+          "binary": "reliaburger",
+          "test": "bun::agent::tests::cutover::a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/bun/agent/tests/cutover.rs"
+          ]
+        },
+        {
+          "id": "issue-2748-a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires",
+          "binary": "reliaburger",
+          "test": "bun::agent::tests::cutover::a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/bun/agent/tests/cutover.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The last old instance does not begin its release before the catalogue routes to the replacements, unless the patience runs out."
+      ],
+      "boundaries": [
+        "The in-process cluster runs without durable discovery and never fences, so no cluster case covers the fence; earlier old instances retire without the wait, and the restoration of an aborted rollout does not wait."
       ]
     },
     {

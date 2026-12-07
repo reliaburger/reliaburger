@@ -816,6 +816,26 @@ enum Command {
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
+    /// Forward a local port to a port of one running instance, tunnelled
+    /// over the API connection. TCP only; it runs until Ctrl-C, or until
+    /// the instance stops or is replaced.
+    #[command(name = "port-forward")]
+    PortForward {
+        /// `<namespace>/<app>[:instance]`. The instance is its id, its id
+        /// without the namespace (`web-1`) or its ordinal (`1`); without one,
+        /// the lowest-named running instance. Without a namespace, the app is
+        /// in --namespace's.
+        target: String,
+        /// `<local>:<remote>`, `<port>` for the same port on both ends, or
+        /// `:<remote>` for any free local port.
+        ports: String,
+        /// Namespace for a target that doesn't name one.
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        /// Local address to listen on.
+        #[arg(long, default_value = "127.0.0.1")]
+        address: std::net::IpAddr,
+    },
     /// Show every instance of an app across the cluster, with its node.
     Inspect {
         /// Resource name.
@@ -2845,6 +2865,19 @@ async fn main() -> ExitCode {
             ref command,
             ref namespace,
         } => return finish_outcome(commands::exec(app, command, namespace, cli.output).await),
+        Command::PortForward {
+            ref target,
+            ref ports,
+            ref namespace,
+            address,
+        } => {
+            return finish_outcome(
+                reliaburger::relish::port_forward::port_forward(
+                    target, ports, address, namespace, cli.output,
+                )
+                .await,
+            );
+        }
         Command::Inspect { ref name } => commands::inspect(name, cli.output).await,
         Command::Stop {
             ref app,
@@ -4497,6 +4530,7 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::LogsExport { .. }
         | Command::LogsSearch { .. }
         | Command::Exec { .. }
+        | Command::PortForward { .. }
         | Command::Stop { .. }
         | Command::Scale { .. }
         | Command::Delete { .. }
@@ -4651,6 +4685,9 @@ mod tests {
         "proposal",
         "undo",
         "exec",
+        // Changes nothing, but opens a way into an instance with exec's
+        // authority, so an unknown command must never be answered with it.
+        "port-forward",
         "stop",
         "scale",
         "delete",

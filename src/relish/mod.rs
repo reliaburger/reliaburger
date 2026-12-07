@@ -61,6 +61,7 @@ pub mod overrides;
 pub mod path_cmd;
 pub mod plan;
 pub mod policy_cmd;
+pub mod port_forward;
 pub mod proposal_cmd;
 pub mod quickstart;
 pub mod reader;
@@ -339,6 +340,11 @@ pub enum RelishError {
     /// The API returned an error.
     #[error("API error (status {status}): {body}")]
     ApiError { status: u16, body: String },
+
+    /// A `relish port-forward` ended because its instance stopped or was
+    /// replaced.
+    #[error("the forward has closed: {reason}")]
+    PortForwardClosed { reason: String },
 
     /// `relish test --chaos` refused to touch the cluster: a policy that
     /// doesn't allow it, a cluster that can't take it, or a run nobody

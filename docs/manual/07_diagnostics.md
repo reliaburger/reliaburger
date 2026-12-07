@@ -14,8 +14,8 @@ app inside 15 minutes; Bun records one for every restart, so `relish events`
 shows the same history `wtf` read. A high lifetime restart count in
 `relish apps` on its own isn't one.
 
-You only need to reach one node. `wtf`, `inspect`, `path`, `test` and `exec`
-send every per-node request through the node you're connected to
+You only need to reach one node. `wtf`, `inspect`, `path`, `test`, `exec` and
+`port-forward` send every per-node request through the node you're connected to
 (`/v1/nodes/<node>/relay/...`), carrying your own credential, so they work
 from a laptop whose VMs sit behind Lima's private network. The relay forwards
 only the handful of read-only diagnostic calls these commands make, plus two
@@ -28,7 +28,12 @@ path that would need any percent-encoding, and a node-only route on the
 target refuses a relayed request. A relayed request ends within 30 seconds,
 body included, or answers 504, and the relay refuses a followed event stream
 (`v1/events?follow=true`) with 400: `/v1/events?follow=true` on the node
-you're connected to already follows every node.
+you're connected to already follows every node. One stream does go through:
+`relish port-forward`'s tunnel (`/v1/ws/port-forward/<app>/<namespace>`), a
+WebSocket. The relay repeats its handshake to the target with your
+credential, and once the target accepts, joins the two connections byte for
+byte until either side closes; the 30-second limit covers only the
+handshake.
 
 ```sh
 relish wtf                       # diagnose the whole cluster: one row per check

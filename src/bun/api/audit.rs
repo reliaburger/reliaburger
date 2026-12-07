@@ -64,6 +64,13 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     ),
     audited(Post, "/v1/scale/{app}/{namespace}", "app.scaled", Operation),
     audited(Post, "/v1/exec/{app}/{namespace}", "app.exec", Operation),
+    // One record per tunnelled connection, when its WebSocket opens.
+    audited(
+        Get,
+        "/v1/ws/port-forward/{app}/{namespace}",
+        "app.port_forward",
+        Operation,
+    ),
     audited(
         Post,
         "/v1/rollback/{app}/{namespace}",
@@ -370,7 +377,8 @@ pub(super) async fn audit_layer(
     let parameters = path_parameters(&mut parts).await;
     let request = axum::extract::Request::from_parts(parts, body);
     let (mut response, note) = crate::bun::audit::scope_request(caller, next.run(request)).await;
-    if response.status().is_success() {
+    // A WebSocket route succeeds with `101 Switching Protocols`.
+    if response.status().is_success() || response.status() == StatusCode::SWITCHING_PROTOCOLS {
         let record = record_route(&state, auth.as_ref(), route, parameters, note);
         let _ = crate::bun::audit::scope_request(caller, record).await;
     } else {

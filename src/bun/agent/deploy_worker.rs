@@ -63,6 +63,23 @@ pub(super) struct DeployWorker<G: Grill> {
     pub(super) budget: std::sync::Arc<crate::bun::execution_budget::ExecutionBudget>,
 }
 
+/// The replacements in `ids` that other nodes route to, each with its host
+/// port: what a cut-over waits to see in the leader's catalogue before the
+/// last old instance retires (#2714, #2748). A portless app has no backend
+/// in the catalogue, so nothing to wait for.
+fn routable_replacements(
+    spec: &AppSpec,
+    ids: &[InstanceId],
+    ports: &std::collections::HashMap<InstanceId, Option<u16>>,
+) -> Vec<(InstanceId, u16)> {
+    if spec.port.is_none() {
+        return Vec::new();
+    }
+    ids.iter()
+        .filter_map(|id| Some((id.clone(), ports.get(id).copied().flatten()?)))
+        .collect()
+}
+
 /// The replacement instances a rollout, or the restoration of an aborted
 /// one, started, and what launching them recorded.
 #[derive(Debug, Default)]
@@ -1196,6 +1213,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                             message: format!("stopping old instance {}", old_id.0),
                         })
                         .await;
+                    // The last old instance on this node leaves the cluster's
+                    // routing only once its replacements are in it (#2748):
+                    // retiring it fences it out of the catalogue at once,
+                    // while they get in only with this node's next report.
+                    // Until then, a replica still serves beside it.
+                    if retired + 1 == existing.len() {
+                        self.await_rolled_replacements_routed(app_name, namespace, spec, &started)
+                            .await;
+                    }
                     // Drain and stop the old instance on this spawned deploy
                     // task (M7), then send only the fast bookkeeping to the
                     // command loop — the wait no longer stalls every command.
@@ -1356,7 +1382,13 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 })
                 .await;
         }
-        // The surplus retires as one batch, so their waits overlap (#1440).
+        // The surplus includes this node's last old instance, so it waits
+        // for the replacements to be routed (#2748), then retires as one
+        // batch, so their waits overlap (#1440).
+        if !outstanding.is_empty() {
+            self.await_rolled_replacements_routed(app_name, namespace, spec, &started)
+                .await;
+        }
         let outcomes = self
             .retire_old_instances(&outstanding, deploy_config.drain_timeout)
             .await;
@@ -2043,6 +2075,23 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         stop_runtime_instance(&self.grill, id, &stop, self.stop_confirmation_timeout).await
     }
 
+    /// Wait until the leader's catalogue routes to every healthy replacement
+    /// a rollout has started, before its last old instance on this node
+    /// retires (#2748). The same wait as a blue-green cut-over's, with the
+    /// same patience: see [`Self::cut_over`].
+    async fn await_rolled_replacements_routed(
+        &self,
+        app_name: &str,
+        namespace: &str,
+        spec: &AppSpec,
+        started: &Replacements,
+    ) {
+        let routed = routable_replacements(spec, &started.healthy, &started.ports);
+        self.ops
+            .await_replacements_routed(app_name, namespace, &routed)
+            .await;
+    }
+
     /// Retire `old` once the cluster routes to `replacements` (an instance
     /// and its host port each), which are already published on this node.
     /// One outcome per old instance, as [`Self::retire_old_instances`]
@@ -2442,14 +2491,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         }
         // Blue leaves the cluster's routing only once green is in it (#2714),
         // then all of blue retires at once, so its waits overlap (#1440).
-        let routed: Vec<(InstanceId, u16)> = if spec.port.is_some() {
-            new_ids
-                .iter()
-                .filter_map(|id| Some((id.clone(), new_ports.get(id).copied().flatten()?)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let routed = routable_replacements(spec, new_ids, new_ports);
         let outcomes = self
             .cut_over(
                 app_name,
