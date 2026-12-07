@@ -223,6 +223,9 @@ pending intermediates and the serial counter. Beside the security state, the
 view carries every `[permission]` block from the desired state (#2538). The
 blocks narrow the tokens the view hands over, so without them a seatless node
 treated a narrowed token as unrestricted on both the API and the registry.
+It also carries the ACME state less the account: settings, pending HTTP-01
+challenges and certificates with their sealed keys, so a seatless ingress
+node answers the leader's challenges and serves its certificates (#2751).
 `CouncilNode::permissions` and `CouncilNode::permission` answer from the
 replica, or from the adopted view on a node whose replica holds no security
 state, and both `permission_map` and Pickle's write gate read through them.

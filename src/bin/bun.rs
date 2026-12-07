@@ -2305,6 +2305,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         tokio::spawn(reliaburger::bun::acme::run_acme_loop(
             Arc::clone(council),
             acme_local,
+            // A node with no Raft seat sees a challenge on its next
+            // security refresh, through the leader's view (#2751).
+            SECURITY_REFRESH_INTERVAL + std::time::Duration::from_secs(1),
             shutdown.clone(),
         ));
         // Leader-only: drop tokens a day past their expiry, never the last

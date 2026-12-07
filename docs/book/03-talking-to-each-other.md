@@ -1575,6 +1575,19 @@ if matches!(status.as_u16(), 429 | 503)
 
 The rest of step 3 is about telling people. `relish acme` prints each host's dates, when it renews and why the last order failed, from `GET /v1/acme`, which reads council state and leaves out every key, sealed or not. `relish wtf` turns the same answer into findings: a host with no certificate whose orders fail is critical, because its visitors see a warning; a certificate a third of its remaining life past the renewal point is a warning, because the leader would have renewed it by then if it could; and seven days from expiry is critical. `relish acme --set node.toml` changes the settings afterwards, reading the CA root file on your machine, so the file never has to be on a node.
 
+#### The node with no seat
+
+Everything so far leaned on every node having a Raft replica. A cluster bigger than seven nodes has workers with no seat on the council, and no replica: they've been getting their API tokens and revocation list from the leader's security view since #1477, fetched every five seconds. ACME joins them (#2751). The view now carries the ACME state with one thing taken out, the account, which only the leader needs. On the worker, adopting a view does what applying an entry does on a voter:
+
+```rust
+if !self.holds_security_state().await {
+    self.state_machine
+        .publish_leader_acme(std::sync::Arc::new(view.acme.clone()));
+}
+```
+
+`publish_leader_acme` sends on the same `watch` channel the ingress already follows, so nothing downstream knows or cares where the state came from. It compares by value rather than by pointer, because every fetched view is a fresh copy and a pointer comparison would wake the ingress every five seconds for nothing. The one cost is time: a worker can be a refresh behind, so after the voters hold a challenge the leader waits one refresh interval more before telling the CA. Six seconds per order, every couple of months per host. The Pebble test for it points the CA at a fourth node that never joins the council, feeds it the leader's view through the real API route, and checks that it answers the challenge and serves the certificate.
+
 #### Testing against a real CA
 
 Mocking an ACME server would test our mock. [Pebble](https://github.com/letsencrypt/pebble) is Let's Encrypt's own small test CA, one Go binary, with a companion DNS server. `make test-acme` downloads a pinned release, checks its SHA-256, and runs `tests/acme_pebble.rs`. Each test makes a fresh root, serves Pebble's directory under it, points Pebble's DNS at a server that answers every name with 127.0.0.1, and tells Pebble to validate HTTP-01 on the ingress's plain port. Pebble injects bad nonces and random validation delays by default to shake out clients; our suite runs with retries at zero, so the test turns both off. The first test seeds the settings, applies an `acme` app, lets the leader create the account, reopens it from council state the way a new leader would, and orders a certificate, with Pebble fetching the challenge from the ingress. The second builds a three-node council on the real TCP Raft transport, gives each node its own ingress, and points Pebble at node 2's plain port, so the challenge has to travel through Raft to a follower before the CA can see it. Then it checks that all three nodes serve the certificate to a client that trusts nothing but Pebble's root, and that before the order, none did. The third is F08's completion test, "renewal under live traffic". Pebble issues certificates that last 30 seconds, so the renewal comes round quickly. While it happens, one task per node sends a request every 50 ms, each on a fresh TLS connection (`pool_max_idle_per_host(0)`), so every request does a handshake and sees whichever certificate the node is serving at that moment. The test waits until all three nodes serve the new certificate, then checks that not one request failed. CI runs all three on every PR, in the `ACME against Pebble` job.

@@ -598,7 +598,7 @@ implicit TLS default.
 
 **`relish wtf`.** The `acme` check reads `GET /v1/acme` from the node it's connected to. A routed host with no certificate whose last order failed is a critical `acme-no-certificate`, with the CA's error. A certificate with seven days or less left, or expired, is a critical `acme-expiring`. One that passed its renewal point a third of its remaining life ago, without a replacement, is an `acme-renewal-overdue` warning: the leader renews at that point, so by then something is stopping it.
 
-**Known gap:** nodes with no Raft seat hold no replica, so they can't answer challenges or serve ACME certificates until the leader's security view carries them. Three-node clusters are all voters.
+**Nodes with no Raft seat (#2751).** A worker past the council's voters holds no replica, so it gets the ACME state the way it gets its API tokens and CRL: in the leader's security view (`/v1/cluster/security-view`), which it fetches every five seconds. The view carries the settings, the pending challenges and the certificates with their sealed keys, but not the account, which only the leader uses. Adopting a view publishes its ACME state on the same `watch` a voter's apply does, so the worker's ingress answers challenges and serves certificates exactly as a voter's. Because a worker may be up to one refresh behind, the leader waits a further six seconds (the refresh interval and a second) after the voters hold a challenge before telling the CA it's ready.
 
 #### Testing against Pebble
 

@@ -367,6 +367,15 @@ impl AcmeState {
         Ok(())
     }
 
+    /// What a node with no Raft seat gets in the leader's security view
+    /// (#2751): everything but the account, which only the leader uses.
+    pub fn node_view(&self) -> Self {
+        Self {
+            account: None,
+            ..self.clone()
+        }
+    }
+
     /// The key authorisation to answer a plain-HTTP request for `path` on
     /// `host` with, at `now_unix`.
     ///

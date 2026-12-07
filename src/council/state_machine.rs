@@ -3891,6 +3891,20 @@ impl CouncilStateMachine {
         });
     }
 
+    /// Hand receivers the leader's ACME state, on a node with no Raft seat
+    /// whose own replica applies none (#2751). Compared by value: each
+    /// view is a fresh copy.
+    pub fn publish_leader_acme(&self, acme: Arc<crate::wrapper::acme::AcmeState>) {
+        self.acme.send_if_modified(|current| {
+            if **current == *acme {
+                false
+            } else {
+                *current = acme;
+                true
+            }
+        });
+    }
+
     fn trigger_sender(state: &DesiredState) -> Arc<tokio::sync::watch::Sender<(u64, u64)>> {
         let generations = state.gitops_sync_state.as_ref().map_or((0, 0), |sync| {
             (sync.requested_generation, sync.completed_generation)

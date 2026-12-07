@@ -355,7 +355,9 @@ pub struct Compatibility {
 /// one above, which shipped in 0.3.6. ACME certificates for the ingress
 /// (#1667): `DesiredState::acme` (settings, the sealed account, pending
 /// HTTP-01 challenges, issued certificates with sealed keys, and failure
-/// records) and the `RaftRequest::Acme` entry that changes it.
+/// records) and the `RaftRequest::Acme` entry that changes it. The leader's
+/// `SecurityView` carries the ACME state, less the account, for nodes with
+/// no Raft seat (#2751).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

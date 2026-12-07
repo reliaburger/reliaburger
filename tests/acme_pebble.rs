@@ -741,3 +741,180 @@ async fn wait_until_served(root_pem: &str, https_port: u16, chain_pem: &str) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// The leader's security view, as a node with no Raft seat fetches it, from
+/// whichever voter leads, through the real API route. The mTLS transport
+/// under it has its own tests (`tests/suite/security_integration.rs`).
+async fn fetch_leader_view(
+    voters: &[(Arc<CouncilNode>, std::net::SocketAddr)],
+    hierarchy: &reliaburger::sesame::ca::CaHierarchy,
+) -> Option<reliaburger::sesame::security_view::SecurityView> {
+    use tower::ServiceExt;
+    let mut leader = None;
+    for (council, _) in voters {
+        if council.is_leader().await {
+            leader = Some(Arc::clone(council));
+        }
+    }
+    let (leaf, _, _) = reliaburger::sesame::ca::issue_node_cert(
+        "worker-4",
+        reliaburger::sesame::types::SerialNumber(40),
+        &hierarchy.node.signing_keypair,
+        &hierarchy.node.certificate_params,
+    )
+    .ok()?;
+    let (commands, _) = tokio::sync::mpsc::channel(1);
+    let router = reliaburger::bun::api::router(
+        commands,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(leader?),
+        None,
+        Some("internal-token".into()),
+        None,
+        None,
+        None,
+        0,
+        None,
+    )
+    .layer(axum::Extension(
+        reliaburger::sesame::renewal::TlsPeerCertificate(leaf.into()),
+    ));
+    let response = router
+        .oneshot(
+            axum::http::Request::get("/v1/cluster/security-view")
+                .header("authorization", "Bearer internal-token")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .ok()?;
+    let body = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// #2751: a node with no Raft seat (a worker past the council's voters)
+/// answers the leader's challenge and serves the certificate, from the
+/// leader's security view. Pebble validates through the worker alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "run with make test-acme"]
+async fn a_node_without_a_raft_seat_answers_the_challenge_and_serves_the_certificate() {
+    let bin = binaries();
+    let shutdown = CancellationToken::new();
+    let mut voters = Vec::new();
+    for id in 1..=3 {
+        voters.push(tcp_node(id, &shutdown).await);
+    }
+    grow_to_three(&voters).await;
+    // The worker's council handle never joins: no seat, no replica.
+    let (worker, _) = tcp_node(4, &shutdown).await;
+
+    // Security state, so the leader can vouch for the worker's view.
+    let hierarchy =
+        reliaburger::sesame::ca::generate_ca_hierarchy("acme-worker", &[42; 32]).unwrap();
+    voters[0]
+        .0
+        .write(RaftRequest::SecurityStateInit(Box::new(
+            reliaburger::sesame::types::SecurityState {
+                certificate_authorities: vec![
+                    hierarchy.root.ca.clone(),
+                    hierarchy.node.ca.clone(),
+                    hierarchy.ingress.ca.clone(),
+                ],
+                next_serial: 100,
+                ..Default::default()
+            },
+        )))
+        .await
+        .unwrap();
+
+    // The worker's feed: the leader's view every half second, as Bun's
+    // security refresh fetches it.
+    {
+        let voters = voters.clone();
+        let worker = Arc::clone(&worker);
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            while !shutdown.is_cancelled() {
+                if let Some(view) = fetch_leader_view(&voters, &hierarchy).await {
+                    worker.adopt_leader_security_view(view).await;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+    }
+
+    let backend_port = backend(shutdown.clone()).await;
+    let proxy = bind_proxy_with_acme(
+        WrapperConfig {
+            http_port: 0,
+            https_port: 0,
+            ..WrapperConfig::default()
+        },
+        acme_routes(backend_port),
+        None,
+        None,
+        Some(reliaburger::wrapper::acme::IngressAcme {
+            updates: worker.acme_updates(),
+            wrapping_key: worker.wrapping_ikm().copied(),
+        }),
+        None,
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
+    let (worker_http, worker_https) = (proxy.http_addr.port(), proxy.https_addr.port());
+    tokio::spawn(proxy.serve());
+
+    let pebble = Pebble::start(
+        &bin,
+        PebbleOptions {
+            http_port: worker_http,
+            validity: Duration::from_secs(3600),
+        },
+    )
+    .await;
+    let settings = AcmeSettings {
+        directory: pebble.directory.clone(),
+        contact: "ops@example.com".to_string(),
+        directory_roots_pem: Some(pebble.directory_root_pem.clone()),
+    };
+    for (council, _) in &voters {
+        // Two refresh periods: the worker sees each challenge in time.
+        let mut leader = AcmeLeader::new(Arc::clone(council), Some(settings.clone()))
+            .with_worker_grace(Duration::from_secs(1));
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            while !shutdown.is_cancelled() {
+                leader
+                    .tick(time::OffsetDateTime::now_utc().unix_timestamp())
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+    }
+    let issuing_root = pebble.issuing_root_pem().await;
+    apply_acme_app(&voters[0].0).await;
+
+    let issued = wait_for_certificate(&voters[0].0, None, &pebble).await;
+    wait_until_served(&issuing_root, worker_https, &issued).await;
+    assert_eq!(
+        fetch_over_tls(&issuing_root, worker_https).await.as_deref(),
+        Ok("ok")
+    );
+    assert!(
+        !worker.holds_security_state().await,
+        "the worker never had a replica"
+    );
+
+    shutdown.cancel();
+    for (council, _) in &voters {
+        council.shutdown().await.ok();
+    }
+    worker.shutdown().await.ok();
+}

@@ -53,6 +53,8 @@ pub struct AcmeLeader {
     last_logged: Option<String>,
     /// The CA's latest `Retry-After`, recorded by the account's transport.
     retry_after: RetryAfterHint,
+    /// How long a node with no Raft seat may take to see a challenge.
+    worker_grace: Duration,
 }
 
 impl AcmeLeader {
@@ -67,7 +69,15 @@ impl AcmeLeader {
             account_retry_at: 0,
             last_logged: None,
             retry_after: RetryAfterHint::default(),
+            worker_grace: Duration::ZERO,
         }
+    }
+
+    /// Give nodes with no Raft seat `grace` to fetch each challenge in the
+    /// leader's security view before the CA is told to validate (#2751).
+    pub fn with_worker_grace(mut self, grace: Duration) -> Self {
+        self.worker_grace = grace;
+        self
     }
 
     /// One pass, as of `now_unix`. Does nothing on a follower.
@@ -241,7 +251,8 @@ impl AcmeLeader {
             "acme: ordering a certificate for {host} from {}",
             settings.directory
         );
-        let mut publisher = CouncilChallengePublisher::new(Arc::clone(&self.council));
+        let mut publisher = CouncilChallengePublisher::new(Arc::clone(&self.council))
+            .with_worker_grace(self.worker_grace);
         let outcome = order_certificate(&account, &host, replaces.as_deref(), &mut publisher)
             .await
             .map_err(|error| error.to_string())
@@ -444,12 +455,25 @@ const FOLLOWER_APPLY_GRACE: Duration = Duration::from_millis(500);
 /// uses too.
 pub struct CouncilChallengePublisher {
     council: Arc<CouncilNode>,
+    worker_grace: Duration,
 }
 
 impl CouncilChallengePublisher {
     /// A publisher writing through `council`, which must be the leader.
     pub fn new(council: Arc<CouncilNode>) -> Self {
-        Self { council }
+        Self {
+            council,
+            worker_grace: Duration::ZERO,
+        }
+    }
+
+    /// Also wait `grace` once the voters hold a challenge: how long a node
+    /// with no Raft seat may take to fetch the leader's security view, which
+    /// is how the challenge reaches it (#2751). Bun passes its security
+    /// refresh interval and a second.
+    pub fn with_worker_grace(mut self, grace: Duration) -> Self {
+        self.worker_grace = grace;
+        self
     }
 
     async fn wait_for_voters(&self, log_index: u64) {
@@ -504,6 +528,7 @@ impl crate::wrapper::acme::order::ChallengePublisher for CouncilChallengePublish
         match self.council.write(request).await {
             Ok(CouncilResponse::Applied { log_index }) => {
                 self.wait_for_voters(log_index).await;
+                tokio::time::sleep(self.worker_grace).await;
                 Ok(())
             }
             Ok(CouncilResponse::Refused { reason }) => {
@@ -567,9 +592,10 @@ fn unix_to_rfc3339(unix: i64) -> String {
 pub async fn run_acme_loop(
     council: Arc<CouncilNode>,
     local: Option<AcmeSettings>,
+    worker_grace: Duration,
     shutdown: CancellationToken,
 ) {
-    let mut leader = AcmeLeader::new(council, local);
+    let mut leader = AcmeLeader::new(council, local).with_worker_grace(worker_grace);
     let mut ticker = tokio::time::interval(ACME_TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {

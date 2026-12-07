@@ -7,7 +7,8 @@
 //! time Bun's security refresh ticks, and the council handle serves that view
 //! to every reader until the node's own replica holds the state. The view
 //! carries the `[permission]` blocks too, so such a node narrows a token as
-//! a voter does (#2538).
+//! a voter does (#2538), and the ACME state, so such a node answers ACME
+//! challenges and serves ACME certificates as a voter does (#2751).
 //!
 //! The leader's address comes from gossip, and gossip is authenticated only
 //! by a key every node holds, so a hint proves nothing (#2406). A node takes
@@ -40,6 +41,11 @@ pub struct SecurityView {
     /// so a node that takes its tokens from this view must take their
     /// blocks too, or it treats a narrowed token as unrestricted (#2538).
     pub permissions: std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+    /// The ACME state, less the account (#2751): pending HTTP-01 challenges,
+    /// the settings, and the certificates with their sealed keys, which the
+    /// node unseals with the cluster wrapping key as a voter does. Only the
+    /// leader talks to the CA, so the account stays in council state.
+    pub acme: crate::wrapper::acme::AcmeState,
 }
 
 /// The leader's side: read the state linearizably, so a deposed leader can't
@@ -56,13 +62,14 @@ pub async fn issue_view(
     validate_peer(peer, &state)?;
     // Read after the leadership proof, so the blocks are at least as fresh
     // as the security state they go with.
-    let permissions = council
-        .read_desired(|desired| desired.permissions.clone())
+    let (permissions, acme) = council
+        .read_desired(|desired| (desired.permissions.clone(), desired.acme.node_view()))
         .await;
     Ok(SecurityView {
         compatibility: crate::compatibility::CURRENT,
         security: state.node_view(),
         permissions,
+        acme,
     })
 }
 
