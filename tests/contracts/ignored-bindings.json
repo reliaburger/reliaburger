@@ -234,6 +234,12 @@
     "test": "grill::volume::tests::btrfs_quota_blocks_writes_beyond_limit"
   },
   {
+    "source": "src/bun/resident_code.rs",
+    "function": "resident_code_is_locked_once_it_has_run",
+    "binary": "reliaburger",
+    "test": "bun::resident_code::tests::resident_code_is_locked_once_it_has_run"
+  },
+  {
     "source": "src/sesame/identity.rs",
     "function": "identity_dir_is_tmpfs_backed_under_root",
     "binary": "reliaburger",
@@ -340,6 +346,12 @@
     "function": "one_replica_rollout_keeps_a_healthy_backend_on_every_node",
     "binary": "reliaburger::cluster_failover",
     "test": "one_replica_rollout_keeps_a_healthy_backend_on_every_node"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node",
+    "binary": "reliaburger::cluster_failover",
+    "test": "blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node"
   },
   {
     "source": "tests/cluster_failover.rs",
@@ -940,6 +952,12 @@
     "function": "a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries",
     "binary": "reliaburger::ebpf",
     "test": "a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts",
+    "binary": "reliaburger::ebpf",
+    "test": "a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts"
   },
   {
     "source": "tests/ebpf.rs",

@@ -73,6 +73,8 @@ Changing it:
 | `gitops set`, `gitops disable` | whether GitOps is `enabled`, and the `config` file |
 | `policy delete` | the policy `deleted` |
 | `secret rotate`, `token revoke` | the node's `message` |
+| `cluster export` | the `directory`, its export `format`, the `files` written, the counts `exported`, `sealed_to` and `sealed_secrets`, and `left_out`: each `kind`, its `reason` and `items` |
+| `cluster import` | the `directory`, the counts `imported`, how many `secrets` it sealed to this cluster's keys, and the export's `left_out` |
 | `token create`, `token rotate`, `join-token create` | the new `token`, with its name, role, scope and expiry |
 | `join-token list` | `join_tokens`: each one's `id`, `node_id`, `expires_at` and whether it was `consumed`, never the token |
 | `join-token revoke` | the `node_id` and how many tokens were `revoked` |
@@ -95,7 +97,7 @@ On your machine:
 | `secret encrypt` | the `encrypted` value |
 | `init`, `join` | the files written and the root CA `fingerprint` |
 | `ca backup`, `ca verify` | the backup's `cluster`, `fingerprint` and `expires_at` |
-| `sign keygen`, `dev keygen` | where the private key is, and the `public_key` |
+| `sign keygen`, `dev keygen`, `secret keygen` | where the private key is, and the `public_key` |
 | `setup --quickstart`, `setup --ssh` | what it built: the `nodes`, `api`, `app`, the `context` file, `back_up` and `root_backup`, `stages` with their `seconds`, `next`, `teardown` and `warnings`; progress goes to stderr |
 | `setup --ssh MACHINES --remove` | an agent envelope: whether it was `confirmed`, each machine's `result` (`removed`, `clean`, `would_remove` or `failed`) and what it `found`, and whether this machine's state for the cluster was `deleted` or `kept` (`local`); without `--yes` it changes nothing, and `next` is the command with `--yes` |
 | `local`, `dev create`, `dev status`, `dev stop`, `dev start`, `dev destroy` | each node and its state, or what the command did to it |
@@ -568,8 +570,10 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
 - `relish setup`: Guided setup: detect or install bun, then write a starter config
 - `relish local <status|start|stop|destroy> [NODE]`: Manage a laptop cluster created by setup --quickstart
 - `relish init [DIR]`: Initialise a new cluster (generates CAs, age keypair, node identity)
-- `relish cluster`: Create a cluster of bare-metal appliances (`relish manual appliance`)
+- `relish cluster`: Create a cluster of bare-metal appliances (`relish manual appliance`), or export a cluster's configuration and import it into another
   - `relish cluster create --bare-metal --name <NAME> --operator <OPERATORS>... <DIRECTORY> <MACHINES>...`: Create a cluster for appliance machines: its PKI and admin token on this machine, and a seed per machine for an RBSEED stick
+  - `relish cluster export <DIRECTORY>`: Write the cluster's apps, scheduled jobs, namespaces, permissions and policies as `relish apply` TOML, to carry them to a fresh cluster. Changes nothing on the cluster, and says what it left out *(0.3.6, not in 0.3.5)*
+  - `relish cluster import <DIRECTORY>`: Apply a `relish cluster export` directory to this cluster *(0.3.6, not in 0.3.5)*
 - `relish image`: Appliance OS images: download, write to a disk, and seed machines
   - `relish image download`: Download the newest OS build for every architecture and check it against the release key
   - `relish image write <IMAGE> <DEVICE>`: Write a disk image (.raw or .raw.zst) onto a device, erasing it
@@ -637,7 +641,7 @@ See [deploy an app](01_deploy-an-app.md) and [coming from Kubernetes](09_kuberne
 - `relish fmt <PATH>`: Format a TOML config file with canonical ordering
 - `relish compile <PATH>`: Compile configs into a single resolved output
 - `relish diff <PATH_A> [PATH_B]`: Show structural diff between two configs
-- `relish import --file <FILES>...`: Convert Kubernetes YAML manifests to Reliaburger TOML
+- `relish import --file <FILES>...`: Convert Kubernetes YAML manifests or a Compose file to Reliaburger TOML
 - `relish export --file <FILE>`: Export Reliaburger TOML to Kubernetes YAML manifests
 
 ### Networking
@@ -765,6 +769,7 @@ See [security and access](10_security.md).
 - `relish secret`: Manage secrets (encrypt values for use in app configs)
   - `relish secret pubkey [DIR]`: Print the cluster's age public key (for `relish secret encrypt`)
   - `relish secret encrypt --pubkey <PUBKEY> [VALUE]`: Encrypt a plaintext value for use in app config ENC[AGE:...] fields
+  - `relish secret keygen --out <OUT>`: Write a new age key pair for `relish cluster export --seal-to` *(0.3.6, not in 0.3.5)*
   - `relish secret rotate`: Rotate the secret encryption key (start or finalise)
 - `relish ca`: Back up the cluster's root CA, check the backup, and rotate intermediates
   - `relish ca backup --from <FROM> --out <OUT>`: Re-seal a root CA backup to a new passphrase or age recipient

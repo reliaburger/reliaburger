@@ -1160,6 +1160,12 @@ published; a publication already submitted to Raft may still commit. A write
 timeout returns uncertainty rather than a refusal, and never authorises an
 automatic rerun.
 
+Applying a job file again, with no other version of its jobs applied in
+between, is a retry: it names the same operation and runs nothing new, so a
+client that timed out can safely send it again. Applying an earlier file after
+a later one (A, then B, then A again) is a new deployment: A's jobs run again
+and their definitions come back.
+
 The cron example works on a cluster as well as a standalone node. Once the
 apply publishes its apps, the leader registers each schedule as a durable
 definition and claims every matching UTC minute itself, so a leader change

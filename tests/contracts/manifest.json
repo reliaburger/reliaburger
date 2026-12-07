@@ -4459,6 +4459,18 @@
           ]
         },
         {
+          "id": "issue-2726-resident_code_is_locked_once_it_has_run",
+          "binary": "reliaburger",
+          "test": "bun::resident_code::tests::resident_code_is_locked_once_it_has_run",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/resident_code.rs",
+            "src/bin/bun.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-sesame-identity-tests-identity_dir_is_tmpfs_backed_under_root",
           "binary": "reliaburger",
           "test": "sesame::identity::tests::identity_dir_is_tmpfs_backed_under_root",
@@ -5177,6 +5189,17 @@
           "id": "legacy-ci-reliaburger-ebpf-a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries",
           "binary": "reliaburger::ebpf",
           "test": "a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts",
+          "binary": "reliaburger::ebpf",
+          "test": "a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts",
           "requires": [
             "linux-root-storage"
           ],
@@ -9054,6 +9077,71 @@
       ],
       "boundaries": [
         "A caller on another node may still reach the stopped old instance (ECONNREFUSED) until its view drops it; holding the stop until remote withdrawal receipts arrive is not claimed."
+      ]
+    },
+    {
+      "id": "issue-2714-blue-green-switch-keeps-a-healthy-backend",
+      "issue": 2714,
+      "promise": "A blue-green switch, and the rollback after it, keeps a healthy backend for the service in every node's service view and ingress route throughout, with both replicas pinned to one node.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with each new spec written straight to the council"
+      ],
+      "cases": [
+        {
+          "id": "issue-2714-blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node",
+          "binary": "reliaburger::cluster_failover",
+          "test": "blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "Blue does not begin retiring until the committed catalogue names every green backend healthy, or the 30 s patience runs out."
+      ],
+      "boundaries": [
+        "The in-process cluster runs without durable discovery, so it never fences an execution; the order against the leader's fence is pinned by the agent tests in src/bun/agent/tests/cutover.rs, not by this case."
+      ]
+    },
+    {
+      "id": "issue-2748-rolling-retires-the-last-old-instance-once-routed",
+      "issue": 2748,
+      "promise": "A rolling update retires the last old instance on its node only once the committed catalogue names every healthy replacement it started, on this node and healthy, or the 30 s patience runs out, so the leader's fence never leaves the catalogue with no healthy backend.",
+      "supported_paths": [
+        "One agent rolling a real redeploy, with the catalogue modelled: the fence drops an old instance at its first release ask, and a replacement enters only through a report"
+      ],
+      "cases": [
+        {
+          "id": "issue-2748-a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed",
+          "binary": "reliaburger",
+          "test": "bun::agent::tests::cutover::a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/bun/agent/tests/cutover.rs"
+          ]
+        },
+        {
+          "id": "issue-2748-a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires",
+          "binary": "reliaburger",
+          "test": "bun::agent::tests::cutover::a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/bun/agent/tests/cutover.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The last old instance does not begin its release before the catalogue routes to the replacements, unless the patience runs out."
+      ],
+      "boundaries": [
+        "The in-process cluster runs without durable discovery and never fences, so no cluster case covers the fence; earlier old instances retire without the wait, and the restoration of an aborted rollout does not wait."
       ]
     },
     {

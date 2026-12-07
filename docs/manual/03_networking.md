@@ -397,7 +397,10 @@ is never cut for being idle. If your app refuses a WebSocket upgrade (a 401 for 
 the client gets your status, headers and up to 64 KiB of the body, not a 502. A stopping instance drains its connections before it goes. A WebSocket
 still open when the drain timeout ends gets a Close frame with code 1001
 (Going Away), so a well-behaved client reconnects to another instance rather
-than reporting an error.
+than reporting an error. When the instance runs on a different node from the
+ingress the client came through, that Close comes as soon as the ingress node
+stops routing to the instance, before its drain timeout: the instance's own
+node stops it on its own clock.
 
 Your app sees the `Host` the client asked for (`web.example.com`, not the
 instance's own address), so absolute links, cookie domains and virtual hosts

@@ -38,15 +38,64 @@ if new_failed {
 for new_id in new_ids {
     self.ops.publish_new_backend(/* ... */).await;
 }
-// ...then drain and stop blue.
-for old_id in &existing {
-    self.retire_old_instance(old_id, deploy_config.drain_timeout).await;
-}
+// ...wait until the cluster routes to green, then retire all of blue.
+let outcomes = self
+    .cut_over(app_name, namespace, &routed, &existing, deploy_config.drain_timeout)
+    .await;
 ```
 
 `std::ops::ControlFlow` is a standard-library enum with two variants, `Continue` and `Break`, for a function whose caller needs to know whether to carry on. It reads better than a `bool` whose meaning you'd have to look up.
 
 The key insight: the abort doesn't need to "restore" anything. Blue was never touched. The routing table still points to blue. Aborting green is pure cleanup, which is why the closure that builds the `AbortedRollout` says nothing has retired.
+
+### Published isn't routed
+
+The 0.3.5 soaks polled a blue-green app through the ingress every 200 ms, with both replicas pinned to node 3 and the probe going in through node 1 ([#2714](https://github.com/reliaburger/reliaburger/issues/2714)). Every switch failed requests: ten 502s in 1.9 s in the quietest one, and 4 to 9 s of them in later passes. The 502s ended at the moment the probe first saw green. So for a few seconds node 1 had nowhere to send the request.
+
+"Publish green" meant node 3's routing table. Node 1 doesn't read that. It routes by the leader's endpoint catalogue, and Chapter 7 told how the catalogue learns about a new backend: from node 3's next state report, every five seconds by default, then the leader's next reconcile tick, then node 1's next placement poll. Blue left the catalogue by a faster road. Retiring blue starts with the producer release's early ask (Chapter 7's "Stopping only once nobody routes to it"), and the leader answers that by fencing blue's execution, which takes it out of the committed catalogue in the same Raft entry. No report needed. For one report interval or more the catalogue had neither, and node 3's own view lost both too, since a node routes to its own backends only once the catalogue lists them.
+
+When #1353 was fixed, the catalogue changed only through reports, and a report never showed blue stopping without green healthy beside it. The release's fence came later (#1355) and opened a second door that the argument didn't cover. Two replicas on two nodes would have hidden it, because each node's switch leaves the other node's replicas serving. Pinning both to one node, as the soak does, takes that cover away.
+
+The fix keeps the order the design always promised, on every node: green is in the cluster's routing before blue leaves any of it. `cut_over` waits before it retires anything:
+
+```rust
+pub(super) async fn cut_over(
+    &self,
+    app_name: &str,
+    namespace: &str,
+    replacements: &[(InstanceId, u16)],
+    old: &[InstanceId],
+    drain_timeout: std::time::Duration,
+) -> Vec<Result<(), BunError>> {
+    self.ops
+        .await_replacements_routed(app_name, namespace, replacements)
+        .await;
+    self.retire_old_instances(old, drain_timeout).await
+}
+```
+
+`await_replacements_routed` asks the agent loop every 250 ms, through a new `ReplacementsRouted` deploy op, and the loop answers from the newest committed catalogue the node has received. Every green instance must be there as a healthy backend on this node, at its host port, and, when the catalogue carries the execution, as that very instance. Why is node 3's own copy proof for node 1? Because the catalogue is one committed sequence. Once green is in it, every later catalogue that drops blue still has green, unless green itself fails. Node 1 may lag a view or two behind, but any view it gets that lacks blue has green.
+
+`replacements` is a slice of tuples, `&[(InstanceId, u16)]`: each element pairs an instance with its host port, like a Python tuple or a two-field C struct with no name. The closure that checks them uses `Option::is_none_or`, which answers `true` for `None` and runs the test on the value otherwise: "no execution recorded, or the recorded one is green". It's the mirror of the `is_some_and` from Chapter 7.
+
+The wait is bounded, as the release's own wait is. A leader that can't commit, a node that can't report, or ownership the node is unsure of costs the switch at most `REPLACEMENT_ROUTING_PATIENCE`, 30 seconds, and blue then retires as before, with a line in the log. A standalone node, or a cluster without durable discovery, has no catalogue to wait for and answers at once. The price on a healthy cluster is one report interval or so added to every switch. That's the time the old code spent serving 502s.
+
+The wait has a precondition, and the cluster test found it missing. The catalogue marks a backend healthy only when its node reports the instance `Running`, and Chapter 7's fix for #1353 promotes a published replacement to `Running` in the report only while its supervisor state is `Starting` or `HealthWait`. The rolling path moves its replacement to `Starting` before it starts the container. Blue-green never did: green stayed `Preparing`, the report called it unknown, and no catalogue named it healthy until finalisation, after blue had gone. On the three-node test cluster, which never fences, that alone left both fleets unhealthy in the other nodes' views for about four seconds per switch. With the fence it would have done worse: `cut_over` would have waited out its whole patience every time and then retired blue into the same gap. Green now goes to `Starting` before its start, exactly as a rolling replacement does.
+
+A rollback takes the same road. `relish rollback` redeploys the earlier spec, and under `strategy = "blue-green"` that's another switch, with the previous version as green.
+
+A rolling update has the same gap at its last step ([#2748](https://github.com/reliaburger/reliaburger/issues/2748)). Take one replica. The replacement is `Starting` and published, so node 3's next report would name it healthy, but retiring the old instance fences it out of the catalogue first, and for up to a report interval no node has a backend. Two replicas pinned to one node reach the same moment when the second old instance retires. Earlier steps are safe, since an old sibling still serves, so `rolling_redeploy` waits only before the last old instance on its node goes:
+
+```rust
+if retired + 1 == existing.len() {
+    self.await_rolled_replacements_routed(app_name, namespace, spec, &started)
+        .await;
+}
+```
+
+`await_rolled_replacements_routed` hands every healthy replacement started so far, with its host port, to the same `await_replacements_routed` the cut-over uses, with the same 30-second patience. The batch of surplus old instances that a scale-down retires after the loop waits the same way, since it holds the last one too. Both paths build their list with `routable_replacements`, which gives nothing for a portless app: no backend, nothing for the catalogue to route.
+
+Nobody had seen this one fail. The three-node test for #1353, `one_replica_rollout_keeps_a_healthy_backend_on_every_node`, passes either way, because the in-process cluster never fences. So the test models the catalogue instead. `FencingCatalogue` in `src/bun/agent/tests/cutover.rs` takes an old instance out at its first release ask, as the leader's fence does, and lets a replacement in only through a report, which lands only while the rollout waits for one: the worst case for a rollout that finishes inside a report interval. The test then runs a real rolling redeploy on an agent, with every deploy op answered by the agent except the catalogue's, and the model must never be left with no healthy backend. Without the wait it was, at the one-replica rollout's only retirement and at the pinned pair's second.
 
 There's one exception to "green beside blue". A managed volume must never have two writers, so a volume app rolls stop-first even under `strategy = "blue-green"`: `blue_green_volume_app_redeploys_stop_first` pins it.
 
@@ -233,6 +282,19 @@ let measured = match instance.cgroup.and_then(|path| cgroups.read(path)) {
 This also fixes the limit the last section admitted. A cgroup holds every process in the container, so a shell's children, nginx's workers and gunicorn's forks all count now.
 
 Two tests pin it. A unit test points an instance's cgroup at a temporary directory with a hand-written `cpu.stat` and `memory.current`, and checks that the samples come from there and not from the test's own pid. And a runc test in the Linux suite, `runc_a_spinning_container_reads_busy_through_its_cgroup`, starts a container running `while :; do :; done` and reads it both ways: through its cgroup it's about one core, and through the pid runc reports it's nearly idle. That second number is the bug, measured.
+
+The next soak, on a build with that fix, still sat at one replica. The CPU now reached the leader. The autoscaler just never looked at it, because of how a short window meets a per-minute rollup. Each node rolls up a minute once it's over and stamps it with the minute's *start*: the rollup for 12:00:00 to 12:01:00 says 12:00:00, and it leaves the node a little after 12:01:00. The autoscaler counted only stamps after `now - evaluation_window`. With the soak's `evaluation_window = "60s"`, at 12:01:10 that's anything after 12:00:10. The newest minute anywhere says 12:00:00, so a 60-second window was always empty. The app read as having no data yet, every tick, forever. The default five-minute window, and the three-minute one in the cluster test, hid it, because they always reach back past at least one complete minute.
+
+So the window now reaches one rollup further back, in `rollup_window_start`:
+
+```rust
+fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
+    now.saturating_sub(window.as_secs())
+        .saturating_sub(crate::mayo::rollup_generator::DEFAULT_ROLLUP_WINDOW_SECS)
+}
+```
+
+`saturating_sub` stops at zero instead of wrapping around, which unsigned subtraction in C would do. A 60-second window now reads the newest complete minute, and never the one before it. The test that pins it, `a_one_minute_window_reads_the_newest_complete_minute`, uses fixed clock values, so it doesn't depend on when it runs. A second test, `a_one_minute_window_scales_on_the_minute_a_node_just_rolled_up`, stamps a rollup the way a node does and reads it back through the store with the soak app's numbers: 50m pinned at its limit is 100% of its request.
 
 ### What about zero?
 
@@ -886,6 +948,53 @@ It paid again on its first CI run, less politely. It passed in our VM and failed
 
 The frontend answering while the backend stayed out of reach was already a hint. Container to container traffic leaves one veth and enters another, so the host *forwards* it, and GitHub's runner has Docker installed. Docker sets the iptables FORWARD policy to DROP (so does ufw). Setting `iptables -P FORWARD DROP` in the VM reproduced the failure, and this time the test explained itself: all five containers running, the frontend's log saying `dial tcp 127.128.202.174:6379: i/o timeout`. Name resolution worked. The packets died between two containers. We couldn't fix it in our own nftables table, because netfilter doesn't work that way: an accept in one table just hands the packet to the next table on the same hook, and a drop anywhere is final. So `setup_container_network` now makes sure iptables' own FORWARD chain accepts what our `veth-…` interfaces send, and replies or DNATed published-port traffic towards them, ahead of whatever policy the host has. Every Ubuntu box with Docker or ufw would have hit this on day one. Better it was a CI runner.
 
+### Compose: the same report, a different walk
+
+More home labs have a `compose.yaml` than a Helm chart, so the next way in was obvious (#2110). `relish import -f compose.yaml` writes TOML and the same converted, approximated and dropped report, and `looks_like_compose` picks the importer the way `relish apply` picks Kubernetes: a top-level `services:` line and no `apiVersion:`.
+
+The Kubernetes importer taught us what goes wrong first. It read typed structs, and every field serde didn't map was a field the report never mentioned, until the walk over `serde_json::to_value` caught up with them. Compose has no `k8s-openapi`. There's a JSON Schema, but a typed model of it would have the same blind spot the first Kubernetes importer had. So the Compose importer never builds structs. It reads the file as a `yaml_serde::Value`, applies `<<: *anchor` merges with `Value::apply_merge`, and goes through each service's keys in one `match`:
+
+```rust
+match key {
+    _ if key.starts_with("x-") => {}
+    "image" => match scalar_string(value) {
+        Some(image) => app.image = Some(image),
+        None => self.drop_key(resource, key, "isn't a string"),
+    },
+    "entrypoint" => /* ... */,
+    "command" => /* ... */,
+    // ... one arm per key we map ...
+    other => self.drop_key(resource, other, unsupported_reason(other, &service.key)),
+}
+```
+
+The last arm is the whole design. A Rust `match` must cover every value, and for a `&str` that means a catch-all; here the catch-all reports instead of ignoring. A key nobody planned for, `cap_add` or something Compose adds next year, can only land in the report. The first arm is a *guard* (`_ if ...`): a pattern that matches anything, but only when the condition holds. Compose ignores `x-*` keys because they only hold YAML anchors, so we do too.
+
+The test side leans on that. The issue asked for a test per unsupported key, and forty near-identical functions would bury the point, so a `macro_rules!` macro writes them, one line each:
+
+```rust
+unsupported_service_key! {
+    cap_add_is_reported: "cap_add" => "    cap_add: [NET_ADMIN]\n",
+    a_named_network_is_reported: "networks media" => "    networks: [media]\n",
+    deploy_resources_are_reported: "deploy.resources" => "    deploy:\n      resources:\n        limits: {memory: 512M}\n",
+    // ...
+}
+```
+
+`macro_rules!` is Rust's pattern-matching macro: its rule `$($test:ident: $key:literal => $extra:literal,)*` matches each line as an identifier, a string, `=>` and another string, and the body inside `$( ... )*` is repeated once per match, at compile time, before type checking ever sees it. Each line becomes a `#[test]` with its own name, so a failure says which key went quiet. Six snapshot tests cover real files (a web app with Postgres and a migration, Docker's WordPress sample, a linuxserver.io media stack, every shape of health check, env files, the long forms), and one more feeds every fixture's TOML back through `Config::parse` and `validate()`: an importer whose output `relish apply` refuses hasn't imported anything.
+
+#### `depends_on`, honestly
+
+`depends_on` was the key we most wanted to map and mostly can't. Reliaburger has no start-up graph between apps. It starts them independently, routes to an app only once its health check passes, and restarts an instance that exits. Most Compose files use `depends_on` to paper over exactly the race those three things handle, but not all of them: an app that exits on its first failed connection and never retries will crash-loop until the database is up. That's a behaviour change, and the report says it in the app's own words: `web must retry until db answers`.
+
+There is one ordering, though, and it matches one Compose idiom exactly. A job with `run_before = ["app.web"]` must succeed before web's new revision goes out, and Compose's `condition: service_completed_successfully` means "this one-shot must finish first". That's a migration in both worlds. So the importer looks at every `depends_on` before it converts anything, and a service that something waits for that way becomes a `[job.migrate]` with `run_before` naming everything that waits. We considered the other obvious trick, an init container that loops until the database's port answers, and left it out. It needs a shell and `nc` in some image, it guesses the port, and it writes behaviour the user never asked for. A dropped line with a reason is more honest than a wait loop that looks like a translation.
+
+#### Two things we chose not to do
+
+Interpolation. `${POSTGRES_PASSWORD}` and `${PUID:-1000}` are everywhere in real files, and Compose fills them in from the shell and a `.env` file at `docker compose up`. The importer could read `.env` too, but then the TOML would depend on whose machine ran the import, and a secret from the shell would end up in a file someone commits. So it leaves the text as written, turns `$$` into `$` (Compose's escape) and names every string that uses a variable.
+
+Ports. A Compose service with no `ports` is still reachable on every port by its neighbours, because they share a bridge network. A Reliaburger app is reachable only on its `port`. The importer could guess 5432 for anything called `postgres`, but a guess that's right nine times in ten is the tenth user's mystery outage. It warns instead, and the TOML is one line short until someone adds it.
+
 ### Export: the reverse direction
 
 `relish export` reads a TOML config and produces multi-document K8s YAML. Each app becomes a Deployment + Service (or DaemonSet). Ingress, HPA, ConfigMap, and Secret resources are added when the relevant config sections exist.
@@ -970,6 +1079,8 @@ The other half was making `--strict` symmetrical. `relish export --strict` now e
 
 **Test the order, not just the outcome.** Blue-green's whole promise is an order: every green instance healthy and published before any blue instance stops. A test that only checks the end state (green running, blue gone) passes for a rollout that stopped blue first and caused an outage on the way. `blue_green_publishes_green_before_stopping_blue` holds an in-flight request on a blue instance, so blue can't finish draining, and checks that green is already published while blue still serves.
 
+**Published where?** That test checks green is in the node's own routing table, and for a year that was all "published" meant. Other nodes route by the leader's catalogue (#2714). `the_cut_over_begins_retiring_blue_only_once_green_is_routed` drives `cut_over` against scripted loop answers, three "not yet" and then "routed", and checks that `BeginRetire` comes only after the last ask. `green_counts_as_routed_only_once_the_committed_catalogue_names_it_healthy` feeds a real consumer five catalogues: green missing, unhealthy, on another node, from another execution, and finally healthy, and only the last one counts. `the_wait_for_green_to_be_routed_gives_up_at_its_patience` pins the bound on a paused clock. `a_published_green_instance_is_starting_while_blue_drains` holds blue's drain open and checks green is `Starting` once it's published; it said `preparing` before the fix. The cluster test, `blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node`, switches a pinned two-replica app from v1 to v2 and back on three real nodes, sampling every node's view and ingress route every 50 ms, and no sample may lack a healthy backend. It guards the report path, and on its first run it failed: about four seconds per switch in which the two other nodes listed all four backends, none healthy. That's how the `Preparing` green came to light. It can't catch the fence, though: the in-process cluster runs without durable discovery, so it never fences anything, which is why the order lives in the agent tests. The rolling tests, `a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed` and `a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires`, go one step further than scripted answers: they model what the fence and the reports do to the catalogue, and check the catalogue, not the order of the calls.
+
 **Hysteresis is not optional.** The first autoscaler version scaled down as soon as the metric dropped below target. It oscillated wildly. CPU drops, scale down, CPU spikes, scale up, CPU drops, scale down. The hysteresis threshold (scale down only below target * 0.8) eliminated the oscillation. The cooldown (3 minutes between scale events) added stability. Both are required. Neither is clever -- they're standard control theory, applied.
 
 **`toml_edit` was overkill for formatting.** We initially used `toml_edit` to preserve comments during formatting. It works, but the comment-preserving reserialisation introduced subtle ordering bugs that were painful to debug. We switched to a simpler approach: parse with `toml`, reserialise with canonical section ordering, accept that comments are lost. For machine-generated configs (which is what `relish compile` produces, and what Lettuce processes), comment loss is irrelevant. For hand-edited configs, `relish lint` validates without reformatting.
@@ -990,7 +1101,7 @@ Six features, and nearly all of them turn out to be pure functions hiding inside
 
 ### Unit tests by feature
 
-- **Blue-green**: the deploy worker against `MockGrill` (`blue_green_redeploy_swaps_to_the_green_fleet`, `blue_green_publishes_green_before_stopping_blue`, `blue_green_rolls_back_when_green_fails_its_probe`, `blue_green_volume_app_redeploys_stop_first`), plus the new state-machine transitions (`StartingGreen`, `HealthCheckingGreen`, `RoutingSwitching` and their failure paths).
+- **Blue-green**: the deploy worker against `MockGrill` (`blue_green_redeploy_swaps_to_the_green_fleet`, `blue_green_publishes_green_before_stopping_blue`, `blue_green_rolls_back_when_green_fails_its_probe`, `blue_green_volume_app_redeploys_stop_first`), the cut-over's order in `src/bun/agent/tests/cutover.rs` (green must be in the committed catalogue, healthy, before blue begins retiring, and the wait gives up at its patience), a three-node switch and rollback in `tests/cluster_failover.rs` (`make test-cluster`), plus the new state-machine transitions (`StartingGreen`, `HealthCheckingGreen`, `RoutingSwitching` and their failure paths).
 - **Autoscaling**: `compute_desired` with hysteresis and cooldown is the heart of it (scale-up, scale-down-only-below-threshold, clamping to min/max, oscillation), plus config parsing and the `AutoscaleTracker` baseline/override logic, and the metric mapping: `cpu`/`memory` to the collector series, utilisation of the request (or of one core), and refusing unsupported metrics or memory scaling without a request.
 - **WebSocket**: header detection edge cases (case-insensitive, multi-value `Connection`, opt-in routes) and the 4-byte close frame.
 - **Config tooling**: compilation and defaults merging, `fmt` idempotency and section ordering, structural `diff`.

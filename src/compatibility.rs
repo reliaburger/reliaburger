@@ -345,11 +345,15 @@ pub struct Compatibility {
 /// (`DesiredState::unschedulable`) and in `RaftRequest::Unschedulable`: no
 /// node that could run a host app has its port free (#2611).
 ///
-/// 0.4.0 (63/79): one bump for the whole release, made by its first wire or
-/// state change. Each later 0.4.0 change adds its line below this one.
+/// 0.3.6 (63/79): one bump for the whole release, made by its first wire or
+/// state change. Each later 0.3.6 change adds its line below this one.
 /// The node's egress ownership checkpoint (`egress-owners.checkpoint`,
 /// schema 3) records each owner's sidecar cgroups, and refuses a schema 2
 /// checkpoint (#2693).
+/// `DeploymentRecord` carries a `sequence`, the order deployments began in,
+/// so a re-apply of an earlier manifest after a later one is a new
+/// deployment; the record refuses unknown fields, so an older replica can't
+/// read it (#2637).
 /// A process owner's exec helper record carries `stdio`, the stdio a
 /// streaming exec handed in, and refuses unknown fields; owners take an
 /// `attach` request with descriptors beside it. On the wire, `POST /v1/exec`

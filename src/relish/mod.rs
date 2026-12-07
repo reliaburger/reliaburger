@@ -12,6 +12,7 @@ pub mod ca_cmd;
 /// The binary (`src/bin/relish.rs`) handles argument parsing and exit codes;
 /// this module handles everything else.
 pub mod client;
+pub mod cluster_export;
 pub mod command_reference;
 pub mod commands;
 pub mod compile;
@@ -42,6 +43,10 @@ pub mod k8s_export;
     clippy::single_match
 )]
 pub mod k8s_import;
+// Compose import shares the Kubernetes importer's report, and `relish
+// import` only exists with the `kubernetes` feature.
+#[cfg(feature = "kubernetes")]
+pub mod compose_import;
 pub mod lease_cmd;
 pub mod local_context;
 pub mod machines;
@@ -519,6 +524,10 @@ pub enum RelishError {
     /// The master key or security state `relish init` wrote couldn't be read.
     #[error(transparent)]
     SecurityFiles(#[from] crate::sesame::bootstrap::BootstrapError),
+
+    /// A cluster export couldn't be written, read or imported (#2108).
+    #[error(transparent)]
+    ClusterExport(#[from] cluster_export::ExportError),
 }
 
 /// The command that creates the local cluster `name`.

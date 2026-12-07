@@ -10153,6 +10153,156 @@ ends every turn at its deadline, and with the unread pipe the 100 ms
 sleep takes 100 ms. The hollow fleet calls `diag::start()` too, so its
 numbers measure the cluster, not the disk its logs go to.
 
+#### The code that wasn't there
+
+0.4.0's train failed two fast soak passes in a row on one slow turn each
+(#2726). Same shape as before: a turn bounded by
+`timeout_at(turn_deadline)` ran 270 to 560 ms past the deadline, so the
+timer fired late, so nothing was driving tokio's timers. The watchdog
+caught both. And this time, no worker was in a syscall at all:
+
+```
+bun:   tid 280339 tokio-rt-worker D wchan=folio_wait_bit_common syscall=not in a syscall [ran the agent loop]
+bun:     folio_wait_bit_common+0x17c/0x3f8
+bun:     filemap_fault+0x5fc/0x998
+bun:     ...
+bun:     el0_ia+0x6c/0x238
+bun:   tid 280340 tokio-rt-worker D wchan=folio_wait_bit_common syscall=not in a syscall
+```
+
+Read it from the bottom. `el0_ia` is arm64's handler for an *instruction
+abort* from user space: the CPU tried to fetch the next instruction and
+the page wasn't there. `filemap_fault` is the kernel reading that page
+in from the file it maps, and `folio_wait_bit_common` is it waiting for
+the disk. Which file? Bun's own executable. Both of Bun's runtime
+workers were stuck waiting to read Bun's code back from a disk that was
+busy with journal commits.
+
+Why wasn't it there? A program's code is a file mapping like any other.
+The kernel reads each page in the first time it runs, and when memory
+runs short it can drop that page again, because it can always read it
+back from the file. Swap doesn't come into it. The node was a 2 GiB VM
+that had just taken over a powered-off node's singletons, with 35 to
+68 MB free and no swap, so the kernel couldn't page out anonymous
+memory, and took file pages instead: page cache, and Bun's text. The
+soak's inventories show Bun's file-backed memory falling from 80 MiB to
+45 MiB in four minutes.
+
+Our blocking-call rule can't catch this, and nothing like it could. No
+line of Bun's code blocks. Any instruction can fault.
+
+The cure is old. corosync and keepalived lock their memory, because a
+heartbeat mustn't wait on a disk to run its own code. Linux gives us
+`mlock2(addr, len, MLOCK_ONFAULT)`: the pages in that range stay
+resident once they've been touched, and pages never touched are never
+read in. Locking the whole binary with plain `mlock` would read all of
+it in at once, a few hundred megabytes of code Bun mostly never runs.
+`MLOCK_ONFAULT` keeps what Bun actually uses, about 80 MiB, which is the
+steady state the soak's snapshots show.
+
+Which ranges? `/proc/self/maps` lists every mapping of the process, one
+line each:
+
+```
+aaaab0000000-aaaab4c00000 r-xp 00000000 fd:01 1048601   /usr/local/bin/bun
+aaaab4c00000-aaaab5600000 r--p 04c00000 fd:01 1048601   /usr/local/bin/bun
+aaaab5600000-aaaab5680000 rw-p 05600000 fd:01 1048601   /usr/local/bin/bun
+aaaac0000000-aaaac2000000 rw-p 00000000 00:00 0         [heap]
+```
+
+`src/bun/resident_code.rs` parses that into `Mapping` values and keeps
+the ones whose path is the executable (`/proc/self/exe` names it the same
+way, ` (deleted)` mark and all after a self-upgrade) and whose
+permissions are `r-xp`, the code, or `r--p`, the read-only data the code
+reads constantly: string literals, jump tables, the unwinding tables.
+The writable data and the heap stay out; without swap they're resident
+anyway. The call itself is the first time this book has called a C
+function that takes a raw address:
+
+```rust
+// SAFETY: mlock2 reads and writes no user memory. It only marks the
+// pages of [start, start + length) to stay resident once faulted in.
+// The range is one of this process's own mappings, read from
+// /proc/self/maps just now; if it had been unmapped since, the kernel
+// returns ENOMEM rather than touching anything.
+let result = unsafe { libc::mlock2(start as *const libc::c_void, length, libc::MLOCK_ONFAULT) };
+```
+
+`start as *const libc::c_void` turns a `usize` into a raw pointer, Rust's
+`const void *`. Making a raw pointer is safe in Rust; it's dereferencing
+one that isn't, and the compiler can't know that `mlock2` never does. So
+every call through `libc`'s declarations is `unsafe`, and the
+`// SAFETY:` comment is where we say why our call keeps the promise the
+compiler couldn't check. A C programmer writes the same call and the
+same reasoning, minus the place to put it.
+
+Locking needs `CAP_IPC_LOCK`, or a big enough `RLIMIT_MEMLOCK`. Bun runs
+as root under both of its systemd units with no capability dropped, so
+the limit doesn't apply, and neither unit needed `LimitMEMLOCK=`. A Bun
+run without the capability, on a laptop say, gets one line saying its
+code can be paged out, and runs on exactly as before. Startup never
+fails over it. Only the node agent locks: `bun testapp` and the
+appliance's steps have no loop to protect, and a lock doesn't survive
+`fork` or `exec`, so neither the process owners Bun starts nor the
+binary an upgrade starts inherit it. The new Bun locks its own.
+
+The gated test, `resident_code_is_locked_once_it_has_run`, does the real
+thing in its own process under `make test-linux`: it locks the test
+binary's code, then reads `/proc/self/smaps`, which breaks each mapping
+down, and expects the text mapping's `Locked:` line to be above zero.
+The parser's tests run everywhere, on a fixture with a heap, a stack, a
+shared mapping and libc in it, to check only the two right lines are
+picked.
+
+The same snapshot held a red herring, and we followed it for a while. One
+more thread was in `D`, in `fsync` of a command collection's
+`retired-commands` directory, and it was named `tokio-rt-worker`. That
+reads as a runtime worker doing blocking I/O, the #2565 bug all over
+again. It wasn't. `prune_retired_commands` does all its file work inside
+`spawn_blocking`, and the rule from the last sections agrees. The thread
+was from tokio's blocking pool, which tokio names exactly as it names its
+workers. The snapshot listed 109 threads named `tokio-rt-worker`. The two
+workers were the first two by thread id; the other 107 were the pool.
+
+A diagnostic that can mislead you is worse than none, so Bun now names
+its own threads. `src/bun/runtime_threads.rs` builds the runtime with
+`thread_name_fn`, a closure tokio calls once per thread it starts:
+
+```rust
+let started = Arc::new(AtomicUsize::new(0));
+builder
+    .worker_threads(workers)
+    .thread_name_fn(move || {
+        if started.fetch_add(1, Ordering::Relaxed) < workers {
+            WORKER_THREAD_NAME.to_string()
+        } else {
+            BLOCKING_THREAD_NAME.to_string()
+        }
+    })
+```
+
+Tokio starts every worker while the runtime is being built, before any
+task exists to reach the blocking pool, so the first `workers` names go
+to the workers and everything after is the pool: `tokio-rt-worker` and
+`tokio-blocking`. The closure must be callable from any thread and more
+than once (`Fn + Send + Sync`), so the counter lives in an `Arc` and
+changes through an atomic, not a `mut` variable. `move` hands the closure
+its own clones of `started` and `workers`. Two tests run tasks and
+`spawn_blocking` closures on a two-worker runtime and check each ran on
+a thread with the right name. The one way round it is `block_in_place`,
+which hands a worker's queue to a fresh pool thread; Bun's code doesn't
+call it.
+
+And the snapshot now says the rest in so many words. Each thread line
+carries `majflt=N` from its `stat`, the major faults it has taken, each
+one a page it waited for from disk. The block opens with
+`/proc/pressure/memory` and `/proc/pressure/io`, the kernel's pressure
+stall information: the share of the last 10, 60 and 300 seconds in which
+some (or all) tasks were waiting for memory or for I/O. A worker in
+`filemap_fault` with a climbing fault count, under memory pressure, is
+paged-out code. We'd rather the next one says so than leaves us reading
+`el0_ia` out of a stack.
+
 #### The lock that went to the back of the queue
 
 The 24-hour memory run of the published 0.2.6 (#1417) logged a different

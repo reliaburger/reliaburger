@@ -1277,3 +1277,111 @@ async fn a_crash_write_never_overwrites_a_later_restart_record() {
     assert_eq!(restarts.count, 3);
     assert!(restarts.due_at_unix_ms.is_some());
 }
+
+/// #2727: the firewall sync binds each running sidecar's cgroup on every
+/// tick. Asking runc for it is a journalled `runc state` with an fsync, so
+/// it's asked once and remembered while the sidecar runs.
+#[tokio::test]
+async fn a_running_sidecars_cgroup_is_read_from_the_runtime_once() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let proxy = id(PROXY);
+    grill.set_workload_cgroup(&proxy, 4101);
+
+    for _tick in 0..3 {
+        assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4101));
+    }
+    assert_eq!(grill.workload_cgroup_reads(&proxy), 1);
+}
+
+/// A sidecar the runtime has no cgroup for yet (still starting) has
+/// nothing to remember, so the next sync asks again.
+#[tokio::test]
+async fn a_sidecar_with_no_cgroup_yet_is_asked_about_again() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let proxy = id(PROXY);
+
+    assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), None);
+    grill.set_workload_cgroup(&proxy, 4101);
+    assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4101));
+    assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4101));
+    assert_eq!(grill.workload_cgroup_reads(&proxy), 2);
+}
+
+/// A sidecar restarted alone runs in a new cgroup: the one remembered goes
+/// when it exits, and its successor's is read once.
+#[tokio::test]
+async fn a_sidecar_restarted_alone_has_its_new_cgroup_read() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let proxy = id(PROXY);
+    grill.set_workload_cgroup(&proxy, 4101);
+    assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4101));
+
+    grill.set_state(&proxy, ContainerState::Stopped);
+    agent.check_apps().await;
+    assert_eq!(agent.sidecars.cgroup_of(&proxy), None, "it exited");
+    agent.relaunch_due_sidecars_to_completion().await;
+    grill.set_state(&proxy, ContainerState::Running);
+    grill.set_workload_cgroup(&proxy, 4202);
+
+    for _tick in 0..3 {
+        assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4202));
+    }
+    assert_eq!(grill.workload_cgroup_reads(&proxy), 2);
+}
+
+/// An app that crashes restarts with its sidecars, each in a new cgroup.
+#[tokio::test]
+async fn a_sidecar_restarted_with_its_app_has_its_new_cgroup_read() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, proxy) = (id(WEB), id(PROXY));
+    grill.set_workload_cgroup(&proxy, 4101);
+    assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4101));
+
+    grill.set_state(&web, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+    assert_eq!(
+        agent.supervisor.get_instance(&web).unwrap().state,
+        ContainerState::Running
+    );
+    grill.set_state(&proxy, ContainerState::Running);
+    grill.set_workload_cgroup(&proxy, 4303);
+    assert_eq!(
+        agent.sidecars.cgroup_of(&proxy),
+        None,
+        "restarted with its app"
+    );
+
+    assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4303));
+    assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4303));
+    assert_eq!(grill.workload_cgroup_reads(&proxy), 2);
+}
+
+/// A restarted Bun remembers nothing: an adopted sidecar's cgroup is read
+/// once, on the first sync after adoption.
+#[tokio::test]
+async fn an_adopted_sidecars_cgroup_is_read_once_after_a_bun_restart() {
+    let records = tempfile::tempdir().unwrap();
+    let (first, _grill, _) = deployed_with_records(records.path()).await;
+    drop(first);
+    let (mut agent, grill) = restarted_agent(records.path());
+    for instance in [WEB, PROXY, LOGS] {
+        grill.set_adopt_result(&id(instance), true);
+    }
+    assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 1);
+    let proxy = id(PROXY);
+    grill.set_workload_cgroup(&proxy, 4101);
+
+    for _tick in 0..3 {
+        assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4101));
+    }
+    assert_eq!(grill.workload_cgroup_reads(&proxy), 1);
+}

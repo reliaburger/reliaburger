@@ -95,6 +95,9 @@ pub struct MockGrill {
     /// Cgroup ids a workload cgroup read names, for a test on a host that
     /// can't resolve a real cgroup path.
     workload_cgroups: Arc<Mutex<HashMap<InstanceId, u64>>>,
+    /// How many times each instance's workload cgroup was read. On runc
+    /// every read is a journalled `runc state`, with an fsync (#2727).
+    workload_cgroup_reads: Arc<Mutex<HashMap<InstanceId, usize>>>,
     /// Per-instance pid delays, on top of `pid_delay`.
     instance_pid_delays: Arc<Mutex<HashMap<InstanceId, std::time::Duration>>>,
     /// Make pid reads fail, as an owner that doesn't answer does.
@@ -196,6 +199,7 @@ impl Default for MockGrill {
             workload_cgroup_delay: Arc::default(),
             prompt_workload_cgroup_reads: Arc::default(),
             workload_cgroups: Arc::default(),
+            workload_cgroup_reads: Arc::default(),
             instance_pid_delays: Arc::default(),
             fail_pid: Arc::default(),
             fail_create: Arc::default(),
@@ -652,6 +656,16 @@ impl MockGrill {
             .insert(instance.clone(), cgroup_id);
     }
 
+    /// How many times `instance`'s workload cgroup has been read.
+    pub fn workload_cgroup_reads(&self, instance: &InstanceId) -> usize {
+        self.workload_cgroup_reads
+            .lock()
+            .unwrap()
+            .get(instance)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Make every pid read fail, as a runtime that can't say does.
     pub fn set_fail_pid(&self, fail: bool) {
         self.fail_pid.store(fail, Ordering::SeqCst);
@@ -1094,6 +1108,12 @@ impl super::Grill for MockGrill {
     }
 
     async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {
+        *self
+            .workload_cgroup_reads
+            .lock()
+            .unwrap()
+            .entry(instance.clone())
+            .or_default() += 1;
         let prompt = {
             let mut prompt = self.prompt_workload_cgroup_reads.lock().unwrap();
             let answer_at_once = *prompt > 0;

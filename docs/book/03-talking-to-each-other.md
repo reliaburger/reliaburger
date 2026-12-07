@@ -1192,6 +1192,38 @@ if terminated {
 
 When `select!` returns, it has dropped the losing future, and with it the borrow, so the writes after it compile. One limit remains, and the code says so: the splice copies bytes, not frames, so a deadline that lands in the middle of a backend frame leaves the client half a frame and then a Close. It sees a protocol error, which is what it saw before.
 
+That covered every WebSocket whose backend ran on the ingress's own node. The soak found the other half ([#2712](https://github.com/reliaburger/reliaburger/issues/2712)). Its probe holds one WebSocket open through node 1's ingress to a podinfo app with `drain_timeout = "5s"`, and rolls the app every cycle. Every close from an instance on node 1 was a Close 1001. Every close from an instance on node 2 was a bare EOF. Node 2's own log said why: `stopping default__soak-ws-1 before every node confirmed it is withdrawn`, three seconds before the probe saw its EOF.
+
+Two clocks were running. Node 2, which runs the backend, retires it by waiting for two things at once: its own drain, which lasts the app's `drain_timeout`, and every other node's receipt that it has dropped the backend, which it waits five seconds for at most. Node 1 drops the backend from its routing table as soon as the leader's new catalogue reaches it, and drains it for `CONSUMER_DRAIN_TIMEOUT`, 30 seconds. Node 1's receipt only goes out once that drain has finished, and an open WebSocket keeps the drain going. So node 2 gave up waiting after five seconds, stopped the container, and the WebSocket died 25 seconds before node 1 would have sent its 1001.
+
+There were two ways out. Node 2 could keep the instance until every remote drain had finished. But node 1 doesn't know node 2's `drain_timeout`: it isn't in the catalogue, and putting it there means a new field on the wire, on disk and on every node, just so node 1 can guess at node 2's deadline. Or node 1 could stop holding WebSockets to a backend another node is about to stop. We picked the second. When the consumer drops a backend that another node runs, it closes that backend's WebSockets at once, with 1001, and leaves its ordinary HTTP requests to the 30-second drain:
+
+```rust
+let remote: Vec<String> = remote.difference(&local).cloned().collect();
+self.drains.close_websockets(&remote).await;
+```
+
+`difference` is `BTreeSet`'s set difference. It borrows both sets, so it yields `&String`s, and `.cloned()` turns them into owned `String`s for the `Vec`. The `local` set is there for safety: if any view marks an instance as one this node runs, it's left out. That instance belongs to this node's own deploy, which drains it for the app's `drain_timeout` and sends 1001 at that deadline, as it always has.
+
+Is that the same treatment the local backend gets? Not quite, and it can't be: the local WebSocket gets the full `drain_timeout` before its 1001, the remote one gets none. But both now end with a Close frame sent before the backend goes, and that's the promise a client cares about. The order isn't left to timing either. Node 2 waits for node 1's receipt, and node 1 can only send it once the WebSocket has closed, so unless node 2's patience runs out first, the 1001 is out before the stop. Closing early also gets the receipt to node 2 sooner, so a roll of a WebSocket app stops tripping that patience at all.
+
+How do you close the WebSockets and leave HTTP alone, when both watch the same drain? The drain tracker's entry now holds two cancellation tokens. `terminate` is the one the deadline fires, and HTTP requests watch it. `websockets` is made with `terminate.child_token()`, and the WebSocket splice watches that one instead:
+
+```rust
+fn active() -> Self {
+    let terminate = CancellationToken::new();
+    Self {
+        // ...
+        websockets: terminate.child_token(),
+        terminate,
+    }
+}
+```
+
+A child token is cancelled when its parent is, so the deadline still ends a WebSocket. It can also be cancelled on its own, which leaves the parent alone. Notice the field order: `websockets` comes before `terminate` in the struct literal, because `terminate` *moves* into the struct, and after that line we can't call `child_token()` on it any more. Swap the two lines and the compiler refuses with "borrow of moved value". In Go you'd copy the pointer and never notice; in Rust the move is explicit, so the order of the fields matters.
+
+The test that pinned it was a small change to an existing one. `durable_consumer_waits_for_http_and_websocket_release_then_recovers_receipt_retry` used to assert that withdrawing a remote backend cancelled nothing; now it asserts that the WebSocket's token is cancelled and the HTTP request's isn't, and it failed until the fix went in. `withdrawing_a_local_backend_leaves_its_websockets_to_the_local_drain` checks the other side. `closing_a_draining_backends_websockets_sends_close_1001_at_once` drives a real WebSocket through the proxy: a 30-second drain, then `close_websockets`, and the client must read exactly the 1001 frame within two seconds.
+
 ### Rate limiting
 
 Each client gets a token bucket. Tokens refill at a configured rate (requests per second). When the bucket is empty, the request gets a 429 Too Many Requests response with a `Retry-After` header telling the client exactly when to retry.
