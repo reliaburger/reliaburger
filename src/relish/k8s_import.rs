@@ -1682,7 +1682,8 @@ fn resource_range_from(
 // ---------------------------------------------------------------------------
 
 /// Create an AppSpec with all fields set to None/default.
-fn empty_app_spec() -> AppSpec {
+/// An app with every field unset, for an importer to fill in.
+pub(super) fn empty_app_spec() -> AppSpec {
     AppSpec {
         image: None,
         command: Vec::new(),

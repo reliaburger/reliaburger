@@ -2381,6 +2381,95 @@ app with a sidecar, waits for the sidecar's entry, checks the checkpoint
 names it, aborts the agent with the maps still loaded, adopts with a fresh
 one, retires the app and checks the entry is gone.
 
+The same soak turned up a cost hiding in that loop. Notice what
+`reconcile_namespace_firewall` does for an instance: if the instance's egress
+owner is recorded, it takes the cgroup id from there and moves on. A sidecar
+has no owner of its own, so the loop asked the runtime every time, and on
+runc that question is `runc state`, run through the journalled command
+supervisor, which fsyncs `mutations/commands` before it runs anything. The
+sync runs every few seconds, and more often while anything changes. So
+every running sidecar cost a journal write and an fsync per sync, on a
+loop with a 500 ms turn budget (#2727). On the soak's three nodes it hit
+the full firewall-sync limit 320 times in an hour and a half:
+
+```
+sesame: source identity for sidecar default__soak-kitchen-1__sidecar-helper did not arrive within the turn; the next tick retries
+bun: agent loop turn took 500 ms in follow_up (consumer_sync/journal): ... firewall sync 491 ms
+```
+
+It never failed a run, because each turn stayed inside its budget, just. But
+it spent almost all of it, and the fsyncs were what a slower turn queued
+behind.
+
+A sidecar's cgroup doesn't change while it runs. It changes when the
+sidecar does: a restart, alone or with its app, creates a new container in
+a new cgroup. So the loop remembers it. `SidecarRun`, the agent's record of
+one sidecar, gained a field:
+
+```rust
+cgroup: Option<u64>,
+```
+
+and the sync goes through one method:
+
+```rust
+pub(super) async fn sidecar_cgroup(
+    &mut self,
+    sidecar: &InstanceId,
+) -> Result<Option<u64>, crate::grill::GrillError> {
+    if let Some(cgroup) = self.sidecars.cgroup_of(sidecar) {
+        return Ok(Some(cgroup));
+    }
+    let cgroup = self.supervisor.grill().workload_cgroup(sidecar).await?;
+    if let Some(cgroup) = cgroup {
+        self.sidecars.remember_cgroup(sidecar, cgroup);
+    }
+    Ok(cgroup)
+}
+```
+
+The first sync after a sidecar starts asks runc once; every later one reads
+the field. `None` isn't remembered, because it means the runtime has no
+cgroup yet, and the next sync should ask again.
+
+The hard part of any cache is forgetting at the right moment, and here the
+wrong moment matters. A stale id would bind the dead cgroup and leave the
+new one with no namespace entry, and a cgroup the connect hook doesn't know
+goes anywhere. So every place that changes a sidecar's runtime clears the
+field: `mark_exited` when the state sweep sees it exit, `begin_relaunch` and
+`finish_relaunch` around a restart alone, `started_with` when its app
+restarts with it, `cancel_relaunches` when its app stops or crashes, and
+`park` when the node gate refuses it. A new registration starts with
+nothing, and so does a restarted Bun, which reads each adopted sidecar's
+cgroup once on its first sync. `remember_cgroup` also refuses to store
+anything for a sidecar that's down, restarting or parked, so an answer can't
+outlive the runtime it described. The await in `sidecar_cgroup` holds
+`&mut self`, so nothing else on the loop can change the sidecar while runc
+answers. That's the borrow checker doing the locking for us: no other code
+can touch `self.sidecars` until the method returns.
+
+Nothing in the ownership from #2693 changes. The live set handed to
+`record_sidecar_sources` is the same set of ids it was before, just read
+from memory. A restarted sidecar's old cgroup leaves the live set when it
+exits, stays in the record until its entry is deleted, and the new one is
+recorded before its entry is written.
+
+The tests count runtime calls. `MockGrill` now counts its
+`workload_cgroup` reads per instance, and five portable tests in
+`src/bun/agent/tests/sidecars.rs` drive `sidecar_cgroup` on a deployed app:
+three syncs read a running sidecar's cgroup once; a sidecar with no cgroup
+yet is asked again; a sidecar restarted alone, and one restarted with its
+app, each get their new cgroup read exactly once more; and an adopted
+sidecar is read once after a Bun restart. A unit test on `Sidecars` walks
+every lifecycle change and checks each one forgets. Under `make test-linux`,
+`a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts` in
+`tests/ebpf.rs` runs the real sync on every tick: after the sidecar's entry
+lands, four seconds of ticks read nothing. Then the sidecar crashes and
+comes back in a new cgroup at the same path, and the test waits for the new
+id to replace the old one in `cgroup_namespace_map` and in the checkpoint,
+and checks the next ticks read nothing again. Before the fix it counted one
+read per tick.
+
 The requests, meanwhile, are simple arithmetic in `app_requests`, the one
 function placement, quotas and a node's own admission all call:
 

@@ -2413,7 +2413,7 @@ async fn apps_metric_utilisation(
         return found;
     };
     let window_start = |config: &crate::meat::autoscaler::AutoscaleConfig| {
-        now.saturating_sub(config.evaluation_window.as_secs())
+        rollup_window_start(now, config.evaluation_window)
     };
     let mut series: BTreeMap<&str, u64> = BTreeMap::new();
     for (_, config) in apps {
@@ -2443,6 +2443,20 @@ async fn apps_metric_utilisation(
         }
     }
     found
+}
+
+/// The earliest minute stamp an evaluation window of `window` reads at
+/// `now`: one rollup window further back than the window itself.
+///
+/// A rollup is stamped with its minute's start and covers the minute after
+/// it, and a node only rolls a minute up once it's over. So at `now` the
+/// newest minute the leader can hold started at least a minute before
+/// `now - 60`, and a window that counted only stamps after `now - window`
+/// never saw a single minute with `evaluation_window = "60s"`: the app read
+/// as having no data and never scaled (#2722).
+fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
+    now.saturating_sub(window.as_secs())
+        .saturating_sub(crate::mayo::rollup_generator::DEFAULT_ROLLUP_WINDOW_SECS)
 }
 
 /// `app_id`'s utilisation from one series' per-minute `aggregates`, counting
@@ -7601,6 +7615,83 @@ image = "web:v1"
         assert!(
             found.values().all(|value| (value - 2.0).abs() < 1e-9),
             "{found:?}"
+        );
+    }
+
+    /// #2722: a one-minute window reads the newest complete minute. That
+    /// minute is stamped with its start, a minute or more before `now - 60`,
+    /// so a window of stamps after `now - window` never held one.
+    #[test]
+    fn a_one_minute_window_reads_the_newest_complete_minute() {
+        let window = std::time::Duration::from_secs(60);
+        // Half a minute into the minute that starts at 6000: the newest
+        // complete minute is [5940, 6000).
+        assert!(rollup_window_start(6030, window) <= 5940);
+        // Just past the boundary, before the newest minute has reached the
+        // leader, the one before it may still count; never two back.
+        assert!(rollup_window_start(6005, window) > 5880);
+        assert!(rollup_window_start(6030, window) > 5880);
+    }
+
+    /// The same through the store: a rollup stamped the way a node stamps
+    /// the minute that just ended is in a one-minute window.
+    #[tokio::test]
+    async fn a_one_minute_window_scales_on_the_minute_a_node_just_rolled_up() {
+        use crate::mayo::rollup::{NodeRollup, RollupAggregate, RollupEntry};
+        use crate::mayo::rollup_store::RollupStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = tokio::sync::RwLock::new(RollupStore::new(dir.path().to_path_buf()));
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // `RollupGenerator` stamps the previous complete minute with its start.
+        let newest_minute = now - now % 60 - 60;
+        {
+            let mut w = store.write().await;
+            w.ingest(&NodeRollup {
+                node_id: NodeId::new("n1"),
+                // One more minute back if the clock is about to cross into
+                // the next one: the test must not depend on when it runs.
+                timestamp: if now % 60 >= 58 {
+                    newest_minute + 60
+                } else {
+                    newest_minute
+                },
+                part: 0,
+                entries: vec![RollupEntry {
+                    metric_name: "process_cpu_percent".to_string(),
+                    labels: BTreeMap::from([("app".to_string(), "default/burner".to_string())]),
+                    aggregate: RollupAggregate {
+                        min: 5.0,
+                        max: 5.0,
+                        sum: 5.0,
+                        count: 1,
+                    },
+                }],
+            });
+            w.flush().await.unwrap();
+        }
+        let spec = crate::config::app::AutoscaleSpec {
+            metric: "cpu".to_string(),
+            target: "60%".to_string(),
+            min: 1,
+            max: 3,
+            evaluation_window: Some("60s".to_string()),
+            cooldown: Some("60s".to_string()),
+            scale_down_threshold: None,
+        };
+        // The soak's soak-autoscale: 50m, pinned at its limit.
+        let cpu = Some(crate::config::types::ResourceRange {
+            request: 50,
+            limit: 50,
+        });
+        let config = crate::meat::autoscaler::AutoscaleConfig::from_spec(&spec, cpu, None).unwrap();
+        let value = one_app_utilisation(&store, &config, &AppId::new("burner", "default")).await;
+        assert!(
+            value.is_some_and(|v| (v - 1.0).abs() < 1e-9),
+            "a 50m app at 5% of a core is 100% of its request, read {value:?}"
         );
     }
 
