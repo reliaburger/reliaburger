@@ -520,7 +520,23 @@ two published releases, ran on 29 October 2026
 bumps both again (protocol 55, state format 72), so a 0.2.3 cluster moves to
 it as a fresh cluster ([upgrading from 0.2.3](#upgrading-from-023)).
 Qualifying a release's walk from its predecessor is a goal, not a release
-gate. The pre-1.0 rule for known harness artefacts in
+gate.
+
+A fresh cluster doesn't have to mean re-applying everything by hand. From
+0.3.6, `relish cluster export DIR --seal-to KEY` writes the old cluster's
+apps, scheduled jobs, namespaces, quotas, permissions, policies and sealed
+secrets as `relish apply` TOML, and `relish cluster import DIR --key FILE`
+applies them to the new cluster
+([#2108](https://github.com/reliaburger/reliaburger/issues/2108); the manual's
+[Upgrades chapter](manual/12_operations.md#carrying-your-configuration-to-a-fresh-cluster)).
+It's a logical export, not a migration: its `manifest.toml` carries the
+export's own `format = 1`, which a `protocol` or `state` bump doesn't change,
+and it lists what it left out (tokens, history, volume data and the rest). It
+has to exist on the cluster you leave, so the first crossing it helps is
+0.3.6 to the next format bump. That crossing is also the first that can test
+it across a real bump: from 0.4.0's gate, export a cluster on the previous
+release, import it into the candidate and check every app comes up healthy
+([plan](plans/2026-12-06-plan-config-export.md)). The pre-1.0 rule for known harness artefacts in
 the V02 soak (step 4 of [staging a candidate](#staging-a-candidate))
 stays as it is.
 

@@ -278,6 +278,58 @@ up, so setup refuses and names both versions:
 cluster "laptop" was set up with v0.1.0, and this installer is v0.1.1. Before 1.0, a release that changes the cluster's protocol or state format can't take over an older cluster: run `relish local destroy --yes` and set it up again, then re-apply your apps. …
 ```
 
+### Carrying your configuration to a fresh cluster
+
+From 0.3.6, `relish cluster export` writes what you declared on a cluster as
+the TOML `relish apply` takes, and `relish cluster import` applies it to
+another. So crossing a format change doesn't depend on having kept every
+file you ever applied:
+
+```sh
+relish secret keygen --out export.key      # once: prints the public key, age1…
+relish cluster export prod-export --seal-to age10vfftdwus47pahduz3u0yhv3c7x5ns9aaxu5e2yu8dlact0jheqq5shdwq
+# set up the new cluster and point relish at it, then:
+relish cluster import prod-export --key export.key
+```
+
+The export holds apps, scheduled jobs, namespaces with their quotas,
+permissions and policies, in one directory per namespace:
+
+```text
+prod-export/
+  manifest.toml               export format, the secrets' key, what was left out
+  cluster.toml                namespaces, permissions, policies
+  namespaces/prod/apps.toml
+  namespaces/prod/jobs.toml
+```
+
+It changes nothing on the old cluster, though the audit log records it, and
+it takes an unscoped Admin token. Each app is written as you declared it, so
+policy defaults and image digests are filled in again on the new cluster.
+
+Secrets travel sealed to the key you pass with `--seal-to`: never to the old
+cluster's keys and never in plaintext, so the directory is safe to keep in
+git. The import opens them with the private key and seals each one to the new
+cluster's key before it applies it, and it refuses the wrong key before
+applying anything. Without `--seal-to` the export drops every secret and names
+it. `age-keygen` makes a key just as well. A sealed export isn't for `relish
+apply` on its own: its secrets open with your key, not a cluster's.
+
+It's a copy of configuration, not of the cluster. The command prints what it
+left out, and `manifest.toml` keeps the list: one-shot jobs (applying one runs
+it again), deploy hooks (declare them again with their apps), stopped apps
+(they start again), the autoscaler's adjustments and the GitOps settings, and
+the state no export carries: tokens, deploy history, volumes' data and
+snapshots, images in the built-in registry, job runs, logs and metrics,
+proposals and leases, and the cluster's own CAs and keys. Move volume data
+with [snapshots](11_images-and-volumes.md#snapshots) and images with your
+build pipeline.
+
+`manifest.toml` carries `format = 1`, the export's own version, not the
+cluster's protocol or state format. A cluster format change doesn't touch it,
+so an export from 0.3.6 imports into 0.4.0. An import refuses a format it
+doesn't know and says which one it reads.
+
 ### A walk through an upgrade
 
 The same steps in order, for a three-node cluster moving to a release that

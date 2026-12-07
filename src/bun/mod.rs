@@ -10,6 +10,7 @@ pub mod authz;
 pub mod batch;
 pub mod build_runner;
 pub mod capabilities;
+pub mod cluster_export;
 pub mod cluster_view;
 pub mod consumer_owners;
 mod control_fence;
