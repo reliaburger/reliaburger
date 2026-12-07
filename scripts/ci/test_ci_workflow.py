@@ -113,8 +113,9 @@ class LocalGateTests(unittest.TestCase):
 
     def test_the_audit_expiry_in_the_design_doc_is_the_makefiles(self):
         # The doc said 18 August 2026 long after the Makefile moved on (#2494).
-        expiry = re.search(r"expiry=(\d{8})", (REPO / "Makefile").read_text()).group(1)
-        when = datetime.date(int(expiry[:4]), int(expiry[4:6]), int(expiry[6:]))
+        due = re.search(r"^AUDIT_REVIEW_DUE := (\d{4}-\d{2}-\d{2})$", (REPO / "Makefile").read_text(), re.M)
+        self.assertIsNotNone(due, "the Makefile sets AUDIT_REVIEW_DUE")
+        when = datetime.date.fromisoformat(due.group(1))
         doc = " ".join((REPO / "docs" / "design" / "test-harness.md").read_text().split())
         self.assertIn(f"{when.day} {when:%B} {when.year}", doc)
 
