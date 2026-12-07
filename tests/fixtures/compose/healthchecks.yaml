@@ -1,0 +1,41 @@
+# Every shape of health check people write.
+services:
+  curl-list:
+    image: ghcr.io/example/api:2
+    ports: ["8080:8080"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 1m30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  wget-shell:
+    image: nginx:1.27
+    ports: ["8081:80"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/ || exit 1"]
+      interval: 30s
+
+  curl-string:
+    image: ghcr.io/example/admin:2
+    expose: ["9000"]
+    healthcheck:
+      test: curl --fail https://localhost:9443/status
+      timeout: 500ms
+
+  redis:
+    image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+
+  disabled:
+    image: ghcr.io/example/worker:2
+    healthcheck:
+      disable: true
+
+  none:
+    image: ghcr.io/example/worker:2
+    healthcheck:
+      test: ["NONE"]

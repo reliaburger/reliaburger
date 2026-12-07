@@ -41,6 +41,10 @@ pub mod k8s_export;
     clippy::single_match
 )]
 pub mod k8s_import;
+// Compose import shares the Kubernetes importer's report, and `relish
+// import` only exists with the `kubernetes` feature.
+#[cfg(feature = "kubernetes")]
+pub mod compose_import;
 pub mod lease_cmd;
 pub mod local_context;
 pub mod machines;

@@ -203,13 +203,27 @@ pub(crate) async fn apply(
             }
         },
         None if rerun => format!("{:032x}", rand::random::<u128>()),
+        // A retry names the deployment it retries; a re-apply of an
+        // earlier manifest after another one is a new deployment (#2637).
         None => {
-            use sha2::{Digest, Sha256};
-            let bytes = match serde_json::to_vec(&(&config, &declared_images)) {
-                Ok(bytes) => bytes,
-                Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-            };
-            hex::encode(Sha256::digest(bytes))[..32].to_string()
+            let (content, images) = (config.clone(), declared_images.clone());
+            let identity = read_control(&state, move |view| {
+                view.arrays.deployment_identity(&content, &images)
+            })
+            .await;
+            match identity {
+                Some(Ok(identity)) => identity,
+                Some(Err(error)) => {
+                    return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
+                }
+                None => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the job store could not be read",
+                    )
+                        .into_response();
+                }
+            }
         }
     };
     let _lease_operation = match lease {

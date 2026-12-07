@@ -494,6 +494,55 @@ new submission gets a fresh id. The `Idempotency-Key` is what makes "unavailable
 safe to retry: one durable run identity, whichever side of the timeout the
 write landed on.
 
+#### A, B, then A again
+
+`relish apply` doesn't send an `Idempotency-Key`, so the leader makes up the
+deployment's operation id. Until 0.3.6 that id was a hash of the manifest's
+content, which made a retried apply safe for free: the same file gives the
+same id, `DeployBegin` finds the deployment it already recorded, and nothing
+runs twice. A client that timed out can send the file again without
+wondering whether the first attempt landed.
+
+It also made a rollback do nothing (#2637). Apply manifest A, then B, then A
+again: the third apply hashes to the first one's id, and `DeployBegin` finds
+A's settled receipt and answers "already done". The job keeps B's definition,
+nothing runs, and nothing says why. An overnight agent session found it by
+doing what people do: change a job, then change it back.
+
+The content hash wasn't wrong; it answered a bigger question than the one it
+was asked. "Have I seen this content?" isn't "is this a retry?". A retry is
+the same content *with nothing in between*. So the id now comes from
+`TaskArrays::deployment_identity`, which the leader reads under the same lock
+the apply stream uses. It finds the newest retained deployment with the same
+content. If no later deployment named one of its apps or jobs, this apply is
+a retry, and it gets that deployment's id back. If one did, the earlier
+deployment is stale and the apply is new: its id is a hash of the stale one's
+id, so a retry of *this* apply finds it the same way. With nothing retained,
+the content hash still does.
+
+"Later" needed an order, and the receipts didn't have one: two applies in the
+same second have the same `submitted_at_epoch_secs`. So `DeploymentRecord`
+gained a `sequence`, one more than the highest retained one when the
+deployment begins. It only has to order the receipts the store still holds,
+so a trimmed history doesn't matter. Why not keep the content id and let
+`DeployBegin` start a fresh run under it? Because the hook and job runs are
+deduplicated by their `RunTrigger::Hook { operation_id }` too: the old id
+would find A's old runs and hand those back. A new deployment needs a new
+name.
+
+Two cases keep the old answer on purpose. Applying the same file twice in a
+row still runs nothing the second time, because a GitOps loop or a retrying
+script does exactly that; `--rerun-jobs` is how you ask for a fresh run of
+unchanged jobs. And a deployment of *other* workloads in between doesn't make
+A stale. The tests in `job_deploy.rs` pin all of it:
+`reapplying_an_earlier_manifest_after_another_starts_a_new_run`,
+`a_retried_apply_names_the_same_deployment_and_admits_nothing` (a retry while
+it runs, after it settles, and of the re-apply itself) and
+`a_deployment_of_other_workloads_does_not_make_an_apply_run_again`.
+
+An explicit `Idempotency-Key` is unchanged: the caller named the operation,
+so the leader takes it at its word.
+
 Compact initial ranges can expand into sparse progress; admission
 reserves that representation before accepting work. Reopen validates the chunk
 partition, counts and exact hook identities. Omitted metadata must never open

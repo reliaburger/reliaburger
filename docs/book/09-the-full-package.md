@@ -234,6 +234,19 @@ This also fixes the limit the last section admitted. A cgroup holds every proces
 
 Two tests pin it. A unit test points an instance's cgroup at a temporary directory with a hand-written `cpu.stat` and `memory.current`, and checks that the samples come from there and not from the test's own pid. And a runc test in the Linux suite, `runc_a_spinning_container_reads_busy_through_its_cgroup`, starts a container running `while :; do :; done` and reads it both ways: through its cgroup it's about one core, and through the pid runc reports it's nearly idle. That second number is the bug, measured.
 
+The next soak, on a build with that fix, still sat at one replica. The CPU now reached the leader. The autoscaler just never looked at it, because of how a short window meets a per-minute rollup. Each node rolls up a minute once it's over and stamps it with the minute's *start*: the rollup for 12:00:00 to 12:01:00 says 12:00:00, and it leaves the node a little after 12:01:00. The autoscaler counted only stamps after `now - evaluation_window`. With the soak's `evaluation_window = "60s"`, at 12:01:10 that's anything after 12:00:10. The newest minute anywhere says 12:00:00, so a 60-second window was always empty. The app read as having no data yet, every tick, forever. The default five-minute window, and the three-minute one in the cluster test, hid it, because they always reach back past at least one complete minute.
+
+So the window now reaches one rollup further back, in `rollup_window_start`:
+
+```rust
+fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
+    now.saturating_sub(window.as_secs())
+        .saturating_sub(crate::mayo::rollup_generator::DEFAULT_ROLLUP_WINDOW_SECS)
+}
+```
+
+`saturating_sub` stops at zero instead of wrapping around, which unsigned subtraction in C would do. A 60-second window now reads the newest complete minute, and never the one before it. The test that pins it, `a_one_minute_window_reads_the_newest_complete_minute`, uses fixed clock values, so it doesn't depend on when it runs. A second test, `a_one_minute_window_scales_on_the_minute_a_node_just_rolled_up`, stamps a rollup the way a node does and reads it back through the store with the soak app's numbers: 50m pinned at its limit is 100% of its request.
+
 ### What about zero?
 
 `min = 0` used to pass validation. Then `compute_desired` returned early whenever the current count was zero, so an app that scaled down to nothing could never come back. Even without that early return, what would bring it back? Both metrics come from running replicas. At zero there's no process to sample, so there's no signal to scale up on.
@@ -885,6 +898,53 @@ It paid for itself on its first run. Every image the node's Pickle cache served 
 It paid again on its first CI run, less politely. It passed in our VM and failed on GitHub's runner with `frontend never reached the backend by name`, followed by Bun's startup log and nothing else. Were the containers even running? The test couldn't say, so the first fix was to the test: a failure now prints the last answer it got through the ingress, every instance's state, each app's logs, every runtime command's stderr, `runc list`, the kernel, runc version and user-namespace sysctls, and the host's FORWARD chain.
 
 The frontend answering while the backend stayed out of reach was already a hint. Container to container traffic leaves one veth and enters another, so the host *forwards* it, and GitHub's runner has Docker installed. Docker sets the iptables FORWARD policy to DROP (so does ufw). Setting `iptables -P FORWARD DROP` in the VM reproduced the failure, and this time the test explained itself: all five containers running, the frontend's log saying `dial tcp 127.128.202.174:6379: i/o timeout`. Name resolution worked. The packets died between two containers. We couldn't fix it in our own nftables table, because netfilter doesn't work that way: an accept in one table just hands the packet to the next table on the same hook, and a drop anywhere is final. So `setup_container_network` now makes sure iptables' own FORWARD chain accepts what our `veth-…` interfaces send, and replies or DNATed published-port traffic towards them, ahead of whatever policy the host has. Every Ubuntu box with Docker or ufw would have hit this on day one. Better it was a CI runner.
+
+### Compose: the same report, a different walk
+
+More home labs have a `compose.yaml` than a Helm chart, so the next way in was obvious (#2110). `relish import -f compose.yaml` writes TOML and the same converted, approximated and dropped report, and `looks_like_compose` picks the importer the way `relish apply` picks Kubernetes: a top-level `services:` line and no `apiVersion:`.
+
+The Kubernetes importer taught us what goes wrong first. It read typed structs, and every field serde didn't map was a field the report never mentioned, until the walk over `serde_json::to_value` caught up with them. Compose has no `k8s-openapi`. There's a JSON Schema, but a typed model of it would have the same blind spot the first Kubernetes importer had. So the Compose importer never builds structs. It reads the file as a `yaml_serde::Value`, applies `<<: *anchor` merges with `Value::apply_merge`, and goes through each service's keys in one `match`:
+
+```rust
+match key {
+    _ if key.starts_with("x-") => {}
+    "image" => match scalar_string(value) {
+        Some(image) => app.image = Some(image),
+        None => self.drop_key(resource, key, "isn't a string"),
+    },
+    "entrypoint" => /* ... */,
+    "command" => /* ... */,
+    // ... one arm per key we map ...
+    other => self.drop_key(resource, other, unsupported_reason(other, &service.key)),
+}
+```
+
+The last arm is the whole design. A Rust `match` must cover every value, and for a `&str` that means a catch-all; here the catch-all reports instead of ignoring. A key nobody planned for, `cap_add` or something Compose adds next year, can only land in the report. The first arm is a *guard* (`_ if ...`): a pattern that matches anything, but only when the condition holds. Compose ignores `x-*` keys because they only hold YAML anchors, so we do too.
+
+The test side leans on that. The issue asked for a test per unsupported key, and forty near-identical functions would bury the point, so a `macro_rules!` macro writes them, one line each:
+
+```rust
+unsupported_service_key! {
+    cap_add_is_reported: "cap_add" => "    cap_add: [NET_ADMIN]\n",
+    a_named_network_is_reported: "networks media" => "    networks: [media]\n",
+    deploy_resources_are_reported: "deploy.resources" => "    deploy:\n      resources:\n        limits: {memory: 512M}\n",
+    // ...
+}
+```
+
+`macro_rules!` is Rust's pattern-matching macro: its rule `$($test:ident: $key:literal => $extra:literal,)*` matches each line as an identifier, a string, `=>` and another string, and the body inside `$( ... )*` is repeated once per match, at compile time, before type checking ever sees it. Each line becomes a `#[test]` with its own name, so a failure says which key went quiet. Six snapshot tests cover real files (a web app with Postgres and a migration, Docker's WordPress sample, a linuxserver.io media stack, every shape of health check, env files, the long forms), and one more feeds every fixture's TOML back through `Config::parse` and `validate()`: an importer whose output `relish apply` refuses hasn't imported anything.
+
+#### `depends_on`, honestly
+
+`depends_on` was the key we most wanted to map and mostly can't. Reliaburger has no start-up graph between apps. It starts them independently, routes to an app only once its health check passes, and restarts an instance that exits. Most Compose files use `depends_on` to paper over exactly the race those three things handle, but not all of them: an app that exits on its first failed connection and never retries will crash-loop until the database is up. That's a behaviour change, and the report says it in the app's own words: `web must retry until db answers`.
+
+There is one ordering, though, and it matches one Compose idiom exactly. A job with `run_before = ["app.web"]` must succeed before web's new revision goes out, and Compose's `condition: service_completed_successfully` means "this one-shot must finish first". That's a migration in both worlds. So the importer looks at every `depends_on` before it converts anything, and a service that something waits for that way becomes a `[job.migrate]` with `run_before` naming everything that waits. We considered the other obvious trick, an init container that loops until the database's port answers, and left it out. It needs a shell and `nc` in some image, it guesses the port, and it writes behaviour the user never asked for. A dropped line with a reason is more honest than a wait loop that looks like a translation.
+
+#### Two things we chose not to do
+
+Interpolation. `${POSTGRES_PASSWORD}` and `${PUID:-1000}` are everywhere in real files, and Compose fills them in from the shell and a `.env` file at `docker compose up`. The importer could read `.env` too, but then the TOML would depend on whose machine ran the import, and a secret from the shell would end up in a file someone commits. So it leaves the text as written, turns `$$` into `$` (Compose's escape) and names every string that uses a variable.
+
+Ports. A Compose service with no `ports` is still reachable on every port by its neighbours, because they share a bridge network. A Reliaburger app is reachable only on its `port`. The importer could guess 5432 for anything called `postgres`, but a guess that's right nine times in ten is the tenth user's mystery outage. It warns instead, and the TOML is one line short until someone adds it.
 
 ### Export: the reverse direction
 

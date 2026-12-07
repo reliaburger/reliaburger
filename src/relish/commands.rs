@@ -2577,17 +2577,18 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), RelishEr
     Ok(())
 }
 
-/// Import Kubernetes YAML manifests to Reliaburger TOML.
-#[cfg(feature = "kubernetes")]
+/// Import Kubernetes YAML manifests, or one Compose file, to Reliaburger
+/// TOML.
 ///
 /// For people the TOML goes to stdout and the migration report to stderr;
 /// `-o json` prints both as one object, `config` and `report`.
-pub fn import_k8s(
+#[cfg(feature = "kubernetes")]
+pub fn import_manifests(
     files: &[std::path::PathBuf],
     strict: bool,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
-    let result = super::k8s_import::import_kubernetes(files)?;
+    let result = import_files(files)?;
 
     if output == OutputFormat::Human {
         // Print the converted config as TOML
@@ -2622,6 +2623,30 @@ pub fn import_k8s(
     }
 
     Ok(())
+}
+
+/// Import `files` as Kubernetes YAML, or as one Compose file when a file
+/// reads as Compose (#2110). Compose's override files are merged in an order
+/// Compose decides, so a Compose file is imported on its own.
+#[cfg(feature = "kubernetes")]
+fn import_files(
+    files: &[std::path::PathBuf],
+) -> Result<super::k8s_import::ImportResult, RelishError> {
+    let mut compose = Vec::new();
+    for file in files {
+        if super::compose_import::looks_like_compose(&fs::read_to_string(file)?) {
+            compose.push(file);
+        }
+    }
+    match compose.as_slice() {
+        [] => super::k8s_import::import_kubernetes(files),
+        [file] if files.len() == 1 => super::compose_import::import_compose_file(file),
+        _ => Err(RelishError::FormatFailed(
+            "import one Compose file at a time, and without Kubernetes files: \
+             Compose override files aren't merged"
+                .to_string(),
+        )),
+    }
 }
 
 /// `relish import -o json`: the converted config and what the conversion

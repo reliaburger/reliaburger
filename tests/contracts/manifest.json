@@ -4459,6 +4459,18 @@
           ]
         },
         {
+          "id": "issue-2726-resident_code_is_locked_once_it_has_run",
+          "binary": "reliaburger",
+          "test": "bun::resident_code::tests::resident_code_is_locked_once_it_has_run",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/resident_code.rs",
+            "src/bin/bun.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-sesame-identity-tests-identity_dir_is_tmpfs_backed_under_root",
           "binary": "reliaburger",
           "test": "sesame::identity::tests::identity_dir_is_tmpfs_backed_under_root",
@@ -5177,6 +5189,17 @@
           "id": "legacy-ci-reliaburger-ebpf-a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries",
           "binary": "reliaburger::ebpf",
           "test": "a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts",
+          "binary": "reliaburger::ebpf",
+          "test": "a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts",
           "requires": [
             "linux-root-storage"
           ],

@@ -16,6 +16,9 @@ Reliaburger TOML. URLs must be `https://` (redirects included), answer within
 30 seconds and stay under 1 MiB. The migration report goes to stderr before
 anything is applied.
 
+Coming from Docker Compose instead? `relish import` reads a Compose file
+too; see [Coming from Compose](#coming-from-compose).
+
 `relish lint`, `relish deploy`, `relish diff` and `relish compile` read a
 Kubernetes file the same way, so you can check or compare one before you apply
 it:
@@ -206,3 +209,134 @@ error says how many of each.
 relish export -f app.toml > k8s.yaml
 relish export -f app.toml --strict             # exit 1 if anything isn't exported
 ```
+
+## Coming from Compose
+
+`relish import` reads a Compose file too. It knows one by its top-level
+`services:` key, writes the TOML to stdout and the same three-part report to
+stderr: what converted, what it approximated and what it dropped.
+
+```sh
+relish import -f compose.yaml > stack.toml
+relish import -f compose.yaml --strict         # exit 1 if anything is approximated or dropped
+relish apply stack.toml
+```
+
+It takes one Compose file at a time, and not beside Kubernetes files:
+Compose merges `compose.override.yaml` in its own order, and the importer
+doesn't guess it. `relish apply` doesn't read Compose directly; import it
+first and keep the TOML.
+
+Each service becomes an app named after it. A name that isn't a lowercase
+DNS label is lowercased, with `_` and `.` turned into `-`, and the report
+says so, because other services now have to call it by the new name. Here's
+the database from Docker's WordPress sample:
+
+```yaml
+services:
+  db:
+    image: mariadb:10.6.4-focal
+    command: '--default-authentication-plugin=mysql_native_password'
+    volumes:
+      - db_data:/var/lib/mysql
+    restart: always
+    environment:
+      - MYSQL_DATABASE=wordpress
+    expose:
+      - 3306
+      - 33060
+```
+
+```toml
+[app.db]
+image = "mariadb:10.6.4-focal"
+args = ["--default-authentication-plugin=mysql_native_password"]
+port = 3306
+
+[app.db.env]
+MYSQL_DATABASE = "wordpress"
+
+[[app.db.volumes]]
+path = "/var/lib/mysql"
+```
+
+The report drops `expose 33060`, because an app has one port.
+
+| Compose | Becomes |
+|---------|---------|
+| `image` | `image`; a service with `build` and no `image` is dropped whole |
+| `entrypoint` | `command` |
+| `command` | `args` (a string is split as a shell would) |
+| `environment`, `env_file` | `env`; `environment` wins, and env files are read relative to the Compose file |
+| `ports`, `expose` | `port`: the first TCP container port |
+| a named or anonymous volume | `[[app.NAME.volumes]]` with a managed directory |
+| a bind mount | `[[app.NAME.volumes]]` with `source`, made absolute against the Compose file's directory |
+| a `healthcheck` that runs `curl` or `wget` on a local URL | `[app.NAME.health]`, with `interval`, `timeout`, `retries` and `start_period` |
+| `deploy.replicas`, `scale` | `replicas` |
+| `deploy.mode: global` | `replicas = "*"` |
+| `working_dir` | `working_dir` |
+| a numeric `user` such as `"1000:1000"` | `run_as_user` and `run_as_group` |
+| `stop_signal`, `stop_grace_period` | `stop_signal`, `stop_grace` |
+| a service another waits for with `condition: service_completed_successfully` | `[job.NAME]` with `run_before` naming the apps that wait |
+
+That last row is the one ordering Reliaburger has between workloads: a
+`run_before` job must succeed before its app's new revision goes out (see
+`deploy-an-app`). It's what a migration service in Compose is for. The job
+runs the service's entrypoint and command as one argv, so a `command`
+without an `entrypoint` gets a warning: a job's command replaces the image's
+entrypoint.
+
+The approximations, each a line in the report:
+
+- a published host port: inside the cluster, call the app `NAME:PORT`; from
+  outside, add `[app.NAME.ingress]` for HTTP (see `networking`);
+- a service with no `ports` or `expose`: Compose lets other services reach it
+  on any port, but Reliaburger routes only to an app's `port`, so a database
+  needs `port = 5432` (or its own) added by hand;
+- a bind mount: the directory must exist on every node that may run the app,
+  and each node must list it in `[storage] allowed_host_paths` (see
+  `images-and-volumes`);
+- a named volume two services share: each app gets its own directory, so
+  share a host directory instead;
+- `:ro` and `read_only`: Reliaburger mounts volumes read-write;
+- an env file: its values are now plain text in the TOML, so encrypt the
+  secrets with `relish secret encrypt`;
+- a health check: the node probes the URL over HTTP from outside the
+  container, instead of running `curl` inside it. Compose probes every 30
+  seconds by default, so the importer writes `interval = 30` when the file
+  gives none;
+- `restart: "no"` and `on-failure`: Reliaburger restarts an app whenever it
+  exits, so a one-shot task belongs in a `[job.NAME]`;
+- a `container_name` other than the service's name;
+- `${VAR}` and `$VAR`: the importer doesn't interpolate, because it can't see
+  the shell or `.env` that `docker compose up` would. The TOML keeps the text
+  as written and the report names every string that uses one. `$$` becomes
+  `$`, as in Compose.
+
+And what's dropped, each by name and with what to do instead:
+
+- `depends_on` with `service_started`, `service_healthy` or the list form:
+  Reliaburger starts apps independently, routes to a dependency only once
+  its health check passes, and restarts a dependent that exits, so the
+  dependent must retry until the dependency answers;
+- a health check that runs anything else (`pg_isready`, `redis-cli ping`):
+  Reliaburger health checks are HTTP probes;
+- networks other than `default`, and `network_mode`: every app in a
+  namespace reaches every other, and namespaces with `allow_from` separate
+  them;
+- UDP ports, port ranges and every port after the first;
+- `build`: build the image with `relish build` and keep `image`;
+- `profiles`: the service is imported and runs with the rest;
+- `labels`, including a reverse proxy's routing labels (write
+  `[app.NAME.ingress]` instead);
+- `deploy.resources`, `mem_limit` and `cpus`: set `cpu` and `memory` by
+  hand; the rest of `deploy`;
+- `cap_add`, `devices`, `privileged` and `sysctls` (see `security` for
+  `[app.NAME.runtime]`), `secrets`, `configs`, `logging`, `tmpfs`, user
+  names, `~` paths and anything else Reliaburger has no equivalent for;
+- at the top level, `name` (the apps go into the `default` namespace),
+  `networks`, `secrets`, `configs` and `include`. Volume `driver_opts` and
+  `external` are approximated: the app starts with an empty directory.
+
+`x-*` extension fields and `version` are ignored without a word, because
+Compose ignores them too. `<<: *anchor` merges work as they do in Compose.

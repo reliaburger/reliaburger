@@ -352,9 +352,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             ((String, String), std::collections::BTreeSet<u64>),
         > = std::collections::HashMap::new();
         for (key, parent, id) in sidecar_ids {
-            let cgroup =
-                tokio::time::timeout_at(deadline, self.supervisor.grill().workload_cgroup(&id))
-                    .await;
+            // Remembered while the sidecar runs: the runtime is asked once
+            // per runtime, not once per tick (#2727).
+            let cgroup = tokio::time::timeout_at(deadline, self.sidecar_cgroup(&id)).await;
             match cgroup {
                 Ok(Ok(Some(cgroup))) => {
                     live_sidecars

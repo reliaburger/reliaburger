@@ -105,6 +105,7 @@ a read-only token of its own, so an agent never holds admin credentials.
 ## What's in it
 
 - **Kubernetes YAML:** `relish apply` takes most manifests and tells you what it changed or dropped.
+- **Docker Compose:** `relish import` turns a `compose.yaml` into TOML and names every key it couldn't carry over.
 - **Clustering without etcd:** SWIM gossip finds nodes, and a Raft council inside the agent holds the state.
 - **Service discovery in the kernel:** a virtual IP and `.internal` name per app, routed by an eBPF connect hook.
 - **Ingress with TLS:** host-based routing, WebSockets, streaming and connection draining.

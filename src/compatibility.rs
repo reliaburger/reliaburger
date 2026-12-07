@@ -350,6 +350,11 @@ pub struct Compatibility {
 /// The node's egress ownership checkpoint (`egress-owners.checkpoint`,
 /// schema 3) records each owner's sidecar cgroups, and refuses a schema 2
 /// checkpoint (#2693).
+/// `DeploymentRecord` carries a `sequence`, the order deployments began in,
+/// so a re-apply of an earlier manifest after a later one is a new
+/// deployment; the record refuses unknown fields, so an older replica can't
+/// read it (#2637).
+///
 /// `relish port-forward` (#2111) adds routes and changes no existing format,
 /// so it needs no bump: `GET /v1/port-forward/{app}/{namespace}` and the
 /// `/v1/ws/port-forward/{app}/{namespace}` tunnel, which the node relay now

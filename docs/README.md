@@ -64,7 +64,9 @@ workload reads with `envFrom` is copied into its `env`; any other ConfigMap,
 and every Secret, only gets a warning, so those values move into `env` or
 `config_file` by hand.
 `relish import` writes the equivalent TOML if you'd rather keep that, and
-`--strict` fails a CI run on anything it couldn't convert exactly.
+`--strict` fails a CI run on anything it couldn't convert exactly. It reads a
+Docker Compose file too, naming every key it approximated or dropped
+([coming from Compose](manual/09_kubernetes.md#coming-from-compose)).
 
 **Clustering without etcd.** Nodes find each other and detect failure with SWIM
 gossip. A small Raft council, embedded in the agent, holds cluster state. It
