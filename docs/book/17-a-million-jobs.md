@@ -2103,12 +2103,16 @@ called `node:chaos-drain`, the node's reports carry that to the leader, and
 the app scheduler stops placing replicas there. Job grants never asked. The
 leader granted chunks to whoever offered free slots, and a drained node still
 offered them. The same was true of a node that reported itself not ready, a
-retired node and a node a bun upgrade or OS rollout had cordoned. The
-scheduler's filter checks all four, and the task-array leader checked none.
+node whose egress enforcement had degraded, a retired node and a node a bun
+upgrade or OS rollout had cordoned. The scheduler's filter checks all five,
+and the task-array leader checked none.
 
 The fix puts the job path on the scheduler's terms. Each tick the leader
 works out `withheld_nodes`: the nodes whose latest readiness report says not
-ready, plus the retired and cordoned ones from the desired state. It hands
+ready or whose capability report says egress is degraded (`unready_in`), plus
+the retired and cordoned ones from the desired state. A review caught the
+egress one: our first version only read the readiness report, and the app
+scheduler reads both. It hands
 them to `plan_tick` in `TickInputs::withheld`, which plans each of their
 answers with zero free slots:
 
@@ -2158,7 +2162,8 @@ first by name gets it, and once that node is withheld the other one does.
 `a_run_waits_while_every_node_is_drained` and
 `a_drained_node_keeps_its_chunks_and_its_results_count` cover the other two
 edges, and
-`withheld_nodes_are_the_unready_the_retired_and_the_cordoned` covers the
+`withheld_nodes_are_the_unready_the_retired_and_the_cordoned` and
+`unready_nodes_are_those_reporting_not_ready_or_degraded_egress` cover the
 reasons. On a real three-node cluster,
 `a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node`
 degrades `common0`'s readiness the way Smoker does, fires a cron occurrence

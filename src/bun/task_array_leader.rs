@@ -1406,9 +1406,9 @@ pub struct TickInputs<'a> {
 /// Nodes that take no new job work, for the same reasons the scheduler
 /// keeps new app replicas off them (#2754): the node's own readiness
 /// evidence says it isn't ready (a Smoker `node-drain` withdraws it), its
-/// certificate has been retired, or a bun upgrade or OS rollout has
-/// cordoned it. `unready` holds the nodes whose latest readiness report
-/// says not ready. A node with no report yet isn't withheld: jobs don't
+/// egress enforcement is degraded, its certificate has been retired, or a
+/// bun upgrade or OS rollout has cordoned it. `unready` holds the nodes
+/// [`unready_in`] lists. A node with no report yet isn't withheld: jobs don't
 /// stall while reports catch up after a leader change, and a node that
 /// is really gone stops answering syncs anyway.
 pub fn withheld_nodes(
@@ -1438,20 +1438,33 @@ pub fn withheld_nodes(
         .collect()
 }
 
-/// The nodes whose latest readiness report, as the leader aggregated it,
-/// says they aren't ready. Empty off the leader or before any report.
+/// The nodes whose latest reports, as the leader aggregated them, say
+/// they aren't ready: a readiness report that says not ready, or a
+/// capability report with degraded egress enforcement. These are the
+/// app scheduler's two readiness signals (`SchedulerNodeState::ready`).
+/// A node with neither report isn't listed.
+pub fn unready_in(aggregated: &crate::reporting::aggregator::AggregatedState) -> BTreeSet<NodeId> {
+    let not_ready = aggregated
+        .readiness
+        .iter()
+        .filter(|(_, report)| !report.evidence.ready)
+        .map(|(node, _)| node.clone());
+    let egress_degraded = aggregated
+        .capabilities
+        .iter()
+        .filter(|(_, report)| report.egress_degraded)
+        .map(|(node, _)| node.clone());
+    not_ready.chain(egress_degraded).collect()
+}
+
+/// [`unready_in`] the leader's aggregated reports. Empty off the leader or
+/// before any report.
 fn unready_nodes(state: &ApiState) -> BTreeSet<NodeId> {
     let Some(aggregated) = &state.aggregated_rx else {
         return BTreeSet::new();
     };
-    // Copy out under one borrow (never hold a watch borrow longer).
-    aggregated
-        .borrow()
-        .readiness
-        .iter()
-        .filter(|(_, report)| !report.evidence.ready)
-        .map(|(node, _)| node.clone())
-        .collect()
+    // One borrow, released at the end of the statement.
+    unready_in(&aggregated.borrow())
 }
 
 /// Ticks in a row a holder may report a chunk the state refuses before
@@ -2909,6 +2922,62 @@ mod tests {
         assert!(results.iter().any(|(from, _)| *from == node("a")));
         assert!(grants.iter().all(|(to, _)| *to == node("b")), "{grants:?}");
         assert!(!grants.is_empty());
+    }
+
+    /// The app scheduler counts degraded egress enforcement as not ready,
+    /// so job grants must too; a node with no report isn't listed.
+    #[test]
+    fn unready_nodes_are_those_reporting_not_ready_or_degraded_egress() {
+        use crate::reporting::aggregator::AggregatedState;
+        use crate::reporting::types::{NodeCapabilityReport, NodeReadinessReport};
+
+        let readiness = |name: &str, ready: bool| {
+            (
+                node(name),
+                NodeReadinessReport {
+                    node_id: node(name),
+                    evidence: crate::bun::readiness::NodeReadinessEvidence {
+                        ready,
+                        observed_at_unix_ms: 1,
+                        subsystems: Vec::new(),
+                    },
+                },
+            )
+        };
+        let capability = |name: &str, egress_degraded: bool| {
+            (
+                node(name),
+                NodeCapabilityReport {
+                    node_id: node(name),
+                    capabilities: Default::default(),
+                    egress_enforcement: Vec::new(),
+                    egress_degraded,
+                    egress_affected_workloads: Vec::new(),
+                },
+            )
+        };
+        let aggregated = AggregatedState {
+            readiness: HashMap::from([
+                readiness("drained", false),
+                readiness("fenced", true),
+                readiness("ready", true),
+            ]),
+            capabilities: HashMap::from([
+                capability("fenced", true),
+                capability("ready", false),
+                capability("unreported-readiness", true),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            unready_in(&aggregated),
+            BTreeSet::from([
+                node("drained"),
+                node("fenced"),
+                node("unreported-readiness")
+            ])
+        );
+        assert!(unready_in(&AggregatedState::default()).is_empty());
     }
 
     #[test]
