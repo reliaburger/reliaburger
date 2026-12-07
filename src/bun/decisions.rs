@@ -170,7 +170,24 @@ pub const RULES: &[DecisionRule] = &[
                   it still had no workload identity, so the node restarted it instead of \
                   failing it: the app may wait for its certificate, which the leader hadn't \
                   signed yet",
-        evidence: RESTART_EVIDENCE,
+        evidence: &[
+            ("instance", "the instance restarted"),
+            ("attempt", "which restart this is, counting from 1"),
+            (
+                "restart_limit",
+                "the app's restart budget, or `unlimited` for a long-running app",
+            ),
+            (
+                "backoff_seconds",
+                "how long the node waited before this restart",
+            ),
+            (
+                "consecutive_failures",
+                "the failed probes in a row when the startup grace ran out",
+            ),
+            ("probe", "the protocol, port and path probed"),
+            ("interval_seconds", "the time between probes"),
+        ],
     },
     DecisionRule {
         id: "restart.health_failed",

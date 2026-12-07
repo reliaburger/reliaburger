@@ -272,7 +272,7 @@ if retry_missing
 {
 ```
 
-A leader that's back within the grace now signs in time, and the app comes up without a restart. Second, for an outage that outlasts the grace, the agent checks what was missing before it gives up. When the grace runs out on an instance with no identity, on a cluster that issues them, it names a different cause, `RestartCause::IdentityMissing`, and the instance is restarted under its restart policy, with the usual back-off, instead of failed:
+A leader that's back within the grace now signs in time, and the app comes up without a restart. Second, for an outage that outlasts the grace, the agent checks what was missing before it gives up. When the grace runs out on an instance with no identity, on a cluster that issues them, it names a different cause, `RestartCause::IdentityMissing`, and the instance is restarted under its restart policy instead of failed. The decision carries the probe and the failures in a row, as `restart.never_healthy` does, so `relish agent explain` shows which probe was waiting:
 
 ```rust
 fn awaits_workload_identity(&self, instance_id: &InstanceId) -> bool {
@@ -289,6 +289,10 @@ fn awaits_workload_identity(&self, instance_id: &InstanceId) -> bool {
 ```
 
 `Option::is_some_and` takes a closure and returns `true` only when the option holds a value and the closure says yes, so a node with no cluster, or an instance that's already gone, reads as `false` without a `match`. The cluster check matters. A standalone node never issues identities, so every instance there has none, and without the check a genuinely wrong probe on a laptop would restart for ever instead of failing.
+
+A review of the fix found the gap between the two halves. Say the leader comes back at 100 seconds into a 120-second grace, and the retry lands the certificate at 118. The app sees `cert.pem`, but it takes a couple of seconds to open its port, so the last probes are still refused. The instance has its identity by then, so the restart path no longer applies, and it goes `Failed`: the very end state we set out to fix. So the first identity to land on an instance still in `HealthWait` resets its probe counters in `record_stored_identity`, and the app gets a fresh grace to come up with its certificate. `an_identity_landing_late_in_the_grace_gives_a_fresh_grace` lands the identity two probes before the limit, refuses three more, and checks the instance still waits, then passes and is `Running`.
+
+What if the leader never comes back? Then the replica restarts once per grace, for ever, because a long-running app's restart budget is unlimited. The back-off doesn't pace it. At the default 10-second interval the grace is 600 seconds, exactly `RESTART_FORGIVEN_AFTER`, so each restart is forgiven before the next one and the back-off goes back to a second. One restart every ten minutes is gentle enough on a node, and a job stops at its `max_restarts`, as any job does.
 
 Adding the variant made the compiler stop us again, as it did when `NeverHealthy` arrived in Chapter 1: `retry_restart` matches on the cause to name the decision it records, so we had to say what an `IdentityMissing` restart is called. It's `restart.identity_missing`, and `relish agent explain` shows it.
 

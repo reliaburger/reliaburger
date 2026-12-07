@@ -165,7 +165,7 @@ impl HealthStatus {
 /// up: stopped, then marked Failed, not restarted. At the default 10 s interval
 /// this is about ten minutes (one minute at a 1 s interval): long enough for
 /// slow starts, short enough to not wait forever.
-const STARTUP_FAILURE_LIMIT: u32 = 60;
+pub(crate) const STARTUP_FAILURE_LIMIT: u32 = 60;
 
 /// Evaluate a probe result and determine whether a state transition is needed.
 ///

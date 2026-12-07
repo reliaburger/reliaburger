@@ -522,6 +522,16 @@ async fn a_replica_never_healthy_without_its_identity_is_restarted_not_failed() 
         recorded_rules(&*events.read().await),
         vec!["restart.identity_missing".to_string()]
     );
+    // The probe evidence tells a signer outage from a wrong probe.
+    let recorded = events.read().await.recent(1, None, None);
+    let details = &recorded[0].details;
+    assert_eq!(
+        details["consecutive_failures"],
+        crate::bun::health::STARTUP_FAILURE_LIMIT.to_string()
+    );
+    assert!(details["probe"].contains("/healthz"), "{details:?}");
+    assert!(details.contains_key("interval_seconds"), "{details:?}");
+    assert_eq!(details["attempt"], "1");
     assert_eq!(
         instance.state,
         ContainerState::HealthWait,
@@ -540,30 +550,7 @@ async fn a_replica_never_healthy_without_its_identity_is_restarted_not_failed() 
         "the restarted replica's identity wasn't retried"
     );
     agent.abandon_identity_signings();
-    let issued = super::write_test_identity(volumes.path(), "scratch");
-    let result = super::identity_signing::SignedIdentity::for_test(
-        issued.spiffe_uri.clone(),
-        issued.private_key_der.clone(),
-        Ok(crate::cluster::workload_identity::SignedWorkload {
-            cert_der: issued.certificate_der.clone(),
-            workload_ca_cert_der: vec![1],
-            root_ca_cert_der: vec![2],
-            ca_bundle_der: vec![vec![1], vec![2]],
-            jwt_token: Some("jwt".into()),
-            api_jwt_token: Some("api-jwt".into()),
-        }),
-    );
-    let task = agent
-        .identity_signing_tasks
-        .spawn(async move { result })
-        .id();
-    agent.identity_signings.insert(
-        task,
-        super::identity_signing::IdentitySigning::for_test(id.clone()),
-    );
-    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
-        agent.finish_identity_provision(outcome).await;
-    }
+    land_signed_identity(&mut agent, volumes.path(), &id).await;
     assert!(
         agent
             .supervisor
@@ -622,4 +609,100 @@ async fn a_replica_never_healthy_with_its_identity_is_still_failed() {
     let instance = agent.supervisor.get_instance(&id).unwrap();
     assert_eq!(instance.state, ContainerState::Failed);
     assert_eq!(instance.restart_count, 0);
+}
+
+/// Have the leader's signature for `id`'s identity land, as a signing task
+/// that finished, and write it to the instance's mount.
+async fn land_signed_identity(
+    agent: &mut BunAgent<MockGrill>,
+    volumes: &std::path::Path,
+    id: &InstanceId,
+) {
+    let issued = super::write_test_identity(volumes, "scratch");
+    let result = super::identity_signing::SignedIdentity::for_test(
+        issued.spiffe_uri.clone(),
+        issued.private_key_der.clone(),
+        Ok(crate::cluster::workload_identity::SignedWorkload {
+            cert_der: issued.certificate_der.clone(),
+            workload_ca_cert_der: vec![1],
+            root_ca_cert_der: vec![2],
+            ca_bundle_der: vec![vec![1], vec![2]],
+            jwt_token: Some("jwt".into()),
+            api_jwt_token: Some("api-jwt".into()),
+        }),
+    );
+    let task = agent
+        .identity_signing_tasks
+        .spawn(async move { result })
+        .id();
+    agent.identity_signings.insert(
+        task,
+        super::identity_signing::IdentitySigning::for_test(id.clone()),
+    );
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+}
+
+/// Feed `count` probe results of `status` to `id`.
+async fn probe(
+    agent: &mut BunAgent<MockGrill>,
+    id: &InstanceId,
+    status: crate::bun::health::HealthStatus,
+    count: u32,
+) {
+    let created_at = agent.supervisor.get_instance(id).unwrap().created_at;
+    for _ in 0..count {
+        agent
+            .complete_health_probe(id.clone(), created_at, Ok(status))
+            .await;
+    }
+}
+
+/// #2756 review: the identity lands just before the startup grace runs
+/// out (the leader came back late), and the app needs a few more seconds
+/// to open its health port, so the next probes are still refused. The
+/// instance has its identity by then, so it used to count those probes
+/// against the old grace and go Failed, the end state #2756 was about. An
+/// identity that first lands on an instance still waiting for its first
+/// healthy probe gives it a fresh grace.
+#[tokio::test]
+async fn an_identity_landing_late_in_the_grace_gives_a_fresh_grace() {
+    use crate::bun::health::HealthStatus;
+    let mut agent = super::follower_agent(false).await;
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, super::config_with_health()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = InstanceId(WEB_0.into());
+    let limit = crate::bun::health::STARTUP_FAILURE_LIMIT;
+
+    probe(&mut agent, &id, HealthStatus::ConnectionRefused, limit - 2).await;
+    land_signed_identity(&mut agent, volumes.path(), &id).await;
+    assert!(
+        agent
+            .supervisor
+            .get_instance(&id)
+            .unwrap()
+            .identity
+            .is_some()
+    );
+
+    // The app is still opening its port.
+    probe(&mut agent, &id, HealthStatus::ConnectionRefused, 3).await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::HealthWait,
+        "a late identity's first refused probes used up the old grace"
+    );
+
+    probe(&mut agent, &id, HealthStatus::Healthy, 3).await;
+    agent.drive_pending_restarts_to_completion().await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Running,
+        "the replica whose identity landed late was given up"
+    );
 }
