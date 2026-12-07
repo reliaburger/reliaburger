@@ -89,6 +89,7 @@ mod pickle_cluster;
 mod pickle_integrity;
 mod platform_policies;
 mod policies;
+mod port_forward;
 mod process_owner;
 mod reconstruction;
 mod recovery_from_log;

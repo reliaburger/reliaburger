@@ -1513,6 +1513,12 @@
   },
   {
     "source": "tests/owned_runc.rs",
+    "function": "a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+    "binary": "reliaburger::owned_runc",
+    "test": "a_port_forward_reaches_a_port_inside_a_runc_instances_own_network"
+  },
+  {
+    "source": "tests/owned_runc.rs",
     "function": "a_workload_that_exits_on_its_own_still_started",
     "binary": "reliaburger::owned_runc",
     "test": "a_workload_that_exits_on_its_own_still_started"
@@ -2074,6 +2080,12 @@
     "function": "cron_in_one_namespace_fires_while_another_fills_the_bulk_cap",
     "binary": "reliaburger::cluster_task_arrays",
     "test": "cron_in_one_namespace_fires_while_another_fills_the_bulk_cap"
+  },
+  {
+    "source": "tests/cluster_task_arrays.rs",
+    "function": "a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
+    "binary": "reliaburger::cluster_task_arrays",
+    "test": "a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node"
   },
   {
     "source": "tests/cluster_task_arrays.rs",

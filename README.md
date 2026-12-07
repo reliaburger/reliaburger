@@ -11,7 +11,7 @@ The whole container platform in one binary, designed for AI agents to install,
 operate, debug and improve. The platform team you need, in a box.
 <!-- hero:end -->
 
-**Status:** 0.3.5 was released on 4 December 2026. Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
+**Status:** 0.3.5 was released on 4 December 2026. 0.3.6, in progress, adds interactive `relish exec`, port-forwarding to an instance, Compose import and a configuration export that crosses a format bump ([roadmap](docs/roadmap.md)). Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
 
 ## Five minutes, zero to cluster
 
@@ -105,12 +105,13 @@ a read-only token of its own, so an agent never holds admin credentials.
 ## What's in it
 
 - **Kubernetes YAML:** `relish apply` takes most manifests and tells you what it changed or dropped.
-- **Docker Compose:** `relish import` turns a `compose.yaml` into TOML and names every key it couldn't carry over.
+- **Docker Compose:** `relish import` turns a `compose.yaml` into TOML and names every key it couldn't carry over *(0.3.6, not in 0.3.5)*.
 - **Clustering without etcd:** SWIM gossip finds nodes, and a Raft council inside the agent holds the state.
 - **Service discovery in the kernel:** a virtual IP and `.internal` name per app, routed by an eBPF connect hook.
 - **Ingress with TLS:** host-based routing, WebSockets, streaming and connection draining.
 - **Security on by default:** mTLS between nodes, join tokens, encrypted secrets, scoped API tokens and signed images.
 - **Tenants kept apart:** namespaces can't reach each other unless you let them, and egress has allowlists.
+- **A way in for operators:** `relish exec` runs a command in an instance, and `relish port-forward` (0.3.6, not in 0.3.5) tunnels a local port to one instance's port over the API, with exec's authorisation and an audit record.
 - **An audit log:** who applied, deleted, exec'd, upgraded or broke what, and from where.
 - **A registry on every node:** Pickle stores, caches and builds OCI images inside the cluster.
 - **Metrics, logs and alerts:** scraped, captured and exported by the agent, with nothing else to install. Alerts are four built-in node rules for now ([#1773](https://github.com/reliaburger/reliaburger/issues/1773)).

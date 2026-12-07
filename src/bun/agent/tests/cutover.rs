@@ -8,6 +8,9 @@
 //! moment green was published locally left the service with no backend in
 //! every other node's view for one report interval or more: the soak's
 //! ingress probe through another node saw 2 to 9 s of 502s at every switch.
+//!
+//! #2748: a rolling update has the same gap when it retires the last old
+//! instance on its node, so it waits for the same answer first.
 
 use super::super::deploy_ops::{REPLACEMENT_ROUTING_PATIENCE, REPLACEMENT_ROUTING_RETRY};
 use super::*;
@@ -358,4 +361,170 @@ async fn a_published_green_instance_is_starting_while_blue_drains() {
     expect_complete(&events);
     shutdown.cancel();
     agent_handle.await.unwrap();
+}
+
+/// The leader's endpoint catalogue for `default/web` as the other nodes see
+/// it, with the two roads in and out of it modelled (#2748).
+///
+/// A replacement gets in only through a state report, and a report lands
+/// only while the deploy waits for one: every second `ReplacementsRouted`
+/// ask, here. An old instance gets out at once, because its retirement asks
+/// the leader to release it (`AwaitRemoteWithdrawal`, straight after
+/// `BeginRetire`) and the leader's fence drops it in the same Raft entry.
+/// That's the worst case for a rollout faster than the report interval,
+/// which the in-process cluster can't show: it runs without durable
+/// discovery and never fences.
+#[derive(Debug, Default)]
+struct FencingCatalogue {
+    /// Instances the catalogue names healthy.
+    healthy: std::collections::BTreeSet<String>,
+    /// Replacements published on this node and not yet reported.
+    published: std::collections::BTreeSet<String>,
+    asks: u32,
+    /// Old instances whose fence left the catalogue with no healthy backend.
+    emptied_by: Vec<String>,
+}
+
+impl FencingCatalogue {
+    fn serving(old: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            healthy: old.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    fn routes(&mut self, replacements: &[(InstanceId, u16)]) -> bool {
+        self.asks += 1;
+        if self.asks.is_multiple_of(2) {
+            self.healthy.append(&mut self.published);
+        }
+        replacements
+            .iter()
+            .all(|(id, _)| self.healthy.contains(&id.0))
+    }
+
+    fn fence(&mut self, old_id: &InstanceId) {
+        if self.healthy.remove(&old_id.0) && self.healthy.is_empty() {
+            self.emptied_by.push(old_id.0.clone());
+        }
+    }
+}
+
+/// Redeploy `config` as a rolling update on an agent that already runs the
+/// previous one, with the agent answering every deploy op except the
+/// catalogue's, which `catalogue` answers and changes.
+async fn roll_against(
+    agent: &mut BunAgent<MockGrill>,
+    grill: MockGrill,
+    config: Config,
+    catalogue: &mut FencingCatalogue,
+) -> Vec<ApplyEvent> {
+    let (ops_tx, mut ops_rx) = mpsc::channel(64);
+    let worker = worker_with(agent, grill, ops_tx);
+    let (events_tx, mut events_rx) = mpsc::channel(256);
+    let mut task = tokio::spawn(async move { worker.run_deploy(config, events_tx).await });
+    loop {
+        tokio::select! {
+            Some(op) = ops_rx.recv() => match op {
+                DeployOp::ReplacementsRouted { replacements, reply, .. } => {
+                    let _ = reply.send(catalogue.routes(&replacements));
+                }
+                op => {
+                    match &op {
+                        DeployOp::PublishNewBackend { new_id, .. } => {
+                            catalogue.published.insert(new_id.0.clone());
+                        }
+                        DeployOp::AwaitRemoteWithdrawal { old_id, .. } => {
+                            catalogue.fence(old_id);
+                        }
+                        _ => {}
+                    }
+                    agent.handle_deploy_op(op).await;
+                }
+            },
+            Some(outcome) = agent.identity_signing_tasks.join_next_with_id(),
+                if !agent.identity_signing_tasks.is_empty() => {
+                agent.finish_identity_provision(outcome).await;
+            }
+            result = &mut task => {
+                result.unwrap();
+                while let Ok(op) = ops_rx.try_recv() {
+                    agent.handle_deploy_op(op).await;
+                }
+                break;
+            }
+        }
+    }
+    let mut events = Vec::new();
+    while let Some(event) = events_rx.recv().await {
+        events.push(event);
+    }
+    events
+}
+
+fn rolling_config(image: &str, replicas: u32) -> Config {
+    Config::parse(&format!(
+        "[app.web]\nimage = '{image}'\nport = 8080\nreplicas = {replicas}\n"
+    ))
+    .unwrap()
+}
+
+/// #2748: the one-replica rolling form of #2714. The replacement is
+/// published and healthy on this node, then the only old instance retires.
+/// Retiring it fences it out of the catalogue at once, while the
+/// replacement gets in only with this node's next report, so without a
+/// wait the other nodes' views held no healthy backend until that report
+/// landed. The rollout must ask until the catalogue routes to the
+/// replacement before it begins retiring the old instance.
+#[tokio::test]
+async fn a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, rolling_config("web:v1", 1)).await);
+    let mut catalogue = FencingCatalogue::serving([blue_id().0]);
+
+    let events = roll_against(
+        &mut agent,
+        grill,
+        rolling_config("web:v2", 1),
+        &mut catalogue,
+    )
+    .await;
+
+    expect_complete(&events);
+    assert!(
+        catalogue.emptied_by.is_empty(),
+        "the catalogue lost its last healthy backend when {:?} retired: {catalogue:?}",
+        catalogue.emptied_by
+    );
+    assert!(
+        catalogue.healthy.contains(&green_id().0),
+        "the replacement serves: {catalogue:?}"
+    );
+}
+
+/// Two replicas on one node, as the soak pins them: the first old instance
+/// retires while the second still serves, but the second is the last one
+/// this node has, so it waits for both replacements to be routed.
+#[tokio::test]
+async fn a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, rolling_config("web:v1", 2)).await);
+    let mut catalogue =
+        FencingCatalogue::serving(["default__web-0".into(), "default__web-1".into()]);
+
+    let events = roll_against(
+        &mut agent,
+        grill,
+        rolling_config("web:v2", 2),
+        &mut catalogue,
+    )
+    .await;
+
+    expect_complete(&events);
+    assert!(
+        catalogue.emptied_by.is_empty(),
+        "the catalogue lost its last healthy backend when {:?} retired: {catalogue:?}",
+        catalogue.emptied_by
+    );
+    assert_eq!(catalogue.healthy.len(), 2, "{catalogue:?}");
 }

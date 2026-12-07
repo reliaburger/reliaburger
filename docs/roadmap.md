@@ -647,23 +647,41 @@ promises more, each with its issue.
   protocol from 62 to 63 and the state format from 77 to 78, so a 0.3.4
   cluster starts afresh
   ([upgrading from 0.3.4](releasing.md#upgrading-from-034)).
+- [ ] **0.3.6: reliability and the everyday tools**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/40),
+  merge train `release-1-3-6`). The train that was going to be 0.4.0 ships
+  as 0.3.6, so 0.4.0 keeps its headline (maintainer, 6 December 2026). It
+  carries the fixes the freeze and the soak rehearsals found, a release gate
+  that exercises about 30 more features
+  ([plan](plans/2026-12-05-plan-soak-coverage.md)), and four everyday tools:
+  interactive `relish exec` ([#710](https://github.com/reliaburger/reliaburger/issues/710)),
+  `relish port-forward` ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)),
+  `relish import` for Compose files
+  ([#2110](https://github.com/reliaburger/reliaburger/issues/2110)), and
+  `relish cluster export` and `import` to carry a cluster's configuration
+  across a format bump
+  ([#2108](https://github.com/reliaburger/reliaburger/issues/2108)). Memory
+  alerts move to 85% and 95% and become configurable, as does Bun's lock on
+  its own code in memory
+  ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)). So far
+  0.3.6 moves the state format from 78 to 79
+  ([#2703](https://github.com/reliaburger/reliaburger/pull/2703)), so a
+  0.3.5 cluster will start afresh. In progress.
 - [ ] **Positioning**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/38)).
   Docs only, with no versioned release: everything ships by merging to
   `main`. Who the site speaks to, claims that carry their caveats, a features
   page reviewed against the release, pages that can't go stale, a cloud
-  walkthrough, 1.0 criteria and a place to talk. Next, as a pause before
-  0.4.0 starts.
+  walkthrough, 1.0 criteria and a place to talk. Its first wave has merged;
+  the rest runs beside 0.3.6, before 0.4.0 starts.
 - [ ] **0.4.0: "The front door"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
   [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
-  over between nodes on bare metal ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), TCP and exec health checks
-  with startup, readiness and restart told apart ([#634](https://github.com/reliaburger/reliaburger/issues/634)), interactive exec
-  ([#710](https://github.com/reliaburger/reliaburger/issues/710)), port-forward ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)) and Compose import ([#2110](https://github.com/reliaburger/reliaburger/issues/2110)). Exit
+  over between nodes on bare metal ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), and TCP and exec health checks
+  with startup, readiness and restart told apart ([#634](https://github.com/reliaburger/reliaburger/issues/634)). Exit
   test: on three bare-metal nodes with no load balancer, a public hostname
   serves a trusted certificate and keeps answering when the node that held
-  the address is switched off. Alongside: an export and import of a
-  cluster's configuration to cross a format bump ([#2108](https://github.com/reliaburger/reliaburger/issues/2108)), agent-guided setup
+  the address is switched off. Alongside: agent-guided setup
   to Beta ([#2557](https://github.com/reliaburger/reliaburger/issues/2557)) and the lite profile in 1 GiB of RAM ([#2561](https://github.com/reliaburger/reliaburger/issues/2561)). The
   [0.4.x review](plans/2026-11-19-review-0.4.x.md) of 19 November 2026 put
   planned maintenance first; on 4 December 2026 the maintainer swapped 0.4.0
@@ -671,21 +689,39 @@ promises more, each with its issue.
   named the main reader: a small team with a coding agent and no platform
   engineer, on a few machines or VPSs. Missing ACME certificates and an
   address that fails over hold that team back more than missing drain does.
-  Next after the Positioning pause.
+  Interactive exec, port-forward, Compose import and the configuration
+  export were planned here too; on 6 December 2026 they moved to 0.3.6 with
+  the rest of the train. Next after 0.3.6.
 - [ ] **0.4.1: "Planned maintenance"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
   [review](plans/2026-11-19-review-0.4.x.md),
   [move plan](plans/2026-10-09-plan-container-migration.md)). Take a node down
   without taking its apps down: one cordon record ([#2106](https://github.com/reliaburger/reliaburger/issues/2106)), `relish cordon`,
-  `drain` and `uncordon` ([#656](https://github.com/reliaburger/reliaburger/issues/656)), cold moves that carry volumes
-  ([#657](https://github.com/reliaburger/reliaburger/issues/657)) and explicit volume retirement ([#2121](https://github.com/reliaburger/reliaburger/issues/2121)), a retirement deadline that follows a long stop ([#1309](https://github.com/reliaburger/reliaburger/issues/1309)), drains and
-  moves as proposals ([#2107](https://github.com/reliaburger/reliaburger/issues/2107)), and 0.3.0's rolling OS update waiting on a
-  real drain ([#661](https://github.com/reliaburger/reliaburger/issues/661)). Alongside: one cluster-wide rollout budget
-  ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)) and the leader's tail at 1,000 nodes
-  ([#2633](https://github.com/reliaburger/reliaburger/issues/2633)). Exit test: a
-  rolling OS update of three appliance nodes, where a volume app keeps every
-  acknowledged write and no instance dies without its stop hook.
-- [ ] **0.4.2: "Plug into what you have"**
+  `drain` and `uncordon` ([#656](https://github.com/reliaburger/reliaburger/issues/656)), a drain that spends each app's
+  availability budget and honours its stop hooks, sidecars included
+  ([#1315](https://github.com/reliaburger/reliaburger/issues/1315)), cold moves that carry volumes ([#657](https://github.com/reliaburger/reliaburger/issues/657)) and
+  explicit volume retirement ([#2121](https://github.com/reliaburger/reliaburger/issues/2121)), a retirement deadline that
+  follows a long stop ([#1309](https://github.com/reliaburger/reliaburger/issues/1309)), and 0.3.0's rolling OS update waiting
+  on a real drain ([#661](https://github.com/reliaburger/reliaburger/issues/661)). Alongside: one cluster-wide rollout budget
+  ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)), what small nodes pay to write and book-keep
+  ([#2628](https://github.com/reliaburger/reliaburger/issues/2628), [#2621](https://github.com/reliaburger/reliaburger/issues/2621), [#2209](https://github.com/reliaburger/reliaburger/issues/2209)), peer pulls of large
+  images ([#2773](https://github.com/reliaburger/reliaburger/issues/2773)) and the leader at 1,000 nodes ([#2605](https://github.com/reliaburger/reliaburger/issues/2605)).
+  Exit test: a rolling OS update of three appliance nodes under load, where a
+  volume app keeps every acknowledged write and moves once, replicated apps
+  never drop below their budget, and no instance dies without its stop hook.
+- [ ] **0.4.2: "When a node dies"**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/22)). A volume app survives losing its node: a standby copy of the
+  volume on a second node and failover with a stated data-loss window
+  ([#2114](https://github.com/reliaburger/reliaburger/issues/2114)), restore from the object store onto any node ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)),
+  recovery rehearsals ([#632](https://github.com/reliaburger/reliaburger/issues/632)) and resilience intent ([#631](https://github.com/reliaburger/reliaburger/issues/631)).
+  Asynchronous copies only; replicated storage stays a non-goal. Exit test:
+  power off the node running an unreplicated PostgreSQL, and it serves again
+  from another node having lost no more than its stated interval. The
+  standby reuses 0.4.1's volume transfer: it's a cold move's pre-sync that
+  never cuts over. On 7 December 2026 the maintainer swapped 0.4.2 and
+  0.4.3, so a dead node's volume app comes before plugging into a team's
+  tools.
+- [ ] **0.4.3: "Plug into what you have"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/18),
   [research](plans/2026-10-18-research-ai-sre.md)). What 0.2.7 and 0.2.8 left
   of the AI SRE milestone, which turned out to be about connecting to the
@@ -696,14 +732,6 @@ promises more, each with its issue.
   remote MCP endpoint ([#1092](https://github.com/reliaburger/reliaburger/issues/1092)), agent token limits ([#1082](https://github.com/reliaburger/reliaburger/issues/1082)), a larger
   local-model eval ([#1837](https://github.com/reliaburger/reliaburger/issues/1837)), and OIDC login for people ([#2112](https://github.com/reliaburger/reliaburger/issues/2112)). No LLM
   inside `bun`.
-- [ ] **0.4.3: "When a node dies"**
-  ([milestone](https://github.com/reliaburger/reliaburger/milestone/22)). A volume app survives losing its node: a standby copy of the
-  volume on a second node and failover with a stated data-loss window
-  ([#2114](https://github.com/reliaburger/reliaburger/issues/2114)), restore from the object store onto any node ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)),
-  recovery rehearsals ([#632](https://github.com/reliaburger/reliaburger/issues/632)) and resilience intent ([#631](https://github.com/reliaburger/reliaburger/issues/631)).
-  Asynchronous copies only; replicated storage stays a non-goal. Exit test:
-  power off the node running an unreplicated PostgreSQL, and it serves again
-  from another node having lost no more than its stated interval.
 - [ ] **0.4.4 and 0.4.5: "Stronger walls"**
   ([0.4.4](https://github.com/reliaburger/reliaburger/milestone/20),
   [0.4.5](https://github.com/reliaburger/reliaburger/milestone/21),
@@ -716,6 +744,15 @@ promises more, each with its issue.
   and enforces egress policy for them. Five spikes come first. Exit test for
   0.4.4: one Redis config switches from runc to vm on the quickstart and
   keeps its data, discovery, logs, exec and health checks.
+- [ ] **0.4.6: "Live moves"**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/14),
+  [plan](plans/2026-10-09-plan-container-migration.md#050-live-moves)). Moves
+  that keep established connections within a stated pause, for VM apps:
+  workload-owned addresses ([#662](https://github.com/reliaburger/reliaburger/issues/662)), the VMM's pre-copy ([#1185](https://github.com/reliaburger/reliaburger/issues/1185)), and
+  PostgreSQL keeping an open transaction across a move with the source
+  switched off afterwards ([#664](https://github.com/reliaburger/reliaburger/issues/664)). It happens only if the
+  network-ownership spike (S11) passes; otherwise it comes off this page.
+  The last of the 0.4.x series.
 - [ ] **After 0.4.0: book v2 and the full CLI tour.** Book v2: a distilled
   rewrite alongside v1; v1 keeps collecting until then. The rewrite reads
   properly from beginning to end: it cuts the fluff, keeps the design
@@ -726,25 +763,24 @@ promises more, each with its issue.
   exercises every `relish` command) and a searchable command reference on the
   landing page that ctrl-F can find, generated from the CLI
   ([#315](https://github.com/reliaburger/reliaburger/issues/315)).
-- [ ] **0.5.0: "Live moves"**
-  ([milestone](https://github.com/reliaburger/reliaburger/milestone/14),
-  [plan](plans/2026-10-09-plan-container-migration.md#050-live-moves)). Moves
-  that keep established connections within a stated pause, for VM apps:
-  workload-owned addresses ([#662](https://github.com/reliaburger/reliaburger/issues/662)), the VMM's pre-copy ([#1185](https://github.com/reliaburger/reliaburger/issues/1185)), and
-  PostgreSQL keeping an open transaction across a move with the source
-  switched off afterwards ([#664](https://github.com/reliaburger/reliaburger/issues/664)). It happens only if the
-  network-ownership spike (S11) passes; otherwise it comes off this page.
-- [ ] **0.6.0: "GPUs"**
+- [ ] **1.0.0**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/32),
+  [criteria](1.0.md)). The first release that promises compatibility, so a
+  cluster no longer starts afresh across releases. Next after the 0.4.x
+  series (maintainer, 7 December 2026). GPUs, LLMs and groups follow it.
+- [ ] **1.1.0: "GPUs"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/23),
   [research](plans/2026-10-11-research-llm-workloads.md#060-gpus)). GPUs as
   devices with identities: per-device placement for apps and jobs, CDI
   injection, topology inside a node, shared memory and memlock, a driver and
   CUDA compatibility check, GPU health that cordons on errors, per-container
-  GPU metrics, `relish gpus` and existing MIG instances as devices. It takes
+  GPU metrics, `relish gpus` and existing MIG instances as devices. GPUs, LLMs,
+  GPU dev environments and groups come after 1.0 (maintainer, 7 December
+  2026). It takes
   F01 ([#359](https://github.com/reliaburger/reliaburger/issues/359)) from "Later". Exit test: a tensor-parallel
   vLLM and a fine-tune share an eight-GPU node with their own devices, and an
   injected GPU fault cordons the node within two minutes.
-- [ ] **0.7.0: "LLMs"**
+- [ ] **1.2.0: "LLMs"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/24),
   [research](plans/2026-10-11-research-llm-workloads.md#070-llms)). From a
   model name to an OpenAI-compatible endpoint: `[model.*]` and
@@ -754,34 +790,34 @@ promises more, each with its issue.
   to zero, API keys and token limits. Exit test: peer-loaded replicas start at
   least five times faster than the first, prefix routing doubles shared-prefix
   throughput, and a model scales to zero and back.
-- [ ] **0.7.1: GPU dev environments**
+- [ ] **1.2.1: GPU dev environments**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/25),
   [research](plans/2026-10-11-research-llm-workloads.md#071-gpu-dev-environments)).
   A GPU container over SSH or VS Code with a persistent home and an idle
   timeout. It needs a command name other than `relish dev`: `relish dev start`
   already restarts a stopped contributor dev cluster.
-- [ ] **0.8.0: "Groups"**
+- [ ] **1.3.0: "Groups"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/26),
   [research](plans/2026-10-11-research-llm-workloads.md#080-groups)).
   Multi-node work as one unit: all-or-nothing placement with ranks, roles,
   topology domains, RDMA, checkpoint-aware restarts, hot spares and health
   checks around every run. Exit test: a two-node fine-tune survives a dead
   node on a spare within five minutes, and a verl RL job runs as one group.
-- [ ] **0.9.0: "Pipelines"** (no milestone yet;
+- [ ] **Pipelines** (no milestone or version yet;
   [research](plans/2026-10-11-research-llm-workloads.md#090-pipelines)).
   Jobs that wait for jobs (all of, element by element, or a success ratio),
   partial success, a Python client and OpenAPI spec, an Airflow provider and
   a Nextflow executor in this repository, and an OpenAI-compatible batch API
   over resident model workers ([#641](https://github.com/reliaburger/reliaburger/issues/641)). Exit test: Nextflow and
   Airflow each run a three-stage pipeline through a node failure. No issues
-  yet: the maintainer revisits it after 0.8.0 ships.
-- [ ] **0.10.0: "Fair share"** (no milestone yet;
+  yet: the maintainer revisits it after 1.3.0 ships.
+- [ ] **Fair share** (no milestone or version yet;
   [research](plans/2026-10-11-research-llm-workloads.md#0100-fair-share)).
   Queues with weighted, decaying fair share, backfill, priority classes and
   preemption with grace periods, node selectors for arrays, retries by
   failure kind, and usage by queue. Exit test: an under-share team gets its
   half of a flooded cluster within a minute, and no service loses a replica.
-  No issues yet: the maintainer revisits it after 0.8.0 ships.
+  No issues yet: the maintainer revisits it after 1.3.0 ships.
 - [ ] **Later**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/9)). The
   fleet control plane ([#265](https://github.com/reliaburger/reliaburger/pull/265)); rootless
@@ -848,7 +884,7 @@ what's shipped and what's scheduled.
   [Later](https://github.com/reliaburger/reliaburger/milestone/9) (F02,
   F06, F09, F11, the rest of F03–F05, and F10's Apple runtime). F01
   ([#359](https://github.com/reliaburger/reliaburger/issues/359)) moves to
-  [0.6.0](https://github.com/reliaburger/reliaburger/milestone/23).
+  [1.1.0](https://github.com/reliaburger/reliaburger/milestone/23).
 - **Whitepaper design ahead of the binary.** The [whitepaper](whitepaper.md)
   marks each of these as planned where it describes them: the hierarchical
   reporting tree, resource-aware council selection, per-app rollups and remote-read
@@ -859,7 +895,7 @@ what's shipped and what's scheduled.
   ([#1774](https://github.com/reliaburger/reliaburger/issues/1774)) and Raft
   snapshot encryption ([#1775](https://github.com/reliaburger/reliaburger/issues/1775)).
 - **Custom alert rules.** Each node evaluates four built-in rules; you can't
-  define your own yet ([#1773](https://github.com/reliaburger/reliaburger/issues/1773), planned for 0.4.2).
+  define your own yet ([#1773](https://github.com/reliaburger/reliaburger/issues/1773), planned for 0.4.3).
 - **Scale beyond three nodes.** Every release is soaked on three nodes. The
   [hollow-node record](qualification/2026-10-28-hollow-nodes.md) found limits
   at 500 and 1,000 nodes
@@ -867,8 +903,8 @@ what's shipped and what's scheduled.
   [#1412](https://github.com/reliaburger/reliaburger/issues/1412),
   [#1413](https://github.com/reliaburger/reliaburger/issues/1413)); after
   0.3.5's fixes, what's left at 1,000 is the leader's tail
-  ([#2633](https://github.com/reliaburger/reliaburger/issues/2633), planned
-  for 0.4.1).
+  ([#2633](https://github.com/reliaburger/reliaburger/issues/2633), in
+  Later).
 - **Known bugs and flakes.** The bugs the 10 October audit
   ([#674](https://github.com/reliaburger/reliaburger/issues/674)) found outside
   jobs were fixed in [0.2.1](https://github.com/reliaburger/reliaburger/milestone/16)

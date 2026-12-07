@@ -6,6 +6,11 @@ mTLS, etc. let's try to incorporate every feature that could go to ready and
 demonstrate it is ready in the next release soak". The next release soak is
 0.4.0's gate, around Monday 14 to Wednesday 16 December 2026.
 
+> **Renamed, 6 December 2026.** The maintainer shipped this train as 0.3.6,
+> on `release-1-3-6`, and 0.4.0 stays "The front door". Below, read 0.4.0's
+> gate as 0.3.6's, 0.4.1 as the release after it, and `release-1-4-0` as
+> `release-1-3-6`. The plan is otherwise as decided.
+
 [`docs/features.toml`](../features.toml) defines Ready as "built, documented,
 tested and exercised by the release gate, with no known serious problems".
 Today 40 rows are Ready, 45 Beta and 7 Alpha. The
@@ -486,12 +491,12 @@ release gate" wherever it says so.
 | Egress allowlists | Ready | Feature coverage: no escapes | **#1315: sidecars don't get the allowlist**, so a sidecar can reach what its app can't |
 | WebSockets and streaming | Ready | Feature coverage: drains close with 1001 | none |
 | Root CA backup and intermediate rotation | Ready | Feature coverage: both CAs rotated and finalised; staged `ca verify` | **#362**: no root rotation, no revocation by serial |
-| Agent tokens labelled in audit | Ready | staged Tour: agent tokens | #1082 (rate limit, 0.4.2) |
+| Agent tokens labelled in audit | Ready | staged Tour: agent tokens | #1082 (rate limit, 0.4.3) |
 | The three secrets rows | Ready | Feature coverage rows | **#1654**: the master key can't be rotated in place; #1307 (providers for jobs) |
 | Pull-through cache, Events | Ready | Feature coverage rows | none |
 | Alerts and webhooks | Ready | Feature coverage: signed deliveries | #1773, and the row's open question about the README's Alertmanager line |
 | Disk I/O and node faults, Faults on jobs | Ready | execution inventory rows | none |
-| `relish agent`, `relish mcp`, Bug reports, Wiring up, Timeline | Ready | staged Tour rows | #1084 (timeline endpoint, 0.4.2) |
+| `relish agent`, `relish mcp`, Bug reports, Wiring up, Timeline | Ready | staged Tour rows | #1084 (timeline endpoint, 0.4.3) |
 | Agent gym | Ready | staged Tour: gym, baseline solver | none |
 | Agent changes as proposals | Ready | staged Tour: propose, approve, undo | **#2116**: the row says Ready needs it |
 | Terminal UI, Web dashboard, Manual and source | Ready | staged Tour rows | none |

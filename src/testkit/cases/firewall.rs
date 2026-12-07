@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use crate::bun::capabilities::Capability;
+use crate::relish::client::BunClient;
 use crate::testkit::TestContext;
 use crate::testkit::lease::LeaseScope;
 use crate::testkit::registry::{CaseResult, TestCase, unknown};
@@ -54,28 +55,48 @@ struct Probe {
 }
 
 /// Whether `from_app`, in `from`'s namespace, can reach `vip:port` over HTTP
-/// (an in-container wget).
+/// (an in-container wget), run on whichever node runs `from_app`.
+///
+/// The entry node only execs into its own instances, so sending the probe
+/// there passed only while the scheduler put the caller on it (#2755).
 async fn probe(from: &TestContext, from_app: &str, vip: &str, port: u16) -> Result<Probe, String> {
+    let (node, client) = from.node_running(from_app).await?;
+    probe_on(from, &node, &client, from_app, vip, port).await
+}
+
+/// [`probe`], run in `from_app`'s instance on `node`, through `client`.
+async fn probe_on(
+    from: &TestContext,
+    node: &str,
+    client: &BunClient,
+    from_app: &str,
+    vip: &str,
+    port: u16,
+) -> Result<Probe, String> {
     let script = format!(
         "wget -q -O- -T 3 http://{vip}:{port}/hostname 2>&1 && echo REACHED || echo BLOCKED"
     );
     let out = from
-        .client
-        .exec(
+        .exec_on_node(
+            "probe",
+            node,
+            client,
             from_app,
-            &from.namespace,
             &["sh".to_string(), "-c".to_string(), script],
         )
-        .await
-        .map_err(|error| format!("exec in {}/{from_app} failed: {error}", from.namespace))?;
-    let output = out.output.trim().replace('\n', " ");
+        .await?;
+    let output = out.trim().replace('\n', " ");
     Ok(Probe {
-        reached: out.output.contains("REACHED"),
-        detail: format!("{}/{from_app} -> {vip}:{port}: {output}", from.namespace),
+        reached: out.contains("REACHED"),
+        detail: format!(
+            "{}/{from_app} on {node} -> {vip}:{port}: {output}",
+            from.namespace
+        ),
     })
 }
 
-/// Probe until `from_app` reaches `vip:port`, or the case's deadline ends.
+/// Probe from `from_app`'s instance on `node` until it reaches `vip:port`,
+/// or the case's deadline ends.
 ///
 /// A changed `allow_from` takes effect with the redeployed target's new
 /// instance, and the old one, with the old rule, keeps the VIP healthy until
@@ -83,12 +104,14 @@ async fn probe(from: &TestContext, from_app: &str, vip: &str, port: u16) -> Resu
 /// Returns the last probe, reached or not, so a failure can show it.
 async fn probe_until_reached(
     from: &TestContext,
+    node: &str,
+    client: &BunClient,
     from_app: &str,
     vip: &str,
     port: u16,
 ) -> Result<Probe, String> {
     loop {
-        let seen = probe(from, from_app, vip, port).await?;
+        let seen = probe_on(from, node, client, from_app, vip, port).await?;
         if seen.reached {
             return Ok(seen);
         }
@@ -185,7 +208,9 @@ async fn firewall_reflects_allow_from_change(ctx: TestContext) -> Result<(), Str
     peer.wait_running_cluster(second, 1).await?;
 
     let (vip, port) = healthy_vip(&ctx, target).await?;
-    let before = probe(&peer, second, &vip, port).await?;
+    // Only the target is redeployed below, so the caller stays on this node.
+    let (caller_node, caller_client) = peer.node_running(second).await?;
+    let before = probe_on(&peer, &caller_node, &caller_client, second, &vip, port).await?;
     if before.reached {
         return Err(format!(
             "second app reached the target before being allowed: {}",
@@ -201,7 +226,8 @@ async fn firewall_reflects_allow_from_change(ctx: TestContext) -> Result<(), Str
     .await?;
     ctx.wait_running_cluster(target, 1).await?;
     let (vip, port) = healthy_vip(&ctx, target).await?;
-    let after = probe_until_reached(&peer, second, &vip, port).await?;
+    let after =
+        probe_until_reached(&peer, &caller_node, &caller_client, second, &vip, port).await?;
     if !after.reached {
         return Err(format!(
             "second app still blocked after being added to allow_from: {}",
@@ -237,7 +263,7 @@ async fn same_namespace_callers_ignore_allow_from(ctx: TestContext) -> Result<()
 /// instance we're looking for may be exactly there.
 async fn nodes_running(
     ctx: &TestContext,
-    nodes: &[(String, crate::relish::client::BunClient)],
+    nodes: &[(String, BunClient)],
     app: &str,
 ) -> Result<BTreeSet<String>, String> {
     let mut hosting = BTreeSet::new();
@@ -307,14 +333,9 @@ async fn allow_from_reaches_callers_on_other_nodes(ctx: TestContext) -> CaseResu
     let Some((_, client)) = nodes.iter().find(|(node_id, _)| *node_id == apart) else {
         return Err(format!("node {apart} left the listing").into());
     };
-    let remote = TestContext {
-        client: client.clone(),
-        ..peer.clone()
-    };
-
     // A healthy backend on the entry node doesn't mean the caller's node
     // has it yet: its view comes with the next catalogue.
-    let seen = probe_until_reached(&remote, listed, &vip, port).await?;
+    let seen = probe_until_reached(&peer, &apart, client, listed, &vip, port).await?;
     if !seen.reached {
         return Err(format!(
             "a listed caller on {apart}, away from the target on {target_on:?}, was refused: {}",
@@ -322,7 +343,7 @@ async fn allow_from_reaches_callers_on_other_nodes(ctx: TestContext) -> CaseResu
         )
         .into());
     }
-    let seen = probe(&remote, unlisted, &vip, port).await?;
+    let seen = probe_on(&peer, &apart, client, unlisted, &vip, port).await?;
     if seen.reached {
         return Err(format!(
             "an unlisted caller on {apart} reached the target despite allow_from: {}",
@@ -420,5 +441,113 @@ mod tests {
             let restricts = case.name != "same_namespace_callers_ignore_allow_from";
             assert_eq!(case.peer_namespace, restricts, "{}", case.name);
         }
+    }
+
+    const NAMESPACE: &str = "rbtest-firewall-06-peer";
+
+    /// A two-node cluster as the entry node `one` shows it: `one` runs
+    /// nothing and refuses an exec with Bun's own 404, and `two` runs
+    /// `fw-allowed` behind `one`'s relay, where the probe reaches the target.
+    /// The 0.3.6 rehearsal's third pulse placed every firewall caller this
+    /// way (#2755).
+    fn entry_node_without_the_caller() -> axum::Router {
+        use axum::extract::Path;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::{any, get, post};
+        let nodes = serde_json::json!([
+            {"node_id":"one", "address":"10.0.0.1:7946", "api_address":"127.0.0.1:1",
+             "state":"alive", "incarnation":1, "is_council":true, "is_leader":true, "labels":{}},
+            {"node_id":"two", "address":"10.0.0.2:7946", "api_address":"127.0.0.1:1",
+             "state":"alive", "incarnation":1, "is_council":true, "is_leader":false, "labels":{}}
+        ]);
+        let running = serde_json::json!([{
+            "id": format!("{NAMESPACE}__fw-allowed-0"), "app_name": "fw-allowed",
+            "namespace": NAMESPACE, "state": "running", "restart_count": 0,
+            "host_port": null, "pid": 42
+        }]);
+        axum::Router::new()
+            .route(
+                "/v1/cluster/nodes",
+                get(move || {
+                    let nodes = nodes.clone();
+                    async move { axum::Json(nodes) }
+                }),
+            )
+            .route(
+                "/v1/status",
+                get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/v1/exec/{app}/{namespace}",
+                post(
+                    |Path((app, namespace)): Path<(String, String)>| async move {
+                        let error = format!("app {app:?} not found in namespace {namespace:?}");
+                        (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({ "error": error })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/v1/nodes/{node}/relay/{*path}",
+                any(move |Path((node, path)): Path<(String, String)>| {
+                    let running = running.clone();
+                    async move {
+                        if node != "two" {
+                            return StatusCode::BAD_GATEWAY.into_response();
+                        }
+                        if path == "v1/status" {
+                            return axum::Json(running).into_response();
+                        }
+                        if path == format!("v1/exec/fw-allowed/{NAMESPACE}") {
+                            return axum::Json(
+                                serde_json::json!({"output": "ok\nREACHED\n", "exit_code": 0}),
+                            )
+                            .into_response();
+                        }
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                }),
+            )
+    }
+
+    /// #2755: a probe execs on the node that runs the caller, not on the
+    /// entry node, which only execs into its own instances. Sending it to
+    /// the entry node passed only while the scheduler happened to put the
+    /// caller there.
+    #[tokio::test]
+    async fn a_probe_runs_on_the_node_that_runs_the_caller() {
+        use crate::testkit::context::PeerRoute;
+        use crate::testkit::deadline::Deadline;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, entry_node_without_the_caller())
+                .await
+                .unwrap()
+        });
+        let ctx = TestContext {
+            client: BunClient::new(&base),
+            namespace: NAMESPACE.to_string(),
+            lease_id: None,
+            chaos_guard: Default::default(),
+            capabilities: crate::bun::capabilities::ClusterCapabilities {
+                node_id: "one".to_string(),
+                ..Default::default()
+            },
+            timeout: Duration::from_secs(5),
+            deadline: Deadline::after(Duration::from_secs(5)).unwrap(),
+            peer_route: PeerRoute::Relay,
+            trace: Default::default(),
+            peer: None,
+        };
+
+        let seen = probe(&ctx, "fw-allowed", "127.128.0.9", 8080).await;
+        server.abort();
+        let seen = seen.unwrap();
+        assert!(seen.reached, "{}", seen.detail);
+        assert!(seen.detail.contains("on two"), "{}", seen.detail);
     }
 }

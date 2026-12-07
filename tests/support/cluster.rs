@@ -351,6 +351,10 @@ pub struct WiredNode {
     /// Cancelling this token stops only the node's agent: gossip and Raft
     /// carry on, but its reports stop, as when a report worker wedges.
     pub agent_shutdown: CancellationToken,
+    /// The node's readiness evidence, as its reporting worker sends it to
+    /// the leader. A test degrades a subsystem here to drain the node, as
+    /// `relish fault node-drain` does.
+    pub readiness: reliaburger::bun::readiness::ReadinessTracker,
     pub _runtime: runtime::ClusterRuntime,
     pub _tasks: TestTasks,
 }
@@ -429,6 +433,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     });
     let readiness = reliaburger::bun::readiness::ReadinessTracker::new();
     readiness.register("agent", true).await;
+    let node_readiness = readiness.clone();
 
     let (handle, cluster_runtime) = runtime::start(
         ClusterParams {
@@ -821,6 +826,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         reconciler,
         shutdown: shutdown.clone(),
         agent_shutdown,
+        readiness: node_readiness,
         _runtime: cluster_runtime,
         _tasks: TestTasks::new(shutdown, tasks),
     })
