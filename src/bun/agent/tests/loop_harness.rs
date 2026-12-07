@@ -970,7 +970,7 @@ const SOAK_JOURNAL_WRITE: std::time::Duration = std::time::Duration::from_millis
 /// An agent enrolled as a cluster consumer that has just recovered its
 /// ownership, so its view is withdrawn and nothing routes yet. Returns the
 /// agent, its state directory, and a leader answer to publish.
-async fn recovered_consumer() -> (
+pub(super) async fn recovered_consumer() -> (
     BunAgent<MockGrill>,
     tempfile::TempDir,
     crate::onion::catalog::EndpointCatalog,
