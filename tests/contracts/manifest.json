@@ -7311,6 +7311,33 @@
       ]
     },
     {
+      "id": "issue-2754-a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
+      "issue": 2754,
+      "promise": "A drained, unready, retired or cordoned node is granted no new job chunks, so a cron run due during a drain runs on another ready node.",
+      "supported_paths": [
+        "Cron occurrence on a real three-node council while one node's readiness is degraded, as relish fault node-drain degrades it."
+      ],
+      "refused_paths": [
+        "Chunks the drained node already holds are not taken back; it is only granted nothing new."
+      ],
+      "boundaries": [
+        "Real multi-node consensus and readiness reporting in the declared gate are required."
+      ],
+      "cases": [
+        {
+          "id": "common-a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
+          "binary": "reliaburger::cluster_task_arrays",
+          "test": "a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_task_arrays.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-680-hung_worker_api_does_not_stall_other_nodes_arrays",
       "issue": 680,
       "promise": "One leader tick commits one Raft entry for every running array, and a worker whose API hangs delays only its own grants.",

@@ -103,7 +103,7 @@ Meat uses a four-phase placement pipeline for App scheduling:
 - Node is not in "state unknown" (has reported since leader election).
 - Node has sufficient allocatable CPU, memory, and GPU.
 - Node matches all `required` placement labels.
-- Node isn't cordoned by a binary upgrade or an OS rollout that's moving through it (`apply_upgrade_cordon`, `apply_os_rollout_cordon`). There's no operator cordon or drain yet ([#656](https://github.com/reliaburger/reliaburger/issues/656)).
+- Node isn't cordoned by a binary upgrade or an OS rollout that's moving through it (`apply_upgrade_cordon`, `apply_os_rollout_cordon`). There's no operator cordon or drain yet ([#656](https://github.com/reliaburger/reliaburger/issues/656)). Job chunks follow the same rules (§5.2).
 - Namespace quota would not be exceeded by this placement.
 - For image workloads: node runs containers. An app that names an `image` (or has only a `command`, which runs in a root filesystem), or an init container that names its own image, needs a container runtime (#914). Each node reports `NodeCapabilities::containers`, true when its runtime is runc, Apple Container or the mixed runtime, and false on `--runtime process`, which refuses image apps. A missing capability report counts as false. If no ready node with the labels runs containers, the app is unschedulable with `UnplacedReason::NoContainerRuntime` ("no ready node has a container runtime to run its image"), checked before the other capabilities.
 - For process workloads: node has the required binary in its allowlist. Each node reports its `[process_workloads]` policy in its capability report (`NodeCapabilities::process`): whether it runs host processes at all (its runtime can, and `mount_isolation` is off, since a node refuses every host workload under mount isolation until #714 implements it) and its `allowed_binaries`. An `exec` app needs its path there, and a `script` app needs `/bin/sh`. An init container of such an app that names no image runs on the host too, so the first word of its command needs to be there as well (`meat::filter::host_init_binaries`, #935). `meat::filter::host_binary` is the one place that says which binary an app needs, so the node's own refusal and app validation agree with placement. A placement whose node stops allowing the binary moves.
@@ -805,6 +805,17 @@ is `src/bun/task_array_leader.rs`.
   ledgers and return finished chunks fenced by their grant attempt. The
   leader commits one `Tick` entry per tick with every array's progress, so
   the Raft log grows with chunks, not tasks.
+- **Which nodes get chunks.** A node takes new chunks only when the
+  scheduler would place a new app replica there: its readiness evidence says
+  ready, its identity isn't retired, and no bun upgrade or OS rollout has
+  cordoned it (`withheld_nodes` in `src/bun/task_array_leader.rs`). A
+  withheld node still answers syncs: the chunks it already holds keep
+  running, and their results count. Only its free slots are ignored. A
+  `relish fault node-drain` withdraws the node's readiness, so for the
+  drain's length cron occurrences and other runs go to the other ready
+  nodes, and with none ready they wait in the queue (#2754). A node whose
+  readiness hasn't reached the leader yet isn't withheld, so jobs don't
+  stall while reports catch up after a leader change.
 - **Unknown outcomes.** A holder that goes quiet past the silence window, or
   refuses the array, loses its chunks. With `replay_unknown = true` the
   leader requeues them (`TaskArrayWrite::Requeue`) at the next grant attempt.
@@ -1143,7 +1154,7 @@ Each tick (`SYNC_INTERVAL`, one second) the leader:
 
 1. Reads the job control state in place with `read_control`, a closure run under the state machine's read lock, and builds each node's sync request. It never clones the whole `DesiredState`; `read_task_arrays` copies only `TaskArrays`, and only for callers that need an owned copy.
 2. Takes every answer already in (`SyncCalls::gather_ready`, mostly the previous tick's follow-ups, step 5), then calls every node that isn't still answering an earlier call, and gathers answers until the tick's deadline, `sync_deadline(interval)` (half the interval). Calls that miss it stay in `SyncCalls` and are collected by a later tick; their node isn't called again meanwhile, and `NODE_SYNC_TIMEOUT` (3 s for the request, 3 s for the body) still bounds each one. A node that missed the deadline keeps its chunks and counts towards `SILENCE_TIMEOUT` (30 s) like any silent node, so a hung or slow node delays only its own grants.
-3. Plans every running array with `plan_tick`, again under the read lock: a lost holder's `Requeue` (or `Unknown`, for runs that need acknowledged replay), then the array's `Sync`, then its `QuotaBlocked` note when the limit changed. Planning copies an array's state only when a chunk finished (`Cow`).
+3. Plans every running array with `plan_tick`, again under the read lock: a lost holder's `Requeue` (or `Unknown`, for runs that need acknowledged replay), then the array's `Sync`, then its `QuotaBlocked` note when the limit changed. A node in `TickInputs::withheld` (drained, unready, retired or cordoned, §5.2) is planned with zero free slots, so it's granted nothing new. Planning copies an array's state only when a chunk finished (`Cow`).
 4. Commits the whole batch as one `TaskArrayWrite::Tick` entry (`tick_entries`; at most `MAX_TICK_WRITES` = 1,024 writes per entry, so more would split). The state machine refuses a `Tick` holding anything but those four progress writes, and otherwise applies each on its own: a refused write (an array pruned since planning, a stale `Unknown`) leaves its array unchanged and is reported by array in `TaskArrayApplied::Ticked` / `CouncilResponse::TaskArrayTicked`; the others apply.
 5. Once the entry has committed, re-reads the committed state and, if it still leads, calls each node the entry gave a chunk (or a new attempt at one) that this tick's own request didn't list (`follow_ups`, #1360). Without this a grant waited a whole tick for the next request, so a held chunk turned over once every two ticks. A node whose call is still out gets no follow-up; its grant goes with its next regular request. The follow-up's control version is read after the commit, so it's never older than the tick's own and each node's fence only moves forward; the next tick collects the answer, and when a node answers twice in one tick `latest_per_node` keeps the later answer (a node reports every finished chunk until the leader retires it). A node with fresh grants every tick is called twice a tick, which costs it a second fence write and fsync per tick.
 

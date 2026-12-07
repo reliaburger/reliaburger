@@ -1396,6 +1396,62 @@ pub struct TickInputs<'a> {
     /// [`REFUSALS_BEFORE_REQUEUE`] ticks running (see [`RefusedReports`]).
     /// Their chunks go back to the queue like a refusing holder's.
     pub stuck: BTreeSet<(u64, NodeId)>,
+    /// Nodes that take no new work this tick (see [`withheld_nodes`]): a
+    /// drained or unready node, or one a rollout has cordoned. They get no
+    /// new chunks; the chunks they already hold still run, and their
+    /// results still count (#2754).
+    pub withheld: BTreeSet<NodeId>,
+}
+
+/// Nodes that take no new job work, for the same reasons the scheduler
+/// keeps new app replicas off them (#2754): the node's own readiness
+/// evidence says it isn't ready (a Smoker `node-drain` withdraws it), its
+/// certificate has been retired, or a bun upgrade or OS rollout has
+/// cordoned it. `unready` holds the nodes whose latest readiness report
+/// says not ready. A node with no report yet isn't withheld: jobs don't
+/// stall while reports catch up after a leader change, and a node that
+/// is really gone stops answering syncs anyway.
+pub fn withheld_nodes(
+    targets: &[NodeId],
+    unready: &BTreeSet<NodeId>,
+    desired: Option<&crate::council::types::DesiredState>,
+) -> BTreeSet<NodeId> {
+    targets
+        .iter()
+        .filter(|node| {
+            unready.contains(*node)
+                || desired.is_some_and(|desired| {
+                    desired
+                        .security_state
+                        .crl
+                        .retired_nodes
+                        .contains_key(&node.0)
+                        || super::summary::Cordon::of_node(
+                            &node.0,
+                            desired.active_upgrade.as_ref(),
+                            desired.os_rollout.as_ref(),
+                        )
+                        .is_some()
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The nodes whose latest readiness report, as the leader aggregated it,
+/// says they aren't ready. Empty off the leader or before any report.
+fn unready_nodes(state: &ApiState) -> BTreeSet<NodeId> {
+    let Some(aggregated) = &state.aggregated_rx else {
+        return BTreeSet::new();
+    };
+    // Copy out under one borrow (never hold a watch borrow longer).
+    aggregated
+        .borrow()
+        .readiness
+        .iter()
+        .filter(|(_, report)| !report.evidence.ready)
+        .map(|(node, _)| node.clone())
+        .collect()
 }
 
 /// Ticks in a row a holder may report a chunk the state refuses before
@@ -1478,6 +1534,35 @@ pub fn plan_tick_reporting(
                     .map(|progress| (node.clone(), progress))
             })
             .collect();
+        // A withheld node's answer still reports what it finished; only
+        // its free slots are ignored, so it's granted nothing new (#2754).
+        let quiet: Vec<(NodeId, ArrayProgress)> = for_array
+            .iter()
+            .filter(|(node, progress)| progress.slots > 0 && inputs.withheld.contains(node))
+            .map(|(node, progress)| {
+                (
+                    node.clone(),
+                    ArrayProgress {
+                        slots: 0,
+                        ..(*progress).clone()
+                    },
+                )
+            })
+            .collect();
+        // Most ticks withhold nothing, and then the answers go as they are.
+        let zeroed: Option<Vec<(NodeId, &ArrayProgress)>> = (!quiet.is_empty()).then(|| {
+            for_array
+                .iter()
+                .map(|(node, progress)| {
+                    let progress = quiet
+                        .iter()
+                        .find(|(withheld, _)| withheld == node)
+                        .map_or(*progress, |(_, zeroed)| zeroed);
+                    (node.clone(), progress)
+                })
+                .collect()
+        });
+        let granting = zeroed.as_deref().unwrap_or(for_array.as_slice());
         if let Some(reason) = unrunnable_reason(record, &for_array, &inputs.eligible) {
             writes.push(TaskArrayWrite::Unrunnable {
                 batch_id,
@@ -1518,12 +1603,12 @@ pub fn plan_tick_reporting(
             }
         }
         let (sync, blocked) = match budget.as_deref_mut() {
-            Some(budget) => budget.plan(batch_id, record, &for_array, replay_unknown, refused),
+            Some(budget) => budget.plan(batch_id, record, granting, replay_unknown, refused),
             None => {
                 let (write, _) = plan_sync_reporting(
                     batch_id,
                     record,
-                    &for_array,
+                    granting,
                     replay_unknown,
                     u64::MAX,
                     refused,
@@ -1988,6 +2073,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     // slow sync mustn't let the other nodes' refusals fail the run.
     let silence = state.task_arrays.silence_timeout;
     let eligible = eligible_nodes(&target_nodes, &memory.failing, Instant::now(), silence);
+    let unready = unready_nodes(state);
     let last_heard = memory.last_heard.clone();
     let now_epoch_secs = crate::meat::batch_ids::epoch_now_secs();
     // Plan under the state's read lock: nothing is copied but each array's
@@ -2011,6 +2097,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
             now_epoch_secs,
             eligible,
             stuck,
+            withheld: withheld_nodes(&target_nodes, &unready, view.desired),
         };
         let mut refused = Vec::new();
         let writes = plan_tick_reporting(view.arrays, budget.as_mut(), &inputs, &mut refused);
@@ -2709,7 +2796,167 @@ mod tests {
             now_epoch_secs: 7,
             eligible: answers.iter().map(|(node, _)| node.clone()).collect(),
             stuck: BTreeSet::new(),
+            withheld: BTreeSet::new(),
         }
+    }
+
+    /// A one-task run like a cron occurrence's, id 1.
+    fn one_task_run() -> TaskArrays {
+        let mut arrays = TaskArrays::default();
+        let record = record(1, 1);
+        arrays
+            .apply(
+                &TaskArrayWrite::Register {
+                    name: "soak-job-cron".into(),
+                    namespace: "default".into(),
+                    template: Box::new(record.template),
+                    spec: record.state.spec,
+                    submitted_at_epoch_secs: 1,
+                },
+                || 1,
+            )
+            .unwrap();
+        arrays
+    }
+
+    /// The nodes a tick's `Sync` writes grant chunks to.
+    fn granted_to(writes: &[TaskArrayWrite]) -> BTreeSet<NodeId> {
+        writes
+            .iter()
+            .flat_map(|write| match write {
+                TaskArrayWrite::Sync { grants, .. } => {
+                    grants.iter().map(|(node, _)| node.clone()).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// #2754: a cron run went to the node that sorts first even while it
+    /// was drained. The run must go to a ready node instead.
+    #[test]
+    fn a_run_due_while_its_usual_node_is_drained_goes_to_another_ready_node() {
+        let arrays = one_task_run();
+        let heard = HashMap::new();
+        let answers = [
+            (node("a"), answer_for(&arrays, &node("a"), 2)),
+            (node("b"), answer_for(&arrays, &node("b"), 2)),
+        ];
+        // Undrained, the emptiest node first by name: "a".
+        let writes = plan_tick(&arrays, None, &inputs(&answers, &heard));
+        assert_eq!(granted_to(&writes), BTreeSet::from([node("a")]));
+
+        let mut drained = inputs(&answers, &heard);
+        drained.withheld = BTreeSet::from([node("a")]);
+        let writes = plan_tick(&arrays, None, &drained);
+        assert_eq!(granted_to(&writes), BTreeSet::from([node("b")]));
+    }
+
+    /// With every node drained, the run waits in the queue: it neither
+    /// lands on a drained node nor fails as unrunnable.
+    #[test]
+    fn a_run_waits_while_every_node_is_drained() {
+        let arrays = one_task_run();
+        let heard = HashMap::new();
+        let answers = [
+            (node("a"), answer_for(&arrays, &node("a"), 2)),
+            (node("b"), answer_for(&arrays, &node("b"), 2)),
+        ];
+        let mut drained = inputs(&answers, &heard);
+        drained.withheld = BTreeSet::from([node("a"), node("b")]);
+        let writes = plan_tick(&arrays, None, &drained);
+        assert!(writes.is_empty(), "{writes:?}");
+    }
+
+    /// Draining a node stops new grants, not the work it already holds:
+    /// its chunks aren't taken back, and the results it reports count.
+    #[test]
+    fn a_drained_node_keeps_its_chunks_and_its_results_count() {
+        let mut arrays = running_arrays(1);
+        let heard = HashMap::new();
+        let first = [
+            (node("a"), answer_for(&arrays, &node("a"), 10)),
+            (node("b"), answer_for(&arrays, &node("b"), 10)),
+        ];
+        for entry in tick_entries(plan_tick(&arrays, None, &inputs(&first, &heard))) {
+            arrays.apply(&entry, || 0).unwrap();
+        }
+        let held_by_a = arrays.get(1).unwrap().state.held_by(&node("a")).cloned();
+        assert!(held_by_a.is_some(), "a holds chunks before the drain");
+
+        let answers = [
+            (node("a"), answer_for(&arrays, &node("a"), 10)),
+            (node("b"), answer_for(&arrays, &node("b"), 10)),
+        ];
+        let mut drained = inputs(&answers, &heard);
+        drained.withheld = BTreeSet::from([node("a")]);
+        let writes = plan_tick(&arrays, None, &drained);
+        assert!(
+            !writes.iter().any(|write| matches!(
+                write,
+                TaskArrayWrite::Requeue { .. } | TaskArrayWrite::Unknown { .. }
+            )),
+            "{writes:?}"
+        );
+        let [
+            TaskArrayWrite::Sync {
+                results, grants, ..
+            },
+        ] = &writes[..]
+        else {
+            panic!("expected one sync write, got {writes:?}");
+        };
+        assert!(results.iter().any(|(from, _)| *from == node("a")));
+        assert!(grants.iter().all(|(to, _)| *to == node("b")), "{grants:?}");
+        assert!(!grants.is_empty());
+    }
+
+    #[test]
+    fn withheld_nodes_are_the_unready_the_retired_and_the_cordoned() {
+        use crate::os::rollout::{OsNodePhase, plan};
+
+        let targets: Vec<NodeId> = ["drained", "retired", "rolling", "ready", "unreported"]
+            .into_iter()
+            .map(node)
+            .collect();
+        let unready = BTreeSet::from([node("drained")]);
+        let mut desired = crate::council::types::DesiredState::default();
+        desired.security_state.crl.retired_nodes.insert(
+            "retired".into(),
+            crate::cluster::retirement::NodeRetirement {
+                node_id: "retired".into(),
+                retired_by: "operator".into(),
+                reason: "powered off".into(),
+                retired_at_unix_ms: 30,
+                released_placements: Default::default(),
+                released_registry_writers: Default::default(),
+                released_node_fault: None,
+                released_endpoint_consumer: false,
+            },
+        );
+        let mut rollout = plan(
+            "os-1",
+            "2026.42.0",
+            "https://example/os-channel.json",
+            "ready",
+            vec![
+                ("rolling".into(), "a".into(), false, "2026.41.0".into()),
+                ("ready".into(), "b".into(), true, "2026.41.0".into()),
+            ],
+            0,
+        );
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        desired.os_rollout = Some(rollout);
+
+        assert_eq!(
+            withheld_nodes(&targets, &unready, Some(&desired)),
+            BTreeSet::from([node("drained"), node("retired"), node("rolling")])
+        );
+        // Without the desired state (a standalone node) only readiness counts.
+        assert_eq!(
+            withheld_nodes(&targets, &unready, None),
+            BTreeSet::from([node("drained")])
+        );
     }
 
     /// A node's answer refusing every running array for `reason`;
