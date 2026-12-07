@@ -172,7 +172,7 @@ async fn the_leader_registers_and_the_ingress_answers_pebbles_challenge() {
     reopened.tick(0).await;
     let account = reopened.account().expect("the account reopens").clone();
     let mut publisher = CouncilChallengePublisher::new(Arc::clone(&council));
-    let issued = order_certificate(&account, HOST, &mut publisher)
+    let issued = order_certificate(&account, HOST, None, &mut publisher)
         .await
         .unwrap_or_else(|error| panic!("order failed: {error}; Pebble:\n{}", pebble.logs()));
     assert!(issued.chain_pem.contains("BEGIN CERTIFICATE"));
@@ -488,5 +488,256 @@ async fn three_nodes_serve_the_certificate_the_leader_ordered() {
     shutdown.cancel();
     for (council, _) in &nodes {
         council.shutdown().await.ok();
+    }
+}
+
+/// The leaf certificate the ingress on `https_port` serves for [`HOST`], as
+/// DER, from a handshake that trusts only `root_pem`.
+async fn served_leaf(root_pem: &str, https_port: u16) -> Result<Vec<u8>, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    for block in pem::parse_many(root_pem).map_err(|error| error.to_string())? {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                block.into_contents(),
+            ))
+            .map_err(|error| error.to_string())?;
+    }
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", https_port))
+        .await
+        .map_err(|error| error.to_string())?;
+    let name = rustls::pki_types::ServerName::try_from(HOST.to_string()).unwrap();
+    let tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(name, stream))
+        .await
+        .map_err(|_| "handshake timed out".to_string())?
+        .map_err(|error| error.to_string())?;
+    tls.get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .map(|leaf| leaf.to_vec())
+        .ok_or_else(|| "no certificate".to_string())
+}
+
+/// F08's completion test, "renewal under live traffic": with certificates
+/// that last 30 seconds, the leader renews on its own (the CA's ARI window,
+/// or two-thirds of the life), every node switches to the new certificate,
+/// and requests to all three nodes, each on a fresh TLS connection, never
+/// fail while it happens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "run with make test-acme"]
+async fn renewal_under_live_traffic_fails_no_request() {
+    let bin = binaries();
+    let shutdown = CancellationToken::new();
+    let mut nodes = Vec::new();
+    for id in 1..=3 {
+        nodes.push(tcp_node(id, &shutdown).await);
+    }
+    grow_to_three(&nodes).await;
+    let backend_port = backend(shutdown.clone()).await;
+    let mut https_ports = Vec::new();
+    let mut http_ports = Vec::new();
+    for (council, _) in &nodes {
+        let proxy = bind_proxy_with_acme(
+            WrapperConfig {
+                http_port: 0,
+                https_port: 0,
+                ..WrapperConfig::default()
+            },
+            acme_routes(backend_port),
+            None,
+            None,
+            Some(reliaburger::wrapper::acme::IngressAcme {
+                updates: council.acme_updates(),
+                wrapping_key: council.wrapping_ikm().copied(),
+            }),
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        http_ports.push(proxy.http_addr.port());
+        https_ports.push(proxy.https_addr.port());
+        tokio::spawn(proxy.serve());
+    }
+    let pebble = Pebble::start(
+        &bin,
+        PebbleOptions {
+            http_port: http_ports[2],
+            validity: Duration::from_secs(30),
+        },
+    )
+    .await;
+    let settings = AcmeSettings {
+        directory: pebble.directory.clone(),
+        contact: "ops@example.com".to_string(),
+        directory_roots_pem: Some(pebble.directory_root_pem.clone()),
+    };
+    for (council, _) in &nodes {
+        let mut leader = AcmeLeader::new(Arc::clone(council), Some(settings.clone()));
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            while !shutdown.is_cancelled() {
+                leader
+                    .tick(time::OffsetDateTime::now_utc().unix_timestamp())
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+    }
+    let issuing_root = pebble.issuing_root_pem().await;
+    apply_acme_app(&nodes[0].0).await;
+
+    // Wait for the first certificate on every node.
+    let first = wait_for_certificate(&nodes[0].0, None, &pebble).await;
+    for port in &https_ports {
+        wait_until_served(&issuing_root, *port, &first).await;
+    }
+
+    // Pebble speaks ARI: the leader asks for the renewal window at once.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let window = nodes[0]
+            .0
+            .read_desired(|desired| {
+                desired
+                    .acme
+                    .certificates
+                    .get(HOST)
+                    .and_then(|certificate| certificate.renewal_window)
+            })
+            .await;
+        if let Some(window) = window {
+            assert!(window.start_unix <= window.end_unix);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the leader never recorded Pebble's renewal window; Pebble:\n{}",
+            pebble.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Live traffic: every node, a fresh TLS connection per request.
+    let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let successes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let traffic = CancellationToken::new();
+    let mut drivers = Vec::new();
+    for port in https_ports.clone() {
+        let (failures, successes, traffic) = (
+            Arc::clone(&failures),
+            Arc::clone(&successes),
+            traffic.clone(),
+        );
+        let root = issuing_root.clone();
+        drivers.push(tokio::spawn(async move {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let client = reqwest::Client::builder()
+                .tls_certs_only([reqwest::Certificate::from_pem(root.as_bytes()).unwrap()])
+                .resolve(HOST, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+                .pool_max_idle_per_host(0)
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let mut last_error = None;
+            while !traffic.is_cancelled() {
+                match client.get(format!("https://{HOST}:{port}/")).send().await {
+                    Ok(response) if response.status().is_success() => {
+                        successes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(response) => {
+                        failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        last_error = Some(format!("status {}", response.status()));
+                    }
+                    Err(error) => {
+                        failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        last_error = Some(format!("{error:?}"));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            last_error
+        }));
+    }
+
+    // The renewal: a different certificate, stored and served everywhere.
+    let renewed = wait_for_certificate(&nodes[0].0, Some(&first), &pebble).await;
+    for port in &https_ports {
+        wait_until_served(&issuing_root, *port, &renewed).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    traffic.cancel();
+    let mut errors = Vec::new();
+    for driver in drivers {
+        errors.extend(driver.await.unwrap());
+    }
+    let failed = failures.load(std::sync::atomic::Ordering::Relaxed);
+    let served = successes.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        failed, 0,
+        "{failed} request(s) failed across the renewal: {errors:?}"
+    );
+    assert!(served > 30, "only {served} requests ran");
+
+    shutdown.cancel();
+    for (council, _) in &nodes {
+        council.shutdown().await.ok();
+    }
+}
+
+/// Wait until council state holds a certificate for [`HOST`] other than
+/// `previous`, and return its chain.
+async fn wait_for_certificate(
+    council: &CouncilNode,
+    previous: Option<&str>,
+    pebble: &Pebble,
+) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let chain = council
+            .read_desired(|desired| {
+                desired
+                    .acme
+                    .certificates
+                    .get(HOST)
+                    .map(|certificate| certificate.chain_pem.clone())
+            })
+            .await;
+        if let Some(chain) = chain
+            && Some(chain.as_str()) != previous
+        {
+            return chain;
+        }
+        let failing = council
+            .read_desired(|desired| desired.acme.failing.get(HOST).cloned())
+            .await;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no new certificate (failing: {failing:?}); Pebble:\n{}",
+            pebble.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait until the ingress on `https_port` serves the leaf of `chain_pem`.
+async fn wait_until_served(root_pem: &str, https_port: u16, chain_pem: &str) {
+    let expected = pem::parse_many(chain_pem).unwrap()[0].contents().to_vec();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let served = served_leaf(root_pem, https_port).await;
+        if served.as_deref() == Ok(expected.as_slice()) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "port {https_port} never served the stored certificate: {served:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

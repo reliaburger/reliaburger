@@ -1549,9 +1549,35 @@ The closure is `move`, so it owns its own `Arc` of the state and its own copy of
 
 That fallback needed one change elsewhere: the Ingress CA resolver only mints leaves for hosts on its allowlist, so a stray SNI can't make it sign forever. `acme` hosts joined the list. Renewal needs nothing new at all. The leader orders again at two-thirds, the new certificate replaces the old in council state, every node reloads its map, and the next handshake gets the new one.
 
+#### When the CA says so
+
+Two-thirds is a guess about what the CA wants. ARI (ACME Renewal Information, [RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html)) lets the CA say it: give it the certificate's identifier and it answers with a window to renew in, and a `Retry-After` for when to ask again. When a CA has to revoke a batch of certificates early, it moves their windows into the past and every ARI client renews on its next check. So right after the leader stores a certificate it asks, records the window next to the certificate, and asks again when told. `renewal_due_at` uses the window when there is one:
+
+```rust
+if let Some(window) = certificate.renewal_window {
+    return window.start_unix + (window.end_unix - window.start_unix) / 2;
+}
+```
+
+The RFC suggests a random point in the window, so a CA's millions of clients don't all arrive at once. We're one client with one order at a time, so the midpoint does the same job and a test can predict it.
+
+Rate limits needed a small trick. When Let's Encrypt is rate-limiting you, it answers 429 with a `Retry-After`, and the polite thing is to wait that long. instant-acme turns the response into an error and drops the header. But we own the transport, so the transport writes it down:
+
+```rust
+if matches!(status.as_u16(), 429 | 503)
+    && let Some(until) = headers.get(RETRY_AFTER).and_then(/* seconds or an HTTP date */)
+{
+    retry_after.record(until);
+}
+```
+
+`RetryAfterHint` is an `Arc<std::sync::Mutex<Option<i64>>>` shared by the transport and the leader; the transport is boxed away inside instant-acme's account where we can't reach it, so the shared `Arc` is how the two talk. It's a std lock, not tokio's, because it's held for the length of an integer copy and never across an `.await`, which is the one case the project allows. After a failed order the leader takes the hint and waits for whichever is later, the CA's time or its own backoff.
+
+The rest of step 3 is about telling people. `relish acme` prints each host's dates, when it renews and why the last order failed, from `GET /v1/acme`, which reads council state and leaves out every key, sealed or not. `relish wtf` turns the same answer into findings: a host with no certificate whose orders fail is critical, because its visitors see a warning; a certificate a third of its remaining life past the renewal point is a warning, because the leader would have renewed it by then if it could; and seven days from expiry is critical. `relish acme --set node.toml` changes the settings afterwards, reading the CA root file on your machine, so the file never has to be on a node.
+
 #### Testing against a real CA
 
-Mocking an ACME server would test our mock. [Pebble](https://github.com/letsencrypt/pebble) is Let's Encrypt's own small test CA, one Go binary, with a companion DNS server. `make test-acme` downloads a pinned release, checks its SHA-256, and runs `tests/acme_pebble.rs`. Each test makes a fresh root, serves Pebble's directory under it, points Pebble's DNS at a server that answers every name with 127.0.0.1, and tells Pebble to validate HTTP-01 on the ingress's plain port. Pebble injects bad nonces and random validation delays by default to shake out clients; our suite runs with retries at zero, so the test turns both off. The first test seeds the settings, applies an `acme` app, lets the leader create the account, reopens it from council state the way a new leader would, and orders a certificate, with Pebble fetching the challenge from the ingress. The second builds a three-node council on the real TCP Raft transport, gives each node its own ingress, and points Pebble at node 2's plain port, so the challenge has to travel through Raft to a follower before the CA can see it. Then it checks that all three nodes serve the certificate to a client that trusts nothing but Pebble's root, and that before the order, none did.
+Mocking an ACME server would test our mock. [Pebble](https://github.com/letsencrypt/pebble) is Let's Encrypt's own small test CA, one Go binary, with a companion DNS server. `make test-acme` downloads a pinned release, checks its SHA-256, and runs `tests/acme_pebble.rs`. Each test makes a fresh root, serves Pebble's directory under it, points Pebble's DNS at a server that answers every name with 127.0.0.1, and tells Pebble to validate HTTP-01 on the ingress's plain port. Pebble injects bad nonces and random validation delays by default to shake out clients; our suite runs with retries at zero, so the test turns both off. The first test seeds the settings, applies an `acme` app, lets the leader create the account, reopens it from council state the way a new leader would, and orders a certificate, with Pebble fetching the challenge from the ingress. The second builds a three-node council on the real TCP Raft transport, gives each node its own ingress, and points Pebble at node 2's plain port, so the challenge has to travel through Raft to a follower before the CA can see it. Then it checks that all three nodes serve the certificate to a client that trusts nothing but Pebble's root, and that before the order, none did. The third is F08's completion test, "renewal under live traffic". Pebble issues certificates that last 30 seconds, so the renewal comes round quickly. While it happens, one task per node sends a request every 50 ms, each on a fresh TLS connection (`pool_max_idle_per_host(0)`), so every request does a handshake and sees whichever certificate the node is serving at that moment. The test waits until all three nodes serve the new certificate, then checks that not one request failed. CI runs all three on every PR, in the `ACME against Pebble` job.
 
 ## What we learned
 

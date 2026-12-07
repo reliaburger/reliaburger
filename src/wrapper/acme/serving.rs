@@ -190,6 +190,8 @@ pub(crate) fn stored_for_tests(
         not_after_unix: not_after,
         issued_at_unix: not_before,
         directory: "https://127.0.0.1:1/dir".to_string(),
+        renewal_window: None,
+        ari_next_check_unix: Some(0),
     }
 }
 

@@ -39,13 +39,54 @@ pub enum AcmeClientError {
 
 crate::error_chain::cause_from!(AcmeClientError::Protocol(instant_acme::Error));
 
+/// The latest `Retry-After` an ACME CA sent with a 429 or 503, in Unix
+/// seconds (#1667). instant-acme doesn't hand it back with the error, so
+/// the transport records it here and the leader reads it after a failure.
+///
+/// Cloning shares the slot.
+#[derive(Debug, Clone, Default)]
+pub struct RetryAfterHint {
+    // The transport writes it from inside a future instant-acme polls, and
+    // the leader reads it after; a std lock held only to copy an `i64`.
+    latest: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+}
+
+impl RetryAfterHint {
+    /// The latest hint, clearing it.
+    pub fn take(&self) -> Option<i64> {
+        self.latest
+            .lock()
+            .map(|mut latest| latest.take())
+            .unwrap_or(None)
+    }
+
+    fn record(&self, until_unix: i64) {
+        if let Ok(mut latest) = self.latest.lock() {
+            *latest = Some(latest.map_or(until_unix, |current| current.max(until_unix)));
+        }
+    }
+}
+
+/// When a `Retry-After` value ends, in Unix seconds: delay-seconds or an
+/// HTTP-date (RFC 9110 §10.2.3).
+pub fn parse_retry_after(value: &str, now_unix: i64) -> Option<i64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(now_unix.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX)));
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    let seconds = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    i64::try_from(seconds).ok()
+}
+
 /// instant-acme's transport, over reqwest.
 struct ReqwestTransport {
     client: reqwest::Client,
+    retry_after: RetryAfterHint,
 }
 
 impl ReqwestTransport {
-    fn new(settings: &AcmeSettings) -> Result<Self, AcmeClientError> {
+    fn new(settings: &AcmeSettings, retry_after: RetryAfterHint) -> Result<Self, AcmeClientError> {
         let mut builder = crate::http_client::builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
@@ -65,11 +106,15 @@ impl ReqwestTransport {
         let client = builder
             .build()
             .map_err(|error| AcmeClientError::Http(error.to_string()))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            retry_after,
+        })
     }
 
     async fn send(
         client: reqwest::Client,
+        retry_after: RetryAfterHint,
         request: axum::http::Request<BodyWrapper<axum::body::Bytes>>,
     ) -> Result<BytesResponse, instant_acme::Error> {
         let other = |error: String| instant_acme::Error::Other(error.into());
@@ -88,6 +133,16 @@ impl ReqwestTransport {
             .map_err(|error| other(error.to_string()))?;
         let status = response.status();
         let headers = response.headers().clone();
+        if matches!(status.as_u16(), 429 | 503)
+            && let Some(until) = headers
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| {
+                    parse_retry_after(value, time::OffsetDateTime::now_utc().unix_timestamp())
+                })
+        {
+            retry_after.record(until);
+        }
         let body = read_capped(response).await.map_err(other)?;
         let mut answer = axum::http::Response::new(BodyWrapper::from(body));
         *answer.status_mut() = status;
@@ -115,14 +170,21 @@ impl instant_acme::HttpClient for ReqwestTransport {
         &self,
         request: axum::http::Request<BodyWrapper<axum::body::Bytes>>,
     ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
-        Box::pin(Self::send(self.client.clone(), request))
+        Box::pin(Self::send(
+            self.client.clone(),
+            self.retry_after.clone(),
+            request,
+        ))
     }
 }
 
 /// An account builder whose transport trusts what `settings` say to.
-fn builder(settings: &AcmeSettings) -> Result<instant_acme::AccountBuilder, AcmeClientError> {
+fn builder(
+    settings: &AcmeSettings,
+    retry_after: &RetryAfterHint,
+) -> Result<instant_acme::AccountBuilder, AcmeClientError> {
     Ok(instant_acme::Account::builder_with_http(Box::new(
-        ReqwestTransport::new(settings)?,
+        ReqwestTransport::new(settings, retry_after.clone())?,
     )))
 }
 
@@ -136,9 +198,10 @@ pub async fn create_account(
     settings: &AcmeSettings,
     wrapping_key: &[u8],
     now_unix: i64,
+    retry_after: &RetryAfterHint,
 ) -> Result<(instant_acme::Account, AcmeAccount), AcmeClientError> {
     let contact = format!("mailto:{}", settings.contact);
-    let (account, credentials) = builder(settings)?
+    let (account, credentials) = builder(settings, retry_after)?
         .create(
             &instant_acme::NewAccount {
                 contact: &[contact.as_str()],
@@ -169,6 +232,7 @@ pub async fn open_account(
     settings: &AcmeSettings,
     stored: &AcmeAccount,
     wrapping_key: &[u8],
+    retry_after: &RetryAfterHint,
 ) -> Result<instant_acme::Account, AcmeClientError> {
     if stored.sealed_credentials.hkdf_info != ACCOUNT_WRAP_INFO {
         return Err(AcmeClientError::Seal(
@@ -179,7 +243,9 @@ pub async fn open_account(
         .map_err(|error| AcmeClientError::Seal(error.to_string()))?;
     let credentials: instant_acme::AccountCredentials = serde_json::from_slice(&plaintext)
         .map_err(|error| AcmeClientError::Seal(error.to_string()))?;
-    Ok(builder(settings)?.from_credentials(credentials).await?)
+    Ok(builder(settings, retry_after)?
+        .from_credentials(credentials)
+        .await?)
 }
 
 #[cfg(test)]
@@ -195,12 +261,57 @@ mod tests {
     }
 
     #[test]
+    fn retry_after_takes_seconds_or_an_http_date() {
+        assert_eq!(parse_retry_after("120", 1_000), Some(1_120));
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", 0),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_retry_after("soon", 0), None);
+        let hint = RetryAfterHint::default();
+        hint.record(10);
+        hint.record(5);
+        assert_eq!(hint.take(), Some(10), "the later hint wins");
+        assert_eq!(hint.take(), None, "taking clears it");
+    }
+
+    /// A CA that answers 429 with Retry-After leaves the hint behind.
+    #[tokio::test]
+    async fn the_transport_records_a_rate_limit_retry_after() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                [(axum::http::header::RETRY_AFTER, "3600")],
+                "slow down",
+            )
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let hint = RetryAfterHint::default();
+        let transport = ReqwestTransport::new(&settings(None), hint.clone()).unwrap();
+        let request = axum::http::Request::get(format!("http://127.0.0.1:{port}/dir"))
+            .body(BodyWrapper::default())
+            .unwrap();
+        let before = time::OffsetDateTime::now_utc().unix_timestamp();
+        let _ = instant_acme::HttpClient::request(&transport, request).await;
+        let until = hint.take().expect("a hint");
+        assert!(until >= before + 3600 && until <= before + 3610, "{until}");
+    }
+
+    #[test]
     fn a_transport_takes_the_directory_roots() {
         let root = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        assert!(ReqwestTransport::new(&settings(Some(root.cert.pem()))).is_ok());
-        assert!(ReqwestTransport::new(&settings(None)).is_ok());
+        assert!(
+            ReqwestTransport::new(&settings(Some(root.cert.pem())), RetryAfterHint::default())
+                .is_ok()
+        );
+        assert!(ReqwestTransport::new(&settings(None), RetryAfterHint::default()).is_ok());
         assert!(matches!(
-            ReqwestTransport::new(&settings(Some("garbage".to_string()))),
+            ReqwestTransport::new(
+                &settings(Some("garbage".to_string())),
+                RetryAfterHint::default()
+            ),
             Err(AcmeClientError::Settings(_))
         ));
     }
@@ -214,10 +325,15 @@ mod tests {
                 .unwrap(),
             created_at_unix: 0,
         };
-        let error = open_account(&settings(None), &stored, &[1; 32])
-            .await
-            .err()
-            .unwrap();
+        let error = open_account(
+            &settings(None),
+            &stored,
+            &[1; 32],
+            &RetryAfterHint::default(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(matches!(error, AcmeClientError::Seal(_)), "{error}");
     }
 
@@ -230,10 +346,15 @@ mod tests {
                 .unwrap(),
             created_at_unix: 0,
         };
-        let error = open_account(&settings(None), &stored, &[2; 32])
-            .await
-            .err()
-            .unwrap();
+        let error = open_account(
+            &settings(None),
+            &stored,
+            &[2; 32],
+            &RetryAfterHint::default(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(matches!(error, AcmeClientError::Seal(_)), "{error}");
     }
 }

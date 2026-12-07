@@ -20,8 +20,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::council::{CouncilNode, CouncilResponse, RaftRequest};
-use crate::wrapper::acme::client::{create_account, open_account};
-use crate::wrapper::acme::order::{IssuedCertificate, order_certificate};
+use crate::wrapper::acme::client::{RetryAfterHint, create_account, open_account};
+use crate::wrapper::acme::order::{IssuedCertificate, order_certificate, renewal_window};
 use crate::wrapper::acme::schedule::{MAX_ORDER_BACKOFF, MIN_ORDER_BACKOFF, backoff, needs_order};
 use crate::wrapper::acme::state::{AcmeCertificate, AcmeHostStatus, CERTIFICATE_KEY_WRAP_INFO};
 use crate::wrapper::acme::{AcmeChange, AcmeSettings};
@@ -51,6 +51,8 @@ pub struct AcmeLeader {
     account_retry_at: i64,
     /// The last line logged, so a repeating failure is logged once.
     last_logged: Option<String>,
+    /// The CA's latest `Retry-After`, recorded by the account's transport.
+    retry_after: RetryAfterHint,
 }
 
 impl AcmeLeader {
@@ -64,6 +66,7 @@ impl AcmeLeader {
             account_failures: 0,
             account_retry_at: 0,
             last_logged: None,
+            retry_after: RetryAfterHint::default(),
         }
     }
 
@@ -117,7 +120,74 @@ impl AcmeLeader {
             self.log_once(format!("acme: {error}"));
             return;
         }
+        self.refresh_renewal_info(&settings, now_unix).await;
         self.issue_next(&settings, &wrapping_key, now_unix).await;
+    }
+
+    /// Ask the CA for the renewal window of the first certificate due a
+    /// check (RFC 9773), and record what it says.
+    async fn refresh_renewal_info(&mut self, settings: &AcmeSettings, now_unix: i64) {
+        let due = self
+            .council
+            .read_desired(|desired| {
+                desired
+                    .acme
+                    .certificates
+                    .iter()
+                    .find(|(_, certificate)| {
+                        certificate.directory == settings.directory
+                            && certificate
+                                .ari_next_check_unix
+                                .is_some_and(|next| next <= now_unix)
+                    })
+                    .map(|(host, certificate)| {
+                        (
+                            host.clone(),
+                            certificate.chain_pem.clone(),
+                            certificate.renewal_window,
+                        )
+                    })
+            })
+            .await;
+        let Some((host, chain_pem, current)) = due else {
+            return;
+        };
+        let Some(account) = self.account().cloned() else {
+            return;
+        };
+        let (window, next_check_unix) = match renewal_window(&account, &chain_pem).await {
+            Ok(Some((window, retry))) => {
+                let wait = retry.clamp(MIN_ARI_RECHECK, MAX_ARI_RECHECK);
+                (
+                    Some(window),
+                    Some(now_unix.saturating_add(wait.as_secs() as i64)),
+                )
+            }
+            // No ARI at this CA: two-thirds it is, and no more asking.
+            Ok(None) => (None, None),
+            Err(error) => {
+                self.log_once(format!(
+                    "acme: asking the CA when to renew {host}: {error}; keeping what it said \
+                     last, or two-thirds of the certificate's life"
+                ));
+                (
+                    current,
+                    Some(now_unix.saturating_add(ARI_ERROR_RECHECK.as_secs() as i64)),
+                )
+            }
+        };
+        let change = AcmeChange::RenewalInfo {
+            host: host.clone(),
+            window,
+            next_check_unix,
+        };
+        if let Err(error) = self
+            .council
+            .write(RaftRequest::Acme(Box::new(change)))
+            .await
+        {
+            crate::diag!("acme: could not record {host}'s renewal window: {error}");
+        }
     }
 
     /// Order for the first `acme` host that needs a certificate, if any.
@@ -146,11 +216,22 @@ impl AcmeLeader {
                     })
                     .map(|host| {
                         let failures = desired.acme.failing.get(&host).map_or(0, |f| f.failures);
-                        (host, failures)
+                        // A renewal names the certificate it replaces when
+                        // the CA speaks ARI.
+                        let replaces = desired
+                            .acme
+                            .certificates
+                            .get(&host)
+                            .filter(|held| {
+                                held.directory == settings.directory
+                                    && held.renewal_window.is_some()
+                            })
+                            .map(|held| held.chain_pem.clone());
+                        (host, failures, replaces)
                     })
             })
             .await;
-        let Some((host, failures)) = due else {
+        let Some((host, failures, replaces)) = due else {
             return;
         };
         let Some(account) = self.account().cloned() else {
@@ -161,7 +242,7 @@ impl AcmeLeader {
             settings.directory
         );
         let mut publisher = CouncilChallengePublisher::new(Arc::clone(&self.council));
-        let outcome = order_certificate(&account, &host, &mut publisher)
+        let outcome = order_certificate(&account, &host, replaces.as_deref(), &mut publisher)
             .await
             .map_err(|error| error.to_string())
             .and_then(|issued| {
@@ -180,7 +261,16 @@ impl AcmeLeader {
             }
             Err(error) => {
                 let failures = failures.saturating_add(1);
-                let wait = backoff(failures, MIN_ORDER_BACKOFF, MAX_ORDER_BACKOFF);
+                let backoff_until = now_unix.saturating_add(
+                    backoff(failures, MIN_ORDER_BACKOFF, MAX_ORDER_BACKOFF).as_secs() as i64,
+                );
+                // A rate-limited CA says when to come back; never sooner.
+                let next_attempt_unix = self
+                    .retry_after
+                    .take()
+                    .map_or(backoff_until, |until| until.max(backoff_until));
+                let wait =
+                    Duration::from_secs(next_attempt_unix.saturating_sub(now_unix).max(0) as u64);
                 crate::diag!(
                     "acme: the order for {host} failed ({failures} in a row), retrying in {}s: {error}",
                     wait.as_secs()
@@ -191,7 +281,7 @@ impl AcmeLeader {
                         failures,
                         last_error: error,
                         last_failure_unix: now_unix,
-                        next_attempt_unix: now_unix.saturating_add(wait.as_secs() as i64),
+                        next_attempt_unix,
                     },
                 }
             }
@@ -253,7 +343,7 @@ impl AcmeLeader {
             {
                 return Ok(());
             }
-            let account = open_account(settings, &stored, wrapping_key)
+            let account = open_account(settings, &stored, wrapping_key, &self.retry_after)
                 .await
                 .map_err(|error| format!("opening the cluster's ACME account: {error}"))?;
             self.account = Some((stored.account_url, account));
@@ -262,7 +352,7 @@ impl AcmeLeader {
         if now_unix < self.account_retry_at {
             return Ok(());
         }
-        match create_account(settings, wrapping_key, now_unix).await {
+        match create_account(settings, wrapping_key, now_unix, &self.retry_after).await {
             Ok((account, record)) => {
                 let url = record.account_url.clone();
                 let response = self
@@ -284,12 +374,21 @@ impl AcmeLeader {
             }
             Err(error) => {
                 self.account_failures = self.account_failures.saturating_add(1);
-                let wait = backoff(
-                    self.account_failures,
-                    MIN_ACCOUNT_BACKOFF,
-                    MAX_ACCOUNT_BACKOFF,
+                let backoff_until = now_unix.saturating_add(
+                    backoff(
+                        self.account_failures,
+                        MIN_ACCOUNT_BACKOFF,
+                        MAX_ACCOUNT_BACKOFF,
+                    )
+                    .as_secs() as i64,
                 );
-                self.account_retry_at = now_unix.saturating_add(wait.as_secs() as i64);
+                self.account_retry_at = self
+                    .retry_after
+                    .take()
+                    .map_or(backoff_until, |until| until.max(backoff_until));
+                let wait = Duration::from_secs(
+                    self.account_retry_at.saturating_sub(now_unix).max(0) as u64,
+                );
                 Err(format!(
                     "creating an account with {}: {error}; retrying in {}s",
                     settings.directory,
@@ -311,6 +410,18 @@ impl AcmeLeader {
         self.account.as_ref().map(|(_, account)| account)
     }
 }
+
+/// The soonest the leader asks the CA about a certificate's renewal window
+/// again, whatever the CA's `Retry-After` says.
+const MIN_ARI_RECHECK: Duration = Duration::from_secs(60);
+
+/// The longest the leader goes without asking. RFC 9773 has the CA say, in
+/// `Retry-After`; Let's Encrypt says six hours.
+const MAX_ARI_RECHECK: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long the leader waits to ask again after the CA's renewal
+/// information couldn't be read.
+const ARI_ERROR_RECHECK: Duration = Duration::from_secs(60 * 60);
 
 /// How long a challenge stays answerable if the leader never withdraws it,
 /// say because it lost leadership mid-order.
@@ -435,6 +546,9 @@ fn seal_certificate(
         not_after_unix: issued.not_after_unix,
         issued_at_unix: now_unix,
         directory: directory.to_string(),
+        renewal_window: None,
+        // Ask the CA for its renewal window on the next tick.
+        ari_next_check_unix: Some(now_unix),
     })
 }
 

@@ -245,6 +245,15 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
         Evidence::available(collected_at, Vec::new())
     };
     let gitops = collect_gitops(&endpoints, collected_at).await;
+    let acme = if cluster_enabled {
+        match bounded("acme status", client.acme_status()).await {
+            Ok(status) => Evidence::available(collected_at, status),
+            Err(reason) => Evidence::Unavailable { reason },
+        }
+    } else {
+        // ACME lives in the council; a standalone node has none.
+        Evidence::available(collected_at, Default::default())
+    };
     let policies = if cluster_enabled {
         match bounded("policy audit", client.policy_audit()).await {
             Ok(audit) => Evidence::available(collected_at, audit),
@@ -279,6 +288,7 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
             tokens,
             isolation,
             gitops,
+            acme,
             policies,
             backups,
         },

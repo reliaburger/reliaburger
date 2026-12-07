@@ -76,6 +76,9 @@ instant-acme = { version = "0.8.6", default-features = false, features = ["ring"
 # Collects the request body instant-acme hands its transport; already in the
 # tree through hyper and reqwest.
 http-body-util = "0.1"
+# Parses an ACME CA's Retry-After HTTP-date; already in the tree through
+# instant-acme and hyper.
+httpdate = "1"
 # rcgen's validity fields are `time::OffsetDateTime`; the direct dependency
 # lets us set exact timestamped windows instead of calendar dates (PKI6).
 time = "0.3"

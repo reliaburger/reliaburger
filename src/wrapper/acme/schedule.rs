@@ -2,9 +2,14 @@
 //!
 //! A host needs an order when it has no certificate, when its certificate
 //! came from another directory, or when renewal is due; and only once its
-//! last failure's backoff has passed. Renewal is due two-thirds of the way
+//! last failure's backoff has passed. Renewal is due in the middle of the
+//! window the CA suggests through ACME Renewal Information (ARI, RFC 9773),
+//! and, before the CA has said or when it has no ARI, two-thirds of the way
 //! through the certificate's life, Let's Encrypt's advice for clients
-//! without ACME Renewal Information. Nothing here assumes 90 days: Let's
+//! without ARI. RFC 9773 suggests a random point in the window so that a
+//! CA's many clients don't all renew at once; a cluster is one client with
+//! one order at a time, so the midpoint is as good and keeps the schedule
+//! testable. Nothing here assumes 90 days: Let's
 //! Encrypt's default goes to 64 days in February 2027 and 45 in February
 //! 2028.
 
@@ -20,9 +25,13 @@ pub const MIN_ORDER_BACKOFF: Duration = Duration::from_secs(60);
 /// five failed validations per name per hour.
 pub const MAX_ORDER_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// When a certificate is due for renewal, in Unix seconds: two-thirds of
-/// the way from `not_before` to `not_after`.
+/// When a certificate is due for renewal, in Unix seconds: the middle of
+/// the CA's suggested window, or else two-thirds of the way from
+/// `not_before` to `not_after`.
 pub fn renewal_due_at(certificate: &AcmeCertificate) -> i64 {
+    if let Some(window) = certificate.renewal_window {
+        return window.start_unix + (window.end_unix - window.start_unix) / 2;
+    }
     let lifetime = certificate
         .not_after_unix
         .saturating_sub(certificate.not_before_unix)
@@ -71,6 +80,8 @@ mod tests {
             not_after_unix: not_before + days * DAY,
             issued_at_unix: not_before,
             directory: DIRECTORY.to_string(),
+            renewal_window: None,
+            ari_next_check_unix: Some(0),
         }
     }
 
@@ -81,6 +92,19 @@ mod tests {
         assert_eq!(renewal_due_at(&certificate(0, 64)), 64 * DAY * 2 / 3);
         assert_eq!(renewal_due_at(&certificate(0, 45)), 30 * DAY);
         assert_eq!(renewal_due_at(&certificate(1_000, 0)), 1_000);
+    }
+
+    #[test]
+    fn the_cas_renewal_window_wins_over_two_thirds() {
+        let mut held = certificate(0, 90);
+        held.renewal_window = Some(super::super::state::RenewalWindow {
+            start_unix: 10 * DAY,
+            end_unix: 12 * DAY,
+        });
+        // A CA that wants it renewed early (a revocation, say) is obeyed.
+        assert_eq!(renewal_due_at(&held), 11 * DAY);
+        assert!(needs_order(Some(&held), None, DIRECTORY, 11 * DAY));
+        assert!(!needs_order(Some(&held), None, DIRECTORY, 11 * DAY - 1));
     }
 
     #[test]

@@ -162,6 +162,23 @@ pub struct AcmeCertificate {
     pub issued_at_unix: i64,
     /// The directory that issued it.
     pub directory: String,
+    /// The renewal window the CA suggests through ACME Renewal Information
+    /// (RFC 9773), once the leader has asked. `None` until then, or when
+    /// the CA offers none.
+    pub renewal_window: Option<RenewalWindow>,
+    /// When the leader should next ask the CA for the renewal window, in
+    /// Unix seconds. `None` when the CA has no ARI endpoint.
+    pub ari_next_check_unix: Option<i64>,
+}
+
+/// A window the CA suggests renewing in, in Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalWindow {
+    /// The window opens.
+    pub start_unix: i64,
+    /// The window closes.
+    pub end_unix: i64,
 }
 
 /// How the last order for a host went, while it isn't going well.
@@ -226,6 +243,13 @@ pub enum AcmeChange {
         host: String,
         status: AcmeHostStatus,
     },
+    /// Record what the CA's renewal information says about a host's
+    /// certificate, and when to ask again (`None`: never, no ARI).
+    RenewalInfo {
+        host: String,
+        window: Option<RenewalWindow>,
+        next_check_unix: Option<i64>,
+    },
 }
 
 /// Why [`AcmeState::apply`] refused a change.
@@ -247,6 +271,10 @@ pub enum AcmeRefusal {
     TooManyChallenges,
     #[error("council state already tracks {MAX_HOSTS} ACME hosts")]
     TooManyHosts,
+    #[error("no ACME certificate is stored for {0:?}")]
+    NoCertificate(String),
+    #[error("renewal window ends before it starts: {start_unix}..{end_unix}")]
+    InvalidWindow { start_unix: i64, end_unix: i64 },
 }
 
 impl AcmeState {
@@ -304,6 +332,25 @@ impl AcmeState {
                 let mut status = status.clone();
                 status.last_error = status.last_error.chars().take(MAX_ERROR_CHARS).collect();
                 self.failing.insert(host.clone(), status);
+            }
+            AcmeChange::RenewalInfo {
+                host,
+                window,
+                next_check_unix,
+            } => {
+                if let Some(window) = window
+                    && window.end_unix < window.start_unix
+                {
+                    return Err(AcmeRefusal::InvalidWindow {
+                        start_unix: window.start_unix,
+                        end_unix: window.end_unix,
+                    });
+                }
+                let Some(certificate) = self.certificates.get_mut(host) else {
+                    return Err(AcmeRefusal::NoCertificate(host.clone()));
+                };
+                certificate.renewal_window = *window;
+                certificate.ari_next_check_unix = *next_check_unix;
             }
         }
         self.generation += 1;
@@ -652,11 +699,59 @@ mod tests {
                     not_after_unix: 100,
                     issued_at_unix: 0,
                     directory: settings().directory,
+                    renewal_window: None,
+                    ari_next_check_unix: Some(0),
                 },
             })
             .unwrap();
         assert!(state.failing.is_empty());
         assert!(state.certificates.contains_key("shop.example.com"));
+    }
+
+    #[test]
+    fn renewal_info_needs_a_stored_certificate_and_a_sane_window() {
+        let mut state = configured();
+        let info = |start_unix, end_unix| AcmeChange::RenewalInfo {
+            host: "shop.example.com".to_string(),
+            window: Some(RenewalWindow {
+                start_unix,
+                end_unix,
+            }),
+            next_check_unix: Some(50),
+        };
+        assert_eq!(
+            state.apply(&info(10, 20)),
+            Err(AcmeRefusal::NoCertificate("shop.example.com".to_string()))
+        );
+        state
+            .apply(&AcmeChange::Certificate {
+                host: "shop.example.com".to_string(),
+                certificate: AcmeCertificate {
+                    chain_pem: String::new(),
+                    sealed_key: sealed(),
+                    not_before_unix: 0,
+                    not_after_unix: 100,
+                    issued_at_unix: 0,
+                    directory: settings().directory,
+                    renewal_window: None,
+                    ari_next_check_unix: Some(0),
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            state.apply(&info(20, 10)),
+            Err(AcmeRefusal::InvalidWindow { .. })
+        ));
+        state.apply(&info(10, 20)).unwrap();
+        let stored = &state.certificates["shop.example.com"];
+        assert_eq!(
+            stored.renewal_window,
+            Some(RenewalWindow {
+                start_unix: 10,
+                end_unix: 20
+            })
+        );
+        assert_eq!(stored.ari_next_check_unix, Some(50));
     }
 
     #[test]

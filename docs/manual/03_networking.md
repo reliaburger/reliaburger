@@ -268,12 +268,12 @@ certificate per host, proves the name with an HTTP-01 challenge that every
 node answers on port 80, and stores the certificate in council state, so
 every node serves it. Until it's issued, and while orders fail, the host is
 served the cluster CA's certificate, so clients see a warning, not an outage.
-The leader orders a new one two-thirds of the way through each certificate's
-life. The host must be a DNS name whose address is one of your nodes, with
+The host must be a DNS name whose address is one of your nodes, with
 port 80 reachable from the internet.
 
 Set it up in the `[ingress]` section of the council nodes' `node.toml`,
-before the cluster starts; the leader copies it into the cluster once:
+before the cluster starts; the leader copies it into the cluster once, and
+`relish acme --set` changes it after that:
 
 ```toml
 [ingress]
@@ -287,8 +287,18 @@ Setting `acme_contact` agrees to the CA's terms of service for the
 cluster's account. `acme_directory` names a CA other than Let's Encrypt
 production, and `acme_ca_root` is a PEM file of extra roots to trust for
 that CA's directory, such as a test CA's. `relish apply` refuses an `acme`
-route until the cluster has a contact. Watch the leader's log for
-`acme: stored a certificate for <host>`, or for the order's error. The [ingress design](../design/ingress-wrapper.md)
+route until the cluster has a contact.
+
+```sh
+relish acme                     # directory, account, each host's dates and last failure
+relish acme --set node.toml     # replace the cluster's settings from an [ingress] section
+```
+
+The leader renews when the CA suggests, through ACME Renewal Information,
+and otherwise two-thirds of the way through a certificate's life; a CA that
+says it's rate-limiting is left alone for as long as it asks. `relish wtf`
+reports a host with no certificate whose orders fail, and a certificate
+that's overdue for renewal or close to expiry. The [ingress design](../design/ingress-wrapper.md)
 §5.3 says what works so far and how to try it against Pebble, Let's Encrypt's
 test CA.
 

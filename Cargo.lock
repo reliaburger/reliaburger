@@ -5741,6 +5741,7 @@ dependencies = [
  "hickory-proto",
  "htmd",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "insta",

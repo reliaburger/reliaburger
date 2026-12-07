@@ -1113,6 +1113,17 @@ enum Command {
         #[command(subcommand)]
         action: GitopsAction,
     },
+    /// Show the cluster's ACME directory, contact and account, and each
+    /// `tls = "acme"` host's certificate dates and last failure (no keys),
+    /// or change the settings: with --set, replace them from a TOML file's
+    /// `[ingress]` section (admin only).
+    Acme {
+        /// A TOML file with an `[ingress]` section naming `acme_contact`,
+        /// such as a node's `node.toml`. Its `acme_ca_root` is read here and
+        /// sent as PEM.
+        #[arg(long, value_name = "FILE")]
+        set: Option<PathBuf>,
+    },
     /// List, take, renew, release or break leases on apps and namespaces,
     /// which keep agents and people from changing the same thing at once.
     Lease {
@@ -3398,6 +3409,8 @@ async fn main() -> ExitCode {
                 namespace,
             } => commands::secret_rotate(*finalize, namespace.as_deref(), cli.output).await,
         },
+        Command::Acme { set: None } => commands::acme_status(cli.output).await,
+        Command::Acme { set: Some(path) } => commands::acme_set(&path, cli.output).await,
         Command::Gitops { action } => match &action {
             GitopsAction::Status => commands::gitops_status(cli.output).await,
             GitopsAction::Set { path } => commands::gitops_set(path, cli.output).await,
@@ -4377,6 +4390,7 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::Images { .. }
         | Command::Batch { .. }
         | Command::Gitops { .. }
+        | Command::Acme { .. }
         | Command::Policy { .. }
         | Command::Lease { .. }
         | Command::Proposal { .. }
@@ -4589,6 +4603,7 @@ mod tests {
         "run",
         "secret",
         "gitops",
+        "acme",
         "policy",
         "lease",
         "ca",
@@ -6012,6 +6027,17 @@ mod tests {
         assert!(matches!(cli.command, Command::Delete { force: true, .. }));
         let cli = parse(&["relish", "rollback", "web", "--force"]).unwrap();
         assert!(matches!(cli.command, Command::Rollback { force: true, .. }));
+    }
+
+    #[test]
+    fn acme_shows_or_sets() {
+        let cli = parse(&["relish", "acme", "--set", "node.toml"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Acme { set: Some(ref path) } if path == std::path::Path::new("node.toml")
+        ));
+        let cli = parse(&["relish", "acme", "-o", "json"]).unwrap();
+        assert!(matches!(cli.command, Command::Acme { set: None }));
     }
 
     #[test]

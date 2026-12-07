@@ -572,7 +572,7 @@ implicit TLS default.
 
 ### 5.3 ACME Certificates (#1667, being built)
 
-> The plan is [`docs/plans/2026-11-06-plan-f08-acme.md`](../plans/2026-11-06-plan-f08-acme.md). It's built in four steps: (1) the account and the challenge route, with Pebble in CI; (2) issuance and serving on every node; (3) renewal, ARI and the `relish wtf` checks; (4) a run against Let's Encrypt staging on the appliance lab. Steps 1 and 2 are on the `0-4-0/acme` branch; this section says which parts are there.
+> The plan is [`docs/plans/2026-11-06-plan-f08-acme.md`](../plans/2026-11-06-plan-f08-acme.md). It's built in four steps: (1) the account and the challenge route, with Pebble in CI; (2) issuance and serving on every node; (3) renewal, ARI and the `relish wtf` checks; (4) a run against Let's Encrypt staging on the appliance lab. Steps 1 to 3 are on the `0-4-0/acme` branch; step 4 is a lab run, not code.
 
 **Who does what.** The leader is the cluster's one ACME client (`bun::acme::AcmeLeader`, a loop every node runs and only the leader acts in). It holds one account per cluster, places one order per host at a time, and writes each HTTP-01 challenge into council state. Every node answers the challenge on port 80 from its own replica, so the CA can validate against whichever node the host's DNS points at. HTTP-01 only: every node already listens on 80, and TLS-ALPN-01 or DNS-01 would add code to the TLS hot path or a DNS provider API per provider.
 
@@ -590,12 +590,15 @@ implicit TLS default.
 
 **Serving.** Each node's ingress follows the same `watch` the challenges come from (`wrapper::acme::serving::AcmeCertificates`). When the stored certificates change, it unseals their keys off the runtime, once, and swaps in a map from host to rustls `CertifiedKey`; a handshake only looks a host up. `RouteCertResolver` gives a `tls = "acme"` host its stored certificate while it's valid, and otherwise the cluster Ingress CA's leaf (the Ingress CA resolver mints for `acme` hosts for this), so a host whose order hasn't worked yet is served with a browser warning rather than not at all. With neither, it gets the self-signed certificate and one warning. Renewal is the same path: the leader orders a fresh certificate at two-thirds, the new one replaces the old in council state, and every node switches on its next handshake.
 
-**Still to build** (step 3):
+**Renewal by ARI.** Right after a certificate is stored, and then as often as the CA's `Retry-After` says (clamped to between a minute and a day), the leader asks the CA's ACME Renewal Information endpoint ([RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html)) for the certificate's suggested renewal window and records it beside the certificate (`AcmeChange::RenewalInfo`). Renewal is then due in the middle of that window, which lets a CA bring renewals forward, ahead of a mass revocation say; RFC 9773 suggests a random point, but a cluster is one client placing one order at a time, so the midpoint is as good and keeps the schedule testable. A CA without ARI is never asked again, and the two-thirds rule applies. A renewal order names the certificate it replaces (`replaces`, RFC 9773 §5) when the CA speaks ARI, so the CA can tell it from a new certificate.
 
-- ACME Renewal Information where the CA offers it, ahead of the two-thirds rule, and `Retry-After` from a rate-limited CA;
-- a `relish` command to change the settings, which are seeded once today;
-- `relish wtf` naming a host whose order fails, warning once a third of the remaining life is gone, and going critical at seven days left;
-- nodes with no Raft seat: they hold no replica, so they'd need the challenges and certificates in the leader's security view. Three-node clusters are all voters.
+**Rate limits.** instant-acme doesn't return a CA's `Retry-After` with its errors, so our transport records the latest one sent with a 429 or 503 (`client::RetryAfterHint`), and the leader waits at least that long before the next attempt, for an order or for the account, on top of its own backoff.
+
+**`relish acme`.** `relish acme` prints the directory, contact, account URL and each `acme` host's dates, renewal point and last failure (`GET /v1/acme`, read-only, no key material). `relish acme --set <node.toml>` replaces the cluster's settings from a file's `[ingress]` section, reading `acme_ca_root` on the operator's machine and sending it as PEM (`POST /v1/acme/settings`, admin; a follower forwards it to the leader). A new directory drops the account and the leader makes one with the new CA.
+
+**`relish wtf`.** The `acme` check reads `GET /v1/acme` from the node it's connected to. A routed host with no certificate whose last order failed is a critical `acme-no-certificate`, with the CA's error. A certificate with seven days or less left, or expired, is a critical `acme-expiring`. One that passed its renewal point a third of its remaining life ago, without a replacement, is an `acme-renewal-overdue` warning: the leader renews at that point, so by then something is stopping it.
+
+**Known gap:** nodes with no Raft seat hold no replica, so they can't answer challenges or serve ACME certificates until the leader's security view carries them. Three-node clusters are all voters.
 
 #### Testing against Pebble
 
@@ -615,7 +618,7 @@ To try it by hand on a cluster:
    acme_ca_root = "/etc/reliaburger/pebble.minica.pem"
    ```
 
-   The leader seeds the cluster's settings from this on its first tick, and logs `acme: seeded the cluster's ACME settings from this node's [ingress]`. The settings are seeded once: to change them later, start a fresh cluster (a `relish` command to change them comes with step 3).
+   The leader seeds the cluster's settings from this on its first tick, and logs `acme: seeded the cluster's ACME settings from this node's [ingress]`. The settings are seeded once; change them later with `relish acme --set node.toml`.
 4. Apply an app with an `acme` route:
 
    ```toml
@@ -1017,6 +1020,7 @@ Routing table rebuilds (triggered by service map changes) are O(n) where n is th
 | Unconfigured / missing SNI | Connect with an SNI that has no route, and with no SNI. Verify the self-signed default is served (not a minted cluster leaf) and nothing is cached, so an arbitrary SNI can't drive CA signing. |
 | Certificate hot-swap | Load a certificate, verify it is served. Replace with a new certificate. Verify new certificate is served without connection drops. |
 | ACME HTTP-01 challenge response | Unit tests (`wrapper::acme::state`, `wrapper::proxy`): only a token in council state, under its own host, before it expires, on the plain listener, is answered; every other path redirects. `make test-acme`: Pebble validates the host by fetching the challenge from the ingress. |
+| ACME renewal | Unit tests (`wrapper::acme::schedule`, `wrapper::acme::client`, `relish::wtf::diagnose`): the ARI window wins over two-thirds, `Retry-After` is recorded from a 429, and the three `wtf` findings fire at their thresholds. `make test-acme`: with 30-second certificates, the leader records Pebble's ARI window and renews on its own, every node switches to the new certificate, and requests to all three nodes, each on a fresh TLS connection, never fail. CI runs `make test-acme` in the `ACME against Pebble` job. |
 | ACME issuance and serving | Unit tests (`wrapper::acme::schedule`, `wrapper::acme::serving`, `wrapper::tls`): when a host is ordered for, that a stored certificate is served only inside its validity, and that an `acme` host gets the cluster leaf until then. `make test-acme`: on a three-node council over TCP Raft, the leader orders on its own, Pebble validates against a follower's ingress, and all three nodes serve the certificate to a client that trusts only Pebble's root. |
 | Cluster CA certificate signing | Integration test: submit a CSR to a mock council member. Verify the returned certificate is valid and signed by the Ingress CA. |
 | Expired certificate detection | Unit test: load a certificate with `not_after` in the past. Verify renewal is triggered immediately. |

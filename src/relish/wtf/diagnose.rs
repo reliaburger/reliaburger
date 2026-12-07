@@ -10,7 +10,7 @@ use super::model::{
 // The thresholds live beside the finding ids they decide, so `relish agent
 // explain` reports the numbers these checks use.
 use super::findings::{
-    BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS, CRASHLOOP_RESTARTS,
+    ACME_CRITICAL_SECONDS, BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS, CRASHLOOP_RESTARTS,
     CRASHLOOP_WINDOW_SECONDS, DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, RECENT_DEPLOY_SECONDS,
     STUCK_DEPLOY_SECONDS,
 };
@@ -48,6 +48,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_tokens(inputs, &mut report);
         check_isolation(inputs, &mut report);
         check_gitops(inputs, &mut report);
+        check_acme(inputs, &mut report);
         check_backups(inputs, &mut report);
         check_policies(inputs, &mut report);
     }
@@ -158,6 +159,7 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
     record_unknown("tokens", &evidence.tokens, "cluster", report);
     record_unknown("isolation", &evidence.isolation, "cluster", report);
     record_unknown("gitops", &evidence.gitops, "cluster", report);
+    record_unknown("acme", &evidence.acme, "cluster", report);
     record_unknown("policies", &evidence.policies, "cluster", report);
     record_unknown("backups", &evidence.backups, "cluster", report);
 }
@@ -1768,6 +1770,102 @@ fn check_gitops(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// Certificates for `tls = "acme"` routes (#1667). A host with no
+/// certificate whose last order failed is critical: its clients get the
+/// cluster CA's certificate. So is a certificate with
+/// [`ACME_CRITICAL_SECONDS`] or less left. One that passed its renewal
+/// point a third of its remaining life ago warns: the leader renews at
+/// that point, so by then something is stopping it.
+fn check_acme(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(acme) = inputs.cluster.acme.value() else {
+        return;
+    };
+    let now = i64::try_from(inputs.collected_at).unwrap_or(i64::MAX);
+    let last_error = |host: &crate::wrapper::acme::status::AcmeHostReport| {
+        host.failing.as_ref().map(|failing| {
+            format!(
+                "the last order failed ({} in a row): {}",
+                failing.failures, failing.last_error
+            )
+        })
+    };
+    let mut found = false;
+    let mut routed = 0;
+    for host in acme.hosts.iter().filter(|host| host.routed) {
+        routed += 1;
+        let Some(certificate) = &host.certificate else {
+            let Some(error) = last_error(host) else {
+                continue; // The first order is still running.
+            };
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "acme-no-certificate".to_string(),
+                title: format!("{} has no certificate from the ACME CA", host.host),
+                details: vec![
+                    error,
+                    "clients are served the cluster CA's certificate meanwhile".to_string(),
+                ],
+                suggestion: format!(
+                    "check that {}'s DNS names one of the cluster's nodes and that port 80 \
+                     reaches it from the internet; `relish acme` shows the next attempt",
+                    host.host
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: format!("acme.{}", host.host),
+            });
+            continue;
+        };
+        let remaining = certificate.not_after_unix.saturating_sub(now);
+        let critical = i64::try_from(ACME_CRITICAL_SECONDS).unwrap_or(i64::MAX);
+        let overdue_at = certificate.renewal_due_unix
+            + (certificate.not_after_unix - certificate.renewal_due_unix).max(0) / 3;
+        let mut details = vec![format!(
+            "{} day(s) left; renewal was due {} day(s) ago",
+            remaining.max(0) / 86_400,
+            (now - certificate.renewal_due_unix).max(0) / 86_400
+        )];
+        details.extend(last_error(host));
+        if remaining <= critical {
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "acme-expiring".to_string(),
+                title: if remaining <= 0 {
+                    format!("{}'s ACME certificate has expired", host.host)
+                } else {
+                    format!("{}'s ACME certificate expires soon", host.host)
+                },
+                details,
+                suggestion: "see why renewal fails in the leader's `acme:` log lines and \
+                             `relish acme`; fix DNS or port 80, or set \
+                             tls = \"explicit\" with a certificate you supply meanwhile"
+                    .to_string(),
+                correlated_events: Vec::new(),
+                affected_resource: format!("acme.{}", host.host),
+            });
+        } else if now >= overdue_at {
+            found = true;
+            report.warnings.push(WtfFinding {
+                id: "acme-renewal-overdue".to_string(),
+                title: format!("{}'s ACME certificate is overdue for renewal", host.host),
+                details,
+                suggestion: "see why renewal fails in the leader's `acme:` log lines and \
+                             `relish acme`"
+                    .to_string(),
+                correlated_events: Vec::new(),
+                affected_resource: format!("acme.{}", host.host),
+            });
+        }
+    }
+    if routed > 0 && !found {
+        report.ok.push(WtfOk {
+            id: "acme".to_string(),
+            description: "every tls = \"acme\" host has a current certificate, or its first \
+                          order is running"
+                .to_string(),
+        });
+    }
+}
+
 /// Council backups (#2016): configured but unable to run is critical, since
 /// nothing will be there to restore from. A voter without `[cluster.backup]`
 /// while others have it, a failing export, or none for
@@ -2154,6 +2252,7 @@ pub(super) mod tests {
                     }],
                 }),
                 gitops: available(GitOpsObservation::default()),
+                acme: available(Default::default()),
                 policies: available(crate::policy::audit::PolicyAudit::default()),
                 backups: available(vec![BackupObservation {
                     node_id: "node-1".to_string(),
@@ -2222,6 +2321,7 @@ pub(super) mod tests {
                 tokens: gone(),
                 isolation: gone(),
                 gitops: gone(),
+                acme: gone(),
                 policies: gone(),
                 backups: gone(),
             },
@@ -3284,6 +3384,112 @@ pub(super) mod tests {
                 .iter()
                 .any(|(id, _)| id.starts_with("policy"))
         );
+    }
+
+    /// #1667: what `wtf` says about each `acme` host, at a fixed "now".
+    #[test]
+    fn acme_hosts_are_critical_without_a_certificate_or_near_expiry_and_warn_when_overdue() {
+        use crate::wrapper::acme::state::AcmeHostStatus;
+        use crate::wrapper::acme::status::{AcmeCertificateReport, AcmeHostReport, AcmeStatus};
+        const DAY: i64 = 86_400;
+        let mut inputs = healthy_inputs();
+        let now = i64::try_from(inputs.collected_at).unwrap();
+        let failing = || AcmeHostStatus {
+            failures: 3,
+            last_error: "connection refused".to_string(),
+            last_failure_unix: now - 60,
+            next_attempt_unix: now + 60,
+        };
+        // A 90-day certificate issued `age` days ago: renewal due at 60.
+        let certificate = |age: i64| AcmeCertificateReport {
+            not_before_unix: now - age * DAY,
+            not_after_unix: now + (90 - age) * DAY,
+            renewal_due_unix: now + (60 - age) * DAY,
+            renewal_window: None,
+            directory: "https://ca/dir".to_string(),
+        };
+        let host = |name: &str, certificate, failing| AcmeHostReport {
+            host: name.to_string(),
+            routed: true,
+            certificate,
+            failing,
+        };
+        inputs.cluster.acme = available(AcmeStatus {
+            settings: None,
+            account_url: None,
+            hosts: vec![
+                host("ordering.example.com", None, None),
+                host("broken.example.com", None, Some(failing())),
+                host("fresh.example.com", Some(certificate(10)), None),
+                host(
+                    "renewing.example.com",
+                    Some(certificate(62)),
+                    Some(failing()),
+                ),
+                host(
+                    "overdue.example.com",
+                    Some(certificate(71)),
+                    Some(failing()),
+                ),
+                host(
+                    "expiring.example.com",
+                    Some(certificate(84)),
+                    Some(failing()),
+                ),
+                AcmeHostReport {
+                    routed: false,
+                    ..host("gone.example.com", Some(certificate(89)), None)
+                },
+            ],
+        });
+        let report = diagnose(&inputs);
+        let ids = |findings: &Vec<WtfFinding>| {
+            let mut ids = findings
+                .iter()
+                .filter(|finding| finding.id.starts_with("acme"))
+                .map(|finding| (finding.id.clone(), finding.affected_resource.clone()))
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        assert_eq!(
+            ids(&report.critical),
+            [
+                (
+                    "acme-expiring".to_string(),
+                    "acme.expiring.example.com".to_string()
+                ),
+                (
+                    "acme-no-certificate".to_string(),
+                    "acme.broken.example.com".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            ids(&report.warnings),
+            [(
+                "acme-renewal-overdue".to_string(),
+                "acme.overdue.example.com".to_string()
+            )]
+        );
+        assert!(
+            report
+                .critical
+                .iter()
+                .find(|finding| finding.id == "acme-no-certificate")
+                .unwrap()
+                .details
+                .iter()
+                .any(|line| line.contains("connection refused"))
+        );
+        assert!(!report.ok.iter().any(|ok| ok.id == "acme"));
+
+        inputs.cluster.acme = available(AcmeStatus {
+            settings: None,
+            account_url: None,
+            hosts: vec![host("fresh.example.com", Some(certificate(10)), None)],
+        });
+        assert!(diagnose(&inputs).ok.iter().any(|ok| ok.id == "acme"));
     }
 
     #[test]

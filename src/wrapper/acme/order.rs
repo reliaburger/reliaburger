@@ -64,13 +64,18 @@ impl std::fmt::Debug for IssuedCertificate {
 ///
 /// Every challenge published is withdrawn before this returns, whatever
 /// happened.
+///
+/// `replaces` is the PEM chain of the certificate this order renews. When
+/// the CA offers renewal information, the order names it (RFC 9773 §5), so
+/// the CA can tell a renewal from a new certificate for its rate limits.
 pub async fn order_certificate(
     account: &instant_acme::Account,
     host: &str,
+    replaces: Option<&str>,
     publisher: &mut impl ChallengePublisher,
 ) -> Result<IssuedCertificate, AcmeClientError> {
     let mut published = Vec::new();
-    let result = run_order(account, host, publisher, &mut published).await;
+    let result = run_order(account, host, replaces, publisher, &mut published).await;
     for token in &published {
         publisher.withdraw(token).await;
     }
@@ -80,11 +85,28 @@ pub async fn order_certificate(
 async fn run_order(
     account: &instant_acme::Account,
     host: &str,
+    replaces: Option<&str>,
     publisher: &mut impl ChallengePublisher,
     published: &mut Vec<String>,
 ) -> Result<IssuedCertificate, AcmeClientError> {
     let identifiers = [Identifier::Dns(host.to_string())];
-    let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
+    let leaf = replaces.and_then(leaf_der);
+    let replaced = leaf.as_ref().and_then(|leaf| {
+        instant_acme::CertificateIdentifier::try_from(leaf)
+            .ok()
+            .map(|identifier| identifier.into_owned())
+    });
+    let new_order = match replaced {
+        Some(identifier) => NewOrder::new(&identifiers).replaces(identifier),
+        None => NewOrder::new(&identifiers),
+    };
+    let mut order = match account.new_order(&new_order).await {
+        // A CA without ARI refuses `replaces`; order plainly instead.
+        Err(instant_acme::Error::Unsupported(_)) => {
+            account.new_order(&NewOrder::new(&identifiers)).await?
+        }
+        result => result?,
+    };
 
     let mut authorizations = order.authorizations();
     while let Some(authorization) = authorizations.next().await {
@@ -150,6 +172,39 @@ async fn run_order(
         not_before_unix,
         not_after_unix,
     })
+}
+
+/// The first certificate in a PEM chain, as DER.
+fn leaf_der(chain_pem: &str) -> Option<rustls::pki_types::CertificateDer<'static>> {
+    super::state::parse_pem_certificates(chain_pem)
+        .ok()?
+        .into_iter()
+        .next()
+        .map(rustls::pki_types::CertificateDer::from)
+}
+
+/// What the CA's renewal information (RFC 9773) says about the leaf in
+/// `chain_pem`: its suggested window, and how long until it's worth asking
+/// again. `None` when the CA offers no ARI.
+pub async fn renewal_window(
+    account: &instant_acme::Account,
+    chain_pem: &str,
+) -> Result<Option<(super::state::RenewalWindow, Duration)>, AcmeClientError> {
+    let leaf = leaf_der(chain_pem)
+        .ok_or_else(|| AcmeClientError::Http("the stored chain is empty".to_string()))?;
+    let identifier = instant_acme::CertificateIdentifier::try_from(&leaf)
+        .map_err(|error| AcmeClientError::Http(format!("the stored leaf: {error}")))?;
+    match account.renewal_info(&identifier).await {
+        Ok((info, retry)) => Ok(Some((
+            super::state::RenewalWindow {
+                start_unix: info.suggested_window.start.unix_timestamp(),
+                end_unix: info.suggested_window.end.unix_timestamp(),
+            },
+            retry,
+        ))),
+        Err(instant_acme::Error::Unsupported(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The first certificate's validity in a PEM chain, in Unix seconds.
