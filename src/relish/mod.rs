@@ -279,6 +279,11 @@ pub enum RelishError {
     #[error("invalid --{flag} value: {reason}")]
     InvalidFlag { flag: String, reason: String },
 
+    /// A positional argument (`TARGET`, `PORTS`) could not be parsed, or
+    /// couldn't be used as given.
+    #[error("invalid {argument}: {reason}")]
+    InvalidArgument { argument: String, reason: String },
+
     /// An app or namespace name the cluster couldn't hold, refused before it
     /// goes into a request's path.
     #[error(

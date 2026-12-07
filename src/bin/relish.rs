@@ -819,12 +819,19 @@ enum Command {
     /// Forward a local port to a port of one running instance, tunnelled
     /// over the API connection. TCP only; it runs until Ctrl-C, or until
     /// the instance stops or is replaced.
+    ///
+    /// For example, `relish port-forward shop/api 8080:80` makes
+    /// localhost:8080 reach port 80 of an api instance in namespace shop.
+    /// It takes a Deployer token with `exec` permission on the app. A host
+    /// app (`exec` or `script`) forwards only its own `port`, so an app
+    /// that declares none can't be forwarded. `relish manual networking`
+    /// has the rest.
     #[command(name = "port-forward")]
     PortForward {
         /// `<namespace>/<app>[:instance]`. The instance is its id, its id
         /// without the namespace (`web-1`) or its ordinal (`1`); without one,
-        /// the lowest-named running instance. Without a namespace, the app is
-        /// in --namespace's.
+        /// the lowest-named running instance. Without a namespace, relish
+        /// looks in --namespace, which is `default` unless you set it.
         target: String,
         /// `<local>:<remote>`, `<port>` for the same port on both ends, or
         /// `:<remote>` for any free local port.

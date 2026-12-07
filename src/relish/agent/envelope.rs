@@ -528,6 +528,7 @@ impl From<&RelishError> for AgentError {
             RelishError::TestRun(_) => AgentError::new(ErrorCode::Usage, message),
             RelishError::InvalidFlag { .. }
             | RelishError::ComposeFile
+            | RelishError::InvalidArgument { .. }
             | RelishError::InvalidName { .. }
             | RelishError::InvalidImageTag { .. } => AgentError::new(ErrorCode::Usage, message),
             RelishError::Manual(_)
@@ -846,6 +847,14 @@ mod tests {
                 },
                 ErrorCode::Usage,
             ),
+            (
+                RelishError::InvalidArgument {
+                    argument: "PORTS".to_string(),
+                    reason: "\"80:\" isn't a port pair".to_string(),
+                },
+                ErrorCode::Usage,
+            ),
+            (RelishError::ComposeFile, ErrorCode::Usage),
             (RelishError::LimaNotFound, ErrorCode::UnsupportedPlatform),
             // The chaos suite's refusals were "API error (status 0)" and
             // `api` (#2604). A policy that doesn't allow it is forbidden;
