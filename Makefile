@@ -175,10 +175,15 @@ lint: ## Run clippy for every target, with all features and with none, warnings 
 lint-macos: ## Run clippy once on the library, relish and bun, with all features (the macOS CI job; `lint` runs both passes on every target)
 	$(CARGO) clippy --lib --bin relish --bin bun --all-features -- -D warnings
 
+# The review date for every exception in .cargo/audit.toml (YYYY-MM-DD). Its
+# "Next review:" line must name the same date; tests/suite/dependency_audit.rs
+# checks. The latest review is docs/qualification/2026-12-07-dependency-exceptions-review.md.
+AUDIT_REVIEW_DUE := 2027-02-10
+
 audit: ## Fail on new RustSec findings or an expired advisory exception
-	@today=$$(date -u +%Y%m%d); expiry=20261210; \
+	@today=$$(date -u +%Y%m%d); expiry=$(subst -,,$(AUDIT_REVIEW_DUE)); \
 	if [ "$$today" -gt "$$expiry" ]; then \
-		echo "dependency advisory exceptions expired on 2026-12-10; review .cargo/audit.toml" >&2; \
+		echo "dependency advisory exceptions expired on $(AUDIT_REVIEW_DUE); review .cargo/audit.toml" >&2; \
 		exit 1; \
 	fi
 	$(CARGO) audit
