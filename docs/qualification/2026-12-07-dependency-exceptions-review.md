@@ -35,7 +35,24 @@ commit [`3fb8d8a3`](https://github.com/rustsec/advisory-db/commit/3fb8d8a3cefedb
 With them in place, `make audit` passes. That's the `release-1-3-6` train at
 `fc2a8a02b`: 747 locked packages, lockfile SHA-256
 `a7ed7bcb753d50eddc5352f8da4e2db245db3e692e6f01b18fda6bb17a1dc1fc`. This
-review doesn't change the lockfile.
+review doesn't change the train's lockfile.
+
+### On `main`
+
+`main` at `e2cd49f50` has the same six exceptions and the same paths to each
+excused crate, but it still locked serde_json 1.0.154, so `cargo audit`
+there also reported two vulnerabilities RustSec published on 6 December:
+[RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)
+(deserializing `RawValue` from a `Map` skips JSON validation) and
+[RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)
+(parsing a `Value` from untrusted input can overflow the stack). Both are
+patched in [serde_json 1.0.157](https://crates.io/crates/serde_json/1.0.157),
+which the train has locked since
+[`c3f40aea`](https://github.com/reliaburger/reliaburger/commit/c3f40aea2b5a19b72d078a44eedacee00ce7ca66).
+`main` takes the same `cargo update -p serde_json --precise 1.0.157`, a
+lockfile-only change. After it, `make audit` passes on `main` with 747
+locked packages and lockfile SHA-256
+`3a96f24c87867062fd65a86e6eeb33903be6c3550f308f061c0d0165fbf40cf0`.
 
 ### The red audits of 22 and 23 November
 
