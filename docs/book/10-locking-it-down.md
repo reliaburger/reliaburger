@@ -2035,7 +2035,54 @@ We first tried 421 Misdirected Request ("this connection can't answer that, anot
 
 The middleware reads both things it needs, whether the node is retired and the trust set, from one `read_desired` call, then checks the signatures after the read has returned, so it doesn't hold the state machine's lock while it verifies them.
 
-`a_connection_pooled_before_a_renewal_is_replaced_once_its_node_ca_is_retired` in `tests/suite/node_renewal.rs` reproduces this below the cluster: the real API router behind `serve_router_over_tls`, a node's pooled cluster client, a renewal, and a finalise. Before the fix, every poll after finalise answered 403. The cluster test now polls the leader from every node through Bun's pooled client throughout the rotation, and fails if any node goes more than two polls without an answer.
+`a_connection_pooled_before_a_renewal_is_replaced_once_its_node_ca_is_retired` in `tests/suite/node_renewal.rs` reproduces this below the cluster: the real API router behind `serve_router_over_tls`, a node's pooled cluster client, a renewal, and a finalise. Before the fix, every poll after finalise answered 403.
+
+### One connection is never just one
+
+That fix held through the fast soak passes. The 8-hour rehearsal found what it missed. The soak's job checker asks about six job runs at once, and it asks the first node, a follower, which forwards each request to the leader. The soak finalised a Node CA rotation 22 seconds after starting it, and before its next check, all six of those requests came back 403. Every node logged 403s from the leader in the second of the finalise. The checker doesn't retry a 403, since a refusal is an answer, so the run failed.
+
+Can you see why? A pool doesn't hold one connection per peer. It holds one per request that was in flight at the same time, because HTTP/1.1 sends one request at a time on a connection. Six concurrent forwards meant six pooled connections to the leader, every one of them opened before the follower renewed. `Connection: close` retires a connection only after it has refused a request, so after finalise each of the six refused exactly one: all six of the follower's next requests. The follower relayed each 403, faithfully, to its caller. Placement polls go through the same pool, one every two seconds, so in a quieter moment they use up the stale connections first. That's most likely how the fast passes got away with it.
+
+So the client had to stop sending requests with the old leaf after all. `reqwest` still has no call that empties a pool, but it doesn't need one: a new `Client` comes with a new, empty pool. `ClusterHttp`, the bundle of scheme, client and service token that every node-to-node call goes through, now has a constructor that follows the node's live identity:
+
+```rust
+#[derive(Clone)]
+enum Clients {
+    /// One client for the life of the value.
+    Fixed(Client),
+    /// A client rebuilt from the live identity each time its leaf changes.
+    Live(Arc<LiveClient>),
+}
+
+struct LiveClient {
+    identity: LiveNodeIdentity,
+    crl: CrlHandle,
+    built: Mutex<(SerialNumber, Client)>,
+}
+
+impl LiveClient {
+    fn client(&self) -> Client {
+        let serial = self.identity.snapshot().serial;
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        if built.0 != serial {
+            match build_live_cluster_http_client(&self.identity, self.crl.clone(), None) {
+                Ok(client) => built.1 = client,
+                Err(error) => diag!("cluster http: kept the previous client after a leaf renewal: {error}"),
+            }
+            built.0 = serial;
+        }
+        built.1.clone()
+    }
+}
+```
+
+`LiveClient` remembers which leaf, by serial, it built its client for. When a renewal has moved the identity on, the next caller builds a new client and swaps it in. `ClusterHttp::client()` used to return `&Client`, a borrow of the one client it held, and now it returns a `Client` by value. That's cheap: a `reqwest::Client` is a handle around an `Arc`, so cloning one copies a pointer and bumps a count, and every clone shares the same pool. It also means the old pool doesn't vanish under a request using it. A request in flight holds its own clone, and the old pool, with its stale connections, is freed when the last clone is dropped.
+
+Two smaller Rust points. The lock is a `std::sync::Mutex`, not tokio's, because `client()` is a plain synchronous function and the lock is never held across an `.await`. And `lock()` returns a `Result`: if a thread panicked while holding a standard mutex, the mutex is *poisoned*, and `lock()` returns `Err(PoisonError)`. A pair of a serial and a client can't be left half-written, so `PoisonError::into_inner` takes the guard anyway instead of passing the panic on.
+
+The catch is that a caller has to ask for the client per request. The placement reconciler used to take one at startup and keep it for its whole life, along with its pool, so its retirer now borrows the `ClusterHttp` instead. Bun's cluster client and its registry forwarder, which had been sending the `registry leader refused proposal: 403` lines in the same second, both use `ClusterHttp::live`. The server's 403 with `Connection: close` stays, as the backstop for a client we haven't thought of.
+
+`no_request_is_refused_after_finalise_when_the_pool_outlived_a_renewal` in `tests/suite/node_renewal.rs` sends six polls at once before the renewal, after it and after finalise, through a live `ClusterHttp` and through a client built once, the way Bun's was. The live one must get six 200s every time. The one built once must get at least one 403 after finalise; if it didn't, the test's setup would have left no stale connection behind, and the first assertion would prove nothing. The cluster test now polls the leader from every node through `ClusterHttp::live`, four requests at a time, throughout the rotation, and fails if a single poll is refused.
 
 Four things went into the Raft log, the snapshot and a node-to-node body (`PendingIntermediate`, `trust_generation`, two `RaftRequest` variants and the acknowledgement), so the protocol and state generations in `src/compatibility.rs` went up by one each.
 
