@@ -553,8 +553,8 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
 - `relish init [DIR]`: Initialise a new cluster (generates CAs, age keypair, node identity)
 - `relish cluster`: Create a cluster of bare-metal appliances (`relish manual appliance`), or export a cluster's configuration and import it into another
   - `relish cluster create --bare-metal --name <NAME> --operator <OPERATORS>... <DIRECTORY> <MACHINES>...`: Create a cluster for appliance machines: its PKI and admin token on this machine, and a seed per machine for an RBSEED stick
-  - `relish cluster export <DIRECTORY>`: Write the cluster's apps, scheduled jobs, namespaces, permissions and policies as `relish apply` TOML, to carry them to a fresh cluster. Changes nothing on the cluster, and says what it left out *(0.3.5, not in 0.3.5)*
-  - `relish cluster import <DIRECTORY>`: Apply a `relish cluster export` directory to this cluster *(0.3.5, not in 0.3.5)*
+  - `relish cluster export <DIRECTORY>`: Write the cluster's apps, scheduled jobs, namespaces, permissions and policies as `relish apply` TOML, to carry them to a fresh cluster. Changes nothing on the cluster, and says what it left out *(0.3.6, not in 0.3.5)*
+  - `relish cluster import <DIRECTORY>`: Apply a `relish cluster export` directory to this cluster *(0.3.6, not in 0.3.5)*
 - `relish image`: Appliance OS images: download, write to a disk, and seed machines
   - `relish image download`: Download the newest OS build for every architecture and check it against the release key
   - `relish image write <IMAGE> <DEVICE>`: Write a disk image (.raw or .raw.zst) onto a device, erasing it
@@ -749,7 +749,7 @@ See [security and access](10_security.md).
 - `relish secret`: Manage secrets (encrypt values for use in app configs)
   - `relish secret pubkey [DIR]`: Print the cluster's age public key (for `relish secret encrypt`)
   - `relish secret encrypt --pubkey <PUBKEY> [VALUE]`: Encrypt a plaintext value for use in app config ENC[AGE:...] fields
-  - `relish secret keygen --out <OUT>`: Write a new age key pair for `relish cluster export --seal-to` *(0.3.5, not in 0.3.5)*
+  - `relish secret keygen --out <OUT>`: Write a new age key pair for `relish cluster export --seal-to` *(0.3.6, not in 0.3.5)*
   - `relish secret rotate`: Rotate the secret encryption key (start or finalise)
 - `relish ca`: Back up the cluster's root CA, check the backup, and rotate intermediates
   - `relish ca backup --from <FROM> --out <OUT>`: Re-seal a root CA backup to a new passphrase or age recipient
