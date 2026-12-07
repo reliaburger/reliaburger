@@ -15406,7 +15406,11 @@ async fn identity_whose_ca_bundle_the_council_no_longer_trusts_is_renewed() {
         crate::sesame::cert::der_to_pem(&retiring, "CERTIFICATE")
     );
     let during_rotation = issued.ca_chain_pem.clone();
+    // Issued a few minutes ago, so a mismatch may renew it, and no spread:
+    // its turn comes at once.
+    issued.issued_at = SystemTime::now() - std::time::Duration::from_secs(180);
     agent.supervisor.get_instance_mut(&id).unwrap().identity = Some(issued);
+    agent.bundle_renewals = super::identity::BundleRenewals::new(std::time::Duration::ZERO);
     assert_eq!(
         crate::sesame::identity::rotation_state(
             agent
@@ -15437,9 +15441,266 @@ async fn identity_whose_ca_bundle_the_council_no_longer_trusts_is_renewed() {
     );
     agent.abandon_identity_signings();
 
+    // The renewal didn't land (the signer is down, or this node's view
+    // never caught up), so the bundle still doesn't match. The next ticks
+    // don't sign again: one renewal per mismatch every few minutes, not one
+    // per tick.
+    for _ in 0..5 {
+        agent.check_identity_rotation(Some(&current));
+        assert!(
+            agent.identity_signings.is_empty(),
+            "a mismatch that stayed renewed the identity on every tick"
+        );
+    }
+
     // With no trust set to judge by (no council state yet), nothing changes.
     agent.check_identity_rotation(None);
     assert!(agent.identity_signings.is_empty());
+}
+
+/// #2758: an identity issued within the last minute isn't renewed for a
+/// mismatch. It was issued against a state this node's view hasn't caught
+/// up with yet, or it is the renewal for this very mismatch.
+#[tokio::test]
+async fn a_bundle_mismatch_waits_until_the_identity_is_a_minute_old() {
+    let mut renewals = super::identity::BundleRenewals::new(std::time::Duration::ZERO);
+    let instance = InstanceId("default__web-0".into());
+    let wall = SystemTime::now();
+    let now = tokio::time::Instant::now();
+    assert!(!renewals.due(
+        &instance,
+        wall - std::time::Duration::from_secs(10),
+        wall,
+        now
+    ));
+    assert!(renewals.due(
+        &instance,
+        wall - std::time::Duration::from_secs(10),
+        wall + std::time::Duration::from_secs(60),
+        now + std::time::Duration::from_secs(50)
+    ));
+}
+
+/// #2758: the renewals a begin or finalise sets off are spread over a
+/// minute, each instance at its own offset, and a mismatch that persists
+/// is renewed again only after five minutes.
+#[tokio::test]
+async fn bundle_renewals_are_spread_over_a_minute_and_retried_after_five() {
+    let spread = super::identity::BUNDLE_RENEWAL_SPREAD;
+    let mut renewals = super::identity::BundleRenewals::new(spread);
+    let wall = SystemTime::now();
+    let issued = wall - std::time::Duration::from_secs(600);
+    let start = tokio::time::Instant::now();
+    let instances: Vec<InstanceId> = (0..20)
+        .map(|index| InstanceId(format!("default__web-{index}")))
+        .collect();
+    // Each instance's turn: the first tick, a second apart, that renews it.
+    let mut turns = Vec::new();
+    for instance in &instances {
+        let mut tick = 0;
+        while !renewals.due(
+            instance,
+            issued,
+            wall,
+            start + std::time::Duration::from_secs(tick),
+        ) {
+            tick += 1;
+            assert!(
+                tick <= spread.as_secs(),
+                "{} never got its turn",
+                instance.0
+            );
+        }
+        turns.push(tick);
+    }
+    let distinct: std::collections::BTreeSet<_> = turns.iter().collect();
+    assert!(
+        distinct.len() > 5,
+        "twenty instances' renewals bunched into {} seconds: {turns:?}",
+        distinct.len()
+    );
+
+    // Still mismatched after its renewal: not again before five minutes.
+    let first = &instances[0];
+    let renewed_at = start + std::time::Duration::from_secs(turns[0]);
+    let retry = super::identity::BUNDLE_RENEWAL_RETRY;
+    assert!(!renewals.due(first, issued, wall, renewed_at + retry / 2));
+    assert!(renewals.due(first, issued, wall, renewed_at + retry));
+
+    // Once its bundle matches it's forgotten; a later mismatch starts over.
+    renewals.settle(first);
+    renewals.retain(|instance| instance != &instances[1]);
+    let later = renewed_at + retry * 2;
+    let _ = renewals.due(first, issued, wall, later);
+    assert!(renewals.due(first, issued, wall, later + spread));
+}
+
+/// A single-node council that leads and signs workload CSRs itself: a
+/// wrapping key, and a security state seeded with `hierarchy`.
+async fn signing_leader_council(
+    hierarchy: &crate::sesame::ca::CaHierarchy,
+    ikm: [u8; 32],
+) -> Arc<CouncilNode> {
+    use crate::council::log_store::MemLogStore;
+    use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    use crate::council::state_machine::CouncilStateMachine;
+    use crate::council::types::{CouncilConfig, RaftRequest};
+
+    let router = InMemoryRaftRouter::new();
+    let node = Arc::new(
+        CouncilNode::new(
+            1,
+            CouncilConfig {
+                heartbeat_interval_ms: 50,
+                election_timeout_min_ms: 150,
+                election_timeout_max_ms: 300,
+                ..Default::default()
+            },
+            InMemoryRaftNetworkFactory::new(1, router.clone()),
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            Some(ikm),
+        )
+        .await
+        .unwrap(),
+    );
+    router.register(1, &node).await;
+    node.initialize(std::collections::BTreeMap::from([(
+        1,
+        CouncilNodeInfo::new("127.0.0.1:9000".parse().unwrap(), "node-1".to_string()),
+    )]))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !node.is_leader().await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    node.write(RaftRequest::SecurityStateInit(Box::new(
+        crate::sesame::types::SecurityState {
+            certificate_authorities: vec![
+                crate::sesame::types::CertificateAuthority {
+                    private_key_wrapped: None,
+                    ..hierarchy.root.ca.clone()
+                },
+                hierarchy.node.ca.clone(),
+                hierarchy.workload.ca.clone(),
+                hierarchy.ingress.ca.clone(),
+            ],
+            next_serial: 10,
+            oidc_signing_config: Some(
+                crate::sesame::oidc::generate_oidc_keypair("https://test.reliaburger.dev", &ikm)
+                    .unwrap(),
+            ),
+            ..Default::default()
+        },
+    )))
+    .await
+    .unwrap();
+    node
+}
+
+/// Have the leader sign a fresh identity for `id` through the agent's own
+/// signing path, and return its `ca.pem`.
+async fn sign_through_the_agent(agent: &mut BunAgent<MockGrill>, id: &InstanceId) -> String {
+    agent.begin_identity_provision("web", "default", id, None);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    agent
+        .supervisor
+        .get_instance(id)
+        .unwrap()
+        .identity
+        .as_ref()
+        .expect("the leader didn't sign the identity")
+        .ca_chain_pem
+        .clone()
+}
+
+/// #2758: the bundle Bun compares a workload's `ca.pem` with must be the
+/// one the leader actually gives a workload it signs for, before a Workload
+/// CA rotation, after its begin and after its finalise. If they ever
+/// differed, every identity would look out of date on every tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_trust_bundle_bun_compares_with_is_the_one_the_leader_signs_with() {
+    use crate::council::types::RaftRequest;
+    use crate::sesame::types::{CaRole, CertificateAuthority, SerialNumber};
+
+    let ikm = [7u8; 32];
+    let hierarchy = crate::sesame::ca::generate_ca_hierarchy("default", &ikm).unwrap();
+    let council = signing_leader_council(&hierarchy, ikm).await;
+    let mut agent = agent_with_council(council.clone());
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = agent.supervisor.list_instances()[0].id.clone();
+
+    let before = sign_through_the_agent(&mut agent, &id).await;
+    assert_eq!(
+        agent.workload_trust_bundle().await.as_deref(),
+        Some(before.as_str())
+    );
+
+    // Begin: a new Workload CA signs, and both are trusted.
+    let successor = crate::sesame::ca::generate_intermediate_ca(
+        CaRole::Workload,
+        "default",
+        SerialNumber(500),
+        hierarchy.root.ca.serial,
+        &hierarchy.root.signing_keypair,
+        &hierarchy.root.certificate_params,
+        &ikm,
+    )
+    .unwrap();
+    council
+        .write(RaftRequest::CaRotationBegin {
+            role: CaRole::Workload,
+            ca: Box::new(CertificateAuthority {
+                generation: 1,
+                ..successor.ca.clone()
+            }),
+        })
+        .await
+        .unwrap();
+    let during = sign_through_the_agent(&mut agent, &id).await;
+    assert_ne!(during, before, "begin didn't change the bundle");
+    assert_eq!(
+        agent.workload_trust_bundle().await.as_deref(),
+        Some(during.as_str())
+    );
+
+    // Finalise, once the retiring CA's leaves have run out.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2 * 3600);
+    let finalised = council
+        .write(RaftRequest::CaRotationFinalize {
+            role: CaRole::Workload,
+            now_unix_ms: later
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !matches!(
+            finalised,
+            crate::council::types::CouncilResponse::Refused { .. }
+        ),
+        "{finalised:?}"
+    );
+    let after = sign_through_the_agent(&mut agent, &id).await;
+    assert_ne!(after, during, "finalise didn't change the bundle");
+    assert_eq!(
+        agent.workload_trust_bundle().await.as_deref(),
+        Some(after.as_str())
+    );
+    council.shutdown().await.unwrap();
 }
 
 /// A deploy and the rotation tick asking for the same instance share one

@@ -21,6 +21,89 @@ pub fn workload_spiffe_uri(
     }
 }
 
+/// How old an identity must be before a trust-bundle mismatch renews it.
+/// A younger one was issued against a newer state than this node's view has
+/// caught up with, or was itself the renewal for this mismatch.
+pub(super) const BUNDLE_RENEWAL_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Mismatch renewals are spread over this window, each instance at its own
+/// offset, so the signings that a rotation's begin or finalise sets off
+/// don't all reach the leader in one tick, and the half-hourly rotations
+/// after them don't stay in lockstep.
+pub(super) const BUNDLE_RENEWAL_SPREAD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long after a mismatch renewal the same instance may be renewed again
+/// for a mismatch, if the bundle still doesn't match: a view that stopped
+/// refreshing, or files that couldn't be written, costs one signing per
+/// instance every five minutes, not every tick.
+pub(super) const BUNDLE_RENEWAL_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// When each instance whose `ca.pem` isn't the council's current bundle may
+/// next be renewed for it (#2758).
+#[derive(Debug)]
+pub(super) struct BundleRenewals {
+    spread: std::time::Duration,
+    next: std::collections::HashMap<InstanceId, tokio::time::Instant>,
+}
+
+impl BundleRenewals {
+    /// No mismatches yet; first renewals spread over `spread`.
+    pub(super) fn new(spread: std::time::Duration) -> Self {
+        Self {
+            spread,
+            next: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Whether `instance`, whose bundle doesn't match and whose identity was
+    /// issued at `issued_at`, should be renewed now. The first time it's
+    /// seen, its turn comes after its own offset into the spread; after a
+    /// renewal, not before [`BUNDLE_RENEWAL_RETRY`].
+    pub(super) fn due(
+        &mut self,
+        instance: &InstanceId,
+        issued_at: std::time::SystemTime,
+        wall: std::time::SystemTime,
+        now: tokio::time::Instant,
+    ) -> bool {
+        let spread = self.spread;
+        let turn = *self
+            .next
+            .entry(instance.clone())
+            .or_insert_with(|| now + spread_offset(instance, spread));
+        let age = wall.duration_since(issued_at).unwrap_or_default();
+        if now < turn || age < BUNDLE_RENEWAL_MIN_AGE {
+            return false;
+        }
+        self.next
+            .insert(instance.clone(), now + BUNDLE_RENEWAL_RETRY);
+        true
+    }
+
+    /// `instance`'s bundle matches again: forget it.
+    pub(super) fn settle(&mut self, instance: &InstanceId) {
+        self.next.remove(instance);
+    }
+
+    /// Forget instances `live` says are gone.
+    pub(super) fn retain(&mut self, live: impl Fn(&InstanceId) -> bool) {
+        self.next.retain(|instance, _| live(instance));
+    }
+}
+
+/// `instance`'s offset into `spread`, the same on every tick: a hash of its id.
+fn spread_offset(instance: &InstanceId, spread: std::time::Duration) -> std::time::Duration {
+    use std::hash::{Hash, Hasher};
+    let millis = u64::try_from(spread.as_millis()).unwrap_or(u64::MAX);
+    if millis == 0 {
+        return std::time::Duration::ZERO;
+    }
+    // `DefaultHasher::new` uses fixed keys, so the offset is stable.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    instance.0.hash(&mut hasher);
+    std::time::Duration::from_millis(hasher.finish() % millis)
+}
+
 impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// The per-instance identity directory (PKI7): keyed by instance id so
     /// replicas never share (or clobber) key material.
@@ -105,9 +188,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
     /// The `ca.pem` a workload issued now would get: the Workload CAs and
     /// roots the council trusts, from this node's view of its security
-    /// state. `None` without a council or before its state is seeded.
+    /// state. `None` without a council, before its state is seeded, or when
+    /// no instance has an identity to compare it with: on a node outside the
+    /// council the read copies the whole security view.
     pub(super) async fn workload_trust_bundle(&self) -> Option<String> {
         let council = self.cluster.as_ref()?.council.as_ref()?;
+        if !self
+            .supervisor
+            .list_instances()
+            .iter()
+            .any(|instance| instance.identity.is_some())
+        {
+            return None;
+        }
         // LOOP-INLINE: in-memory lock, no I/O: this node's replica of the security state
         let state = council.security_state().await;
         let bundle = crate::sesame::trust::workload_ca_bundle(&state);
@@ -120,13 +213,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// directory predates the per-instance layout, heals here (D9).
     ///
     /// `trust_bundle` is [`Self::workload_trust_bundle`]. An identity whose
-    /// `ca.pem` isn't that bundle is renewed now, not at its next rotation:
-    /// a Workload CA rotation has begun or been finalised since it was
-    /// issued, so it either doesn't trust the new CA's leaves yet or still
-    /// trusts the retired CA (#2758).
+    /// `ca.pem` isn't that bundle is renewed before its next rotation: a
+    /// Workload CA rotation has begun or been finalised since it was issued,
+    /// so it either doesn't trust the new CA's leaves yet or still trusts the
+    /// retired CA (#2758). [`BundleRenewals`] spreads those renewals out and
+    /// bounds them.
     pub(super) fn check_identity_rotation(&mut self, trust_bundle: Option<&str>) {
         let now = std::time::SystemTime::now();
+        let instant = tokio::time::Instant::now();
         let mut needs_rotation = Vec::new();
+        let instances = self.supervisor.list_instances();
+        self.bundle_renewals
+            .retain(|id| instances.iter().any(|instance| &instance.id == id));
 
         self.identity_retry_ticks += 1;
         let retry_missing = self.identity_retry_ticks >= IDENTITY_RETRY_TICKS;
@@ -134,7 +232,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             self.identity_retry_ticks = 0;
         }
 
-        for inst in self.supervisor.list_instances() {
+        for inst in instances {
             let Some(ref identity) = inst.identity else {
                 if retry_missing && inst.state == crate::grill::state::ContainerState::Running {
                     needs_rotation.push((
@@ -152,6 +250,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             match crate::sesame::identity::rotation_state(identity, now) {
                 crate::sesame::identity::RotationState::Valid => {
                     if trust_bundle.is_none_or(|bundle| identity.ca_chain_pem == bundle) {
+                        self.bundle_renewals.settle(&inst.id);
+                        continue;
+                    }
+                    if !self
+                        .bundle_renewals
+                        .due(&inst.id, identity.issued_at, now, instant)
+                    {
                         continue;
                     }
                 }
