@@ -9080,6 +9080,44 @@
       ]
     },
     {
+      "id": "issue-2748-rolling-retires-the-last-old-instance-once-routed",
+      "issue": 2748,
+      "promise": "A rolling update retires the last old instance on its node only once the committed catalogue names every healthy replacement it started, on this node and healthy, or the 30 s patience runs out, so the leader's fence never leaves the catalogue with no healthy backend.",
+      "supported_paths": [
+        "One agent rolling a real redeploy, with the catalogue modelled: the fence drops an old instance at its first release ask, and a replacement enters only through a report"
+      ],
+      "cases": [
+        {
+          "id": "issue-2748-a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed",
+          "binary": "reliaburger",
+          "test": "bun::agent::tests::cutover::a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/bun/agent/tests/cutover.rs"
+          ]
+        },
+        {
+          "id": "issue-2748-a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires",
+          "binary": "reliaburger",
+          "test": "bun::agent::tests::cutover::a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/bun/agent/tests/cutover.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The last old instance does not begin its release before the catalogue routes to the replacements, unless the patience runs out."
+      ],
+      "boundaries": [
+        "The in-process cluster runs without durable discovery and never fences, so no cluster case covers the fence; earlier old instances retire without the wait, and the restoration of an aborted rollout does not wait."
+      ]
+    },
+    {
       "id": "issue-695-interrupted-snapshot-is-cleaned-up",
       "issue": 695,
       "promise": "A volume snapshot whose create was cut between the Btrfs subvolume and its metadata never leaks a hidden subvolume: the next start deletes it, and a metadata-less subvolume without an intent is reported, never silently skipped.",
