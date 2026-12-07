@@ -11,7 +11,7 @@ The whole container platform in one binary, designed for AI agents to install,
 operate, debug and improve. The platform team you need, in a box.
 <!-- hero:end -->
 
-**Status:** 0.3.5 was released on 4 December 2026. Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
+**Status:** 0.3.5 was released on 4 December 2026. 0.3.6, in progress, adds interactive `relish exec`, port-forwarding to an instance, Compose import and a configuration export that crosses a format bump ([roadmap](docs/roadmap.md)). Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
 
 ## Five minutes, zero to cluster
 
@@ -105,7 +105,7 @@ a read-only token of its own, so an agent never holds admin credentials.
 ## What's in it
 
 - **Kubernetes YAML:** `relish apply` takes most manifests and tells you what it changed or dropped.
-- **Docker Compose:** `relish import` turns a `compose.yaml` into TOML and names every key it couldn't carry over.
+- **Docker Compose:** `relish import` turns a `compose.yaml` into TOML and names every key it couldn't carry over *(0.3.6, not in 0.3.5)*.
 - **Clustering without etcd:** SWIM gossip finds nodes, and a Raft council inside the agent holds the state.
 - **Service discovery in the kernel:** a virtual IP and `.internal` name per app, routed by an eBPF connect hook.
 - **Ingress with TLS:** host-based routing, WebSockets, streaming and connection draining.

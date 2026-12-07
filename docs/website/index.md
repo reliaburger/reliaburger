@@ -571,9 +571,15 @@ What that line installs, released on 4 December 2026. An agent can set a cluster
 
 [Release notes](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5) 
 
+**0.3.6: Reliability and the everyday tools**
+
+In progress. The fixes its freeze found, a release gate that exercises about 30 more features, an interactive `relish exec`, port-forwarding to an instance, Compose import, and a configuration export that carries a cluster across a format bump.
+
+[Milestone](https://github.com/reliaburger/reliaburger/milestone/40) 
+
 **0.4.0: The front door**
 
-Next, after a pause to work on how the site and docs present the project. ACME certificates for the ingress, an ingress address that fails over between bare-metal nodes, TCP and exec health checks, interactive exec, port-forward and Compose import.
+Next, after 0.3.6. ACME certificates for the ingress, an ingress address that fails over between bare-metal nodes, and TCP and exec health checks with startup, readiness and restart told apart.
 
 [Milestone](https://github.com/reliaburger/reliaburger/milestone/13) 
 

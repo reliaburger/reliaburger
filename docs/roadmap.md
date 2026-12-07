@@ -647,23 +647,41 @@ promises more, each with its issue.
   protocol from 62 to 63 and the state format from 77 to 78, so a 0.3.4
   cluster starts afresh
   ([upgrading from 0.3.4](releasing.md#upgrading-from-034)).
+- [ ] **0.3.6: reliability and the everyday tools**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/40),
+  merge train `release-1-3-6`). The train that was going to be 0.4.0 ships
+  as 0.3.6, so 0.4.0 keeps its headline (maintainer, 6 December 2026). It
+  carries the fixes the freeze and the soak rehearsals found, a release gate
+  that exercises about 30 more features
+  ([plan](plans/2026-12-05-plan-soak-coverage.md)), and four everyday tools:
+  interactive `relish exec` ([#710](https://github.com/reliaburger/reliaburger/issues/710)),
+  `relish port-forward` ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)),
+  `relish import` for Compose files
+  ([#2110](https://github.com/reliaburger/reliaburger/issues/2110)), and
+  `relish cluster export` and `import` to carry a cluster's configuration
+  across a format bump
+  ([#2108](https://github.com/reliaburger/reliaburger/issues/2108)). Memory
+  alerts move to 85% and 95% and become configurable, as does Bun's lock on
+  its own code in memory
+  ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)). So far
+  0.3.6 moves the state format from 78 to 79
+  ([#2703](https://github.com/reliaburger/reliaburger/pull/2703)), so a
+  0.3.5 cluster will start afresh. In progress.
 - [ ] **Positioning**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/38)).
   Docs only, with no versioned release: everything ships by merging to
   `main`. Who the site speaks to, claims that carry their caveats, a features
   page reviewed against the release, pages that can't go stale, a cloud
-  walkthrough, 1.0 criteria and a place to talk. Next, as a pause before
-  0.4.0 starts.
+  walkthrough, 1.0 criteria and a place to talk. Its first wave has merged;
+  the rest runs beside 0.3.6, before 0.4.0 starts.
 - [ ] **0.4.0: "The front door"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
   [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
-  over between nodes on bare metal ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), TCP and exec health checks
-  with startup, readiness and restart told apart ([#634](https://github.com/reliaburger/reliaburger/issues/634)), interactive exec
-  ([#710](https://github.com/reliaburger/reliaburger/issues/710)), port-forward ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)) and Compose import ([#2110](https://github.com/reliaburger/reliaburger/issues/2110)). Exit
+  over between nodes on bare metal ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), and TCP and exec health checks
+  with startup, readiness and restart told apart ([#634](https://github.com/reliaburger/reliaburger/issues/634)). Exit
   test: on three bare-metal nodes with no load balancer, a public hostname
   serves a trusted certificate and keeps answering when the node that held
-  the address is switched off. Alongside: an export and import of a
-  cluster's configuration to cross a format bump ([#2108](https://github.com/reliaburger/reliaburger/issues/2108)), agent-guided setup
+  the address is switched off. Alongside: agent-guided setup
   to Beta ([#2557](https://github.com/reliaburger/reliaburger/issues/2557)) and the lite profile in 1 GiB of RAM ([#2561](https://github.com/reliaburger/reliaburger/issues/2561)). The
   [0.4.x review](plans/2026-11-19-review-0.4.x.md) of 19 November 2026 put
   planned maintenance first; on 4 December 2026 the maintainer swapped 0.4.0
@@ -671,7 +689,9 @@ promises more, each with its issue.
   named the main reader: a small team with a coding agent and no platform
   engineer, on a few machines or VPSs. Missing ACME certificates and an
   address that fails over hold that team back more than missing drain does.
-  Next after the Positioning pause.
+  Interactive exec, port-forward, Compose import and the configuration
+  export were planned here too; on 6 December 2026 they moved to 0.3.6 with
+  the rest of the train. Next after 0.3.6.
 - [ ] **0.4.1: "Planned maintenance"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
   [review](plans/2026-11-19-review-0.4.x.md),
