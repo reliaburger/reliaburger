@@ -9,6 +9,7 @@ use crate::grill::mock::MockGrill;
 
 #[cfg(target_os = "linux")]
 mod cgroup_faults;
+mod cutover;
 mod fault_coverage;
 mod finalise_inventory;
 mod job_faults;
