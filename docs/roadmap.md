@@ -705,7 +705,19 @@ promises more, each with its issue.
   ([#2633](https://github.com/reliaburger/reliaburger/issues/2633)). Exit test: a
   rolling OS update of three appliance nodes, where a volume app keeps every
   acknowledged write and no instance dies without its stop hook.
-- [ ] **0.4.2: "Plug into what you have"**
+- [ ] **0.4.2: "When a node dies"**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/22)). A volume app survives losing its node: a standby copy of the
+  volume on a second node and failover with a stated data-loss window
+  ([#2114](https://github.com/reliaburger/reliaburger/issues/2114)), restore from the object store onto any node ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)),
+  recovery rehearsals ([#632](https://github.com/reliaburger/reliaburger/issues/632)) and resilience intent ([#631](https://github.com/reliaburger/reliaburger/issues/631)).
+  Asynchronous copies only; replicated storage stays a non-goal. Exit test:
+  power off the node running an unreplicated PostgreSQL, and it serves again
+  from another node having lost no more than its stated interval. The
+  standby reuses 0.4.1's volume transfer: it's a cold move's pre-sync that
+  never cuts over. On 7 December 2026 the maintainer swapped 0.4.2 and
+  0.4.3, so a dead node's volume app comes before plugging into a team's
+  tools.
+- [ ] **0.4.3: "Plug into what you have"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/18),
   [research](plans/2026-10-18-research-ai-sre.md)). What 0.2.7 and 0.2.8 left
   of the AI SRE milestone, which turned out to be about connecting to the
@@ -716,14 +728,6 @@ promises more, each with its issue.
   remote MCP endpoint ([#1092](https://github.com/reliaburger/reliaburger/issues/1092)), agent token limits ([#1082](https://github.com/reliaburger/reliaburger/issues/1082)), a larger
   local-model eval ([#1837](https://github.com/reliaburger/reliaburger/issues/1837)), and OIDC login for people ([#2112](https://github.com/reliaburger/reliaburger/issues/2112)). No LLM
   inside `bun`.
-- [ ] **0.4.3: "When a node dies"**
-  ([milestone](https://github.com/reliaburger/reliaburger/milestone/22)). A volume app survives losing its node: a standby copy of the
-  volume on a second node and failover with a stated data-loss window
-  ([#2114](https://github.com/reliaburger/reliaburger/issues/2114)), restore from the object store onto any node ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)),
-  recovery rehearsals ([#632](https://github.com/reliaburger/reliaburger/issues/632)) and resilience intent ([#631](https://github.com/reliaburger/reliaburger/issues/631)).
-  Asynchronous copies only; replicated storage stays a non-goal. Exit test:
-  power off the node running an unreplicated PostgreSQL, and it serves again
-  from another node having lost no more than its stated interval.
 - [ ] **0.4.4 and 0.4.5: "Stronger walls"**
   ([0.4.4](https://github.com/reliaburger/reliaburger/milestone/20),
   [0.4.5](https://github.com/reliaburger/reliaburger/milestone/21),
@@ -879,7 +883,7 @@ what's shipped and what's scheduled.
   ([#1774](https://github.com/reliaburger/reliaburger/issues/1774)) and Raft
   snapshot encryption ([#1775](https://github.com/reliaburger/reliaburger/issues/1775)).
 - **Custom alert rules.** Each node evaluates four built-in rules; you can't
-  define your own yet ([#1773](https://github.com/reliaburger/reliaburger/issues/1773), planned for 0.4.2).
+  define your own yet ([#1773](https://github.com/reliaburger/reliaburger/issues/1773), planned for 0.4.3).
 - **Scale beyond three nodes.** Every release is soaked on three nodes. The
   [hollow-node record](qualification/2026-10-28-hollow-nodes.md) found limits
   at 500 and 1,000 nodes

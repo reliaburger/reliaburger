@@ -1072,7 +1072,7 @@ Every concept an agent must learn is a cost, so a test counts them: in 0.3.5, 8 
 
 ### 17.8 What's Planned
 
-0.2.8 brought forward part of the AI SRE milestone: agent tokens, proposals approved by a person or a policy, and the first half of the incident timeline. The rest stays in 0.4.2, "Plug into what you have" (all *planned*): the timeline's second half, with a `/v1/timeline` endpoint, GitOps and log-pattern sources and a durable decision log (#1084), log patterns (#1087), webhooks (#1089), OpenTelemetry export (#1091) and a remote MCP endpoint with its own authentication (#1092).
+0.2.8 brought forward part of the AI SRE milestone: agent tokens, proposals approved by a person or a policy, and the first half of the incident timeline. The rest stays in 0.4.3, "Plug into what you have" (all *planned*): the timeline's second half, with a `/v1/timeline` endpoint, GitOps and log-pattern sources and a durable decision log (#1084), log patterns (#1087), webhooks (#1089), OpenTelemetry export (#1091) and a remote MCP endpoint with its own authentication (#1092).
 
 > For the implementation, the tests and the reasoning behind each choice, see the book chapter [Built for Humans and Their Agents](book/19-built-for-agents.md) and the manual chapter [Working with an AI agent](manual/16_working-with-an-ai-agent.md).
 
