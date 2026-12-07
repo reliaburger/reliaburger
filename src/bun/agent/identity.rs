@@ -103,11 +103,28 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
     }
 
+    /// The `ca.pem` a workload issued now would get: the Workload CAs and
+    /// roots the council trusts, from this node's view of its security
+    /// state. `None` without a council or before its state is seeded.
+    pub(super) async fn workload_trust_bundle(&self) -> Option<String> {
+        let council = self.cluster.as_ref()?.council.as_ref()?;
+        // LOOP-INLINE: in-memory lock, no I/O: this node's replica of the security state
+        let state = council.security_state().await;
+        let bundle = crate::sesame::trust::workload_ca_bundle(&state);
+        (!bundle.is_empty()).then(|| crate::sesame::identity::ca_bundle_pem(&bundle))
+    }
+
     /// Check identity rotation for all instances, and (rate-limited)
     /// provision identities for running instances that don't have one —
     /// a failed CSR at deploy time, or an adopted instance whose
     /// directory predates the per-instance layout, heals here (D9).
-    pub(super) fn check_identity_rotation(&mut self) {
+    ///
+    /// `trust_bundle` is [`Self::workload_trust_bundle`]. An identity whose
+    /// `ca.pem` isn't that bundle is renewed now, not at its next rotation:
+    /// a Workload CA rotation has begun or been finalised since it was
+    /// issued, so it either doesn't trust the new CA's leaves yet or still
+    /// trusts the retired CA (#2758).
+    pub(super) fn check_identity_rotation(&mut self, trust_bundle: Option<&str>) {
         let now = std::time::SystemTime::now();
         let mut needs_rotation = Vec::new();
 
@@ -133,7 +150,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             // council couldn't sign comes back on the first tick after the
             // signer answers, not only when the instance restarts (#2533).
             match crate::sesame::identity::rotation_state(identity, now) {
-                crate::sesame::identity::RotationState::Valid => continue,
+                crate::sesame::identity::RotationState::Valid => {
+                    if trust_bundle.is_none_or(|bundle| identity.ca_chain_pem == bundle) {
+                        continue;
+                    }
+                }
                 crate::sesame::identity::RotationState::NeedsRotation => {}
                 crate::sesame::identity::RotationState::Expired => {
                     crate::diag!(

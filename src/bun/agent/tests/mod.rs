@@ -15286,7 +15286,7 @@ async fn identity_rotation_does_not_wait_for_the_leader() {
     agent.supervisor.get_instance_mut(&id).unwrap().identity = None;
     agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        agent.check_identity_rotation();
+        agent.check_identity_rotation(None);
     })
     .await
     .expect("the rotation tick waited for the leader");
@@ -15318,7 +15318,7 @@ async fn expired_identity_is_renewed_once_the_signer_answers_again() {
 
     // While the outage lasts, every tick tries again and fails.
     for _ in 0..2 {
-        agent.check_identity_rotation();
+        agent.check_identity_rotation(None);
         assert_eq!(
             agent.identity_signings.len(),
             1,
@@ -15335,7 +15335,7 @@ async fn expired_identity_is_renewed_once_the_signer_answers_again() {
     }
 
     // The signer is back: the next tick's signing comes back signed.
-    agent.check_identity_rotation();
+    agent.check_identity_rotation(None);
     assert_eq!(agent.identity_signings.len(), 1);
     agent.abandon_identity_signings();
     let issued = write_test_identity(volumes.path(), "scratch");
@@ -15375,6 +15375,71 @@ async fn expired_identity_is_renewed_once_the_signer_answers_again() {
         crate::sesame::identity::rotation_state(&renewed, SystemTime::now()),
         crate::sesame::identity::RotationState::Valid
     );
+}
+
+/// #2758: once a Workload CA rotation is finalised, a running workload's
+/// `ca.pem` must stop naming the retired CA. Its certificate was issued
+/// while both CAs were trusted and isn't due for 30 minutes, so the
+/// rotation tick used to leave the old bundle in place until then. Now an
+/// identity whose bundle isn't the council's current one is renewed at
+/// once, and one whose bundle matches is left alone.
+#[tokio::test]
+async fn identity_whose_ca_bundle_the_council_no_longer_trusts_is_renewed() {
+    let mut agent = follower_agent(false).await;
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = agent.supervisor.list_instances()[0].id.clone();
+    // Issued during the rotation: fresh, and trusting both Workload CAs.
+    let mut issued = write_test_identity(volumes.path(), &id.0);
+    let retiring = crate::sesame::ca::generate_ca_hierarchy("default", b"retiring-ikm-32-bytes")
+        .unwrap()
+        .workload
+        .ca
+        .certificate_der;
+    let current = issued.ca_chain_pem.clone();
+    issued.ca_chain_pem = format!(
+        "{}{current}",
+        crate::sesame::cert::der_to_pem(&retiring, "CERTIFICATE")
+    );
+    let during_rotation = issued.ca_chain_pem.clone();
+    agent.supervisor.get_instance_mut(&id).unwrap().identity = Some(issued);
+    assert_eq!(
+        crate::sesame::identity::rotation_state(
+            agent
+                .supervisor
+                .get_instance(&id)
+                .unwrap()
+                .identity
+                .as_ref()
+                .unwrap(),
+            SystemTime::now()
+        ),
+        crate::sesame::identity::RotationState::Valid
+    );
+
+    // The rotation is still running: the bundle matches, nothing to do.
+    agent.check_identity_rotation(Some(&during_rotation));
+    assert!(
+        agent.identity_signings.is_empty(),
+        "an identity with the current bundle was renewed"
+    );
+
+    // Finalised: the council trusts only the new CA and the root.
+    agent.check_identity_rotation(Some(&current));
+    assert_eq!(
+        agent.identity_signings.len(),
+        1,
+        "an identity naming the retired Workload CA wasn't renewed"
+    );
+    agent.abandon_identity_signings();
+
+    // With no trust set to judge by (no council state yet), nothing changes.
+    agent.check_identity_rotation(None);
+    assert!(agent.identity_signings.is_empty());
 }
 
 /// A deploy and the rotation tick asking for the same instance share one

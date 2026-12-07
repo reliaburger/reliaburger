@@ -2140,7 +2140,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         self.reresolve_egress();
         self.sweep_kernel_networking().await;
-        self.check_identity_rotation();
+        let trust_bundle = self.workload_trust_bundle().await;
+        self.check_identity_rotation(trust_bundle.as_deref());
     }
 
     /// Receive a snapshot request from the cluster handle, or pend forever.
