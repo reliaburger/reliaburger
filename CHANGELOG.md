@@ -15,6 +15,15 @@ This file is the short version. The longer records are:
 
 Not released yet: this is what the train carries.
 
+### Added
+
+- `[node] lock_code_in_memory = false` turns off the lock that keeps Bun's code pages in memory (on by default). The lock pins about 100 MB on a 2 GB node; without it, agent-loop turns can stall again under memory pressure. Bun says once at startup when it's off ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
+- `[alerts.thresholds]` sets the four built-in alert rules' percentages per node: `cpu_throttle`, `oom_risk`, `memory_high` and `disk_high`. Bun refuses a value outside (0, 100] and a `memory_high` above `oom_risk`, and each alert's description quotes the value in force ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
+
+### Changed
+
+- The built-in memory alerts fire later: `memory_high` (warning) above 85% for 10 minutes, was 70%, and `oom_risk` (critical) above 95% for 2 minutes, was 85%. `cpu_throttle` (90%) and `disk_high` (80%) are unchanged ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
+
 ## [0.3.5] - 2026-12-04
 
 Proof: agent-guided setup and teardown over SSH, the gym as a benchmark any agent can run against Reliaburger and k3s, a worked-examples gallery, a lite profile for 1 GiB machines, and the Wyse lab's exit test. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5), [release log](docs/release-log.md#035-proof).

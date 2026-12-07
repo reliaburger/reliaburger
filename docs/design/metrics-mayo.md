@@ -362,9 +362,11 @@ The alert loop runs when `metrics.alerts_enabled` is set (default true), every `
 | Name | Metric | Condition | Duration | Severity |
 |------|--------|-----------|----------|----------|
 | `cpu_throttle` | `node_cpu_usage_percent` | `> 90` | 5 min | Critical |
-| `oom_risk` | `node_memory_usage_percent` | `> 85` | 2 min | Critical |
-| `memory_high` | `node_memory_usage_percent` | `> 70` | 10 min | Warning |
+| `oom_risk` | `node_memory_usage_percent` | `> 95` | 2 min | Critical |
+| `memory_high` | `node_memory_usage_percent` | `> 85` | 10 min | Warning |
 | `disk_high` | `node_disk_usage_percent` | `> 80` | 5 min | Warning |
+
+The thresholds above are the defaults. Each node's `[alerts.thresholds]` (`cpu_throttle`, `oom_risk`, `memory_high`, `disk_high`; `config::node::AlertThresholds`) replaces them, and `builtin_rules(&thresholds)` formats each rule's description from its threshold, so an alert quotes the value its node used (#2757). `AlertsSection::validate`, run at startup and by `NodeConfig::validate`, refuses a threshold outside (0, 100] (NaN included) and a `memory_high` above `oom_risk`. The thresholds are per node, not council state: each Bun evaluates only its own node's series in its own store and sends its own webhooks, so no two nodes need to agree, as with `alerts_enabled`. The defaults moved from 85/70 to 95/85 in 0.3.6, when #2732's code lock put 2 GB soak nodes above 70% with nothing wrong. `node_memory_usage_percent` is `node_memory_used_bytes / node_memory_total_bytes`, and the collector's used bytes are `sysinfo`'s `used_memory()`, which on Linux is `MemTotal - MemAvailable`: reclaimable page cache counts as free, locked pages don't.
 
 These are node-level rules against `node_*` metrics, not per-app rules: a rule on a `node_*` metric reads only series without an `app` label (#2387). The state machine is `Inactive → Pending → Firing`, with the stale-telemetry handling described in §4.3. A firing alert with no reading for `MAX_MISSED_EVALUATIONS` (10) evaluations in a row resolves, and its state is dropped. Bun hands each evaluation's transitions to `WebhookDispatcher::dispatch_all`; a semaphore shared by the dispatcher's clones lets at most `MAX_CONCURRENT_DISPATCHES` (8) deliveries run at once.
 
@@ -436,6 +438,10 @@ scrape_interval_secs = 30
 
 # Enable the built-in threshold alert loop. Default: true.
 alerts_enabled = true
+
+# [alerts.thresholds] sets the built-in rules' percentages (see §5.6):
+# cpu_throttle = 90, oom_risk = 95, memory_high = 85 (at most oom_risk),
+# disk_high = 80. Each must be above 0 and at most 100.
 
 # Object-store URL for metric persistence. Empty = local filesystem.
 # e.g. "s3://bucket/prefix" or "gs://bucket/prefix". Default: "".

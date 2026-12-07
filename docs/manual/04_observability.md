@@ -303,9 +303,28 @@ exporter, list fixed URLs as `[[metrics.scrape_targets]]` with a `job` and a
 
 Each node evaluates four built-in rules against its own metrics every 30
 seconds (`[alerts] evaluation_interval_secs`; `[metrics] alerts_enabled = false`
-turns them off): CPU above 90% for 5 minutes and memory above 85% for 2 minutes
-(critical); memory above 70% for 10 minutes and disk above 80% for 5 minutes
-(warning). An idle node raises nothing: low CPU is spare capacity, not a fault.
+turns them off): `cpu_throttle`, CPU above 90% for 5 minutes, and `oom_risk`,
+memory above 95% for 2 minutes (critical); `memory_high`, memory above 85% for
+10 minutes, and `disk_high`, disk above 80% for 5 minutes (warning). Memory
+counts what the kernel can't hand out: page cache it can drop counts as free.
+An idle node raises nothing: low CPU is spare capacity, not a fault.
+
+Each node's `[alerts.thresholds]` sets the four percentages. A fleet of small
+nodes, where Bun alone is a few percent of memory, can let memory run higher
+before it warns:
+
+```toml
+[alerts.thresholds]
+memory_high = 90   # default 85
+oom_risk = 97      # default 95
+```
+
+Each value is a percentage above 0 and at most 100, and `memory_high` can't
+be above `oom_risk`: a warning that fires after the critical alert on the same
+metric warns of nothing. Bun refuses such a config at startup. The values are
+per node, like the rules, and each alert's description quotes the value its
+node used. Give every node the same values unless their hardware differs.
+
 The rules read only the node's own series, never one with an `app` label. A
 firing alert whose metric stops reporting resolves after 10 evaluations
 without a reading (5 minutes at the default interval), and at most 8

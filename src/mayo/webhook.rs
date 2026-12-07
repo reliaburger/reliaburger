@@ -610,9 +610,9 @@ mod tests {
             labels: BTreeMap::new(),
             rule_name: "memory_high".to_string(),
             severity: AlertSeverity::Warning,
-            description: "Memory usage above 70%".to_string(),
+            description: "Memory usage above 85% for 10 minutes".to_string(),
             kind: TransitionKind::Firing,
-            value: Some(75.0),
+            value: Some(88.0),
             fired_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
         }
     }
