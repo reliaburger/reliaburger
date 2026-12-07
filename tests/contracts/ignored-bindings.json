@@ -1513,6 +1513,12 @@
   },
   {
     "source": "tests/owned_runc.rs",
+    "function": "a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+    "binary": "reliaburger::owned_runc",
+    "test": "a_port_forward_reaches_a_port_inside_a_runc_instances_own_network"
+  },
+  {
+    "source": "tests/owned_runc.rs",
     "function": "a_workload_that_exits_on_its_own_still_started",
     "binary": "reliaburger::owned_runc",
     "test": "a_workload_that_exits_on_its_own_still_started"

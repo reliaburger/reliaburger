@@ -110,6 +110,12 @@ the release gate doesn't exercise it).
 at a real address, unless an app or job's `allow_from` lets a named caller
 in, and egress allowlists hold apps and jobs to the hosts they list.
 
+**A way in for operators.** `relish exec` runs a command inside an instance,
+and `relish port-forward shop/api 8080:80` tunnels a local port to one
+instance's port over the API connection, with your token and exec's
+authorisation, audited, and with nothing published or left behind on the node
+([networking](manual/03_networking.md#reaching-one-instance-from-your-machine)).
+
 **An audit log.** Each node keeps a durable, bounded log of who applied,
 deleted, exec'd, upgraded or broke what, and from where. `relish audit` reads
 it.
