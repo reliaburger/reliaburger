@@ -2154,8 +2154,10 @@ exception that excused nothing and deleted it. The test stays: the shim is only 
 the 1.x underneath it is.
 
 The repository audit denies every new vulnerability and maintenance warning. Its short
-exception list carries a review date (10 December 2026 at the time of writing), and the Make
-target fails after that date until we review it. CI runs the audit on changes and releases; a weekly job catches a new advisory
+exception list carries a review date (10 February 2027 at the time of writing), and the Make
+target fails after that date until we review it. The date lives once, as `AUDIT_REVIEW_DUE`
+in the `Makefile`, and a test fails if the `Next review:` line in `.cargo/audit.toml` names
+another, so moving one can't leave the other behind. CI runs the audit on changes and releases; a weekly job catches a new advisory
 even when nobody changes the source. An exception without an owner and an alarm is just a
 quieter way to forget a problem.
 
