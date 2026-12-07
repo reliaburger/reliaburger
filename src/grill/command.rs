@@ -19,6 +19,8 @@ use super::process_control::ProcessControl;
 use super::process_owner::OwnerPhase;
 
 mod executor;
+#[cfg(test)]
+pub(crate) use executor::EXEC_ADMISSION_TIMEOUT;
 pub(crate) use executor::ask_while_late;
 pub use executor::{ClaimedCommandExecutor, DirectCommandExecutor, RuntimeCommandExecutor};
 

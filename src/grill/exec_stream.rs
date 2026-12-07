@@ -182,18 +182,11 @@ pub(crate) fn command_stdio(request: &AttachRequest) -> io::Result<(LocalStdio, 
 }
 
 fn terminal_stdio(size: TerminalSize) -> io::Result<(LocalStdio, ChildStdio)> {
-    let winsize = nix::pty::Winsize {
-        ws_row: size.rows,
-        ws_col: size.cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
+    let (controller, terminal) = open_terminal(size)?;
+    let pty = nix::pty::OpenptyResult {
+        master: controller,
+        slave: terminal,
     };
-    let pty = nix::pty::openpty(Some(&winsize), None).map_err(io::Error::from)?;
-    // `openpty` can't make its descriptors close-on-exec. Mark them at once,
-    // so a process Bun starts on another thread doesn't inherit the
-    // terminal and keep it open after the command has gone.
-    set_close_on_exec(&pty.master)?;
-    set_close_on_exec(&pty.slave)?;
     set_nonblocking(&pty.master)?;
     let master = Arc::new(register(pty.master)?);
     let child = [pty.slave.try_clone()?, pty.slave.try_clone()?, pty.slave];
@@ -206,6 +199,48 @@ fn terminal_stdio(size: TerminalSize) -> io::Result<(LocalStdio, ChildStdio)> {
         },
         child,
     ))
+}
+
+/// A new pseudo-terminal of `size`: its controller and its terminal, both
+/// close-on-exec from the start, so a process Bun starts on another thread
+/// at the same moment can't inherit either and keep the terminal open after
+/// the command has gone.
+#[cfg(target_os = "linux")]
+fn open_terminal(size: TerminalSize) -> io::Result<(OwnedFd, OwnedFd)> {
+    use nix::fcntl::OFlag;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let controller = nix::pty::posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC)?;
+    nix::pty::grantpt(&controller)?;
+    nix::pty::unlockpt(&controller)?;
+    let name = nix::pty::ptsname_r(&controller)?;
+    // std opens files close-on-exec.
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(nix::libc::O_NOCTTY)
+        .open(name)?;
+    use std::os::fd::IntoRawFd;
+    // SAFETY: `into_raw_fd` hands over the only owner of an open descriptor.
+    let controller = unsafe { OwnedFd::from_raw_fd(controller.into_raw_fd()) };
+    resize_terminal(&controller, size)?;
+    Ok((controller, OwnedFd::from(terminal)))
+}
+
+/// macOS has no close-on-exec flag for `posix_openpt`, so the descriptors
+/// are marked straight after `openpty`, a moment later.
+#[cfg(not(target_os = "linux"))]
+fn open_terminal(size: TerminalSize) -> io::Result<(OwnedFd, OwnedFd)> {
+    let winsize = nix::pty::Winsize {
+        ws_row: size.rows,
+        ws_col: size.cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = nix::pty::openpty(Some(&winsize), None).map_err(io::Error::from)?;
+    set_close_on_exec(&pty.master)?;
+    set_close_on_exec(&pty.slave)?;
+    Ok((pty.master, pty.slave))
 }
 
 fn pipe_stdio(with_stdin: bool) -> io::Result<(LocalStdio, ChildStdio)> {

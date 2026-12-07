@@ -136,6 +136,10 @@ pub(super) async fn ws_exec_handler(
     let failed_audit = audit.clone();
     let node = local_node_name(&state);
     upgrade
+        // A client's message is a chunk of stdin or a control message.
+        // Bounding it bounds what a session's stdin queue can hold.
+        .max_message_size(exec_wire::MAX_CLIENT_MESSAGE)
+        .max_frame_size(exec_wire::MAX_CLIENT_MESSAGE)
         .on_failed_upgrade(move |error| {
             // The session dropped with the upgrade; say so in the log.
             tokio::spawn(async move {
@@ -251,15 +255,28 @@ impl SessionAudit {
     }
 }
 
+/// How many messages wait for a slow client before the session stops
+/// taking the command's output (and the command blocks at its next write).
+const WRITE_QUEUE: usize = 8;
+
+/// How long the session's last word (its exit or its error) and the close
+/// may take to reach a client before the connection is dropped anyway.
+const FINAL_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Copy between `socket` and `session` until the session ends, and say
 /// how. Dropping `session` on return kills the command if it still runs.
+///
+/// A task of its own writes to the socket, behind a bounded queue, so a
+/// client that stops reading (a stalled TCP window holds a send forever)
+/// can't keep this loop from noticing the idle timeout or a revoked token.
 pub(super) async fn run_session(
-    mut socket: WebSocket,
+    socket: WebSocket,
     session: ExecSession,
     started: ServerControl,
     watch: Option<crate::sesame::auth::CredentialWatch>,
     idle_timeout: std::time::Duration,
 ) -> SessionEnd {
+    use futures_util::StreamExt;
     let ExecSession {
         mut stdin,
         resize,
@@ -267,7 +284,11 @@ pub(super) async fn run_session(
         guard,
     } = session;
     let terminal = resize.is_some();
-    if send_control(&mut socket, &started).await.is_err() {
+    let (sink, mut receiver) = socket.split();
+    let (outgoing_tx, outgoing_rx) = mpsc::channel::<Message>(WRITE_QUEUE);
+    let mut writer = tokio::spawn(write_messages(sink, outgoing_rx));
+    if outgoing_tx.try_send(control_message(&started)).is_err() {
+        writer.abort();
         return SessionEnd::ClientGone;
     }
     let credential_ended = crate::sesame::auth::credential_ended(watch);
@@ -278,32 +299,41 @@ pub(super) async fn run_session(
     // waits, the socket isn't read: the client's input backs up to it,
     // and the command's output keeps flowing the other way.
     let mut pending: Option<Vec<u8>> = None;
+    // Output waiting for room in the write queue. While it waits, no more
+    // is taken from the command, which then blocks: backpressure.
+    let mut outgoing: Option<Message> = None;
     let end = loop {
-        // A clone for this turn's reservation, so the branches below can
+        // Clones for this turn's reservations, so the branches below can
         // still drop `stdin` itself.
         let reserving = stdin.clone().filter(|_| pending.is_some());
+        let writing = outgoing_tx.clone();
         tokio::select! {
             () = &mut credential_ended => {
                 break SessionEnd::CredentialEnded;
             }
             () = &mut idle => break SessionEnd::Idle,
-            event = events.recv() => {
-                idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+            event = events.recv(), if outgoing.is_none() => {
                 match event {
                     Some(ExecEvent::Output { stream, bytes }) => {
                         let stream = match stream {
                             OutputStream::Stdout => STDOUT,
                             OutputStream::Stderr => STDERR,
                         };
-                        let message = Message::Binary(exec_wire::data_message(stream, &bytes).into());
-                        if socket.send(message).await.is_err() {
-                            break SessionEnd::ClientGone;
-                        }
+                        outgoing = Some(Message::Binary(exec_wire::data_message(stream, &bytes).into()));
                     }
                     Some(ExecEvent::Exit(exit)) => break SessionEnd::Exited(exit.code),
                     Some(ExecEvent::Failed(reason)) => break SessionEnd::Failed(reason),
                     None => break SessionEnd::Failed("the session ended without an exit".into()),
                 }
+            }
+            permit = writing.reserve_owned(), if outgoing.is_some() => {
+                let (Ok(permit), Some(message)) = (permit, outgoing.take()) else {
+                    // The writer has gone: the client did.
+                    break SessionEnd::ClientGone;
+                };
+                permit.send(message);
+                // Only output the client takes counts as activity.
+                idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
             }
             permit = async move {
                 match reserving {
@@ -319,7 +349,7 @@ pub(super) async fn run_session(
                     _ => stdin = None,
                 }
             }
-            message = socket.recv(), if pending.is_none() => {
+            message = receiver.next(), if pending.is_none() => {
                 idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 let Some(Ok(message)) = message else { break SessionEnd::ClientGone };
                 match message {
@@ -362,14 +392,46 @@ pub(super) async fn run_session(
             message: format!("exec session {}", other.detail()),
         }),
     };
-    if let Some(last) = last {
-        let _ = send_control(&mut socket, &last).await;
-        let _ = socket.send(Message::Close(None)).await;
+    // Output already queued goes first, then the last word, then the
+    // close; a client that isn't reading gets none of it after the timeout.
+    let finish = async {
+        if let Some(message) = outgoing.take()
+            && outgoing_tx.send(message).await.is_err()
+        {
+            return;
+        }
+        if let Some(last) = last {
+            let _ = outgoing_tx.send(control_message(&last)).await;
+        }
+        drop(outgoing_tx);
+        let _ = (&mut writer).await;
+    };
+    if tokio::time::timeout(FINAL_SEND_TIMEOUT, finish)
+        .await
+        .is_err()
+    {
+        writer.abort();
     }
+    drop(receiver);
     end
 }
 
-async fn send_control(socket: &mut WebSocket, control: &ServerControl) -> Result<(), axum::Error> {
+/// Write each queued message to the client, then close. Returns when the
+/// queue is closed and empty, or the client has gone.
+async fn write_messages(
+    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut messages: mpsc::Receiver<Message>,
+) {
+    use futures_util::SinkExt;
+    while let Some(message) = messages.recv().await {
+        if sink.send(message).await.is_err() {
+            return;
+        }
+    }
+    let _ = sink.send(Message::Close(None)).await;
+}
+
+fn control_message(control: &ServerControl) -> Message {
     let text = serde_json::to_string(control).unwrap_or_default();
-    socket.send(Message::Text(text.into())).await
+    Message::Text(text.into())
 }

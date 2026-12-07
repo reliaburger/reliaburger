@@ -990,7 +990,7 @@ fn dropped_connection(error: &io::Error) -> bool {
 /// command may be running.
 /// How long starting a streaming exec may take: connecting to the owner,
 /// handing it the stdio and hearing that it launched the command.
-const OWNER_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const OWNER_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Longest line an owner answers a streaming exec with.
 const OWNER_ATTACH_ANSWER_LIMIT: u64 = 4096;

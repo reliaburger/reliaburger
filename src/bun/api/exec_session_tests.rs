@@ -30,6 +30,7 @@ struct Command {
 
 struct Fixture {
     address: std::net::SocketAddr,
+    tokens: crate::sesame::auth::TokenStore,
     commands: mpsc::Receiver<Command>,
     log: AuditLog,
     stop: CancellationToken,
@@ -102,7 +103,7 @@ impl Fixture {
             None,
             None,
             None,
-            Some(token_store),
+            Some(token_store.clone()),
             None,
             None,
             None,
@@ -125,6 +126,7 @@ impl Fixture {
         });
         Fixture {
             address,
+            tokens: token_store,
             commands,
             log,
             stop,
@@ -517,4 +519,172 @@ async fn an_idle_session_is_closed_after_the_timeout() {
     assert_eq!(ended_rx.await.unwrap(), exec_session::SessionEnd::Idle);
     assert!(killed.is_cancelled());
     drop(events_tx);
+}
+
+/// Keep sending large output until the session stops taking it.
+fn flood(events: mpsc::Sender<ExecEvent>) {
+    tokio::spawn(async move {
+        let chunk = vec![b'y'; crate::grill::exec_stream::OUTPUT_CHUNK];
+        while events
+            .send(ExecEvent::Output {
+                stream: OutputStream::Stdout,
+                bytes: chunk.clone(),
+            })
+            .await
+            .is_ok()
+        {}
+    });
+}
+
+/// Serve one session over `run_session` with `idle_timeout`; returns the
+/// address and how the session ended.
+async fn serve_one_session(
+    session: crate::grill::exec_stream::ExecSession,
+    idle_timeout: std::time::Duration,
+) -> (
+    std::net::SocketAddr,
+    oneshot::Receiver<exec_session::SessionEnd>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (ended_tx, ended_rx) = oneshot::channel();
+    let slot = Arc::new(std::sync::Mutex::new(Some((session, ended_tx))));
+    let app = Router::new().route(
+        "/session",
+        get(move |upgrade: WebSocketUpgrade| {
+            let taken = slot.lock().unwrap().take();
+            async move {
+                let (session, ended_tx) = taken.unwrap();
+                upgrade.on_upgrade(move |socket| async move {
+                    let end = exec_session::run_session(
+                        socket,
+                        session,
+                        ServerControl::Started {
+                            instance: "i".into(),
+                            node: "n".into(),
+                        },
+                        None,
+                        idle_timeout,
+                    )
+                    .await;
+                    let _ = ended_tx.send(end);
+                })
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (address, ended_rx)
+}
+
+/// A client that stops reading while the command floods it must not hold
+/// the session: once the write queue is full nothing moves, and the idle
+/// timeout ends it and kills the command.
+#[tokio::test]
+async fn a_client_that_stops_reading_is_closed_at_the_idle_timeout() {
+    let (events_tx, events) = mpsc::channel(4);
+    let killed = CancellationToken::new();
+    let session =
+        crate::grill::exec_stream::ExecSession::from_channels(None, None, events, killed.clone());
+    let (address, ended) = serve_one_session(session, std::time::Duration::from_millis(500)).await;
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/session"))
+        .await
+        .unwrap();
+    flood(events_tx);
+    // The client holds its socket open and never reads a byte.
+    let end = tokio::time::timeout(std::time::Duration::from_secs(20), ended)
+        .await
+        .expect("a stalled client pinned the session")
+        .unwrap();
+    assert_eq!(end, exec_session::SessionEnd::Idle);
+    assert!(killed.is_cancelled());
+    drop(socket);
+}
+
+#[tokio::test]
+async fn a_stalled_client_is_cut_off_when_its_token_is_revoked() {
+    let (token, plaintext) = deployer();
+    let mut fixture = Fixture::start(vec![token]).await;
+    let socket = fixture
+        .open("/v1/ws/exec/web/default?command=yes", &plaintext)
+        .await
+        .unwrap();
+    let command = fixture.command().await;
+    flood(command.events.clone());
+    // Let the client's and the node's buffers fill before the revoke.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    fixture.tokens.write().await.clear();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        command.killed.cancelled(),
+    )
+    .await
+    .expect("a stalled client outlived its revoked token");
+    let ended = fixture.wait_for_records("app.exec_session_ended", 1).await;
+    assert_eq!(
+        ended[0].details.get("outcome").map(String::as_str),
+        Some("token revoked or expired")
+    );
+    drop(socket);
+}
+
+#[tokio::test]
+async fn a_node_runs_at_most_its_session_limit_and_a_finished_one_frees_a_place() {
+    let (token, plaintext) = deployer();
+    let mut fixture = Fixture::start(vec![token]).await;
+    let mut open = Vec::new();
+    for _ in 0..exec_session::MAX_EXEC_SESSIONS {
+        let socket = fixture
+            .open("/v1/ws/exec/web/default?command=sh", &plaintext)
+            .await
+            .unwrap();
+        open.push((socket, fixture.command().await));
+    }
+    assert_eq!(
+        fixture
+            .open("/v1/ws/exec/web/default?command=sh", &plaintext)
+            .await
+            .err(),
+        Some(429)
+    );
+    let (mut socket, command) = open.pop().unwrap();
+    socket.close(None).await.unwrap();
+    command.killed.cancelled().await;
+    fixture.wait_for_records("app.exec_session_ended", 1).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match fixture
+            .open("/v1/ws/exec/web/default?command=sh", &plaintext)
+            .await
+        {
+            Ok(_) => break,
+            Err(429) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(status) => panic!("the freed place was never given back: {status}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_message_ends_the_session_and_kills_the_command() {
+    let (token, plaintext) = deployer();
+    let mut fixture = Fixture::start(vec![token]).await;
+    let mut socket = fixture
+        .open("/v1/ws/exec/web/default?command=cat&stdin=true", &plaintext)
+        .await
+        .unwrap();
+    let command = fixture.command().await;
+    next_control(&mut socket).await;
+    let huge = vec![b'x'; crate::bun::exec_wire::MAX_CLIENT_MESSAGE * 4];
+    let _ = socket
+        .send(ClientMessage::Binary(
+            crate::bun::exec_wire::data_message(STDIN, &huge).into(),
+        ))
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        command.killed.cancelled(),
+    )
+    .await
+    .expect("an oversized message was taken");
 }

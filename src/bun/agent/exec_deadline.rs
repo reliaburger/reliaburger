@@ -30,9 +30,10 @@ use super::BunError;
 pub const MAX_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long a streaming exec may take to start: the owner launching its
-/// command (#710). The session itself has no deadline; an idle one is
-/// closed by the API.
-pub const ATTACH_START_TIMEOUT: Duration = Duration::from_secs(15);
+/// command (#710). Longer than a runc exec's own admission wait (30 s), so
+/// a busy launcher owner's named refusal arrives before this. The session
+/// itself has no deadline; an idle one is closed by the API.
+pub const ATTACH_START_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// How much longer the client waits than the timeout it asked the agent for.
 ///
@@ -116,6 +117,17 @@ mod tests {
                 "{requested:?}"
             );
         }
+    }
+
+    /// A runc session's start waits for the launcher owner's admission and
+    /// then for the owner to launch the command; the agent outwaits both,
+    /// so their named errors reach the caller.
+    #[test]
+    fn a_session_start_outwaits_admission_and_the_owner() {
+        assert!(
+            crate::grill::command::EXEC_ADMISSION_TIMEOUT + crate::grill::OWNER_ATTACH_TIMEOUT
+                < ATTACH_START_TIMEOUT
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -563,7 +563,6 @@ fn checked_name(kind: NameKind, name: &str) -> Result<&str, RelishError> {
     }
 }
 
-/// `{route}/{app}/{namespace}`, with both names checked.
 /// A refused WebSocket handshake as the API's own error, with its status
 /// and body, so a `403` reads like any other refusal.
 fn websocket_refusal(error: tokio_tungstenite::tungstenite::Error) -> RelishError {
@@ -596,6 +595,7 @@ fn forward_query_string(query: &crate::bun::port_forward::ForwardQuery) -> Strin
     encoded.finish()
 }
 
+/// `{route}/{app}/{namespace}`, with both names checked.
 fn app_path(route: &str, app: &str, namespace: &str) -> Result<String, RelishError> {
     Ok(format!(
         "{route}/{}/{}",

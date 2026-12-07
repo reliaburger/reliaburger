@@ -33,6 +33,18 @@ pub const STDOUT: u8 = 1;
 /// The stream byte of the command's stderr, from the node.
 pub const STDERR: u8 = 2;
 
+/// Largest message a client may send: a chunk of stdin with its stream
+/// byte, or a control message. The node refuses a bigger one and ends the
+/// session, so a session's stdin queue holds at most
+/// [`crate::grill::exec_stream::STDIN_QUEUE`] of these.
+pub const MAX_CLIENT_MESSAGE: usize = 64 * 1024;
+
+/// Most stdin bytes `relish` puts in one message.
+pub const STDIN_CHUNK: usize = 16 * 1024;
+
+// `relish`'s own chunks, stream byte included, always fit.
+const _: () = assert!(STDIN_CHUNK < MAX_CLIENT_MESSAGE);
+
 /// Longest command a session takes, all arguments together, in bytes. The
 /// process owner's request must hold it with room to spare.
 pub const COMMAND_LIMIT: usize = 32 * 1024;

@@ -14,7 +14,9 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use super::RelishError;
-use crate::bun::exec_wire::{self, ClientControl, STDERR, STDIN, STDOUT, ServerControl};
+use crate::bun::exec_wire::{
+    self, ClientControl, STDERR, STDIN, STDIN_CHUNK, STDOUT, ServerControl,
+};
 use crate::grill::exec_stream::TerminalSize;
 
 /// How a session ended, as far as the client is concerned.
@@ -40,9 +42,6 @@ impl SessionOutcome {
     }
 }
 
-/// Most bytes of local stdin one message carries.
-const STDIN_CHUNK: usize = 16 * 1024;
-
 /// Copy between `socket` and the local streams until the session ends.
 ///
 /// `stdin` carries local input, and is `None` when the person didn't ask
@@ -65,10 +64,15 @@ where
     O: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
-    let (mut sink, mut messages) = socket.split();
-    let mut reading = stdin.is_some();
-    let (_none, idle) = mpsc::channel::<Vec<u8>>(1);
-    let mut input = stdin.unwrap_or(idle);
+    let (sink, mut messages) = socket.split();
+    // Stdin and control messages go out from their own future, so a send
+    // the node isn't taking yet (it's waiting for the command to read)
+    // never stops this loop reading the command's output. Otherwise a big
+    // input through a filter (`cat`) would wait on output nobody reads.
+    let (controls, control_queue) = mpsc::channel::<Message>(4);
+    let writer = write_input(sink, stdin, control_queue, terminal);
+    tokio::pin!(writer);
+    let mut writing = true;
     tokio::pin!(interrupt);
     let failure = |error: WsError| RelishError::WebSocket(error.to_string());
     let outcome = loop {
@@ -101,33 +105,23 @@ where
                     _ => {}
                 }
             }
-            chunk = input.recv(), if reading => match chunk {
-                Some(bytes) => {
-                    let message = Message::Binary(exec_wire::data_message(STDIN, &bytes).into());
-                    if let Err(error) = sink.send(message).await {
-                        break Err(failure(error));
-                    }
+            written = &mut writer, if writing => {
+                writing = false;
+                if let Err(error) = written {
+                    break Err(failure(error));
                 }
-                None => {
-                    reading = false;
-                    if !terminal {
-                        let eof = control(&ClientControl::StdinEof);
-                        if let Err(error) = sink.send(eof).await {
-                            break Err(failure(error));
-                        }
-                    }
-                }
-            },
+            }
             size = resizes.recv() => {
                 if let Some(TerminalSize { rows, cols }) = size {
-                    let resize = control(&ClientControl::Resize { rows, cols });
-                    if let Err(error) = sink.send(resize).await {
-                        break Err(failure(error));
-                    }
+                    // A full queue drops this size; the next one wins.
+                    let _ = controls.try_send(control(&ClientControl::Resize { rows, cols }));
                 }
             }
             () = &mut interrupt => {
-                let _ = sink.send(Message::Close(None)).await;
+                // The writer sends the close ahead of any stdin, then stops.
+                if controls.try_send(Message::Close(None)).is_ok() && writing {
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, &mut writer).await;
+                }
                 break Ok(SessionOutcome::Interrupted);
             }
         }
@@ -135,6 +129,52 @@ where
     let _ = stdout.flush().await;
     let _ = stderr.flush().await;
     outcome
+}
+
+/// How long an interrupted session waits for its close to go out.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Send local stdin, then its end, and control messages to the node until
+/// a close goes out or the node goes. Control messages go first.
+async fn write_input<K>(
+    mut sink: K,
+    mut stdin: Option<mpsc::Receiver<Vec<u8>>>,
+    mut controls: mpsc::Receiver<Message>,
+    terminal: bool,
+) -> Result<(), WsError>
+where
+    K: Sink<Message, Error = WsError> + Unpin,
+{
+    loop {
+        let chunk = async {
+            match stdin.as_mut() {
+                Some(input) => input.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            message = controls.recv() => {
+                let Some(message) = message else { return Ok(()) };
+                let closing = matches!(message, Message::Close(_));
+                sink.send(message).await?;
+                if closing {
+                    return Ok(());
+                }
+            }
+            chunk = chunk => match chunk {
+                Some(bytes) => {
+                    sink.send(Message::Binary(exec_wire::data_message(STDIN, &bytes).into())).await?;
+                }
+                None => {
+                    stdin = None;
+                    if !terminal {
+                        sink.send(control(&ClientControl::StdinEof)).await?;
+                    }
+                }
+            },
+        }
+    }
 }
 
 async fn write_out<W: AsyncWrite + Unpin>(out: &mut W, data: &[u8]) -> Result<(), RelishError> {
@@ -486,6 +526,68 @@ mod tests {
             cols: 120
         }));
         assert!(!seen.contains(&ClientControl::StdinEof), "{seen:?}");
+    }
+
+    /// The node writes a lot of output before it reads any stdin, as a
+    /// filter does once its pipes are full. The client must keep reading
+    /// output while its own stdin waits, or both ends wait for ever.
+    #[tokio::test]
+    async fn output_keeps_flowing_while_stdin_waits_for_the_node() {
+        const SIZE: usize = 32 * 1024 * 1024;
+        let (client, mut server) = fake_node().await;
+        let (_resize_tx, resizes) = mpsc::channel(1);
+        let node = tokio::spawn(async move {
+            let chunk = vec![b'o'; 64 * 1024];
+            for _ in 0..SIZE / chunk.len() {
+                server
+                    .send(Message::Binary(
+                        exec_wire::data_message(STDOUT, &chunk).into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            let mut received = 0;
+            loop {
+                match next_client_message(&mut server).await {
+                    Message::Binary(bytes) => received += bytes.len() - 1,
+                    Message::Text(_) => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            server
+                .send(server_control(&ServerControl::Exit { code: Some(0) }))
+                .await
+                .unwrap();
+            received
+        });
+        let (input_tx, input) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let chunk = vec![b'i'; STDIN_CHUNK];
+            for _ in 0..SIZE / STDIN_CHUNK {
+                if input_tx.send(chunk.clone()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut stdout = Vec::new();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            drive(
+                client,
+                Some(input),
+                false,
+                &mut stdout,
+                Vec::new(),
+                resizes,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("the client and the node waited for each other")
+        .unwrap();
+        assert_eq!(outcome, SessionOutcome::Exited(Some(0)));
+        assert_eq!(stdout.len(), SIZE);
+        assert_eq!(node.await.unwrap(), SIZE);
     }
 
     #[tokio::test]

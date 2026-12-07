@@ -12757,6 +12757,30 @@ With a chunk of stdin waiting, the task stops reading the socket and waits for
 room, while the output branch keeps running. The client's input backs up into
 TCP, and nothing deadlocks.
 
+A review found two ways it still could. The first version wrote output to
+the socket inline, inside a `select!` arm: `socket.send(...).await`. A client
+that stops reading doesn't close anything. The kernel keeps the connection
+alive with zero-window probes, and that `send` waits for ever. While it
+waits, the loop polls nothing else, so the idle timeout and the token check
+never fire, and the session holds one of the node's sixteen places until the
+node restarts. One deployer could take all sixteen. The fix is the same
+split we'd made for stdin: a task of its own writes to the socket from a
+bounded queue, and the loop only hands it messages when there's room. A
+stuck client now stops the output, and the idle timer, which only counts
+output the client takes, ends the session. `relish` had the mirror image:
+it sent stdin inline too, so with a big input through `cat` it stopped
+reading output while the node stopped reading input, each waiting for the
+other. Its stdin now goes out from a future of its own. Both fixes have
+tests that hang on the old code: a client that never reads while the
+command floods it, and a fake node that sends 32 MiB before it reads any
+input.
+
+The same review asked what a session's stdin queue can hold. Sixteen
+messages sounds small until you remember a WebSocket message can be 64 MiB
+by default. The upgrade now sets `max_message_size` and `max_frame_size` to
+64 KiB, four times what `relish` sends, and a bigger message ends the
+session.
+
 Ending a session is a drop. `ExecSession` carries a
 `tokio_util::sync::DropGuard`, which cancels a `CancellationToken` when it's
 dropped, and the cancellation drops the future that holds the owner socket,

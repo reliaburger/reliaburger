@@ -76,15 +76,27 @@ fn run(mut command: Command, input: &[u8]) -> std::process::Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Input goes in on a thread of its own while the output is read, as a
+    // shell pipeline would, so a big input can't wait on unread output.
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(input).unwrap();
-    drop(stdin);
-    let deadline = Instant::now() + BOUND;
-    while child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "relish exec never finished");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    child.wait_with_output().unwrap()
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let pid = child.id();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.wait_with_output().unwrap());
+    });
+    let output = finished.recv_timeout(BOUND).unwrap_or_else(|_| {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        panic!("relish exec never finished")
+    });
+    writer.join().unwrap();
+    output
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -194,6 +206,24 @@ fn exec_into_a_process_app_streams_pipes_and_passes_the_exit_code() {
         assert!(Instant::now() < deadline, "the command outlived relish");
         std::thread::sleep(Duration::from_millis(50));
     }
+    drop(node.bun);
+}
+
+/// Megabytes of stdin through a filter come back whole: neither end stops
+/// reading output while its input waits, so neither waits for the other.
+#[test]
+fn megabytes_piped_through_cat_come_back_whole() {
+    let node = Node::start();
+    // Lines, so a lost or doubled chunk shows; 8 MiB, past the pipes.
+    let input: Vec<u8> = (0..)
+        .map(|line: u32| format!("{line:08}\n"))
+        .take(8 * 1024 * 1024 / 9)
+        .collect::<String>()
+        .into_bytes();
+    let output = run(node.relish(&["exec", "-i", "shell", "--", "cat"]), &input);
+    assert_eq!(output.status.code(), Some(0), "{:?}", text(&output.stderr));
+    assert_eq!(output.stdout.len(), input.len());
+    assert!(output.stdout == input, "the round trip changed the bytes");
     drop(node.bun);
 }
 

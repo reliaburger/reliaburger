@@ -995,13 +995,14 @@ fn read_request(socket: &UnixStream) -> io::Result<(Vec<u8>, Vec<std::os::fd::Ow
         let mut space = nix::cmsg_space!([std::os::fd::RawFd; REQUEST_DESCRIPTORS]);
         let (read, truncated) = {
             let mut slices = [io::IoSliceMut::new(&mut buffer)];
-            let message = recvmsg::<()>(
-                socket.as_raw_fd(),
-                &mut slices,
-                Some(&mut space),
-                MsgFlags::empty(),
-            )
-            .map_err(io::Error::from)?;
+            // Linux installs the descriptors close-on-exec at once; macOS
+            // can't, and they're marked straight after below.
+            #[cfg(target_os = "linux")]
+            let flags = MsgFlags::MSG_CMSG_CLOEXEC;
+            #[cfg(not(target_os = "linux"))]
+            let flags = MsgFlags::empty();
+            let message = recvmsg::<()>(socket.as_raw_fd(), &mut slices, Some(&mut space), flags)
+                .map_err(io::Error::from)?;
             for control in message.cmsgs().map_err(io::Error::from)? {
                 if let ControlMessageOwned::ScmRights(received) = control {
                     for fd in received {

@@ -1361,7 +1361,13 @@ session and the node kills the command. So do 30 minutes with no input and
 no output, and the token that opened the session being revoked or expiring
 (`error` says which). Every queue between the command and the socket is
 bounded: a client that doesn't read stops the command at its next write, and
-a command that doesn't read stops the client's input at the socket.
+a command that doesn't read stops the client's input at the socket. A
+client's message holds at most 64 KiB (`exec_wire::MAX_CLIENT_MESSAGE`;
+relish sends stdin in 16 KiB chunks), and a bigger one ends the session.
+The node writes to the socket from a task of its own, so a client that stops
+reading can't keep the session from noticing its idle timeout or a revoked
+token; relish likewise sends stdin from its own future and never stops
+reading output while its input waits.
 
 Relish copies stdout and stderr to its own, exits with the command's code (`1`
 when a signal killed it, with a line saying so), and with `-t` and `-i` puts

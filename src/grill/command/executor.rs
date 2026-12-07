@@ -16,7 +16,7 @@ use crate::grill::runc_intent::{IntentCommands, IntentPhase, RuntimeRole};
 /// Each ask has its own 2 s deadline, so this covers many of them; it stays
 /// well under an exec's own 300 s default, and sits between the 15 s that
 /// #2297 gives a command's start and the 60 s that #2292 gives a stop.
-const EXEC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const EXEC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The first pause before asking a late owner again; it doubles each time.
 const LATE_ANSWER_BACKOFF_START: Duration = Duration::from_millis(10);
