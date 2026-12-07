@@ -25,7 +25,7 @@ pub enum WrapperError {
 /// Parsed from `IngressSpec.tls`. A route with a mode other than
 /// [`TlsMode::Disabled`] must be reached over HTTPS: the plain-HTTP
 /// listener redirects it (see the proxy handler), it is never served in
-/// the clear. Unsupported modes (`auto`, `acme`) are rejected up front by
+/// the clear. Unknown modes (`auto`, `letsencrypt`) are rejected up front by
 /// [`TlsMode::parse`] rather than silently downgraded to plaintext.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TlsMode {
@@ -38,16 +38,20 @@ pub enum TlsMode {
     /// The operator supplies the certificate and key explicitly, via
     /// `WrapperConfig::tls_cert_path` / `tls_key_path`.
     Explicit,
+    /// The cluster's leader gets a publicly trusted certificate for the host
+    /// from an ACME CA, Let's Encrypt unless `[ingress] acme_directory` names
+    /// another (#1667). Until one is issued, the host is served the cluster
+    /// Ingress CA's leaf.
+    Acme,
 }
 
 impl TlsMode {
     /// Parse a `tls` field into a mode.
     ///
     /// `None`/`"none"`/`"off"` disable TLS. `"cluster"` uses the cluster
-    /// Ingress CA. `"explicit"` uses operator-supplied certs. Anything else
-    /// (including the not-yet-implemented `"auto"`/`"acme"`) is a config
-    /// error, so a TLS-requiring route can never quietly fall back to
-    /// plaintext.
+    /// Ingress CA. `"explicit"` uses operator-supplied certs. `"acme"` asks
+    /// the cluster's ACME CA. Anything else is a config error, so a
+    /// TLS-requiring route can never quietly fall back to plaintext.
     pub fn parse(value: Option<&str>) -> Result<Self, TlsModeError> {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("none") | Some("off") | Some("disabled") => {
@@ -55,6 +59,7 @@ impl TlsMode {
             }
             Some("cluster") => Ok(TlsMode::Cluster),
             Some("explicit") => Ok(TlsMode::Explicit),
+            Some("acme") => Ok(TlsMode::Acme),
             Some(other) => Err(TlsModeError::Unsupported(other.to_string())),
         }
     }
@@ -82,7 +87,9 @@ pub fn alpn_protocols() -> Vec<Vec<u8>> {
 /// An unsupported or unimplemented TLS mode was requested in the config.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TlsModeError {
-    #[error("unsupported ingress tls mode {0:?}: expected \"cluster\", \"explicit\", or \"none\"")]
+    #[error(
+        "unsupported ingress tls mode {0:?}: expected \"cluster\", \"explicit\", \"acme\", or \"none\""
+    )]
     Unsupported(String),
 }
 
@@ -186,6 +193,11 @@ mod tests {
         assert!(!TlsMode::parse(Some("none")).unwrap().requires_tls());
         assert!(TlsMode::parse(Some("cluster")).unwrap().requires_tls());
         assert!(TlsMode::parse(Some("explicit")).unwrap().requires_tls());
-        assert!(TlsMode::parse(Some("acme")).is_err());
+        assert_eq!(TlsMode::parse(Some("acme")).unwrap(), TlsMode::Acme);
+        assert!(TlsMode::parse(Some("ACME")).unwrap().requires_tls());
+        // `auto` was the old name for a mode that was never built; it stays
+        // an error rather than becoming an alias nobody documents.
+        assert!(TlsMode::parse(Some("auto")).is_err());
+        assert!(TlsMode::parse(Some("letsencrypt")).is_err());
     }
 }

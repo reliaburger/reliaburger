@@ -519,6 +519,32 @@ jobs:
       - name: Nightly-signing key trust
         run: 'cargo test --locked --lib --features nightly-signing upgrade::keys::'
 
+  acme:
+    # ACME certificates against Pebble, Let's Encrypt's test CA (#1667):
+    # the account, the HTTP-01 challenge answered through Raft by a
+    # follower, issuance served by three nodes, and renewal under live
+    # traffic. scripts/pebble/fetch.sh downloads the pinned release and
+    # checks its SHA-256; the tests themselves take seconds.
+    name: ACME against Pebble
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.98.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.151
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-debug
+          save-if: false
+      - name: ACME tests against Pebble
+        run: make test-acme
+
   linux:
     outputs:
       rootless_linux_sha256: ${{ steps.rootless_linux.outputs.rootless_linux_sha256 }}
@@ -1152,7 +1178,7 @@ jobs:
     # always reports, so a skipped owner can never stand in for a pass. A
     # closed PR's run has nothing to report.
     name: ignored-test evidence
-    needs: [changes, appliance, ci-policy, lint, minimum-rust, source-bundle, portable, doctests, linux, linux-next, build-tests, cluster, acceptance, contract-boundaries, macos, benchmarks, task-array-benchmarks, s3]
+    needs: [changes, appliance, ci-policy, lint, minimum-rust, source-bundle, portable, doctests, linux, linux-next, build-tests, cluster, acceptance, contract-boundaries, macos, benchmarks, task-array-benchmarks, s3, acme]
     if: ${{ always() && github.event.action != 'closed' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

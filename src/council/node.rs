@@ -614,6 +614,12 @@ impl CouncilNode {
         self.state_machine.api_token_updates()
     }
 
+    /// Observe the ACME state this node's replica has applied (#1667): the
+    /// challenges its ingress answers and the certificates it serves.
+    pub fn acme_updates(&self) -> watch::Receiver<std::sync::Arc<crate::wrapper::acme::AcmeState>> {
+        self.state_machine.acme_updates()
+    }
+
     /// Read the current desired state from the state machine.
     ///
     /// This copies the whole state (cheaply since #2435, but it still holds

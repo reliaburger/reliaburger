@@ -4217,6 +4217,27 @@ impl BunClient {
         self.get_typed_json("/v1/gitops").await
     }
 
+    /// The cluster's ACME settings, account and hosts (#1667).
+    pub async fn acme_status(
+        &self,
+    ) -> Result<crate::wrapper::acme::status::AcmeStatus, RelishError> {
+        self.get_typed_json("/v1/acme").await
+    }
+
+    /// Replace the cluster's ACME settings (admin only).
+    pub async fn acme_settings_set(
+        &self,
+        settings: crate::wrapper::acme::AcmeSettings,
+    ) -> Result<(), RelishError> {
+        let body =
+            serde_json::to_string(&crate::wrapper::acme::status::AcmeSettingsRequest { settings })
+                .map_err(|error| RelishError::ApiError {
+                    status: 0,
+                    body: error.to_string(),
+                })?;
+        self.post_json("/v1/acme/settings", body).await.map(|_| ())
+    }
+
     /// Replace the cluster's GitOps configuration, or turn GitOps off with
     /// `None` (admin only).
     pub async fn gitops_config_set(

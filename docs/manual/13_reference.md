@@ -627,6 +627,7 @@ See [networking and ingress](03_networking.md).
 
 - `relish resolve <NAME>`: Resolve a service name to its VIP and backends
 - `relish routes`: Show ingress routing table
+- `relish acme`: Show the cluster's ACME directory, contact and account, and each `tls = "acme"` host's certificate dates and last failure (no keys), or change the settings: with --set, replace them from a TOML file's `[ingress]` section (admin only) *(0.3.5, not in 0.3.5)*
 
 ### Watch what's running
 

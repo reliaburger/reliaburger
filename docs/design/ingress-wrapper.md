@@ -2,14 +2,15 @@
 
 **Status:** Partly shipped (see the v1 contract note below).
 **Reconciled against:** not reconciled
-**Sketches:** ACME in §5.3 and §8.2, the keys marked planned in §6.1, §13
+**Sketches:** ACME renewal and `relish wtf` checks in §5.3 (being built, #1667), the keys marked planned in §6.1, §13
 
-> **Current v1 contract (2026-07-22):** Wrapper supports plain HTTP,
-> `tls = "cluster"` using the Sesame Ingress CA, and `tls = "explicit"`
-> using the certificate/key configured on the node. Omitting `tls` means
-> plain HTTP. `auto` and `acme` are deferred: `relish apply` and
-> `relish lint` refuse them, and a route rebuild skips any that slip through. Sections labelled *deferred design* preserve the original ACME
-> proposal; they don't describe a command or capability that works today.
+> **Current contract:** Wrapper supports plain HTTP, `tls = "cluster"`
+> using the Sesame Ingress CA, and `tls = "explicit"` using the
+> certificate/key configured on the node. Omitting `tls` means plain HTTP.
+> `tls = "acme"` (#1667) is being built on the 0.4.0 train, in the steps
+> §5.3 lists; until it lands, a released binary still refuses it. `auto` and
+> unknown values are refused by `relish apply` and `relish lint`, and a route
+> rebuild skips any that slip through.
 
 ## 1. Overview
 
@@ -60,7 +61,7 @@ If no ingress routes are configured in any app spec, Wrapper still binds its por
 
 Wrapper binds two TCP listeners on the host network namespace:
 
-- **Port 80 (HTTP)**: Serves plain-HTTP routes and issues HTTP 308 redirects for every path on routes that require TLS. There is no ACME challenge exception in v1. The redirect keeps the client's host. When the `Host` named a port, the redirect names the HTTPS listener's port instead (left out when it is 443); a `Host` with no port redirects with none, which is right behind a port mapping (#2471).
+- **Port 80 (HTTP)**: Serves plain-HTTP routes and issues HTTP 308 redirects for every path on routes that require TLS. The one exception is an ACME HTTP-01 challenge the leader put in council state (§5.3): `GET /.well-known/acme-challenge/<token>` for that token, under the host it was issued for, before it expires, is answered with its key authorisation. Every other path, including any other token, redirects as before. The redirect keeps the client's host. When the `Host` named a port, the redirect names the HTTPS listener's port instead (left out when it is 443); a `Host` with no port redirects with none, which is right behind a port mapping (#2471).
 - **Port 443 (HTTPS)**: The primary listener. Terminates TLS using `rustls`, performs SNI-based certificate selection, and routes the decrypted request to the appropriate backend.
 
 Both ports are configurable via `node.toml`:
@@ -133,9 +134,10 @@ Wrapper manages TLS certificates per ingress route. Each route specifies a TLS m
 |---|---|---|
 | `"cluster"` | Ingress CA (Sesame's intermediate CA dedicated to ingress) | Internal services, air-gapped environments, or services where clients trust the cluster root CA |
 | `"explicit"` | Certificate and key paths from the node's `[ingress]` configuration | Public services where the operator already has a trusted certificate |
+| `"acme"` | A certificate the cluster's leader orders from an ACME CA, Let's Encrypt by default (§5.3) | Public services on a cluster the internet can reach on port 80 |
 | omitted, `"none"`, `"off"`, or `"disabled"` | No certificate | Deliberately plain-HTTP routes |
 
-`auto`, `acme`, and unknown values are configuration errors, refused at
+`auto` and unknown values are configuration errors, refused at
 `relish apply` and `relish lint`. A route that reaches a node anyway is
 skipped rather than guessed at or served in plaintext.
 
@@ -568,21 +570,68 @@ hosts on the same listener keep their Ingress CA leaves.
 The application route is served as plain HTTP. There is deliberately no
 implicit TLS default.
 
-### 5.3 ACME Certificate Provisioning (deferred design)
+### 5.3 ACME Certificates (#1667, being built)
 
-> The plan for building it is [`docs/plans/2026-11-06-plan-f08-acme.md`](../plans/2026-11-06-plan-f08-acme.md) (#369): HTTP-01 answered by every node from council state, with the leader as the one ACME client.
+> The plan is [`docs/plans/2026-11-06-plan-f08-acme.md`](../plans/2026-11-06-plan-f08-acme.md). It's built in four steps: (1) the account and the challenge route, with Pebble in CI; (2) issuance and serving on every node; (3) renewal, ARI and the `relish wtf` checks; (4) a run against Let's Encrypt staging on the appliance lab. Steps 1 to 3 are on the `0-4-0/acme` branch; step 4 is a lab run, not code.
 
-`auto` and `acme` are reserved but rejected. A future implementation needs an
-explicit issuer model, production/staging directory selection, account-key
-ownership, challenge lifecycle, rate-limit coordination, renewal, persistence,
-revocation, multi-node distribution and hermetic acceptance tests. Until all of
-that exists, Wrapper doesn't expose port 80 as an HTTP-01 challenge responder.
+**Who does what.** The leader is the cluster's one ACME client (`bun::acme::AcmeLeader`, a loop every node runs and only the leader acts in). It holds one account per cluster, places one order per host at a time, and writes each HTTP-01 challenge into council state. Every node answers the challenge on port 80 from its own replica, so the CA can validate against whichever node the host's DNS points at. HTTP-01 only: every node already listens on 80, and TLS-ALPN-01 or DNS-01 would add code to the TLS hot path or a DNS provider API per provider.
 
-If we implement it, the leader should lease each hostname to one challenge
-solver and distribute the resulting certificate to ingress nodes. DNS-01
-provider integrations should be separate optional adapters; claiming support
-for Cloudflare, Route53 or Google Cloud DNS before those adapters and their
-credential boundaries exist would repeat the same documentation mistake.
+**The settings live in council state** (`DesiredState::acme.settings`), seeded by the first leader whose `[ingress]` names an `acme_contact`, as `[gitops]` seeds GitOps. Every later leader uses the cluster's settings, never its own file, so a leader change never switches CA; a node whose file disagrees logs so once. The settings are the directory URL (Let's Encrypt production unless `acme_directory` says otherwise; it must be `https`), the contact email, and, optionally, extra roots to trust for the TLS connection to the directory (`acme_ca_root`, a PEM file the seeding node reads; a test CA like Pebble serves its directory under its own root). Configuring a contact is agreeing to the CA's terms of service on the cluster's behalf. `relish apply` refuses a `tls = "acme"` route while the cluster has no settings, saying what to set, and refuses an `acme` route whose host isn't a DNS name (no IP addresses, single labels or wildcards).
+
+**The account** is created by the leader the first time a `tls = "acme"` route exists, not before, because Let's Encrypt limits new accounts per address. instant-acme generates a P-256 key; the serialised credentials are sealed with the cluster's wrapping key (HKDF info `reliaburger-acme-account-wrap-v1`) before they reach Raft, and only the account URL is stored in clear. A settings change that names another directory drops the account, and the leader makes a new one. A failed creation backs off from 30 seconds, doubling to an hour.
+
+**The client** is [instant-acme](https://github.com/djc/instant-acme) 0.8 with `ring`, not its default aws-lc, and without its hyper-rustls transport: `wrapper::acme::client` implements instant-acme's `HttpClient` trait over the crate's shared reqwest builder, so the CA is trusted against the bundled Mozilla roots plus the cluster's `acme_ca_root`, the same way every other outbound call is. Responses are capped at 1 MiB and each request at 30 seconds.
+
+**A challenge** (`AcmeChallenge { host, key_authorization, expires_at_unix }`, keyed by token) is written with `RaftRequest::Acme(AcmeChange::AddChallenge)`. Commit, then act: `CouncilChallengePublisher` waits until every voter's log holds the entry (at most ten seconds; a voter that slow is probably down), then half a second for followers to apply it, before telling the CA the challenge is ready. Each node's state machine publishes the applied ACME state on a `watch` channel, and the ingress reads challenges from it, so a node answers as soon as it applies the entry. The leader withdraws every challenge it published when the order ends, however it ends; a challenge it never withdraws (a leader that died mid-order) stops being answered after ten minutes. Council state holds at most 64 challenges, and tokens must be base64url of 22 to 128 characters.
+
+**One order** (`wrapper::acme::order::order_certificate`) creates the order for one DNS name, skips any authorisation the CA already holds as valid (Pebble reuses half of them, Let's Encrypt some), publishes and readies the HTTP-01 challenge for the rest, polls the order for up to 90 seconds, finalises with a CSR for a fresh P-256 key, and downloads the chain. The returned key never prints through `Debug`.
+
+**Issuance.** Each tick, the leader looks for the first `acme` host that needs an order (`wrapper::acme::schedule::needs_order`): no certificate, a certificate from another directory, or one two-thirds of the way through its life, and no failure backoff still running. It runs one order at a time for the whole cluster. A certificate goes into council state with `AcmeChange::Certificate`: the chain as PEM, and the key sealed under `reliaburger-acme-certificate-key-wrap-v1`. A failure goes in with `AcmeChange::Failed`: the error, how many in a row, and when to try again, from one minute doubling to six hours. The leader logs `acme: ordering a certificate for <host> from <directory>`, then `acme: stored a certificate for <host>, valid until <time>` or `acme: the order for <host> failed (<n> in a row), retrying in <s>s: <error>`.
+
+**Serving.** Each node's ingress follows the same `watch` the challenges come from (`wrapper::acme::serving::AcmeCertificates`). When the stored certificates change, it unseals their keys off the runtime, once, and swaps in a map from host to rustls `CertifiedKey`; a handshake only looks a host up. `RouteCertResolver` gives a `tls = "acme"` host its stored certificate while it's valid, and otherwise the cluster Ingress CA's leaf (the Ingress CA resolver mints for `acme` hosts for this), so a host whose order hasn't worked yet is served with a browser warning rather than not at all. With neither, it gets the self-signed certificate and one warning. Renewal is the same path: the leader orders a fresh certificate at two-thirds, the new one replaces the old in council state, and every node switches on its next handshake.
+
+**Renewal by ARI.** Right after a certificate is stored, and then as often as the CA's `Retry-After` says (clamped to between a minute and a day), the leader asks the CA's ACME Renewal Information endpoint ([RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html)) for the certificate's suggested renewal window and records it beside the certificate (`AcmeChange::RenewalInfo`). Renewal is then due in the middle of that window, which lets a CA bring renewals forward, ahead of a mass revocation say; RFC 9773 suggests a random point, but a cluster is one client placing one order at a time, so the midpoint is as good and keeps the schedule testable. A CA without ARI is never asked again, and the two-thirds rule applies. A renewal order names the certificate it replaces (`replaces`, RFC 9773 §5) when the CA speaks ARI, so the CA can tell it from a new certificate.
+
+**Rate limits.** instant-acme doesn't return a CA's `Retry-After` with its errors, so our transport records the latest one sent with a 429 or 503 (`client::RetryAfterHint`), and the leader waits at least that long before the next attempt, for an order or for the account, on top of its own backoff.
+
+**`relish acme`.** `relish acme` prints the directory, contact, account URL and each `acme` host's dates, renewal point and last failure (`GET /v1/acme`, read-only, no key material). `relish acme --set <node.toml>` replaces the cluster's settings from a file's `[ingress]` section, reading `acme_ca_root` on the operator's machine and sending it as PEM (`POST /v1/acme/settings`, admin; a follower forwards it to the leader). A new directory drops the account and the leader makes one with the new CA.
+
+**`relish wtf`.** The `acme` check reads `GET /v1/acme` from the node it's connected to. A routed host with no certificate whose last order failed is a critical `acme-no-certificate`, with the CA's error. A certificate with seven days or less left, or expired, is a critical `acme-expiring`. One that passed its renewal point a third of its remaining life ago, without a replacement, is an `acme-renewal-overdue` warning: the leader renews at that point, so by then something is stopping it.
+
+**Known gap:** nodes with no Raft seat hold no replica, so they can't answer challenges or serve ACME certificates until the leader's security view carries them. Three-node clusters are all voters.
+
+#### Testing against Pebble
+
+[Pebble](https://github.com/letsencrypt/pebble) is Let's Encrypt's test CA. `make test-acme` runs `tests/acme_pebble.rs` against it: `scripts/pebble/fetch.sh` downloads the pinned release (v2.10.3) for macOS on Apple silicon or Linux, checks each archive's SHA-256, and caches `pebble` and `pebble-challtestsrv` under `~/.cache/reliaburger/pebble/`. Each test generates a fresh root and serves Pebble's directory under it, runs `pebble-challtestsrv` as Pebble's DNS server so every name resolves to 127.0.0.1, and sets Pebble's `httpPort` to the ingress's plain listener.
+
+To try it by hand on a cluster:
+
+1. Run Pebble somewhere every node can reach, with the nodes' ingress on port 80 (Pebble's `httpPort` is 5002 by default; set it to 80 in its config, or give the nodes `[ingress] http_port = 5002`). Point Pebble's DNS (`-dnsserver`) at a resolver that answers the test host with a node's address; `pebble-challtestsrv -defaultIPv4 <node address>` does. Set `PEBBLE_VA_NOSLEEP=1` to skip its random validation delay.
+2. Take the root Pebble's *directory* is served under: the `certificate` in its config was signed by it. With Pebble's own test files, that's `test/certs/pebble.minica.pem` in its repository.
+3. In every council node's `node.toml`, before the cluster starts:
+
+   ```toml
+   [ingress]
+   enabled = true
+   acme_directory = "https://pebble.lab.internal:14000/dir"
+   acme_contact = "ops@example.com"
+   acme_ca_root = "/etc/reliaburger/pebble.minica.pem"
+   ```
+
+   The leader seeds the cluster's settings from this on its first tick, and logs `acme: seeded the cluster's ACME settings from this node's [ingress]`. The settings are seeded once; change them later with `relish acme --set node.toml`.
+4. Apply an app with an `acme` route:
+
+   ```toml
+   [app.shop]
+   image = "nginx:alpine"
+   port = 80
+
+   [app.shop.ingress]
+   host = "shop.example.com"
+   tls = "acme"
+   ```
+
+5. Look for, on the leader's stderr: `acme: created the cluster's account https://…/my-account/1 with https://…/dir`. A failure logs `acme: creating an account with …: <the CA's problem>; retrying in 30s`. Pebble's own log shows the account, the order, and `Validation … status valid` once the challenge was fetched from a node. Then `acme: ordering a certificate for shop.example.com from https://…/dir` and `acme: stored a certificate for shop.example.com, valid until …`; Pebble's log shows the HTTP-01 validation as valid. `curl --cacert <Pebble's issuing root> --resolve shop.example.com:443:<node address> https://shop.example.com/` then succeeds against every node. Before the certificate is stored, the host is served the cluster Ingress CA's leaf, so that `curl` fails with an unknown issuer. Pebble's issuing root comes from its management port, `GET https://<pebble>:15000/roots/0`, and changes every time Pebble starts.
 
 ### 5.4 Certificate Renewal (required follow-up)
 
@@ -767,6 +816,14 @@ max_tls_handshakes_per_source = 16
 max_request_body_bytes = 10485760
 request_body_budget_bytes = 268435456
 
+# ACME for tls = "acme" routes (#1667, §5.3). The leader seeds the cluster's
+# settings from these once; acme_directory and acme_ca_root need a contact.
+# Default directory: Let's Encrypt production.
+acme_contact = "ops@example.com"
+acme_directory = "https://acme-v02.api.letsencrypt.org/directory"
+# Extra roots to trust for the directory's TLS, e.g. Pebble's. Optional.
+# acme_ca_root = "/etc/reliaburger/pebble.minica.pem"
+
 # NOTE: the keys below are PLANNED, not parsed today. The section refuses
 # unknown keys, so uncommenting one stops Bun at startup.
 #   - `drain_timeout` would set a node-wide default drain timeout. Today
@@ -821,7 +878,7 @@ drain_timeout = "30s"
 Wrapper validates ingress configuration at deploy time:
 
 - **Duplicate host/path:** If two apps declare the same `(host, path)` combination, the deploy is rejected with a clear error message.
-- **Unsupported TLS mode:** `relish apply` and `relish lint` refuse `auto`, `acme`, and unknown values (`validate_app` calls `wrapper::routing::validate_ingress`, the same check the rebuild runs). Supported values are `cluster`, `explicit`, and the plain-HTTP aliases.
+- **Unsupported TLS mode:** `relish apply` and `relish lint` refuse `auto` and unknown values (`validate_app` calls `wrapper::routing::validate_ingress`, the same check the rebuild runs). Supported values are `cluster`, `explicit`, `acme`, and the plain-HTTP aliases. An `acme` route's host must be a DNS name, and `relish apply` refuses one while the cluster has no ACME settings (§5.3).
 - **Rate limit:** `rate_limit_rps = 0`, `rate_limit_burst = 0`, and a rate too large to double into the default burst are refused the same way.
 - **Invalid hostname:** Hostnames are validated against RFC 952 (alphanumeric, hyphens, dots, no wildcards in v1).
 - **Path format:** Paths must start with `/` and not contain query strings or fragments.
@@ -867,12 +924,16 @@ Wrapper uses `rustls` (a memory-safe TLS implementation) with the following defa
 
 Wrapper doesn't currently fetch or staple OCSP responses. Cluster-issued certificates have no public OCSP responder. Operators using explicit certificates must account for the client behaviour they require.
 
-### 8.2 ACME Account Security (deferred design)
+### 8.2 ACME Account Security
 
-There is no ACME account or `relish ingress acme-deactivate` command in v1.
-A future implementation must define who owns the account key, how Raft state
-encrypts and rotates it, which nodes may solve challenges, and how an operator
-revokes a compromised account without distributing the key to every worker.
+The cluster owns one ACME account. Its key is generated on the leader, sealed
+with the cluster's wrapping key before it reaches Raft, and unsealed only by a
+leader about to talk to the CA; nodes that answer challenges never need it, since a
+key authorisation isn't a secret. Each certificate key is sealed the same way
+under its own HKDF info. Key rollover and deactivation (instant-acme supports
+both) have no command yet; until they do, an operator who suspects the key
+starts a cluster with a fresh account by pointing `acme_directory` at the CA
+again in a new cluster.
 
 ### 8.3 Rate Limiting Against DDoS
 
@@ -958,7 +1019,9 @@ Routing table rebuilds (triggered by service map changes) are O(n) where n is th
 | SNI-based certificate selection | Integration test: configure two routes with different hostnames and certificates. Connect with different SNI values. Verify correct certificate is served. |
 | Unconfigured / missing SNI | Connect with an SNI that has no route, and with no SNI. Verify the self-signed default is served (not a minted cluster leaf) and nothing is cached, so an arbitrary SNI can't drive CA signing. |
 | Certificate hot-swap | Load a certificate, verify it is served. Replace with a new certificate. Verify new certificate is served without connection drops. |
-| ACME HTTP-01 challenge response *(deferred)* | Acceptance test must prove the challenge is served only while a valid lease exists and ordinary TLS routes don't gain a permanent plaintext bypass. |
+| ACME HTTP-01 challenge response | Unit tests (`wrapper::acme::state`, `wrapper::proxy`): only a token in council state, under its own host, before it expires, on the plain listener, is answered; every other path redirects. `make test-acme`: Pebble validates the host by fetching the challenge from the ingress. |
+| ACME renewal | Unit tests (`wrapper::acme::schedule`, `wrapper::acme::client`, `relish::wtf::diagnose`): the ARI window wins over two-thirds, `Retry-After` is recorded from a 429, and the three `wtf` findings fire at their thresholds. `make test-acme`: with 30-second certificates, the leader records Pebble's ARI window and renews on its own, every node switches to the new certificate, and requests to all three nodes, each on a fresh TLS connection, never fail. CI runs `make test-acme` in the `ACME against Pebble` job. |
+| ACME issuance and serving | Unit tests (`wrapper::acme::schedule`, `wrapper::acme::serving`, `wrapper::tls`): when a host is ordered for, that a stored certificate is served only inside its validity, and that an `acme` host gets the cluster leaf until then. `make test-acme`: on a three-node council over TCP Raft, the leader orders on its own, Pebble validates against a follower's ingress, and all three nodes serve the certificate to a client that trusts only Pebble's root. |
 | Cluster CA certificate signing | Integration test: submit a CSR to a mock council member. Verify the returned certificate is valid and signed by the Ingress CA. |
 | Expired certificate detection | Unit test: load a certificate with `not_after` in the past. Verify renewal is triggered immediately. |
 | Certificate cache persistence | Integration test: provision a certificate, restart Wrapper, verify the certificate is loaded from disk without re-provisioning. |
@@ -1027,7 +1090,7 @@ A cloud-native reverse proxy designed for dynamic service discovery. Traefik wat
 
 **What we borrow:** Traefik's model of auto-discovering backends from an orchestrator's API and dynamically updating routes. Wrapper does the same, but reads from the reporting tree and service map rather than the Kubernetes API.
 
-**What we do differently:** Traefik is a standalone process that must be deployed, configured, and updated separately. Wrapper is built into the Reliaburger binary. Wrapper has no ACME implementation in v1; any future design needs cluster coordination instead of pretending independent nodes can safely share an account and hostname.
+**What we do differently:** Traefik is a standalone process that must be deployed, configured, and updated separately. Wrapper is built into the Reliaburger binary. Wrapper's ACME support (§5.3) is cluster-coordinated: one account and one order per host, placed by the leader, with every node answering the challenge from council state, instead of each node running its own client against one hostname.
 
 ### 11.3 HAProxy
 
@@ -1055,7 +1118,7 @@ A web server with automatic HTTPS as a first-class feature. Caddy provisions TLS
 
 **What we may borrow later:** Caddy demonstrates that automatic certificate lifecycle can be a good product default once its issuer, challenges, renewal and failure behaviour are complete. Wrapper doesn't expose that promise in v1.
 
-**What we do differently:** Caddy is a standalone web server. Wrapper is embedded in the orchestrator binary and already has a `tls = "cluster"` mode for clients that trust Reliaburger's root. A future ACME design would need cluster-wide leases to avoid duplicate orders and rate-limit failures.
+**What we do differently:** Caddy is a standalone web server. Wrapper is embedded in the orchestrator binary and already has a `tls = "cluster"` mode for clients that trust Reliaburger's root. Its ACME support (§5.3) has the leader place one order per host for the whole cluster, so nodes don't race each other into the CA's rate limits.
 
 ---
 
@@ -1068,7 +1131,7 @@ All dependencies are Rust crates compiled into the single `reliaburger` binary.
 | [`hyper`](https://crates.io/crates/hyper) | 1.x | HTTP/1.1 and HTTP/2 server and client implementation | Used for both the listener (server) and the backend proxy connection (client). Provides streaming body support for efficient proxying. |
 | [`rustls`](https://crates.io/crates/rustls) | 0.23.x | TLS implementation | Memory-safe TLS. No OpenSSL dependency. Supports TLS 1.2 and 1.3. SNI-based certificate selection via `ResolvesServerCert`. Session tickets for TLS 1.3 PSK resumption. |
 | [`tokio`](https://crates.io/crates/tokio) | 1.x | Async runtime | Multi-threaded runtime with work-stealing scheduler. Provides `TcpListener`, `TcpStream`, timers, channels, and task spawning. Already used throughout the Bun agent. |
-| [`instant-acme`](https://crates.io/crates/instant-acme) *(candidate, not currently a dependency)* | To decide | Deferred ACME protocol client | Reassess when automatic public certificates enter the roadmap; library choice follows the issuer and challenge design. |
+| [`instant-acme`](https://crates.io/crates/instant-acme) | 0.8.x | ACME (RFC 8555) client for `tls = "acme"` | Pure Rust on tokio, P-256 account keys, ARI, serialisable credentials. Built with `ring` and without its hyper-rustls transport; `wrapper::acme::client` gives it the crate's reqwest client instead. |
 | [`tokio-tungstenite`](https://crates.io/crates/tokio-tungstenite) | 0.24.x | WebSocket protocol implementation | Used by the API/CLI clients (`bun/api`, `relish`). Wrapper itself does *not* use it: it detects upgrades by hand on raw headers (`is_websocket_upgrade`) and, after the handshake, proxies at the raw TCP level. |
 | [`rcgen`](https://crates.io/crates/rcgen) | 0.14.x | X.509 certificate generation | Used for the development certificate and cluster-CA leaf certificates. |
 | [`webpki`](https://crates.io/crates/webpki) *(candidate, not currently a direct dependency)* | To decide | Deferred certificate validation | Reassess with ACME and explicit-certificate validation work. |

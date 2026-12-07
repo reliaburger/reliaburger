@@ -202,6 +202,22 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "networking",
     },
     CheckKind {
+        id: "acme",
+        findings: &[
+            "acme-no-certificate",
+            "acme-renewal-overdue",
+            "acme-expiring",
+        ],
+        sources: &["acme"],
+        tests: "Reads the cluster's ACME state from any node. A `tls = \"acme\"` host with \
+                no certificate whose last order failed is critical, and so is a \
+                certificate with seven days or less left. One that passed its renewal \
+                point a third of its remaining life ago is a warning. Without `acme` \
+                routes there's no row.",
+        docs: "03_networking.md#ingress",
+        manual: "networking",
+    },
+    CheckKind {
         id: "gitops",
         findings: &[
             "gitops-plaintext-secret",

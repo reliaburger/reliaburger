@@ -21,8 +21,10 @@ NOT_NEXTEST = {"test-doc", "test-images", "test-ci-scripts"}
 # every evidence mode is a fixed set of owners, so the final gate checks its
 # job's result instead of binding its two tests. `make test-linux` runs
 # directly only in `linux-next`, the Ubuntu 26.04 parity leg (#1559); the
-# `linux` job still owns its evidence.
-UNBOUND_SUITES = {"test-s3", "test-linux"}
+# `linux` job still owns its evidence. `make test-acme` runs Pebble against
+# the ACME tests in its own job (#1667); like test-s3, the final gate checks
+# that job's result.
+UNBOUND_SUITES = {"test-s3", "test-linux", "test-acme"}
 
 # The no-op job a closed pull request's run starts instead of CI.
 CLOSED_JOB = "closed-pull-request"

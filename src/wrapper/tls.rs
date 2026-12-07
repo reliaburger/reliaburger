@@ -320,7 +320,7 @@ pub fn build_tls_config_with_resolver(
 }
 
 /// Turns a DER cert chain + key into a rustls [`CertifiedKey`] ready to serve.
-fn certified_key(
+pub(crate) fn certified_key(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<rustls::sign::CertifiedKey>, TlsError> {
@@ -582,9 +582,13 @@ impl IngressCertResolver {
     }
 
     /// Whether `hostname` has a `tls = "cluster"` route in the last
-    /// published routing table.
+    /// published routing table, or a `tls = "acme"` one, which is served a
+    /// cluster leaf until its ACME certificate is issued (#1667).
     fn is_configured_host(&self, hostname: &str) -> bool {
-        self.modes.get(hostname) == Some(TlsMode::Cluster)
+        matches!(
+            self.modes.get(hostname),
+            Some(TlsMode::Cluster | TlsMode::Acme)
+        )
     }
 
     /// The certificate to serve for a handshake's SNI (`None` = no SNI). A
@@ -622,6 +626,8 @@ enum CertificateSource {
     Operator,
     /// A leaf from the cluster Ingress CA.
     Cluster,
+    /// The certificate the cluster's ACME CA issued for the host (#1667).
+    Acme,
     /// The self-signed development certificate.
     SelfSigned,
 }
@@ -645,6 +651,8 @@ pub(super) struct RouteCertResolver {
     modes: Arc<super::routing::CertificateModes>,
     operator: Option<Arc<FileCertResolver>>,
     cluster: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+    /// The ACME certificates this node serves; `None` off a cluster.
+    acme: Option<Arc<super::acme::AcmeCertificates>>,
     self_signed: Arc<rustls::sign::CertifiedKey>,
     // Hosts already warned about, bounded like the SNI cache. `resolve` is a
     // synchronous rustls callback, so this is a std lock held only to insert.
@@ -673,9 +681,22 @@ impl RouteCertResolver {
             modes,
             operator,
             cluster,
+            acme: None,
             self_signed: certified_key(self_signed_cert, self_signed_key)?,
             warned: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    /// Serve `tls = "acme"` hosts the certificates in `acme` (#1667).
+    pub(super) fn with_acme(mut self, acme: Arc<super::acme::AcmeCertificates>) -> Self {
+        self.acme = Some(acme);
+        self
+    }
+
+    /// The ACME certificate for `host`, if this node holds a valid one.
+    fn acme_key(&self, host: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        self.acme.as_ref()?.get(host, now)
     }
 
     /// The source for a handshake's SNI (`None` = no SNI). Split out from
@@ -687,6 +708,16 @@ impl RouteCertResolver {
         match (mode, server_name) {
             (Some(TlsMode::Explicit), _) if self.operator.is_some() => CertificateSource::Operator,
             (Some(TlsMode::Cluster), _) if self.cluster.is_some() => CertificateSource::Cluster,
+            (Some(TlsMode::Acme), Some(host)) if self.acme_key(host).is_some() => {
+                CertificateSource::Acme
+            }
+            // Until the CA issues, or while every order fails, the host gets
+            // the cluster's leaf: a browser warning, not a dead site.
+            (Some(TlsMode::Acme), _) if self.cluster.is_some() => CertificateSource::Cluster,
+            (Some(TlsMode::Acme), Some(host)) => {
+                self.warn_once(host, "acme", "no ACME certificate yet and no Ingress CA");
+                CertificateSource::SelfSigned
+            }
             (Some(TlsMode::Explicit), Some(host)) => {
                 self.warn_once(host, "explicit", "no tls_cert/tls_key pair in [ingress]");
                 CertificateSource::SelfSigned
@@ -724,6 +755,15 @@ impl rustls::server::ResolvesServerCert for RouteCertResolver {
         match self.source_for(client_hello.server_name()) {
             CertificateSource::Operator => self.operator.as_ref()?.resolve(client_hello),
             CertificateSource::Cluster => self.cluster.as_ref()?.resolve(client_hello),
+            // Checked a moment ago in `source_for`; one that expired since
+            // falls back to the cluster leaf like a host with none.
+            CertificateSource::Acme => {
+                let host = client_hello.server_name().unwrap_or_default().to_string();
+                match self.acme_key(&host) {
+                    Some(key) => Some(key),
+                    None => self.cluster.as_ref()?.resolve(client_hello),
+                }
+            }
             CertificateSource::SelfSigned => Some(Arc::clone(&self.self_signed)),
         }
     }
@@ -1231,6 +1271,7 @@ mod tests {
             ("plain", None),
             ("cluster", Some("cluster")),
             ("explicit", Some("explicit")),
+            ("acme", Some("acme")),
         ] {
             map.register_app(app, "default", 8080, None).unwrap();
             configs.insert(
@@ -1301,8 +1342,42 @@ mod tests {
         assert_eq!(operator_only.source_for(Some("explicit.example")), Operator);
 
         // A cluster-only node no longer mints a cluster leaf for a plain
-        // route's host: only `tls = "cluster"` hosts get one.
+        // route's host: only `tls = "cluster"` and `tls = "acme"` hosts get
+        // one.
         assert_eq!(cluster_only.source_for(Some("plain.example")), SelfSigned);
+
+        // #1667: an `acme` host gets the cluster leaf until a certificate is
+        // stored, then the stored one; with neither, the self-signed one.
+        assert_eq!(both.source_for(Some("acme.example")), Cluster);
+        assert_eq!(operator_only.source_for(Some("acme.example")), SelfSigned);
+        let stored = Arc::new(crate::wrapper::acme::AcmeCertificates::default());
+        let with_acme = build(None, Some(Arc::clone(&cluster))).with_acme(Arc::clone(&stored));
+        assert_eq!(with_acme.source_for(Some("acme.example")), Cluster);
+        let key = [9; 32];
+        let mut state = crate::wrapper::acme::AcmeState::default();
+        state
+            .apply(&crate::wrapper::acme::AcmeChange::Certificate {
+                host: "acme.example".to_string(),
+                certificate: crate::wrapper::acme::serving::stored_for_tests(
+                    "acme.example",
+                    0,
+                    4_000_000_000,
+                    &key,
+                ),
+            })
+            .unwrap();
+        assert!(stored.load(&state, &key).is_empty());
+        assert_eq!(
+            with_acme.source_for(Some("acme.example")),
+            CertificateSource::Acme
+        );
+        // Only the `acme` host: a `cluster` host keeps its Ingress CA leaf.
+        assert_eq!(with_acme.source_for(Some("cluster.example")), Cluster);
+        // The cluster resolver mints for an `acme` host, for the fallback.
+        assert!(!Arc::ptr_eq(
+            &resolver_with(Arc::clone(&routes)).certificate_for(Some("acme.example")),
+            &resolver_with(Arc::clone(&routes)).default_key
+        ));
 
         // A rebuild holds the table's write lock, and tokio's fair lock turns
         // readers away while a writer waits. The resolvers read the last
