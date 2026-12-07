@@ -255,6 +255,49 @@ The fix is one idea applied at every point in the lifecycle: **the identity dire
 
 That last point is the general lesson. Any timer you keep only in memory is a timer that resets on restart, and for credentials "resets" means "quietly never fires" (identity was `None`; nothing rotates `None`). If a schedule matters across restarts, it has to be derivable from disk.
 
+### When the leader can't sign yet
+
+Only the leader signs, and leaders come and go. In December 2026 the 0.3.6 eight-hour rehearsal walked every node through an upgrade and back. One node came back, re-created three replicas, and asked the leader for three certificates while the leader was still restarting. All three CSRs failed with a connection error. Two of the apps didn't care: they came up healthy without a certificate, and the rotation tick fetched one a little later. The third was the soak's mTLS app, and it stayed `failed`, with zero restarts and its app one replica short, for the next 45 minutes ([#2756](https://github.com/reliaburger/reliaburger/issues/2756)). Only killing Bun on that node cleared it: `Failed` lived in the agent's memory, and nothing in a running agent ever looked at it again.
+
+The mTLS app does what the previous section recommends: it waits for `cert.pem` to appear before it does anything else, including opening its health port. So its probe was refused, again and again, while it waited. The rotation tick does retry a missing identity every 30 seconds, but it only did so for instances in `Running`, and this one was still in `HealthWait`, waiting for a first healthy probe it could never pass. Nothing asked the leader again. After 60 refused probes the startup grace from Chapter 1 ran out. That grace assumes a probe that never passes is a wrong path or port, which fails the same way every time, so the node stopped the instance and marked it `Failed` for good. Here the probe was fine. The certificate was missing.
+
+Two changes close the loop, one for each half. First, the rotation tick retries a missing identity for every started instance, `HealthWait` and `Unhealthy` as well as `Running`:
+
+```rust
+if retry_missing
+    && matches!(
+        inst.state,
+        ContainerState::HealthWait | ContainerState::Running | ContainerState::Unhealthy
+    )
+{
+```
+
+A leader that's back within the grace now signs in time, and the app comes up without a restart. Second, for an outage that outlasts the grace, the agent checks what was missing before it gives up. When the grace runs out on an instance with no identity, on a cluster that issues them, it names a different cause, `RestartCause::IdentityMissing`, and the instance is restarted under its restart policy instead of failed. The decision carries the probe and the failures in a row, as `restart.never_healthy` does, so `relish agent explain` shows which probe was waiting:
+
+```rust
+fn awaits_workload_identity(&self, instance_id: &InstanceId) -> bool {
+    let issues_identities = self
+        .cluster
+        .as_ref()
+        .is_some_and(|cluster| cluster.council.is_some());
+    issues_identities
+        && self
+            .supervisor
+            .get_instance(instance_id)
+            .is_some_and(|instance| instance.identity.is_none())
+}
+```
+
+`Option::is_some_and` takes a closure and returns `true` only when the option holds a value and the closure says yes, so a node with no cluster, or an instance that's already gone, reads as `false` without a `match`. The cluster check matters. A standalone node never issues identities, so every instance there has none, and without the check a genuinely wrong probe on a laptop would restart for ever instead of failing.
+
+A review of the fix found the gap between the two halves. Say the leader comes back at 100 seconds into a 120-second grace, and the retry lands the certificate at 118. The app sees `cert.pem`, but it takes a couple of seconds to open its port, so the last probes are still refused. The instance has its identity by then, so the restart path no longer applies, and it goes `Failed`: the very end state we set out to fix. So the first identity to land on an instance still in `HealthWait` resets its probe counters in `record_stored_identity`, and the app gets a fresh grace to come up with its certificate. `an_identity_landing_late_in_the_grace_gives_a_fresh_grace` lands the identity two probes before the limit, refuses three more, and checks the instance still waits, then passes and is `Running`.
+
+What if the leader never comes back? Then the replica restarts once per grace, for ever, because a long-running app's restart budget is unlimited. The back-off doesn't pace it. At the default 10-second interval the grace is 600 seconds, exactly `RESTART_FORGIVEN_AFTER`, so each restart is forgiven before the next one and the back-off goes back to a second. One restart every ten minutes is gentle enough on a node, and a job stops at its `max_restarts`, as any job does.
+
+Adding the variant made the compiler stop us again, as it did when `NeverHealthy` arrived in Chapter 1: `retry_restart` matches on the cause to name the decision it records, so we had to say what an `IdentityMissing` restart is called. It's `restart.identity_missing`, and `relish agent explain` shows it.
+
+Two tests in `src/bun/agent/tests/` pin the fix against a "leader" that hangs up on every CSR. `missing_identity_is_retried_before_the_first_healthy_probe` deploys a health-checked app, lets its CSR fail, and checks that the next retry tick starts a new signing while the instance is still in `HealthWait`. `a_replica_never_healthy_without_its_identity_is_restarted_not_failed` refuses every probe until the grace runs out, and checks that the instance is killed and restarted once, with one `restart.identity_missing` decision, not `Failed`. Then the leader comes back: the retry tick asks again, the signature lands, the first healthy probe passes, and the replica is `Running`, all in the same agent, with no Bun restart. Its twin, `a_replica_never_healthy_with_its_identity_is_still_failed`, gives the instance a certificate first and checks that a probe that's really wrong still ends in `Failed`.
+
 ### What we built
 
 The crypto library layer is complete and tested:

@@ -222,7 +222,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let transition = self.supervisor.process_health_result(&instance_id, status);
 
         if let Ok(Some(ContainerState::Stopping)) = transition {
-            self.record_never_healthy(&instance_id).await;
+            if self.awaits_workload_identity(&instance_id) {
+                self.restart_for_missing_identity(&instance_id);
+            } else {
+                self.record_never_healthy(&instance_id).await;
+            }
         }
         if let Ok(Some(ContainerState::Unhealthy)) = transition
             && let Some(instance) = self.supervisor.get_instance(&instance_id)
@@ -305,6 +309,36 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 decision,
             )
             .await;
+        }
+    }
+
+    /// Whether `instance_id` still has no workload identity in a cluster
+    /// that issues them: the leader hasn't signed its CSR yet.
+    fn awaits_workload_identity(&self, instance_id: &InstanceId) -> bool {
+        let issues_identities = self
+            .cluster
+            .as_ref()
+            .is_some_and(|cluster| cluster.council.is_some());
+        issues_identities
+            && self
+                .supervisor
+                .get_instance(instance_id)
+                .is_some_and(|instance| instance.identity.is_none())
+    }
+
+    /// Restart a never-healthy instance that has no identity yet, instead
+    /// of failing it (#2756). The app may be waiting for its certificate
+    /// before it serves its health check, so its probe says nothing about
+    /// the probe itself. Its restart is recorded when it runs, under its
+    /// restart policy and back-off, and the rotation tick keeps retrying the
+    /// identity meanwhile.
+    fn restart_for_missing_identity(&mut self, instance_id: &InstanceId) {
+        if let Some(instance) = self.supervisor.get_instance_mut(instance_id) {
+            instance.restart_cause = Some(crate::bun::restart::RestartCause::IdentityMissing);
+            crate::diag!(
+                "bun: {instance_id} never passed its health check and has no workload \
+                 identity yet; restarting it, not failing it"
+            );
         }
     }
 

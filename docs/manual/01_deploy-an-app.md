@@ -154,6 +154,12 @@ minutes at the default interval). The node stops its process and marks it
 `restart.never_healthy`. Restarting wouldn't help: the same probe fails the
 same way. Fix the check and apply again.
 
+On a cluster there's one exception. An instance that still has no workload
+identity when its grace runs out, because the leader couldn't sign its
+certificate yet, is restarted under its restart policy instead, and records
+`restart.identity_missing`. An app that waits for its certificate before it
+answers its health check isn't given up while the leader restarts.
+
 An app instance that crashes is restarted after a backoff that doubles with
 each restart: 1 s, 2 s, 4 s, up to five minutes. A run of ten minutes
 forgives the earlier restarts, so the next crash waits a second again, as a
