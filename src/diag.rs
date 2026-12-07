@@ -396,17 +396,46 @@ mod tests {
     /// How long the fixture's timer task asks to sleep.
     const NAP: Duration = Duration::from_millis(100);
 
+    /// Fill this process's stderr, a pipe nobody reads, until not one
+    /// more byte fits, so the next write to it waits for good. Without
+    /// this, the fixture's nap raced the printing: a loaded host could
+    /// leave the worker short of a full pipe for the whole nap, and the
+    /// control's nap ended on time.
+    fn fill_stderr() {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use std::os::fd::AsFd;
+        let stderr = std::io::stderr();
+        let fd = stderr.as_fd();
+        let flags = OFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFL).unwrap());
+        fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+        let block = [b'.'; 4096];
+        // Large writes fill it fast; single bytes fill the last gap, which
+        // a large write that doesn't fit leaves.
+        for size in [block.len(), 1] {
+            loop {
+                match nix::unistd::write(fd, &block[..size]) {
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+                    Err(nix::errno::Errno::EAGAIN) => break,
+                    Err(error) => panic!("filling stderr: {error}"),
+                }
+            }
+        }
+        fcntl(fd, FcntlArg::F_SETFL(flags)).unwrap();
+    }
+
     /// A Bun-sized runtime worker printing to a stderr nobody reads: a pipe
-    /// whose buffer fills, so `write(2)` waits for good. On a runtime with
-    /// one worker, the printing task holds that worker, so the only thread
-    /// that could fire the timer is the one stuck. Prints how long a
-    /// [`NAP`] took, or that it never ended.
+    /// already full before the runtime starts, so the first `write(2)` to
+    /// it waits for good. On a runtime with one worker, the printing task
+    /// holds that worker, so the only thread that could fire the timer is
+    /// the one stuck. Prints how long a [`NAP`] took, or that it never
+    /// ended.
     #[test]
     #[ignore = "subprocess fixture for a stderr nobody reads"]
     fn stderr_nobody_reads_fixture() {
         let Ok(mode) = std::env::var(FIXTURE) else {
             return;
         };
+        fill_stderr();
         if mode == "diag" {
             start().unwrap();
         }
@@ -419,7 +448,8 @@ mod tests {
                 .unwrap();
             runtime.block_on(async move {
                 let printing = tokio::spawn(async move {
-                    // 2 MB of lines: far more than any pipe buffer holds.
+                    // The pipe is full, so the first `eprintln!` waits
+                    // for good. `diag!` drops what its queue can't hold.
                     for line in 0..20_000 {
                         if mode == "diag" {
                             crate::diag!("bun: diagnostic {line} {:>80}", "padding");
@@ -492,10 +522,10 @@ mod tests {
     fn printing_to_a_stderr_nobody_reads_holds_the_runtime_but_diag_does_not() {
         // The control: `eprintln!` on the worker waits in `write(2)` for
         // good, so the timer never fires. Without it, a passing `diag`
-        // run could mean the pipe never filled.
+        // run could mean the write never blocked.
         let printed = nap_with_stderr_unread("eprintln");
         assert!(
-            printed.is_none_or(|nap| nap >= 1000),
+            printed.is_none(),
             "eprintln! to a full pipe let a {NAP:?} nap end in {printed:?} ms"
         );
         let queued = nap_with_stderr_unread("diag").expect("the nap never ended with diag!");

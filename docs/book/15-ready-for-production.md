@@ -10069,11 +10069,24 @@ timer while a consumer step's journal write is stalled and prints two
 lines to a stream whose every write takes 1.5 s. Printed on the worker,
 the worst turn took 9.2 s in five runs out of five: two lines, a few
 pieces each, 1.5 s a piece. And with a pipe nobody reads, it never ends.
-`src/diag.rs` keeps that one as a test, because it's deterministic: a
-runtime with one worker, a pipe as stderr that the test holds but never
-reads, and a task printing 2 MB of lines. Once the pipe's buffer fills,
-`write` waits for good, so the only thread that could fire the timer is
-stuck, and a 100 ms sleep never ends.
+`src/diag.rs` keeps that one as a test: a runtime with one worker, a
+pipe as stderr that the test holds but never reads, and a task printing
+lines. Once the pipe's buffer is full, `write` waits for good, so the
+only thread that could fire the timer is stuck, and a 100 ms sleep never
+ends.
+
+The first version wasn't quite deterministic. It started the sleep and
+the printing together and let the printing fill the pipe, 2 MB of lines
+against a buffer of 16 to 64 KiB. Usually the pipe filled in a few
+milliseconds. On a laptop at load 8, the worker once spent the whole
+100 ms short of full, the timer fired on time, and the control failed.
+Now the fixture fills the pipe before the runtime starts: it sets
+`O_NONBLOCK` on its stderr with `fcntl`, writes 4 KiB blocks and then
+single bytes until the kernel answers `EAGAIN` ("would block"), and
+clears the flag again. The single bytes matter: a 4 KiB write that
+doesn't fit can leave up to 4 KiB free, room for 40 more lines. After
+that, the very first `eprintln!` blocks, whatever the host's load. The
+test asserts that the sleep never ends, rather than that it ends late.
 
 The project's rule is that diagnostics are lines on stderr, with no
 logging crate, and we kept it. `tracing` or `log` would bring levels,
