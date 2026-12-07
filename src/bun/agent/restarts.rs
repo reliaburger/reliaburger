@@ -1177,6 +1177,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 let rule = match cause {
                     RestartCause::ProcessExited => "restart.process_exited",
                     RestartCause::StartFailed => "restart.start_failed",
+                    RestartCause::IdentityMissing => "restart.identity_missing",
                     // `maybe_restart` marks a never-healthy instance Failed
                     // instead of restarting it, so none gets here.
                     RestartCause::NeverHealthy => return,

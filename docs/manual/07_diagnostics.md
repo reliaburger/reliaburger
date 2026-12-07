@@ -333,6 +333,7 @@ far back the records reach: unknown, not "it didn't happen".
 | `restart.health_failed` | The instance failed `threshold` health probes in a row, so the node restarted it |
 | `restart.budget_exhausted` | The instance used its whole restart budget, so the node gave up and marked it failed |
 | `restart.never_healthy` | The instance never passed its health check in its startup grace, so the node stopped it and marked it failed instead of restarting it |
+| `restart.identity_missing` | The instance never passed its health check in its startup grace while it still had no workload identity, so the node restarted it instead of failing it |
 | `restart.sidecar_exited` | A sidecar exited and was restarted on its own |
 | `deploy.refused.policy` | An enforcing policy denied the apply |
 | `deploy.refused.owner` | The apply named an owner the caller can't speak for |

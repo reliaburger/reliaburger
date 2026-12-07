@@ -164,6 +164,15 @@ pub const RULES: &[DecisionRule] = &[
         evidence: RESTART_EVIDENCE,
     },
     DecisionRule {
+        id: "restart.identity_missing",
+        kind: DecisionKind::Restart,
+        meaning: "the instance never passed its health check during its startup grace while \
+                  it still had no workload identity, so the node restarted it instead of \
+                  failing it: the app may wait for its certificate, which the leader hadn't \
+                  signed yet",
+        evidence: RESTART_EVIDENCE,
+    },
+    DecisionRule {
         id: "restart.health_failed",
         kind: DecisionKind::Restart,
         meaning: "the instance failed its health check `threshold` times in a row, so the node \
