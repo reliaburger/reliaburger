@@ -5381,6 +5381,42 @@ test serves a fake entry node that answers exec with the real 404 while the
 app runs on a peer behind its relay. It failed with the soak's message before
 the change.
 
+They weren't the last. The firewall cases check a caller with a `wget` run
+inside it, and that probe still went through `from.client.exec`, straight to
+the entry node. It hid longer because of where the callers land. Bin-packing
+is worth half of a node's score, so a fresh one-replica app goes to the
+fullest node, and the soak always talks to node 1. Early in the 0.3.6
+rehearsal node 1 was the fullest, with 23 running instances to node 2's 10.
+The faults then moved the soak's own apps around, and nothing moves them back:
+by the third pulse node 2 was the fullest (24, against node 1's 9), and by the
+fourth, node 3 (26). From then on every pulse put its callers away from the
+entry node, and all four firewall cases that probe through it failed the same
+way ([#2755](https://github.com/reliaburger/reliaburger/issues/2755)):
+
+```text
+exec in rbtest-…-06-peer/fw-allowed failed: API error (status 404):
+{"error":"app \"fw-allowed\" not found in namespace \"rbtest-…-06-peer\""}
+```
+
+It looked like read-your-writes: the wait for `fw-allowed` had seen it
+running cluster-wide 210 ms earlier, and then a node claimed not to know it.
+But the wait reads every node's `/v1/status`, and the exec asked one. The
+same-namespace case's captured state settles it: its caller, `fw-neighbour`,
+was running on node 2, and the exec went to node 1. No spec was lagging. The
+node answered truthfully about itself, in words that sound like they're about
+the cluster.
+
+The probe now asks `TestContext::node_running` for the node that runs the
+caller and execs there with `exec_on_node`, the same bounded exec
+`exec_in_workload` uses. The cross-node case, which picks its caller's node on
+purpose, passes that node in. A unit test like the volume one serves an entry
+node that runs nothing, and checks the probe reaches the caller behind the
+relay. And because "the last one" turned out not to be, there's a blunter
+check too: a test in the catalogue module reads each case file's source with
+`include_str!` and fails if any of it calls `.client.exec(`. Like the route
+scan in [Chapter 10](10-locking-it-down.md), it reads text, not types, so it
+only catches the spelling we know about. That's the one we keep writing.
+
 Reading the restart case closely turned up a second problem. Since stop
 became asynchronous, `stop` returns while the instance is still `stopping`.
 The case redeployed straight away, which Bun refuses for a workload that's
