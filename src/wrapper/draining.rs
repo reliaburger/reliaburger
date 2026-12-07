@@ -72,11 +72,30 @@ impl SharedDrains {
                 entry.active_connections += 1;
                 if websocket {
                     entry.websocket_connections += 1;
+                    entry.websockets.clone()
+                } else {
+                    entry.terminate.clone()
                 }
-                entry.terminate.clone()
             })
             .collect();
         Some(tokens)
+    }
+
+    /// End every WebSocket spliced to these backends now, with Close 1001,
+    /// while their ordinary requests keep the rest of their drain (#2712).
+    ///
+    /// The consumer calls this when it withdraws a backend another node
+    /// runs: that node stops the instance on its own clock, and a WebSocket
+    /// left to this node's longer drain would see the backend vanish under
+    /// it, a bare EOF instead of a Close frame. A backend nothing has
+    /// captured is left untracked.
+    pub async fn close_websockets(&self, instance_ids: &[String]) {
+        let tracker = self.0.lock().await;
+        for id in instance_ids {
+            if let Some(entry) = tracker.draining.get(id) {
+                entry.websockets.cancel();
+            }
+        }
     }
 
     /// True while `instance_id` is still draining.
@@ -203,6 +222,11 @@ struct DrainEntry {
     /// Requests cancellation at the deadline, or when an idle drain completes.
     /// Cancellation itself does not release a request count.
     terminate: CancellationToken,
+    /// What a WebSocket splice to this backend watches: a child of
+    /// `terminate`, so the drain deadline ends it too, but one that can also
+    /// be cancelled on its own to close WebSockets before ordinary requests
+    /// (#2712).
+    websockets: CancellationToken,
 }
 
 impl DrainTracker {
@@ -363,12 +387,14 @@ impl DrainTracker {
 
 impl DrainEntry {
     fn active() -> Self {
+        let terminate = CancellationToken::new();
         Self {
             app_name: String::new(),
             deadline: None,
             active_connections: 0,
             websocket_connections: 0,
-            terminate: CancellationToken::new(),
+            websockets: terminate.child_token(),
+            terminate,
         }
     }
 }
@@ -667,5 +693,55 @@ mod tests {
         assert!(tracker.check_completions().await.is_empty());
         tracker.decrement_websocket("web-0");
         assert_eq!(tracker.check_completions().await, vec!["web-0"]);
+    }
+
+    /// #2712: closing a backend's WebSockets ends its spliced WebSockets
+    /// at once, while its ordinary requests keep the rest of their drain.
+    #[tokio::test]
+    async fn closing_websockets_ends_only_the_websocket_captures() {
+        let (tx, _rx) = mpsc::channel(16);
+        let drains = SharedDrains::new(DrainTracker::new(tx));
+        let ids = vec!["web-0".to_string()];
+        let http = drains.capture_requests(&ids, false).await.unwrap();
+        let websocket = drains.capture_requests(&ids, true).await.unwrap();
+        drains.start_drain(&drain_cmd("web", "web-0", 30)).await;
+
+        drains.close_websockets(&ids).await;
+
+        assert!(websocket[0].is_cancelled(), "the WebSocket was left open");
+        assert!(
+            !http[0].is_cancelled(),
+            "an ordinary request lost the rest of its drain"
+        );
+        assert!(!drains.is_terminating("web-0").await);
+        // The WebSocket still has to release its count before the drain ends.
+        assert!(drains.check_completions().await.is_empty());
+        drains.decrement_connections("web-0").await;
+        drains.decrement_websocket("web-0").await;
+        drains.decrement_connections("web-0").await;
+        assert_eq!(drains.check_completions().await, vec!["web-0"]);
+    }
+
+    /// The drain deadline still ends a WebSocket nobody closed early.
+    #[tokio::test]
+    async fn a_drain_deadline_still_ends_a_websocket_capture() {
+        let (tx, _rx) = mpsc::channel(16);
+        let drains = SharedDrains::new(DrainTracker::new(tx));
+        let ids = vec!["web-0".to_string()];
+        let websocket = drains.capture_requests(&ids, true).await.unwrap();
+        drains.start_drain(&drain_cmd("web", "web-0", 0)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        drains.check_completions().await;
+        assert!(websocket[0].is_cancelled());
+    }
+
+    /// Closing the WebSockets of a backend nothing captured creates no entry.
+    #[tokio::test]
+    async fn closing_websockets_of_an_unknown_backend_tracks_nothing() {
+        let (tx, _rx) = mpsc::channel(16);
+        let drains = SharedDrains::new(DrainTracker::new(tx));
+        drains.close_websockets(&["web-0".to_string()]).await;
+        assert!(!drains.is_draining("web-0").await);
+        assert!(drains.terminate_token("web-0").await.is_none());
     }
 }
