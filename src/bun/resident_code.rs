@@ -1,0 +1,349 @@
+//! Keep the code Bun runs in memory (#2726).
+//!
+//! A program's machine code is a file mapping like any other: the kernel
+//! reads a page of the executable in the first time it runs, and may drop it
+//! again under memory pressure, because it can always read it back. On a
+//! busy 2 GiB node with no swap, the kernel did exactly that to Bun. Bun's
+//! file-backed memory fell from about 80 MiB to 45 MiB, and both tokio
+//! workers then sat in a page fault on an instruction fetch, waiting for a
+//! page of Bun's own code to come back from a disk queued behind journal
+//! commits. No timer could fire meanwhile, so an agent-loop turn overran its
+//! deadline by more than half a second.
+//!
+//! So at startup Bun locks its executable's code (`r-xp`) and read-only data
+//! (`r--p`) mappings with `mlock2(MLOCK_ONFAULT)`. A page stays resident once
+//! it has been touched, and a page that never runs is never read in, so the
+//! cost is the code Bun actually uses, about 80 MiB at steady state. Heap,
+//! stacks and other anonymous memory aren't locked: on a node without swap
+//! the kernel can't page them out anyway. corosync and keepalived lock their
+//! memory for the same reason: a heartbeat mustn't wait on the disk to run.
+//!
+//! Locking needs `CAP_IPC_LOCK` or a large enough `RLIMIT_MEMLOCK`. Bun runs
+//! as root on a node, which has the capability, so the limit doesn't apply.
+//! Run unprivileged, the lock fails; Bun says so once and carries on with
+//! its code pageable, as before.
+
+/// One line of `/proc/<pid>/maps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    /// The first address of the mapping.
+    pub start: u64,
+    /// One past the last address.
+    pub end: u64,
+    /// The four permission letters, such as `r-xp`.
+    pub permissions: String,
+    /// The mapped file, or a pseudo-name such as `[heap]`; `None` for
+    /// anonymous memory.
+    pub path: Option<String>,
+}
+
+impl Mapping {
+    /// The mapping's size in bytes.
+    pub fn len(&self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// Whether the mapping covers no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Every well-formed line of a `/proc/<pid>/maps` file. A line that doesn't
+/// parse is skipped.
+///
+/// A line is `start-end perms offset dev inode [path]`, with addresses in
+/// hex. The path is the rest of the line and may itself hold spaces, as in
+/// the kernel's ` (deleted)` mark for an executable replaced on disk.
+pub fn parse_maps(maps: &str) -> Vec<Mapping> {
+    maps.lines().filter_map(parse_line).collect()
+}
+
+fn parse_line(line: &str) -> Option<Mapping> {
+    let mut rest = line;
+    let mut fields = [""; 5];
+    for field in &mut fields {
+        let trimmed = rest.trim_start();
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        *field = &trimmed[..end];
+        rest = &trimmed[end..];
+    }
+    let [range, permissions, _offset, _device, _inode] = fields;
+    let (start, end) = range.split_once('-')?;
+    let start = u64::from_str_radix(start, 16).ok()?;
+    let end = u64::from_str_radix(end, 16).ok()?;
+    if permissions.len() != 4 || end < start {
+        return None;
+    }
+    let path = rest.trim();
+    Some(Mapping {
+        start,
+        end,
+        permissions: permissions.to_string(),
+        path: (!path.is_empty()).then(|| path.to_string()),
+    })
+}
+
+/// The mappings of `executable` to lock: its code (`r-xp`) and its
+/// read-only data (`r--p`). Writable data, shared mappings, other files and
+/// anonymous memory are left out.
+pub fn code_mappings(mappings: &[Mapping], executable: &str) -> Vec<Mapping> {
+    mappings
+        .iter()
+        .filter(|mapping| mapping.path.as_deref() == Some(executable))
+        .filter(|mapping| matches!(mapping.permissions.as_str(), "r-xp" | "r--p"))
+        .filter(|mapping| !mapping.is_empty())
+        .cloned()
+        .collect()
+}
+
+/// What [`lock_code`] locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockedCode {
+    /// How many mappings were locked.
+    pub mappings: usize,
+    /// Their total size. Only the pages that have been touched are
+    /// resident, so this is the ceiling, not what's held.
+    pub bytes: u64,
+}
+
+/// Why Bun's code couldn't be locked.
+#[derive(Debug, thiserror::Error)]
+pub enum LockError {
+    /// This platform has no `mlock2`.
+    #[error("locking code in memory needs Linux")]
+    Unsupported,
+    /// `/proc/self/maps` or `/proc/self/exe` couldn't be read.
+    #[error("reading {what}: {error}")]
+    Read {
+        /// Which file.
+        what: &'static str,
+        /// The error.
+        error: std::io::Error,
+    },
+    /// The executable has no code mappings, which shouldn't happen.
+    #[error("no code mappings of {executable} in /proc/self/maps")]
+    NoMappings {
+        /// The executable's path, as the kernel names it.
+        executable: String,
+    },
+    /// `mlock2` refused a range. `ENOMEM` or `EPERM` here usually means
+    /// the process has neither `CAP_IPC_LOCK` nor a large enough
+    /// `RLIMIT_MEMLOCK`.
+    #[error("mlock2 of {length} bytes at {start:#x}: {error}")]
+    Lock {
+        /// The range's first address.
+        start: u64,
+        /// The range's size.
+        length: u64,
+        /// The error.
+        error: std::io::Error,
+    },
+}
+
+/// Lock this process's executable code and read-only data, so a page stays
+/// resident once it has been used. Mappings locked before a failure stay
+/// locked.
+pub fn lock_code() -> Result<LockedCode, LockError> {
+    let maps = std::fs::read_to_string("/proc/self/maps").map_err(|error| LockError::Read {
+        what: "/proc/self/maps",
+        error,
+    })?;
+    let executable = std::fs::read_link("/proc/self/exe").map_err(|error| LockError::Read {
+        what: "/proc/self/exe",
+        error,
+    })?;
+    let executable = executable.display().to_string();
+    let mappings = code_mappings(&parse_maps(&maps), &executable);
+    if mappings.is_empty() {
+        return Err(LockError::NoMappings { executable });
+    }
+    for mapping in &mappings {
+        lock_on_fault(mapping)?;
+    }
+    Ok(LockedCode {
+        mappings: mappings.len(),
+        bytes: mappings.iter().map(Mapping::len).sum(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn lock_on_fault(mapping: &Mapping) -> Result<(), LockError> {
+    let refused = |error| LockError::Lock {
+        start: mapping.start,
+        length: mapping.len(),
+        error,
+    };
+    let length = usize::try_from(mapping.len())
+        .map_err(|_| refused(std::io::Error::other("range larger than the address space")))?;
+    let start = usize::try_from(mapping.start)
+        .map_err(|_| refused(std::io::Error::other("address beyond the address space")))?;
+    // SAFETY: mlock2 reads and writes no user memory. It only marks the
+    // pages of [start, start + length) to stay resident once faulted in.
+    // The range is one of this process's own mappings, read from
+    // /proc/self/maps just now; if it had been unmapped since, the kernel
+    // returns ENOMEM rather than touching anything.
+    let result = unsafe { libc::mlock2(start as *const libc::c_void, length, libc::MLOCK_ONFAULT) };
+    if result != 0 {
+        return Err(refused(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lock_on_fault(_mapping: &Mapping) -> Result<(), LockError> {
+    Err(LockError::Unsupported)
+}
+
+/// Lock Bun's code at startup, and say once on stderr what happened. A
+/// failure never stops Bun: its code just stays pageable.
+pub fn keep_code_resident() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    match lock_code() {
+        Ok(locked) => crate::diag!(
+            "bun: keeping its code resident: {} mapping(s), {} MiB, locked as each page is first used",
+            locked.mappings,
+            locked.bytes / (1024 * 1024)
+        ),
+        Err(error) => crate::diag!(
+            "bun: warning: its code can be paged out under memory pressure, which can stall the agent loop: {error}"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `Locked:` total, in KiB, of the `/proc/<pid>/smaps` block for the
+    /// mapping that starts at `start`, or `None` if there's no such block.
+    fn locked_kib(smaps: &str, start: u64) -> Option<u64> {
+        let mut in_block = false;
+        for line in smaps.lines() {
+            if let Some(mapping) = parse_line(line) {
+                in_block = mapping.start == start;
+                continue;
+            }
+            if !in_block {
+                continue;
+            }
+            if let Some(value) = line.strip_prefix("Locked:") {
+                return value.trim().trim_end_matches("kB").trim().parse().ok();
+            }
+        }
+        None
+    }
+
+    const MAPS: &str = "\
+aaaab0000000-aaaab4c00000 r-xp 00000000 fd:01 1048601                    /usr/local/bin/bun
+aaaab4c00000-aaaab5600000 r--p 04c00000 fd:01 1048601                    /usr/local/bin/bun
+aaaab5600000-aaaab5680000 rw-p 05600000 fd:01 1048601                    /usr/local/bin/bun
+aaaab5680000-aaaab5700000 rw-p 00000000 00:00 0
+aaaac0000000-aaaac2000000 rw-p 00000000 00:00 0                          [heap]
+ffff80000000-ffff80200000 r-xp 00000000 fd:01 2097300                    /usr/lib/aarch64-linux-gnu/libc.so.6
+ffff90000000-ffff90001000 r--s 00000000 fd:01 1048601                    /usr/local/bin/bun
+ffffa0000000-ffffa0021000 rw-p 00000000 00:00 0                          [stack]
+";
+
+    #[test]
+    fn a_maps_line_is_parsed_with_and_without_a_path() {
+        let mappings = parse_maps(MAPS);
+        assert_eq!(mappings.len(), 8);
+        assert_eq!(
+            mappings[0],
+            Mapping {
+                start: 0xaaaa_b000_0000,
+                end: 0xaaaa_b4c0_0000,
+                permissions: "r-xp".to_string(),
+                path: Some("/usr/local/bin/bun".to_string()),
+            }
+        );
+        assert_eq!(mappings[3].path, None);
+        assert_eq!(mappings[4].path.as_deref(), Some("[heap]"));
+    }
+
+    #[test]
+    fn only_the_executables_code_and_read_only_data_are_locked() {
+        let locked = code_mappings(&parse_maps(MAPS), "/usr/local/bin/bun");
+        let ranges: Vec<(u64, &str)> = locked
+            .iter()
+            .map(|mapping| (mapping.start, mapping.permissions.as_str()))
+            .collect();
+        // Not its writable data, not the shared mapping, not libc, not the
+        // heap, stack or anonymous memory.
+        assert_eq!(
+            ranges,
+            vec![(0xaaaa_b000_0000, "r-xp"), (0xaaaa_b4c0_0000, "r--p")]
+        );
+    }
+
+    #[test]
+    fn a_replaced_executable_keeps_the_kernels_deleted_mark_in_its_path() {
+        // After a self-upgrade renames a new binary into place, the running
+        // one is "(deleted)" in maps and in /proc/self/exe alike.
+        let maps = "00400000-00800000 r-xp 00000000 fd:01 77 /usr/local/bin/bun (deleted)\n";
+        let locked = code_mappings(&parse_maps(maps), "/usr/local/bin/bun (deleted)");
+        assert_eq!(locked.len(), 1);
+        assert_eq!(locked[0].len(), 0x40_0000);
+    }
+
+    #[test]
+    fn malformed_maps_lines_are_skipped() {
+        let maps = "\
+not a mapping
+zz-10 r-xp 0 0 0 /bin/x
+20-10 r-xp 0 0 0 /bin/x
+10-20 r-x 0 0 0 /bin/x
+
+10-20 r-xp 0 0 0 /bin/x
+";
+        let mappings = parse_maps(maps);
+        assert_eq!(mappings.len(), 1);
+        assert_eq!((mappings[0].start, mappings[0].end), (0x10, 0x20));
+    }
+
+    #[test]
+    fn the_locked_total_is_read_from_the_mappings_own_smaps_block() {
+        let smaps = "\
+00400000-00800000 r-xp 00000000 fd:01 77 /usr/local/bin/bun
+Size:               4096 kB
+Rss:                2048 kB
+Locked:             2040 kB
+00800000-00900000 rw-p 00400000 fd:01 77 /usr/local/bin/bun
+Size:               1024 kB
+Locked:                0 kB
+";
+        assert_eq!(locked_kib(smaps, 0x40_0000), Some(2040));
+        assert_eq!(locked_kib(smaps, 0x80_0000), Some(0));
+        assert_eq!(locked_kib(smaps, 0x90_0000), None);
+    }
+
+    /// The real thing, in this test process: lock the test binary's code,
+    /// then read `/proc/self/smaps` and find its text mapping holding
+    /// locked pages. Needs root (or `CAP_IPC_LOCK`), like Bun on a node.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root for mlock2; run with make test-linux"]
+    fn resident_code_is_locked_once_it_has_run() {
+        let locked = lock_code().unwrap();
+        assert!(locked.mappings >= 1);
+        let executable = std::fs::read_link("/proc/self/exe").unwrap();
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let text = parse_maps(&maps)
+            .into_iter()
+            .find(|mapping| {
+                mapping.permissions == "r-xp"
+                    && mapping.path.as_deref() == Some(&*executable.to_string_lossy())
+            })
+            .unwrap();
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let kib = locked_kib(&smaps, text.start).unwrap();
+        assert!(
+            kib > 0,
+            "the text mapping at {:#x} has no locked pages",
+            text.start
+        );
+    }
+}
