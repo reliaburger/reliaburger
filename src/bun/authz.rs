@@ -302,6 +302,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Get, "/v1/policies", AnyToken),
     route(Get, "/v1/policies/audit", AnyToken),
     gated(Post, "/v1/policies/{name}/delete", Admin, Cluster(ADMIN)),
+    // Reads only, but with a key it hands over every secret (#2108).
+    gated(Post, "/v1/cluster/export", Admin, Cluster(ADMIN)),
     // Agent leases (#1686): anyone may read them, filtered by scope;
     // taking, renewing, releasing or breaking one needs `deploy` on the app,
     // or on every app in the namespace, named in the body.
@@ -826,6 +828,7 @@ mod tests {
         include_str!("api/ca.rs"),
         include_str!("api/deploys.rs"),
         include_str!("api/discovery.rs"),
+        include_str!("api/export.rs"),
         include_str!("api/faults.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),

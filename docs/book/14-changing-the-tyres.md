@@ -2224,3 +2224,180 @@ We didn't record the skipped nodes in the run itself, as a `NodeUpgradePhase::Sk
 ### Tests
 
 `the_nodes_left_out_of_an_upgrade_are_named`, `start_says_which_down_nodes_it_leaves_out`, `plan_lists_the_nodes_it_leaves_out` and `cluster_status_names_the_members_a_finished_run_left_out` in `src/relish/upgrade.rs`. `build_node_list_leaves_out_dead_members` stays as it was: leaving the node out is still right.
+
+## Carrying the configuration across
+
+Everything above rolls a cluster forward in place, and until 1.0 it can't
+whenever a release bumps `protocol` or `state`. Most releases do. Then you
+build a fresh cluster and apply your apps again, and anything you'd applied
+by hand, from a file nobody kept, is gone. An in-place upgrade had worked
+twice by 0.3.5. So 0.3.6 adds a way across that doesn't need one (#2108):
+`relish cluster export DIR` writes the cluster's configuration as the TOML
+`relish apply` takes, and `relish cluster import DIR` applies it to another
+cluster.
+
+It's a logical export, not a migration. Nothing in it is Raft state: no
+snapshot, no log entries, no `DesiredState` serialised as JSON. It's the
+files a person would have written, so a new release reads them with the same
+parser it reads any manifest with, whatever its own formats became. That's
+why `manifest.toml` carries a version of its own, `format = 1`, that has
+nothing to do with `CURRENT` in `src/compatibility.rs`. 0.3.6 bumps the
+state format from 78 to 79, and an export written by 0.3.6 still imports
+into 0.4.0. The import checks that one number and refuses one it doesn't
+know, naming both, and that's all the compatibility code there is.
+
+### What goes in, and what's said to be left out
+
+The export holds apps, scheduled jobs, namespaces with their quotas,
+permissions and policies. Apps are grouped by namespace, one directory each,
+because two namespaces may both have a `web`, and one TOML file can only hold
+one `[app.web]`. Jobs get a file of their own because `relish apply` refuses
+a manifest with both policies and jobs. Each app is written as it was
+*declared*, from `declared_apps`, not as the cluster filled it in: on the new
+cluster the policies add their defaults and the image tags bind to digests
+again, against its own registry.
+
+The rest is state, and the export says so rather than leaving you to find
+out. `LeftOutKind` is an enum in `src/bun/cluster_export.rs` with one variant
+per kind of thing that doesn't cross, and `reason()` gives each a line:
+
+```rust
+pub enum LeftOutKind {
+    Secret,
+    UnreadableSecret,
+    OneShotJob,
+    HookJob,
+    // ...
+    Tokens,
+    DeployHistory,
+    VolumeData,
+    // ...
+}
+```
+
+Some kinds carry items: the secrets dropped (`app prod/api
+env.DB_PASSWORD`), the one-shot jobs (applying one would run it again), the
+deploy hooks. A hook loses its `run_before` list when the job catalogue
+stores it, so the export can't write it back, and says so. Others, such as
+tokens and volume data, are listed in every export, because they never
+cross. The command prints the list, and `manifest.toml` keeps it beside the
+files.
+
+One check deserves a look. A scheduled job definition goes in only if a
+`[job.X]` table can say exactly what it holds:
+
+```rust
+fn expressible(definition: &JobDefinition) -> bool {
+    let mut again = JobDefinition::from_spec(definition.to_spec());
+    again.declared_image = definition.declared_image.clone();
+    again == *definition
+}
+```
+
+A definition made from TOML survives the trip out and back in. A scheduled
+task array of eight doesn't, because a `[job]` table has no task count, so
+it's named as left out instead of being quietly shrunk to one task.
+
+### Two passes, and where the plaintext lives
+
+Secrets were the open question. The old cluster's namespace keys don't exist
+on the new one, so a sealed `ENC[AGE:…]` value can't just be copied. The
+maintainer chose (6 December 2026) to seal them to a key the operator holds:
+`relish cluster export --seal-to age1…`, then `relish cluster import --key
+FILE`. The old cluster's master key never leaves it, and the export is safe
+to keep in git.
+
+It's an age X25519 key pair, from the `age` crate the cluster already seals
+secrets with, so there's no new crate and no new primitive. A passphrase
+would have needed a KDF on top. `relish secret keygen` writes one, in the
+same format as `age-keygen`.
+
+The server builds the export in two pure functions. `collect_export(&DesiredState)`
+copies the configuration out, with every secret still sealed to the cluster.
+It runs inside `council.read_desired`, which hands the closure a borrow of the
+state under its lock, so it must be quick and mustn't await. `seal_secrets`
+then opens each value with its namespace's keys and seals it to the
+operator's, in `spawn_blocking`, because X25519 and the key unwrapping are
+CPU work that shouldn't sit on a runtime thread. Plaintext exists only inside
+that call. Without a key, the same function drops every secret and names it.
+
+The import does the mirror image in `relish`: open each value with the
+operator's private key, seal it to the new cluster's (the namespace's own
+key, when it has one), apply. Before it applies anything it checks that the
+key file's public half is the one `manifest.toml` names, and that every value
+opens with it. A wrong key fails with `wrong key: … is the private key of
+age1…, but this export's secrets are sealed to age1…`, and the new cluster
+stays empty.
+
+One ordering problem hides in there. A namespace with `secret_key = true`
+gets its key from the leader a few seconds after it's applied, and the leader
+re-seals the namespace's values when it does. If the import sealed an app's
+secret to the cluster key just before that, the value would be stranded under
+a key the namespace no longer reads. So the import applies `cluster.toml`
+first and waits until every such namespace has its key before it seals
+anything to it.
+
+### The closure that couldn't return a borrow
+
+`relish` walks every sealed value in a config, in apps, init containers,
+sidecars and jobs, and hands back mutable references so it can replace each
+one in place. The first version used a closure:
+
+```rust
+let sealed = |env: &mut BTreeMap<String, EnvValue>| {
+    env.iter_mut()
+        .filter(|(_, value)| value.is_encrypted())
+        .map(|(key, value)| (key.clone(), value))
+        .collect::<Vec<_>>()
+};
+```
+
+The compiler refused it: "lifetime may not live long enough". A closure's
+signature is inferred, and Rust doesn't infer that the references it returns
+borrow from its argument. It gives the input and the output two unrelated
+lifetimes. A plain `fn` gets the elision rule instead: one reference in, so
+the references out borrow from it. Moving the same body into a nested
+`fn sealed(env: &mut BTreeMap<String, EnvValue>) -> Vec<(String, &mut EnvValue)>`
+fixed it without a single lifetime annotation. In C you'd return the pointers
+and hope; in Go the garbage collector would keep the map alive. Rust wants
+to know which borrow the result came from, and a `fn` tells it.
+
+### Tests
+
+`src/bun/cluster_export.rs` tests the server's passes: every kind goes in
+with apps grouped by namespace, the declared spec wins over the stored one,
+one-shot jobs and hooks are named, a scheduled task array is named rather
+than squeezed, every secret is dropped and named without a key, sealed to it
+with one (in apps, init containers, sidecars and jobs), an unreadable one is
+named, and the JSON answer never holds the plaintext. `src/relish/cluster_export.rs`
+tests the files: the layout, that every file but the manifest is one `relish
+apply` takes, the manifest's format and left-out list, an unknown format and
+a missing manifest refused, a wrong key refused, and `keygen`'s file readable
+by its owner only.
+
+`tests/suite/cluster_export.rs` runs the round trip on two real councils,
+each behind the real API on a loopback port with its own wrapping key. It
+fills the first with two namespaces (one with a quota and its own secret
+key), an app called `web` in each with a sealed secret, a permission, a
+policy and a scheduled job; exports it with and without a key; tries the
+wrong key on the second cluster and checks nothing landed; imports; checks
+the second cluster opens each secret with its own keys; and exports again.
+Without secrets the two exports are equal byte for byte. With them they're
+equal value for value once opened, since age seals at random, and no file of
+either holds the plaintext.
+
+### What we decided not to do
+
+We didn't make it a migration. A tool that reads an old state format and
+writes a new one is exactly the compatibility code the pre-1.0 rule rules
+out, and it would have to know every format we ever shipped.
+
+We didn't test it across a real format bump yet. That needs an old build
+with `relish cluster export`, and the first one is 0.3.6 itself. 0.4.0's
+gate is the first that can export on the release before and import on the
+candidate.
+
+We didn't let `relish apply DIR` read the directory. A sealed export's
+values open with the operator's key, not a cluster's, so applying them as
+they are would deploy apps that fail at launch. The files do apply one by
+one, and each one with sealed values says at its top to use the import.

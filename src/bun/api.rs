@@ -49,6 +49,7 @@ pub(crate) mod audit;
 mod ca;
 mod deploys;
 mod discovery;
+mod export;
 mod faults;
 mod gitops;
 mod identity;
@@ -90,6 +91,7 @@ use deploys::{
     deploys_operations_handler, rollback_handler,
 };
 use discovery::{resolve_all_handler, resolve_handler, routes_handler};
+use export::cluster_export_handler;
 pub use faults::ClusterFaultList;
 use faults::{
     chaos_status_handler, fault_attempts_handler, fault_clear_all_handler, fault_clear_handler,
@@ -931,6 +933,7 @@ pub fn router_with_upgrade(
         .route("/v1/policies", get(policies_handler))
         .route("/v1/policies/audit", get(policy_audit_handler))
         .route("/v1/policies/{name}/delete", post(policy_delete_handler))
+        .route("/v1/cluster/export", post(cluster_export_handler))
         .route("/v1/nodes/decommission", post(node_decommission_handler))
         .route("/v1/placements/{node_id}", get(placements_handler))
         .route("/v1/discovery/retire", post(producer_retirement_handler))

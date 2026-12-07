@@ -321,6 +321,7 @@ fn refuses_system_principal(path: &str) -> bool {
             | "/v1/perimeter/admit"
             | "/v1/identity/sign"
             | "/v1/secret/rotate"
+            | "/v1/cluster/export"
             | "/v1/ca/rotation/prepare"
             | "/v1/ca/rotation/begin"
             | "/v1/ca/rotation/finalize"

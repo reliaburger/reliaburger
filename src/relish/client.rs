@@ -3599,6 +3599,24 @@ impl BunClient {
             .await
     }
 
+    /// Read the cluster's configuration for `relish cluster export`
+    /// (`POST /v1/cluster/export`, #2108): secrets sealed to `seal_to`, or
+    /// left out without it. It changes nothing on the cluster.
+    pub async fn cluster_export(
+        &self,
+        seal_to: Option<&str>,
+    ) -> Result<crate::bun::cluster_export::ClusterExport, RelishError> {
+        let request = crate::bun::cluster_export::ExportRequest {
+            seal_to: seal_to.map(str::to_string),
+        };
+        let body = serde_json::to_string(&request).map_err(RelishError::SerialiseJson)?;
+        let answer = self.post_json("/v1/cluster/export", body).await?;
+        serde_json::from_value(answer).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("failed to parse the export: {error}"),
+        })
+    }
+
     /// Rotate or finalise a secret encryption key: the cluster's, or
     /// `namespace`'s own.
     pub async fn secret_rotate(
