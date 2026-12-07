@@ -17,7 +17,10 @@ attestation that anyone can check with `gh attestation verify`, and the macOS `r
 notarised ([checks a stranger can run](releasing.md#checks-a-stranger-can-run)).
 The limits below are the ones 0.3.5 ships with; the [changelog](../CHANGELOG.md)
 says what changed in each release, and the [roadmap](roadmap.md) tracks
-what comes after it. The [feature status page](https://reliaburger.com/features)
+what comes after it: next is 0.3.6, with the fixes its freeze found, a
+release gate that exercises more features, interactive `relish exec`,
+port-forwarding to an instance, Compose import and a configuration export that
+crosses a format bump. The [feature status page](https://reliaburger.com/features)
 rates every feature Ready, Beta, Alpha or Planned, with its restrictions and open
 issues; its source is [features.toml](features.toml).
 
@@ -64,8 +67,8 @@ workload reads with `envFrom` is copied into its `env`; any other ConfigMap,
 and every Secret, only gets a warning, so those values move into `env` or
 `config_file` by hand.
 `relish import` writes the equivalent TOML if you'd rather keep that, and
-`--strict` fails a CI run on anything it couldn't convert exactly. It reads a
-Docker Compose file too, naming every key it approximated or dropped
+`--strict` fails a CI run on anything it couldn't convert exactly. From
+0.3.6 it reads a Docker Compose file too, naming every key it approximated or dropped
 ([coming from Compose](manual/09_kubernetes.md#coming-from-compose)).
 
 **Clustering without etcd.** Nodes find each other and detect failure with SWIM
