@@ -2087,6 +2087,88 @@ believed it and ran the host cases into the wall. The report now says no
 unless the allowlist is set *and* isolation is off, so those cases skip with a
 reason instead. A capability report that lies is worse than none.
 
+### A drained node that kept taking cron runs
+
+The 0.3.6 rehearsal of the 8-hour soak drained one node for 72 seconds with
+`relish fault node-drain`, and three cron runs landed on it during the drain
+(#2754). In fact every cron run in the snapshot had landed on that node,
+before the drain and during it. Why that one? A cron occurrence is a run of
+one task in one chunk. `plan_grants` serves the emptiest node first and
+breaks ties by name, and on an idle cluster every node is equally empty. So
+the node that sorts first gets every one-chunk run, which is fine, right up
+until that node shouldn't take any work at all.
+
+A drain withdraws the node's readiness: Smoker degrades a critical subsystem
+called `node:chaos-drain`, the node's reports carry that to the leader, and
+the app scheduler stops placing replicas there. Job grants never asked. The
+leader granted chunks to whoever offered free slots, and a drained node still
+offered them. The same was true of a node that reported itself not ready, a
+node whose egress enforcement had degraded, a retired node and a node a bun
+upgrade or OS rollout had cordoned. The scheduler's filter checks all five,
+and the task-array leader checked none.
+
+The fix puts the job path on the scheduler's terms. Each tick the leader
+works out `withheld_nodes`: the nodes whose latest readiness report says not
+ready or whose capability report says egress is degraded (`unready_in`), plus
+the retired and cordoned ones from the desired state. A review caught the
+egress one: our first version only read the readiness report, and the app
+scheduler reads both. It hands
+them to `plan_tick` in `TickInputs::withheld`, which plans each of their
+answers with zero free slots:
+
+```rust
+let quiet: Vec<(NodeId, ArrayProgress)> = for_array
+    .iter()
+    .filter(|(node, progress)| progress.slots > 0 && inputs.withheld.contains(node))
+    .map(|(node, progress)| {
+        (
+            node.clone(),
+            ArrayProgress {
+                slots: 0,
+                ..(*progress).clone()
+            },
+        )
+    })
+    .collect();
+```
+
+`..(*progress).clone()` is struct update syntax: build an `ArrayProgress`
+with `slots` set and every other field taken from a clone of the original.
+The `*` is there because `progress` is a reference to a reference (the
+`iter()` over a `Vec<(NodeId, &ArrayProgress)>` yields `&(NodeId,
+&ArrayProgress)`). Only the free slots change. The node's finished chunks
+still go into the `Sync` write, and the unrunnable and refusing-holder checks
+still read the answer as the node sent it. A drain stops new work. It doesn't
+take back what the node is already running: those chunks finish there and
+count. Disk pressure works the same way, from the node's side.
+
+What if every node is drained? Then the run waits in the queue. Zero slots
+isn't a refusal, so the run never fails as unrunnable; it starts as soon as a
+node is ready again. We considered having drained nodes advertise zero slots
+themselves, the way disk pressure does, and turned it down: a node knows
+about its own drain, but not about a retirement or a rollout's cordon. Those
+live in the leader's desired state. One check on the leader covers all of
+them.
+
+One more choice: a node whose readiness report hasn't reached the leader yet
+isn't withheld. The app scheduler fails closed there, but right after a
+leader change every node is unreported for a moment, and withholding them all
+would stall every job in the cluster for that moment. A node that has really
+gone stops answering syncs anyway, and the silence timeout deals with it.
+
+`a_run_due_while_its_usual_node_is_drained_goes_to_another_ready_node` in
+`src/bun/task_array_leader.rs` plans a one-task run on two idle nodes: the
+first by name gets it, and once that node is withheld the other one does.
+`a_run_waits_while_every_node_is_drained` and
+`a_drained_node_keeps_its_chunks_and_its_results_count` cover the other two
+edges, and
+`withheld_nodes_are_the_unready_the_retired_and_the_cordoned` and
+`unready_nodes_are_those_reporting_not_ready_or_degraded_egress` cover the
+reasons. On a real three-node cluster,
+`a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node`
+degrades `common0`'s readiness the way Smoker does, fires a cron occurrence
+and checks that the run's one chunk was accepted from another node.
+
 ## Short jobs without fresh containers
 
 What does a job that runs for five milliseconds cost? Until now, a whole

@@ -2083,6 +2083,12 @@
   },
   {
     "source": "tests/cluster_task_arrays.rs",
+    "function": "a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
+    "binary": "reliaburger::cluster_task_arrays",
+    "test": "a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node"
+  },
+  {
+    "source": "tests/cluster_task_arrays.rs",
     "function": "hung_worker_api_does_not_stall_other_nodes_arrays",
     "binary": "reliaburger::cluster_task_arrays",
     "test": "hung_worker_api_does_not_stall_other_nodes_arrays"
