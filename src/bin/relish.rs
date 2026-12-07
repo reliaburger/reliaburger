@@ -1015,6 +1015,14 @@ enum Command {
         check: bool,
     },
     /// Convert Kubernetes YAML manifests or a Compose file to Reliaburger TOML.
+    ///
+    /// The TOML goes to stdout and the report (what converted, what it
+    /// approximated, what it dropped) to stderr: `relish import -f
+    /// compose.yaml > stack.toml`, read the report, then `relish apply
+    /// stack.toml`. `relish apply` doesn't read a Compose file itself.
+    ///
+    /// To move a Reliaburger cluster's configuration to another cluster, see
+    /// `relish cluster export` instead.
     #[cfg(feature = "kubernetes")]
     Import {
         /// Kubernetes YAML files, or one Compose file, to import.
@@ -1625,6 +1633,14 @@ enum ClusterAction {
     /// Write the cluster's apps, scheduled jobs, namespaces, permissions
     /// and policies as `relish apply` TOML, to carry them to a fresh
     /// cluster. Changes nothing on the cluster, and says what it left out.
+    ///
+    /// It needs an Admin token for the whole cluster, and a cluster: a
+    /// standalone node has nothing to export. To carry secrets, make a key
+    /// once with `relish secret keygen --out export.key` and pass the
+    /// public key it prints: `relish cluster export prod-export --seal-to
+    /// age1…`. Then, against the new cluster, run `relish cluster import
+    /// prod-export --key export.key`. `relish manual operations` has the
+    /// whole walk.
     Export {
         /// Directory to write; it must be empty or not exist yet.
         directory: PathBuf,
@@ -1634,6 +1650,13 @@ enum ClusterAction {
         seal_to: Option<String>,
     },
     /// Apply a `relish cluster export` directory to this cluster.
+    ///
+    /// It applies to whichever cluster this relish talks to, so check
+    /// `relish status` names the new one first. It takes a token that may
+    /// apply everything in the export (an Admin token on a new cluster).
+    /// `--key` opens sealed secrets and seals each to the new cluster's key;
+    /// a missing or wrong key is refused before anything is applied.
+    /// Running it again is safe, though apps with secrets roll again.
     Import {
         /// The directory `relish cluster export` wrote.
         directory: PathBuf,

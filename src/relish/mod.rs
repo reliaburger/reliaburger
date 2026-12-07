@@ -444,6 +444,15 @@ pub enum RelishError {
     )]
     BackupNotConfirmed { directory: std::path::PathBuf },
 
+    /// A command that reads Reliaburger TOML or Kubernetes YAML was given a
+    /// Docker Compose file, which only `relish import` converts (#2110).
+    #[error(
+        "this is a Docker Compose file, and this command reads Reliaburger TOML or Kubernetes \
+         YAML: convert it with `relish import -f FILE > stack.toml`, review the report, then \
+         use stack.toml"
+    )]
+    ComposeFile,
+
     /// TOML formatting failed.
     #[error("format failed: {0}")]
     FormatFailed(String),

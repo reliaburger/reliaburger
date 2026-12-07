@@ -1228,6 +1228,12 @@ names the offenders, while any stored secret still needs the old key. Plain
 Finalising retires every old key. Nothing else is sealed to them: the root CA
 backup is sealed to you, not to a cluster key (see "The root CA backup").
 
+A fresh cluster has fresh keys, so its nodes can't open the old cluster's
+values. `relish cluster export --seal-to` carries them across sealed to a key
+you make with `relish secret keygen`, and `relish cluster import --key` seals
+each one to the new cluster's key (see "Carrying your configuration to a
+fresh cluster" in `operations`).
+
 ### A key per namespace
 
 By default every namespace shares the cluster key, so a value encrypted for

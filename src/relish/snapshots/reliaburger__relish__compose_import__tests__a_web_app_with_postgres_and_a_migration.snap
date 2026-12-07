@@ -64,5 +64,5 @@ Approximated (review recommended):
 
 Dropped (no Reliaburger equivalent):
   - service/web depends_on db: (service_healthy) Reliaburger starts apps independently: it routes to db only once db passes its health check, and restarts web if it exits, so web must retry until db answers
-  - service/migrate depends_on db: (service_healthy) Reliaburger starts apps independently: it routes to db only once db passes its health check, and restarts migrate if it exits, so migrate must retry until db answers
+  - service/migrate depends_on db: (service_healthy) Reliaburger runs the job without waiting: it routes to db only once db passes its health check, but a run_before job gets one attempt unless it sets max_attempts, so set [job.migrate] max_attempts (up to 10) or make it retry until db answers
   - service/db healthcheck: `pg_isready -U shop` runs a command in the container; Reliaburger health checks are HTTP probes from the node, so add [health] path by hand if the app serves one

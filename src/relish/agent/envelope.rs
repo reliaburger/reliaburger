@@ -527,6 +527,7 @@ impl From<&RelishError> for AgentError {
             }
             RelishError::TestRun(_) => AgentError::new(ErrorCode::Usage, message),
             RelishError::InvalidFlag { .. }
+            | RelishError::ComposeFile
             | RelishError::InvalidName { .. }
             | RelishError::InvalidImageTag { .. } => AgentError::new(ErrorCode::Usage, message),
             RelishError::Manual(_)

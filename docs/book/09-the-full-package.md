@@ -982,6 +982,30 @@ Interpolation. `${POSTGRES_PASSWORD}` and `${PUID:-1000}` are everywhere in real
 
 Ports. A Compose service with no `ports` is still reachable on every port by its neighbours, because they share a bridge network. A Reliaburger app is reachable only on its `port`. The importer could guess 5432 for anything called `postgres`, but a guess that's right nine times in ten is the tenth user's mystery outage. It warns instead, and the TOML is one line short until someone adds it.
 
+#### What a first-time user tripped on
+
+We ran a realistic `compose.yaml` through it the way someone arriving from
+Compose would, and the first thing we typed was `relish apply compose.yaml`.
+It answered with a TOML parse error at `name: shop`, which tells a newcomer
+nothing. `manifest::parse` now checks, only once the TOML has failed, whether
+the text looks like Compose, and says to run `relish import` instead.
+Checking after the failure rather than before means a valid TOML file can
+never be mistaken for Compose.
+
+`looks_like_compose` lives in the importer, which only exists when `relish`
+is built with the `kubernetes` feature. So `is_compose` comes in two
+versions, each behind a `#[cfg(...)]` attribute that the compiler resolves
+before type checking: one calls the importer, the other returns `false`.
+That's how Rust does what C does with `#ifdef`, except that both versions
+must be complete functions with the same signature, and a build without the
+feature doesn't compile the importer at all.
+
+The migration job had a quieter problem. Its `depends_on db` line said
+Reliaburger "restarts migrate if it exits", which is what happens to an app.
+A `run_before` job gets one attempt unless it sets `max_attempts`, so the
+line now says to set one. And a missing file said only `No such file or
+directory`; it names the file now.
+
 ### Export: the reverse direction
 
 `relish export` reads a TOML config and produces multi-document K8s YAML. Each app becomes a Deployment + Service (or DaemonSet). Ingress, HPA, ConfigMap, and Secret resources are added when the relevant config sections exist.
