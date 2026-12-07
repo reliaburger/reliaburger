@@ -175,8 +175,11 @@ impl LiveClient {
     /// builds a new client; the old one, with its pooled connections, is
     /// dropped once the requests still using it finish.
     fn client(&self) -> Client {
-        let serial = self.identity.snapshot().serial;
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read the serial under the lock. Read before it, a caller holding
+        // the old serial could take the lock after another caller had built
+        // for the new one, and build again, dropping that caller's pool.
+        let serial = self.identity.snapshot().serial;
         if built.0 != serial {
             match crate::sesame::mtls::build_live_cluster_http_client(
                 &self.identity,

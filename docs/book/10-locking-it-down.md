@@ -2062,8 +2062,8 @@ struct LiveClient {
 
 impl LiveClient {
     fn client(&self) -> Client {
-        let serial = self.identity.snapshot().serial;
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        let serial = self.identity.snapshot().serial;
         if built.0 != serial {
             match build_live_cluster_http_client(&self.identity, self.crl.clone(), None) {
                 Ok(client) => built.1 = client,
@@ -2078,7 +2078,7 @@ impl LiveClient {
 
 `LiveClient` remembers which leaf, by serial, it built its client for. When a renewal has moved the identity on, the next caller builds a new client and swaps it in. `ClusterHttp::client()` used to return `&Client`, a borrow of the one client it held, and now it returns a `Client` by value. That's cheap: a `reqwest::Client` is a handle around an `Arc`, so cloning one copies a pointer and bumps a count, and every clone shares the same pool. It also means the old pool doesn't vanish under a request using it. A request in flight holds its own clone, and the old pool, with its stale connections, is freed when the last clone is dropped.
 
-Two smaller Rust points. The lock is a `std::sync::Mutex`, not tokio's, because `client()` is a plain synchronous function and the lock is never held across an `.await`. And `lock()` returns a `Result`: if a thread panicked while holding a standard mutex, the mutex is *poisoned*, and `lock()` returns `Err(PoisonError)`. A pair of a serial and a client can't be left half-written, so `PoisonError::into_inner` takes the guard anyway instead of passing the panic on.
+The serial is read after the lock is taken, not before. Read before, a caller that saw the old serial could wait for the lock while another caller built the new client, then find the serials differ and build again, throwing away a pool already in use. Two smaller Rust points. The lock is a `std::sync::Mutex`, not tokio's, because `client()` is a plain synchronous function and the lock is never held across an `.await`. And `lock()` returns a `Result`: if a thread panicked while holding a standard mutex, the mutex is *poisoned*, and `lock()` returns `Err(PoisonError)`. A pair of a serial and a client can't be left half-written, so `PoisonError::into_inner` takes the guard anyway instead of passing the panic on.
 
 The catch is that a caller has to ask for the client per request. The placement reconciler used to take one at startup and keep it for its whole life, along with its pool, so its retirer now borrows the `ClusterHttp` instead. Bun's cluster client and its registry forwarder, which had been sending the `registry leader refused proposal: 403` lines in the same second, both use `ClusterHttp::live`. The server's 403 with `Connection: close` stays, as the backstop for a client we haven't thought of.
 
