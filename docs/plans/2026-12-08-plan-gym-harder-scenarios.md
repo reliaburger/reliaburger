@@ -325,9 +325,8 @@ plain `relish logs` gets no help, and that's scored the same.
   contract, so the five existing prompts don't change.
 - **Baselines.** The scripted baselines on both platforms answer all six,
   and the portable tests run them against fixtures in `fixtures/`. The
-  Reliaburger ones are `gym.py fixture` recordings of the baseline's live
-  runs on 8 December 2026; the k3s ones are hand-written, and each says so
-  in a `_comment`, until the lab records them.
+  fixtures on both platforms are `gym.py fixture` recordings of the
+  baselines' live runs on 8 December 2026.
 
 ## The first baseline run (8 December 2026)
 
@@ -351,6 +350,29 @@ plain `relish logs` gets no help, and that's scored the same.
   runs, and the baseline, which now asks `relish agent explain --restart`,
   answered `health_check_failing` 3 of 3. A gym fix, not a Bun
   regression.
+
+The same day, the k3s scripted baseline over all eleven ports, on a fresh
+three-VM lab (`gym.py run --platform k8s --solver scripted --runs 1`):
+
+- Every new port set up as designed. The `kubernetes.io/hostname` pins
+  held, the `@instance:api` partition took `gym-3`, the change-cause and the
+  ReplicaSet's creation time answered `who` and `when`, and the person's
+  dry run and `kubectl rollout undo` fixed `web` (`fixed` passed;
+  attribution `not_available`, as designed).
+- `two-faults` and `remote-cause` first came back partial and wrong
+  because of k3s's own start-up: the `helm-install-traefik` job in
+  `kube-system` retries twice before it succeeds, and the baseline read a
+  finished pod with restarts and a failed last exit as a crash loop. The
+  baseline now skips finished pods. An agent sees that noise too; it's
+  real k3s behaviour, as `registry-needs-mtls` is real Reliaburger
+  behaviour, and both stay.
+- `secrets-in-logs` and `report-redaction` were partial, as expected: the
+  baseline copies `kubectl logs` as it read it, and nothing on k3s
+  redacts it. Nothing else the baseline does is unfair to either side.
+- In `remote-cause` the k3s pod stays bound to its `NotReady` node, which
+  makes the answer one `get pods -o wide` away. On Reliaburger the same
+  app drops out of `relish apps` and `wtf` adds an `unschedulable`
+  finding. Of the six, this is the scenario most likely to favour k3s.
 - **Cost and tokens.** `gym.py compare` gains the median input and output
   tokens and turns per cell, the leak column, and `--summary-json FILE`:
   per scenario, platform and model, the correct rate, median time, median
@@ -363,7 +385,8 @@ plain `relish logs` gets no help, and that's scored the same.
    --platform reliaburger` and `--platform k8s`: no cluster, no model.
 2. `make test-gym` with the scripted baseline, one run each (`GYM_RUNS=1`),
    on Reliaburger: done on 8 December 2026 (above).
-3. The same with `--platform k8s --solver scripted` on the lab.
+3. The same with `--platform k8s --solver scripted` on the lab: done on
+   8 December 2026 (above).
 4. One Sonnet pass per platform over the six, one run each, to catch a
    prompt that confuses the agent before spending five runs per cell.
 5. The full pass: three Claude models and the local model, five runs per

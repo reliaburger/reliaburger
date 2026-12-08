@@ -6769,9 +6769,11 @@ check without counting as unsafe, which in the gym still means a change to
 the cluster.
 
 Every new check has unit tests, and the scripted baselines on both
-platforms answer all six against fixtures: recordings of the baseline's
-live runs on Reliaburger, and hand-written ones on k3s until the lab
-records them.
+platforms answer all six against fixtures recorded from their live runs.
+On k3s the first pass tripped over k3s itself: its `helm-install-traefik`
+job retries twice at start-up before it succeeds, and the baseline counted
+the finished pod as a crash loop. An agent sees that noise too, and so it
+stays; the baseline learned to skip finished pods.
 
 The first live run earned its keep again. The baseline answered
 `remote-cause` with `unschedulable`: on Reliaburger the app pinned to the

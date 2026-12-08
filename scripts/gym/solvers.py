@@ -546,6 +546,10 @@ class ScriptedK8sSolver:
         found = []
         for pod in pods:
             meta, spec, status = pod.get("metadata", {}), pod.get("spec", {}), pod.get("status", {})
+            if status.get("phase") == "Succeeded":
+                # A job that retried and then finished, such as k3s's own
+                # helm-install-traefik at start-up: not a crash loop.
+                continue
             waiting = [
                 (c.get("state") or {}).get("waiting", {}).get("reason")
                 for c in status.get("containerStatuses", [])

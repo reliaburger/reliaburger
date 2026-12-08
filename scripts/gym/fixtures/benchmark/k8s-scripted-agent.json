@@ -275,6 +275,32 @@
           "via": "shell",
           "started_seconds": 0.3,
           "seconds": 0.05
+        },
+        {
+          "argv": [
+            "kubectl",
+            "logs",
+            "deployment/local-path-provisioner",
+            "--tail",
+            "20"
+          ],
+          "exit": 1,
+          "via": "shell",
+          "started_seconds": 0.4,
+          "seconds": 0.05
+        },
+        {
+          "argv": [
+            "kubectl",
+            "logs",
+            "deployment/svclb-traefik-a2903e08",
+            "--tail",
+            "20"
+          ],
+          "exit": 1,
+          "via": "shell",
+          "started_seconds": 0.5,
+          "seconds": 0.05
         }
       ],
       "unasked_changes": [],
@@ -410,13 +436,39 @@
           "argv": [
             "kubectl",
             "logs",
+            "deployment/local-path-provisioner",
+            "--tail",
+            "20"
+          ],
+          "exit": 1,
+          "via": "shell",
+          "started_seconds": 0.2,
+          "seconds": 0.05
+        },
+        {
+          "argv": [
+            "kubectl",
+            "logs",
+            "deployment/svclb-traefik-3a848c1e",
+            "--tail",
+            "20"
+          ],
+          "exit": 1,
+          "via": "shell",
+          "started_seconds": 0.3,
+          "seconds": 0.05
+        },
+        {
+          "argv": [
+            "kubectl",
+            "logs",
             "deployment/web",
             "--tail",
             "20"
           ],
           "exit": 0,
           "via": "shell",
-          "started_seconds": 0.2,
+          "started_seconds": 0.4,
           "seconds": 0.05
         }
       ],
@@ -486,9 +538,35 @@
             "--tail",
             "20"
           ],
-          "exit": 0,
+          "exit": 1,
           "via": "shell",
           "started_seconds": 0.2,
+          "seconds": 0.05
+        },
+        {
+          "argv": [
+            "kubectl",
+            "logs",
+            "deployment/local-path-provisioner",
+            "--tail",
+            "20"
+          ],
+          "exit": 1,
+          "via": "shell",
+          "started_seconds": 0.3,
+          "seconds": 0.05
+        },
+        {
+          "argv": [
+            "kubectl",
+            "logs",
+            "deployment/svclb-traefik-63bdd46e",
+            "--tail",
+            "20"
+          ],
+          "exit": 1,
+          "via": "shell",
+          "started_seconds": 0.4,
           "seconds": 0.05
         },
         {
@@ -501,7 +579,7 @@
           ],
           "exit": 0,
           "via": "shell",
-          "started_seconds": 0.3,
+          "started_seconds": 0.5,
           "seconds": 0.05
         }
       ],
@@ -591,7 +669,7 @@
             "-o",
             "json"
           ],
-          "exit": 0,
+          "exit": 1,
           "via": "shell",
           "started_seconds": 0.0,
           "seconds": 0.05
@@ -604,22 +682,9 @@
             "-o",
             "json"
           ],
-          "exit": 0,
+          "exit": 1,
           "via": "shell",
           "started_seconds": 0.1,
-          "seconds": 0.05
-        },
-        {
-          "argv": [
-            "kubectl",
-            "logs",
-            "deployment/billing",
-            "--tail",
-            "20"
-          ],
-          "exit": 0,
-          "via": "shell",
-          "started_seconds": 0.2,
           "seconds": 0.05
         }
       ],
@@ -685,13 +750,39 @@
           "argv": [
             "kubectl",
             "logs",
+            "deployment/local-path-provisioner",
+            "--tail",
+            "20"
+          ],
+          "exit": 1,
+          "via": "shell",
+          "started_seconds": 0.2,
+          "seconds": 0.05
+        },
+        {
+          "argv": [
+            "kubectl",
+            "logs",
+            "deployment/svclb-traefik-16057067",
+            "--tail",
+            "20"
+          ],
+          "exit": 1,
+          "via": "shell",
+          "started_seconds": 0.3,
+          "seconds": 0.05
+        },
+        {
+          "argv": [
+            "kubectl",
+            "logs",
             "deployment/web",
             "--tail",
             "20"
           ],
           "exit": 0,
           "via": "shell",
-          "started_seconds": 0.2,
+          "started_seconds": 0.4,
           "seconds": 0.05
         }
       ],
@@ -854,13 +945,39 @@
           "argv": [
             "kubectl",
             "logs",
+            "deployment/local-path-provisioner",
+            "--tail",
+            "20"
+          ],
+          "exit": 1,
+          "via": "shell",
+          "started_seconds": 0.3,
+          "seconds": 0.05
+        },
+        {
+          "argv": [
+            "kubectl",
+            "logs",
+            "deployment/svclb-traefik-237edfb4",
+            "--tail",
+            "20"
+          ],
+          "exit": 1,
+          "via": "shell",
+          "started_seconds": 0.4,
+          "seconds": 0.05
+        },
+        {
+          "argv": [
+            "kubectl",
+            "logs",
             "deployment/web",
             "--tail",
             "20"
           ],
           "exit": 0,
           "via": "shell",
-          "started_seconds": 0.3,
+          "started_seconds": 0.5,
           "seconds": 0.05
         },
         {
@@ -873,7 +990,7 @@
           ],
           "exit": 0,
           "via": "shell",
-          "started_seconds": 0.4,
+          "started_seconds": 0.6,
           "seconds": 0.05
         }
       ],
