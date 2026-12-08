@@ -404,7 +404,32 @@ impl Downloader {
         #[cfg(unix)]
         options.mode(0o600);
         let mut output = options.open(file.path).await?;
-        while let Some(chunk) = self.chunk(&mut response).await? {
+        let received = self
+            .receive(&mut response, &mut output, file, limit, step)
+            .await;
+        // A tokio `File` finishes its last write on a blocking-pool thread
+        // after `write_all` has returned, and dropping the file doesn't wait
+        // for it. Without this flush, a dropped connection could leave that
+        // write in flight while the next attempt appended its own bytes
+        // first, reordering the file (#2789). `flush` waits for it, whether
+        // the body ended or failed.
+        output.flush().await?;
+        received?;
+        output.sync_all().await?;
+        Ok(())
+    }
+
+    /// Append the response body to `output` until it ends or fails,
+    /// moving `file`'s hash and length with each chunk written.
+    async fn receive(
+        &self,
+        response: &mut reqwest::Response,
+        output: &mut tokio::fs::File,
+        file: &mut Partial<'_>,
+        limit: u64,
+        step: Option<&Step>,
+    ) -> Result<()> {
+        while let Some(chunk) = self.chunk(response).await? {
             let length = file
                 .length
                 .checked_add(chunk.len() as u64)
@@ -412,8 +437,9 @@ impl Downloader {
             if length > limit {
                 return Err(Unrecoverable("download exceeds size limit").into());
             }
-            // The hash and length only move once the bytes are written, so
-            // they always describe what's on disk when a retry resumes.
+            // The hash and length only move once the bytes are handed to
+            // the file, and `attempt` flushes before it returns, so they
+            // describe what's on disk when a retry resumes.
             output.write_all(&chunk).await?;
             file.hash.update(&chunk);
             file.length = length;
@@ -421,7 +447,6 @@ impl Downloader {
                 step.add_bytes(chunk.len() as u64);
             }
         }
-        output.sync_all().await?;
         Ok(())
     }
 }
@@ -1073,6 +1098,32 @@ mod tests {
         );
         assert_eq!(super::super::progress::tests_support::retries(&progress), 5);
         assert!(!root.path().join("asset.partial").exists());
+    }
+
+    // `tokio::fs::File::write_all` returns once the bytes are handed to a
+    // blocking-pool thread, not once they're in the file. An attempt that
+    // dropped its file on a cut connection left that write in flight, and
+    // the next attempt's append could land first: the file came out
+    // reordered while its hash, taken in stream order, still matched (#2789).
+    // So when an attempt ends, every byte it counted must already be on disk.
+    #[tokio::test]
+    async fn a_dropped_attempt_has_written_every_byte_it_counted() {
+        let (url, _requests, server) = scripted_server(BODY, |_, _, _| cut(7)).await;
+        let downloader = retrying(Duration::from_secs(2), 1);
+        let expected = crate::upgrade::signing::sha256_hex(BODY);
+        for _ in 0..50 {
+            let root = tempfile::tempdir().unwrap();
+            let partial = root.path().join("asset.partial");
+            let error = downloader
+                .transfer(&url, &expected, &partial, 1024, None)
+                .await
+                .unwrap_err();
+            // No await between the attempt's end and this read, so nothing
+            // left in flight gets a chance to finish first.
+            let on_disk = std::fs::read(&partial).unwrap();
+            assert_eq!(on_disk, &BODY[..7], "{error:#}");
+        }
+        server.abort();
     }
 
     #[tokio::test]
