@@ -52,15 +52,15 @@ pub struct ExplainArgs {
     /// Why this instance restarted: `web-0` or `default__web-0`.
     #[arg(long, value_name = "INSTANCE", conflicts_with_all = ["placement", "refusal", "rules"])]
     pub restart: Option<String>,
-    /// Why this instance (`web-0`) is on its node, or why it has none; given
-    /// an app (`web`), every replica of it, placed or not.
+    /// Why this instance (`web-0`) is on its node, or has none; for an app
+    /// (`web`), every replica.
     #[arg(long, value_name = "INSTANCE|APP", conflicts_with_all = ["refusal", "rules"])]
     pub placement: Option<String>,
     /// Why deploys of this app were refused.
     #[arg(long, value_name = "APP", conflicts_with = "rules")]
     pub refusal: Option<String>,
-    /// Every decision rule: what it means, its evidence and where it's
-    /// decided. Reads only this binary.
+    /// Every decision rule: meaning, evidence and where it's decided. Reads
+    /// only this binary.
     #[arg(long)]
     pub rules: bool,
     /// The namespace of the instance or app.

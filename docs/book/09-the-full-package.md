@@ -1406,6 +1406,27 @@ byte 7, stall after byte 12, ignore the range, answer 503. The retry count
 shows up in the progress line, so a flaky download now reads `resumed at 113.1
 MiB (retry 2)` instead of `[FAIL]`.
 
+That server later caught a bug in the retry itself (#2789). Under the coverage
+build on CI, the test that cuts every connection at byte 7 published a file
+whose last eight bytes read `zstuvwxy` instead of `stuvwxyz`, and the digest
+check had passed. The cause was in how Tokio writes files. Most operating
+systems have no asynchronous file API that Tokio can use, so
+`tokio::fs::File::write_all` copies the bytes into a buffer, hands the real
+write to a blocking-pool thread, and returns `Ok` straight away. The file's
+next operation waits for that write. Dropping the file doesn't: the write
+finishes in the background whenever its thread gets to it. Our attempt wrote
+seven bytes, hit the cut connection and returned its error, dropping the file
+with the write still queued. The next attempt opened the file for appending
+and wrote its one byte, and on a busy machine that byte could land first. The
+running hash had seen the bytes in stream order, so it matched, while the file
+on disk had them in another. Now `attempt` calls `output.flush().await` on every
+exit, success or failure, before it returns, and Tokio's `flush` waits for the
+queued write. A test reads the partial file immediately after a failed attempt,
+with no `.await` in between to let a queued write finish; it found the bytes
+missing in 42 of 50 runs before the fix. In C or Go, `write(2)` has finished
+with your buffer when it returns. Tokio's `write_all` hasn't, so an async file
+needs a `flush` before you trust what's on disk.
+
 The other half of the fix was downloading less. The candidate's `relish` for
 macOS weighed 178 MB, and we assumed debug info. Wrong: since Rust 1.77 a
 release build already strips it. The binary itself told us where the bytes

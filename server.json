@@ -23,7 +23,8 @@
         "context",
         "diagnose",
         "explain",
-        "timeline"
+        "timeline",
+        "report"
       ],
       "transport": "stdio"
     }

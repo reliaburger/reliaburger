@@ -3481,10 +3481,12 @@ anyone can read it forever. So the design starts from what the command
 - **It never posts.** It writes files and prints the `gh` command that would
   post them, as a `next` step with `read_only: false`. The contract says an
   agent asks a human before running one of those.
-- **It makes no network call.** Not to GitHub, not to the cluster. Every piece
-  of evidence is a file the agent already has, usually the JSON another
-  `relish agent` command printed. A command that can't reach anything can't
-  leak anything on the way.
+- **It makes no network call of its own.** Never to GitHub. Evidence is a
+  file the agent already has, usually the JSON another `relish agent` command
+  printed, or, since 0.3.6, an answer the report asks the cluster for with
+  `--collect` ([below](#evidence-the-report-fetches-itself)): read-only, from
+  the cluster the agent already reads. A command that can't reach anything
+  else can't leak anything on the way.
 - **It never overwrites.** `--out` must be new or empty, like `source
   extract`.
 
@@ -3781,6 +3783,133 @@ oversized text refused before anything is written; and the search coming
 first and read-only, with the post last and not. A black-box test in
 `tests/suite/relish_cli.rs` runs the real binary with no network settings and
 checks the three files appear.
+
+### Evidence the report fetches itself
+
+The design above assumed the agent would save each answer to a file and
+pass it with `--evidence`. The agent benchmark
+([#1679](https://github.com/reliaburger/reliaburger/issues/1679)) showed
+otherwise. Of thirteen drafted reports, none passed `--evidence`. Every agent
+copied log lines into `--what-happened` by hand, so the redaction that knows
+an `untrusted` object from prose never saw them, and the manifest said
+`"redactions": {}`. Worse, several agents ran in a sandbox that may run
+`relish` but not write files, and their attempts to save evidence were
+most of the permission denials behind the smaller models' misses. A careful
+pipeline nobody uses protects nobody.
+
+So [#2793](https://github.com/reliaburger/reliaburger/issues/2793) moves the
+fetching into the report. `--collect logs=payments` runs `relish agent logs
+payments` inside the report, and its envelope goes through the same
+scrubber as a file. `diagnose`, `diagnose=APP` and `timeline=APP` do the
+same for their commands. The values parse into an enum, so the report can
+only ever run those four read-only commands:
+
+```rust
+pub enum Collect {
+    Logs(String),
+    Diagnose(Option<String>),
+    Timeline(String),
+}
+```
+
+`#[arg(long, value_parser = collect::parse)]` hands each `--collect` value to
+our own function, which returns `Result<Collect, String>`. clap turns the
+`Err` into a usage error, so `--collect status` fails before anything runs.
+
+Each collected command is built the way an agent would type it,
+`["agent", "logs", "payments"]`, and parsed with the same clap definition,
+so it gets the defaults the command line gives it (`--since 15m`, `--tail
+200`). Then the report calls the command's own function directly:
+`logs::run_with`, `diagnose::run_diagnose_with`, `timeline::run_with`. Why
+not call `agent::run`, the dispatcher? Because `agent::run` calls
+`report::run`, and `report::run` would call `agent::run`. An `async fn`
+compiles to a state machine that holds its callee's state machine inside
+it, so a cycle would be a type that contains itself, of infinite size. Rust
+refuses to compile it unless one call is boxed (`Box::pin`), which puts the
+inner state on the heap. Calling the three functions directly has no cycle,
+and makes the list of what `--collect` can run explicit in the code. Each
+`_with` variant takes the `BunClient` as a parameter, which is also what lets
+a test point it at a fake node.
+
+Asking for an app's logs is asking for its log lines, so `logs=APP` keeps
+them, even though everything else still drops workload log lines unless
+`--include-logs` says otherwise. The scrubber has one flag for that, so the
+collected item flips it for its own walk and puts it back:
+
+```rust
+pub(super) fn json_keeping_logs(&mut self, value: Value, counts: &mut ItemCounts) -> Value {
+    let include_logs = std::mem::replace(&mut self.include_logs, true);
+    let value = self.json(value, counts);
+    self.include_logs = include_logs;
+    value
+}
+```
+
+`std::mem::replace` writes a new value into a place and hands back the old
+one in a single step. Through a `&mut` reference you can't move the old
+value out and leave nothing behind, because the borrow checker never lets a
+place sit uninitialised; `replace` is how you swap instead.
+
+A collected command that fails, because the cluster is down or the app
+doesn't exist, still goes into the bundle as its failure envelope, with a
+warning. That the report couldn't reach the cluster is evidence too. The
+manifest lists collected items as `collected`, by the command line that
+produced them, and its `network` field says the cluster was asked.
+
+`--evidence -` reads standard input, for an agent that pipes one command
+into another. Two details matter. A terminal on standard input would make
+the report wait forever for a human who doesn't know they're being asked, so
+it checks first, with the standard library's `IsTerminal` trait, and refuses.
+And it reads through tokio's `AsyncReadExt::take(MAX_EVIDENCE_BYTES + 1)`,
+which stops one byte past the limit: enough to know the input is too big
+and leave it out, without holding a gigabyte to find out.
+
+Now `report::run` reads the cluster, so it's `async`; the drafting is still
+synchronous file work. The rule that no blocking file call runs on an async
+task (the blocking-rule check in Chapter 15) applies, so the draft moves to
+the blocking pool:
+
+```rust
+let args = args.clone();
+tokio::task::spawn_blocking(move || report(&args, &ReportBuild::current(), gathered))
+```
+
+`spawn_blocking` runs its closure on another thread, so the closure must own
+everything it uses: `move` hands it the clone of the arguments and the
+gathered evidence. A borrow of `args` couldn't go, because the compiler can't
+prove the thread finishes before the caller's `args` does.
+
+### A draft that writes nothing
+
+The other half,
+[#2794](https://github.com/reliaburger/reliaburger/issues/2794), is for the
+MCP-only agent. `report` was excluded from `relish mcp` because it writes
+files, and in the benchmark an agent that only had MCP tools couldn't draft
+a report at all. So `--out -` now writes nothing: no files, not even a
+directory called `-`. The three files come back in the answer, as
+`data.draft.issue_md`, `data.draft.bundle` and `data.draft.manifest`, and
+the post command reads the body from standard input. `data.dir` becomes an
+`Option<String>`, `null` when nothing was written, and `draft` is filled in
+with `printing.then(|| Draft { … })`: `bool::then` runs the closure and wraps
+its result in `Some` when the `bool` is true, and gives `None` otherwise.
+
+Through MCP the report is a tool, but a narrower one than the command, and
+the next section's `tools::NARROWED` says how: `out` is pinned to `-`,
+`evidence` and `patch` are dropped, and text starting with `@` is refused,
+because each of those would read or write a local file on the agent's say.
+`collect` is how an MCP agent gathers evidence. Posting stays the last
+`next` step with `read_only: false`, so the human still runs it.
+
+The tests plant a token, a password, an address and a node name in a
+payments app's logs. A unit test feeds a collected `logs` answer through the
+report and checks the bundle holds the lines, redacted, the manifest counts
+each rule, and no planted string is in any file; a snapshot pins the printed
+envelope. A test against a fake node runs `logs` and `diagnose` for real. In
+`tests/suite/relish_cli.rs` the binary does the same against a stub `bun`,
+pipes evidence into `--evidence -` with `--out -` and checks nothing was
+written, and the MCP tests call the `report` tool, check it returns the issue
+body and the manifest, writes nothing, refuses each file argument, and names
+the post once, as its only step that isn't read-only.
 
 ## The front door
 
@@ -4779,7 +4908,6 @@ reason, in `tools::EXCLUDED`:
 | Command | Why it isn't a tool |
 |---|---|
 | `source extract` | Writes the source tree into a local directory |
-| `report` | Writes a report bundle into local files, for a human to post |
 | `patch` | Builds binaries and starts a throwaway cluster |
 | `upgrade-check` | Fetches release metadata from the internet, and `--metadata` reads any local file |
 | `verify` | Downloads release metadata and binaries from the internet, and its flags read local files |
@@ -4797,6 +4925,16 @@ direction you'd worry about. The guard is the `tools/list` snapshot: a new
 command changes it, the test fails, and accepting the new snapshot is the
 moment someone asks "is this read-only?". If the answer is no, it goes in
 `EXCLUDED` with its reason.
+
+`report` was on this list until 0.3.6, because it writes files. Now it's
+in a second list, `tools::NARROWED`: commands offered with some arguments
+pinned or dropped. The report's `out` is pinned to `-`, so it returns its
+draft and writes nothing, and `evidence`, `patch` and `@file` text, which
+read local files, aren't offered ([#2794](https://github.com/reliaburger/reliaburger/issues/2794)).
+A pin works the way `--namespace`'s does: the property leaves the input
+schema, and the server adds it to every command line it builds. The entry
+also says the draft can quote a collected log line outside an `untrusted`
+object, in `issue_md`, so `--no-logs` leaves the tool out.
 
 Every tool carries MCP's annotations: `readOnlyHint: true`,
 `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: false`,
@@ -7247,10 +7385,11 @@ ride along in every turn, so a twenty-turn run pays for them twenty times.
 
 We measured both before changing anything. The skill an agent loads was
 6,691 bytes, about 1,670 tokens. The tool list a model reads
-(each tool's name, description and input schema) was 9,894 bytes, about
-2,470 tokens, for 14 tools, and the server's instructions another
-568 bytes. The whole `tools/list`, output schemas included, was
-90,395 bytes.
+(each tool's name, description and input schema) was 11,997 bytes, about
+3,000 tokens, for 14 tools, and the server's instructions another 568
+bytes. A good sixth of that list was brand new: `report` had just become a
+tool (#2794), and its form's fields are about 2 KiB on their own, so the
+ceiling test that pinned the list at 10 KiB had gone up to 12.
 
 Three changes, none of which takes away something an agent uses to pick a
 tool:
@@ -7269,18 +7408,22 @@ tool:
   list, and it told a client nothing it didn't have. It's in `EXCLUDED` with
   that reason, and `relish agent schema` still works in a shell.
 
-After them, and with `spec` added, the skill is 5,340 bytes (about
-1,340 tokens) and the tool list a model reads is 8,321 bytes
-(about 2,080 tokens), with the instructions at 649 bytes. The token
-counts are bytes divided by four, the usual rough rate for English and JSON;
-they're for comparing, not billing. Together that's about 17,150 bytes a turn
-down to 14,300, roughly 4,300 tokens to 3,600. The whole `tools/list` went
-from 90,395 bytes to 87,249; its output schemas stayed, for the reason
-above. A few command descriptions got shorter on the way too, because the
-guide's whole answer has to fit in 80 KiB and each description is in it
-twice. The ceiling test that pins the list a model reads came down from 10
-KiB to 9, so the bytes we saved can't quietly come back.
+A fourth change was plain editing: a dozen descriptions said the same thing
+in fewer words (`Skip asking which commit the nodes run`). Some of them had
+to shrink anyway, because the guide's whole answer has to fit in 80 KiB and
+each command's description is in it twice.
 
+After them, with `spec` added and `report` kept, the skill is 5,340 bytes
+(about 1,340 tokens) and the tool list a model reads is 10,118 bytes (about
+2,530 tokens) for 15 tools, with the instructions at 649 bytes. The token
+counts are bytes divided by four, the usual rough rate for English and JSON;
+they're for comparing, not billing. Together that's about 19,250 bytes a turn
+down to 16,100, roughly 4,800 tokens to 4,000, with one more tool than
+before. The ceiling test is back at 10 KiB, so the bytes we saved can't
+quietly come back. The whole `tools/list` is bigger than the list a model
+reads, 94,605 bytes, because its output schemas stayed, for the reason above.
+
+### The tests
 
 `test_scenario.py` loads the six shipped scenarios, substitutes and parses
 every app manifest, checks the plant applies, and refuses each kind of broken
@@ -9480,9 +9623,12 @@ ones, command by command, each with the reason it lost.
   the user. Reading issues means reading text strangers wrote, and that
   belongs with the agent and its guard up, not inside a command whose output
   is meant to be published.
-- **Collecting evidence in `report`.** It could have called `diagnose`
-  itself. Then it would need the network, and the human would have to trust
-  what it fetched instead of reading the files the agent passed.
+- **Collecting evidence in `report`, at first.** It could have called
+  `diagnose` itself, but then it would need the network, and the human
+  would have to trust what it fetched instead of reading the files the agent
+  passed. The benchmark reversed this in 0.3.6: no agent passed a file, so
+  the redaction never ran. `--collect` reads only the cluster, and the
+  manifest names each command it ran.
 - **A pre-filled URL for every report.** Only one under 8 KiB gets one.
 - **Redacting the fingerprint.** It's validated instead, so it can't carry
   anything worth redacting, and it hashes the same everywhere.

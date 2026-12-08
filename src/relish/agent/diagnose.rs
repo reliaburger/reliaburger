@@ -234,8 +234,18 @@ pub struct ManualPointer {
 
 /// Run `relish agent diagnose`.
 pub async fn run_diagnose(args: &DiagnoseArgs, max_bytes: usize, rerun: &str) -> Rendered {
-    let client = BunClient::local().await;
-    let inputs = match wtf::collect(&client, args.app.as_deref()).await {
+    run_diagnose_with(args, &BunClient::local().await, max_bytes, rerun).await
+}
+
+/// [`run_diagnose`] against `client`: `relish agent report --collect` and
+/// the tests pass their own.
+pub async fn run_diagnose_with(
+    args: &DiagnoseArgs,
+    client: &BunClient,
+    max_bytes: usize,
+    rerun: &str,
+) -> Rendered {
+    let inputs = match wtf::collect(client, args.app.as_deref()).await {
         Ok(inputs) => inputs,
         Err(error) => {
             return render_answer::<()>(

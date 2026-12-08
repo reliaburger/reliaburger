@@ -21,8 +21,8 @@ const MAX_FUNCTION_REACH: usize = 200;
 /// The arguments of `relish agent source grep`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct GrepArgs {
-    /// A Rust regular expression (the `regex` crate's syntax), matched
-    /// against one line at a time.
+    /// A Rust regular expression (`regex` crate syntax), matched one line
+    /// at a time.
     pub pattern: String,
     /// Only files matching this glob (`**` crosses directories); one
     /// without `/` matches file names, a directory everything under it.

@@ -52,8 +52,7 @@ pub struct LogsArgs {
     /// Only one stream.
     #[arg(long, value_enum)]
     pub stream: Option<StreamArg>,
-    /// The longest a line may be, in bytes (at least 64); longer ones are
-    /// cut and end in `…[cut]`.
+    /// Longest line in bytes (at least 64); a longer one ends in `…[cut]`.
     #[arg(long, default_value_t = DEFAULT_LINE_BYTES_MAX, value_parser = parse_line_bytes)]
     pub line_bytes: usize,
 }

@@ -40,8 +40,8 @@ pub enum ManualCommand {
     /// One chapter, or one section of it, as Markdown: `diagnostics` or
     /// `diagnostics#SECTION`.
     Show {
-        /// A chapter (its short name, part of it, or part of its title),
-        /// optionally followed by `#` and a section's anchor.
+        /// A chapter (its short name or part of its title), optionally with
+        /// `#` and a section's anchor.
         target: String,
     },
 }
