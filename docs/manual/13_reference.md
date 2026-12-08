@@ -51,7 +51,7 @@ Reading the cluster:
 | `upgrade status` | `scope` (`cluster` or `node`) and the run record as the node keeps it, under `state` |
 | `verify` | the `verdict` (`verified`, `mismatch`, `unknown`), the `reasons`, each node's and `relish`'s `sha256`, `published_sha256`, `hash` and `signature` checks, the `metadata` sources and the `trusted_keys` |
 | `secret pubkey` | `public_key`, and the `namespace` it belongs to |
-| `exec` | `exit_code` and the command's `output`, an `untrusted` object; relish still exits with that code. Always the one-shot exec: `-i` and `-t` are refused |
+| `exec` | `instance` and `node` it ran on, `exit_code` and the command's `output`, an `untrusted` object; relish still exits with that code. Always the one-shot exec: `-i` and `-t` are refused |
 | `port-forward` | once it listens: `local_address`, `namespace`, `app`, `instance`, `node` and `port`; then it serves until stopped |
 
 Changing it:

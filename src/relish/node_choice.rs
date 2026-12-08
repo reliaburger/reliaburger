@@ -100,21 +100,41 @@ pub(crate) async fn choose_node(
         .min_by(|left, right| left.node.cmp(&right.node)))
 }
 
-/// The client for the node `relish exec` runs on: one with a running
-/// instance of `namespace/app`, the one called `instance` when that's given
-/// ([`choose_node`]'s rule).
+/// Where `relish exec` runs its command: one running instance of the app on
+/// one node.
+pub(crate) struct ExecTarget {
+    /// The node's name as the cluster knows it (`local` for a standalone
+    /// node).
+    pub node: String,
+    /// A client whose requests reach that node.
+    pub client: BunClient,
+    /// The instance the command runs in: the one called `--instance`, or
+    /// the lowest id among the node's running ones.
+    pub instance: String,
+}
+
+/// Where `relish exec` runs: a running instance of `namespace/app`, the one
+/// called `instance` when that's given, on the node [`choose_node`]'s rule
+/// picks.
 pub(crate) async fn exec_client(
     entry: &BunClient,
     app: &str,
     namespace: &str,
     instance: Option<&str>,
-) -> Result<BunClient, RelishError> {
+) -> Result<ExecTarget, RelishError> {
     let chosen = choose_node(entry, app, namespace, |candidate| {
         instance.is_none_or(|wanted| candidate.id == wanted)
     })
     .await?;
     chosen
-        .map(|chosen| chosen.client)
+        .and_then(|chosen| {
+            let instance = chosen.instances.into_iter().next()?;
+            Some(ExecTarget {
+                node: chosen.node,
+                client: chosen.client,
+                instance,
+            })
+        })
         .ok_or_else(|| RelishError::ApiError {
             status: 404,
             body: match instance {

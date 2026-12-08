@@ -566,6 +566,8 @@ The flags are `docker exec`'s and `kubectl exec`'s:
 - `--instance` picks one instance by name (see [instance names](#instance-names)).
   Without it, `relish exec` runs in an instance on the node you're connected
   to when that node runs one, and otherwise on the lowest-named node that does.
+  Either way it says where, on stderr, before the command starts:
+  `exec: default__web-1 on node-2`. Your stdout gets only the command's output.
 
 Without `-t`, Ctrl-C ends the session: the command is killed, and `relish`
 exits `130`. Closing the session any other way kills it too: losing the
@@ -578,9 +580,10 @@ saying so.
 Output arrives while the command runs, so a session has no time limit of its
 own. Ask for `-o json` and you get the one-shot answer
 instead: the command runs once with no stdin and no terminal, for at most five
-minutes, and `relish` prints `{app, namespace, command, exit_code, output}`
-once it has exited. The output is at most 1 MiB, stdout first and then stderr;
-past that it's cut, and its last line reads `[output cut at 1 MiB]`. That's
+minutes, and `relish` prints `{app, namespace, command, instance, node,
+exit_code, output}` once it has exited, `instance` and `node` saying where it
+ran. The output is at most 1 MiB, stdout first and then stderr; past that it's
+cut, and its last line reads `[output cut at 1 MiB]`. That's
 what an agent wants, so `-o json` with `-i` or `-t` is refused.
 
 `apply` and `deploy` check the file's syntax and field values locally. In a cluster, the leader checks permission/build namespace references against both the file and namespaces already created. You don't need to repeat a namespace declaration, which could replace its existing budget. `relish lint` works offline, so it requires those references to be declared in the file. Applying a build declaration validates its namespace; use `relish build` to execute the build.

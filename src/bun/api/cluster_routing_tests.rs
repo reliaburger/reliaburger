@@ -1646,12 +1646,16 @@ fn operator_at(cluster: &FakeCluster, entry: usize) -> crate::relish::client::Bu
 
 /// #2682: `relish exec` sent to node-2, which runs `web`, runs there and not
 /// on node-1, the lowest-named node with an instance. Sent to node-3, which
-/// runs none, it falls back to node-1.
+/// runs none, it falls back to node-1. The target names the instance and
+/// the node it ran on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exec_runs_on_the_node_relish_is_connected_to_when_it_has_an_instance() {
     let cluster = web_on_two_of_three_nodes().await;
     let command = ["hostname".to_string()];
-    for (entry, expected) in [(1, "node-2 default__web-1"), (2, "node-1 default__web-0")] {
+    for (entry, node, instance) in [
+        (1, "node-2", "default__web-1"),
+        (2, "node-1", "default__web-0"),
+    ] {
         let target = crate::relish::node_choice::exec_client(
             &operator_at(&cluster, entry),
             "web",
@@ -1660,11 +1664,20 @@ async fn exec_runs_on_the_node_relish_is_connected_to_when_it_has_an_instance() 
         )
         .await
         .unwrap();
+        // What relish names (on stderr and in `-o json`) is where it ran.
+        assert_eq!(target.node, node, "entry node-{}", entry + 1);
+        assert_eq!(target.instance, instance, "entry node-{}", entry + 1);
         let output = target
-            .exec_in("web", "default", &command, None, None)
+            .client
+            .exec_in("web", "default", &command, Some(&target.instance), None)
             .await
             .unwrap();
-        assert_eq!(output.output, expected, "entry node-{}", entry + 1);
+        assert_eq!(
+            output.output,
+            format!("{node} {instance}"),
+            "entry node-{}",
+            entry + 1
+        );
     }
 }
 

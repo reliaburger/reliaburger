@@ -1315,9 +1315,13 @@ app name belongs to the command); `--namespace` scopes the lookup.
 
 **Which instance.** `--instance NAME` names one. Without it, relish uses the
 node it's connected to when that node runs a running instance of the app,
-and otherwise the lowest-named node that does; that node picks any running
-instance of its own (#2682). The request carries the name either way, so the
-node runs it in exactly that instance or answers `404`.
+and otherwise the lowest-named node that does, and takes the lowest running
+instance id there (#2682). The request carries the name either way, so the
+node runs it in exactly that instance or answers `404`. A session prints
+`exec: INSTANCE on NODE` to stderr before it opens, so the line never lands in
+the command's stdout or in the raw-mode terminal; `-o json` carries `instance`
+and `node` in `data`. The node's name comes from the entry node's
+`GET /v1/version` (`node`), or from the node list for another node.
 
 **One-shot (`-o json`, and agents).** `POST /v1/exec/{app}/{namespace}` with
 `{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`
