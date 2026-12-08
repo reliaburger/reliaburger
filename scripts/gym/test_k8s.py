@@ -533,6 +533,15 @@ class Shims(unittest.TestCase):
                                env={**os.environ, "GYM_CALL_LOG": str(directory / "log")})
         self.assertEqual(shown.stdout.strip(), "[]")
 
+    def test_the_shim_hides_the_paths_relish_gym_run_hides(self):
+        # One list for both gyms: `relish gym run` includes the same file.
+        listed = [line.strip() for line in shim.HIDDEN_SOURCE_FILE.read_text().splitlines()
+                  if line.strip() and not line.strip().startswith("#")]
+        self.assertEqual(list(shim.GYM_SOURCE), listed)
+        self.assertEqual(shim.GYM_SOURCE, ("src/relish/gym", "tests/suite/relish_gym.rs",
+                                           "docs/book/19-built-for-agents.md", "docs/testing.md",
+                                           "scripts/gym"))
+
     def test_the_relish_shim_hides_the_gyms_own_files_from_the_source_and_kubectl_isnt_told(self):
         # The gym's description of its scenarios is their answer key (#2799).
         directory = Path(tempfile.mkdtemp())

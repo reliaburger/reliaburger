@@ -277,9 +277,10 @@ class Settings(unittest.TestCase):
         self.assertEqual(plan["solver_settings"]["GYM_CLAUDE_BUDGET_USD"],
                          "claude-opus-5-5=1,claude-sonnet-5-5=0.5,claude-haiku-5-5=0.25")
 
-    def test_the_turn_cap_reaches_the_local_model_wrappers_environment(self):
+    def test_the_turn_cap_reaches_both_wrappers_environments(self):
         plan = self.dry_run("--max-turns", "80")
-        self.assertEqual(plan["solver_settings"], {"GYM_LOCAL_MAX_TURNS": "80"})
+        self.assertEqual(plan["solver_settings"],
+                         {"GYM_LOCAL_MAX_TURNS": "80", "GYM_CLAUDE_MAX_TURNS": "80"})
         for wrong in ("0", "-3", "many"):
             with self.subTest(wrong=wrong), contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit):

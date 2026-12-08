@@ -54,6 +54,14 @@ passed explicitly and recorded in the meta, the same on both platforms
   DEFAULT_BUDGET_USD. A session that reaches its budget ends without an
   answer and scores `no_answer`.
 
+`GYM_CLAUDE_MAX_TURNS` (`gym.py bench --max-turns`, which sets the local
+model's cap too) passes Claude Code's `--max-turns`, a print-mode flag its
+`--help` doesn't list (checked in 2.1.319 and 2.1.334). With none, the
+session has no turn cap and its budget is what stops it. The meta records
+the cap as `max_turns` (null with none), and a session that reaches it ends
+with the result `error_max_turns`, no answer, which the benchmark result
+records as `turn_capped` (#2800).
+
 The session inherits nothing named `CLAUDE*` from the shell that started the
 gym, nor the variables that pick another model or cap its thinking
 (session_env): a gym started from inside a Claude Code session would
@@ -225,6 +233,16 @@ def effort_from(env):
     return effort
 
 
+def max_turns_from(env):
+    """The turn cap a session runs with, GYM_CLAUDE_MAX_TURNS, as Claude Code's argument; None for none."""
+    text = env.get("GYM_CLAUDE_MAX_TURNS")
+    if not text:
+        return None
+    if not text.isdigit() or int(text) < 1:
+        raise SystemExit(f"GYM_CLAUDE_MAX_TURNS={text!r}: give a whole number of turns, at least 1")
+    return str(int(text))
+
+
 def _dollars(text):
     try:
         return float(text) > 0
@@ -284,14 +302,15 @@ def list_cost(model_usage):
 
 def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, platform="reliaburger",
                 mcp_config=None, tools="Bash,Skill", allowed=None, disallowed=None,
-                effort=None):
+                effort=None, max_turns=None):
     """The `claude` command line for one gym session.
 
     `tools`, `allowed` and `disallowed` replace the Reliaburger side's tool
     set, its permissions and its refusals: the website recordings
     (scripts/record/) let the session build and try its patch and write its
     report's files. `effort` adds `--effort`; the gym always passes one
-    (effort_from), and the recordings leave it to Claude Code.
+    (effort_from), and the recordings leave it to Claude Code. `max_turns`
+    adds `--max-turns` (max_turns_from); with none the session has no cap.
     """
     allowed = ALLOWED_TOOLS if allowed is None else allowed
     disallowed = DISALLOWED_TOOLS if disallowed is None else disallowed
@@ -310,11 +329,7 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
             "--json-schema", json.dumps(answer_schema("k8s")),
             "--max-budget-usd", budget,
         ]
-        if effort:
-            argv += ["--effort", effort]
-        if model:
-            argv += ["--model", model]
-        return argv
+        return _with_options(argv, effort, max_turns, model)
     argv = [
         claude, "-p",
         "--output-format", "stream-json", "--verbose",
@@ -330,8 +345,15 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
         "--json-schema", json.dumps(answer_schema()),
         "--max-budget-usd", budget,
     ]
+    return _with_options(argv, effort, max_turns, model)
+
+
+def _with_options(argv, effort, max_turns, model):
+    """`argv` with the settings both platforms take the same way."""
     if effort:
         argv += ["--effort", effort]
+    if max_turns:
+        argv += ["--max-turns", max_turns]
     if model:
         argv += ["--model", model]
     return argv
@@ -419,6 +441,7 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "num_turns": result.get("num_turns"),
         "effort": _flag(argv, "--effort"),
         "budget_usd": float(_flag(argv, "--max-budget-usd")) if "--max-budget-usd" in argv else None,
+        "max_turns": int(_flag(argv, "--max-turns")) if "--max-turns" in argv else None,
         "cost_usd": result.get("total_cost_usd"),
         "cost_source": COST_SOURCE,
         "list_cost_usd": list_cost(result.get("modelUsage")),
@@ -458,7 +481,8 @@ def main():
                                     os.environ["KUBECONFIG"])
     model = os.environ.get("GYM_CLAUDE_MODEL")
     argv = claude_argv(claude, model, budget_from(os.environ, model),
-                       platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ))
+                       platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ),
+                       max_turns=max_turns_from(os.environ))
     started = time.time()
     clock = time.monotonic()
     timed_out = False

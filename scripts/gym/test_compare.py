@@ -89,6 +89,18 @@ class Record(unittest.TestCase):
             "- report-redaction, local-model, qwen-test, Reliaburger: 2 of 5 runs stopped at "
             "the turn cap (30).", text)
 
+    def test_claude_code_runs_cut_off_by_its_turn_cap_are_counted_the_same_way(self):
+        # Claude Code reports reaching `--max-turns` as `error_max_turns`.
+        capped = [run("report-redaction", i, "no_answer", 300, "claude-code") for i in range(1, 6)]
+        for index, entry in enumerate(capped):
+            entry["solver_meta"].update(max_turns=40, result_subtype=(
+                "error_max_turns" if index == 0 else "success"))
+        path = results(self.root / "claude", "reliaburger", "claude_code.py", capped)
+        text = compare.render([path], self.out)
+        self.assertIn(
+            "- report-redaction, Claude Code with `relish` and `relish mcp`, claude-test, Reliaburger: 1 of 5 runs "
+            "stopped at the turn cap (40).", text)
+
     def test_no_run_reading_the_answer_key_is_said_outright(self):
         self.assertIn("## Runs that read the answer key", self.text)
         self.assertIn("- None: no run read the gym's own description of its scenarios.", self.text)

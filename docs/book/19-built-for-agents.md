@@ -6508,7 +6508,12 @@ its digest stay whole, since they name the build, and extraction still
 writes every file, so a patch still builds.
 
 The variable is set by the recording shim, not the runner, so a solver
-can't clear it. And because hiding only helps new runs, the scorer also
+can't clear it. `relish gym run` has a recording `relish` of its own, and
+it sets the variable too, from the same list: one file,
+`scripts/gym/hidden-source.txt`, which the shim reads when it starts and
+the Rust side builds in with `include_str!` (behind the `gym_scenarios`
+cfg, like the scenarios, so a build from the bundle alone hides nothing,
+having nothing to give away). Two copies of a list drift; one file can't. And because hiding only helps new runs, the scorer also
 counts every `relish agent source` call that named one of those paths, or
 a grep whose answer came back from one. It's counted, not scored: the
 verdict is what the answer earned, and the record lists the runs beside it,
@@ -7292,7 +7297,13 @@ took 31 turns and two report runs stopped before they drafted the report
 (#2800). The default is 60 now, `gym.py bench --max-turns` sets it, and
 every run in `benchmark.json` carries `max_turns` and `turn_capped`, so a
 result says what it was allowed as well as what it did. The comparison
-record counts the runs a cap cut off, cell by cell.
+record counts the runs a cap cut off, cell by cell. The same `--max-turns`
+reaches the Claude Code wrapper too, as Claude Code's own `--max-turns`, a
+print-mode flag its `--help` doesn't list. A Claude session that reaches it
+ends with the result `error_max_turns` and no answer, which the result
+records the same way. Without the flag a Claude session has no turn cap,
+only its budget, and its `max_turns` is null rather than a number nobody
+set.
 
 On Kubernetes the question is fairness, so the solver gets exactly what
 Claude Code gets there. Its MCP server is `kubernetes-mcp-server`, started

@@ -28,6 +28,7 @@ installed script names the program and the real binary (`GYM_SHIM_AS`,
 """
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -52,14 +53,13 @@ KUBERNETES_MCP = "kubernetes-mcp-server"
 # that walks through the scenarios, and the testing guide's gym section.
 # Together they're the answer key (#2799), so the shim hides them from every
 # `relish` it runs (RELIABURGER_SOURCE_HIDE), and the scorer counts a run
-# that read one anyway. `scripts/gym/` isn't in the bundle; it's listed so a
-# build that carried it would hide it too.
-GYM_SOURCE = (
-    "src/relish/gym",
-    "tests/suite/relish_gym.rs",
-    "docs/book/19-built-for-agents.md",
-    "docs/testing.md",
-    "scripts/gym",
+# that read one anyway. The list is in hidden-source.txt, which `relish gym
+# run` builds in too, so the two gyms hide the same paths.
+HIDDEN_SOURCE_FILE = Path(__file__).resolve().parent / "hidden-source.txt"
+GYM_SOURCE = tuple(
+    line.strip()
+    for line in HIDDEN_SOURCE_FILE.read_text().splitlines()
+    if line.strip() and not line.strip().startswith("#")
 )
 
 

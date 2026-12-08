@@ -354,7 +354,9 @@ the answer, and removes everything it created before the next run.
 
 The agent is any program. It gets the prompt on stdin and in the file
 `$GYM_PROMPT`, the namespace in `$GYM_NAMESPACE`, a `relish` first on its
-`PATH` that records every call, and its token in `RELIABURGER_TOKEN`. It
+`PATH` that records every call, and its token in `RELIABURGER_TOKEN`. That
+`relish` hides the gym's own code and the docs that describe its scenarios
+from `relish agent source`, since they'd give the answers away. It
 writes one JSON object naming the app, namespace, node and fault kind to
 `$GYM_ANSWER`. A solver written for the repository's `make test-gym` works
 unchanged. `--solver baseline` (the default) runs a scripted playbook built
