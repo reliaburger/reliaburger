@@ -124,7 +124,9 @@ mod trace;
 mod volumes;
 
 use app_stop::{PendingStops, StopPurpose};
-pub use commands::{AgentCommand, ApplyEvent, FaultClearance, LogExecutionSelection};
+pub use commands::{
+    AgentCommand, ApplyEvent, AttachedSession, FaultClearance, LogExecutionSelection,
+};
 pub use consumer::ConsumerUpdate;
 use deploy_ops::{DeployOp, DeployOps, PreparedInstance, RollingInstance};
 use deploy_worker::DeployWorker;

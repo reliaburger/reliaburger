@@ -21,6 +21,7 @@ pub mod discovery_owners;
 pub mod disk_pressure;
 mod egress_owners;
 pub mod events;
+pub mod exec_wire;
 pub mod execution_budget;
 mod fence_file;
 pub mod gpu;

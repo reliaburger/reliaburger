@@ -927,6 +927,14 @@ impl super::Grill for RuncGrill {
         self.owned_exec(instance, command).await
     }
 
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &super::exec_stream::AttachRequest,
+    ) -> Result<super::exec_stream::ExecSession, GrillError> {
+        self.owned_attach(instance, request).await
+    }
+
     async fn follow_logs(
         &self,
         instance: &InstanceId,

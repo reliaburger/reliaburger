@@ -320,7 +320,7 @@ block reaches it within one security refresh (five seconds):
 |--------|----------------|
 | `deploy` | apply, delete and roll back the listed apps, cancel their deploys, create, restore and delete their volume snapshots, and push images to their repositories, with `relish build` or any registry client (see `images-and-volumes`) |
 | `scale` | stop the listed apps |
-| `exec` | `relish exec` and `relish port-forward` into the listed apps |
+| `exec` | `relish exec` (one-shot, or a session with `-i` and `-t`) and `relish port-forward` into the listed apps |
 | `host-exec` | jobs and process workloads that run host commands, apps with a host-path `source` on a volume or `config_file` (each node also needs an allowlist entry, and mounts the resolved path it checked; see `images-and-volumes`), and apps with `[runtime]` knobs (each node also lists each knob; see "Runtime knobs" below) |
 | `fault` | `relish fault` inject and clear on the listed apps; node faults and clearing every fault need it with `apps = ["*"]` and no `namespaces` |
 | `logs` | the listed apps' logs: `relish logs`, follow, WebSocket stream, entries |
@@ -1072,7 +1072,7 @@ What's recorded:
 
 | Area | Actions |
 |------|---------|
-| Workloads | `app.applied`, `app.stopped`, `app.deleted`, `app.exec`, `app.port_forward` (one per tunnelled connection, with its instance and port), `deploy.rolled_back`, `deploy.cancelled`, `snapshot.created`, `snapshot.restored`, `snapshot.deleted` |
+| Workloads | `app.applied`, `app.stopped`, `app.deleted`, `app.exec`, `app.exec_session_started`, `app.exec_session_ended`, `app.port_forward` (one per tunnelled connection, with its instance and port), `deploy.rolled_back`, `deploy.cancelled`, `snapshot.created`, `snapshot.restored`, `snapshot.deleted` |
 | Jobs and builds | `job.submitted`, `job.replayed`, `job.schedule_disabled`, `batch.submitted`, `array.submitted`, `batch.cancelled`, `build.submitted` |
 | The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
 | Policies | `policy.denied`, `policy.deleted`; an apply that writes a policy is `app.applied` with the policy names under `policies` |
@@ -1081,6 +1081,16 @@ What's recorded:
 
 The cluster's own actions (a fault expiring, an expired token being swept)
 are recorded as `system`.
+
+A one-shot `relish exec -o json` is one `app.exec` record. A session (`relish
+exec` at a terminal) is two, written by the node the command runs on:
+`app.exec_session_started` when the command starts and
+`app.exec_session_ended` when it's over. Both name the `instance`, the
+`command` (as a JSON list) and whether it had a terminal (`tty`); the end adds
+the `outcome` (`exited with code 0`, `client disconnected`, `idle for 30
+minutes`, `token revoked or expired`), the `exit_code` and how long it lasted
+(`duration_seconds`). What went through the session, typed or printed, is never
+recorded.
 
 Every record's `principal_kind` says what kind of principal acted, and the
 table's `KIND` column shows it:

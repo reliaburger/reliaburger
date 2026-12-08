@@ -814,6 +814,18 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> Grill for MixedGril
             self.container.exec(id, command).await
         }
     }
+    async fn attach(
+        &self,
+        id: &InstanceId,
+        request: &super::exec_stream::AttachRequest,
+    ) -> Result<super::exec_stream::ExecSession, GrillError> {
+        // As exec: no lifecycle claim, which a long session would hold.
+        if self.selected(id).await?.runtime == RuntimeKind::Process {
+            self.host.attach(id, request).await
+        } else {
+            self.container.attach(id, request).await
+        }
+    }
 }
 
 #[cfg(test)]

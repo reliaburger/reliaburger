@@ -1196,6 +1196,47 @@ impl super::Grill for MockGrill {
             })
     }
 
+    /// An echo session: the command line, then whatever stdin brings, then
+    /// exit code 0 once stdin closes (at once without stdin).
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &super::exec_stream::AttachRequest,
+    ) -> Result<super::exec_stream::ExecSession, GrillError> {
+        use super::exec_stream::{ExecEvent, ExecExit, OutputStream};
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("attach".to_string(), instance.clone()));
+        let (events_tx, events) = tokio::sync::mpsc::channel(super::exec_stream::EVENT_QUEUE);
+        let (stdin_tx, mut stdin) = tokio::sync::mpsc::channel(super::exec_stream::STDIN_QUEUE);
+        let (resize_tx, _resizes) = tokio::sync::mpsc::channel(super::exec_stream::STDIN_QUEUE);
+        let banner = format!("{}\n", request.command.join(" "));
+        tokio::spawn(async move {
+            let output = |bytes: Vec<u8>| ExecEvent::Output {
+                stream: OutputStream::Stdout,
+                bytes,
+            };
+            if events_tx.send(output(banner.into_bytes())).await.is_err() {
+                return;
+            }
+            while let Some(bytes) = stdin.recv().await {
+                if events_tx.send(output(bytes)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = events_tx
+                .send(ExecEvent::Exit(ExecExit { code: Some(0) }))
+                .await;
+        });
+        Ok(super::exec_stream::ExecSession::from_channels(
+            request.stdin.then_some(stdin_tx),
+            request.terminal.map(|_| resize_tx),
+            events,
+            tokio_util::sync::CancellationToken::new(),
+        ))
+    }
+
     async fn rootless_network_record(
         &self,
         _instance: &InstanceId,

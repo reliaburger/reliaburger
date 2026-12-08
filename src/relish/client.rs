@@ -563,7 +563,6 @@ fn checked_name(kind: NameKind, name: &str) -> Result<&str, RelishError> {
     }
 }
 
-/// `{route}/{app}/{namespace}`, with both names checked.
 /// A refused WebSocket handshake as the API's own error, with its status
 /// and body, so a `403` reads like any other refusal.
 fn websocket_refusal(error: tokio_tungstenite::tungstenite::Error) -> RelishError {
@@ -596,6 +595,7 @@ fn forward_query_string(query: &crate::bun::port_forward::ForwardQuery) -> Strin
     encoded.finish()
 }
 
+/// `{route}/{app}/{namespace}`, with both names checked.
 fn app_path(route: &str, app: &str, namespace: &str) -> Result<String, RelishError> {
     Ok(format!(
         "{route}/{}/{}",
@@ -2318,6 +2318,28 @@ impl BunClient {
             })
     }
 
+    /// Open a streaming exec session in a running instance of an app
+    /// (#710). A refusal keeps its HTTP status: `403` for a token that
+    /// can't exec, `404` for an app with no running instance here.
+    pub async fn exec_session(
+        &self,
+        app: &str,
+        namespace: &str,
+        parameters: &crate::bun::exec_wire::SessionParameters,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        RelishError,
+    > {
+        let path = format!(
+            "{}?{}",
+            app_path("/v1/ws/exec", app, namespace)?,
+            parameters.to_query()
+        );
+        self.ws_connect(&path).await
+    }
+
     /// Open an authenticated WebSocket to an agent path.
     pub async fn ws_connect(
         &self,
@@ -2816,8 +2838,24 @@ impl BunClient {
         command: &[String],
         timeout: Option<std::time::Duration>,
     ) -> Result<crate::grill::ExecOutput, RelishError> {
+        self.exec_in(app, namespace, command, None, timeout).await
+    }
+
+    /// [`Self::exec_with_timeout`] in the instance called `instance`, or in
+    /// any running one of the app's on this node when it's `None` (#2682).
+    pub async fn exec_in(
+        &self,
+        app: &str,
+        namespace: &str,
+        command: &[String],
+        instance: Option<&str>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<crate::grill::ExecOutput, RelishError> {
         let url = format!("{}{}", self.base_url, app_path("/v1/exec", app, namespace)?);
         let mut body = serde_json::json!({ "command": command });
+        if let Some(instance) = instance {
+            body["instance"] = instance.into();
+        }
         if let Some(timeout) = timeout {
             body["timeout_seconds"] = timeout.as_secs().max(1).into();
         }

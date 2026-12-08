@@ -840,6 +840,28 @@ fn check_inline_span(
             break;
         } else if is_placeholder(word) {
             path_open = false;
+        } else if word.len() > 2
+            && word.starts_with('-')
+            && !word.starts_with("--")
+            && word[1..].chars().all(|letter| letter.is_ascii_alphabetic())
+        {
+            // Short flags written together (`-it`): each must be a switch.
+            let help = help_text(&path, cache)?;
+            for letter in word[1..].chars() {
+                let flag = format!("-{letter}");
+                match option_takes_value(&help, &flag) {
+                    Some(false) => {}
+                    Some(true) => {
+                        return Err(format!(
+                            "`relish {}`: {flag} takes a value, so it can't be combined in {word}",
+                            path.join(" ")
+                        ));
+                    }
+                    None => {
+                        return Err(format!("`relish {}` has no {flag} option", path.join(" ")));
+                    }
+                }
+            }
         } else if word.starts_with('-') {
             let flag = word.split('=').next().unwrap_or_default();
             let help = help_text(&path, cache)?;
@@ -1490,6 +1512,11 @@ fn inline_spans_check_the_subcommand_and_its_flags_only() {
     assert!(check("relish -o json token list").is_ok());
     assert!(check("relish drain").is_err());
     assert!(check("relish exec --debug").is_err());
+    assert!(
+        check("relish exec -it web -- sh").is_ok(),
+        "switches written together"
+    );
+    assert!(check("relish exec -iz web").is_err());
 
     let spans = inline_spans(
         "test.md",
