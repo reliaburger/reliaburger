@@ -29,6 +29,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub struct Downloader {
     client: reqwest::Client,
     stall: Duration,
+    /// How long a request may take to connect and answer with its status
+    /// line. The same as `stall` outside tests.
+    answer: Duration,
     release_mirror: Option<(String, reqwest::Url)>,
     attempts: u32,
     backoff: Duration,
@@ -79,8 +82,15 @@ impl Downloader {
     /// progress: a slow link is not a broken one, and the caller owns the
     /// overall deadline.
     pub fn new(stall: Duration) -> Result<Self> {
+        Self::with_timeouts(stall, stall)
+    }
+
+    /// Like [`Downloader::new`], but a request may take `answer` to connect
+    /// and send its status line, separately from the body's `stall` limit.
+    /// Tests use it so a busy host can't fail a short stall test at connect.
+    fn with_timeouts(stall: Duration, answer: Duration) -> Result<Self> {
         let client = crate::http_client::builder()
-            .connect_timeout(stall.min(Duration::from_secs(15)))
+            .connect_timeout(answer.min(Duration::from_secs(15)))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 10 {
                     attempt.error("too many download redirects")
@@ -94,6 +104,7 @@ impl Downloader {
         Ok(Self {
             client,
             stall,
+            answer,
             release_mirror: None,
             attempts: ATTEMPTS,
             backoff: BACKOFF,
@@ -154,12 +165,12 @@ impl Downloader {
         if from > 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
         }
-        let response = tokio::time::timeout(self.stall, request.send())
+        let response = tokio::time::timeout(self.answer, request.send())
             .await
             .map_err(|_| {
                 Transient(anyhow::anyhow!(
                     "download server did not answer within {}s",
-                    self.stall.as_secs()
+                    self.answer.as_secs()
                 ))
             })?
             .map_err(Transient::from_reqwest)?;
@@ -511,7 +522,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_accepts_a_file_whose_digest_is_the_known_answer() {
         let (url, _calls, task) = server(b"abc").await;
-        let downloader = Downloader::new(Duration::from_secs(2)).unwrap();
+        let downloader = Downloader::new(NO_STALL).unwrap();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("download");
         downloader
@@ -531,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn release_mirror_fetches_exact_candidate_bytes_and_retains_checksums() {
         let (mirror, calls, task) = server(b"candidate bytes").await;
-        let downloader = Downloader::new(Duration::from_secs(2))
+        let downloader = Downloader::new(NO_STALL)
             .unwrap()
             .with_release_mirror(&"v0.1.0".parse().unwrap(), mirror.trim_end_matches("asset"))
             .unwrap();
@@ -560,7 +571,7 @@ mod tests {
     async fn release_mirror_fetches_metadata_without_rewriting_unrelated_downloads() {
         let (mirror, calls, task) =
             server(br#"{"schema":1,"latest":"v0.1.0","releases":[]}"#).await;
-        let downloader = Downloader::new(Duration::from_secs(2))
+        let downloader = Downloader::new(NO_STALL)
             .unwrap()
             .with_release_mirror(&"v0.1.0".parse().unwrap(), mirror.trim_end_matches("asset"))
             .unwrap();
@@ -598,7 +609,7 @@ mod tests {
             "https://example.com/#fragment",
         ] {
             assert!(
-                Downloader::new(Duration::from_secs(2))
+                Downloader::new(NO_STALL)
                     .unwrap()
                     .with_release_mirror(&"v0.1.0".parse().unwrap(), mirror)
                     .is_err(),
@@ -662,13 +673,22 @@ mod tests {
 
     const BODY: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
+    /// A stall limit for tests that aren't about stalls: long enough that a
+    /// busy or instrumented host never trips it (#2801).
+    const NO_STALL: Duration = Duration::from_secs(30);
+
+    /// How long a test request may take to connect and answer. Only the
+    /// body's stall limit is under test, so the request itself gets as long
+    /// as a starved runtime could need (#2789, #2801).
+    const ANSWER: Duration = Duration::from_secs(30);
+
     #[tokio::test]
     async fn interrupted_download_resumes_from_its_partial_file() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("asset");
         std::fs::write(root.path().join("asset.partial"), &BODY[..10]).unwrap();
         let (url, ranges, server) = range_server(BODY, false).await;
-        let downloader = Downloader::new(Duration::from_secs(2)).unwrap();
+        let downloader = Downloader::new(NO_STALL).unwrap();
         let digest = crate::upgrade::signing::sha256_hex(BODY);
         downloader
             .fetch(&url, &digest, &path, 1024, None)
@@ -686,7 +706,7 @@ mod tests {
         let path = root.path().join("asset");
         std::fs::write(root.path().join("asset.partial"), &BODY[..10]).unwrap();
         let (url, _, server) = range_server(BODY, true).await;
-        let downloader = Downloader::new(Duration::from_secs(2)).unwrap();
+        let downloader = Downloader::new(NO_STALL).unwrap();
         let digest = crate::upgrade::signing::sha256_hex(BODY);
         downloader
             .fetch(&url, &digest, &path, 1024, None)
@@ -703,7 +723,7 @@ mod tests {
         let partial = root.path().join("asset.partial");
         std::fs::write(&partial, b"XXXXXXXXXX").unwrap();
         let (url, ranges, server) = range_server(BODY, false).await;
-        let downloader = Downloader::new(Duration::from_secs(2)).unwrap();
+        let downloader = Downloader::new(NO_STALL).unwrap();
         let digest = crate::upgrade::signing::sha256_hex(BODY);
         assert!(
             downloader
@@ -731,7 +751,7 @@ mod tests {
         let path = root.path().join("asset");
         std::fs::write(root.path().join("asset.partial"), BODY).unwrap();
         let (url, ranges, server) = range_server(BODY, false).await;
-        let downloader = Downloader::new(Duration::from_secs(2)).unwrap();
+        let downloader = Downloader::new(NO_STALL).unwrap();
         let digest = crate::upgrade::signing::sha256_hex(BODY);
         downloader
             .fetch(&url, &digest, &path, 1024, None)
@@ -742,16 +762,21 @@ mod tests {
         assert!(ranges.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    // The server runs on its own worker thread, so a busy client doesn't
+    // delay its chunks (#2801).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_but_steady_downloads_are_not_cut_off() {
         // Each chunk arrives well inside the stall limit, but the whole body
-        // takes several times longer than it; the old whole-request timeout
-        // would have failed this.
+        // takes longer than it; the old whole-request timeout would have
+        // failed this. Each gap leaves 750 ms to spare, so a busy host
+        // doesn't stretch one past the limit.
+        const STALL: Duration = Duration::from_secs(1);
+        const GAP: Duration = Duration::from_millis(250);
         let app = Router::new().route(
             "/asset",
             get(|| async {
                 let chunks = futures_util::stream::iter(BODY.chunks(6)).then(|chunk| async move {
-                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    tokio::time::sleep(GAP).await;
                     Ok::<_, std::io::Error>(chunk)
                 });
                 Body::from_stream(chunks)
@@ -763,7 +788,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("asset");
         let progress = super::super::progress::tests_support::detached_step();
-        let downloader = Downloader::new(Duration::from_millis(150)).unwrap();
+        let downloader = Downloader::with_timeouts(STALL, ANSWER).unwrap();
+        let started = std::time::Instant::now();
         downloader
             .fetch(
                 &format!("http://{address}/asset"),
@@ -774,7 +800,12 @@ mod tests {
             )
             .await
             .unwrap();
+        let took = started.elapsed();
         server.abort();
+        assert!(
+            took > STALL,
+            "the body took {took:?}, inside the stall limit"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), BODY);
         assert_eq!(
             super::super::progress::tests_support::bytes(&progress),
@@ -796,7 +827,9 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("asset");
-        let downloader = retrying(Duration::from_millis(100), 2);
+        // The first ten bytes must arrive inside the stall limit, so it is
+        // a second, not the 100 ms it was (#2801).
+        let downloader = retrying(Duration::from_secs(1), 2);
         let error = downloader
             .fetch(
                 &format!("http://{address}/asset"),
@@ -832,8 +865,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let downloader = retrying(Duration::from_millis(100), 2);
+        // A hang guard only: two 100 ms stalls end it.
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             downloader.fetch(
                 &format!("http://{address}/asset"),
                 &"0".repeat(64),
@@ -994,7 +1028,7 @@ mod tests {
 
     /// A downloader with fast retries, so the tests don't sit in backoff.
     fn retrying(stall: Duration, attempts: u32) -> Downloader {
-        let mut downloader = Downloader::new(stall).unwrap();
+        let mut downloader = Downloader::with_timeouts(stall, ANSWER).unwrap();
         downloader.attempts = attempts;
         downloader.backoff = Duration::from_millis(5);
         downloader
@@ -1017,7 +1051,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("asset");
         let progress = super::super::progress::tests_support::detached_step();
-        retrying(Duration::from_secs(2), 3)
+        retrying(NO_STALL, 3)
             .fetch(
                 &url,
                 &crate::upgrade::signing::sha256_hex(BODY),
@@ -1054,7 +1088,9 @@ mod tests {
         .await;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("asset");
-        retrying(Duration::from_millis(150), 3)
+        // The first attempt's 12 bytes and the retry's whole body must
+        // each arrive inside the stall limit (#2801).
+        retrying(Duration::from_secs(1), 3)
             .fetch(
                 &url,
                 &crate::upgrade::signing::sha256_hex(BODY),
@@ -1085,7 +1121,7 @@ mod tests {
         .await;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("asset");
-        retrying(Duration::from_secs(2), 3)
+        retrying(NO_STALL, 3)
             .fetch(
                 &url,
                 &crate::upgrade::signing::sha256_hex(BODY),
@@ -1111,7 +1147,7 @@ mod tests {
         .await;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("asset");
-        retrying(Duration::from_secs(2), 4)
+        retrying(NO_STALL, 4)
             .fetch(
                 &url,
                 &crate::upgrade::signing::sha256_hex(BODY),
@@ -1139,7 +1175,7 @@ mod tests {
         .await;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("asset");
-        retrying(Duration::from_secs(2), 3)
+        retrying(NO_STALL, 3)
             .fetch(
                 &url,
                 &crate::upgrade::signing::sha256_hex(BODY),
@@ -1169,7 +1205,7 @@ mod tests {
         let (url, requests, server) = scripted_server(BODY, |_, _, _| Reply::Status(503)).await;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("asset");
-        let error = retrying(Duration::from_secs(2), 3)
+        let error = retrying(NO_STALL, 3)
             .fetch(
                 &url,
                 &crate::upgrade::signing::sha256_hex(BODY),
@@ -1192,7 +1228,7 @@ mod tests {
     async fn a_missing_asset_is_not_retried() {
         let (url, requests, server) = scripted_server(BODY, |_, _, _| Reply::Status(404)).await;
         let root = tempfile::tempdir().unwrap();
-        let error = retrying(Duration::from_secs(2), 5)
+        let error = retrying(NO_STALL, 5)
             .fetch(
                 &url,
                 &crate::upgrade::signing::sha256_hex(BODY),
@@ -1216,10 +1252,7 @@ mod tests {
             _ => WHOLE,
         })
         .await;
-        let metadata = retrying(Duration::from_secs(2), 3)
-            .metadata(&url)
-            .await
-            .unwrap();
+        let metadata = retrying(NO_STALL, 3).metadata(&url).await.unwrap();
         server.abort();
         assert_eq!(metadata.schema, 1);
     }
@@ -1227,7 +1260,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_metadata_schema_is_refused() {
         let (url, _, server) = server(br#"{"schema":2,"latest":"v0.1.0","releases":[]}"#).await;
-        let downloader = Downloader::new(std::time::Duration::from_secs(2)).unwrap();
+        let downloader = Downloader::new(NO_STALL).unwrap();
         assert!(downloader.metadata(&url).await.is_err());
         server.abort();
     }
@@ -1238,7 +1271,7 @@ mod tests {
         let path = root.path().join("asset");
         let (url, calls, server) = server(b"verified bytes").await;
         let digest = crate::upgrade::signing::sha256_hex(b"verified bytes");
-        let downloader = Downloader::new(std::time::Duration::from_secs(2)).unwrap();
+        let downloader = Downloader::new(NO_STALL).unwrap();
         downloader
             .fetch(&url, &digest, &path, 1024, None)
             .await
@@ -1259,7 +1292,7 @@ mod tests {
         std::fs::write(&path, b"keep this").unwrap();
         let (url, _, server) = server(b"modified").await;
         let digest = crate::upgrade::signing::sha256_hex(b"expected");
-        let downloader = Downloader::new(std::time::Duration::from_secs(2)).unwrap();
+        let downloader = Downloader::new(NO_STALL).unwrap();
         assert!(
             downloader
                 .fetch(&url, &digest, &path, 1024, None)
@@ -1277,7 +1310,7 @@ mod tests {
         let path = root.path().join("asset");
         let (url, _, server) = server(b"too many bytes").await;
         let digest = crate::upgrade::signing::sha256_hex(b"too many bytes");
-        let downloader = Downloader::new(std::time::Duration::from_secs(2)).unwrap();
+        let downloader = Downloader::new(NO_STALL).unwrap();
         assert!(
             downloader
                 .fetch(&url, &digest, &path, 4, None)
@@ -1291,7 +1324,7 @@ mod tests {
     #[tokio::test]
     async fn remote_plaintext_download_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let downloader = Downloader::new(std::time::Duration::from_secs(2)).unwrap();
+        let downloader = Downloader::new(NO_STALL).unwrap();
         assert!(
             downloader
                 .fetch(
