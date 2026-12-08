@@ -1225,8 +1225,8 @@ pub const MAX_PAYLOAD_ENTRIES: u64 = 300;
 ///
 /// The budget doesn't make every link fast enough. On a slower link or
 /// CPU, a batch that can't be sent within the deadline asks openraft for
-/// half as many entries (#2783), and the send of a single entry outlives
-/// openraft's attempts at it (#2786). What's left is the transport's own
+/// half as many entries (#2783), and a single entry too slow to send within
+/// it is sent on, between openraft's attempts at it (#2786). What's left is the transport's own
 /// 10 s limit on one RPC: an entry of [`MAX_ENTRY_BYTES`] needs about
 /// 27 Mbit/s to cross in time.
 pub const LOG_READ_BUDGET_BYTES: usize = 4 * 1024 * 1024;
@@ -1239,7 +1239,8 @@ pub const LOG_READ_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 /// above the largest entry the council admits on purpose: a placement pass
 /// of 131,072 placements is about 20 MB. An entry this size takes longer
 /// than openraft's 150 ms to cross most links; its send carries on between
-/// openraft's attempts at it, for up to the transport's 10 s (#2786).
+/// openraft's attempts at it, for up to the transport's 10 s (#2786). An
+/// entry slower than that still never arrives.
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 
 /// The length of `value` encoded as JSON, counted without building the
