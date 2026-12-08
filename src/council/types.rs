@@ -1225,8 +1225,9 @@ pub const MAX_PAYLOAD_ENTRIES: u64 = 300;
 ///
 /// The budget doesn't make every link fast enough. On a slower link or
 /// CPU, a batch that can't be sent within the deadline asks openraft for
-/// half as many entries (#2783), and a single entry too slow to send within
-/// it is sent on, between openraft's attempts at it (#2786). What's left is the transport's own
+/// half as many entries (#2783), and a single entry over 256 KiB, or too
+/// slow to send within it, is sent on, between openraft's attempts at it
+/// (#2786). What's left is the transport's own
 /// 10 s limit on one RPC: an entry of [`MAX_ENTRY_BYTES`] needs about
 /// 27 Mbit/s to cross in time.
 pub const LOG_READ_BUDGET_BYTES: usize = 4 * 1024 * 1024;
