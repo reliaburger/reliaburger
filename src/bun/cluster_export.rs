@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn without_a_key_every_secret_is_dropped_and_named_and_the_rest_stays() {
-        let cluster = age::x25519::Identity::generate();
+        let cluster = crate::sesame::age_classic::generate_identity();
         let desired = sealed_app_state(&cluster.to_public().to_string());
         let export = seal_secrets(export(&desired, &[]), &Sealing::LeaveOut).unwrap();
         let api = &export.apps["prod"]["api"];
@@ -565,8 +565,8 @@ mod tests {
 
     #[test]
     fn with_a_key_every_secret_is_sealed_to_it_and_no_plaintext_is_in_the_answer() {
-        let cluster = age::x25519::Identity::generate();
-        let operator = age::x25519::Identity::generate();
+        let cluster = crate::sesame::age_classic::generate_identity();
+        let operator = crate::sesame::age_classic::generate_identity();
         let operator_key = operator.to_public().to_string();
         let desired = sealed_app_state(&cluster.to_public().to_string());
         let identities = BTreeMap::from([("prod".to_string(), vec![cluster])]);
@@ -594,12 +594,14 @@ mod tests {
 
     #[test]
     fn a_secret_no_key_opens_is_named_as_unreadable() {
-        let lost = age::x25519::Identity::generate();
-        let operator = age::x25519::Identity::generate();
+        let lost = crate::sesame::age_classic::generate_identity();
+        let operator = crate::sesame::age_classic::generate_identity();
         let operator_key = operator.to_public().to_string();
         let desired = sealed_app_state(&lost.to_public().to_string());
-        let identities =
-            BTreeMap::from([("prod".to_string(), vec![age::x25519::Identity::generate()])]);
+        let identities = BTreeMap::from([(
+            "prod".to_string(),
+            vec![crate::sesame::age_classic::generate_identity()],
+        )]);
         let export = seal_secrets(
             export(&desired, &[]),
             &Sealing::SealTo {
@@ -617,8 +619,8 @@ mod tests {
 
     #[test]
     fn a_scheduled_jobs_secret_is_sealed_too() {
-        let cluster = age::x25519::Identity::generate();
-        let operator = age::x25519::Identity::generate();
+        let cluster = crate::sesame::age_classic::generate_identity();
+        let operator = crate::sesame::age_classic::generate_identity();
         let operator_key = operator.to_public().to_string();
         let sealed = encrypt_secret(SECRET, &cluster.to_public().to_string()).unwrap();
         let jobs = definitions(&format!(

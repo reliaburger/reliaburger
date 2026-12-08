@@ -67,9 +67,10 @@ fn lock_file_has_no_bincode_and_audit_needs_no_exception_for_it() {
 }
 
 /// RUSTSEC-2024-0370: proc-macro-error is unmaintained. It came in at build
-/// time through age 0.10's i18n-embed-fl 0.7. The age bump (#1026, now at
-/// 0.11.5) moved to i18n-embed-fl 0.9.4, which uses proc-macro-error2, so the lock
-/// file must not pull it back in and the audit needs no exception for it.
+/// time through age 0.10's i18n-embed-fl 0.7. Later age releases (#1026,
+/// #2568) moved to newer i18n-embed-fl releases that use its successors, so
+/// the lock file must not pull it back in and the audit needs no exception for
+/// it.
 #[test]
 fn lock_file_has_no_proc_macro_error_and_audit_needs_no_exception_for_it() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -299,52 +300,55 @@ fn only_dependencies_lock_the_unmaintained_time_crates_and_audit_excuses_only_th
 }
 
 /// RUSTSEC-2026-0620: curve25519-dalek before 5.1.0 can compute a wrong scalar
-/// multiplication on its AVX-512 backend. In 4.1.3 that backend exists only
-/// when the crate is built with a nightly compiler (its build script emits
-/// `cfg(nightly)` only then), and our release builds use stable. Only
-/// x25519-dalek, through age, locks it, and x25519's x-only multiplication
-/// is unaffected anyway. Reliaburger must not depend on curve25519-dalek
-/// itself, nothing may force its backend or an AVX-512 target CPU, and the
-/// exception must go once no curve25519-dalek before 5.1.0 is locked.
+/// multiplication on its AVX-512 backend. Only x25519-dalek 2, through age
+/// 0.11.5, locked 4.1.3, and the audit excused it while it was locked. age
+/// 0.13 moved to x25519-dalek 3 and curve25519-dalek 5 (#2568), so no
+/// vulnerable release may come back and the exception must stay gone.
 #[test]
-fn only_x25519_locks_curve25519_dalek_4_and_audit_excuses_it_only_while_locked() {
+fn lock_file_has_no_curve25519_dalek_before_5_1_and_audit_needs_no_exception_for_it() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
-    let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
-    let packages: Vec<&str> = lock.split("[[package]]").collect();
-    let vulnerable_locked = packages.iter().any(|package| {
-        package.contains("\nname = \"curve25519-dalek\"\n")
-            && (package.contains("\nversion = \"4.") || package.contains("\nversion = \"5.0."))
-    });
-    for package in &packages {
-        let depends = package.contains("\n \"curve25519-dalek\",\n")
-            || package.contains("\n \"curve25519-dalek ");
-        if depends {
-            assert!(
-                package.contains("\nname = \"x25519-dalek\"\n"),
-                "a crate other than x25519-dalek depends on curve25519-dalek:{package}"
-            );
+    for package in lock.split("[[package]]") {
+        if !package.contains("\nname = \"curve25519-dalek\"\n") {
+            continue;
         }
+        let version: Vec<u64> = package
+            .split("\nversion = \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .split('.')
+            .map(|part| part.parse().unwrap())
+            .collect();
+        assert!(
+            version.as_slice() >= [5, 1, 0].as_slice(),
+            "Cargo.lock locks curve25519-dalek {version:?}"
+        );
     }
-    let ignored = audit.contains("\"RUSTSEC-2026-0620\"");
+    let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
     assert!(
-        vulnerable_locked || !ignored,
-        ".cargo/audit.toml ignores RUSTSEC-2026-0620 but Cargo.lock no longer locks curve25519-dalek before 5.1.0"
+        !audit.contains("\"RUSTSEC-2026-0620\""),
+        ".cargo/audit.toml ignores RUSTSEC-2026-0620"
     );
-    let config = std::fs::read_to_string(root.join(".cargo/config.toml")).unwrap_or_default();
-    for forced in ["curve25519_dalek_backend", "target-cpu", "avx512"] {
-        assert!(
-            !config.contains(forced),
-            ".cargo/config.toml sets {forced}, which could select curve25519-dalek's AVX-512 backend"
-        );
-    }
-    for file in ["rust-toolchain", "rust-toolchain.toml"] {
-        let toolchain = std::fs::read_to_string(root.join(file)).unwrap_or_default();
-        assert!(
-            !toolchain.contains("nightly"),
-            "{file} picks nightly, which compiles curve25519-dalek 4's AVX-512 backend"
-        );
-    }
+}
+
+/// RUSTSEC-2026-0173: proc-macro-error2 is unmaintained. It came in at build
+/// time through age 0.11.5's i18n-embed-fl 0.9.4. age 0.13 takes
+/// i18n-embed-fl 0.10, which uses proc-macro-error3 (#2568), so the lock file
+/// must not pull it back in and the audit needs no exception for it.
+#[test]
+fn lock_file_has_no_proc_macro_error2_and_audit_needs_no_exception_for_it() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    assert!(
+        !lock.contains("name = \"proc-macro-error2\""),
+        "Cargo.lock contains proc-macro-error2 again"
+    );
+    let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
+    assert!(
+        !audit.contains("\"RUSTSEC-2026-0173\""),
+        ".cargo/audit.toml still ignores RUSTSEC-2026-0173"
+    );
 }
 
 /// Every exception in `.cargo/audit.toml` carries one review date. The

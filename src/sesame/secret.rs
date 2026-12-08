@@ -41,7 +41,7 @@ pub fn generate_age_keypair(
     wrapping_ikm: &[u8],
     generation: u64,
 ) -> Result<(AgeKeypair, age::x25519::Identity), SecretError> {
-    let identity = age::x25519::Identity::generate();
+    let identity = crate::sesame::age_classic::generate_identity();
     let public_key = identity.to_public().to_string();
     let private_key_str = identity.to_string();
 
@@ -87,8 +87,7 @@ pub fn unwrap_age_identity(
 /// Returns the encrypted value in `ENC[AGE:...]` format, suitable
 /// for embedding in app config files.
 pub fn encrypt_secret(plaintext: &str, public_key: &str) -> Result<String, SecretError> {
-    let recipient: age::x25519::Recipient = public_key
-        .parse()
+    let recipient = super::age_classic::parse_recipient(public_key)
         .map_err(|e| SecretError::EncryptFailed(format!("invalid public key: {e}")))?;
 
     let encryptor =
@@ -233,8 +232,7 @@ pub fn reseal_namespace_values<'a>(
 
 /// Seal data with an age public key (used for sealing the root CA backup).
 pub fn seal_with_age(data: &[u8], public_key: &str) -> Result<Vec<u8>, SecretError> {
-    let recipient: age::x25519::Recipient = public_key
-        .parse()
+    let recipient = super::age_classic::parse_recipient(public_key)
         .map_err(|e| SecretError::EncryptFailed(format!("invalid public key: {e}")))?;
 
     let encryptor =
@@ -287,7 +285,7 @@ mod tests {
     use super::*;
 
     fn test_keypair() -> (age::x25519::Identity, String) {
-        let id = age::x25519::Identity::generate();
+        let id = crate::sesame::age_classic::generate_identity();
         let pk = id.to_public().to_string();
         (id, pk)
     }

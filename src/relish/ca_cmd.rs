@@ -618,7 +618,7 @@ mod tests {
 
     fn identity_file(dir: &Path) -> (age::x25519::Identity, PathBuf) {
         use age::secrecy::ExposeSecret as _;
-        let identity = age::x25519::Identity::generate();
+        let identity = crate::sesame::age_classic::generate_identity();
         let path = dir.join("operator.key");
         fs::write(
             &path,
@@ -769,7 +769,11 @@ mod tests {
         let original = open_backup(&cluster.backup, &by_passphrase(&cluster.passphrase)).unwrap();
         let out = cluster.operator.path().join("exists.age");
         fs::write(&out, "keep me").unwrap();
-        let seal = BackupSeal::Recipient(age::x25519::Identity::generate().to_public().to_string());
+        let seal = BackupSeal::Recipient(
+            crate::sesame::age_classic::generate_identity()
+                .to_public()
+                .to_string(),
+        );
 
         let err = rewrap(&original, &out, &seal, SystemTime::now()).unwrap_err();
         assert!(matches!(err, RelishError::FileExists { .. }), "{err}");

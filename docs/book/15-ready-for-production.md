@@ -2310,6 +2310,30 @@ exception
 unmaintained build-time macro is a better trade than shipping arithmetic with a known
 timing flaw in it, even arithmetic we never call.
 
+Six weeks later the trade came out the other way. In November RustSec flagged
+`curve25519-dalek` 4.1.3, the curve arithmetic under `age`'s X25519 keys
+([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620)): its AVX-512
+backend could compute a wrong scalar multiplication. That backend only compiles on a
+nightly compiler, and we build on stable, so it got a dated exception too. `age` 0.13,
+released on 1 December, moved to `x25519-dalek` 3 and the patched `curve25519-dalek` 5.1,
+and its i18n macros moved from `proc-macro-error2` to `proc-macro-error3`
+([#2568](https://github.com/reliaburger/reliaburger/issues/2568)). One bump removed two
+exceptions. The P-256 code came back with it, but on `crypto-bigint` 0.7.12, the patched
+line, and a test still fails if any locked `crypto-bigint` is older than 0.7.6.
+
+0.13 also marks the X25519 API `#[deprecated]`. That attribute is how a Rust library says
+"this still works, but stop using it": every use compiles, with a warning that names the
+replacement. Our CI denies warnings, so the bump failed to build until we answered it. The
+replacement is post-quantum keys (`age1pq1...`), and a file sealed to one can't be opened by
+an older `age`. Every secret, backup and export key an operator already holds is X25519, so
+switching is a format change, not a refactor, and it's a separate decision. Until then
+`src/sesame/age_classic.rs` is the one module that calls the deprecated API. It starts with
+`#![allow(deprecated)]`: the `!` makes the attribute apply to the whole module it's written
+in, rather than to the next item. The rest of the code calls `generate_identity()` and
+`parse_recipient()`, and a new use of the old API anywhere else still fails the lint.
+Before the bump we sealed a fresh set of fixtures with the 0.11.5 build, as chapter 4
+describes, and checked by hand that 0.11.5 and 0.13 each open what the other seals.
+
 The day 0.2.3's candidate built, RustSec published 13 advisories against `zstd` 0.13, the
 compression crate under Parquet. The fixed `zstd` 0.14 was already in our lockfile, but
 `parquet`, `arrow-ipc` and DataFusion still asked for 0.13, and no DataFusion release yet

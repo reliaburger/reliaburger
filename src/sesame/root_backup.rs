@@ -221,10 +221,8 @@ impl RootBackup {
                 age::Encryptor::with_user_passphrase(passphrase.clone())
             }
             BackupSeal::Recipient(public_key) => {
-                let recipient: age::x25519::Recipient = public_key
-                    .trim()
-                    .parse()
-                    .map_err(|e: &str| RootBackupError::InvalidRecipient(e.to_string()))?;
+                let recipient = super::age_classic::parse_recipient(public_key.trim())
+                    .map_err(|e| RootBackupError::InvalidRecipient(e.to_string()))?;
                 age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
                     .map_err(|e| RootBackupError::SealFailed(e.to_string()))?
             }
@@ -346,7 +344,7 @@ pub fn write_backup(
             }
         }
         BackupDestination::FreshIdentity { path, identity } => {
-            let key = age::x25519::Identity::generate();
+            let key = crate::sesame::age_classic::generate_identity();
             let recipient = key.to_public().to_string();
             let identity_file = format!(
                 "# The age identity that opens the root CA backup {}\n\
@@ -624,7 +622,7 @@ mod tests {
     #[test]
     fn a_recipient_sealed_backup_opens_only_with_its_identity() {
         let backup = root_backup("prod");
-        let identity = age::x25519::Identity::generate();
+        let identity = crate::sesame::age_classic::generate_identity();
         let sealed = backup
             .seal(&BackupSeal::Recipient(identity.to_public().to_string()))
             .unwrap();
@@ -633,7 +631,7 @@ mod tests {
         let opened = RootBackup::open(&sealed, &BackupOpener::Identity(identity)).unwrap();
         assert_eq!(opened, backup);
 
-        let stranger = age::x25519::Identity::generate();
+        let stranger = crate::sesame::age_classic::generate_identity();
         let err = RootBackup::open(&sealed, &BackupOpener::Identity(stranger)).unwrap_err();
         assert!(matches!(err, RootBackupError::OpenFailed(_)), "{err}");
         let err = RootBackup::open(&sealed, &BackupOpener::Passphrase(passphrase(PASSPHRASE)))
@@ -790,7 +788,7 @@ mod tests {
     fn a_recipient_backup_is_written_as_an_age_file_for_that_recipient() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("root.age");
-        let operator = age::x25519::Identity::generate();
+        let operator = crate::sesame::age_classic::generate_identity();
         let seal = BackupSeal::Recipient(operator.to_public().to_string());
         let backup = root_backup("prod");
         write_backup(
@@ -838,7 +836,7 @@ mod tests {
             RootBackup::open(&sealed, &BackupOpener::Identity(key)).unwrap(),
             backup
         );
-        let other = age::x25519::Identity::generate();
+        let other = crate::sesame::age_classic::generate_identity();
         assert!(RootBackup::open(&sealed, &BackupOpener::Identity(other)).is_err());
     }
 

@@ -1241,7 +1241,7 @@ pub fn init_with_throwaway_root(
     node_id: &str,
 ) -> Result<(), RelishError> {
     fs::create_dir_all(dir)?;
-    let identity = age::x25519::Identity::generate();
+    let identity = crate::sesame::age_classic::generate_identity();
     let identity_path = dir.join("throwaway-root-backup.age-identity");
     {
         use age::secrecy::ExposeSecret as _;
@@ -4754,7 +4754,7 @@ fn secret_value_from(reader: impl std::io::Read) -> Result<String, RelishError> 
 pub fn secret_encrypt(pubkey: &str, value: &str, output: OutputFormat) -> Result<(), RelishError> {
     use crate::sesame::secret::encrypt_secret;
 
-    if pubkey.parse::<age::x25519::Recipient>().is_err() {
+    if crate::sesame::age_classic::parse_recipient(pubkey).is_err() {
         return Err(RelishError::InvalidFlag {
             flag: "pubkey".to_string(),
             reason: format!(

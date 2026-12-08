@@ -1659,8 +1659,8 @@ mod tests {
 
     #[test]
     fn encrypted_templates_decrypt_only_with_the_execution_namespaces_keys() {
-        let identity = age::x25519::Identity::generate();
-        let other = age::x25519::Identity::generate();
+        let identity = crate::sesame::age_classic::generate_identity();
+        let other = crate::sesame::age_classic::generate_identity();
         let sealed = crate::sesame::secret::encrypt_secret(
             "private-token",
             &identity.to_public().to_string(),
