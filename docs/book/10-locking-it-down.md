@@ -1600,6 +1600,8 @@ Without the guard, a stray finalise on a scope that only holds read-only keys wo
 
 The API mirrors the same fail-safe instinct: a malformed body to `/v1/secret/rotate` returns `400`, never a silent default rotation. Mutating cluster key state should take a deliberate request, not a typo.
 
+Only the council leader can write the new key, and the handler used to call `council.write` wherever the request landed. A soak in December 2026 (#2701) sent a rotation to node 1 just after a fault had moved the leader to node 2, and every rotate and finalise came back as a `500` "not the leader". The other cluster writes had long forwarded to the leader, so the fix is the same few lines they use: once the body parses, `council_to_forward_to` returns the council when this node doesn't lead, and `forward_to_leader` sends the request on with the caller's own token. The leader repeats every check, including the namespace's "has it opted in?" test, which a follower's replica could answer from stale state.
+
 ### Verify before you retire
 
 The three invariants keep the *window* safe. But the window still ended on trust: finalise deleted the old key as soon as an active replacement existed, taking the operator's word that every stored secret had been re-encrypted. Finalise early — before re-applying an app whose config still carries generation-N ciphertext — and that secret is bricked the moment the key is gone. A guard that trusts the operator isn't a guard.

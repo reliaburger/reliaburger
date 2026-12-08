@@ -2709,6 +2709,7 @@ const LEADER_ONLY_CALLS: &[(&str, &str, &str)] = &[
     ("POST", "/v1/batch/1/cancel", ""),
     ("GET", "/v1/batch/1/results", ""),
     ("GET", "/v1/batch/1/tasks/0/logs", ""),
+    ("POST", "/v1/secret/rotate", ""),
 ];
 
 /// A run's cancel, results and task logs: a node that doesn't hold the run
@@ -3457,6 +3458,49 @@ async fn a_follower_marks_every_request_it_forwards_to_the_leader() {
         seen.iter().all(|(_, _, marked, _)| *marked),
         "every forwarded request carries {LEADER_FORWARDED_HEADER}: {seen:?}"
     );
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #2701: a follower forwards a secret key rotation and its finalise to
+/// the leader, for the cluster key and a namespace's, instead of answering
+/// 500 "not the leader". The namespace check is the leader's too: this
+/// follower's replica has no namespace key, and it doesn't refuse on that.
+#[tokio::test]
+async fn a_follower_forwards_secret_rotation_to_the_leader() {
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let (follower, seen, nodes) = follower_of_a_recording_leader(admin).await;
+
+    let bodies = [
+        "",
+        r#"{"finalize":true}"#,
+        r#"{"namespace":"payments"}"#,
+        r#"{"namespace":"payments","finalize":true}"#,
+    ];
+    for body in bodies {
+        let (status, reply) = send_bounded(
+            follower.clone(),
+            "POST",
+            "/v1/secret/rotate",
+            &admin_key,
+            body,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}: {reply}");
+    }
+    let seen = seen.lock().await.clone();
+    assert_eq!(seen.len(), bodies.len(), "{seen:?}");
+    for ((path, bearer, marked, forwarded), body) in seen.iter().zip(bodies) {
+        assert_eq!(path, "/v1/secret/rotate");
+        assert_eq!(
+            bearer.as_deref(),
+            Some(format!("Bearer {admin_key}").as_str())
+        );
+        assert!(*marked, "a forwarded rotation carries the forwarded mark");
+        assert_eq!(forwarded, body);
+    }
     for node in nodes {
         node.shutdown().await.unwrap();
     }

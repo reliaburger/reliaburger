@@ -1223,7 +1223,9 @@ public key, while the old one keeps decrypting. Re-encrypt your values with the
 new key, re-apply, then run `relish secret rotate --finalize`. It refuses, and
 names the offenders, while any stored secret still needs the old key. Plain
 `secret pubkey` follows the rotation; the offline form reads the file from
-`init`, which still holds the original key.
+`init`, which still holds the original key. Either step works through any
+node: a node that isn't the council leader passes it on to the leader, which
+checks your token again and makes the change.
 
 Finalising retires every old key. Nothing else is sealed to them: the root CA
 backup is sealed to you, not to a cluster key (see "The root CA backup").
