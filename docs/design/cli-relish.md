@@ -1300,6 +1300,29 @@ DONE TOTAL`. A member that didn't answer is a `warning: history incomplete: …`
 line on stderr, so `-o json` stays parseable. Scale events, restarts, alerts
 and actors, and `--since`, are **planned — not yet implemented**.
 
+**`relish agent report`**
+
+Drafts a redacted bug report for a human to post; it never posts. The
+`relish agent` commands are specified in the manual's agent chapter, which
+`relish agent guide` prints; what follows is the report's shape.
+
+- **Out:** `issue.md` (one `###` section per field of the agent-drafted issue
+  form), `bundle.json` (the redacted evidence) and `MANIFEST.json` (every
+  item, its size, and each redaction rule's count), written into `--out`,
+  which must be new or empty. `--out -` writes nothing and returns the three
+  in the envelope as `data.draft` (#2794).
+- **Evidence:** `--evidence FILE` (`-` is standard input, refused when it's a
+  terminal), and `--collect logs=APP | diagnose[=APP] | timeline=APP`, which
+  runs that read-only `relish agent` command in the same process, against the
+  cluster, and redacts its envelope like a file (#2793). `logs=APP` keeps the
+  app's log lines; every other workload log line stays out without
+  `--include-logs`. `--namespace` names the apps' namespace.
+- **Network:** only `--collect`'s read-only cluster requests. Nothing goes to
+  GitHub: the `gh` search and post commands are `next` steps, and the post is
+  `read_only: false`.
+- **Over MCP:** a tool with `out` pinned to `-`, and no `evidence`, `patch`
+  or `@file` text (`tools::NARROWED`), so it reads and writes no local file.
+
 #### Interactive Commands
 
 **`relish exec [-i] [-t] [--instance NAME] <app> [--] <cmd...>`**

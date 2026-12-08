@@ -1162,7 +1162,9 @@ reasons), `verify` (whether every node's `bun` and this `relish` are the
 published release, by SHA-256 and release signature, also as `relish verify`
 for people, with `--metadata` for air-gapped clusters), `patch` (build, test and try a fix on a throwaway cluster), `report`
 (a redacted bug report, with a fingerprint for finding duplicates, for a human
-to read and post; it never posts, and makes no network call), `lease` (`take`,
+to read and post; it never posts, `--collect logs=APP` and its siblings fetch
+and redact evidence from the cluster, `--evidence -` reads standard input, and
+`--out -` writes nothing and returns the draft), `lease` (`take`,
 `renew` and `release` a short lease on an app or a namespace before changing
 it; someone else's is `lease_held`, naming them; `relish lease` is the
 people's side, with `list` and `break`, and `context` lists every lease),
@@ -1190,7 +1192,8 @@ commands as MCP tools over stdio (`claude mcp add reliaburger -- relish mcp`),
 sending a read-only token it makes for itself when the context's is admin,
 derived from the same definitions, with `--toolsets`, `--no-logs` and
 `--namespace` to narrow them; commands that write, build or reach past the
-cluster API aren't tools. Its answers are 8 KiB unless a call asks for more,
+cluster API aren't tools, and `report` is one only as a draft that writes
+nothing. Its answers are 8 KiB unless a call asks for more,
 up to 128 KiB, so a small local model's window holds them; `--max-bytes`
 changes the default. A budget too small for the whole agent guide gets its
 outline, the contents and the sections to read first, and `relish agent
