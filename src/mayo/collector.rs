@@ -9,8 +9,17 @@ use std::path::{Path, PathBuf};
 
 use sysinfo::{Disks, Networks, Pid, System};
 
-use super::job_metrics::CgroupCpu;
+use super::job_metrics::{CgroupCpu, CgroupReading};
 use super::types::MetricKey;
+
+/// Counter of an instance's CFS bandwidth periods (`cpu.stat` `nr_periods`).
+pub const CPU_PERIODS_METRIC: &str = "process_cpu_periods_total";
+/// Counter of the periods in which an instance ran out of CPU quota
+/// (`nr_throttled`).
+pub const CPU_THROTTLED_PERIODS_METRIC: &str = "process_cpu_throttled_periods_total";
+/// Counter of the time an instance spent throttled, in seconds summed over
+/// CPUs (`throttled_usec`).
+pub const CPU_THROTTLED_SECONDS_METRIC: &str = "process_cpu_throttled_seconds_total";
 
 /// Collected metric: a key + value pair ready for insertion into MayoStore.
 pub struct CollectedMetric {
@@ -183,7 +192,7 @@ impl SystemCollector {
             let Some(pid) = instance.pid else { continue };
             let app_label = format!("{}/{}", instance.namespace, instance.app);
             let measured = match instance.cgroup.and_then(|path| cgroups.read(path)) {
-                Some((cpu, memory)) => usage_metrics(pid, &app_label, cpu, memory),
+                Some(reading) => usage_metrics(pid, &app_label, &reading),
                 None => self.collect_process_metrics(pid, &app_label),
             };
             for mut metric in measured {
@@ -287,23 +296,34 @@ fn instance_cgroup(namespace: &str, app: &str, instance: &str) -> Option<PathBuf
     .ok()
 }
 
-/// The two per-instance samples, from a cgroup's reading: CPU only once
-/// there is one to give.
-fn usage_metrics(pid: u32, app_label: &str, cpu: Option<f64>, memory: u64) -> Vec<CollectedMetric> {
+/// The per-instance samples from a cgroup's reading: CPU only once there is
+/// one to give, and the throttling counters only when the group has the cpu
+/// controller (#2847). The counters are stored raw; ratios are rates taken
+/// at query time, so any window can be asked for.
+fn usage_metrics(pid: u32, app_label: &str, reading: &CgroupReading) -> Vec<CollectedMetric> {
     let mut labels = BTreeMap::new();
     labels.insert("app".to_string(), app_label.to_string());
     labels.insert("pid".to_string(), pid.to_string());
+    let sample = |name: &str, value: f64| CollectedMetric {
+        key: MetricKey::with_labels(name, labels.clone()),
+        value,
+    };
     let mut metrics = Vec::new();
-    if let Some(cpu) = cpu {
-        metrics.push(CollectedMetric {
-            key: MetricKey::with_labels("process_cpu_percent", labels.clone()),
-            value: cpu,
-        });
+    if let Some(cpu) = reading.cpu_percent {
+        metrics.push(sample("process_cpu_percent", cpu));
     }
-    metrics.push(CollectedMetric {
-        key: MetricKey::with_labels("process_memory_bytes", labels),
-        value: memory as f64,
-    });
+    metrics.push(sample("process_memory_bytes", reading.memory_bytes as f64));
+    if let Some(throttling) = reading.throttling {
+        metrics.push(sample(CPU_PERIODS_METRIC, throttling.periods as f64));
+        metrics.push(sample(
+            CPU_THROTTLED_PERIODS_METRIC,
+            throttling.throttled_periods as f64,
+        ));
+        metrics.push(sample(
+            CPU_THROTTLED_SECONDS_METRIC,
+            throttling.throttled_usec as f64 / 1e6,
+        ));
+    }
     metrics
 }
 
@@ -609,6 +629,82 @@ mod tests {
             assert_eq!(m.key.labels.get("instance").unwrap(), "web-0");
             assert_eq!(m.key.labels.get("node").unwrap(), "node-a");
         }
+    }
+
+    /// #2847: an instance whose cgroup has the cpu controller reports the
+    /// three CFS bandwidth counters every tick, from its first reading on,
+    /// with the same labels as its CPU and memory. Throttled time is stored
+    /// in seconds, the Prometheus base unit.
+    #[test]
+    fn instance_metrics_store_the_cgroup_throttling_counters() {
+        let cgroup = tempfile::tempdir().unwrap();
+        std::fs::write(cgroup.path().join("memory.current"), "4096\n").unwrap();
+        std::fs::write(
+            cgroup.path().join("cpu.stat"),
+            "usage_usec 1000\nnr_periods 200\nnr_throttled 50\nthrottled_usec 1500000\n",
+        )
+        .unwrap();
+        let collector = SystemCollector::new();
+        let instance = InstanceProcess {
+            cgroup: Some(cgroup.path()),
+            ..process(Some(std::process::id()), "web")
+        };
+        let metrics =
+            collector.collect_instance_metrics(&[instance], "node-a", &mut CgroupCpu::default());
+        assert_eq!(value_of(&metrics, CPU_PERIODS_METRIC), Some(200.0));
+        assert_eq!(value_of(&metrics, CPU_THROTTLED_PERIODS_METRIC), Some(50.0));
+        assert_eq!(value_of(&metrics, CPU_THROTTLED_SECONDS_METRIC), Some(1.5));
+        for name in [
+            CPU_PERIODS_METRIC,
+            CPU_THROTTLED_PERIODS_METRIC,
+            CPU_THROTTLED_SECONDS_METRIC,
+        ] {
+            let metric = metrics
+                .iter()
+                .find(|m| m.key.name.as_str() == name)
+                .unwrap();
+            let labels = &metric.key.labels;
+            assert_eq!(labels.get("app").unwrap(), "prod/web");
+            assert_eq!(labels.get("namespace").unwrap(), "prod");
+            assert_eq!(labels.get("instance").unwrap(), "web-0");
+            assert_eq!(labels.get("node").unwrap(), "node-a");
+            assert_eq!(labels.get("pid").unwrap(), &std::process::id().to_string());
+            assert!(
+                crate::mayo::series::is_counter(name, &Default::default()),
+                "{name} reads as a counter"
+            );
+        }
+    }
+
+    /// A cgroup without the cpu controller, or an instance with no cgroup
+    /// at all (the process runtime, macOS), gives no throttling series.
+    #[test]
+    fn instance_metrics_without_throttling_counters_store_none() {
+        let cgroup = tempfile::tempdir().unwrap();
+        std::fs::write(cgroup.path().join("memory.current"), "4096\n").unwrap();
+        std::fs::write(cgroup.path().join("cpu.stat"), "usage_usec 1000\n").unwrap();
+        let collector = SystemCollector::new();
+        let with_cgroup = InstanceProcess {
+            cgroup: Some(cgroup.path()),
+            ..process(Some(std::process::id()), "web")
+        };
+        let without = process(Some(std::process::id()), "other");
+        let metrics = collector.collect_instance_metrics(
+            &[with_cgroup, without],
+            "node-a",
+            &mut CgroupCpu::default(),
+        );
+        assert!(
+            metrics.iter().all(
+                |m| !m.key.name.as_str().starts_with("process_cpu_throttled")
+                    && m.key.name.as_str() != CPU_PERIODS_METRIC
+            ),
+            "{:?}",
+            metrics
+                .iter()
+                .map(|m| m.key.name.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 
     /// A cgroup that isn't there (a runtime that doesn't place instances in

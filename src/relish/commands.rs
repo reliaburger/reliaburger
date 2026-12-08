@@ -2842,8 +2842,9 @@ pub fn export_k8s(file: &Path, strict: bool, output: OutputFormat) -> Result<(),
 }
 
 /// Show every workload in the cluster with its node, state and latest CPU and
-/// memory. The figures are the last samples the node's metrics collector took
-/// (every few seconds), not a live meter; `-` means no sample yet.
+/// memory, and the percent of its CPU periods throttled. The figures are the
+/// last samples the node's metrics collector took (every few seconds), not a
+/// live meter; `-` means no sample yet.
 pub async fn top(output: OutputFormat) -> Result<(), RelishError> {
     let client = BunClient::default_local();
     let top = client.cluster_top().await?;
@@ -2885,8 +2886,8 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
         return "no workloads running\n".to_string();
     }
     let mut output = format!(
-        "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10}\n",
-        "NODE", "APP", "NAMESPACE", "STATE", "PID", "RESTARTS", "CPU", "MEMORY"
+        "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10} {:>9}\n",
+        "NODE", "APP", "NAMESPACE", "STATE", "PID", "RESTARTS", "CPU", "MEMORY", "THROTTLED"
     );
     for row in rows {
         // A job row stands for many tasks, so it shows their count, not a PID.
@@ -2901,9 +2902,13 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
             .memory_bytes
             .map(format_memory)
             .unwrap_or_else(|| "-".to_string());
+        let throttled = row
+            .cpu_throttled_percent
+            .map(|share| format!("{share:.1}%"))
+            .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(
             output,
-            "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10}",
+            "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10} {:>9}",
             row.node,
             row.instance.app_name,
             row.instance.namespace,
@@ -2911,7 +2916,8 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
             pid,
             row.instance.restart_count,
             cpu,
-            memory
+            memory,
+            throttled
         );
     }
     output
@@ -5683,6 +5689,7 @@ mod tests {
             },
             cpu_percent: cpu,
             memory_bytes: memory,
+            cpu_throttled_percent: None,
             tasks: None,
         }
     }
@@ -5734,6 +5741,30 @@ mod tests {
             ),
             top_row("rb-3", "default__podinfo-0", None, None, None),
         ]));
+    }
+
+    /// #2847: a CPU-limited instance shows the share of its CFS periods
+    /// throttled; one without a cgroup reading shows `-`.
+    #[test]
+    fn top_shows_how_throttled_each_instance_is() {
+        let mut capped = top_row(
+            "rb-1",
+            "default__podinfo-0",
+            Some(2311),
+            Some(25.0),
+            Some(24_117_248),
+        );
+        capped.cpu_throttled_percent = Some(38.2);
+        let mut unlimited = top_row(
+            "rb-2",
+            "default__podinfo-1",
+            Some(2290),
+            Some(3.0),
+            Some(900),
+        );
+        unlimited.cpu_throttled_percent = Some(0.0);
+        let unmeasured = top_row("rb-3", "default__podinfo-2", Some(17), Some(1.0), Some(900));
+        insta::assert_snapshot!(render_top(&[capped, unlimited, unmeasured]));
     }
 
     #[test]

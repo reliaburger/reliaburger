@@ -23,6 +23,12 @@ pub const INSTANCE_LABEL: &str = "instance";
 /// Label naming the node that scraped or collected a sample.
 pub const NODE_LABEL: &str = "node";
 
+/// The derived name `relish metrics` lists for an instance's CPU
+/// throttling: the percent of its CFS periods that ran out of quota,
+/// `100 x rate(process_cpu_throttled_periods_total) /
+/// rate(process_cpu_periods_total)`. Never stored; computed when asked.
+pub const CPU_THROTTLED_PERCENT: &str = "process_cpu_throttled_percent";
+
 /// One instance's view of one metric.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InstanceSeries {
@@ -199,12 +205,16 @@ pub enum ChartKind {
     Rate,
     /// A histogram's mean observation, from its `_sum` and `_count`.
     Mean,
+    /// One counter's rate as a percent of another's (throttled CFS
+    /// periods of all periods).
+    Percent,
 }
 
 /// One line per instance for a gauge or a counter's rate.
 ///
-/// A [`ChartKind::Mean`] chart needs two metrics; see [`mean_chart`]. Given
-/// one here, it draws the values unchanged.
+/// [`ChartKind::Mean`] and [`ChartKind::Percent`] charts need two metrics;
+/// see [`mean_chart`] and [`percent_chart`]. Given one here, they draw the
+/// values unchanged.
 pub fn instance_chart(kind: ChartKind, rows: &[MetricsQueryRow]) -> ChartData {
     align(
         per_instance(rows)
@@ -213,7 +223,7 @@ pub fn instance_chart(kind: ChartKind, rows: &[MetricsQueryRow]) -> ChartData {
                 let label = instance.label();
                 let points = match kind {
                     ChartKind::Rate => rates(&instance.points),
-                    ChartKind::Gauge | ChartKind::Mean => instance.points,
+                    ChartKind::Gauge | ChartKind::Mean | ChartKind::Percent => instance.points,
                 };
                 (label, points)
             })
@@ -237,6 +247,42 @@ pub fn mean_chart(sum_rows: &[MetricsQueryRow], count_rows: &[MetricsQueryRow]) 
                     .map(|sum_rates| ratio(sum_rates, &rates(&count.points)))
                     .unwrap_or_default();
                 (count.label(), means)
+            })
+            .collect(),
+    )
+}
+
+/// Per-instance rates of `numerator` as a percent of `denominator`'s,
+/// matched by instance and node. CPU throttling is
+/// `percent_rates(throttled periods, periods)`: the share of CFS periods
+/// that ran out of quota in each interval. An interval with no periods has
+/// no point.
+pub fn percent_rates(numerator: &InstanceSeries, denominator: &InstanceSeries) -> Vec<Point> {
+    ratio(&rates(&numerator.points), &rates(&denominator.points))
+        .into_iter()
+        .map(|(at, share)| (at, share * 100.0))
+        .collect()
+}
+
+/// One line per instance of `100 x rate(numerator) / rate(denominator)`.
+pub fn percent_chart(
+    numerator_rows: &[MetricsQueryRow],
+    denominator_rows: &[MetricsQueryRow],
+) -> ChartData {
+    let numerators: BTreeMap<(String, Option<String>), InstanceSeries> =
+        per_instance(numerator_rows)
+            .into_iter()
+            .map(|instance| (instance.key(), instance))
+            .collect();
+    align(
+        per_instance(denominator_rows)
+            .into_iter()
+            .map(|denominator| {
+                let points = numerators
+                    .get(&denominator.key())
+                    .map(|numerator| percent_rates(numerator, &denominator))
+                    .unwrap_or_default();
+                (denominator.label(), points)
             })
             .collect(),
     )
@@ -274,6 +320,25 @@ mod tests {
         let chart = mean_chart(&sum, &count);
         assert_eq!(chart.timestamps, vec![20]);
         assert_eq!(chart.series[0].values, vec![Some(0.05)]);
+    }
+
+    /// #2847: CPU throttling as a percent of CFS periods, per instance.
+    #[test]
+    fn a_percent_chart_divides_one_rate_by_another() {
+        let throttled = vec![
+            row(10, "t_total", r#"{"instance":"a"}"#, 0.0),
+            row(20, "t_total", r#"{"instance":"a"}"#, 25.0),
+            row(30, "t_total", r#"{"instance":"a"}"#, 25.0),
+        ];
+        let periods = vec![
+            row(10, "p_total", r#"{"instance":"a"}"#, 0.0),
+            row(20, "p_total", r#"{"instance":"a"}"#, 100.0),
+            row(30, "p_total", r#"{"instance":"a"}"#, 100.0),
+        ];
+        let chart = percent_chart(&throttled, &periods);
+        // No periods ran in the second interval, so it has no point.
+        assert_eq!(chart.timestamps, vec![20]);
+        assert_eq!(chart.series[0].values, vec![Some(25.0)]);
     }
 
     fn row(timestamp: u64, name: &str, labels: &str, value: f64) -> MetricsQueryRow {

@@ -795,7 +795,7 @@ enum Command {
         /// SQL query against the `logs` table.
         sql: String,
     },
-    /// Show every workload on every node, with its latest CPU and memory.
+    /// Show every workload on every node, with its latest CPU, memory and CPU throttling.
     Top,
     /// Show an app's own Prometheus metrics, scraped by the nodes running it.
     ///

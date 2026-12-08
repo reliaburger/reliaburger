@@ -10995,6 +10995,67 @@ async fn the_chart_endpoint_draws_a_histogram_as_mean_latency() {
     shutdown.cancel();
 }
 
+/// #2847: the dashboard's throttling chart is computed at query time from
+/// the two stored period counters: 100 x rate(throttled) / rate(periods).
+#[tokio::test]
+async fn the_chart_endpoint_draws_one_counter_as_a_percent_of_another() {
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let (app, shutdown, _dir) = test_setup_with_timed_metrics(&[
+        (
+            "process_cpu_periods_total",
+            "default/web",
+            "web-0",
+            now - 20,
+            1000.0,
+        ),
+        (
+            "process_cpu_periods_total",
+            "default/web",
+            "web-0",
+            now - 10,
+            1100.0,
+        ),
+        (
+            "process_cpu_throttled_periods_total",
+            "default/web",
+            "web-0",
+            now - 20,
+            300.0,
+        ),
+        (
+            "process_cpu_throttled_periods_total",
+            "default/web",
+            "web-0",
+            now - 10,
+            338.0,
+        ),
+    ])
+    .await;
+    let (status, body) = get(
+        app.clone(),
+        "/v1/metrics/app/web/default/chart?name=process_cpu_throttled_periods_total\
+         &kind=percent&over=process_cpu_periods_total",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let chart: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        chart["timestamps"],
+        serde_json::json!([now - 10]),
+        "{chart}"
+    );
+    assert_eq!(chart["series"][0]["values"], serde_json::json!([38.0]));
+
+    // A percent of nothing is a bad request, not an empty chart.
+    let (status, _) = get(
+        app,
+        "/v1/metrics/app/web/default/chart?name=process_cpu_throttled_periods_total&kind=percent",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn the_app_page_charts_what_the_app_exposes() {
     let (app, shutdown, _dir) = test_setup_with_metrics(&[

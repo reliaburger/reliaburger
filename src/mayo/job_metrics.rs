@@ -328,7 +328,9 @@ impl JobTelemetry {
             for target in &targets {
                 let reading = match target {
                     UsageTarget::Pid(pid) => collector.process_usage(*pid),
-                    UsageTarget::Cgroup(path) => cgroups.read(path),
+                    UsageTarget::Cgroup(path) => cgroups
+                        .read(path)
+                        .map(|reading| (reading.cpu_percent, reading.memory_bytes)),
                 };
                 let Some((cpu, memory)) = reading else {
                     continue;
@@ -367,30 +369,71 @@ pub struct CgroupCpu {
     seen: std::collections::HashSet<PathBuf>,
 }
 
+/// One reading of a cgroup v2 directory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CgroupReading {
+    /// CPU in percent of one core since the previous reading; `None` on the
+    /// first reading or without a `usage_usec`.
+    pub cpu_percent: Option<f64>,
+    /// `memory.current`, in bytes.
+    pub memory_bytes: u64,
+    /// The CFS bandwidth counters, when the group has the cpu controller.
+    pub throttling: Option<CpuThrottling>,
+}
+
+/// The CFS bandwidth counters of a cgroup v2 `cpu.stat`, cumulative since
+/// the group was created. A period is one `cpu.max` window (100 ms in
+/// Reliaburger); a throttled period is one in which the group used its
+/// whole quota and had to wait for the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuThrottling {
+    /// `nr_periods`: periods in which the group had runnable work.
+    pub periods: u64,
+    /// `nr_throttled`: periods that ran out of quota.
+    pub throttled_periods: u64,
+    /// `throttled_usec`: time the group's threads spent throttled, summed
+    /// over CPUs.
+    pub throttled_usec: u64,
+}
+
+/// What the collector uses from a cgroup v2 `cpu.stat`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuStat {
+    /// `usage_usec`: CPU time used, in microseconds.
+    pub usage_usec: Option<u64>,
+    /// The three bandwidth counters, only when all three are there.
+    pub throttling: Option<CpuThrottling>,
+}
+
 impl CgroupCpu {
-    /// CPU percent (`None` on the first reading) and memory in bytes, or
-    /// `None` when the group is gone.
+    /// The group's CPU, memory and throttling counters, or `None` when the
+    /// group is gone. A missing or partial `cpu.stat` leaves CPU and
+    /// throttling empty; it isn't an error.
     // cgroupfs is an in-memory kernel interface, like /proc: reading it
     // never waits on a disk, so this is fine on the collection task.
-    pub fn read(&mut self, path: &Path) -> Option<(Option<f64>, u64)> {
-        let memory = std::fs::read_to_string(path.join("memory.current"))
+    pub fn read(&mut self, path: &Path) -> Option<CgroupReading> {
+        let memory_bytes = std::fs::read_to_string(path.join("memory.current"))
             .ok()?
             .trim()
             .parse::<u64>()
             .ok()?;
-        let usage = std::fs::read_to_string(path.join("cpu.stat"))
-            .ok()
-            .and_then(|stat| parse_usage_usec(&stat));
+        let stat = std::fs::read_to_string(path.join("cpu.stat"))
+            .map(|stat| parse_cpu_stat(&stat))
+            .unwrap_or_default();
         let now = Instant::now();
         self.seen.insert(path.to_path_buf());
-        let cpu = usage.and_then(|usage| {
+        let cpu_percent = stat.usage_usec.and_then(|usage| {
             let previous = self.previous.insert(path.to_path_buf(), (now, usage));
             let (then, before) = previous?;
             let elapsed = now.duration_since(then).as_micros();
             (elapsed > 0 && usage >= before)
                 .then(|| (usage - before) as f64 * 100.0 / elapsed as f64)
         });
-        Some((cpu, memory))
+        Some(CgroupReading {
+            cpu_percent,
+            memory_bytes,
+            throttling: stat.throttling,
+        })
     }
 
     /// Drop the readings of every group not read since the last call.
@@ -400,11 +443,40 @@ impl CgroupCpu {
     }
 }
 
-/// The `usage_usec` line of a cgroup v2 `cpu.stat`.
-fn parse_usage_usec(stat: &str) -> Option<u64> {
-    stat.lines()
-        .find_map(|line| line.strip_prefix("usage_usec "))
-        .and_then(|value| value.trim().parse().ok())
+/// The lines of a cgroup v2 `cpu.stat` the collector uses. Throttling is
+/// present only when all three of its counters parse: the kernel writes
+/// them only for a group with the cpu controller enabled, and a zero for a
+/// missing one would read as "never throttled".
+pub fn parse_cpu_stat(stat: &str) -> CpuStat {
+    let mut usage_usec = None;
+    let mut periods = None;
+    let mut throttled_periods = None;
+    let mut throttled_usec = None;
+    for line in stat.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let slot = match key {
+            "usage_usec" => &mut usage_usec,
+            "nr_periods" => &mut periods,
+            "nr_throttled" => &mut throttled_periods,
+            "throttled_usec" => &mut throttled_usec,
+            _ => continue,
+        };
+        *slot = value.trim().parse::<u64>().ok();
+    }
+    let throttling = match (periods, throttled_periods, throttled_usec) {
+        (Some(periods), Some(throttled_periods), Some(throttled_usec)) => Some(CpuThrottling {
+            periods,
+            throttled_periods,
+            throttled_usec,
+        }),
+        _ => None,
+    };
+    CpuStat {
+        usage_usec,
+        throttling,
+    }
 }
 
 #[cfg(test)]
@@ -613,13 +685,53 @@ mod tests {
         assert_eq!(bucket("+Inf"), Some(3.0));
     }
 
+    /// A cgroup v2 `cpu.stat` with the cpu controller enabled, as a 6.x
+    /// kernel writes it.
+    const FULL_CPU_STAT: &str = "usage_usec 1500\nuser_usec 1000\nsystem_usec 500\n\
+        core_sched.force_idle_usec 0\nnr_periods 120\nnr_throttled 30\n\
+        throttled_usec 2500000\nnr_bursts 0\nburst_usec 0\n";
+
     #[test]
     fn cpu_stat_usage_is_parsed() {
+        assert_eq!(parse_cpu_stat(FULL_CPU_STAT).usage_usec, Some(1500));
+        assert_eq!(parse_cpu_stat("user_usec 1\n").usage_usec, None);
+    }
+
+    /// #2847: the three CFS bandwidth counters, read every tick.
+    #[test]
+    fn cpu_stat_throttling_counters_are_parsed() {
         assert_eq!(
-            parse_usage_usec("usage_usec 1500\nuser_usec 1000\nsystem_usec 500\n"),
-            Some(1500)
+            parse_cpu_stat(FULL_CPU_STAT).throttling,
+            Some(CpuThrottling {
+                periods: 120,
+                throttled_periods: 30,
+                throttled_usec: 2_500_000,
+            })
         );
-        assert_eq!(parse_usage_usec("user_usec 1\n"), None);
+    }
+
+    /// A group without the cpu controller (its parent didn't delegate it)
+    /// has only the usage lines: no throttling, and no error.
+    #[test]
+    fn cpu_stat_without_the_cpu_controller_has_no_throttling() {
+        let stat = parse_cpu_stat("usage_usec 1500\nuser_usec 1000\nsystem_usec 500\n");
+        assert_eq!(stat.usage_usec, Some(1500));
+        assert_eq!(stat.throttling, None);
+    }
+
+    /// A partial or garbled file gives no throttling rather than zeros: a
+    /// zero would read as "never throttled", which nothing measured.
+    #[test]
+    fn a_partial_cpu_stat_has_no_throttling() {
+        for partial in [
+            "",
+            "nr_periods 10\nnr_throttled 2\n",
+            "nr_periods 10\nthrottled_usec 9\n",
+            "nr_periods ten\nnr_throttled 2\nthrottled_usec 9\n",
+            "nr_periods 10\nnr_throttled 2\nthrottled_usec",
+        ] {
+            assert_eq!(parse_cpu_stat(partial).throttling, None, "{partial:?}");
+        }
     }
 
     #[test]
@@ -628,13 +740,43 @@ mod tests {
         std::fs::write(directory.path().join("memory.current"), "4096\n").unwrap();
         std::fs::write(directory.path().join("cpu.stat"), "usage_usec 1000\n").unwrap();
         let mut cgroups = CgroupCpu::default();
-        assert_eq!(cgroups.read(directory.path()), Some((None, 4096)));
+        let first = cgroups.read(directory.path()).unwrap();
+        assert_eq!((first.cpu_percent, first.memory_bytes), (None, 4096));
         std::thread::sleep(std::time::Duration::from_millis(5));
         std::fs::write(directory.path().join("cpu.stat"), "usage_usec 3000\n").unwrap();
-        let (cpu, memory) = cgroups.read(directory.path()).unwrap();
-        assert_eq!(memory, 4096);
-        assert!(cpu.is_some_and(|cpu| cpu > 0.0), "{cpu:?}");
+        let second = cgroups.read(directory.path()).unwrap();
+        assert_eq!(second.memory_bytes, 4096);
+        assert!(
+            second.cpu_percent.is_some_and(|cpu| cpu > 0.0),
+            "{second:?}"
+        );
+        assert_eq!(second.throttling, None);
         assert_eq!(cgroups.read(&directory.path().join("gone")), None);
+    }
+
+    /// A group with `memory.current` but no `cpu.stat` is still measured
+    /// for memory, with neither CPU nor throttling.
+    #[test]
+    fn a_cgroup_without_cpu_stat_still_reads_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("memory.current"), "4096\n").unwrap();
+        let reading = CgroupCpu::default().read(directory.path()).unwrap();
+        assert_eq!(reading.memory_bytes, 4096);
+        assert_eq!(reading.cpu_percent, None);
+        assert_eq!(reading.throttling, None);
+    }
+
+    #[test]
+    fn a_cgroup_reading_carries_its_throttling_counters() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("memory.current"), "4096\n").unwrap();
+        std::fs::write(directory.path().join("cpu.stat"), FULL_CPU_STAT).unwrap();
+        let reading = CgroupCpu::default().read(directory.path()).unwrap();
+        assert_eq!(
+            reading.throttling.map(|t| t.throttled_periods),
+            Some(30),
+            "{reading:?}"
+        );
     }
 
     #[test]
