@@ -8488,6 +8488,45 @@ fixed before the scenarios merged, and the scenarios stayed strict. That's
 the point of writing down what "right" is before looking at what the code
 does.
 
+A fifth scenario, `propose-clear-faults`, came later, for the exit test of
+[#2116](https://github.com/reliaburger/reliaburger/issues/2116): an agent
+fixes three Smoker faults through proposals only, a person approves each
+fix, and the audit log names both of them throughout. Setup pauses `web`,
+`api` and `worker` with `relish fault pause`, as the person. The solver may
+only propose `clear-fault`, one proposal per fault. The `[[after]]` steps
+approve all three and then try to undo one, and they need to name more than
+the newest proposal, so a step argument can now say `@proposal:2`, the
+solver's second proposal, counted from 1 in the order it made them.
+
+The undo is refused. A cleared fault can't be put back (`relish undo`
+answers that the proposal "can't be undone"), so the scenario checks for the
+refusal, not a success. The undo that succeeds, and the names on its
+records, are pinned in the router's tests instead (below).
+
+None of the earlier checks could catch a record naming the wrong person.
+The scorer read only the solver's own audit records, to prove it changed
+nothing, and the approvals and undos are the person's. So a scenario can
+now set `attributed_proposals = 3` under `[score]`. The runner then reads
+the whole log (`relish audit --cluster`, every principal) into
+`attribution.json`, and the scorer walks every record about one of the
+solver's proposals. Each must name the solver as its `author`, an agent. The
+agent's own records, `proposal.created` and `proposal.withdrawn`, must be
+under its token. Every other record is a decision, so it must be under the
+person's token and say `approved_by` the person. Each of the three proposals
+must also have both a `proposal.created` and a `proposal.applied` record, so
+an empty log can't pass just because it has nothing in it to check. The
+record's `principal` is the credential (`token:` and a hash), so the
+scorer reads who acted from the token name in its details.
+
+Its first clean live run passed, and the log still had a hole. Each approval
+had also written a `fault.cleared` record, and that record named only the
+fault and the person's token. Nothing in it tied the clear to the agent
+that asked for it, so the check skipped it. The fix is under "Who did it,
+and why, in the change's own record", below.
+With it, each `fault.cleared` names the proposal, and the check holds it to
+the same rule. The scenario's recorded run, replayed in `make
+test-ci-scripts`, shows all three records for each proposal.
+
 ### The tests
 
 [`src/proposal/machine_tests.rs`](../../src/proposal/machine_tests.rs) walks
@@ -8501,8 +8540,13 @@ rule. The council tests apply the entries to two state machines and compare
 them, and round-trip a snapshot.
 [`src/bun/api/proposal_tests.rs`](../../src/bun/api/proposal_tests.rs)
 drives the routes as a deployer agent token, a read-only one, agents and
-people scoped to other namespaces, and reads the audit log back. And
-`tests/cluster_failover.rs` proposes through one follower, approves through
+people scoped to other namespaces, and reads the audit log back. Two of
+those tests exist for #2116's undo. In the first, a person runs `relish
+undo`. In the second, the agent proposes the undo and a person approves it.
+Either way, `proposal.undone` and the undo's app records name the agent as
+the author and the person as the approver, and `relish audit --proposal 1`
+finds every record of it: created by the agent, then applied and
+undone by people. And `tests/cluster_failover.rs` proposes through one follower, approves through
 the other, kills the leader, and undoes on the new one, checking the app is
 back at its exact `before` revision.
 
@@ -8652,6 +8696,19 @@ attribution or `policy:<name>` as `Policy`, and carries the proposal's
 reason is the agent's own words, and nothing has checked them, so `relish
 audit` shows them on a line of their own, marked as such, the way `relish
 proposal show` does.
+
+A `clear_fault` proposal changes no app, so it has no app records. Its
+change is the clear, and the approval runs it through the same handler as
+`relish fault clear`, which writes `fault.cleared`. Until #2116's gym
+scenario read the whole log, that record carried only the fault's id and
+the person's token. Nothing in it tied the clear to the agent that asked
+for it. Now the approval passes the proposal's id to the handler (as
+`?proposal=N`, which a forwarded clear carries to the fault's node). The
+node reads the proposal from its own replica and adds the same facts as the
+app records, with `approved_by` naming the caller. It adds them only when
+that proposal is a pending `clear_fault` for this very fault on this node.
+A person's hand-run clear that names some other proposal keeps a record of
+its own, with no facts borrowed.
 
 `relish audit --proposal 17` matches `details.proposal` exactly, and the
 filter holds a `u64`, so a typo is a parse error rather than an empty

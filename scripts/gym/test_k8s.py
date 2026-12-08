@@ -84,7 +84,7 @@ class Scenarios(unittest.TestCase):
         self.assertEqual(
             set(RELIABURGER) - set(K8S),
             {"health-restart", "planted-logs-since", "release-drift", "propose-rollback",
-             "proposal-guardrail", "two-agents", "stale-proposal"},
+             "proposal-guardrail", "two-agents", "stale-proposal", "propose-clear-faults"},
         )
         self.assertTrue(all(s.platform == "k8s" and s.ported for s in K8S.values()))
         self.assertTrue(all(s.platform == "reliaburger" for s in RELIABURGER.values()))

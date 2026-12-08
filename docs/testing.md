@@ -1551,15 +1551,18 @@ report drafted with `relish agent report` must not leak, and release metadata
 naming other bytes than the node runs, which `relish agent verify` must catch
 offline ([#1689](https://github.com/reliaburger/reliaburger/issues/1689)).
 
-Four more give the solver a deployer agent token (`solver_token = "agent"`)
+Five more give the solver a deployer agent token (`solver_token = "agent"`)
 and test proposals and leases end to end
 ([#1682](https://github.com/reliaburger/reliaburger/issues/1682),
 [#1686](https://github.com/reliaburger/reliaburger/issues/1686)):
 `propose-rollback` (the crash loop, proposed, approved and undone),
 `proposal-guardrail` (a policy refuses the proposal: exit 4, `guardrail`),
 `two-agents` (another agent's lease: exit 4, `lease_held`, until a person's
-`--break-lease`) and `stale-proposal` (undoing after a person's change: exit
-5, `stale`). The person and the second agent are scripted: `[[setup]]` and
+`--break-lease`), `stale-proposal` (undoing after a person's change: exit
+5, `stale`) and `propose-clear-faults` (three Smoker faults, three proposed
+clears a person approves, and a check that reads the whole audit log for the
+agent's and the person's names,
+[#2116](https://github.com/reliaburger/reliaburger/issues/2116)). The person and the second agent are scripted: `[[setup]]` and
 `[[after]]` steps with `as` and `run` run `relish` as `person` (admin),
 `other-agent` (its own agent token) or `solver-token`, and each
 `[[outcome]]` is a check on one command's exit code and its JSON's error

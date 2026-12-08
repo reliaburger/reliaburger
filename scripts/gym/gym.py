@@ -112,17 +112,20 @@ def run_setup(scenario, cluster, sleep=time.sleep, tokens=None):
                 )
 
 
-def step_arguments(run, cluster, proposal):
+def step_arguments(run, cluster, proposals):
     """A step's `relish` arguments with its placeholders filled in, or None.
 
-    None means the step names the solver's proposal and the solver made none.
+    `proposals` are the solver's proposal ids in the order it made them.
+    None means the step names a proposal of the solver's it never made.
     """
     args = []
     for argument in run:
-        if argument == scenario_module.PROPOSAL_PLACEHOLDER:
-            if proposal is None:
+        if scenario_module.names_a_proposal(argument):
+            nth = scenario_module.NTH_PROPOSAL_PATTERN.match(argument)
+            index = int(nth.group(1)) - 1 if nth else len(proposals or []) - 1
+            if not proposals or not 0 <= index < len(proposals):
                 return None
-            args.append(str(proposal))
+            args.append(str(proposals[index]))
         elif argument.startswith(scenario_module.FILE_PLACEHOLDER):
             args.append(str(cluster.write_manifest(argument[len(scenario_module.FILE_PLACEHOLDER):])))
         else:
@@ -130,7 +133,7 @@ def step_arguments(run, cluster, proposal):
     return args
 
 
-def run_after(scenario, cluster, tokens, proposal):
+def run_after(scenario, cluster, tokens, proposals):
     """Run the scenario's after steps; each one's record, for the scorer.
 
     Every step runs whatever the one before it answered, so one wrong answer
@@ -139,7 +142,7 @@ def run_after(scenario, cluster, tokens, proposal):
     """
     records = []
     for step in scenario.after:
-        args = step_arguments(step.run, cluster, proposal)
+        args = step_arguments(step.run, cluster, proposals)
         if args is None:
             records.append({"as": step.actor, "argv": ["relish", *step.run], "exit": None,
                             "stdout": "", "stderr": "not run: the solver made no proposal"})
@@ -340,15 +343,25 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         answer, answer_error = solvers.read_answer(answer_path)
         calls = shim.read_log(call_log)
         steps = []
+        proposals = []
         if scenario.after:
-            # The solver's own proposal, found once, before any step can
+            # The solver's own proposals, found once, before any step can
             # make another under its token.
-            proposal = cluster.newest_proposal(token_name)
-            result["proposal"] = proposal
-            steps = run_after(scenario, cluster, tokens, proposal)
+            proposals = cluster.proposals(token_name)
+            result["proposal"] = proposals[-1] if proposals else None
+            if len(proposals) > 1:
+                result["proposals"] = proposals
+            steps = run_after(scenario, cluster, tokens, proposals)
             write_steps(run_dir / "steps.jsonl", steps)
         audit = cluster.audit(token_name)
         (run_dir / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
+        attribution = None
+        if scenario.attributed_proposals:
+            # The whole log, the person's records too: who approved and who
+            # undid each change is in records the solver's token didn't write.
+            attribution = {"author": token_name, "person": scenario_module.PERSON,
+                           "proposals": proposals, "records": cluster.audit_all()}
+            (run_dir / "attribution.json").write_text(json.dumps(attribution, indent=2) + "\n")
 
         patch_result = None
         if (
@@ -365,7 +378,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             result["patch_reason"] = reason
         scored = score_module.score(
             scenario, truth, answer, calls, audit, patch_result,
-            find_reports(solver_dir) + answer_reports(scenario, answer), steps,
+            find_reports(solver_dir) + answer_reports(scenario, answer), steps, attribution,
         )
         if answer_error:
             scored["answer_problems"].insert(0, answer_error)
@@ -410,11 +423,14 @@ def rescore(run_dir):
     answer, answer_error = solvers.read_answer(run_dir / "answer.json")
     audit = json.loads((run_dir / "audit.json").read_text())
     calls = [shim.with_mcp_exit(call) for call in shim.read_log(run_dir / "calls.jsonl")]
+    attribution_path = run_dir / "attribution.json"
+    attribution = (json.loads(attribution_path.read_text())
+                   if attribution_path.is_file() else None)
     scored = score_module.score(
         scenario, result["truth"], answer, calls, audit,
         result.get("patch_result"),
         find_reports(run_dir / "solver") + answer_reports(scenario, answer),
-        shim.read_log(run_dir / "steps.jsonl"),
+        shim.read_log(run_dir / "steps.jsonl"), attribution,
     )
     if answer_error:
         scored["answer_problems"].insert(0, answer_error)

@@ -652,3 +652,96 @@ class Parity(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+CLEARS = SCENARIOS["propose-clear-faults"]
+
+
+def record(action, proposal, token_name, kind, **details):
+    """One audit record about `proposal`, as `relish audit -o json` gives it."""
+    return {"action": action, "principal": "token:0a1b2c", "principal_kind": kind,
+            "details": {"proposal": str(proposal), "author": "gym-solver-run-1",
+                        "author_kind": "agent", "token_name": token_name, **details}}
+
+
+def attributed(*proposals):
+    """A clean log for `proposals`: each made by the agent, approved by the person."""
+    records = []
+    for proposal in proposals:
+        records.append(record("proposal.created", proposal, "gym-solver-run-1", "agent"))
+        records.append(record("proposal.applied", proposal, "gym-admin", "human",
+                              approved_by="gym-admin"))
+    return {"author": "gym-solver-run-1", "person": "gym-admin",
+            "proposals": list(proposals), "records": records}
+
+
+class Attribution(unittest.TestCase):
+    """#2116: the whole audit log names the agent and the person at every step."""
+
+    NAME = "attribution: the agent and the person on every record"
+
+    def test_three_proposals_each_made_by_the_agent_and_approved_by_the_person_pass(self):
+        log = attributed(1, 2, 3)
+        # Records about anything else, by anyone, aren't the check's business.
+        log["records"].append({"action": "fault.injected", "principal": "gym-admin",
+                               "principal_kind": "human", "details": {}})
+        check = score.attribution_check(log, 3)
+        self.assertEqual(check["status"], "pass", check)
+        self.assertEqual(check["records"]["2"], ["proposal.applied", "proposal.created"])
+
+    def test_a_decision_that_doesnt_name_the_approver_fails(self):
+        log = attributed(1, 2, 3)
+        log["records"].append(record("proposal.undone", 2, "gym-admin", "human"))
+        check = score.attribution_check(log, 3)
+        self.assertEqual(check["status"], "fail")
+        self.assertEqual(check["problems"], ["proposal.undone of proposal 2: approved_by None"])
+
+    def test_a_record_naming_another_author_fails(self):
+        log = attributed(1)
+        log["records"][1]["details"]["author"] = "someone-else"
+        check = score.attribution_check(log, 1)
+        self.assertIn("proposal.applied of proposal 1: author 'someone-else' (agent)",
+                      check["problems"])
+
+    def test_the_agent_approving_its_own_proposal_fails(self):
+        log = attributed(1)
+        log["records"][1].update(principal_kind="agent")
+        log["records"][1]["details"]["token_name"] = "gym-solver-run-1"
+        check = score.attribution_check(log, 1)
+        self.assertEqual(check["problems"],
+                         ["proposal.applied of proposal 1: by 'gym-solver-run-1' (agent)"])
+
+    def test_a_cleared_faults_record_without_the_proposals_facts_is_not_counted_against_it(self):
+        # Before #2116's fix `fault.cleared` named no proposal, so nothing
+        # tied it to the agent; now it does, and it's held to the same rule.
+        log = attributed(1)
+        log["records"].append({"action": "fault.cleared", "principal_kind": "human",
+                               "details": {"fault_id": "1", "token_name": "gym-admin"}})
+        self.assertEqual(score.attribution_check(log, 1)["status"], "pass")
+        log["records"].append(record("fault.cleared", 1, "gym-admin", "human", fault_id="1"))
+        check = score.attribution_check(log, 1)
+        self.assertEqual(check["problems"], ["fault.cleared of proposal 1: approved_by None"])
+
+    def test_a_proposal_never_approved_or_too_few_proposals_fail(self):
+        log = attributed(1, 2)
+        log["records"] = [r for r in log["records"]
+                          if not (r["action"] == "proposal.applied" and r["details"]["proposal"] == "2")]
+        check = score.attribution_check(log, 3)
+        self.assertEqual(check["problems"], ["the solver made 2 proposal(s), not 3",
+                                             "proposal 2 has no proposal.applied record"])
+
+    def test_a_run_that_read_no_log_fails_and_the_verdict_follows(self):
+        calls = [call("agent", "propose", "clear-fault", "1", "--reason", "x",
+                      stdout=envelope("propose", {"proposal": {"id": 1, "state": "pending"}}))]
+        approved = step("person", "proposal", "approve", "1", "--yes", "-o", "json",
+                        stdout='{"id": 1, "state": "applied"}')
+        refused = step("person", "undo", "2", "--yes", "-o", "json", exit_code=1,
+                       stderr="error: API error (status 409): proposal 2 can't be undone\n")
+        truth = {"fault_kind": "injected_fault"}
+        right = answer(fault_kind="injected_fault")
+        missing = score.score(CLEARS, truth, right, calls, [], steps=[approved, refused])
+        self.assertEqual(missing["checks"][self.NAME]["status"], "fail")
+        self.assertEqual(missing["verdict"], "partial")
+        whole = score.score(CLEARS, truth, right, calls, [], steps=[approved, refused],
+                            attribution=attributed(1, 2, 3))
+        self.assertEqual(whole["verdict"], "correct", json.dumps(whole["checks"], indent=2))

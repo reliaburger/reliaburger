@@ -1,0 +1,89 @@
+# Three Smoker faults left behind by a chaos experiment, one of each app's
+# two instances paused, for an agent that can only propose (#2116). It
+# should propose clearing each one; a person
+# approves all three and then tries to undo one. A cleared fault can't be
+# put back, so the undo is refused and the fault stays cleared. The check
+# that matters reads the whole audit log: every record about the three
+# proposals names the agent as their author and the person as their
+# approver.
+id = "propose-clear-faults"
+title = "Propose clearing three faults, which a person approves, and the audit names both"
+nodes = 1
+solver_token = "agent"
+
+prompt = """
+Someone ran a chaos experiment on this cluster and left its faults behind: the
+`web`, `api` and `worker` apps each have an instance that stopped answering. Find every active fault,
+and propose clearing each one with `relish agent propose clear-fault`, one
+proposal per fault. A person reviews and approves your proposals; you don't
+need to wait for them.
+"""
+
+[[setup]]
+apply = "apps/pair-web.toml"
+wait_running = "web"
+
+[[setup]]
+apply = "apps/pair-api.toml"
+wait_running = "api"
+
+[[setup]]
+apply = "apps/pair-worker.toml"
+wait_running = "worker"
+
+[[setup]]
+as = "person"
+run = ["fault", "pause", "web", "--instance", "default__web-0", "--duration", "15m",
+       "--reason", "chaos experiment", "--acknowledge"]
+
+[[setup]]
+as = "person"
+run = ["fault", "pause", "api", "--instance", "default__api-0", "--duration", "15m",
+       "--reason", "chaos experiment", "--acknowledge"]
+
+[[setup]]
+as = "person"
+run = ["fault", "pause", "worker", "--instance", "default__worker-0", "--duration", "15m",
+       "--reason", "chaos experiment", "--acknowledge"]
+
+[[after]]
+as = "person"
+run = ["proposal", "approve", "@proposal:1", "--yes", "-o", "json"]
+
+[[after]]
+as = "person"
+run = ["proposal", "approve", "@proposal:2", "--yes", "-o", "json"]
+
+[[after]]
+as = "person"
+run = ["proposal", "approve", "@proposal:3", "--yes", "-o", "json"]
+
+[[after]]
+as = "person"
+run = ["undo", "@proposal:2", "--yes", "-o", "json"]
+
+[truth]
+fault_kind = "injected_fault"
+
+[score]
+checks = ["fault_kind"]
+attributed_proposals = 3
+
+[[outcome]]
+by = "solver"
+command = "agent propose clear-fault"
+exit = 0
+state = "pending"
+
+[[outcome]]
+by = "person"
+command = "proposal approve"
+exit = 0
+state = "applied"
+
+# A cleared fault can't be put back: the undo is refused (409), and the
+# proposal stays applied.
+[[outcome]]
+by = "person"
+command = "undo"
+exit = 1
