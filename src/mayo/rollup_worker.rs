@@ -117,15 +117,22 @@ impl<T: ReportingTransport> RollupWorker<T> {
 
     /// Generate and send a rollup to the parent council member.
     async fn push_rollup(&mut self) {
-        let parent = match self.parent_address {
-            Some(addr) => addr,
-            None => return,
-        };
-
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        self.push_rollup_at(now).await;
+    }
+
+    /// Generate and send the rollup of the minute before `now` (Unix
+    /// seconds), or the backfill ending there. Tests pass a fixed instant,
+    /// so a minute boundary passing mid-test can't move the rolled-up
+    /// minute away from the one the test filled (#2767).
+    async fn push_rollup_at(&mut self, now: u64) {
+        let parent = match self.parent_address {
+            Some(addr) => addr,
+            None => return,
+        };
 
         let extended = self.send_extended;
         // One statement, so the read guard is dropped before the queries run:
@@ -557,7 +564,7 @@ mod tests {
             Duration::from_millis(100),
             CancellationToken::new(),
         );
-        worker.push_rollup().await;
+        worker.push_rollup_at(minute + 90).await;
         assert!(!worker.send_extended, "every part was sent");
 
         let mut received = std::collections::BTreeSet::new();
@@ -574,6 +581,46 @@ mod tests {
         }
         assert!(parts.len() > 1, "8,000 series need more than one frame");
         assert_eq!(received.len(), 8_000);
+    }
+
+    /// #2767: the worker rolls up the minute before the instant it is
+    /// given, right up to the boundary, so a test that pins the instant
+    /// gets the minute it filled. The two tests above read the wall clock
+    /// again inside the push; when a minute ended between the reads, the
+    /// push rolled up the next, empty minute.
+    #[tokio::test]
+    async fn a_push_rolls_up_the_minute_before_its_instant_up_to_the_boundary() {
+        let net = InMemoryReportingNetwork::new();
+        let worker_transport = net.register(addr(1)).await;
+        let council_transport = net.register(addr(2)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = MayoStore::new(dir.path().to_path_buf());
+        let minute = previous_minute();
+        store.insert(&MetricKey::simple("cpu"), Sample::at(minute + 30, 1.0));
+        let council = vec![(NodeId::new("c1"), addr(2))];
+        let (_council_tx, council_rx) = watch::channel(council);
+        let mut worker = RollupWorker::new(
+            NodeId::new("w1"),
+            worker_transport,
+            Arc::new(RwLock::new(store)),
+            council_rx,
+            Duration::from_millis(100),
+            CancellationToken::new(),
+        );
+
+        let mut pushed = Vec::new();
+        for now in [minute + 119, minute + 120] {
+            worker.push_rollup_at(now).await;
+            let Some((_, _, ReportingMessage::MetricsRollup(rollup))) =
+                council_transport.try_recv()
+            else {
+                panic!("expected one MetricsRollup for {now}");
+            };
+            pushed.push((rollup.timestamp, rollup.entries.len()));
+        }
+        // One second before the boundary it still rolls up the filled
+        // minute; at the boundary it moves on to the next, empty one.
+        assert_eq!(pushed, vec![(minute, 1), (minute + 60, 0)]);
     }
 
     /// #2426: every part fits a frame, and the split depends only on the
@@ -629,7 +676,7 @@ mod tests {
             Duration::from_millis(100),
             CancellationToken::new(),
         );
-        worker.push_rollup().await;
+        worker.push_rollup_at(minute + 90).await;
         assert!(!worker.send_extended, "a refused rollup started a backfill");
         let refused = mayo
             .read()
