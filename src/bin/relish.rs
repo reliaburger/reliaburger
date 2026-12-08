@@ -518,8 +518,9 @@ struct FaultNodePressureArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -544,8 +545,9 @@ struct FaultNodeKillArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -567,8 +569,9 @@ struct FaultNodeDrainArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]

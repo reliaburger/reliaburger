@@ -1195,6 +1195,110 @@ async fn a_clear_answers_within_its_budget_when_the_agent_is_busy() {
     );
 }
 
+/// A fault's start time and reason come from its own record, so they're
+/// still listed once its `fault.injected` event has left the events ring
+/// (#2843).
+#[tokio::test]
+async fn a_fault_keeps_its_start_and_reason_after_the_events_ring_wraps() {
+    let (token, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Deployer);
+    let events = Arc::new(RwLock::new(crate::bun::events::EventStore::new()));
+    let (app, shutdown) = setup_with_auth_readiness_leases_and_events(
+        vec![token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        workload_fault_static_capabilities(),
+        None,
+        Some(Arc::clone(&events)),
+    )
+    .await;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(
+        post_status(
+            app.clone(),
+            "/v1/fault",
+            &plaintext,
+            &workload_fault_body(true, "alice")
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    {
+        let mut ring = events.write().await;
+        for index in 0..crate::bun::events::EVENT_BUFFER_CAP + 1 {
+            ring.record(
+                before,
+                crate::bun::events::EventKind::Restart,
+                crate::bun::events::EventSeverity::Info,
+                None,
+                None,
+                None,
+                format!("busy node event {index}"),
+            );
+        }
+    }
+    let ring = events
+        .read()
+        .await
+        .recent(crate::bun::events::EVENT_BUFFER_CAP, None, None);
+    assert!(
+        ring.iter()
+            .all(|event| event.action.as_deref() != Some("fault.injected")),
+        "the ring has wrapped past the injection"
+    );
+
+    let (status, body) = get_authenticated(app, "/v1/fault", &plaintext).await;
+    assert_eq!(status, StatusCode::OK);
+    let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(faults.len(), 1);
+    let started = faults[0].started_at_unix_secs.expect("a start time");
+    assert!(started >= before, "{started} < {before}");
+    assert_eq!(faults[0].duration_secs, Some(30));
+    assert_eq!(
+        faults[0].reason.as_deref(),
+        Some("fault authorisation test")
+    );
+    assert_eq!(faults[0].namespace.as_deref(), Some("default"));
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_fault_reason_over_the_cap_is_refused() {
+    let (token, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Deployer);
+    let (app, shutdown) = setup_with_auth_readiness_and_leases(
+        vec![token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        workload_fault_static_capabilities(),
+        None,
+    )
+    .await;
+    let mut request: crate::smoker::types::FaultRequest =
+        serde_json::from_str(&workload_fault_body(true, "alice")).unwrap();
+    request.reason = Some("x".repeat(crate::smoker::types::MAX_FAULT_REASON_CHARS + 1));
+    let (status, body) = post_authenticated(
+        app.clone(),
+        "/v1/fault",
+        &plaintext,
+        &serde_json::to_string(&request).unwrap(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        String::from_utf8_lossy(&body).contains("at most 256 characters"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let (_, body) = get_authenticated(app, "/v1/fault", &plaintext).await;
+    let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_slice(&body).unwrap();
+    assert!(faults.is_empty(), "nothing was injected");
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn injected_and_cleared_faults_emit_authenticated_structured_audit_events() {
     let (token, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Deployer);

@@ -367,6 +367,11 @@ pub struct Compatibility {
 /// `/v1/ws/port-forward/{app}/{namespace}` tunnel, which the node relay now
 /// streams as a WebSocket. A node without them answers `404`, and an entry
 /// node without the streaming relay refuses the handshake.
+/// `FaultSummary` carries optional `started_at_unix_secs`, `duration_secs`
+/// and `reason` (#2843), which need no bump: the fault registry is in memory
+/// only, the summary crosses the wire only as JSON that ignores unknown
+/// fields and defaults missing ones, and the `FaultRequest` in the council's
+/// node-fault reservation is unchanged.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
