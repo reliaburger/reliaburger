@@ -2154,8 +2154,10 @@ exception that excused nothing and deleted it. The test stays: the shim is only 
 the 1.x underneath it is.
 
 The repository audit denies every new vulnerability and maintenance warning. Its short
-exception list carries a review date (10 December 2026 at the time of writing), and the Make
-target fails after that date until we review it. CI runs the audit on changes and releases; a weekly job catches a new advisory
+exception list carries a review date (10 February 2027 at the time of writing), and the Make
+target fails after that date until we review it. The date lives once, as `AUDIT_REVIEW_DUE`
+in the `Makefile`, and a test fails if the `Next review:` line in `.cargo/audit.toml` names
+another, so moving one can't leave the other behind. CI runs the audit on changes and releases; a weekly job catches a new advisory
 even when nobody changes the source. An exception without an owner and an alarm is just a
 quieter way to forget a problem.
 
@@ -5378,6 +5380,42 @@ the node running the app, and so did the other catalogue cases, through
 test serves a fake entry node that answers exec with the real 404 while the
 app runs on a peer behind its relay. It failed with the soak's message before
 the change.
+
+They weren't the last. The firewall cases check a caller with a `wget` run
+inside it, and that probe still went through `from.client.exec`, straight to
+the entry node. It hid longer because of where the callers land. Bin-packing
+is worth half of a node's score, so a fresh one-replica app goes to the
+fullest node, and the soak always talks to node 1. Early in the 0.3.6
+rehearsal node 1 was the fullest, with 23 running instances to node 2's 10.
+The faults then moved the soak's own apps around, and nothing moves them back:
+by the third pulse node 2 was the fullest (24, against node 1's 9), and by the
+fourth, node 3 (26). From then on every pulse put its callers away from the
+entry node, and all four firewall cases that probe through it failed the same
+way ([#2755](https://github.com/reliaburger/reliaburger/issues/2755)):
+
+```text
+exec in rbtest-…-06-peer/fw-allowed failed: API error (status 404):
+{"error":"app \"fw-allowed\" not found in namespace \"rbtest-…-06-peer\""}
+```
+
+It looked like read-your-writes: the wait for `fw-allowed` had seen it
+running cluster-wide 210 ms earlier, and then a node claimed not to know it.
+But the wait reads every node's `/v1/status`, and the exec asked one. The
+same-namespace case's captured state settles it: its caller, `fw-neighbour`,
+was running on node 2, and the exec went to node 1. No spec was lagging. The
+node answered truthfully about itself, in words that sound like they're about
+the cluster.
+
+The probe now asks `TestContext::node_running` for the node that runs the
+caller and execs there with `exec_on_node`, the same bounded exec
+`exec_in_workload` uses. The cross-node case, which picks its caller's node on
+purpose, passes that node in. A unit test like the volume one serves an entry
+node that runs nothing, and checks the probe reaches the caller behind the
+relay. And because "the last one" turned out not to be, there's a blunter
+check too: a test in the catalogue module reads each case file's source with
+`include_str!` and fails if any of it calls `.client.exec(`. Like the route
+scan in [Chapter 10](10-locking-it-down.md), it reads text, not types, so it
+only catches the spelling we know about. That's the one we keep writing.
 
 Reading the restart case closely turned up a second problem. Since stop
 became asynchronous, `stop` returns while the instance is still `stopping`.
@@ -10031,11 +10069,24 @@ timer while a consumer step's journal write is stalled and prints two
 lines to a stream whose every write takes 1.5 s. Printed on the worker,
 the worst turn took 9.2 s in five runs out of five: two lines, a few
 pieces each, 1.5 s a piece. And with a pipe nobody reads, it never ends.
-`src/diag.rs` keeps that one as a test, because it's deterministic: a
-runtime with one worker, a pipe as stderr that the test holds but never
-reads, and a task printing 2 MB of lines. Once the pipe's buffer fills,
-`write` waits for good, so the only thread that could fire the timer is
-stuck, and a 100 ms sleep never ends.
+`src/diag.rs` keeps that one as a test: a runtime with one worker, a
+pipe as stderr that the test holds but never reads, and a task printing
+lines. Once the pipe's buffer is full, `write` waits for good, so the
+only thread that could fire the timer is stuck, and a 100 ms sleep never
+ends.
+
+The first version wasn't quite deterministic. It started the sleep and
+the printing together and let the printing fill the pipe, 2 MB of lines
+against a buffer of 16 to 64 KiB. Usually the pipe filled in a few
+milliseconds. On a laptop at load 8, the worker once spent the whole
+100 ms short of full, the timer fired on time, and the control failed.
+Now the fixture fills the pipe before the runtime starts: it sets
+`O_NONBLOCK` on its stderr with `fcntl`, writes 4 KiB blocks and then
+single bytes until the kernel answers `EAGAIN` ("would block"), and
+clears the flag again. The single bytes matter: a 4 KiB write that
+doesn't fit can leave up to 4 KiB free, room for 40 more lines. After
+that, the very first `eprintln!` blocks, whatever the host's load. The
+test asserts that the sleep never ends, rather than that it ends late.
 
 The project's rule is that diagnostics are lines on stderr, with no
 logging crate, and we kept it. `tracing` or `log` would bring levels,
@@ -10269,11 +10320,11 @@ its own threads. `src/bun/runtime_threads.rs` builds the runtime with
 `thread_name_fn`, a closure tokio calls once per thread it starts:
 
 ```rust
-let started = Arc::new(AtomicUsize::new(0));
-builder
+let named = Arc::new(AtomicUsize::new(0));
+tokio::runtime::Builder::new_multi_thread()
     .worker_threads(workers)
     .thread_name_fn(move || {
-        if started.fetch_add(1, Ordering::Relaxed) < workers {
+        if named.fetch_add(1, Ordering::Relaxed) < workers {
             WORKER_THREAD_NAME.to_string()
         } else {
             BLOCKING_THREAD_NAME.to_string()
@@ -10287,11 +10338,81 @@ to the workers and everything after is the pool: `tokio-rt-worker` and
 `tokio-blocking`. The closure must be callable from any thread and more
 than once (`Fn + Send + Sync`), so the counter lives in an `Arc` and
 changes through an atomic, not a `mut` variable. `move` hands the closure
-its own clones of `started` and `workers`. Two tests run tasks and
-`spawn_blocking` closures on a two-worker runtime and check each ran on
-a thread with the right name. The one way round it is `block_in_place`,
-which hands a worker's queue to a fresh pool thread; Bun's code doesn't
-call it.
+its own clones of `named` and `workers`.
+
+That was the first version, and the same day a coverage run caught one
+`spawn_blocking` closure on a thread named `tokio-rt-worker` (#2771).
+The name counting was right. The assumption under it wasn't. Tokio
+doesn't start a worker on a thread of its own: it queues the worker's
+start task on the blocking pool, and it names the thread it starts for
+that task. But the pool has one queue, and any idle pool thread may take
+whatever is at its front. If the second worker's thread is slow to get
+going, and a `spawn_blocking` closure starts a third thread in the
+meantime, the third thread, named `tokio-blocking`, can reach the queue
+first and take the worker's start task. The slow thread then wakes up
+with a worker's name and nothing left in the queue but the closure. A
+name says which task a thread was started for, not which one it took.
+
+A loop of 2,000 fresh runtimes on the Mac got it wrong in 778 of them,
+both ways round. So `build` now waits for the workers before anyone else
+can touch the runtime:
+
+```rust
+thread_local! {
+    static REPORTED_AS_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+    .on_thread_park(move || {
+        if !REPORTED_AS_WORKER.with(|reported| reported.replace(true)) {
+            let _ = started.send(());
+        }
+    })
+    // ...
+for _ in 0..workers {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if worker_starts.recv_timeout(left).is_err() {
+        // warn and give up: a misnamed thread is cosmetic
+        break;
+    }
+}
+```
+
+`on_thread_park` is a hook tokio calls on a runtime worker just before
+it goes to sleep, and only on workers: blocking-pool threads never park
+that way. A freshly built runtime has no tasks, so each worker parks as
+soon as it is running, which makes its first park the sign that it has
+taken its start task. Until `build` returns, nobody else holds the
+runtime, so nothing can queue a `spawn_blocking` closure, and the only
+threads that exist are the ones started for workers. Once every worker
+has reported, the worker tasks are gone from the queue, and every thread
+started after that is named `tokio-blocking` and can only ever run
+blocking work.
+
+`thread_local!` gives each thread its own copy of a value, here a
+`Cell<bool>` saying whether this thread has reported yet; a worker parks
+thousands of times, and it should say so once. `Cell` is the simplest
+way to change a value behind a shared reference when only one thread
+can see it, which a thread-local guarantees. The channel is the standard
+library's `std::sync::mpsc`, not tokio's: `build` isn't async, so it
+blocks on `recv_timeout` like any other function would. If a worker
+hasn't reported within ten seconds, `build` says so on stderr and hands
+the runtime over anyway. A wrong name is a nuisance; a node that won't
+start over one is a bug.
+
+We'd considered renaming the threads after the fact instead. A worker
+could set its own OS name from the park hook with `pthread_setname_np`,
+which is what the snapshot reads from `/proc/self/task/<tid>/comm`. That
+needs `unsafe` FFI, it leaves Rust's own idea of the thread's name
+(`std::thread::current().name()`) stale, and a worker busy from its
+first moment would wear the wrong name until it next parked. Waiting a
+few microseconds at startup is simpler.
+
+Three tests check it. Two run tasks and `spawn_blocking` closures on a
+two-worker runtime and check each ran on a thread with the right name.
+The third builds 64 runtimes in a row and checks every pair; on the old
+code it failed on the first try, and it takes a fraction of a second.
+The one way round all of this is `block_in_place`, which hands a
+worker's queue to a fresh pool thread; Bun's code doesn't call it.
 
 And the snapshot now says the rest in so many words. Each thread line
 carries `majflt=N` from its `stat`, the major faults it has taken, each

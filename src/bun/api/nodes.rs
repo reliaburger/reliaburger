@@ -218,7 +218,14 @@ pub(super) fn relay_peer_path(method: &axum::http::Method, path: &str) -> Option
     ];
     let allowed = match *method {
         // `relish test` compares each node's own deploy history.
-        axum::http::Method::GET => READS.contains(&sent) || is_deploy_history_path(sent),
+        // `relish port-forward` asks the node that runs the instance where
+        // its tunnel would go; the tunnel itself is streamed
+        // ([`super::stream_relay`]).
+        axum::http::Method::GET => {
+            READS.contains(&sent)
+                || is_deploy_history_path(sent)
+                || is_port_forward_target_path(sent)
+        }
         // `relish exec` reaches an instance on another node this way too;
         // the target repeats the exec authorisation with the caller's token.
         axum::http::Method::POST => sent == "v1/path" || is_exec_path(sent),
@@ -231,6 +238,18 @@ pub(super) fn relay_peer_path(method: &axum::http::Method, path: &str) -> Option
 pub(super) fn is_deploy_history_path(path: &str) -> bool {
     path.strip_prefix("v1/deploys/history/")
         .is_some_and(|app| !app.is_empty() && !app.contains('/'))
+}
+
+/// `v1/port-forward/{app}/{namespace}` and nothing longer.
+fn is_port_forward_target_path(path: &str) -> bool {
+    let mut segments = path.split('/');
+    segments.next() == Some("v1")
+        && segments.next() == Some("port-forward")
+        && segments.next().is_some_and(|app| !app.is_empty())
+        && segments
+            .next()
+            .is_some_and(|namespace| !namespace.is_empty())
+        && segments.next().is_none()
 }
 
 /// `v1/exec/{app}/{namespace}` and nothing longer.
@@ -300,6 +319,32 @@ pub(super) async fn node_relay_handler(
     }
     let request = copy_forwarded_auth(request, &headers);
     relay_exchange(request, &node, RELAY_TIMEOUT).await
+}
+
+/// `GET /v1/nodes/{node}/relay/{path}`: a WebSocket handshake goes to the
+/// streaming relay ([`super::stream_relay`]), anything else to
+/// [`node_relay_handler`].
+pub(super) async fn node_relay_get_handler(
+    State(state): State<ApiState>,
+    known: Option<axum::Extension<KnownMembers>>,
+    Path((node, path)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    if crate::wrapper::websocket::is_websocket_upgrade(&request) {
+        return super::stream_relay::relay_upgrade(&state, known.as_deref(), &node, &path, request)
+            .await;
+    }
+    let (parts, _) = request.into_parts();
+    node_relay_handler(
+        State(state),
+        known,
+        Path((node, path)),
+        parts.method,
+        parts.uri,
+        parts.headers,
+        axum::body::Bytes::new(),
+    )
+    .await
 }
 
 /// Whether a relayed request asks for a followed event stream, which never

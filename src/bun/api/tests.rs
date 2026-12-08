@@ -4832,6 +4832,32 @@ async fn admin_token_may_create_tokens() {
     shutdown.cancel();
 }
 
+/// #2108: a standalone node has no council to export from, and the refusal
+/// says what to carry to the new cluster instead.
+#[tokio::test]
+async fn a_standalone_node_refuses_a_cluster_export_and_says_what_to_do() {
+    let (token, tok) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let (app, shutdown) = setup_with_auth(vec![token], None).await;
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/cluster/export")
+                .header("authorization", format!("Bearer {tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let error = json["error"].as_str().unwrap();
+    assert!(error.contains("this node is standalone"), "{error}");
+    assert!(error.contains("apply the files you applied"), "{error}");
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn admin_token_may_create_a_join_token() {
     let (app, shutdown, tok) =

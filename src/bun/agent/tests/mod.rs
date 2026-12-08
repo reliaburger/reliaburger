@@ -15377,6 +15377,38 @@ async fn expired_identity_is_renewed_once_the_signer_answers_again() {
     );
 }
 
+/// #2756: a replica whose CSR failed while the leader was briefly
+/// unreachable is still waiting for its first healthy probe, and an app
+/// that reads its certificate before it serves its health check never
+/// passes one without it. The rotation tick retried a missing identity
+/// only for Running instances, so this one was never retried: it sat in
+/// HealthWait until its startup grace ran out. It is retried while it
+/// waits for its first healthy probe, too.
+#[tokio::test]
+async fn missing_identity_is_retried_before_the_first_healthy_probe() {
+    // The leader hangs up on every CSR: the deploy's own signing fails.
+    let mut agent = follower_agent(false).await;
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, config_with_health()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = agent.supervisor.list_instances()[0].id.clone();
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::HealthWait);
+    assert!(instance.identity.is_none());
+
+    agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
+    agent.check_identity_rotation(None);
+    assert_eq!(
+        agent.identity_signings.len(),
+        1,
+        "the rotation tick didn't retry the identity of a replica awaiting its first healthy probe"
+    );
+    agent.abandon_identity_signings();
+}
+
 /// #2758: once a Workload CA rotation is finalised, a running workload's
 /// `ca.pem` must stop naming the retired CA. Its certificate was issued
 /// while both CAs were trusted and isn't due for 30 minutes, so the

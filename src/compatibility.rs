@@ -355,6 +355,12 @@ pub struct Compatibility {
 /// deployment; the record refuses unknown fields, so an older replica can't
 /// read it (#2637).
 ///
+/// `relish port-forward` (#2111) adds routes and changes no existing format,
+/// so it needs no bump: `GET /v1/port-forward/{app}/{namespace}` and the
+/// `/v1/ws/port-forward/{app}/{namespace}` tunnel, which the node relay now
+/// streams as a WebSocket. A node without them answers `404`, and an entry
+/// node without the streaming relay refuses the handshake.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with

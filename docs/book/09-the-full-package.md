@@ -84,6 +84,19 @@ The wait has a precondition, and the cluster test found it missing. The catalogu
 
 A rollback takes the same road. `relish rollback` redeploys the earlier spec, and under `strategy = "blue-green"` that's another switch, with the previous version as green.
 
+A rolling update has the same gap at its last step ([#2748](https://github.com/reliaburger/reliaburger/issues/2748)). Take one replica. The replacement is `Starting` and published, so node 3's next report would name it healthy, but retiring the old instance fences it out of the catalogue first, and for up to a report interval no node has a backend. Two replicas pinned to one node reach the same moment when the second old instance retires. Earlier steps are safe, since an old sibling still serves, so `rolling_redeploy` waits only before the last old instance on its node goes:
+
+```rust
+if retired + 1 == existing.len() {
+    self.await_rolled_replacements_routed(app_name, namespace, spec, &started)
+        .await;
+}
+```
+
+`await_rolled_replacements_routed` hands every healthy replacement started so far, with its host port, to the same `await_replacements_routed` the cut-over uses, with the same 30-second patience. The batch of surplus old instances that a scale-down retires after the loop waits the same way, since it holds the last one too. Both paths build their list with `routable_replacements`, which gives nothing for a portless app: no backend, nothing for the catalogue to route.
+
+Nobody had seen this one fail. The three-node test for #1353, `one_replica_rollout_keeps_a_healthy_backend_on_every_node`, passes either way, because the in-process cluster never fences. So the test models the catalogue instead. `FencingCatalogue` in `src/bun/agent/tests/cutover.rs` takes an old instance out at its first release ask, as the leader's fence does, and lets a replacement in only through a report, which lands only while the rollout waits for one: the worst case for a rollout that finishes inside a report interval. The test then runs a real rolling redeploy on an agent, with every deploy op answered by the agent except the catalogue's, and the model must never be left with no healthy backend. Without the wait it was, at the one-replica rollout's only retirement and at the pinned pair's second.
+
 There's one exception to "green beside blue". A managed volume must never have two writers, so a volume app rolls stop-first even under `strategy = "blue-green"`: `blue_green_volume_app_redeploys_stop_first` pins it.
 
 The first version lived in a separate model, `execute_blue_green`, driven by Chapter 7's synchronous driver trait, and the same story applies: the agent couldn't use it, so it grew its own path, and we deleted the model in August 2026.
@@ -982,6 +995,30 @@ Interpolation. `${POSTGRES_PASSWORD}` and `${PUID:-1000}` are everywhere in real
 
 Ports. A Compose service with no `ports` is still reachable on every port by its neighbours, because they share a bridge network. A Reliaburger app is reachable only on its `port`. The importer could guess 5432 for anything called `postgres`, but a guess that's right nine times in ten is the tenth user's mystery outage. It warns instead, and the TOML is one line short until someone adds it.
 
+#### What a first-time user tripped on
+
+We ran a realistic `compose.yaml` through it the way someone arriving from
+Compose would, and the first thing we typed was `relish apply compose.yaml`.
+It answered with a TOML parse error at `name: shop`, which tells a newcomer
+nothing. `manifest::parse` now checks, only once the TOML has failed, whether
+the text looks like Compose, and says to run `relish import` instead.
+Checking after the failure rather than before means a valid TOML file can
+never be mistaken for Compose.
+
+`looks_like_compose` lives in the importer, which only exists when `relish`
+is built with the `kubernetes` feature. So `is_compose` comes in two
+versions, each behind a `#[cfg(...)]` attribute that the compiler resolves
+before type checking: one calls the importer, the other returns `false`.
+That's how Rust does what C does with `#ifdef`, except that both versions
+must be complete functions with the same signature, and a build without the
+feature doesn't compile the importer at all.
+
+The migration job had a quieter problem. Its `depends_on db` line said
+Reliaburger "restarts migrate if it exits", which is what happens to an app.
+A `run_before` job gets one attempt unless it sets `max_attempts`, so the
+line now says to set one. And a missing file said only `No such file or
+directory`; it names the file now.
+
 ### Export: the reverse direction
 
 `relish export` reads a TOML config and produces multi-document K8s YAML. Each app becomes a Deployment + Service (or DaemonSet). Ingress, HPA, ConfigMap, and Secret resources are added when the relevant config sections exist.
@@ -1066,7 +1103,7 @@ The other half was making `--strict` symmetrical. `relish export --strict` now e
 
 **Test the order, not just the outcome.** Blue-green's whole promise is an order: every green instance healthy and published before any blue instance stops. A test that only checks the end state (green running, blue gone) passes for a rollout that stopped blue first and caused an outage on the way. `blue_green_publishes_green_before_stopping_blue` holds an in-flight request on a blue instance, so blue can't finish draining, and checks that green is already published while blue still serves.
 
-**Published where?** That test checks green is in the node's own routing table, and for a year that was all "published" meant. Other nodes route by the leader's catalogue (#2714). `the_cut_over_begins_retiring_blue_only_once_green_is_routed` drives `cut_over` against scripted loop answers, three "not yet" and then "routed", and checks that `BeginRetire` comes only after the last ask. `green_counts_as_routed_only_once_the_committed_catalogue_names_it_healthy` feeds a real consumer five catalogues: green missing, unhealthy, on another node, from another execution, and finally healthy, and only the last one counts. `the_wait_for_green_to_be_routed_gives_up_at_its_patience` pins the bound on a paused clock. `a_published_green_instance_is_starting_while_blue_drains` holds blue's drain open and checks green is `Starting` once it's published; it said `preparing` before the fix. The cluster test, `blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node`, switches a pinned two-replica app from v1 to v2 and back on three real nodes, sampling every node's view and ingress route every 50 ms, and no sample may lack a healthy backend. It guards the report path, and on its first run it failed: about four seconds per switch in which the two other nodes listed all four backends, none healthy. That's how the `Preparing` green came to light. It can't catch the fence, though: the in-process cluster runs without durable discovery, so it never fences anything, which is why the order lives in the agent tests.
+**Published where?** That test checks green is in the node's own routing table, and for a year that was all "published" meant. Other nodes route by the leader's catalogue (#2714). `the_cut_over_begins_retiring_blue_only_once_green_is_routed` drives `cut_over` against scripted loop answers, three "not yet" and then "routed", and checks that `BeginRetire` comes only after the last ask. `green_counts_as_routed_only_once_the_committed_catalogue_names_it_healthy` feeds a real consumer five catalogues: green missing, unhealthy, on another node, from another execution, and finally healthy, and only the last one counts. `the_wait_for_green_to_be_routed_gives_up_at_its_patience` pins the bound on a paused clock. `a_published_green_instance_is_starting_while_blue_drains` holds blue's drain open and checks green is `Starting` once it's published; it said `preparing` before the fix. The cluster test, `blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node`, switches a pinned two-replica app from v1 to v2 and back on three real nodes, sampling every node's view and ingress route every 50 ms, and no sample may lack a healthy backend. It guards the report path, and on its first run it failed: about four seconds per switch in which the two other nodes listed all four backends, none healthy. That's how the `Preparing` green came to light. It can't catch the fence, though: the in-process cluster runs without durable discovery, so it never fences anything, which is why the order lives in the agent tests. The rolling tests, `a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed` and `a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires`, go one step further than scripted answers: they model what the fence and the reports do to the catalogue, and check the catalogue, not the order of the calls.
 
 **Hysteresis is not optional.** The first autoscaler version scaled down as soon as the metric dropped below target. It oscillated wildly. CPU drops, scale down, CPU spikes, scale up, CPU drops, scale down. The hysteresis threshold (scale down only below target * 0.8) eliminated the oscillation. The cooldown (3 minutes between scale events) added stability. Both are required. Neither is clever -- they're standard control theory, applied.
 

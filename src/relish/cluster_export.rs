@@ -126,7 +126,10 @@ pub enum ExportError {
     )]
     NamespaceKeyMissing { namespace: String },
     /// The key file to create already exists.
-    #[error("{path} already exists (refusing to overwrite a key)")]
+    #[error(
+        "{path} already exists (refusing to overwrite a key): pass another --out, or keep \
+         using that key, whose public key is on its `# public key:` line"
+    )]
     KeyExists { path: PathBuf },
 }
 
@@ -558,11 +561,15 @@ impl fmt::Display for Counts {
     }
 }
 
-fn write_left_out(f: &mut fmt::Formatter<'_>, left_out: &[LeftOutEntry]) -> fmt::Result {
+fn write_left_out(
+    f: &mut fmt::Formatter<'_>,
+    heading: &str,
+    left_out: &[LeftOutEntry],
+) -> fmt::Result {
     if left_out.is_empty() {
         return Ok(());
     }
-    writeln!(f, "left out:")?;
+    writeln!(f, "{heading}")?;
     for entry in left_out {
         writeln!(f, "  {}", entry.reason)?;
         for item in &entry.items {
@@ -581,11 +588,23 @@ impl fmt::Display for ExportReport {
             self.directory.display(),
             self.format
         )?;
+        let dropped = self
+            .left_out
+            .iter()
+            .filter(|entry| entry.kind == LeftOutKind::Secret)
+            .map(|entry| entry.items.len())
+            .sum::<usize>();
         match &self.sealed_to {
             Some(key) => writeln!(f, "secrets: {} sealed to {key}", self.sealed_secrets)?,
+            None if dropped > 0 => writeln!(
+                f,
+                "secrets: {dropped} left out (no --seal-to); to carry them, make a key with \
+                 `relish secret keygen --out FILE` and export again with --seal-to and the \
+                 public key it prints"
+            )?,
             None => writeln!(f, "secrets: none written (no --seal-to)")?,
         }
-        write_left_out(f, &self.left_out)?;
+        write_left_out(f, "left out:", &self.left_out)?;
         let key = if self.sealed_to.is_some() {
             " --key FILE"
         } else {
@@ -654,17 +673,33 @@ pub async fn export(
     seal_to: Option<&str>,
 ) -> Result<ExportReport, RelishError> {
     if let Some(key) = seal_to {
-        key.parse::<age::x25519::Recipient>()
-            .map_err(|_| RelishError::InvalidFlag {
-                flag: "seal-to".to_string(),
-                reason: format!("{key:?} isn't an age public key (age1…)"),
-            })?;
+        check_seal_to(key)?;
     }
     let export = client.cluster_export(seal_to).await?;
     let files = layout(&export)?;
     // BLOCKING-OK: relish CLI: a one-shot write of a few small files once the cluster has answered
     write_export(directory, &files)?;
     Ok(export_report(directory, &export, &files))
+}
+
+/// Refuse a `--seal-to` that isn't an age public key, saying where the
+/// public key is when it's given the key file or its comment line instead.
+fn check_seal_to(key: &str) -> Result<(), RelishError> {
+    if key.parse::<age::x25519::Recipient>().is_ok() {
+        return Ok(());
+    }
+    let hint = if key.starts_with("# public key:") {
+        "; pass only the age1… part of that line"
+    } else if Path::new(key).is_file() {
+        "; that's a file: pass the public key `relish secret keygen` printed, which is also \
+         on the file's `# public key:` line"
+    } else {
+        ""
+    };
+    Err(RelishError::InvalidFlag {
+        flag: "seal-to".to_string(),
+        reason: format!("{key:?} isn't an age public key (age1…){hint}"),
+    })
 }
 
 /// What `relish cluster import` did.
@@ -689,10 +724,11 @@ impl fmt::Display for ImportReport {
             self.directory.display()
         )?;
         writeln!(f, "secrets: {} sealed to this cluster's keys", self.secrets)?;
-        if !self.left_out.is_empty() {
-            writeln!(f, "the export didn't carry these; recreate what you need:")?;
-        }
-        write_left_out(f, &self.left_out)
+        write_left_out(
+            f,
+            "the export didn't carry these; recreate what you need:",
+            &self.left_out,
+        )
     }
 }
 
@@ -788,7 +824,13 @@ pub struct KeygenReport {
 impl fmt::Display for KeygenReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "wrote a private key to {}", self.path.display())?;
-        writeln!(f, "public key: {}", self.public_key)
+        writeln!(f, "public key: {}", self.public_key)?;
+        writeln!(
+            f,
+            "pass the public key to `relish cluster export --seal-to`, and the file to \
+             `relish cluster import --key`; keep the file out of the export's directory and \
+             out of git"
+        )
     }
 }
 
@@ -949,8 +991,13 @@ mod tests {
             ),
             "{report}"
         );
+        // The sample has one secret and no key, so the report says how to
+        // carry it rather than only that nothing was written.
         assert!(
-            report.contains("secrets: none written (no --seal-to)"),
+            report.contains(
+                "secrets: 1 left out (no --seal-to); to carry them, make a key with \
+                 `relish secret keygen --out FILE` and export again with --seal-to"
+            ),
             "{report}"
         );
         assert!(
@@ -1115,6 +1162,69 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         assert!(matches!(keygen(&path), Err(ExportError::KeyExists { .. })));
+    }
+
+    #[test]
+    fn keygen_says_where_each_half_of_the_key_goes() {
+        let keys = tempfile::tempdir().unwrap();
+        let path = keys.path().join("export.key");
+        let report = keygen(&path).unwrap().to_string();
+        assert!(report.contains("--seal-to"), "{report}");
+        assert!(report.contains("relish cluster import --key"), "{report}");
+        assert!(report.contains("out of git"), "{report}");
+    }
+
+    #[test]
+    fn keygen_over_an_existing_key_says_what_to_do_instead() {
+        let keys = tempfile::tempdir().unwrap();
+        let path = keys.path().join("export.key");
+        keygen(&path).unwrap();
+        let error = keygen(&path).unwrap_err().to_string();
+        assert!(error.contains("pass another --out"), "{error}");
+        assert!(error.contains("`# public key:` line"), "{error}");
+    }
+
+    #[test]
+    fn seal_to_given_the_key_file_says_to_pass_its_public_key() {
+        let keys = tempfile::tempdir().unwrap();
+        let path = keys.path().join("export.key");
+        let public_key = keygen(&path).unwrap().public_key;
+        assert!(check_seal_to(&public_key).is_ok());
+
+        let error = check_seal_to(path.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("that's a file"), "{error}");
+
+        let first_line = format!("# public key: {public_key}");
+        let error = check_seal_to(&first_line).unwrap_err().to_string();
+        assert!(error.contains("pass only the age1… part"), "{error}");
+
+        let error = check_seal_to("not-a-key").unwrap_err().to_string();
+        assert!(
+            error.ends_with("isn't an age public key (age1…)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_import_report_heads_what_was_left_out_once() {
+        let report = ImportReport {
+            directory: PathBuf::from("out"),
+            imported: Counts::default(),
+            secrets: 0,
+            left_out: vec![LeftOutEntry {
+                kind: LeftOutKind::Tokens,
+                reason: LeftOutKind::Tokens.reason().to_string(),
+                items: Vec::new(),
+            }],
+        }
+        .to_string();
+        assert!(
+            report.contains("recreate what you need:\n  API tokens"),
+            "{report}"
+        );
+        assert!(!report.contains("left out:"), "{report}");
     }
 
     #[test]

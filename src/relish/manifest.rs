@@ -102,7 +102,13 @@ pub fn parse(content: &str) -> Result<LoadedManifest, RelishError> {
         ManifestFormat::Reliaburger => {
             // Templates expand here, so everything that reads a manifest
             // (apply, lint, diff, compile, plan) sees only ordinary apps.
-            let mut config = Config::parse(content)?;
+            let mut config = Config::parse(content).map_err(|error| {
+                if is_compose(content) {
+                    RelishError::ComposeFile
+                } else {
+                    error.into()
+                }
+            })?;
             config
                 .expand_templates()
                 .map_err(crate::config::ConfigError::from)?;
@@ -113,6 +119,18 @@ pub fn parse(content: &str) -> Result<LoadedManifest, RelishError> {
         }
         ManifestFormat::Kubernetes => import(content),
     }
+}
+
+/// Whether text that didn't parse as TOML is a Docker Compose file, which
+/// only `relish import` reads.
+#[cfg(feature = "kubernetes")]
+fn is_compose(content: &str) -> bool {
+    super::compose_import::looks_like_compose(content)
+}
+
+#[cfg(not(feature = "kubernetes"))]
+fn is_compose(_content: &str) -> bool {
+    false
 }
 
 #[cfg(feature = "kubernetes")]
@@ -132,7 +150,8 @@ fn import(_content: &str) -> Result<LoadedManifest, RelishError> {
     ))
 }
 
-fn read_file(path: &Path) -> Result<String, RelishError> {
+/// Read a local file, naming it in the error when it can't be read.
+pub fn read_file(path: &Path) -> Result<String, RelishError> {
     std::fs::read_to_string(path).map_err(|source| {
         crate::config::ConfigError::ReadFile {
             path: path.to_path_buf(),
@@ -232,6 +251,35 @@ spec:
         assert_eq!(
             detect_format("[app.web]\nimage = \"x\"\n# apiVersion: v1\n"),
             ManifestFormat::Reliaburger
+        );
+    }
+
+    /// #2110: someone coming from Compose tries `relish apply compose.yaml`
+    /// first, and should hear about `relish import`, not a TOML parse error.
+    #[cfg(feature = "kubernetes")]
+    #[test]
+    fn a_compose_file_is_refused_with_the_import_command() {
+        let compose = "name: shop\nservices:\n  web:\n    image: nginx:1.27\n";
+        let error = parse(compose).unwrap_err();
+        assert!(matches!(error, RelishError::ComposeFile), "{error}");
+        assert!(
+            error.to_string().contains("relish import -f FILE"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn broken_toml_still_reports_the_parse_error() {
+        let error = parse("[app.web\nimage = 1\n").unwrap_err();
+        assert!(matches!(error, RelishError::Config(_)), "{error}");
+    }
+
+    #[test]
+    fn an_unreadable_file_is_named_in_the_error() {
+        let error = read_file(Path::new("/nonexistent/compose.yaml")).unwrap_err();
+        assert!(
+            error.to_string().contains("/nonexistent/compose.yaml"),
+            "{error}"
         );
     }
 

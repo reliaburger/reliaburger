@@ -242,6 +242,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Record an identity whose files have been written to its mount.
+    ///
+    /// The first identity to land on an instance still waiting for its
+    /// first healthy probe restarts its startup grace. An app that waits
+    /// for its certificate couldn't pass a probe until now, and it may
+    /// need a few more seconds to open its port; the probes it failed
+    /// while it had nothing to serve with mustn't count against it (#2756).
     fn record_stored_identity(
         &mut self,
         instance_id: &InstanceId,
@@ -254,6 +260,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return;
         }
         if let Some(instance) = self.supervisor.get_instance_mut(instance_id) {
+            if instance.identity.is_none()
+                && instance.state == crate::grill::state::ContainerState::HealthWait
+            {
+                instance.health_counters.reset();
+            }
             instance.identity = Some(identity);
             instance.identity_mount = Some(directory);
         }

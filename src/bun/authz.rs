@@ -218,6 +218,19 @@ pub const ROUTE_MATRIX: &[Route] = &[
     ),
     gated(Get, "/v1/logs/query/{app}/{namespace}", AnyToken, App(LOGS)),
     gated(Post, "/v1/exec/{app}/{namespace}", Deployer, App(EXEC)),
+    // A tunnel into one instance's port is an operator's way in, like exec.
+    gated(
+        Get,
+        "/v1/port-forward/{app}/{namespace}",
+        Deployer,
+        App(EXEC),
+    ),
+    gated(
+        Get,
+        "/v1/ws/port-forward/{app}/{namespace}",
+        Deployer,
+        App(EXEC),
+    ),
     // Cluster + upgrade.
     // Renewal additionally requires the existing node TLS peer certificate.
     route(Post, "/v1/cluster/renew", System),
@@ -829,6 +842,7 @@ mod tests {
         include_str!("api/nodes.rs"),
         include_str!("api/os.rs"),
         include_str!("api/policies.rs"),
+        include_str!("api/port_forward.rs"),
         include_str!("api/registry.rs"),
         include_str!("api/secrets.rs"),
         include_str!("api/snapshots.rs"),

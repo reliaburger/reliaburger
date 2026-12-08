@@ -320,7 +320,7 @@ block reaches it within one security refresh (five seconds):
 |--------|----------------|
 | `deploy` | apply, delete and roll back the listed apps, cancel their deploys, create, restore and delete their volume snapshots, and push images to their repositories, with `relish build` or any registry client (see `images-and-volumes`) |
 | `scale` | stop the listed apps |
-| `exec` | `relish exec` into the listed apps |
+| `exec` | `relish exec` and `relish port-forward` into the listed apps |
 | `host-exec` | jobs and process workloads that run host commands, apps with a host-path `source` on a volume or `config_file` (each node also needs an allowlist entry, and mounts the resolved path it checked; see `images-and-volumes`), and apps with `[runtime]` knobs (each node also lists each knob; see "Runtime knobs" below) |
 | `fault` | `relish fault` inject and clear on the listed apps; node faults and clearing every fault need it with `apps = ["*"]` and no `namespaces` |
 | `logs` | the listed apps' logs: `relish logs`, follow, WebSocket stream, entries |
@@ -1072,7 +1072,7 @@ What's recorded:
 
 | Area | Actions |
 |------|---------|
-| Workloads | `app.applied`, `app.stopped`, `app.deleted`, `app.exec`, `deploy.rolled_back`, `deploy.cancelled`, `snapshot.created`, `snapshot.restored`, `snapshot.deleted` |
+| Workloads | `app.applied`, `app.stopped`, `app.deleted`, `app.exec`, `app.port_forward` (one per tunnelled connection, with its instance and port), `deploy.rolled_back`, `deploy.cancelled`, `snapshot.created`, `snapshot.restored`, `snapshot.deleted` |
 | Jobs and builds | `job.submitted`, `job.replayed`, `job.schedule_disabled`, `batch.submitted`, `array.submitted`, `batch.cancelled`, `build.submitted` |
 | The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
 | Policies | `policy.denied`, `policy.deleted`; an apply that writes a policy is `app.applied` with the policy names under `policies` |
@@ -1227,6 +1227,12 @@ names the offenders, while any stored secret still needs the old key. Plain
 
 Finalising retires every old key. Nothing else is sealed to them: the root CA
 backup is sealed to you, not to a cluster key (see "The root CA backup").
+
+A fresh cluster has fresh keys, so its nodes can't open the old cluster's
+values. `relish cluster export --seal-to` carries them across sealed to a key
+you make with `relish secret keygen`, and `relish cluster import --key` seals
+each one to the new cluster's key (see "Carrying your configuration to a
+fresh cluster" in `operations`).
 
 ### A key per namespace
 

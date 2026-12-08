@@ -224,8 +224,22 @@ relish apply stack.toml
 
 It takes one Compose file at a time, and not beside Kubernetes files:
 Compose merges `compose.override.yaml` in its own order, and the importer
-doesn't guess it. `relish apply` doesn't read Compose directly; import it
-first and keep the TOML.
+doesn't guess it. `relish apply` doesn't read Compose directly; give it
+`compose.yaml` and it says to import it first. Keep the TOML: it's what you
+edit and apply from now on.
+
+Read the report before you apply. A typical stack needs three edits by hand:
+a `port` on each database or cache that nothing published (Compose let
+other services reach any port), the real value of each `${VAR}` the TOML
+still holds, and `relish secret encrypt` for the passwords an `env_file`
+put into the TOML as plain text. Relative bind mounts become absolute paths
+on the machine you ran the import on, so check they exist on your nodes.
+
+Compose services run images, and images need a container runtime: runc on
+Linux, or the quickstart's Linux VMs on macOS (see `getting-started`). A node
+started with `--runtime process` runs only host binaries, so applying the
+TOML to it fails with `container tasks require the rootful owned Linux
+runtime`.
 
 Each service becomes an app named after it. A name that isn't a lowercase
 DNS label is lowercased, with `_` and `.` turned into `-`, and the report
@@ -284,7 +298,10 @@ That last row is the one ordering Reliaburger has between workloads: a
 `deploy-an-app`). It's what a migration service in Compose is for. The job
 runs the service's entrypoint and command as one argv, so a `command`
 without an `entrypoint` gets a warning: a job's command replaces the image's
-entrypoint.
+entrypoint. A `run_before` job gets one attempt unless it sets
+`max_attempts`, and nothing makes it wait for the database, so a migration
+that `depends_on` one needs `max_attempts` (up to 10) or a retry loop of its
+own; the report says so.
 
 The approximations, each a line in the report:
 

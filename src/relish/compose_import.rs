@@ -39,7 +39,7 @@ pub fn looks_like_compose(content: &str) -> bool {
 /// Import a Compose file. Relative paths in it (bind mounts, `env_file`)
 /// resolve against the file's own directory, as they do for Compose.
 pub fn import_compose_file(path: &Path) -> Result<ImportResult, RelishError> {
-    let content = std::fs::read_to_string(path)?;
+    let content = super::manifest::read_file(path)?;
     let directory = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -1108,6 +1108,15 @@ impl Importer<'_> {
                 format!(
                     "({condition}) {dependency_key} became a job, and only an app can wait for one"
                 )
+            } else if is_job {
+                format!(
+                    "({condition}) Reliaburger runs the job without waiting: it routes to \
+                     {dependency_key} only once {dependency_key} passes its health check, but a \
+                     run_before job gets one attempt unless it sets max_attempts, so set \
+                     [job.{}] max_attempts (up to 10) or make it retry until {dependency_key} \
+                     answers",
+                    service.key
+                )
             } else {
                 format!(
                     "({condition}) Reliaburger starts apps independently: it routes to \
@@ -1826,6 +1835,27 @@ mod tests {
             ),
             "{report}"
         );
+    }
+
+    /// A job isn't restarted the way an app is: it runs again only up to its
+    /// `max_attempts`, so the report says that for a migration job.
+    #[test]
+    fn a_job_that_waited_for_a_dependency_is_told_about_its_attempts() {
+        let report = report_of(
+            "services:\n  web:\n    image: web:1\n    depends_on:\n      migrate:\n        \
+             condition: service_completed_successfully\n  migrate:\n    image: web:1\n    \
+             depends_on:\n      db:\n        condition: service_healthy\n  db:\n    \
+             image: postgres:16\n",
+        );
+        assert!(
+            report.contains(
+                "service/migrate depends_on db: (service_healthy) Reliaburger runs the job \
+                 without waiting"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("[job.migrate] max_attempts"), "{report}");
+        assert!(!report.contains("restarts migrate"), "{report}");
     }
 
     #[test]

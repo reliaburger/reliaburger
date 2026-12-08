@@ -2634,18 +2634,19 @@ fn import_files(
 ) -> Result<super::k8s_import::ImportResult, RelishError> {
     let mut compose = Vec::new();
     for file in files {
-        if super::compose_import::looks_like_compose(&fs::read_to_string(file)?) {
+        if super::compose_import::looks_like_compose(&super::manifest::read_file(file)?) {
             compose.push(file);
         }
     }
     match compose.as_slice() {
         [] => super::k8s_import::import_kubernetes(files),
         [file] if files.len() == 1 => super::compose_import::import_compose_file(file),
-        _ => Err(RelishError::FormatFailed(
-            "import one Compose file at a time, and without Kubernetes files: \
-             Compose override files aren't merged"
+        _ => Err(RelishError::InvalidFlag {
+            flag: "file".to_string(),
+            reason: "import one Compose file at a time, and without Kubernetes files: \
+                     Compose override files aren't merged"
                 .to_string(),
-        )),
+        }),
     }
 }
 
@@ -4753,6 +4754,15 @@ fn secret_value_from(reader: impl std::io::Read) -> Result<String, RelishError> 
 pub fn secret_encrypt(pubkey: &str, value: &str, output: OutputFormat) -> Result<(), RelishError> {
     use crate::sesame::secret::encrypt_secret;
 
+    if pubkey.parse::<age::x25519::Recipient>().is_err() {
+        return Err(RelishError::InvalidFlag {
+            flag: "pubkey".to_string(),
+            reason: format!(
+                "{pubkey:?} isn't an age public key (age1…); `relish secret pubkey` prints \
+                 the cluster's"
+            ),
+        });
+    }
     let encrypted =
         encrypt_secret(value, pubkey).map_err(|e| RelishError::InitFailed(e.to_string()))?;
     print_output(&Encrypted { encrypted }, output)

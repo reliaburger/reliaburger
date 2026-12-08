@@ -816,6 +816,33 @@ enum Command {
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
+    /// Forward a local port to a port of one running instance, tunnelled
+    /// over the API connection. TCP only; it runs until Ctrl-C, or until
+    /// the instance stops or is replaced.
+    ///
+    /// For example, `relish port-forward shop/api 8080:80` makes
+    /// localhost:8080 reach port 80 of an api instance in namespace shop.
+    /// It takes a Deployer token with `exec` permission on the app. A host
+    /// app (`exec` or `script`) forwards only its own `port`, so an app
+    /// that declares none can't be forwarded. `relish manual networking`
+    /// has the rest.
+    #[command(name = "port-forward")]
+    PortForward {
+        /// `<namespace>/<app>[:instance]`. The instance is its id, its id
+        /// without the namespace (`web-1`) or its ordinal (`1`); without one,
+        /// the lowest-named running instance. Without a namespace, relish
+        /// looks in --namespace, which is `default` unless you set it.
+        target: String,
+        /// `<local>:<remote>`, `<port>` for the same port on both ends, or
+        /// `:<remote>` for any free local port.
+        ports: String,
+        /// Namespace for a target that doesn't name one.
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        /// Local address to listen on.
+        #[arg(long, default_value = "127.0.0.1")]
+        address: std::net::IpAddr,
+    },
     /// Show every instance of an app across the cluster, with its node.
     Inspect {
         /// Resource name.
@@ -1015,6 +1042,14 @@ enum Command {
         check: bool,
     },
     /// Convert Kubernetes YAML manifests or a Compose file to Reliaburger TOML.
+    ///
+    /// The TOML goes to stdout and the report (what converted, what it
+    /// approximated, what it dropped) to stderr: `relish import -f
+    /// compose.yaml > stack.toml`, read the report, then `relish apply
+    /// stack.toml`. `relish apply` doesn't read a Compose file itself.
+    ///
+    /// To move a Reliaburger cluster's configuration to another cluster, see
+    /// `relish cluster export` instead.
     #[cfg(feature = "kubernetes")]
     Import {
         /// Kubernetes YAML files, or one Compose file, to import.
@@ -1625,6 +1660,14 @@ enum ClusterAction {
     /// Write the cluster's apps, scheduled jobs, namespaces, permissions
     /// and policies as `relish apply` TOML, to carry them to a fresh
     /// cluster. Changes nothing on the cluster, and says what it left out.
+    ///
+    /// It needs an Admin token for the whole cluster, and a cluster: a
+    /// standalone node has nothing to export. To carry secrets, make a key
+    /// once with `relish secret keygen --out export.key` and pass the
+    /// public key it prints: `relish cluster export prod-export --seal-to
+    /// age1…`. Then, against the new cluster, run `relish cluster import
+    /// prod-export --key export.key`. `relish manual operations` has the
+    /// whole walk.
     Export {
         /// Directory to write; it must be empty or not exist yet.
         directory: PathBuf,
@@ -1634,6 +1677,13 @@ enum ClusterAction {
         seal_to: Option<String>,
     },
     /// Apply a `relish cluster export` directory to this cluster.
+    ///
+    /// It applies to whichever cluster this relish talks to, so check
+    /// `relish status` names the new one first. It takes a token that may
+    /// apply everything in the export (an Admin token on a new cluster).
+    /// `--key` opens sealed secrets and seals each to the new cluster's key;
+    /// a missing or wrong key is refused before anything is applied.
+    /// Running it again is safe, though apps with secrets roll again.
     Import {
         /// The directory `relish cluster export` wrote.
         directory: PathBuf,
@@ -2822,6 +2872,19 @@ async fn main() -> ExitCode {
             ref command,
             ref namespace,
         } => return finish_outcome(commands::exec(app, command, namespace, cli.output).await),
+        Command::PortForward {
+            ref target,
+            ref ports,
+            ref namespace,
+            address,
+        } => {
+            return finish_outcome(
+                reliaburger::relish::port_forward::port_forward(
+                    target, ports, address, namespace, cli.output,
+                )
+                .await,
+            );
+        }
         Command::Inspect { ref name } => commands::inspect(name, cli.output).await,
         Command::Stop {
             ref app,
@@ -4474,6 +4537,7 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::LogsExport { .. }
         | Command::LogsSearch { .. }
         | Command::Exec { .. }
+        | Command::PortForward { .. }
         | Command::Stop { .. }
         | Command::Scale { .. }
         | Command::Delete { .. }
@@ -4628,6 +4692,9 @@ mod tests {
         "proposal",
         "undo",
         "exec",
+        // Changes nothing, but opens a way into an instance with exec's
+        // authority, so an unknown command must never be answered with it.
+        "port-forward",
         "stop",
         "scale",
         "delete",

@@ -15,6 +15,10 @@ This file is the short version. The longer records are:
 
 Not released yet: this is what the train carries.
 
+### Added
+
+- `relish port-forward <namespace>/<app>[:instance] <local>:<remote>` tunnels a local port to one port of one running instance over the API connection, with the caller's token and `relish exec`'s authorisation. TCP only; each connection is audited as `app.port_forward`, nothing is published or left on the node, and the forward ends, saying so, when its instance stops or is replaced. A runc instance is reached on any port in its own network namespace, a host app only on its own `port`. The node relay streams the tunnel to the node that runs the instance ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)).
+
 ## [0.3.5] - 2026-12-04
 
 Proof: agent-guided setup and teardown over SSH, the gym as a benchmark any agent can run against Reliaburger and k3s, a worked-examples gallery, a lite profile for 1 GiB machines, and the Wyse lab's exit test. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5), [release log](docs/release-log.md#035-proof).
