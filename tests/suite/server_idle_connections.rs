@@ -223,9 +223,18 @@ async fn plain_listener_closes_many_idle_keep_alive_connections() {
 #[tokio::test]
 async fn keep_alive_connection_serves_requests_until_it_goes_idle() {
     // A 2 s idle deadline against 100 ms gaps: a busy or instrumented host
-    // delayed a gap past the old 300 ms deadline (#2801). Tokio's paused
-    // clock doesn't fit here: it jumps while a request is still crossing
-    // the socket, and the server's deadline fires mid-request.
+    // delayed a gap past the old 300 ms deadline (#2801).
+    //
+    // This test measures real time, with a wall-clock margin, and not a
+    // paused clock (`#[tokio::test(start_paused = true)]`). A paused Tokio
+    // clock jumps to the next timer whenever every task is idle, and a task
+    // waiting on a socket counts as idle. So while a request is still
+    // crossing the loopback socket, between this client and the spawned
+    // server task, Tokio moves the clock forward and the server's idle
+    // deadline fires mid-request. That try closed the connection after
+    // 32 ms in 10 of 20 coverage runs. It's the `start_paused` pitfall
+    // CLAUDE.md warns about: don't combine paused time with spawned tasks
+    // that talk over real I/O.
     const IDLE: Duration = Duration::from_secs(2);
     let timeouts = ConnectionTimeouts {
         request_head: IDLE,
@@ -239,8 +248,10 @@ async fn keep_alive_connection_serves_requests_until_it_goes_idle() {
         one_keep_alive_request(&mut stream).await;
     }
     let idle_for = wait_for_close(&mut stream).await;
-    // The deadline starts when the server finishes its response, a moment
-    // before this side starts counting, so allow a little under it.
+    // The wall-clock margin: the deadline starts when the server finishes
+    // its response, a moment before this side starts counting, so allow
+    // 500 ms under it. A connection closed after 1.5 s still outlived
+    // every 100 ms gap many times over, which is the property under test.
     assert!(
         idle_for >= IDLE - Duration::from_millis(500),
         "closed after {idle_for:?}, before the idle deadline"
