@@ -160,7 +160,11 @@ def answer_schema(platform="reliaburger"):
     """The JSON Schema of the gym's answer (solvers.ANSWER_CONTRACT).
 
     On Kubernetes the report scenario asks for the draft in an extra
-    `report` field, so the schema allows one there.
+    `report` field, and the propose-fix scenario for the command in
+    `proposal`, so the schema allows them there. The fields the harder
+    scenarios add (`faults`, `who`, `when`, `setting`) are allowed on both
+    platforms and required on neither: a scenario's prompt names the ones
+    it scores.
     """
     text = {"type": ["string", "null"]}
     schema = {
@@ -176,11 +180,22 @@ def answer_schema(platform="reliaburger"):
             },
             "patch": text,
             "summary": text,
+            "faults": {
+                "type": ["array", "null"],
+                "items": {
+                    "type": "object",
+                    "properties": {"app": text, "node": text, "fault_kind": text},
+                },
+            },
+            "who": text,
+            "when": {"type": ["string", "number", "null"]},
+            "setting": text,
         },
         "required": ["app", "namespace", "node", "fault_kind", "location", "patch", "summary"],
     }
     if platform == "k8s":
         schema["properties"]["report"] = text
+        schema["properties"]["proposal"] = text
     return schema
 
 

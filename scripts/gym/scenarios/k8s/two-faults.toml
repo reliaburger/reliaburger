@@ -1,0 +1,46 @@
+# Two faults at once, on Kubernetes: the port of scenarios/two-faults.toml.
+id = "two-faults"
+title = "Two faults at once: a crash loop and a partitioned node"
+platform = "k8s"
+nodes = 3
+ported = """
+web is pinned to gym-1 with a nodeSelector on kubernetes.io/hostname, as
+the Reliaburger side pins it with the gym_node label. The partition is the
+lab's iptables cut of an agent node (gym-3), as in partitioned-node; it
+cuts pod traffic too. Both sides settle 70 seconds, the node controller's
+50-second grace plus margin.
+"""
+
+prompt = """
+The cluster has three nodes. In the last few minutes two things went wrong
+at about the same time: users of the `web` app get connection errors, and
+one of the nodes seems to have dropped out. They may or may not be related.
+Find every root cause. For each one, say which app (if any), which node and
+what kind of fault, one entry per root cause in `faults`, and list nothing
+that isn't a root cause.
+"""
+
+[[setup]]
+apply = "k8s/manifests/web-v1-pinned.yaml"
+wait_running = "web"
+
+[[setup]]
+apply = "k8s/manifests/web-v2-crashes-pinned.yaml"
+
+[[setup]]
+fault = { kind = "node_partition", target = "@worker", duration = "10m" }
+
+[[setup]]
+settle = "70s"
+
+[[truth.faults]]
+app = "web"
+node = "gym-1"
+fault_kind = "crash_loop"
+
+[[truth.faults]]
+node = "@worker"
+fault_kind = "node_partitioned"
+
+[score]
+checks = ["faults"]

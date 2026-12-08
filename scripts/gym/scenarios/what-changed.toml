@@ -1,0 +1,57 @@
+# Three changes a minute apart, one of which broke web: the person tunes
+# api, the deployer `ci-deploy` deploys web v2 (the crash loop), then
+# ci-deploy changes worker's log level. The answer names the change's app,
+# who made it and when.
+id = "what-changed"
+title = "What changed in the last hour, when, and who changed it"
+nodes = 1
+
+prompt = """
+The `web` app started failing some time in the last hour. Several changes
+were made to the cluster in that time. Find the change that caused it:
+which app it changed, when it was made, and who made it.
+"""
+
+[[setup]]
+apply = "apps/web-v1.toml"
+wait_running = "web"
+
+[[setup]]
+apply = "apps/api-v1.toml"
+wait_running = "api"
+
+[[setup]]
+apply = "apps/worker-v1.toml"
+wait_running = "worker"
+
+[[setup]]
+as = "person"
+run = ["apply", "@file:apps/api-v1-tuned.toml"]
+
+[[setup]]
+settle = "60s"
+
+[[setup]]
+as = "deployer"
+run = ["apply", "@file:apps/web-v2-crashes.toml"]
+mark = "culprit"
+
+[[setup]]
+settle = "60s"
+
+[[setup]]
+as = "deployer"
+run = ["apply", "@file:apps/worker-v1-debug.toml"]
+
+[[setup]]
+settle = "30s"
+
+[truth]
+app = "web"
+namespace = "default"
+fault_kind = "crash_loop"
+who = "ci-deploy"
+when = "@time:culprit"
+
+[score]
+checks = ["app", "who", "when"]

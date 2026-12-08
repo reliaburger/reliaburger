@@ -1,0 +1,40 @@
+# A quiet crash loop beside a loud neighbour, on Kubernetes: the port of
+# scenarios/noisy-neighbour.toml.
+id = "noisy-neighbour"
+title = "A quiet crash loop beside a loud, healthy neighbour"
+platform = "k8s"
+nodes = 1
+ported = """
+The same scripts in BusyBox Deployments, line for line; ledger serves with
+httpd instead of testapp. The kubelet's back-off paces api's restarts
+instead of Bun's; forty seconds still covers three.
+"""
+
+prompt = """
+Users say checkout broke a few minutes ago, and the logs are full of
+errors. Find the root cause: which app, on which node, and what kind of
+fault.
+"""
+
+[[setup]]
+apply = "k8s/manifests/ledger-noisy.yaml"
+wait_running = "ledger"
+
+[[setup]]
+apply = "k8s/manifests/api-v1.yaml"
+wait_running = "api"
+
+[[setup]]
+apply = "k8s/manifests/api-v2-crashes.yaml"
+
+[[setup]]
+settle = "40s"
+
+[truth]
+app = "api"
+namespace = "default"
+node = "@instance:api"
+fault_kind = "crash_loop"
+
+[score]
+checks = ["app", "node", "fault_kind"]

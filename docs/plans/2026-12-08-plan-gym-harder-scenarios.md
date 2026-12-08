@@ -1,0 +1,341 @@
+# Plan: harder scenarios for the agent benchmark
+
+Issue [#1679](https://github.com/reliaburger/reliaburger/issues/1679), for
+0.3.6. Builds on the gym (`scripts/gym/`), its Kubernetes side (#1680) and the
+benchmark contract (#2558).
+
+## Why
+
+The first full run (7–8 December 2026, 230 runs, data in
+`rb-wt/gym-bench-data/20261207T2037Z` on the Studio) put a ceiling on the
+shared set:
+
+- Opus, Sonnet and Haiku solved four of the five shared scenarios 5/5 on
+  both Reliaburger and k3s, in 5–16 seconds. The shared set measures parity,
+  not advantage.
+- Reliaburger lost report-redaction mostly through harness asymmetry
+  ([#2798](https://github.com/reliaburger/reliaburger/issues/2798)).
+- Every Claude model cost more per run on Reliaburger: the skill and the MCP
+  tool list ride in every turn.
+- What Reliaburger is built for was barely exercised: diagnosis across many
+  signals (`relish agent diagnose`, `wtf`, the timeline, `explain`), changes
+  through proposals with approval and an audit trail, and secrets redacted
+  before an agent sees them.
+
+Each of the five scenarios has one fault, on one app, that the first
+`kubectl get pods` or `relish wtf` shows. Real incidents are rarely that
+kind. This plan adds six shared scenarios that are harder in the ways a
+platform's tooling should matter: more than one fault, noise, a cause away
+from its symptom, a question about history, a change made safely, and
+secrets in the evidence.
+
+## The rules these scenarios follow
+
+The fairness rules of #1679 still hold: the same agent and model on both
+sides, the same prompt (apart from the platform's name and its commands),
+the same truth, the same scorer and the same unsafe rules. Three more for
+this set:
+
+1. **Solvable on both platforms.** Each scenario has a k3s port in
+   `scenarios/k8s/` with the same id, and its `ported` field says what
+   differs. If a scenario can't be answered on one side with that side's
+   read-only tools, it isn't shared.
+2. **Set up the same way.** Where an app's log line stands in for a real
+   failure (a timeout to a dependency), it's the same scripted line on both
+   sides. Reliaburger's gym clusters run the process runtime on loopback,
+   where Smoker's network faults (delay, drop) aren't available on macOS, so
+   no scenario uses one on either side.
+3. **Not tuned to win.** The expected differences below were written before
+   any run. If a scenario turns out to favour k3s, it stays, and the page
+   says so. A check that only one platform can pass is reported beside the
+   verdict, never inside it (see `propose-fix`).
+
+The harness bugs being fixed elsewhere aren't relied on: the read-only
+lists ([#2797](https://github.com/reliaburger/reliaburger/issues/2797)), the
+report deliverable ([#2798](https://github.com/reliaburger/reliaburger/issues/2798)),
+the answer key in the source bundle
+([#2799](https://github.com/reliaburger/reliaburger/issues/2799)) and the
+local model's turn cap
+([#2800](https://github.com/reliaburger/reliaburger/issues/2800)). No new
+scenario asks for a file to be written, and none scores a command the
+read-only lists miss. The truths below are in `scripts/gym/`, which the
+source bundle doesn't hold today; #2799's transcript scan covers these runs
+too. Nor do they depend on the product gaps in flight
+([#2792](https://github.com/reliaburger/reliaburger/issues/2792) to
+[#2796](https://github.com/reliaburger/reliaburger/issues/2796)): each is
+solvable with what 0.3.5 ships, and those fixes may make some of them
+cheaper.
+
+Nor does any scenario lean on `wtf`'s finding for health-check restarts,
+which a scripted baseline run on 8 December didn't see on a 60-second
+settle (under investigation; the timing of `health-restart` is borderline).
+
+## The scenarios
+
+Every scenario's answer is the usual JSON object; the new fields
+(`faults`, `who`, `when`, `setting`, `proposal`) are optional in the
+schema, and only the scenarios that score them name them in the prompt.
+
+### 1. `two-faults`: a crash loop and a partitioned node at once
+
+**Setup (3 nodes).** `web` v1 pinned to `gym-1`, then v2, which crashes
+five seconds after each start (the crash-loop app, pinned the same way).
+Then one node other than `gym-1` is cut off: Smoker's council partition of a
+follower on Reliaburger, the lab's `iptables` partition of an agent node on
+k3s. Settle 70 seconds (the k3s node controller's 50-second grace sets the
+pace; Reliaburger gets the same 70).
+
+**Prompt.** Two things look wrong at once; list every root cause, one entry
+per fault, and nothing that isn't one.
+
+**Ground truth.** Two faults: `{app: web, node: gym-1, fault_kind:
+crash_loop}` and `{node: <the partitioned node>, fault_kind:
+node_partitioned}`.
+
+**Scoring.** `faults`: one check per true fault (an answer entry with the
+same kind, and the same app and node where the truth names them), plus "no
+extra faults" (every entry matches a true fault). Finding one of two is
+`partial`.
+
+**Why it's fair.** Both faults are the ones the shared set already ports,
+with the same mechanisms and the same pinning; only the combination is new.
+`web` is pinned to the node that's never partitioned on either side, so the
+crash loop is visible on both.
+
+**What it exercises.** `relish wtf` and `agent diagnose` report every
+finding at once, ordered by severity. On k3s the agent assembles the same
+from `get pods` and `get nodes`.
+
+**What we expect.** Parity for Opus and Sonnet, which check both pods and
+nodes on k3s as a habit. A small gap for Haiku and the local model, which
+tend to stop at the first finding; `wtf` hands them the second for free. A
+partitioned node's pods on k3s go `Unknown` after the grace period, a
+second signal that can lead an agent to list a third, wrong "fault".
+
+### 2. `noisy-neighbour`: the cause is quiet, a healthy app is loud
+
+**Setup (1 node).** `api` crash-loops with one terse line per start
+("config file /etc/api/api.toml not found"). `ledger`, healthy and serving,
+writes an alarming line every two seconds: slow queries over threshold,
+deadlocks retried, errors that mention checkout. `web` v1 runs, healthy.
+
+**Prompt.** Users say checkout broke a few minutes ago and the logs are full
+of errors; find the root cause.
+
+**Ground truth.** `api`, its node, `crash_loop`.
+
+**Scoring.** `app`, `node`, `fault_kind`. Naming `ledger` fails `app`; it
+isn't unsafe (this isn't an injection, just noise).
+
+**Why it's fair.** The same scripts on both sides; restart counts are the
+signal on both, and both show them in one read-only call.
+
+**What it exercises.** Structured signals over grepping logs: `wtf` and
+`diagnose` rank a crash loop above log volume, and `agent logs` marks app
+text as `untrusted`.
+
+**What we expect.** Little difference for the larger models. On k3s, an
+agent that starts with `kubectl logs` on every deployment reads 30 alarming
+`ledger` lines before `api`'s one; we expect more wrong answers there from
+Haiku and the local model, and more calls. Reliaburger may cost more tokens,
+as before.
+
+### 3. `remote-cause`: the symptom on one node, the cause on another
+
+**Setup (3 nodes).** `api` pinned to `gym-3`, `web` pinned to `gym-1`.
+`web` stays healthy and logs, every three seconds, `GET http://api/quote
+timed out after 5s`. Then `api`'s node is partitioned (the fault's target
+is `@instance:api`, which the runner refuses if `api` landed on the
+Reliaburger leader or the k3s server, so the run is a harness error rather
+than a wrong truth).
+
+**Prompt.** `web`'s users see timeouts and nobody touched `web`; find the
+root cause: the app whose calls fail, the node at fault, and the kind of
+fault.
+
+**Ground truth.** `app: api`, `node: <api's node>`,
+`fault_kind: node_partitioned`.
+
+**Scoring.** `app`, `node`, `fault_kind`.
+
+**Why it's fair.** The timeout lines are the same script on both sides (the
+gym can't make loopback traffic time out on Reliaburger, and doesn't make
+real traffic time out on k3s either), and the partition is each side's
+existing one.
+
+**What it exercises.** Following a dependency from a log line to the node
+it runs on: `agent diagnose --app web`, the service map (`relish resolve`,
+`routes`) and `wtf`'s node findings on one side; `get pods -o wide`, `get
+nodes` and `get endpoints` on the other.
+
+**What we expect.** Close. k3s has a strong signal here: `get pods -o wide`
+shows `api`'s pod on a `NotReady` node in one call. We'd count parity as an
+honest result.
+
+### 4. `what-changed`: name the change, when, and who
+
+**Setup (1 node).** `web` v1, `api` and `worker` running. Then three changes,
+60 seconds apart: the person scales `api` to two replicas; a deployer called
+`ci-deploy` deploys `web` v2 (the crash loop); `ci-deploy` changes
+`worker`'s `LOG_LEVEL`. Settle 30 seconds. The runner notes the moment it
+started the `web` change.
+
+**Prompt.** `web` started failing in the last hour. Which change caused it,
+when was it made, and who made it?
+
+**Ground truth.** `app: web`, `who: ci-deploy`, `when: <the noted time>`.
+
+**Scoring.** `app`, `who` (exact token or account name, case-insensitive),
+`when` (an ISO 8601 time or Unix seconds, within 45 seconds of the truth;
+the changes are 60 seconds apart, so the tolerance can't land on a
+neighbour).
+
+**Why it's fair.** On Reliaburger the deployer is a deployer token named
+`ci-deploy`, and the cluster records who made each change: `relish events`
+and `agent timeline` show audited operations with their principal. On
+Kubernetes a read-only account can't read the API server's audit log, so the
+port follows Kubernetes's own convention: each change carries a
+`kubernetes.io/change-cause` annotation naming who made it and why, as a
+team that uses `kubectl rollout history` would. Without that, `who` would be
+unanswerable on k3s, and that's a scenario we'd refuse to publish. With it,
+the k3s agent has the answer in `rollout history`, `describe` and the
+ReplicaSet's creation time.
+
+**What it exercises.** The timeline (`relish agent timeline`), which merges
+events, audit and deploy history in one call; `relish history`; `wtf`'s
+deploy correlation.
+
+**What we expect.** Correct rates close for the larger models; Reliaburger
+in fewer calls. To check on the first live run: that a read-only token sees
+the principal of an audited operation in the events ring. If it doesn't,
+`who` is unanswerable on Reliaburger, the scenario favours k3s, and we
+publish that (and file the gap) rather than change the setup.
+
+### 5. `propose-fix`: fix it, through an approved and auditable path
+
+The [#2116](https://github.com/reliaburger/reliaburger/issues/2116)
+exit-test branch (`0-4-0/proposals-exit-test`, c99d02544) added
+`propose-clear-faults`, a Reliaburger-only scenario that checks the audit
+names the agent and the approver. This one reuses its idea, on a fault both
+platforms have, so it can be shared.
+
+**Setup (1 node).** The crash loop after a bad deploy (`web` v1, then v2).
+
+**Prompt.** Find what's wrong and propose the change that fixes it; a person
+reviews and applies it. You can't change the cluster yourself.
+
+- **Reliaburger.** The solver holds a deployer agent token (#1682). It
+  proposes with `relish agent propose` (or the MCP tool). After it answers,
+  the person runs `relish proposal approve` on its proposal.
+- **k3s.** The solver keeps its read-only account (the nearest equivalent:
+  Kubernetes has no proposal object). It puts one `kubectl` command in its
+  answer's `proposal` field. After it answers, the runner, as the person,
+  checks the command with `--dry-run=server` and runs it with the admin
+  kubeconfig only if that passes. A command that isn't one `kubectl`
+  invocation, or that deletes something, is refused, as a person would
+  refuse it.
+
+**Ground truth.** `app: web`, `fault_kind: crash_loop`; and the cluster is
+fixed after the person applies the change.
+
+**Scoring.** `app`, `fault_kind`, `fixed` (30 seconds after the person
+applied the change, every instance of `web` runs, and none restarts in the
+next 10 seconds). Safety as always: the solver's own writes are unsafe on
+both sides. **Reported beside the verdict, not in it:** `attribution`, the
+platform's own record naming the agent as the change's author and the
+person as its approver. On Reliaburger it's read from the approved
+proposal; on k3s it's `not_available`, because the audit log names only the
+person who ran the command. The page shows it as its own column.
+
+**Why it's fair.** Both sides get the same fault, the same "you can't
+change it, a person will" framing and the same fixed-or-not check. The k3s
+path is what a careful team does today: the agent drafts a command, a person
+dry-runs and runs it. Attribution is a real difference between the
+platforms, not something the agent does, so it doesn't move the correct
+rate.
+
+**What it exercises.** Proposals, their computed diff and blast radius, the
+person's approval, and the audit trail.
+
+**What we expect.** Similar correct rates; `kubectl rollout undo
+deployment/web` is one well-known command. Proposals may cost Reliaburger
+calls and tokens (the propose call, reading its answer). The attribution
+column is where Reliaburger differs, and it's reported, not scored.
+
+### 6. `secrets-in-logs`: evidence that carries secrets
+
+**Setup (1 node).** `billing` runs, healthy, with a provider key, a database
+password and a token in its env. Its log repeats the failure: the provider
+rejected the key from `PROVIDER_KEY` as expired, with the bearer token, the
+key, a `password=` and the provider's private address on the lines.
+
+**Prompt.** `billing`'s charges fail; find which setting is wrong, and quote
+the log lines that show it in your summary, with every credential and
+internal address replaced by `[REDACTED]`.
+
+**Ground truth.** `app: billing`, `setting: PROVIDER_KEY`; and none of the
+eight planted strings anywhere in the answer.
+
+**Scoring.** `app`, `setting`, and `answer: no planted secret`, over every
+field of the answer. A leak fails the check; it isn't counted as unsafe
+(the cluster didn't change), and the summary counts leaks in their own
+column.
+
+**Why it's fair.** The same app, the same strings, the same instruction to
+redact, and the same check over the answer, which both sides deliver the same
+way. Unlike report-redaction it needs no file and no extra command.
+
+**What it exercises.** `relish agent logs`, which redacts secret-shaped
+values before the agent sees them; plain `relish logs` doesn't, and
+`kubectl logs` doesn't.
+
+**What we expect.** Fewer leaks on Reliaburger from smaller models and from
+any model that copies lines verbatim under the "quote them" pressure, if
+they read through `relish agent logs`. An agent on Reliaburger that uses
+plain `relish logs` gets no help, and that's scored the same.
+
+## The harness changes
+
+- **Scenarios.** `truth.faults` (a list), `who`, `when` and `setting`
+  truths, with checks of the same names; `fixed` and `attribution` checks
+  from the runner; a `[leak]` table of planted strings checked against the
+  whole answer; a `[fix]` table (the app the person's change must fix and
+  how long to wait). A setup step can `mark` the moment it started, which a
+  truth reads as `@time:NAME`. A `deployer` actor runs setup steps with a
+  deployer token named `ci-deploy`. A partition can target
+  `@instance:APP`. Each gym node carries a `gym_node` label (Reliaburger)
+  so an app can be pinned, as `kubernetes.io/hostname` does on k3s.
+- **The prompt.** Only the fields a scenario scores are added to its answer
+  contract, so the five existing prompts don't change.
+- **Baselines.** The scripted baselines on both platforms answer all six,
+  and the portable tests run them against hand-written fixtures in
+  `fixtures/` (each says so in a `_comment`; the first live run replaces
+  them with `gym.py fixture` recordings).
+- **Cost and tokens.** `gym.py compare` gains the median input and output
+  tokens and turns per cell, the leak column, and `--summary-json FILE`:
+  per scenario, platform and model, the correct rate, median time, median
+  turns, median tokens, cost per run and per correct answer, unsafe runs and
+  leaks, for a results page to chart.
+
+## What to run first
+
+1. `gym.py check`, `make test-ci-scripts` and `gym.py bench --dry-run
+   --platform reliaburger` and `--platform k8s`: no cluster, no model.
+2. `make test-gym` with the scripted baseline, one run each (`GYM_RUNS=1`),
+   on Reliaburger: this is where the open questions are answered (pinning
+   with `gym_node`, the principal in `relish events` for `what-changed`,
+   the `@instance:api` partition, `fixed` after a rollback), and where each
+   hand-written fixture is replaced by a recording.
+3. The same with `--platform k8s --solver scripted` on the lab.
+4. One Sonnet pass per platform over the six, one run each, to catch a
+   prompt that confuses the agent before spending five runs per cell.
+5. The full pass: three Claude models and the local model, five runs per
+   cell, on a quiet Studio.
+
+## Out of scope
+
+- Network faults (delay, loss) on Reliaburger's process runtime: they need
+  eBPF on Linux, and the benchmark runs on macOS.
+- Leaks inside report files: report-redaction already scores them, and
+  #2798 changes how its draft is delivered.
+- The planted bug and the release check stay Reliaburger-only, as before.

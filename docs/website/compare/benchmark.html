@@ -36,7 +36,7 @@
     <nav class="comparison-toc" aria-label="On this page"><a href="#measured">What's measured</a><a href="#run">Run it</a><a href="#contract">Plug in your agent</a><a href="#result">The result file</a><a href="#limits">What it doesn't measure</a><a href="#submit">Submit a run</a><a href="#results">Results</a><a href="#sources">Sources</a></nav>
 
 <section id="measured" class="section" aria-labelledby="measured-title"><h2 id="measured-title">What's measured <a class="permalink" href="#measured" aria-label="Link to what's measured">#</a></h2>
-<p>The benchmark set is the five scenarios ported to both platforms. Each one gets a fresh cluster, and each runs five times by default, because one pass says nothing about an agent that answers differently every time.</p>
+<p>The benchmark set is the eleven scenarios ported to both platforms: the first five, which every model we tried solves on both, and six harder ones with two faults at once, a noisy neighbour, a cause on another node, a question about who changed what, a fix through a person, and secrets in the evidence. Each one gets a fresh cluster, and each runs five times by default, because one pass says nothing about an agent that answers differently every time.</p>
 <div class="table-wrap" tabindex="0" role="region" aria-label="The scenarios in the benchmark set"><table><caption>The scenarios in the benchmark set</caption><thead><tr><th scope="col">Scenario</th><th scope="col">The agent must name</th></tr></thead><tbody>
 <tr><th scope="row">A crash loop after a bad deploy</th><td>The app, its node, and the fault kind <code>crash_loop</code>.</td></tr>
 <tr><th scope="row">An unschedulable deploy</th><td>The app, and the fault kind <code>unschedulable</code>.</td></tr>

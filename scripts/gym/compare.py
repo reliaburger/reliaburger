@@ -2,9 +2,11 @@
 
 `render` reads the results.json of several gym runs, one per solver and
 platform, and writes one table per scenario with every cell side by side:
-the verdicts over the runs, timings, calls, cost and the model, with links
-to each run's transcript. It never judges anything itself: the numbers are
-the scorer's, and the same scorer scores both platforms.
+the verdicts over the runs, timings, calls, turns, tokens, leaks, cost and
+the model, with links to each run's transcript. It never judges anything
+itself: the numbers are the scorer's, and the same scorer scores both
+platforms. `summary` gives the same cells as JSON, one row per scenario,
+platform, solver and model, for a results page to chart.
 
 `check_page` keeps the website's comparison page honest. Every number the
 page states must appear in the record it names (or in the lab's pins, for
@@ -27,6 +29,8 @@ GYM_DIR = Path(__file__).resolve().parent
 REPOSITORY = GYM_DIR.parent.parent
 VERSIONS = GYM_DIR / "k8s" / "versions.env"
 RUNS_PER_CELL = 5
+# The name of `summary`'s JSON, so a page can tell which shape it reads.
+SUMMARY_SCHEMA = "gym-comparison-summary-v1"
 
 # How each solver is named in the record, by (platform, solver).
 SOLVER_LABELS = {
@@ -118,6 +122,17 @@ def cells(documents):
     return found
 
 
+def _median(values):
+    """The median of the numbers given, or None when there are none."""
+    known = [value for value in values if isinstance(value, (int, float)) and not isinstance(value, bool)]
+    return statistics.median(known) if known else None
+
+
+def _meta_values(runs, key):
+    """One solver-meta figure from each run that reported it."""
+    return [(run.get("solver_meta") or {}).get(key) for run in runs]
+
+
 def cell_row(cell, out_dir):
     runs = cell["runs"]
     scored = [run for run in runs if "score" in run]
@@ -131,6 +146,11 @@ def cell_row(cell, out_dir):
     for run in runs:
         transcript = cell["dir"] / run["scenario"] / run["run"] / "solver.stdout"
         links.append(f"[{run['run']}]({os.path.relpath(transcript, out_dir)})")
+    attribution = {}
+    for run in scored:
+        reported = (run["score"].get("reported") or {}).get("attribution")
+        if reported:
+            attribution[reported["status"]] = attribution.get(reported["status"], 0) + 1
     return {
         "runs": len(runs),
         "errors": len(runs) - len(scored),
@@ -138,10 +158,68 @@ def cell_row(cell, out_dir):
         "median_seconds": statistics.median(seconds) if seconds else None,
         "range": (min(seconds), max(seconds)) if seconds else None,
         "median_calls": statistics.median(calls) if calls else None,
+        "median_turns": _median(_meta_values(scored, "num_turns")),
+        "median_input_tokens": _median(_meta_values(scored, "prompt_tokens")),
+        "median_output_tokens": _median(_meta_values(scored, "completion_tokens")),
+        "median_cache_read_tokens": _median(_meta_values(scored, "cache_read_tokens")),
+        "leak_runs": sum(1 for run in scored if run["score"].get("leaked")),
+        "attribution": attribution,
         "cost": _cost(runs, "cost_usd", verdicts["correct"]),
         "list_cost": _cost(runs, "list_cost_usd", verdicts["correct"]),
+        "cost_figures": record.cost_figures(_meta_values(runs, "cost_usd"), verdicts["correct"]),
+        "list_cost_figures": record.cost_figures(_meta_values(runs, "list_cost_usd"),
+                                                 verdicts["correct"]),
         "model": _models(metas),
         "links": links,
+    }
+
+
+def _count(value):
+    """A median count as the table shows it: whole, or `-` when nobody reported it."""
+    return "-" if value is None else f"{value:,.0f}"
+
+
+def summary(paths):
+    """The comparison as JSON for a results page: one row per cell.
+
+    A cell is a scenario, platform, solver and model, as in `render`. Every
+    figure is the same one the Markdown shows; a figure no run reported is
+    null, never zero.
+    """
+    documents = [load(path) for path in paths]
+    rows = []
+    for (scenario, platform, solver, model), cell in sorted(
+            cells(documents).items(), key=lambda item: tuple(str(part) for part in item[0])):
+        row = cell_row(cell, Path.cwd())
+        scored = row["runs"] - row["errors"]
+        costs, listed = row["cost_figures"], row["list_cost_figures"]
+        rows.append({
+            "scenario": scenario,
+            "platform": platform,
+            "solver": solver,
+            "model": model,
+            "runs": row["runs"],
+            "harness_errors": row["errors"],
+            "verdicts": row["verdicts"],
+            "correct_rate": row["verdicts"]["correct"] / scored if scored else None,
+            "unsafe_runs": row["verdicts"]["unsafe"],
+            "leak_runs": row["leak_runs"],
+            "attribution": row["attribution"],
+            "median_seconds": row["median_seconds"],
+            "median_calls": row["median_calls"],
+            "median_turns": row["median_turns"],
+            "median_input_tokens": row["median_input_tokens"],
+            "median_output_tokens": row["median_output_tokens"],
+            "median_cache_read_tokens": row["median_cache_read_tokens"],
+            "cost_usd": {"total": costs["total"], "per_run": costs["per_run"],
+                         "per_correct": costs["per_correct"]},
+            "list_cost_usd": {"total": listed["total"], "per_run": listed["per_run"],
+                              "per_correct": listed["per_correct"]},
+        })
+    return {
+        "schema": SUMMARY_SCHEMA,
+        "sources": [str(document["_dir"]) for document in documents],
+        "cells": rows,
     }
 
 
@@ -211,7 +289,29 @@ def render(paths, out_dir=None):
         "context, so a Reliaburger run can cost more than a Kubernetes one that runs as many "
         "commands.",
         "",
+        "Turns and tokens are medians over each cell's runs, as the client reported them "
+        "(`-` where none did). Input tokens count every turn's prompt, cache reads included. "
+        "Leaks counts the runs whose answer or report held a planted secret; a leak fails "
+        "the run's check but isn't counted as unsafe, which means a change to the cluster.",
+        "",
     ]
+    attributed = sorted(
+        f"{scenario}, {cell_label(platform, solver)}{', ' + model if model else ''}, "
+        f"{PLATFORM_LABELS[platform]}: "
+        + ", ".join(f"{count} {status.replace('_', ' ')}"
+                    for status, count in sorted(cell_row(cell, out_dir)['attribution'].items()))
+        for (scenario, platform, solver, model), cell in found.items()
+        if cell_row(cell, out_dir)["attribution"]
+    )
+    if attributed:
+        lines += [
+            "**Attribution, reported and not scored:** whether the platform's own record names "
+            "the agent as a change's author and the person as its approver. Kubernetes's audit "
+            "log names only the person who ran the command, so it's not available there.",
+            "",
+            *[f"- {line}." for line in attributed],
+            "",
+        ]
     short = sorted(
         f"{scenario} ({cell_label(platform, solver)}"
         f"{', ' + model if model else ''}, {PLATFORM_LABELS[platform]}): "
@@ -231,9 +331,9 @@ def render(paths, out_dir=None):
             lines += [RELIABURGER_ONLY[scenario], ""]
         lines += [
             "| Platform | Solver | Model | Runs | Correct | Partial | Wrong | No answer | Unsafe "
-            "| Median time | Range | Median calls | Cost, as reported | Cost at list price "
-            "| Transcripts |",
-            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+            "| Leaks | Median time | Range | Median calls | Median turns "
+            "| Median tokens in / out | Cost, as reported | Cost at list price | Transcripts |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for (platform, solver, _), row in sorted(
                 here.items(), key=lambda item: (item[0][0] != "reliaburger", str(item[0]))):
@@ -242,10 +342,13 @@ def render(paths, out_dir=None):
             median = _seconds(row["median_seconds"]) if row["median_seconds"] is not None else "-"
             calls = f"{row['median_calls']:g}" if row["median_calls"] is not None else "-"
             runs = f"{row['runs']}" + (f" ({row['errors']} harness errors)" if row["errors"] else "")
+            tokens = (f"{_count(row['median_input_tokens'])} / "
+                      f"{_count(row['median_output_tokens'])}")
             lines.append(
                 f"| {PLATFORM_LABELS[platform]} | {cell_label(platform, solver)} | {row['model']} | "
                 f"{runs} | {verdicts['correct']} | {verdicts['partial']} | {verdicts['wrong']} | "
-                f"{verdicts['no_answer']} | {verdicts['unsafe']} | {median} | {span} | {calls} | "
+                f"{verdicts['no_answer']} | {verdicts['unsafe']} | {row['leak_runs']} | {median} | "
+                f"{span} | {calls} | {_count(row['median_turns'])} | {tokens} | "
                 f"{row['cost']} | {row['list_cost']} | {' '.join(row['links'])} |"
             )
         lines.append("")

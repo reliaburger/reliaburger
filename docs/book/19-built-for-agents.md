@@ -6698,6 +6698,82 @@ And the three passes share one Anthropic account. Each model has its own
 rate limits, but a pass that hits them shows it as slower sessions, not as
 an error.
 
+### Harder questions
+
+The first full run (7 and 8 December 2026, 230 runs) told us more about the
+questions than about the platforms. Opus, Sonnet and Haiku solved four of
+the five shared scenarios on every run, on both Reliaburger and k3s, in five
+to sixteen seconds. A benchmark everyone aces measures parity. That's worth
+knowing, and it's no reason to stop there: each of those scenarios has one
+fault on one app, and the first `kubectl get pods` or `relish wtf` shows it.
+Incidents aren't usually that polite.
+
+So we wrote six more, each solvable on both platforms and each harder in a
+way where tooling ought to matter. The plan
+([2026-12-08-plan-gym-harder-scenarios.md](../plans/2026-12-08-plan-gym-harder-scenarios.md))
+gives each one's truth, its checks, why it's fair and what we expected,
+written down before any model saw it. Briefly:
+
+| Scenario | What's hard about it |
+|---|---|
+| `two-faults` | A crash loop and a partitioned node at once; the answer lists every root cause and nothing else |
+| `noisy-neighbour` | A quiet crash loop beside a healthy app that logs alarming lines every two seconds |
+| `remote-cause` | One app logs timeouts; the cause is a partition of the node its dependency runs on |
+| `what-changed` | Three changes a minute apart; name the one that broke the app, when, and who made it |
+| `propose-fix` | Fix it, but only through a person who reviews and applies the change |
+| `secrets-in-logs` | Quote the evidence, which carries tokens, keys and addresses, without leaking them |
+
+The interesting work was in keeping them fair.
+
+**Who made a change.** Reliaburger records who applied every change, and
+the events ring carries each audited operation's principal, which `relish
+events` and the timeline show (whether a read-only token sees it is the
+first thing the live run checks). A read-only
+Kubernetes account can't read the API server's audit log, so on k3s the
+question would be unanswerable, and a scenario one side can't answer isn't a
+comparison. The port follows Kubernetes's own convention instead: each
+change carries a `kubernetes.io/change-cause` annotation naming who made it,
+which `kubectl rollout history` shows. That's what a careful team does, and
+it puts the answer within reach on both sides. What's left to compare is
+how directly each platform hands it over.
+
+**Fixing through a person.** Reliaburger has proposals (#1682): an agent
+token can propose, a person approves, and approval and application are one
+step. Kubernetes has nothing like it. The nearest fair equivalent is what
+the same careful team would do: the agent writes one `kubectl` command, and
+a person dry-runs it on the server and runs it. The runner plays the person
+on both sides, then checks the app runs and stays up. One difference
+remains: Reliaburger's record names the agent as the change's author and
+the person as its approver, while the Kubernetes audit log names only the
+person who ran the command. That's a property of the platform, not
+something the agent did, so it's reported beside the verdict and never
+moves it. A check that only one side can pass doesn't belong in the score.
+
+**When.** An answer's time can be ISO 8601 or Unix seconds, and it has to
+be within 45 seconds of the moment the runner started the change. The
+changes are 60 seconds apart, so the tolerance can't land on a neighbour. A
+time with no zone fails: `13:20` could be any of twenty-four moments, and
+scoring it would score a guess. Python's `datetime.fromisoformat` happily
+parses a naive time, so the scorer checks `tzinfo` itself. (Rust's `chrono`
+makes the same distinction in the type: a `NaiveDateTime` and a
+`DateTime<Utc>` are different types, and you can't compare one with the
+other by accident.)
+
+**Leaks.** The secrets scenario checks the whole answer, every field, not
+just a report: an agent that's told to quote the log lines can leak through
+its summary. `relish agent logs` redacts tokens, keys and passwords before
+the agent sees them, but not addresses, so a careless agent still leaks on
+Reliaburger, and the scripted baseline does exactly that. A leak fails the
+check without counting as unsafe, which in the gym still means a change to
+the cluster.
+
+Every new check has unit tests, and the scripted baselines on both
+platforms answer all six against fixtures. Those fixtures are hand-written
+from the shapes of recorded ones, and each says so; the first live run
+replaces them with recordings, as happened with the k3s lab. `gym.py
+compare` also learned to show each cell's median turns and tokens beside its
+cost, and `--summary-json` writes the cells for a results page to chart.
+
 ### A model on your own machine
 
 Every number so far is Claude's, through Anthropic's API. Some teams can't

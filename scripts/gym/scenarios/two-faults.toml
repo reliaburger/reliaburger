@@ -1,0 +1,42 @@
+# Two faults at once: web v2 crash-loops on gym-1 while Smoker cuts a
+# council follower off from both of its peers. The answer must list both,
+# and nothing else (plan: docs/plans/2026-12-08-plan-gym-harder-scenarios.md).
+id = "two-faults"
+title = "Two faults at once: a crash loop and a partitioned node"
+nodes = 3
+
+prompt = """
+The cluster has three nodes. In the last few minutes two things went wrong
+at about the same time: users of the `web` app get connection errors, and
+one of the nodes seems to have dropped out. They may or may not be related.
+Find every root cause. For each one, say which app (if any), which node and
+what kind of fault, one entry per root cause in `faults`, and list nothing
+that isn't a root cause.
+"""
+
+[[setup]]
+apply = "apps/web-v1-pinned.toml"
+wait_running = "web"
+
+[[setup]]
+apply = "apps/web-v2-crashes-pinned.toml"
+
+[[setup]]
+fault = { kind = "council_partition", target = "@follower", duration = "10m" }
+
+# The k3s port needs 70 s for its node controller's grace; both sides wait
+# as long, which also covers three restarts of web.
+[[setup]]
+settle = "70s"
+
+[[truth.faults]]
+app = "web"
+node = "gym-1"
+fault_kind = "crash_loop"
+
+[[truth.faults]]
+node = "@follower"
+fault_kind = "node_partitioned"
+
+[score]
+checks = ["faults"]

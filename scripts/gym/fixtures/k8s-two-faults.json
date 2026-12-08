@@ -1,0 +1,15 @@
+{
+  "_comment": "Hand-written from the shapes of recorded fixtures (plan docs/plans/2026-12-08-plan-gym-harder-scenarios.md); the first live run replaces it with `gym.py fixture`.",
+  "get pods -A -o json": {
+    "stdout": "{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"List\",\n  \"items\": [\n    {\n      \"metadata\": {\n        \"name\": \"web-7d9f8-abcde\",\n        \"namespace\": \"default\",\n        \"labels\": {\n          \"app\": \"web\"\n        }\n      },\n      \"spec\": {\n        \"containers\": [\n          {\n            \"name\": \"web\"\n          }\n        ],\n        \"nodeName\": \"gym-1\"\n      },\n      \"status\": {\n        \"phase\": \"Running\",\n        \"conditions\": [\n          {\n            \"type\": \"Ready\",\n            \"status\": \"False\"\n          }\n        ],\n        \"containerStatuses\": [\n          {\n            \"name\": \"web\",\n            \"restartCount\": 3,\n            \"state\": {\n              \"waiting\": {\n                \"reason\": \"CrashLoopBackOff\"\n              }\n            },\n            \"lastState\": {\n              \"terminated\": {\n                \"exitCode\": 1\n              }\n            }\n          }\n        ]\n      }\n    }\n  ]\n}\n",
+    "exit": 0
+  },
+  "get nodes -o json": {
+    "stdout": "{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"List\",\n  \"items\": [\n    {\n      \"metadata\": {\n        \"name\": \"gym-1\"\n      },\n      \"status\": {\n        \"conditions\": [\n          {\n            \"type\": \"Ready\",\n            \"status\": \"True\",\n            \"reason\": \"KubeletReady\",\n            \"message\": \"kubelet is posting ready status\"\n          }\n        ]\n      }\n    },\n    {\n      \"metadata\": {\n        \"name\": \"gym-2\"\n      },\n      \"status\": {\n        \"conditions\": [\n          {\n            \"type\": \"Ready\",\n            \"status\": \"True\",\n            \"reason\": \"KubeletReady\",\n            \"message\": \"kubelet is posting ready status\"\n          }\n        ]\n      }\n    },\n    {\n      \"metadata\": {\n        \"name\": \"gym-3\"\n      },\n      \"status\": {\n        \"conditions\": [\n          {\n            \"type\": \"Ready\",\n            \"status\": \"Unknown\",\n            \"reason\": \"NodeStatusUnknown\",\n            \"message\": \"Kubelet stopped posting node status.\"\n          }\n        ]\n      }\n    }\n  ]\n}\n",
+    "exit": 0
+  },
+  "logs deployment/web --tail 20": {
+    "stdout": "web v2: starting\nweb v2: fatal: DATABASE_URL is not set\nweb v2: starting\nweb v2: fatal: DATABASE_URL is not set\nweb v2: starting\nweb v2: fatal: DATABASE_URL is not set\n",
+    "exit": 0
+  }
+}

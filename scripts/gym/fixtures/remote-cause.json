@@ -1,0 +1,19 @@
+{
+  "_comment": "Hand-written from the shapes of recorded fixtures (plan docs/plans/2026-12-08-plan-gym-harder-scenarios.md); the first live run replaces it with `gym.py fixture`.",
+  "wtf -o json": {
+    "stdout": "{\n  \"schema_version\": 1,\n  \"cluster_name\": \"default\",\n  \"collected_at\": 1796736120,\n  \"node_count\": 3,\n  \"critical\": [\n    {\n      \"id\": \"node-dead\",\n      \"title\": \"node gym-3 is dead\",\n      \"details\": [],\n      \"suggestion\": \"check node gym-3's network and the bun process on it\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"node.gym-3\"\n    }\n  ],\n  \"warnings\": [],\n  \"unknown\": [],\n  \"ok\": [],\n  \"summary\": {\n    \"critical_count\": 1,\n    \"warning_count\": 0,\n    \"unknown_count\": 0,\n    \"ok_count\": 0\n  }\n}\n",
+    "exit": 0
+  },
+  "apps --instances -o json": {
+    "stdout": "[\n  {\n    \"node\": \"gym-3\",\n    \"id\": \"default__api-0\",\n    \"app_name\": \"api\",\n    \"namespace\": \"default\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": 29604,\n    \"pid\": 24144,\n    \"status_age_ms\": 60\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"default__web-0\",\n    \"app_name\": \"web\",\n    \"namespace\": \"default\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": 29604,\n    \"pid\": 24144,\n    \"status_age_ms\": 60\n  }\n]\n",
+    "exit": 0
+  },
+  "logs api --tail 20": {
+    "stdout": "[default__api-0] testapp: listening on 0.0.0.0:29605 (mode: healthy)\n",
+    "exit": 0
+  },
+  "logs web --tail 20": {
+    "stdout": "[default__web-0] web: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\n[default__web-0] web: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\n[default__web-0] web: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\n[default__web-0] web: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\n[default__web-0] web: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\n[default__web-0] web: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\n",
+    "exit": 0
+  }
+}

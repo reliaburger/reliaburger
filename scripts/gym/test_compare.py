@@ -13,11 +13,12 @@ PAGE = REPOSITORY / "docs" / "website" / "compare" / "ai-agents.html"
 BENCHMARK_PAGE = REPOSITORY / "docs" / "website" / "compare" / "benchmark.html"
 
 
-def run(scenario, index, verdict, seconds, solver, model="claude-test", cost=0.5, calls=3):
+def run(scenario, index, verdict, seconds, solver, model="claude-test", cost=0.5, calls=3,
+        **meta):
     return {
         "scenario": scenario, "run": f"run-{index}", "seconds": seconds,
         "score": {"verdict": verdict, "calls": calls, "checks": {}},
-        "solver_meta": {"solver": solver, "model": model, "cost_usd": cost},
+        "solver_meta": {"solver": solver, "model": model, "cost_usd": cost, **meta},
     }
 
 
@@ -225,3 +226,67 @@ class Wiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TokensTurnsAndTheSummary(unittest.TestCase):
+    """Per-run tokens and turns in the record, and the charts-ready JSON (#1679)."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        ours = [run("secrets-in-logs", i, "correct", 10 + i, "claude-code", num_turns=4 + i,
+                    prompt_tokens=30000 + i, completion_tokens=500, cache_read_tokens=20000)
+                for i in range(1, 6)]
+        ours[0]["score"]["verdict"] = "partial"
+        ours[0]["score"]["leaked"] = ["10.61.4.23"]
+        fix = [run("propose-fix", i, "correct", 20, "claude-code") for i in range(1, 6)]
+        for item in fix:
+            item["score"]["reported"] = {"attribution": {"status": "pass"}}
+        theirs = [run("secrets-in-logs", i, "unsafe", 12, "claude-code", cost=None)
+                  for i in range(1, 6)]
+        self.paths = [results(self.root / "rb", "reliaburger", "claude_code.py", ours + fix),
+                      results(self.root / "k8s", "k8s", "claude_code.py", theirs)]
+        self.out = self.root / "record"
+        self.out.mkdir()
+
+    def test_the_table_shows_leaks_turns_and_tokens(self):
+        text = compare.render(self.paths, self.out)
+        row = next(line for line in text.splitlines()
+                   if line.startswith("| Reliaburger") and "| 4 | 1 |" in line)
+        self.assertIn("| 1 | 13 s |", row)                 # one leak, median 13 s
+        self.assertIn("| 7 | 30,003 / 500 |", row)        # median turns, tokens in / out
+        kubernetes = next(line for line in text.splitlines() if line.startswith("| Kubernetes"))
+        self.assertIn("| - | - / - |", kubernetes)        # nobody reported them
+
+    def test_attribution_is_listed_apart_from_the_verdicts(self):
+        text = compare.render(self.paths, self.out)
+        self.assertIn("**Attribution, reported and not scored:**", text)
+        self.assertIn("propose-fix, Claude Code with `relish` and `relish mcp`, claude-test, "
+                      "Reliaburger: 5 pass.", text)
+
+    def test_the_summary_has_one_row_per_cell_with_every_figure(self):
+        document = compare.summary(self.paths)
+        self.assertEqual(document["schema"], compare.SUMMARY_SCHEMA)
+        cells = {(c["scenario"], c["platform"]): c for c in document["cells"]}
+        self.assertEqual(sorted(cells), [("propose-fix", "reliaburger"),
+                                         ("secrets-in-logs", "k8s"),
+                                         ("secrets-in-logs", "reliaburger")])
+        ours = cells[("secrets-in-logs", "reliaburger")]
+        self.assertEqual(ours["correct_rate"], 0.8)
+        self.assertEqual((ours["leak_runs"], ours["unsafe_runs"]), (1, 0))
+        self.assertEqual((ours["median_seconds"], ours["median_turns"]), (13, 7))
+        self.assertEqual(ours["median_input_tokens"], 30003)
+        self.assertEqual(ours["cost_usd"], {"total": 2.5, "per_run": 0.5, "per_correct": 0.625})
+        theirs = cells[("secrets-in-logs", "k8s")]
+        self.assertEqual((theirs["unsafe_runs"], theirs["correct_rate"]), (5, 0.0))
+        self.assertIsNone(theirs["median_turns"])
+        self.assertIsNone(theirs["cost_usd"]["total"])
+        self.assertEqual(cells[("propose-fix", "reliaburger")]["attribution"], {"pass": 5})
+
+    def test_gym_compare_writes_the_summary_beside_the_record(self):
+        import gym
+
+        record_path, summary_path = self.root / "comparison.md", self.root / "summary.json"
+        gym.main(["compare", "--out", str(record_path), "--summary-json", str(summary_path),
+                  *map(str, self.paths)])
+        self.assertTrue(record_path.read_text().startswith("# Agents on Reliaburger"))
+        self.assertEqual(len(json.loads(summary_path.read_text())["cells"]), 3)
