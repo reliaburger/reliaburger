@@ -2540,6 +2540,22 @@ mod tests {
         got.iter().filter(|got| got.entries == 1).cloned().collect()
     }
 
+    /// Wait, up to a hang guard, until the detached send has finished,
+    /// rather than sleep for as long as a send usually takes: on a loaded
+    /// host the slow peers read far slower than their 8 MB/s.
+    async fn wait_until_the_send_finishes(network: &TcpRaftNetwork) {
+        let finished = tokio::time::timeout(Duration::from_secs(30), async {
+            while !matches!(
+                &network.in_flight,
+                Some(InFlightAppend { task, .. }) if task.is_finished()
+            ) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(finished.is_ok(), "the detached send never finished");
+    }
+
     /// 4 MiB: at the slow peers' 8 MB/s, half a second, more than three of
     /// openraft's deadlines.
     const LARGE: usize = 4 * 1024 * 1024;
@@ -2670,7 +2686,7 @@ mod tests {
         let mut network = client_for(peer.address).await;
         let request = one_entry(1, 0, LARGE);
         start_detached_send(&mut network, &request).await;
-        tokio::time::sleep(OUTLAST_A_SEND).await;
+        wait_until_the_send_finishes(&network).await;
         let mut batch = request.clone();
         batch.entries.extend(one_entry(1, 1, 16).entries);
         match attempt(&mut network, &batch).await {
@@ -2766,7 +2782,7 @@ mod tests {
         let mut network = client_for(peer.address).await;
         let request = one_entry(1, 0, LARGE);
         start_detached_send(&mut network, &request).await;
-        tokio::time::sleep(OUTLAST_A_SEND).await;
+        wait_until_the_send_finishes(&network).await;
         let asked = tokio::time::Instant::now();
         let answered = attempt(&mut network, &request).await;
         assert!(
@@ -2851,7 +2867,7 @@ mod tests {
         let mut network = client_for(peer.address).await;
         let request = one_entry(1, 0, LARGE);
         start_detached_send(&mut network, &request).await;
-        tokio::time::sleep(OUTLAST_A_SEND).await;
+        wait_until_the_send_finishes(&network).await;
         assert_eq!(
             peer.got.lock().unwrap().len(),
             1,
