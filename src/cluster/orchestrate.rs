@@ -3089,7 +3089,6 @@ fn spawn_placement_reconciler_with_io_timeout(
     mut backoff: super::deploy_backoff::DeployBackoff,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let client = cluster_http.client().clone();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         let checkpoint_path = state_dir
             .as_deref()
@@ -3122,7 +3121,7 @@ fn spawn_placement_reconciler_with_io_timeout(
         let retirer = Retirer {
             node_name: &node_name,
             cmd_tx: &cmd_tx,
-            client: &client,
+            cluster_http: &cluster_http,
             service_token: &service_token,
             checkpoint_path: checkpoint_path.as_deref(),
             shutdown: &shutdown,
@@ -3385,7 +3384,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                         reason: reason.clone(),
                     };
                     report_rollout_failure(
-                        &client,
+                        &cluster_http.client(),
                         &service_token,
                         &leader_url,
                         &report,
@@ -3606,7 +3605,7 @@ fn assigned_keys(assignments: &NodeAssignments) -> HashSet<(String, String)> {
 struct Retirer<'a> {
     node_name: &'a str,
     cmd_tx: &'a mpsc::Sender<AgentCommand>,
-    client: &'a reqwest::Client,
+    cluster_http: &'a crate::cluster::ClusterHttp,
     service_token: &'a Option<String>,
     checkpoint_path: Option<&'a std::path::Path>,
     shutdown: &'a CancellationToken,
@@ -3743,7 +3742,8 @@ impl Retirer<'_> {
     /// shutdown interrupted it.
     async fn acknowledge(&self, leader_url: &str, confirmation: &LeaseRetirement) -> Option<()> {
         let mut request = self
-            .client
+            .cluster_http
+            .client()
             .post(format!("{leader_url}/v1/test/leases/retired"))
             .json(confirmation);
         if let Some(token) = self.service_token {

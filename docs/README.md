@@ -689,8 +689,10 @@ error. Lost owner processes remain uncertain and require operator investigation.
 Process `relish exec` commands use child owners too. Cancelling the runtime request or killing Bun
 closes its owner socket and triggers command retirement; application cleanup
 waits for those owners and their foreground children. Each application permits
-sixteen concurrent exec requests, with a five-minute deadline, 64 KiB request
-limit and 1 MiB combined stdout/stderr response limit. Commands inherit the host
+sixteen concurrent exec requests. A one-shot exec has a five-minute deadline,
+64 KiB request limit and 1 MiB combined stdout/stderr response limit. A
+streaming exec session hands the owner the command's terminal or pipes, has no
+deadline and ends when its socket closes. Commands inherit the host
 environment and run without container isolation.
 
 **0.3.5 contract: foreground workloads only.** The main process stays under Bun's
@@ -1936,7 +1938,9 @@ that gossip reports dead is named rather than silently left out.
 
 `relish events` lists the cluster's recent events, merged from every node
 (`--app`, `--severity`, `--limit`). `relish exec <app> <cmd>` runs a command
-once, without stdin or a terminal, and exits with its exit code. `relish
+in an instance, streaming its output, and exits with its exit code; `relish
+exec -it <app> -- sh` is a shell with a terminal, and `--instance` picks the
+instance. With `-o json` it runs once, without stdin or a terminal. `relish
 resolve <name> --namespace <ns>` picks a service whose name exists in several
 namespaces. `-o json` works on every command except the nine interactive
 ones (`tui`, `dashboard`, `manual`, `source`, the guided `setup`, `dev

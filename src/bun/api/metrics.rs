@@ -484,7 +484,7 @@ pub(super) async fn metrics_cluster_handler(
         let result = crate::mayo::query_fanout::fan_out_cluster_query(
             &query,
             &urls,
-            state.cluster_http.client(),
+            &state.cluster_http.client(),
             timeout,
             state.service_token.as_deref(),
             &expected,
@@ -583,7 +583,7 @@ pub(super) async fn app_metric_rows(
                 return Ok(crate::mayo::query_fanout::fan_out_app_query(
                     &query,
                     &urls,
-                    state.cluster_http.client(),
+                    &state.cluster_http.client(),
                     timeout,
                     state.service_token.as_deref(),
                 )

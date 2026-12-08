@@ -3521,6 +3521,98 @@ async fn wtf_and_path_reach_every_node_through_the_entry_node() {
     }
 }
 
+/// #710: an exec session through the node relay reaches an instance on
+/// another node. The relay passes the WebSocket through under the caller's
+/// own token; the target starts the command, streams it and ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn exec_attach_through_the_relay_reaches_another_node() {
+    use futures_util::{SinkExt, StreamExt};
+    use reliaburger::bun::exec_wire::{self, ServerControl, SessionParameters};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let nodes = start_spread_web_cluster("xa", cluster_ports.base, &shutdown).await;
+    let entry = &nodes[1];
+    let target = &nodes[0];
+    let relayed = entry.client.via_node(&target.name).unwrap();
+    let parameters = SessionParameters {
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "read line; echo \"got $line\"; exit 3".into(),
+        ],
+        stdin: true,
+        terminal: None,
+        instance: None,
+    };
+    let mut socket = relayed
+        .exec_session("web", "default", &parameters)
+        .await
+        .expect("the relay opens a session on the target");
+    let next_text = |message: Option<Result<Message, _>>| match message {
+        Some(Ok(Message::Text(text))) => serde_json::from_str::<ServerControl>(&text).unwrap(),
+        other => panic!("expected a control message, got {other:?}"),
+    };
+    let started = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .unwrap();
+    match next_text(started) {
+        ServerControl::Started { node, .. } => assert_eq!(node, target.name),
+        other => panic!("expected started, got {other:?}"),
+    }
+    socket
+        .send(Message::Binary(
+            exec_wire::data_message(exec_wire::STDIN, b"through the relay\n").into(),
+        ))
+        .await
+        .unwrap();
+    let mut stdout = Vec::new();
+    let exit = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Binary(bytes))) => {
+                    let (stream, data) = exec_wire::split_data(&bytes).unwrap();
+                    assert_eq!(stream, exec_wire::STDOUT);
+                    stdout.extend_from_slice(data);
+                }
+                other => break next_text(other),
+            }
+        }
+    })
+    .await
+    .expect("the session never ended");
+    assert_eq!(String::from_utf8_lossy(&stdout), "got through the relay\n");
+    assert_eq!(exit, ServerControl::Exit { code: Some(3) });
+
+    // A token that can't exec gets the target's refusal back through the
+    // relay, before any session starts.
+    let reader = entry
+        .client
+        .with_token("not-a-token")
+        .via_node(&target.name)
+        .unwrap();
+    let refused = reader.exec_session("web", "default", &parameters).await;
+    assert!(
+        matches!(
+            refused,
+            Err(reliaburger::relish::RelishError::ApiError {
+                status: 401 | 403,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+
+    shutdown.cancel();
+    for node in &nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
 /// An app its namespace's quota can't fit isn't placed, and Brioche's app
 /// page on every node says why, from the council's reason, whatever the
 /// shared rollup (#1789) calls its state.

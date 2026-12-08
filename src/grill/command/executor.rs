@@ -16,7 +16,7 @@ use crate::grill::runc_intent::{IntentCommands, IntentPhase, RuntimeRole};
 /// Each ask has its own 2 s deadline, so this covers many of them; it stays
 /// well under an exec's own 300 s default, and sits between the 15 s that
 /// #2297 gives a command's start and the 60 s that #2292 gives a stop.
-const EXEC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const EXEC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The first pause before asking a late owner again; it doubles each time.
 const LATE_ANSWER_BACKOFF_START: Duration = Duration::from_millis(10);
@@ -265,6 +265,27 @@ impl ClaimedCommandExecutor {
         drop(guard);
         // Keep the socket future in this caller, so cancellation reaches the owner.
         execution.execute(command).await
+    }
+
+    /// Start a streaming exec of `command` under `role`'s owner (#710).
+    pub async fn attach_role(
+        &self,
+        role: RuntimeRole,
+        command: &[String],
+        request: &crate::grill::exec_stream::AttachRequest,
+    ) -> io::Result<crate::grill::exec_stream::ExecSession> {
+        if self.cleanup {
+            return Err(io::Error::other(
+                "cleanup handle cannot execute runtime roles",
+            ));
+        }
+        let (guard, execution) = self
+            .ask_patiently(EXEC_ADMISSION_TIMEOUT, |commands| {
+                Box::pin(commands.execution(role))
+            })
+            .await?;
+        drop(guard);
+        execution.attach(command, request).await
     }
 
     /// Locate original role logs through validated generation ownership.

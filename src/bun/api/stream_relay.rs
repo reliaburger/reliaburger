@@ -12,7 +12,8 @@
 //! authorisation check and records the audit entry.
 //!
 //! Any streaming route that must run on a particular node can use it: add
-//! its path to [`streaming_relay_path`].
+//! its path to [`streaming_relay_path`]. `relish port-forward` (#2111) and
+//! `relish exec` sessions (#710) do.
 
 use super::*;
 
@@ -51,15 +52,17 @@ pub(super) fn streaming_relay_path(path: &str) -> Option<String> {
     if sent != path {
         return None;
     }
-    is_port_forward_tunnel_path(sent).then_some(peer_path)
+    (is_app_stream_path(sent, "port-forward") || is_app_stream_path(sent, "exec"))
+        .then_some(peer_path)
 }
 
-/// `v1/ws/port-forward/{app}/{namespace}` and nothing longer.
-fn is_port_forward_tunnel_path(path: &str) -> bool {
+/// `v1/ws/{route}/{app}/{namespace}` and nothing longer: a port-forward
+/// tunnel (#2111) or an exec session (#710).
+fn is_app_stream_path(path: &str, route: &str) -> bool {
     let mut segments = path.split('/');
     segments.next() == Some("v1")
         && segments.next() == Some("ws")
-        && segments.next() == Some("port-forward")
+        && segments.next() == Some(route)
         && segments.next().is_some_and(|app| !app.is_empty())
         && segments
             .next()
@@ -204,10 +207,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_port_forward_tunnel_is_streamed() {
+    fn only_a_port_forward_tunnel_or_an_exec_session_is_streamed() {
         assert_eq!(
             streaming_relay_path("v1/ws/port-forward/web/default").as_deref(),
             Some("/v1/ws/port-forward/web/default")
+        );
+        assert_eq!(
+            streaming_relay_path("v1/ws/exec/web/default").as_deref(),
+            Some("/v1/ws/exec/web/default")
         );
         for path in [
             "v1/ws/logs/web/default",
@@ -220,6 +227,9 @@ mod tests {
             "v1/ws/port-forward/web/..",
             "v1/ws/port-forward/%2e%2e/default",
             "v1/ws/port-forward/web/de%2Ffault",
+            "v1/ws/exec/web",
+            "v1/ws/exec/web/default/extra",
+            "v1/ws/exec/../apply",
         ] {
             assert_eq!(streaming_relay_path(path), None, "streamed /{path}");
         }
