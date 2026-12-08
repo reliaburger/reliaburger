@@ -412,6 +412,28 @@ fn decode_envelope(payload: &[u8]) -> Option<(RecoveryClaim, RaftRpc)> {
     Some((claim, envelope.rpc))
 }
 
+/// Received frames larger than this are decoded on tokio's blocking pool
+/// (#2836), the same size [`ENCODE_OFF_RUNTIME_ABOVE_BYTES`] sends there.
+const DECODE_OFF_RUNTIME_ABOVE_BYTES: usize = 256 * 1024;
+
+/// Decode a received frame, as [`decode_envelope`] does.
+///
+/// A frame of more than [`DECODE_OFF_RUNTIME_ABOVE_BYTES`], a batch of
+/// entries or a snapshot chunk, is decoded on tokio's blocking pool: up to
+/// 64 MiB of JSON took tens to hundreds of milliseconds, all of it on the
+/// runtime worker serving the connection, and whatever was queued behind
+/// it on that worker waited (#2836). Heartbeats, votes and small commits
+/// are decoded in place.
+async fn decode_frame(payload: Vec<u8>) -> Option<(RecoveryClaim, RaftRpc)> {
+    if payload.len() <= DECODE_OFF_RUNTIME_ABOVE_BYTES {
+        return decode_envelope(&payload);
+    }
+    tokio::task::spawn_blocking(move || decode_envelope(&payload))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Raft RPC response envelope, serialised over TCP.
 #[derive(Serialize, Deserialize)]
 pub enum RaftRpcResponse {
@@ -812,7 +834,7 @@ async fn serve_connection<S, F>(
         }
         let served = tokio::time::timeout(
             RAFT_ACCEPT_DEADLINE,
-            handle_raft_frame(&mut stream, &payload, &connection),
+            handle_raft_frame(&mut stream, payload, &connection),
         )
         .await;
         if !matches!(served, Ok(true)) || opened.elapsed() >= SERVER_CONNECTION_MAX_AGE {
@@ -836,7 +858,7 @@ struct Connection {
 /// connection may carry another request.
 async fn handle_raft_frame<S: AsyncWrite + Unpin>(
     stream: &mut S,
-    payload: &[u8],
+    payload: Vec<u8>,
     connection: &Connection,
 ) -> bool {
     let Connection {
@@ -856,7 +878,7 @@ async fn handle_raft_frame<S: AsyncWrite + Unpin>(
     //
     // The frame is a `RaftRpcEnvelope`; the council membership check and
     // the recovery fence (C5, #424) decide whether it reaches Raft at all.
-    let Some((claim, rpc)) = decode_envelope(payload) else {
+    let Some((claim, rpc)) = decode_frame(payload).await else {
         return false;
     };
     if matches!(rpc, RaftRpc::CouncilVoters) {
@@ -2580,6 +2602,59 @@ mod tests {
             &first.encode_slot.permit,
             &elsewhere.encode_slot.permit
         ));
+    }
+
+    /// Whether the first poll of decoding `frame` finishes while the
+    /// blocking pool's only thread is busy: it does when it runs in place.
+    fn decoded_in_place(frame: Vec<u8>) -> bool {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (holding_tx, holding_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let occupant = tokio::task::spawn_blocking(move || {
+                holding_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            holding_rx.await.unwrap();
+            let mut decoding = std::pin::pin!(decode_frame(frame));
+            let first = futures_util::poll!(decoding.as_mut());
+            release_tx.send(()).unwrap();
+            occupant.await.unwrap();
+            let (ready, decoded) = match first {
+                std::task::Poll::Ready(decoded) => (true, decoded),
+                std::task::Poll::Pending => (false, decoding.await),
+            };
+            assert!(decoded.is_some(), "the frame must decode");
+            ready
+        })
+    }
+
+    /// #2836: a follower decoded every frame, up to 64 MiB of JSON, on the
+    /// runtime worker serving the connection. A large frame now decodes on
+    /// the blocking pool; heartbeats, votes and small commits stay in place.
+    #[test]
+    fn only_large_frames_are_decoded_on_the_blocking_pool() {
+        let frame = |rpc| serde_json::to_vec(&envelope_of(rpc)).unwrap();
+        let heartbeat = frame(RaftRpc::AppendEntries(append_request_of(Vec::new())));
+        let vote = frame(RaftRpc::Vote(VoteRequest::new(
+            openraft::Vote::new(2, 1),
+            None,
+        )));
+        let small = frame(RaftRpc::AppendEntries(append_request_of(entries_of(
+            1, 100,
+        ))));
+        let large = frame(RaftRpc::AppendEntries(append_request_of(entries_of(
+            1,
+            1024 * 1024,
+        ))));
+        assert!(decoded_in_place(heartbeat));
+        assert!(decoded_in_place(vote));
+        assert!(decoded_in_place(small));
+        assert!(!decoded_in_place(large));
     }
 
     /// Whether the first poll of `envelope`'s encoding finishes while the
