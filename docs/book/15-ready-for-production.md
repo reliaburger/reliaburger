@@ -10297,6 +10297,47 @@ appliance's steps have no loop to protect, and a lock doesn't survive
 `fork` or `exec`, so neither the process owners Bun starts nor the
 binary an upgrade starts inherit it. The new Bun locks its own.
 
+The lock isn't free, and the next soak said how much. The 0.3.6
+rehearsal's 2 GB nodes held about 100 MB more that the kernel couldn't
+reclaim, which put them above 70% memory and raised Mayo's `memory_high`
+warning on nodes with nothing wrong. Two fixes came out of it
+([#2757](https://github.com/reliaburger/reliaburger/issues/2757)). The
+alert thresholds became settings with less jumpy defaults (Chapter 6).
+And the lock got a switch, `[node] lock_code_in_memory`, still on by
+default, for a fleet of small machines where 100 MB is 5% of everything
+and the operator would rather have the occasional slow turn.
+
+The lock runs in `main`, before the tokio runtime exists, but the node
+config is read later, inside the async `run_agent`. Rather than move the
+lock after the runtime starts, `main` reads the config file a first time
+just for this one flag:
+
+```rust
+pub fn wanted_by(config: Option<&std::path::Path>) -> bool {
+    config
+        .and_then(|path| crate::config::node::NodeConfig::from_file(path).ok())
+        .map(|config| config.node.lock_code_in_memory)
+        .unwrap_or(true)
+}
+```
+
+`Option::and_then` runs its closure only on a `Some` and flattens the
+`Option` the closure returns; `.ok()` turns a `Result` into an `Option`,
+dropping the error. So no config, an unreadable one and a broken one all
+fall through to `unwrap_or(true)`, the default. Dropping that error is
+safe only because it isn't the last word: `run_agent` parses the same
+file moments later and refuses a broken one with the real message.
+
+Testing "off means no lock" without calling `mlock2` takes one more
+seam. `decide(wanted, lock)` takes the locking function as a parameter,
+`impl FnOnce() -> Result<LockedCode, LockError>`: any closure that can be
+called once and returns that. Bun passes `lock_code`; the test passes a
+closure that panics, so the test fails if `decide` ever calls it while
+the setting is off. `decide` returns a `Residency` enum (turned off,
+unsupported, locked, failed), and `Residency::message` turns that into
+the one line Bun writes, so the log text is tested on a Mac as well as on
+Linux.
+
 The gated test, `resident_code_is_locked_once_it_has_run`, does the real
 thing in its own process under `make test-linux`: it locks the test
 binary's code, then reads `/proc/self/smaps`, which breaks each mapping

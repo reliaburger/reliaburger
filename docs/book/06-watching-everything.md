@@ -256,9 +256,46 @@ Configure fixed URLs with `[[metrics.scrape_targets]]` when there's no app to ha
 Four built-in alert rules catch the most common failure modes:
 
 1. **cpu_throttle** — CPU above 90% for 5 minutes (critical)
-2. **oom_risk** — memory above 85% for 2 minutes (critical)
-3. **memory_high** — memory above 70% for 10 minutes (warning)
+2. **oom_risk** — memory above 95% for 2 minutes (critical)
+3. **memory_high** — memory above 85% for 10 minutes (warning)
 4. **disk_high** — disk above 80% for 5 minutes (warning)
+
+Until 0.3.6 the memory rules were 85% and 70%, and the thresholds were baked
+into the code. Then #2732 had Bun lock its own code into memory (Chapter 15
+tells that story), which pins about 100 MB the kernel can't reclaim, and the
+2 GB soak nodes sat above 70% and raised `memory_high` for no fault at all. A
+warning that fires on a healthy node teaches people to ignore warnings. So the
+defaults moved to 85% and 95% ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)),
+and each node's `[alerts.thresholds]` sets all four, for a fleet of small
+machines that runs fuller still.
+
+"Memory used" here is `MemTotal - MemAvailable` from `/proc/meminfo`, which
+is what the `sysinfo` crate reports as used memory. `MemAvailable` counts the
+page cache the kernel can drop, so a node full of cached files doesn't look
+full. Pages Bun has locked aren't available, which is why the lock showed up
+in the alert at all.
+
+`builtin_rules(&thresholds)` builds the four rules from an
+`AlertThresholds` value, and formats each description from its threshold,
+so an alert on a node set to 90% says "Memory usage above 90% for 10
+minutes", not the default's text:
+
+```rust
+description: format!("{what} usage above {threshold}% for {minutes} minutes"),
+```
+
+`{threshold}` is an `f64`, and Rust's `Display` for floats prints the
+shortest text that reads back as the same number: `90.0` prints as `90`,
+`97.5` as `97.5`. The config check refuses a threshold outside (0, 100],
+and a `memory_high` above `oom_risk`, since a warning that fires after the
+critical alert on the same metric warns of nothing. It's written as
+`!(value > 0.0 && value <= 100.0)` rather than `value <= 0.0 || value > 100.0`
+for a reason: every comparison with NaN is false, so only the first form
+refuses `nan`, which TOML accepts as a float.
+
+Thresholds are per node because evaluation is: each Bun judges its own
+`node_*` series in its own store, and sends its own webhooks. Nothing needs
+the nodes to agree, any more than they must agree on `alerts_enabled`.
 
 There used to be a fifth, `cpu_idle`: node CPU below 5% for 30 minutes, labelled "possible zombie". It looked sensible on paper. Then a healthy three-node cluster in the Wyse lab went `DEGRADED` half an hour after we claimed it, because two of its nodes had nothing to do: the only app ran on the third. An idle node isn't broken. It's spare capacity, and every new or quiet cluster looks exactly like that. Since any firing alert turns `relish status` and the dashboard `DEGRADED`, the rule cried wolf on the clusters that were doing best, so we dropped it in 0.3.1 ([#2171](https://github.com/reliaburger/reliaburger/issues/2171)). A test now feeds an idle node's readings through the default rules, with every `for` window set to zero, and checks that nothing fires.
 

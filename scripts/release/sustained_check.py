@@ -2491,7 +2491,7 @@ def job_qualification_lines(report):
              "restarts, upgrades and apps, so its storage, Bun memory and Raft targets are restated (maintainer decision, "
              "15 October 2026, [#668](https://github.com/reliaburger/reliaburger/issues/668)). Bun's steady state is the "
              f"median RSS of each process once it has been seen for {BUN_STEADY_AFTER // 60} minutes; "
-             "the gated memory checks are unchanged (`leak-rss`, and Mayo's 70% `memory_high` alert through `wtf`).", "",
+             "the gated memory checks are unchanged (`leak-rss`, and Mayo's `memory_high` alert through `wtf`, 85% by default).", "",
              "| Measure (recorded, not gated) | Observed | Target |", "|---|---|---|",
              f"| Wall time of a 1,048,576-task array (median / max of {wall.get('runs', 0)}) | {show(wall.get('median'), ' s')} / {show(wall.get('max'), ' s')} | ≤ 600 s |",
              f"| p99 start lag, pooled executors | {show(m8.get('p99_start_lag_ms'), ' ms')} (bucket upper bound) | < 1,000 ms |",

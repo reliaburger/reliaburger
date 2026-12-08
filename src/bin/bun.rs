@@ -946,8 +946,11 @@ fn main() -> anyhow::Result<()> {
     // Before any worker runs: a page of Bun's code that the kernel evicts
     // under memory pressure holds whichever worker runs it next (#2726).
     // Only the node agent: the testapp and appliance steps have no loop.
+    // node.toml can turn it off (#2757); run_agent reads the file again
+    // below and refuses one that doesn't parse.
     if cli.command.is_none() {
-        reliaburger::bun::resident_code::keep_code_resident();
+        let wanted = reliaburger::bun::resident_code::wanted_by(cli.config.as_deref());
+        reliaburger::bun::resident_code::keep_code_resident(wanted);
     }
     let runtime = reliaburger::bun::runtime_threads::agent_runtime()
         .map_err(|error| anyhow::anyhow!("failed to construct Tokio runtime: {error}"))?;
@@ -3174,7 +3177,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Bun is down still gets its resolve sent (#2478).
     let alerts_state_path = data_base.join("alerts-firing.json");
     let alerts: Option<Arc<RwLock<AlertEvaluator>>> = if config.metrics.alerts_enabled {
-        let mut evaluator = AlertEvaluator::with_defaults();
+        let mut evaluator = AlertEvaluator::with_thresholds(&config.alerts.thresholds);
         // BLOCKING-OK: startup, before the evaluation loop runs; one small file
         let restored = evaluator.restore_firing(&alerts_state_path);
         if restored > 0 {

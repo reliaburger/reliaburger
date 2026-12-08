@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use super::types::MetricKey;
+use crate::config::node::AlertThresholds;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -206,9 +207,9 @@ impl AlertEvaluator {
         }
     }
 
-    /// Create an evaluator with the four default built-in rules.
-    pub fn with_defaults() -> Self {
-        Self::new(default_rules())
+    /// Create an evaluator with the four built-in rules at `thresholds`.
+    pub fn with_thresholds(thresholds: &AlertThresholds) -> Self {
+        Self::new(builtin_rules(thresholds))
     }
 
     /// Evaluate fresh readings without combining different label sets.
@@ -436,48 +437,59 @@ fn status_for(
     }
 }
 
-/// The 4 default built-in alert rules.
+/// The 4 built-in alert rules, at `thresholds` (`[alerts.thresholds]` in
+/// node.toml, #2757). Each description quotes its rule's threshold.
 ///
 /// All four are node-level and fire on pressure, never on idleness: an
 /// idle node is spare capacity, not a fault (#2171).
-pub fn default_rules() -> Vec<AlertRule> {
+pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
+    let rule = |name: &str,
+                metric_name: &str,
+                threshold: f64,
+                minutes: u64,
+                severity: AlertSeverity,
+                what: &str| AlertRule {
+        name: name.to_string(),
+        metric_name: metric_name.to_string(),
+        threshold,
+        operator: AlertOperator::GreaterThan,
+        for_duration: Duration::from_secs(minutes * 60),
+        severity,
+        description: format!("{what} usage above {threshold}% for {minutes} minutes"),
+    };
     vec![
-        AlertRule {
-            name: "cpu_throttle".to_string(),
-            metric_name: "node_cpu_usage_percent".to_string(),
-            threshold: 90.0,
-            operator: AlertOperator::GreaterThan,
-            for_duration: Duration::from_secs(5 * 60),
-            severity: AlertSeverity::Critical,
-            description: "CPU usage above 90% for 5 minutes".to_string(),
-        },
-        AlertRule {
-            name: "oom_risk".to_string(),
-            metric_name: "node_memory_usage_percent".to_string(),
-            threshold: 85.0,
-            operator: AlertOperator::GreaterThan,
-            for_duration: Duration::from_secs(2 * 60),
-            severity: AlertSeverity::Critical,
-            description: "Memory usage above 85% for 2 minutes".to_string(),
-        },
-        AlertRule {
-            name: "memory_high".to_string(),
-            metric_name: "node_memory_usage_percent".to_string(),
-            threshold: 70.0,
-            operator: AlertOperator::GreaterThan,
-            for_duration: Duration::from_secs(10 * 60),
-            severity: AlertSeverity::Warning,
-            description: "Memory usage above 70% for 10 minutes".to_string(),
-        },
-        AlertRule {
-            name: "disk_high".to_string(),
-            metric_name: "node_disk_usage_percent".to_string(),
-            threshold: 80.0,
-            operator: AlertOperator::GreaterThan,
-            for_duration: Duration::from_secs(5 * 60),
-            severity: AlertSeverity::Warning,
-            description: "Disk usage above 80% for 5 minutes".to_string(),
-        },
+        rule(
+            "cpu_throttle",
+            "node_cpu_usage_percent",
+            thresholds.cpu_throttle,
+            5,
+            AlertSeverity::Critical,
+            "CPU",
+        ),
+        rule(
+            "oom_risk",
+            "node_memory_usage_percent",
+            thresholds.oom_risk,
+            2,
+            AlertSeverity::Critical,
+            "Memory",
+        ),
+        rule(
+            "memory_high",
+            "node_memory_usage_percent",
+            thresholds.memory_high,
+            10,
+            AlertSeverity::Warning,
+            "Memory",
+        ),
+        rule(
+            "disk_high",
+            "node_disk_usage_percent",
+            thresholds.disk_high,
+            5,
+            AlertSeverity::Warning,
+            "Disk",
+        ),
     ]
 }
 
@@ -508,7 +520,7 @@ mod tests {
     /// an app's, whatever it is called (#2387).
     #[test]
     fn a_default_rule_ignores_series_that_carry_an_app_label() {
-        let mut evaluator = AlertEvaluator::with_defaults();
+        let mut evaluator = AlertEvaluator::with_thresholds(&AlertThresholds::default());
         let forged = HashMap::from([(
             MetricKey::with_labels(
                 "node_cpu_usage_percent",
@@ -631,7 +643,7 @@ mod tests {
     #[test]
     fn a_missing_or_corrupt_alert_state_file_starts_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let mut evaluator = AlertEvaluator::with_defaults();
+        let mut evaluator = AlertEvaluator::with_thresholds(&AlertThresholds::default());
         assert_eq!(evaluator.restore_firing(&dir.path().join("absent.json")), 0);
         let corrupt = dir.path().join("corrupt.json");
         std::fs::write(&corrupt, b"{not json").unwrap();
@@ -845,8 +857,101 @@ mod tests {
 
     #[test]
     fn default_rules_count() {
-        let rules = default_rules();
+        let rules = builtin_rules(&AlertThresholds::default());
         assert_eq!(rules.len(), 4);
+    }
+
+    /// The built-in rules at their default thresholds: memory warns at 85%
+    /// and is critical at 95%, CPU at 90% and disk at 80% (#2757).
+    #[test]
+    fn the_builtin_rules_default_to_their_documented_thresholds() {
+        let rules: Vec<(String, f64, String)> = builtin_rules(&AlertThresholds::default())
+            .into_iter()
+            .map(|rule| (rule.name, rule.threshold, rule.description))
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                (
+                    "cpu_throttle".into(),
+                    90.0,
+                    "CPU usage above 90% for 5 minutes".into()
+                ),
+                (
+                    "oom_risk".into(),
+                    95.0,
+                    "Memory usage above 95% for 2 minutes".into()
+                ),
+                (
+                    "memory_high".into(),
+                    85.0,
+                    "Memory usage above 85% for 10 minutes".into()
+                ),
+                (
+                    "disk_high".into(),
+                    80.0,
+                    "Disk usage above 80% for 5 minutes".into()
+                ),
+            ]
+        );
+    }
+
+    /// Configured thresholds reach every rule and its description.
+    #[test]
+    fn the_builtin_rules_take_the_configured_thresholds() {
+        let thresholds = AlertThresholds {
+            cpu_throttle: 95.0,
+            oom_risk: 97.5,
+            memory_high: 90.0,
+            disk_high: 70.0,
+        };
+        let descriptions: Vec<(f64, String)> = builtin_rules(&thresholds)
+            .into_iter()
+            .map(|rule| (rule.threshold, rule.description))
+            .collect();
+        assert_eq!(
+            descriptions,
+            vec![
+                (95.0, "CPU usage above 95% for 5 minutes".into()),
+                (97.5, "Memory usage above 97.5% for 2 minutes".into()),
+                (90.0, "Memory usage above 90% for 10 minutes".into()),
+                (70.0, "Disk usage above 70% for 5 minutes".into()),
+            ]
+        );
+    }
+
+    /// A node configured with `memory_high = 90` stays quiet at 88% and
+    /// fires above 90, where the default rule would already have fired.
+    #[test]
+    fn memory_high_fires_at_the_configured_threshold() {
+        let thresholds = AlertThresholds {
+            oom_risk: 99.0,
+            memory_high: 90.0,
+            ..AlertThresholds::default()
+        };
+        let rules = builtin_rules(&thresholds)
+            .into_iter()
+            .filter(|rule| rule.name == "memory_high")
+            .map(|rule| AlertRule {
+                for_duration: Duration::from_secs(0),
+                ..rule
+            })
+            .collect();
+        let mut evaluator = AlertEvaluator::new(rules);
+        let at = |percent| make_values(&[("node_memory_usage_percent", percent)]);
+        evaluator.evaluate(&at(88.0));
+        assert!(evaluator.evaluate(&at(88.0)).is_empty());
+        assert!(evaluator.firing_alerts().is_empty());
+
+        evaluator.evaluate(&at(91.0));
+        evaluator.evaluate(&at(91.0));
+        let firing = evaluator.firing_alerts();
+        assert_eq!(firing.len(), 1, "{firing:?}");
+        assert_eq!(firing[0].rule_name, "memory_high");
+        assert_eq!(
+            firing[0].description,
+            "Memory usage above 90% for 10 minutes"
+        );
     }
 
     /// An idle node is spare capacity, not a fault (#2171). With every
@@ -855,7 +960,7 @@ mod tests {
     /// and `relish wtf` would call a quiet cluster DEGRADED.
     #[test]
     fn idle_healthy_node_fires_no_default_rule() {
-        let rules = default_rules()
+        let rules = builtin_rules(&AlertThresholds::default())
             .into_iter()
             .map(|rule| AlertRule {
                 for_duration: Duration::from_secs(0),
@@ -885,14 +990,14 @@ mod tests {
 
     #[test]
     fn evaluator_with_defaults_starts_inactive() {
-        let eval = AlertEvaluator::with_defaults();
+        let eval = AlertEvaluator::with_thresholds(&AlertThresholds::default());
         let firing = eval.firing_alerts();
         assert!(firing.is_empty());
     }
 
     #[test]
     fn all_statuses_includes_every_rule() {
-        let eval = AlertEvaluator::with_defaults();
+        let eval = AlertEvaluator::with_thresholds(&AlertThresholds::default());
         let statuses = eval.all_statuses();
         assert_eq!(statuses.len(), 4);
         assert!(statuses.iter().all(|s| s.state == AlertPhase::Inactive));
