@@ -227,6 +227,20 @@ at the node and the network to it, not at the app's labels or capacity.
 `unschedulable` is kept for a real shortfall: replicas that have no node at
 all.
 
+`relish inspect` and the Brioche dashboard read it the same way. `inspect`
+counts such replicas as unknown and names their last-known node instead of
+printing `Unplaced:` for them (`-o json` lists them under `unseen`):
+
+```text
+App: ledger (namespace default)
+  Replicas:  1 desired, 0 running, 1 unknown
+  Placed:    gym-3 1
+  Unknown:   1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node unreachable)
+```
+
+The dashboard's app table and the app's page show `unknown` with the same
+line under it, not `down`.
+
 An app whose current spec failed to roll out on a node is marked
 `RolloutFailed`: the leader holds its other nodes on the previous version and
 won't try the failed spec again. `wtf` reports it as a `rollout-failed`

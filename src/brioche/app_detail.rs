@@ -73,6 +73,12 @@ pub fn render_app_detail(data: &AppDetailData) -> String {
             escape_html(reason)
         ));
     }
+    for replicas in &data.unseen {
+        html.push_str(&format!(
+            "<p class=\"unseen\">{}</p>\n",
+            escape_html(&replicas.describe())
+        ));
+    }
     html.push_str("</div>\n");
 
     // Charts
@@ -284,6 +290,7 @@ mod tests {
             namespace: "default".to_string(),
             state: "running".to_string(),
             blocked: None,
+            unseen: Vec::new(),
             instances: vec![
                 InstanceStatus {
                     exit_code: None,
@@ -384,6 +391,28 @@ mod tests {
     }
 
     /// #326: the app page says why an over-quota app has no instances.
+    /// #2835: the app page says where replicas nobody can see were last.
+    #[test]
+    fn render_app_detail_names_the_node_an_unknown_replica_was_last_on() {
+        let mut data = sample_data();
+        data.instances.clear();
+        data.state = "unknown".to_string();
+        data.unseen = vec![crate::bun::summary::UnseenReplicas {
+            node: "gym-3".to_string(),
+            replicas: 1,
+            since_unix_ms: Some(1_800_000_000_000),
+        }];
+        let html = render_app_detail(&data);
+        assert!(
+            html.contains(
+                "<p class=\"unseen\">1 replica on gym-3, state unknown since \
+                 2027-01-15T08:00:00Z (node unreachable)</p>"
+            ),
+            "{html}"
+        );
+        assert!(!render_app_detail(&sample_data()).contains("class=\"unseen\""));
+    }
+
     #[test]
     fn render_app_detail_shows_why_an_app_is_blocked() {
         let mut data = sample_data();

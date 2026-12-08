@@ -9422,6 +9422,48 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
     assert_eq!(homes(&retired)[0].1, ["node-1".to_string()]);
 }
 
+/// #2835: `ledger` is pinned to node-3, which gossip calls dead. Its
+/// replica may still run there, so the dashboard calls it unknown and
+/// names the node it was last on, as the summary does, not down.
+#[test]
+fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
+    let ledger = crate::bun::diagnostics::DesiredAppEvidence {
+        owner: None,
+        app: "ledger".into(),
+        namespace: "default".into(),
+        desired_replicas: 1,
+        scheduled_replicas: 0,
+        placements: std::collections::BTreeMap::from([("node-3".to_string(), 1)]),
+        service_port: None,
+        blocked: None,
+        volume_home_away: None,
+        unschedulable: Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        }),
+        rollout_failed: None,
+        volume_homes: Vec::new(),
+    };
+    let unreachable =
+        std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
+    let rows = statuses_to_dashboard_apps(&[], std::slice::from_ref(&ledger), &unreachable);
+    assert_eq!(rows[0].state, "unknown");
+    assert_eq!(
+        rows[0].unseen,
+        [crate::bun::summary::UnseenReplicas {
+            node: "node-3".to_string(),
+            replicas: 1,
+            since_unix_ms: Some(1_800_000_000_000),
+        }]
+    );
+
+    // Placed on a node that's alive and not running there, it's down.
+    let rows = statuses_to_dashboard_apps(&[], &[ledger], &Default::default());
+    assert_eq!(rows[0].state, "down");
+    assert!(rows[0].unseen.is_empty());
+}
+
 #[test]
 fn dashboard_states_come_from_the_shared_app_rollup() {
     let mut running: InstanceStatus = serde_json::from_value(serde_json::json!({
@@ -9462,7 +9504,11 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             volume_homes: Vec::new(),
         },
     ];
-    let rows = statuses_to_dashboard_apps(&[running.clone(), failed.clone()], &desired);
+    let rows = statuses_to_dashboard_apps(
+        &[running.clone(), failed.clone()],
+        &desired,
+        &Default::default(),
+    );
     let web = rows.iter().find(|row| row.name == "web").unwrap();
     assert_eq!((web.instances_running, web.instances_desired), (1, 3));
     assert_eq!(web.state, "degraded", "the word relish apps and status use");
@@ -9478,7 +9524,11 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     second.id = "web-2".into();
     let mut third = running.clone();
     third.id = "web-3".into();
-    let rows = statuses_to_dashboard_apps(&[running.clone(), second, third, failed], &desired);
+    let rows = statuses_to_dashboard_apps(
+        &[running.clone(), second, third, failed],
+        &desired,
+        &Default::default(),
+    );
     assert_eq!(
         rows.iter().find(|row| row.name == "web").unwrap().state,
         "running"
@@ -9487,7 +9537,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     // An app that wants no replicas is stopped.
     let mut stopped = desired.clone();
     stopped[1].desired_replicas = 0;
-    let rows = statuses_to_dashboard_apps(&[running.clone()], &stopped);
+    let rows = statuses_to_dashboard_apps(&[running.clone()], &stopped, &Default::default());
     assert_eq!(
         rows.iter().find(|row| row.name == "pending").unwrap().state,
         "stopped"
@@ -9501,14 +9551,14 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
         current: 1,
         limit: 1,
     });
-    let rows = statuses_to_dashboard_apps(&[running.clone()], &quota_blocked);
+    let rows = statuses_to_dashboard_apps(&[running.clone()], &quota_blocked, &Default::default());
     assert_eq!(
         rows.iter().find(|row| row.name == "pending").unwrap().state,
         "down"
     );
 
     running.state = "stopped".into();
-    let rows = statuses_to_dashboard_apps(&[running], &desired);
+    let rows = statuses_to_dashboard_apps(&[running], &desired, &Default::default());
     assert_eq!(
         rows.iter()
             .find(|row| row.name == "web")

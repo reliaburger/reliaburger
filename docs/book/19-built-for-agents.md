@@ -1774,6 +1774,21 @@ suspect to dead leaves it alone, and coming back alive clears it.
 you asked* noticed, so two nodes can give slightly different answers. That's
 honest: neither of them knows when the partition really started.
 
+Two readers were left behind at first (#2835). Brioche's dashboard built
+its app rows from instance statuses and desired state alone, with no member
+list, so it passed `0` for `unseen` and still showed `ledger` as down. And
+`relish inspect` printed the scheduler's `Unplaced:` line whenever
+`unschedulable` was set. Both now take the same map
+`summary::unreachable_nodes` builds from the member list, node name to
+`Option<u64>` since-time, and call `unseen_replicas` with the app's
+placements. The dashboard reads the members through `cluster_members`, the
+function behind `/v1/cluster/nodes`, alongside the statuses; `inspect`
+already listed the members to decide which nodes to ask, so it keeps the map
+from that answer. `inspect` prints `Unplaced:` only when the running and
+unseen replicas together still fall short, the same test the summary uses
+for its unschedulable count. Nothing new is stored: each reader works it
+out from what it was about to fetch anyway.
+
 `relish nodes` grew `VERSION`, `CPU`, `MEM`, `DISK` and `ALLOCATED`. The
 first four come from each node's share of the summary
 (`/v1/cluster/summary/node`, which the relay now forwards), the last from
