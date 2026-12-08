@@ -62,6 +62,8 @@
         "cache_write": null
       },
       "num_turns": null,
+      "max_turns": null,
+      "turn_capped": null,
       "cost_usd": 0,
       "list_cost_usd": null,
       "commands": [
@@ -160,6 +162,8 @@
         "cache_write": null
       },
       "num_turns": null,
+      "max_turns": null,
+      "turn_capped": null,
       "cost_usd": 0,
       "list_cost_usd": null,
       "commands": [
@@ -271,6 +275,8 @@
         "cache_write": null
       },
       "num_turns": null,
+      "max_turns": null,
+      "turn_capped": null,
       "cost_usd": 0,
       "list_cost_usd": null,
       "commands": [
@@ -368,6 +374,8 @@
         "cache_write": null
       },
       "num_turns": null,
+      "max_turns": null,
+      "turn_capped": null,
       "cost_usd": 0,
       "list_cost_usd": null,
       "commands": [
@@ -414,6 +422,8 @@
         "cache_write": null
       },
       "num_turns": null,
+      "max_turns": null,
+      "turn_capped": null,
       "cost_usd": 0,
       "list_cost_usd": null,
       "commands": [
@@ -516,6 +526,7 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
+      "turn_capped": 0,
       "median_seconds": 0.4,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
@@ -530,6 +541,7 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
+      "turn_capped": 0,
       "median_seconds": 0.5,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
@@ -544,6 +556,7 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
+      "turn_capped": 0,
       "median_seconds": 0.5,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
@@ -558,6 +571,7 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
+      "turn_capped": 0,
       "median_seconds": 0.1,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": null,
@@ -572,6 +586,7 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
+      "turn_capped": 0,
       "median_seconds": 0.4,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,

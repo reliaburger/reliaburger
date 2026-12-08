@@ -80,7 +80,10 @@ Settings, all optional:
 - `GYM_LOCAL_THINK`: `1` lets a thinking model think, `0` stops it. Ollama
   defaults to off. llama.cpp defaults to the server's own setting
   (`--reasoning`); set, it's sent as the chat template's `enable_thinking`;
-- `GYM_LOCAL_MAX_TURNS`: default 30;
+- `GYM_LOCAL_MAX_TURNS`: the most tool turns before the wrapper asks for
+  the answer, default 60 (`gym.py bench --max-turns` sets it). It was 30
+  until #1679's first pass, where the median Reliaburger session took 31
+  and two report runs stopped before drafting the report (#2800);
 - `GYM_LOCAL_MAX_BYTES`: a budget for every MCP tool that takes
   `max_bytes`: the default its schema advertises (models copy it) and the
   value sent when the model names none. Default: none, so `relish mcp`'s
@@ -118,7 +121,7 @@ from solvers import answer_in_text
 BACKENDS = ("ollama", "llamacpp")
 DEFAULT_URLS = {"ollama": "http://127.0.0.1:11434", "llamacpp": "http://127.0.0.1:8080"}
 DEFAULT_NUM_CTX = 32768
-DEFAULT_MAX_TURNS = 30
+DEFAULT_MAX_TURNS = 60
 DEFAULT_TOOL_BYTES = 24 * 1024
 DEFAULT_TIMEOUT = 1500
 # Where every proposal scenario's app runs.

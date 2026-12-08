@@ -64,6 +64,7 @@ import cluster as cluster_module
 import compare as compare_module
 import instance as instance_module
 import k8s_cluster
+import local_model
 import plant as plant_module
 import record
 import scenario as scenario_module
@@ -782,8 +783,12 @@ def bench_prerequisites(args):
 
 
 def solver_settings(args):
-    """What `--effort` and `--budget-usd` set in the solver's environment, checked first."""
+    """What `--effort`, `--budget-usd` and `--max-turns` set in the solver's environment, checked first."""
     settings = {}
+    if args.max_turns is not None:
+        if args.max_turns < 1:
+            raise SystemExit(f"--max-turns {args.max_turns}: give at least 1")
+        settings["GYM_LOCAL_MAX_TURNS"] = str(args.max_turns)
     if args.effort is not None:
         settings["GYM_CLAUDE_EFFORT"] = claude_code.effort_from({"GYM_CLAUDE_EFFORT": args.effort})
     if args.budget_usd:
@@ -1015,6 +1020,10 @@ def main(argv=None):
                              "own (claude_code.py defaults: " + ", ".join(
                                  f"{m} ${b}" for m, b in claude_code.BUDGETS_USD.items())
                              + f", any other ${claude_code.DEFAULT_BUDGET_USD})")
+    bench_.add_argument("--max-turns", type=int, default=None, metavar="N",
+                        help="the most tool turns a local-model session takes before it's asked "
+                             "for its answer, as GYM_LOCAL_MAX_TURNS (local_model.py default "
+                             f"{local_model.DEFAULT_MAX_TURNS}); each run records the cap it had")
     bench_.add_argument("--binary-source", action="append", metavar="NAME=HOW[:TAG]",
                         help="how a Reliaburger binary was obtained: relish=published, or "
                              "bun=built:v0.3.5 for a local build of a tag; recorded in "
