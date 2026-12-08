@@ -3785,8 +3785,9 @@ mod tests {
             joiner.run_one_cycle(),
             serve(&mut seed, Duration::from_millis(100))
         );
-        assert_eq!(requests, 1);
         serve(&mut joiner, Duration::from_millis(50)).await;
+        let requests = requests + settle(&mut joiner, &mut seed).await;
+        assert_eq!(requests, 1);
         assert!(
             joiner.membership.len() >= 500,
             "the joiner knows {} members after one exchange",
@@ -3803,6 +3804,9 @@ mod tests {
         // a joiner holding members dead would look behind the seed (#1413).
         let mut joiner_config = fast_config();
         joiner_config.suspicion_timeout = Duration::from_secs(60);
+        // After it catches up, the joiner's next exchange waits a fifth of
+        // this; 5 s keeps a slow host's cycles inside it (#2801).
+        joiner_config.push_pull_interval = Duration::from_secs(5);
         let net = InMemoryNetwork::new();
         let joiner_transport = net.register(addr(1)).await;
         let seed_transport = net.register(addr(2)).await;
@@ -3833,6 +3837,9 @@ mod tests {
             );
             exchanges += requests;
             serve(&mut joiner, Duration::from_millis(50)).await;
+            // A request or a page that missed those windows on a slow host
+            // is still queued (#2801).
+            exchanges += settle(&mut joiner, &mut seed).await;
         }
         assert!(
             joiner.membership.len() >= size,
