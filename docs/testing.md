@@ -1571,6 +1571,8 @@ and test proposals and leases end to end
 | `make test-gym` | Every scenario once with the scripted baseline, each on its own fresh local cluster (process runtime, plaintext loopback, ports from `GYM_PORT_BASE`); results and a Markdown record in `GYM_OUT` |
 | `make test-gym GYM_SOLVER='command:PROGRAM ARGS' GYM_RUNS=5` | The same with any program as the solver, five runs per scenario |
 | `python3 scripts/gym/gym.py score RUN_DIR` | Score a recorded run again from its files |
+| `python3 scripts/gym/gym.py rescore PASS_DIR --suffix NAME` | Score every run of a saved pass again: `results-NAME.json` and `record-NAME.md` beside the originals, and `benchmark-NAME.json` for a `gym.py bench` pass. Nothing runs an agent |
+| `python3 scripts/gym/gym.py compare --out comparison.md PASS/results-NAME.json ...` | The comparison record again, from rescored passes |
 
 The scorer is deterministic: an answer names an app, a node and a fault kind
 from a closed list, and the scorer compares words, never asking a model to

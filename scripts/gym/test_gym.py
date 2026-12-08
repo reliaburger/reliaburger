@@ -354,6 +354,8 @@ class Runs(unittest.TestCase):
         self.assertEqual(document["runs"][0]["original_verdict"], "partial")
         self.assertEqual(document["summary"]["proposal-guardrail"]["verdicts"]["correct"], 1)
         self.assertTrue((self.directory / "record-fixed.md").is_file())
+        # A `gym.py run` pass has no benchmark.json, so there's none to rebuild.
+        self.assertFalse((self.directory / "benchmark-fixed.json").exists())
         self.assertEqual(json.loads((self.directory / "results.json").read_text()), original)
         with self.assertRaises(SystemExit):
             gym.rescore_pass(self.directory, "fixed")

@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import statistics
 
+import benchmark
 import record
 
 GYM_DIR = Path(__file__).resolve().parent
@@ -170,6 +171,24 @@ def kubernetes_did_better(reliaburger, kubernetes):
     return better
 
 
+def turn_capped_lines(found):
+    """One line per cell where runs stopped at their turn cap, not at an answer (#2800)."""
+    lines = []
+    for (scenario, platform, solver, model), cell in sorted(found.items(), key=lambda i: str(i[0])):
+        caps = [benchmark.turn_cap(run.get("solver_meta") or {}) for run in cell["runs"]]
+        capped = [cap for cap, stopped in caps if stopped]
+        if not capped:
+            continue
+        limits = sorted({cap for cap in capped if cap is not None})
+        named = f" ({', '.join(str(cap) for cap in limits)})" if limits else ""
+        lines.append(
+            f"- {scenario}, {cell_label(platform, solver)}{', ' + model if model else ''}, "
+            f"{PLATFORM_LABELS[platform]}: {len(capped)} of {len(cell['runs'])} runs stopped at "
+            f"the turn cap{named}."
+        )
+    return lines
+
+
 def answer_key_lines(found):
     """One line per cell whose runs read the gym's own description of its scenarios (#2799)."""
     lines = []
@@ -276,6 +295,10 @@ def render(paths, out_dir=None):
             label = cell_label(platform, solver) + (f", {model}" if model else "")
             for way in kubernetes_did_better(ours, row):
                 better_lines.append(f"- {scenario}, {label}: {way}.")
+
+    lines += ["## Runs cut off by a turn cap", ""]
+    lines += turn_capped_lines(found) or ["- None: no run stopped at its turn cap."]
+    lines.append("")
 
     lines += ["## Runs that read the answer key", ""]
     lines += answer_key_lines(found) or [

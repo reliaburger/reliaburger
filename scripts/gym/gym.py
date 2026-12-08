@@ -64,6 +64,7 @@ import cluster as cluster_module
 import compare as compare_module
 import instance as instance_module
 import k8s_cluster
+import local_model
 import plant as plant_module
 import record
 import scenario as scenario_module
@@ -426,12 +427,15 @@ def rescore_pass(out, suffix):
 
     Writes `results-SUFFIX.json` and `record-SUFFIX.md` next to
     `results.json`, which stays as it was; each scored run keeps its first
-    verdict as `original_verdict`. Refuses to overwrite an earlier rescore.
+    verdict as `original_verdict`. A `gym.py bench` pass also gets
+    `benchmark-SUFFIX.json`, its v1 result with the new verdicts. Refuses to
+    overwrite an earlier rescore.
     """
     out = Path(out)
     written = out / f"results-{suffix}.json"
     record_path = out / f"record-{suffix}.md"
-    for path in (written, record_path):
+    result_path = out / f"benchmark-{suffix}.json"
+    for path in (written, record_path, result_path):
         if path.exists():
             raise SystemExit(f"{path} exists: name another suffix")
     document = json.loads((out / "results.json").read_text())
@@ -451,6 +455,13 @@ def rescore_pass(out, suffix):
     written.write_text(json.dumps(rescored, indent=2) + "\n")
     platform_ = document.get("context", {}).get("platform", "reliaburger")
     record_path.write_text(record.render(rescored, scenario_module.load_all(platform=platform_)))
+    if (out / "benchmark.json").is_file():
+        result = json.loads((out / "benchmark.json").read_text())
+        rebuilt = benchmark.rebuild(result, rescored, out)
+        problems = benchmark.validate(rebuilt)
+        if problems:
+            raise SystemExit(f"the rebuilt {result_path.name} doesn't validate: {problems}")
+        result_path.write_text(json.dumps(rebuilt, indent=2) + "\n")
     return written
 
 
@@ -462,6 +473,9 @@ def command_rescore(args):
             print(f"{run['scenario']} {run['run']}: {run['original_verdict']} -> "
                   f"{run['score']['verdict']}")
     print(f"results in {written}")
+    result_path = Path(args.out) / f"benchmark-{args.suffix}.json"
+    if result_path.is_file():
+        print(f"benchmark result in {result_path}")
     return 0
 
 
@@ -782,8 +796,12 @@ def bench_prerequisites(args):
 
 
 def solver_settings(args):
-    """What `--effort` and `--budget-usd` set in the solver's environment, checked first."""
+    """What `--effort`, `--budget-usd` and `--max-turns` set in the solver's environment, checked first."""
     settings = {}
+    if args.max_turns is not None:
+        if args.max_turns < 1:
+            raise SystemExit(f"--max-turns {args.max_turns}: give at least 1")
+        settings["GYM_LOCAL_MAX_TURNS"] = str(args.max_turns)
     if args.effort is not None:
         settings["GYM_CLAUDE_EFFORT"] = claude_code.effort_from({"GYM_CLAUDE_EFFORT": args.effort})
     if args.budget_usd:
@@ -1015,6 +1033,10 @@ def main(argv=None):
                              "own (claude_code.py defaults: " + ", ".join(
                                  f"{m} ${b}" for m, b in claude_code.BUDGETS_USD.items())
                              + f", any other ${claude_code.DEFAULT_BUDGET_USD})")
+    bench_.add_argument("--max-turns", type=int, default=None, metavar="N",
+                        help="the most tool turns a local-model session takes before it's asked "
+                             "for its answer, as GYM_LOCAL_MAX_TURNS (local_model.py default "
+                             f"{local_model.DEFAULT_MAX_TURNS}); each run records the cap it had")
     bench_.add_argument("--binary-source", action="append", metavar="NAME=HOW[:TAG]",
                         help="how a Reliaburger binary was obtained: relish=published, or "
                              "bun=built:v0.3.5 for a local build of a tag; recorded in "
