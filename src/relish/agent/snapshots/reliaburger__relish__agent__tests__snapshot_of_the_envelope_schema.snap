@@ -281,6 +281,11 @@ expression: "schema_of::<Envelope<Value>>()"
           "type": "string"
         },
         {
+          "const": "exec",
+          "description": "`relish exec -o json`: outside `relish agent`, in the same envelope,\nfailures too (#2815).",
+          "type": "string"
+        },
+        {
           "const": "setup remove",
           "description": "`relish setup --ssh MACHINES --remove -o json`: outside `relish\nagent`, in the same envelope (#2574).",
           "type": "string"

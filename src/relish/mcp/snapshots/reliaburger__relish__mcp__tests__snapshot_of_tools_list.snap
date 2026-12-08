@@ -195,6 +195,7 @@ expression: listed_for_snapshot(server.tools())
             "undo",
             "status",
             "apply",
+            "exec",
             "setup-remove"
           ],
           "type": "string"

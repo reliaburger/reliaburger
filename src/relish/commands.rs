@@ -914,6 +914,10 @@ pub struct ExecOptions {
 /// `-o json` stays one-shot: no stdin and no terminal, and it prints
 /// `{app, namespace, command, instance, node, exit_code, output}` once the
 /// command has exited; relish still exits with the command's exit code.
+///
+/// Under `-o json` and `-o yaml` every outcome is the agent envelope
+/// (#2815): that report is `data`, and a command that couldn't run is
+/// `ok: false` with an `error.code`, exiting with the envelope's code.
 pub async fn exec(
     app: &str,
     command: &[String],
@@ -925,15 +929,12 @@ pub async fn exec(
     if output == OutputFormat::Human {
         return exec_streaming(app, namespace, command, options, &client).await;
     }
-    if options.stdin || options.tty {
-        return Err(RelishError::InvalidFlag {
-            flag: if options.tty { "tty" } else { "interactive" }.to_string(),
-            reason: "a session streams to the terminal, so it can't be combined with \
-                     -o json or -o yaml; drop -i and -t for a one-shot answer"
-                .to_string(),
-        });
+    if let Some(refusal) =
+        super::exec_answer::session_refusal(app, namespace, options.stdin, options.tty, output)
+    {
+        return super::exec_answer::print_failure(refusal, output);
     }
-    exec_with_client(
+    let answer = exec_with_client(
         app,
         namespace,
         command,
@@ -941,7 +942,14 @@ pub async fn exec(
         output,
         &client,
     )
-    .await
+    .await;
+    match answer {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => super::exec_answer::print_failure(
+            super::exec_answer::failure(error, app, namespace),
+            output,
+        ),
+    }
 }
 
 /// `relish exec` for a person: a streaming session (#710).
@@ -1000,26 +1008,33 @@ async fn exec_with_client(
         .client
         .exec_in(app, namespace, command, Some(&target.instance), None)
         .await?;
-    print_output(
-        &ExecReport::new(
-            app,
-            namespace,
-            command,
-            &target.instance,
-            &target.node,
-            answer.exit_code,
-            &answer.output,
+    super::exec_answer::print(
+        &super::exec_answer::answered(
+            ExecReport::new(
+                app,
+                namespace,
+                command,
+                &target.instance,
+                &target.node,
+                answer.exit_code,
+                &answer.output,
+            ),
+            super::agent::envelope::BuildInfo::current(),
         ),
         output,
     )?;
     Ok(exec_outcome(answer.exit_code))
 }
 
-/// What a `relish exec` ran and what it printed.
-#[derive(Debug, serde::Serialize)]
-struct ExecReport<'a> {
+/// What a `relish exec` ran and what it printed: `data` in its envelope.
+/// `exit_code` is the command's own exit code; any code means it ran.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub struct ExecReport<'a> {
+    /// The app the command ran in.
     app: &'a str,
+    /// The app's namespace.
     namespace: &'a str,
+    /// The command and its arguments.
     command: &'a [String],
     /// The instance the command ran in.
     instance: &'a str,
@@ -1035,7 +1050,7 @@ struct ExecReport<'a> {
 }
 
 impl<'a> ExecReport<'a> {
-    fn new(
+    pub(crate) fn new(
         app: &'a str,
         namespace: &'a str,
         command: &'a [String],

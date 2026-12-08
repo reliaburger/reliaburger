@@ -593,11 +593,17 @@ saying so.
 Output arrives while the command runs, so a session has no time limit of its
 own. Ask for `-o json` and you get the one-shot answer
 instead: the command runs once with no stdin and no terminal, for at most five
-minutes, and `relish` prints `{app, namespace, command, instance, node,
-exit_code, output}` once it has exited, `instance` and `node` saying where it
-ran. The output is at most 1 MiB, stdout first and then stderr; past that it's
-cut, and its last line reads `[output cut at 1 MiB]`. That's
-what an agent wants, so `-o json` with `-i` or `-t` is refused.
+minutes, and `relish` prints the agent envelope (`"command": "exec"`) once
+it has exited. A command that ran is an answer, whatever its exit code: `ok`
+is `true` and `data` is `{app, namespace, command, instance, node, exit_code,
+output}`, `instance` and `node` saying where it ran. When
+`relish` can't run it, `ok` is `false` and `error.code` says why:
+`not_found` (no running instance), `forbidden` (the token), `unreachable`,
+`usage` or `api` (the node couldn't start it). The output is at most 1 MiB,
+stdout first and then stderr; past that it's cut, and its last line reads
+`[output cut at 1 MiB]`. That's what an agent wants, so `-o json` with `-i`
+or `-t` is refused as a `usage` error, with the command to run instead in
+`hint`.
 
 When `relish exec` can't find a running instance on any node it reached, it
 says no running instance was found on any reachable node and points at

@@ -1917,6 +1917,76 @@ wait: its commands may only be ones the release `install.sh` installs has,
 and a test holds it to that, so the tour's first apply trades "give it half
 a minute" for `--wait` once 0.3.3 is out, when the tour is recorded again.
 
+### One-shot exec: `relish exec -o json`
+
+`relish exec -o json` is the form agents use: the command runs once, with
+no stdin and no terminal, and the answer arrives when it exits. Until 0.3.6
+it printed a bare `{app, namespace, command, exit_code, output}` when the
+command ran, and an `error:` line on stderr when it didn't. An agent parsing
+stdout got nothing at all for a typo, a read-only token or a node out of
+reach (#2815). It also refused `-o json -i` as `invalid --interactive
+value`, which reads like a parsing bug in a flag that takes no value.
+
+Now every outcome is an envelope with `command: "exec"`. The one decision
+was what a command that ran but failed looks like. `ok` is `true`: the
+command ran, and its exit code is its own answer, in `data.exit_code`, not
+relish's. That's the line `status` and `apply --wait` draw too. `ok: false`
+is kept for "the command never ran", with an `error.code` an agent can
+branch on: `not_found` for no running instance, `forbidden` for the token,
+`unreachable`, `usage` for flags that can't go together, and `api` for a
+node that couldn't start it. `data` is the old object unchanged, so the
+fields didn't move, only one level down.
+
+The exit code keeps the rule `exec` had for people: a command that ran
+exits relish with its own code, so `relish -o json exec web -- test -f
+/ready` still works in a shell `if`. A failure exits with the envelope's
+code (2, 3, 4 or 5) instead of 1. Those numbers overlap with what a command
+can exit with, which is why the manual tells agents to read `ok` first.
+
+`-i` and `-t` under `-o json` are refused rather than supported. Piped
+stdin would need the WebSocket session, buffered until the command exits,
+and a terminal can't be one JSON value at all. So the refusal is a `usage`
+error that says what `-o json` is and gives the command that does what was
+asked in `hint`: `relish exec -i web -- COMMAND` to pipe stdin, `relish
+exec -it web -- sh` for a shell. The refusal comes before any request, so it
+answers the same with the cluster down.
+
+The code is small because the envelope already had what it needed.
+`exec_answer::failure` turns a `RelishError` into an `AgentError` with the
+same `From` conversion the other commands use, after
+`lease_cmd::plain_error` swaps a node's JSON body for its sentence, and then
+adds a hint where that mapping had none:
+
+```rust
+pub fn failure(error: RelishError, app: &str, namespace: &str) -> AgentError {
+    let error = super::lease_cmd::plain_error(error);
+    let mut agent_error = AgentError::from(&error);
+    if agent_error.hint.is_none() {
+        agent_error.hint = match agent_error.code {
+            ErrorCode::NotFound => Some(format!(/* relish apps web ... */)),
+            ErrorCode::Forbidden => Some(/* a Deployer token ... */),
+            _ => None,
+        };
+    }
+    agent_error
+}
+```
+
+`error` is taken by value (`RelishError`, not `&RelishError`), because
+`plain_error` builds a new error and gives the old one back unchanged when
+there's nothing to swap; the function owns what it returns. Snapshots pin
+each failure's envelope (no running instance, a node's 404, a 403, a
+refused connection, a bad name, a node that couldn't start the command,
+and both refusals), and three tests in the `relish_cli` suite run the
+binary against a stub Bun and check stdout, `ok`, `error.code` and the exit
+code together.
+
+One case stays an answer. A node that runs the command through a process
+owner reports a missing binary as the command's exit `1`, with the error in
+`output`, because the owner's helper exits 1 when its `exec` fails. Telling
+that apart from the command's own exit 1 needs the node to report the
+failed `exec` separately, which is a change to Bun, not to `relish`.
+
 ### What else moved
 
 Changing what `status` prints broke everything that read it. The tour's

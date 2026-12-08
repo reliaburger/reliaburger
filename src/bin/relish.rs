@@ -824,7 +824,10 @@ enum Command {
     ///
     /// With `-o json` the command runs once, without stdin or a terminal,
     /// for at most five minutes, and its output (up to 1 MiB) comes back
-    /// when it exits. `relish manual deploy-an-app` has the rest.
+    /// when it exits, in the agent envelope: `ok` is true when it ran,
+    /// whatever its exit code, and false, with `error.code` and an exit of
+    /// 2 to 5, when relish couldn't run it. `-i` and `-t` don't go with
+    /// `-o json`. `relish manual deploy-an-app` has the rest.
     Exec {
         /// Send your stdin to the command.
         #[arg(short = 'i', long)]
