@@ -1167,6 +1167,7 @@ impl RaftNetworkFactory<TypeConfig> for TcpRaftNetworkFactory {
                 .map(|material| material.crl.clone()),
             fence: self.fence.clone(),
             pool: self.pool.clone(),
+            in_flight: None,
         }
     }
 }
@@ -1222,6 +1223,48 @@ pub struct TcpRaftNetwork {
     fence: RecoveryFence,
     /// The factory's connection pool.
     pool: RaftConnectionPool,
+    /// An append of one entry still sending after openraft gave up on an
+    /// attempt at it (#2786).
+    in_flight: Option<InFlightAppend>,
+}
+
+/// An append of a single entry that is still being sent, on its own task,
+/// after openraft dropped the attempt that started it (#2786).
+///
+/// openraft gives an AppendEntries its heartbeat interval and then sends
+/// the same append again from the start. A batch can shrink (#2783); one
+/// entry can't, so one that takes longer than that to cross the link never
+/// arrived. Its send carries on here instead, and openraft's next attempt
+/// at the same append collects the answer. Dropping it stops the send.
+struct InFlightAppend {
+    key: AppendKey,
+    task: tokio::task::JoinHandle<Result<RaftRpcResponse, SendError>>,
+}
+
+impl Drop for InFlightAppend {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// What makes two AppendEntries the same append: the leader's vote and the
+/// entries' place in the log. `leader_commit` may move between attempts,
+/// and an answer to an older commit index is still a correct answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppendKey {
+    vote: openraft::Vote<u64>,
+    prev_log_id: Option<openraft::LogId<u64>>,
+    last_log_id: Option<openraft::LogId<u64>>,
+}
+
+impl AppendKey {
+    fn of(request: &AppendEntriesRequest<TypeConfig>) -> Self {
+        Self {
+            vote: request.vote,
+            prev_log_id: request.prev_log_id,
+            last_log_id: request.entries.last().map(|entry| entry.log_id),
+        }
+    }
 }
 
 impl fmt::Debug for TcpRaftNetwork {
@@ -1233,6 +1276,66 @@ impl fmt::Debug for TcpRaftNetwork {
 }
 
 impl TcpRaftNetwork {
+    /// A copy that sends to the same peer, through the same pool, for a
+    /// send that outlives the call that started it.
+    fn sender(&self) -> Self {
+        Self {
+            target_addr: self.target_addr,
+            peer: self.peer.clone(),
+            blocklist: std::sync::Arc::clone(&self.blocklist),
+            node_gate: self.node_gate.clone(),
+            tls: self.tls.clone(),
+            identity: self.identity.clone(),
+            crl: self.crl.clone(),
+            fence: self.fence.clone(),
+            pool: self.pool.clone(),
+            in_flight: None,
+        }
+    }
+
+    /// Send an append of one entry, or keep waiting for the send already
+    /// under way for the same append (#2786).
+    ///
+    /// The send runs on its own task, bounded by [`Self::rpc_sized`]'s 10 s
+    /// limit rather than openraft's heartbeat interval. The task is kept in
+    /// `self`, not in this future, so when openraft drops this call at its
+    /// deadline the send carries on, and openraft's next attempt at the same
+    /// append waits for it again. A different append replaces it.
+    async fn append_one(
+        &mut self,
+        request: AppendEntriesRequest<TypeConfig>,
+    ) -> Result<RaftRpcResponse, SendError> {
+        let key = AppendKey::of(&request);
+        if self
+            .in_flight
+            .as_ref()
+            .is_none_or(|in_flight| in_flight.key != key)
+        {
+            let sender = self.sender();
+            let task = tokio::spawn(async move {
+                sender
+                    .rpc_sized(RaftRpc::AppendEntries(request), None)
+                    .await
+            });
+            // Replacing a different append's send drops, and so stops, it.
+            self.in_flight = Some(InFlightAppend { key, task });
+        }
+        let joined = match self.in_flight.as_mut() {
+            Some(in_flight) => (&mut in_flight.task).await,
+            None => {
+                return Err(SendError::Unreachable(Unreachable::new(&RouterError(
+                    "no append in flight".into(),
+                ))));
+            }
+        };
+        self.in_flight = None;
+        joined.map_err(|error| {
+            SendError::Unreachable(Unreachable::new(&RouterError(format!(
+                "append task: {error}"
+            ))))
+        })?
+    }
+
     /// Send an RPC and read the response.
     ///
     /// The entire operation (any connect and handshake, write and read) is
@@ -1480,13 +1583,16 @@ impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
         // sent in time, on a slow link or a slow CPU, was sent for ever
         // (#2783). A batch not sent within the soft TTL asks for half as
         // many entries instead. The budget covers sending only, so a slow
-        // follower fsync doesn't shrink batches. One entry can't shrink: it
-        // is still bounded by openraft's hard TTL.
-        let send_budget = (sent > 1).then(|| option.soft_ttl());
-        match self
-            .rpc_sized(RaftRpc::AppendEntries(rpc), send_budget)
-            .await
-        {
+        // follower fsync doesn't shrink batches. One entry can't shrink, so
+        // its send outlives openraft's attempts at it instead (#2786).
+        let sent_result = if sent == 1 {
+            self.append_one(rpc).await
+        } else {
+            let send_budget = (sent > 1).then(|| option.soft_ttl());
+            self.rpc_sized(RaftRpc::AppendEntries(rpc), send_budget)
+                .await
+        };
+        match sent_result {
             Ok(RaftRpcResponse::AppendEntries(resp)) => Ok(resp),
             Ok(_) => Err(RPCError::Unreachable(Unreachable::new(&RouterError(
                 "unexpected response type".into(),
@@ -2061,20 +2167,131 @@ mod tests {
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
-    /// One entry can't be split, so a slow single-entry append is left to
-    /// openraft's own timeout instead of asking for a batch of none.
+    /// A peer that reads slowly, about 8 MB/s through a small receive
+    /// buffer, and answers each append once it has all of it. Records the
+    /// last log index of every append it received whole.
+    async fn slow_reading_peer() -> (SocketAddr, Arc<std::sync::Mutex<Vec<u64>>>) {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.set_recv_buffer_size(16 * 1024).unwrap();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        socket.bind(&any.into()).unwrap();
+        socket.listen(16).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(socket.into()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&received);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    loop {
+                        let mut length = [0u8; 4];
+                        if stream.read_exact(&mut length).await.is_err() {
+                            return;
+                        }
+                        let length = u32::from_be_bytes(length) as usize;
+                        let mut payload = Vec::with_capacity(length);
+                        let mut chunk = vec![0u8; 16 * 1024];
+                        while payload.len() < length {
+                            let want = chunk.len().min(length - payload.len());
+                            match stream.read(&mut chunk[..want]).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => payload.extend_from_slice(&chunk[..read]),
+                            }
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        let (_, rpc) =
+                            decode_and_admit(&payload, &RecoveryFence::serving(0)).unwrap();
+                        if let RaftRpc::AppendEntries(request) = rpc
+                            && let Some(last) = request.entries.last()
+                        {
+                            record.lock().unwrap().push(last.log_id.index);
+                        }
+                        let response =
+                            RaftRpcResponse::AppendEntries(AppendEntriesResponse::Success);
+                        write_response(&mut stream, response).await;
+                    }
+                });
+            }
+        });
+        (address, received)
+    }
+
+    /// Send `request` the way openraft's replication task does: under its
+    /// 150 ms deadline, again after every failure, until it is answered or
+    /// `give_up` passes.
+    async fn append_until_answered(
+        network: &mut TcpRaftNetwork,
+        request: &AppendEntriesRequest<TypeConfig>,
+        give_up: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + give_up;
+        while tokio::time::Instant::now() < deadline {
+            let option = RPCOption::new(Duration::from_millis(150));
+            let hard_ttl = option.hard_ttl();
+            let answered =
+                tokio::time::timeout(hard_ttl, network.append_entries(request.clone(), option))
+                    .await;
+            if matches!(answered, Ok(Ok(AppendEntriesResponse::Success))) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    fn append_request(
+        entries: Vec<openraft::Entry<TypeConfig>>,
+    ) -> AppendEntriesRequest<TypeConfig> {
+        AppendEntriesRequest {
+            vote: openraft::Vote::new_committed(1, 1),
+            prev_log_id: None,
+            entries,
+            leader_commit: None,
+        }
+    }
+
+    /// #2786: one entry can't be split into a smaller batch, and openraft
+    /// drops every append at 150 ms and sends it again from the start. An
+    /// entry that takes longer than that to cross the link never arrived.
+    /// Its send now carries on between openraft's attempts, and a later
+    /// attempt at the same append collects the answer.
     #[tokio::test]
-    async fn a_single_entry_append_that_misses_its_deadline_is_left_to_openraft() {
-        let (address, _) = deaf_peer().await;
+    async fn a_single_entry_too_slow_for_one_deadline_arrives_over_several() {
+        let (address, received) = slow_reading_peer().await;
         let mut network = client_for(address).await;
-        let sent = append(
-            &mut network,
-            entries_of(1, 8 * 1024 * 1024),
-            Duration::from_millis(150),
-        );
+        // 4 MiB at about 8 MB/s: half a second, more than three deadlines.
+        let request = append_request(entries_of(1, 4 * 1024 * 1024));
         assert!(
-            sent.await.is_err(),
-            "a single slow entry must reach openraft's timeout"
+            append_until_answered(&mut network, &request, Duration::from_secs(10)).await,
+            "the entry never arrived"
+        );
+        assert_eq!(*received.lock().unwrap(), vec![1], "sent once, whole");
+    }
+
+    /// The answer a send in progress collects belongs to its own append. A
+    /// different append, with another entry, gets its own send, not that
+    /// answer.
+    #[tokio::test]
+    async fn a_different_append_does_not_collect_another_appends_answer() {
+        let (address, received) = slow_reading_peer().await;
+        let mut network = client_for(address).await;
+        let first = append_request(entries_of(1, 4 * 1024 * 1024));
+        let option = RPCOption::new(Duration::from_millis(150));
+        let _ =
+            tokio::time::timeout(option.hard_ttl(), network.append_entries(first, option)).await;
+        let mut second = append_request(entries_of(2, 16));
+        second.entries.remove(0);
+        assert!(
+            append_until_answered(&mut network, &second, Duration::from_secs(10)).await,
+            "the second append was never answered"
+        );
+        assert_eq!(
+            received.lock().unwrap().last(),
+            Some(&2),
+            "the second append's own entry must have arrived"
         );
     }
 
