@@ -927,8 +927,8 @@ pub enum NodeProfile {
     /// A node with 2 GiB of memory or more.
     #[default]
     Standard,
-    /// A node with 1 GiB of memory: coarse metrics and a smaller metrics
-    /// buffer.
+    /// A node with 1 GiB of memory: coarse metrics, a smaller metrics
+    /// buffer and a cap on the API's open connections.
     Lite,
 }
 
@@ -951,7 +951,17 @@ impl NodeProfile {
     pub fn changes(self) -> &'static [&'static str] {
         match self {
             NodeProfile::Standard => &[],
-            NodeProfile::Lite => &[LITE_METRICS_BUFFER_CHANGE],
+            NodeProfile::Lite => &[LITE_METRICS_BUFFER_CHANGE, LITE_API_CONNECTIONS_CHANGE],
+        }
+    }
+
+    /// The most connections Bun's API listener holds open at once, or
+    /// `None` for no cap. A connection over the cap is closed as soon as it
+    /// is accepted.
+    pub fn api_max_connections(self) -> Option<usize> {
+        match self {
+            NodeProfile::Standard => None,
+            NodeProfile::Lite => Some(LITE_API_MAX_CONNECTIONS),
         }
     }
 
@@ -989,6 +999,15 @@ pub const LITE_METRICS_MAX_PENDING_ROWS: usize = 100_000;
 
 const LITE_METRICS_BUFFER_CHANGE: &str =
     "metrics buffer flushed at 10,000 rows and capped at 100,000";
+
+/// A lite node's API holds at most 256 connections open at once (#2561).
+/// An idle connection costs Bun about 32 KB and a busy one more, so an
+/// unbounded flood of clients could take a 1 GiB node's memory; 256 is
+/// several times what a small cluster's peers, `relish` and the dashboard
+/// hold between them.
+pub const LITE_API_MAX_CONNECTIONS: usize = 256;
+
+const LITE_API_CONNECTIONS_CHANGE: &str = "API connections capped at 256";
 
 /// Network configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2041,6 +2060,27 @@ mod tests {
         let lite = NodeConfig::parse("[resources]\nprofile = \"lite\"\n").unwrap();
         assert_eq!(lite.resources.profile, NodeProfile::Lite);
         assert!(NodeConfig::parse("[resources]\nprofile = \"tiny\"\n").is_err());
+    }
+
+    /// #2561: a lite node caps the connections its API holds open, so a
+    /// flood of clients can't grow Bun past a 1 GiB node; a standard node
+    /// sets no cap, as before. `relish status` lists the cap.
+    #[test]
+    fn a_lite_node_caps_its_api_connections_and_says_so() {
+        assert_eq!(NodeProfile::Standard.api_max_connections(), None);
+        assert_eq!(
+            NodeProfile::Lite.api_max_connections(),
+            Some(LITE_API_MAX_CONNECTIONS)
+        );
+        assert!(
+            NodeProfile::Lite
+                .changes()
+                .iter()
+                .any(|change| change.contains("API") && change.contains("256")),
+            "{:?}",
+            NodeProfile::Lite.changes()
+        );
+        assert!(NodeProfile::Standard.changes().is_empty());
     }
 
     #[test]

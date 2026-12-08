@@ -2356,6 +2356,60 @@ container keeps a `runc` process for its lifetime, about 10 MiB each: twelve
 containers, 117 MiB. That's the next thing to look at if 1 GiB nodes are to
 run more than a tour.
 
+#### A ceiling on the API's connections
+
+The measurement covered what a node does on a good day. The issue also asked
+about a bad one: a client, or a script gone wrong, that opens connections to
+the API faster than it closes them. Each open connection costs Bun its TLS
+session and Hyper's buffers, about 32 KB idle (chapter 3 measured it after
+fixing the write buffer that once made it megabytes), and a busy one more.
+Ten thousand of them is a third of a 1 GiB node.
+
+Chapter 3 gave the ingress a cap on open connections and kept the API
+uncapped on purpose: while you debug a flood, the last thing you want is an
+API that quietly turns you away. On a 2 GiB node with room to spare that
+still holds. On a 1 GiB node the flood doesn't end with a slow API, it ends
+with the kernel killing something, and an API that's gone is harder to debug
+than one that's full. So a lite node caps its API at 256 open connections,
+and a standard one still doesn't:
+
+```rust
+pub fn api_max_connections(self) -> Option<usize> {
+    match self {
+        NodeProfile::Standard => None,
+        NodeProfile::Lite => Some(LITE_API_MAX_CONNECTIONS),
+    }
+}
+```
+
+`Option<usize>` says "a number, or no limit" in the type, rather than with a
+sentinel like `0` or `usize::MAX` that every caller has to know about. Bun
+turns it into a `tokio::sync::Semaphore` and gives the standard case every
+permit tokio allows, `Semaphore::MAX_PERMITS`, so one accept loop serves
+both profiles and there's no second code path to test.
+
+The plain-TCP listener already had a capped version,
+`serve_router_plain_capped`, from the ingress work. The API normally runs
+over TLS, and its loop had none, so `serve_router_over_tls_capped` takes the
+same semaphore. It takes a permit with `try_acquire_owned` straight after
+`accept`, before the handshake, because the handshake is the expensive part:
+a cap that only counted finished handshakes would let a flood of half-open
+connections through. With no permit free, `continue` drops the socket, which
+closes it. With one, the permit moves into the connection's task and comes
+back when that task ends, however it ends. The test,
+`a_capped_tls_listener_closes_connections_over_the_cap`, holds the one slot
+with a bare TCP socket that never says hello, checks that a second connection
+is closed at once, then drops the first and waits for a third to be kept.
+
+Why 256? It's a judgement, not a measurement. At the idle cost it's about
+8 MB. The busiest API node we've measured, the 0.2.0 soak's, held 220 to 320
+descriptors under a job load no lite node is sized for, most of them idle
+connections Lima's port forwarder never closed; since chapter 3's deadlines,
+those close after 75 idle seconds. We haven't counted what a lite cluster
+holds, which the 12-hour soak on a 1 GiB node will tell us. A lite node
+lists the cap in `relish status`'s `profile` line, next to the metrics
+buffer, so an operator who's turned away can see why.
+
 ### Status from any node
 
 A one-replica app can run on the third VM while your CLI connects to the first.
