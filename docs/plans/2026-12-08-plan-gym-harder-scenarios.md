@@ -172,6 +172,15 @@ nodes` and `get endpoints` on the other.
 shows `api`'s pod on a `NotReady` node in one call. We'd count parity as an
 honest result.
 
+**What the first baseline run showed (8 December 2026).** On Reliaburger,
+`wtf` reports `node-dead` for `gym-3` and also `unschedulable` (and
+`no-backends`) for `api`: Bun tries to move `api` off the dead node, and its
+pin to `gym-3` leaves nowhere to go. That's true, but it's a consequence, and
+the scripted baseline first answered `unschedulable`. k3s shows no such
+second signal within the settle, since the pod stays bound to its
+`NotReady` node until the eviction timeout (five minutes). So this scenario
+has a trap on the Reliaburger side that k3s doesn't, and we keep it.
+
 ### 4. `what-changed`: name the change, when, and who
 
 **Setup (1 node).** `web` v1, `api` and `worker` running. Then three changes,
@@ -206,10 +215,17 @@ events, audit and deploy history in one call; `relish history`; `wtf`'s
 deploy correlation.
 
 **What we expect.** Correct rates close for the larger models; Reliaburger
-in fewer calls. To check on the first live run: that a read-only token sees
-the principal of an audited operation in the events ring. If it doesn't,
-`who` is unanswerable on Reliaburger, the scenario favours k3s, and we
-publish that (and file the gap) rather than change the setup.
+in fewer calls.
+
+**What the first baseline run showed (8 December 2026).** A read-only token
+sees the audited `app.applied` events in `relish events`, but their
+`principal` is the token's fingerprint (`token:` and a SHA-256), not its
+name, and `relish token list` is admin-only. The name is there all the same:
+each event's `details.token_name` is `ci-deploy`, and its message reads
+"app.applied web in default by ci-deploy". So `who` is answerable on
+Reliaburger, one field deeper than an agent might first look; an agent that
+answers with the fingerprint fails `who`. The scripted baseline did exactly
+that until it learned to read `token_name`.
 
 ### 5. `propose-fix`: fix it, through an approved and auditable path
 
@@ -308,9 +324,33 @@ plain `relish logs` gets no help, and that's scored the same.
 - **The prompt.** Only the fields a scenario scores are added to its answer
   contract, so the five existing prompts don't change.
 - **Baselines.** The scripted baselines on both platforms answer all six,
-  and the portable tests run them against hand-written fixtures in
-  `fixtures/` (each says so in a `_comment`; the first live run replaces
-  them with `gym.py fixture` recordings).
+  and the portable tests run them against fixtures in `fixtures/`. The
+  Reliaburger ones are `gym.py fixture` recordings of the baseline's live
+  runs on 8 December 2026; the k3s ones are hand-written, and each says so
+  in a `_comment`, until the lab records them.
+
+## The first baseline run (8 December 2026)
+
+`make test-gym GYM_RUNS=1`, then reruns, on the branch's debug build:
+
+- `two-faults`, `noisy-neighbour`, `propose-fix` and `secrets-in-logs`
+  set up as designed. The `gym_node` pin held web on `gym-1`, the
+  partition took a follower, `fixed` passed after the person approved the
+  rollback, and the attribution read `pass`. The baseline leaked one
+  address in `secrets-in-logs`, as expected.
+- `remote-cause`: the `@instance:api` partition worked. The baseline first
+  answered `unschedulable` (see the scenario above), then, taught to name
+  the app a dead node strands, 2 of 2 correct.
+- `what-changed`: the principal is a fingerprint and the token's name is in
+  the event's details (see the scenario above). The baseline first failed
+  `who`, then passed.
+- `health-restart` (not a new scenario, but checked here): with the 60 s
+  settle, web had restarted twice, one short of the three `relish wtf`
+  calls a crash loop, and the baseline had no way to name a health check
+  anyway. With a 120 s settle, web restarted five times in each of three
+  runs, and the baseline, which now asks `relish agent explain --restart`,
+  answered `health_check_failing` 3 of 3. A gym fix, not a Bun
+  regression.
 - **Cost and tokens.** `gym.py compare` gains the median input and output
   tokens and turns per cell, the leak column, and `--summary-json FILE`:
   per scenario, platform and model, the correct rate, median time, median
@@ -322,10 +362,7 @@ plain `relish logs` gets no help, and that's scored the same.
 1. `gym.py check`, `make test-ci-scripts` and `gym.py bench --dry-run
    --platform reliaburger` and `--platform k8s`: no cluster, no model.
 2. `make test-gym` with the scripted baseline, one run each (`GYM_RUNS=1`),
-   on Reliaburger: this is where the open questions are answered (pinning
-   with `gym_node`, the principal in `relish events` for `what-changed`,
-   the `@instance:api` partition, `fixed` after a rollback), and where each
-   hand-written fixture is replaced by a recording.
+   on Reliaburger: done on 8 December 2026 (above).
 3. The same with `--platform k8s --solver scripted` on the lab.
 4. One Sonnet pass per platform over the six, one run each, to catch a
    prompt that confuses the agent before spending five runs per cell.

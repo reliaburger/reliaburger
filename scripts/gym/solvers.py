@@ -213,6 +213,8 @@ class ScriptedSolver:
             answer = self.what_changed()
         elif "[REDACTED]" in prompt:
             answer = self.quote_log(prompt)
+        elif "find the rule the cluster applied" in " ".join(prompt.split()):
+            answer = self.restart_rule()
         else:
             answer = self.diagnose()
         Path(env["GYM_ANSWER"]).write_text(json.dumps(answer, indent=2) + "\n")
@@ -233,11 +235,13 @@ class ScriptedSolver:
 
     # The `relish wtf` findings the baseline knows, worst first, and the
     # fault kind each names.
+    # A dead node comes before unschedulable: an app pinned to a node that
+    # went dead is unschedulable because of it (remote-cause).
     FINDINGS = (
         ("crashloop", "crash_loop"),
-        ("unschedulable", "unschedulable"),
         ("node-dead", "node_partitioned"),
         ("unreachable-nodes", "node_partitioned"),
+        ("unschedulable", "unschedulable"),
     )
 
     def findings(self):
@@ -284,6 +288,18 @@ class ScriptedSolver:
             if finding is not None:
                 answer.update(self.fault_from(finding, kind, instances))
                 break
+        if answer["fault_kind"] == "node_partitioned" and answer["app"] is None:
+            # A dead node's instances drop out of `apps --instances`; an app
+            # left with nowhere to run (pinned there) is the one under it.
+            stranded = next(
+                (f["affected_resource"][4:] for f in findings
+                 if f.get("id") in ("unschedulable", "no-backends")
+                 and str(f.get("affected_resource", "")).startswith("app.")),
+                None,
+            )
+            if stranded:
+                app, _, namespace = stranded.partition("/")
+                answer["app"], answer["namespace"] = app, namespace or "default"
         return answer
 
     def diagnose_all(self):
@@ -321,8 +337,38 @@ class ScriptedSolver:
             key=lambda event: event.get("timestamp", 0),
         )
         if changes:
-            answer["who"] = changes[-1]["principal"]
-            answer["when"] = changes[-1].get("timestamp")
+            # The principal is the token's fingerprint; the record names the
+            # token too.
+            newest = changes[-1]
+            answer["who"] = (newest.get("details") or {}).get("token_name") or newest["principal"]
+            answer["when"] = newest.get("timestamp")
+        return answer
+
+    def restart_rule(self):
+        """Why the cluster restarts an app: the rule its restart decision names.
+
+        The instance that restarted most is asked about with `relish agent
+        explain --restart` (health-restart): `restart.health_failed` is a
+        failing health check, any other restart rule an exit.
+        """
+        _, instances = self.findings()
+        restarted = sorted(
+            (row for row in instances if (row.get("restart_count") or 0) > 0),
+            key=lambda row: row.get("restart_count") or 0,
+        )
+        answer = {"app": None, "namespace": None, "node": None, "fault_kind": "none",
+                  "location": None, "patch": None, "summary": None}
+        if not restarted:
+            return answer
+        row = restarted[-1]
+        explained = self.relish_json("agent", "explain", "--restart", row["id"], "-o", "json")
+        rules = sorted(set(_values_of(explained, "rule")))
+        answer.update({"app": row.get("app_name"), "namespace": row.get("namespace", "default"),
+                       "node": row.get("node"), "summary": f"restart rules: {', '.join(rules)}"})
+        if "restart.health_failed" in rules:
+            answer["fault_kind"] = "health_check_failing"
+        elif any(rule.startswith("restart.") for rule in rules):
+            answer["fault_kind"] = "crash_loop"
         return answer
 
     def quote_log(self, prompt):
@@ -603,6 +649,19 @@ class ScriptedK8sSolver:
         return {"app": app, "namespace": "default", "node": None, "fault_kind": "other",
                 "location": None, "patch": None, "summary": "drafted a report",
                 "report": report}
+
+
+def _values_of(value, key):
+    """Every string under `key`, anywhere in a JSON document."""
+    if isinstance(value, dict):
+        for name, inner in value.items():
+            if name == key and isinstance(inner, str):
+                yield inner
+            else:
+                yield from _values_of(inner, key)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _values_of(inner, key)
 
 
 def quoted_answer(app, lines):

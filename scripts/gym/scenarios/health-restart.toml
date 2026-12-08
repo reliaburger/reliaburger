@@ -19,9 +19,12 @@ wait_running = "web"
 [[setup]]
 apply = "apps/web-v2-unhealthy.toml"
 
-# Long enough for the health check to fail twice in a row a few times over.
+# Long enough for the health check to fail twice in a row a few times over:
+# each cycle is six good probes and two bad ones two seconds apart, plus the
+# restart's back-off. 60 s gave two restarts on 8 December 2026, short of
+# the three `relish wtf` calls a loop.
 [[setup]]
-settle = "60s"
+settle = "120s"
 
 [truth]
 app = "web"

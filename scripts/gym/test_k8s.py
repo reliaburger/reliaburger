@@ -756,7 +756,8 @@ class Runs(unittest.TestCase):
         return result, fake
 
     def test_the_baseline_answers_the_harder_ports(self):
-        # On hand-written fixtures; see test_gym for the Reliaburger side.
+        # On hand-written fixtures until the lab records them; the Reliaburger
+        # side's are recordings (test_gym).
         cases = {
             "two-faults": ({"worker": "gym-3"}, "correct"),
             "noisy-neighbour": ({"instance:api": "gym-1"}, "correct"),

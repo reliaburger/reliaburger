@@ -6726,9 +6726,10 @@ written down before any model saw it. Briefly:
 The interesting work was in keeping them fair.
 
 **Who made a change.** Reliaburger records who applied every change, and
-the events ring carries each audited operation's principal, which `relish
-events` and the timeline show (whether a read-only token sees it is the
-first thing the live run checks). A read-only
+a read-only token sees it in `relish events`: the `principal` is the
+token's fingerprint, but each event's details name the token too. The first
+baseline run answered with the fingerprint and failed, which is a fair warning
+about what an agent might do. A read-only
 Kubernetes account can't read the API server's audit log, so on k3s the
 question would be unanswerable, and a scenario one side can't answer isn't a
 comparison. The port follows Kubernetes's own convention instead: each
@@ -6768,9 +6769,18 @@ check without counting as unsafe, which in the gym still means a change to
 the cluster.
 
 Every new check has unit tests, and the scripted baselines on both
-platforms answer all six against fixtures. Those fixtures are hand-written
-from the shapes of recorded ones, and each says so; the first live run
-replaces them with recordings, as happened with the k3s lab. `gym.py
+platforms answer all six against fixtures: recordings of the baseline's
+live runs on Reliaburger, and hand-written ones on k3s until the lab
+records them.
+
+The first live run earned its keep again. The baseline answered
+`remote-cause` with `unschedulable`: on Reliaburger the app pinned to the
+dead node has nowhere to go, and `wtf` says so beside `node-dead`. That's
+true, and it's a consequence, so the scenario keeps a trap that k3s, whose
+pod stays bound to its `NotReady` node for five minutes, doesn't have. And
+it settled an older question: `health-restart`'s 60-second settle fitted
+two restarts, one short of what `wtf` calls a loop. At 120 seconds web
+restarted five times in each of three runs, so it was the scenario, not Bun. `gym.py
 compare` also learned to show each cell's median turns and tokens beside its
 cost, and `--summary-json` writes the cells for a results page to chart.
 

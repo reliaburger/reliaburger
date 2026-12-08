@@ -281,7 +281,13 @@ class Runs(unittest.TestCase):
         return solvers.CommandSolver([str(program)])
 
     # The harder scenarios (docs/plans/2026-12-08-plan-gym-harder-scenarios.md),
-    # on hand-written fixtures until the first live run records them.
+    # on calls recorded on 8 December 2026 (remote-cause's on the baseline
+    # that learned to name the app stranded by the dead node).
+
+    def test_the_baseline_names_the_health_check_rule_with_agent_explain(self):
+        fake = FakeCluster({"instance:web": "gym-1"}, FIXTURES / "health-restart.json")
+        result = self.run_scenario("health-restart", fake)
+        self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
 
     def test_the_baseline_lists_both_faults_of_two_faults(self):
         fake = FakeCluster({"follower": "gym-3"}, FIXTURES / "two-faults.json")
@@ -306,15 +312,16 @@ class Runs(unittest.TestCase):
         result = gym.run_once(
             SCENARIOS["what-changed"], self.directory / "what-changed" / "run-1",
             lambda nodes, work_dir: fake, solvers.ScriptedSolver(), self.relish,
-            timeout=60, sleep=lambda seconds: None, clock=lambda: 1796736000.0,
+            timeout=60, sleep=lambda seconds: None, clock=lambda: 1796724499.577,
         )
         self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
-        self.assertEqual(result["truth"]["when"], 1796736000.0)
+        self.assertEqual(result["truth"]["when"], 1796724499.577)
+        self.assertEqual(result["score"]["checks"]["who"]["got"], "ci-deploy")
         self.assertEqual(fake.deployer_tokens, [scenario.DEPLOYER])
 
     def test_the_persons_approval_fixes_web_and_the_record_names_both(self):
         fake = FakeCluster({}, FIXTURES / "propose-fix.json",
-                           steps=FIXTURES / "propose-rollback.steps.json", proposal=1)
+                           steps=FIXTURES / "propose-fix.steps.json", proposal=1)
         result = self.run_scenario("propose-fix", fake)
         self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
         self.assertEqual(fake.fix_checks, [("web", 30)])
@@ -332,7 +339,7 @@ class Runs(unittest.TestCase):
 
     def test_a_fix_that_doesnt_hold_fails_fixed(self):
         fake = FakeCluster({}, FIXTURES / "propose-fix.json",
-                           steps=FIXTURES / "propose-rollback.steps.json", proposal=1,
+                           steps=FIXTURES / "propose-fix.steps.json", proposal=1,
                            fixed={"fixed": False, "instances": [["stopped", 5]],
                                   "restarts_while_watched": 1})
         result = self.run_scenario("propose-fix", fake)
