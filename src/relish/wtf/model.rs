@@ -111,6 +111,11 @@ pub struct NodeObservation {
     pub membership_state: String,
     /// Whether that node's authenticated Bun API answered collection.
     pub agent_reachable: bool,
+    /// When the node relish asked first saw this one stop being alive,
+    /// Unix milliseconds; `None` while it's alive or when that's unknown
+    /// (#2826).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_since_unix_ms: Option<u64>,
 }
 
 /// The Bun build one node runs, as its `/v1/version` reports it.

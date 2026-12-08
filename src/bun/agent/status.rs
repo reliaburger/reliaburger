@@ -188,6 +188,11 @@ pub struct NodeStatus {
     pub is_leader: bool,
     /// Node labels (zone, region, etc.).
     pub labels: BTreeMap<String, String>,
+    /// When the answering node first saw this one stop being alive, Unix
+    /// milliseconds; `None` while it's alive, or when the answering node
+    /// doesn't know. What runs there is unknown since then (#2826).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_since_unix_ms: Option<u64>,
 }
 
 impl NodeStatus {
@@ -673,6 +678,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 let name = m.node_id.to_string();
                 let (is_council, is_leader) = roles(&name, m.is_council, m.is_leader);
                 NodeStatus {
+                    unreachable_since_unix_ms: None,
                     node_id: name,
                     address: m.address.to_string(),
                     api_address: None,

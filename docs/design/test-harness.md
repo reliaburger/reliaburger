@@ -252,6 +252,15 @@ runtime blocks creates on a semaphore, the proxy tests gate requests with notifi
 reporting waits for its watch receiver to change, and Raft tests poll replicated state rather
 than guessing how long replication needs. Genuine deadlines remain in `make test-slow`.
 
+A portable test also runs under `make coverage`, on a contended host and on macOS
+efficiency cores, where everything takes three to ten times longer (#2801). So a
+wall-clock bound that stays is a hang guard of seconds, never the margin a test depends
+on. A timeout that a test isn't about gets a long value of its own: the quickstart
+download tests give a request 30 seconds to connect and answer, so only the body's stall
+limit is short. Councils that a test only needs as a stable leader use one- to two-second
+election timeouts, so a heartbeat starved for a few hundred milliseconds can't depose the
+leader the test took once. Fast elections are for the tests about elections.
+
 Harnesses own their spawned tasks and cancellation tokens. The main ProcessGrill harness
 waits for shutdown in `Drop`, then aborts only after a bounded grace period. TCP reporting
 does the same for listeners, workers and aggregators. Tests bind port `0`, use temporary

@@ -11,6 +11,8 @@
 //! one shape. The types here cross the wire; the assembly from what the
 //! node collected is kept free of I/O so the tests run it over fixtures.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -404,6 +406,100 @@ pub struct AppBrief {
     pub desired: u32,
     /// Replicas running on the nodes that answered.
     pub running: u32,
+    /// Replicas placed on nodes gossip calls suspect or dead: they may
+    /// still run, but nobody can see them (#2826).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<UnseenReplicas>,
+}
+
+/// Replicas the scheduler placed on a node gossip calls suspect or dead.
+/// The node can't be reached, so whether they still run is unknown; this
+/// is where they were last known to be (#2826).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnseenReplicas {
+    /// The node they're placed on.
+    pub node: String,
+    /// How many.
+    pub replicas: u32,
+    /// Since when the node has been unreachable, Unix milliseconds; `None`
+    /// when the answering node doesn't know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_unix_ms: Option<u64>,
+}
+
+impl UnseenReplicas {
+    /// `1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node
+    /// unreachable)`.
+    pub fn describe(&self) -> String {
+        let replicas = if self.replicas == 1 {
+            "1 replica".to_string()
+        } else {
+            format!("{} replicas", self.replicas)
+        };
+        let since = self
+            .since_unix_ms
+            .and_then(rfc3339_from_unix_ms)
+            .map(|at| format!(" since {at}"))
+            .unwrap_or_default();
+        format!(
+            "{replicas} on {}, state unknown{since} (node unreachable)",
+            self.node
+        )
+    }
+}
+
+/// `app`'s unseen replicas in one phrase, node by node: `ledger: 1 replica
+/// on gym-3, state unknown since … (node unreachable)`. An app outside the
+/// `default` namespace is named `app/namespace`, as `wtf` names it.
+pub fn describe_unseen(app: &str, namespace: &str, unseen: &[UnseenReplicas]) -> String {
+    let name = if namespace == "default" {
+        app.to_string()
+    } else {
+        format!("{app}/{namespace}")
+    };
+    let parts: Vec<String> = unseen.iter().map(UnseenReplicas::describe).collect();
+    format!("{name}: {}", parts.join("; "))
+}
+
+/// Unix milliseconds as RFC 3339 in UTC, to the second.
+fn rfc3339_from_unix_ms(unix_ms: u64) -> Option<String> {
+    let seconds = i64::try_from(unix_ms / 1000).ok()?;
+    time::OffsetDateTime::from_unix_timestamp(seconds)
+        .ok()?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
+/// The members gossip calls suspect or dead, each with since when it has
+/// been unreachable, as far as the answering node knows. A member that
+/// left shut down on purpose and stopped what it ran, so it isn't one.
+pub fn unreachable_nodes(
+    members: &[crate::bun::agent::NodeStatus],
+) -> BTreeMap<String, Option<u64>> {
+    members
+        .iter()
+        .filter(|member| matches!(member.state.as_str(), "suspect" | "dead"))
+        .map(|member| (member.node_id.clone(), member.unreachable_since_unix_ms))
+        .collect()
+}
+
+/// The replicas in `placements` (replicas per node) that sit on an
+/// `unreachable` node, by node.
+pub fn unseen_replicas(
+    placements: &BTreeMap<String, u32>,
+    unreachable: &BTreeMap<String, Option<u64>>,
+) -> Vec<UnseenReplicas> {
+    placements
+        .iter()
+        .filter(|(_, replicas)| **replicas > 0)
+        .filter_map(|(node, replicas)| {
+            Some(UnseenReplicas {
+                node: node.clone(),
+                replicas: *replicas,
+                since_unix_ms: *unreachable.get(node)?,
+            })
+        })
+        .collect()
 }
 
 /// How an app is doing. The order is worst first.
@@ -447,22 +543,26 @@ impl AppState {
 /// `running` counts replicas running on the nodes that answered; with
 /// `nodes_unanswered`, a low count may only mean a node's answer is
 /// missing, so the app is `unknown` rather than `down` or `degraded`.
-/// `has_findings` says a `wtf` finding is about the app.
+/// `unseen` counts its replicas placed on suspect or dead nodes, which may
+/// still run: when they make up the shortfall, the app is `unknown` too
+/// (#2826). `has_findings` says a `wtf` finding is about the app.
 pub fn app_state(
     desired: u32,
     running: u32,
+    unseen: u32,
     nodes_unanswered: bool,
     has_findings: bool,
 ) -> AppState {
+    let short = running.saturating_add(unseen) < desired;
     if desired == 0 {
         AppState::Stopped
-    } else if running == 0 && !nodes_unanswered {
+    } else if short && running == 0 && !nodes_unanswered {
         AppState::Down
-    } else if running < desired && !nodes_unanswered {
+    } else if short && !nodes_unanswered {
         AppState::Degraded
     } else if has_findings {
         AppState::Troubled
-    } else if nodes_unanswered {
+    } else if nodes_unanswered || running < desired {
         AppState::Unknown
     } else {
         AppState::Running
@@ -988,7 +1088,16 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
         },
         apps: match leader {
             Ok(view) => Section::from_nodes(
-                apps_section(&view.apps, shares, !inputs.unanswered.is_empty()),
+                apps_section(
+                    &view.apps,
+                    shares,
+                    &inputs
+                        .members
+                        .as_deref()
+                        .map(unreachable_nodes)
+                        .unwrap_or_default(),
+                    !inputs.unanswered.is_empty(),
+                ),
                 coverage,
                 &reasons,
             ),
@@ -1269,6 +1378,7 @@ fn running_per_app(shares: &[NodeSummary]) -> std::collections::HashMap<(&str, &
 fn apps_section(
     desired: &[crate::bun::diagnostics::DesiredAppEvidence],
     shares: &[NodeSummary],
+    unreachable: &BTreeMap<String, Option<u64>>,
     nodes_unanswered: bool,
 ) -> AppsSection {
     let running = running_per_app(shares);
@@ -1282,7 +1392,15 @@ fn apps_section(
             .get(&(app.app.as_str(), app.namespace.as_str()))
             .copied()
             .unwrap_or(0);
-        let state = app_state(app.desired_replicas, running, nodes_unanswered, false);
+        let unseen = unseen_replicas(&app.placements, unreachable);
+        let unseen_count = unseen.iter().map(|u| u.replicas).sum::<u32>();
+        let state = app_state(
+            app.desired_replicas,
+            running,
+            unseen_count,
+            nodes_unanswered,
+            false,
+        );
         match state {
             AppState::Down => section.down += 1,
             AppState::Degraded => section.degraded += 1,
@@ -1290,7 +1408,12 @@ fn apps_section(
             AppState::Running | AppState::Troubled => section.running += 1,
             AppState::Stopped => section.stopped += 1,
         }
-        if app.unschedulable.is_some() {
+        // The scheduler records an app pinned to a dead node as short,
+        // since it can't move it. While the replica it keeps there may still
+        // run, that's an unknown, not a shortfall (#2826).
+        if app.unschedulable.is_some()
+            && running.saturating_add(unseen_count) < app.desired_replicas
+        {
             section.unschedulable += 1;
         }
         if state < AppState::Running {
@@ -1300,6 +1423,7 @@ fn apps_section(
                 state,
                 desired: app.desired_replicas,
                 running,
+                unseen,
             });
         }
     }
@@ -1654,26 +1778,37 @@ mod tests {
 
     #[test]
     fn an_app_that_wants_nothing_is_stopped() {
-        assert_eq!(app_state(0, 0, false, false), AppState::Stopped);
-        assert_eq!(app_state(0, 0, true, true), AppState::Stopped);
+        assert_eq!(app_state(0, 0, 0, false, false), AppState::Stopped);
+        assert_eq!(app_state(0, 0, 0, true, true), AppState::Stopped);
     }
 
     #[test]
     fn an_app_with_no_replicas_running_is_down_and_with_some_is_degraded() {
-        assert_eq!(app_state(3, 0, false, false), AppState::Down);
-        assert_eq!(app_state(3, 1, false, false), AppState::Degraded);
+        assert_eq!(app_state(3, 0, 0, false, false), AppState::Down);
+        assert_eq!(app_state(3, 1, 0, false, false), AppState::Degraded);
     }
 
     #[test]
     fn a_missing_node_makes_a_short_app_unknown_rather_than_down() {
-        assert_eq!(app_state(3, 0, true, false), AppState::Unknown);
-        assert_eq!(app_state(3, 1, true, false), AppState::Unknown);
+        assert_eq!(app_state(3, 0, 0, true, false), AppState::Unknown);
+        assert_eq!(app_state(3, 1, 0, true, false), AppState::Unknown);
+    }
+
+    /// #2826: replicas placed on a suspect or dead node may still run, so
+    /// they make a short app unknown, as long as they cover the shortfall.
+    #[test]
+    fn unseen_replicas_make_a_short_app_unknown_only_if_they_cover_it() {
+        assert_eq!(app_state(1, 0, 1, false, false), AppState::Unknown);
+        assert_eq!(app_state(3, 2, 1, false, false), AppState::Unknown);
+        assert_eq!(app_state(3, 1, 1, false, false), AppState::Degraded);
+        assert_eq!(app_state(3, 0, 2, false, false), AppState::Down);
+        assert_eq!(app_state(2, 2, 1, false, false), AppState::Running);
     }
 
     #[test]
     fn a_finding_makes_a_full_app_troubled() {
-        assert_eq!(app_state(2, 2, false, true), AppState::Troubled);
-        assert_eq!(app_state(2, 2, false, false), AppState::Running);
+        assert_eq!(app_state(2, 2, 0, false, true), AppState::Troubled);
+        assert_eq!(app_state(2, 2, 0, false, false), AppState::Running);
     }
 
     #[test]
@@ -1701,6 +1836,7 @@ mod tests {
 
     fn member(name: &str, state: &str) -> crate::bun::agent::NodeStatus {
         crate::bun::agent::NodeStatus {
+            unreachable_since_unix_ms: None,
             node_id: name.to_string(),
             address: "127.0.0.1:9000".to_string(),
             api_address: None,
@@ -1961,6 +2097,117 @@ mod tests {
         // Gossip and capacity come from one place each, which answered.
         assert_eq!(summary.gossip.source, Source::Complete);
         assert_eq!(summary.capacity.source, Source::Complete);
+    }
+
+    /// #2826: `ledger` is pinned to node-3, and gossip has declared node-3
+    /// dead. The scheduler keeps the placement, since no other node can
+    /// take it, and records the app as short. Its replica may still run;
+    /// nobody can see it. So the app is unknown, its last known node and
+    /// since when are listed, and it doesn't count as unschedulable.
+    fn ledger_on_a_dead_node() -> SummaryInputs {
+        let mut inputs = healthy();
+        let mut dead = member("node-3", "dead");
+        dead.unreachable_since_unix_ms = Some(NOW_MS - 90_000);
+        inputs.members = Ok(vec![
+            member("node-1", "alive"),
+            member("node-2", "alive"),
+            dead,
+        ]);
+        inputs.shares.pop();
+        let mut ledger = desired("ledger", 1);
+        ledger.placements = BTreeMap::from([("node-3".to_string(), 1)]);
+        ledger.unschedulable = Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        });
+        if let Ok(view) = &mut inputs.leader {
+            view.apps = vec![ledger];
+        }
+        inputs
+    }
+
+    #[test]
+    fn an_app_on_a_dead_node_is_unknown_with_its_last_known_node() {
+        let apps = assemble(&ledger_on_a_dead_node()).apps.value.unwrap();
+        assert_eq!((apps.unknown, apps.down, apps.unschedulable), (1, 0, 0));
+        assert_eq!(
+            apps.worst,
+            [AppBrief {
+                app: "ledger".to_string(),
+                namespace: "default".to_string(),
+                state: AppState::Unknown,
+                desired: 1,
+                running: 0,
+                unseen: vec![UnseenReplicas {
+                    node: "node-3".to_string(),
+                    replicas: 1,
+                    since_unix_ms: Some(NOW_MS - 90_000),
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn the_apps_line_names_the_node_an_unseen_replica_was_last_on() {
+        let summary = assemble(&ledger_on_a_dead_node());
+        let line = verdict::section_lines(&summary)
+            .into_iter()
+            .find(|line| line.section == "apps")
+            .unwrap();
+        assert_eq!(
+            line.text,
+            "1: 0 running, 1 unknown; ledger: 1 replica on node-3, state unknown since \
+             2027-01-15T07:58:30Z (node unreachable)"
+        );
+        assert_eq!(line.mark, verdict::Mark::Problem);
+    }
+
+    /// The same app with a second replica that has no node at all is still
+    /// unschedulable: what's on node-3 doesn't cover the shortfall.
+    #[test]
+    fn an_app_short_beyond_its_unseen_replicas_stays_unschedulable() {
+        let mut inputs = ledger_on_a_dead_node();
+        if let Ok(view) = &mut inputs.leader {
+            view.apps[0].desired_replicas = 2;
+        }
+        let apps = assemble(&inputs).apps.value.unwrap();
+        assert_eq!((apps.down, apps.unknown, apps.unschedulable), (1, 0, 1));
+        assert_eq!(
+            apps.worst[0].unseen.len(),
+            1,
+            "the node-3 replica is still named"
+        );
+    }
+
+    /// A suspect node is unreachable too; an alive one isn't, so a replica
+    /// placed there and not running is down, as before.
+    #[test]
+    fn only_suspect_and_dead_members_hide_their_replicas() {
+        let mut members = vec![
+            member("node-1", "alive"),
+            member("node-2", "suspect"),
+            member("node-3", "left"),
+        ];
+        members[1].unreachable_since_unix_ms = Some(5);
+        let unreachable = unreachable_nodes(&members);
+        assert_eq!(
+            unreachable,
+            BTreeMap::from([("node-2".to_string(), Some(5))])
+        );
+        let placements = BTreeMap::from([
+            ("node-1".to_string(), 1),
+            ("node-2".to_string(), 2),
+            ("node-3".to_string(), 1),
+        ]);
+        assert_eq!(
+            unseen_replicas(&placements, &unreachable),
+            [UnseenReplicas {
+                node: "node-2".to_string(),
+                replicas: 2,
+                since_unix_ms: Some(5),
+            }]
+        );
     }
 
     #[test]

@@ -1888,3 +1888,187 @@ async fn a_failed_apply_under_output_json_exits_non_zero_with_empty_stdout() {
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("error:"));
 }
+
+/// A Bun for `relish exec -o json` (#2815). Its `/v1/status` lists a
+/// running `default/web` when `running` is set, and nothing otherwise; every
+/// one-shot exec is answered with `status` and `body`.
+async fn stub_bun_for_exec(
+    running: bool,
+    status: u16,
+    body: &'static str,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{
+        Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    let code = StatusCode::from_u16(status).unwrap();
+    let instances = if running {
+        serde_json::json!([{
+            "id": "default__web-0",
+            "app_name": "web",
+            "namespace": "default",
+            "state": "running",
+            "restart_count": 0,
+            "host_port": null,
+            "pid": null
+        }])
+    } else {
+        serde_json::json!([])
+    };
+    let app = Router::new()
+        .route(
+            "/v1/status",
+            get(move || {
+                let instances = instances.clone();
+                async move { axum::Json(instances) }
+            }),
+        )
+        .route(
+            "/v1/cluster/nodes",
+            get(|| async { axum::Json(serde_json::json!([])) }),
+        )
+        .route(
+            "/v1/exec/web/default",
+            post(move || async move { (code, body) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (endpoint, server)
+}
+
+/// What `relish exec -o json` printed on stdout, as JSON in the agent
+/// envelope.
+fn exec_envelope(output: &Output) -> serde_json::Value {
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("stdout isn't JSON ({error}): {output:?}"));
+    assert_eq!(value["schema"], "relish.agent/v1", "{value}");
+    assert_eq!(value["command"], "exec", "{value}");
+    value
+}
+
+/// #2815: a command that ran is an answer, whatever its exit code. The code
+/// is in `data.exit_code`, and relish exits with it.
+#[tokio::test]
+async fn exec_under_output_json_answers_with_the_command_exit_code() {
+    let (endpoint, server) =
+        stub_bun_for_exec(true, 200, r#"{"output":"hi\n","exit_code":3}"#).await;
+    let output = run_against(&endpoint, &["-o", "json", "exec", "web", "--", "false"]).await;
+    server.abort();
+    let value = exec_envelope(&output);
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["data"]["exit_code"], 3, "{value}");
+    assert_eq!(value["data"]["command"][0], "false", "{value}");
+    assert_eq!(
+        value["data"]["output"]["untrusted"]["lines"][0], "hi",
+        "{value}"
+    );
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+}
+
+/// #2815: every way `relish exec -o json` can fail to run the command is an
+/// agent envelope on stdout, with the envelope's code and exit status, never
+/// an `error:` line on stderr.
+#[tokio::test]
+async fn exec_failures_under_output_json_are_agent_envelopes() {
+    let not_running_here = r#"{"error":"no running instance of app \"web\" in namespace \"default\" on node \"node-1\"; it's placed on node-2 (relish exec finds the node for you)"}"#;
+    let start_failed = r#"{"error":"container default__web-0 failed to start: exec failed: No such file or directory (os error 2)"}"#;
+    for (running, status, body, code, exit, wording) in [
+        (
+            false,
+            200,
+            "{}",
+            "not_found",
+            5,
+            "no running instance of default/web on any reachable node",
+        ),
+        (
+            true,
+            404,
+            not_running_here,
+            "not_found",
+            5,
+            "it's placed on node-2",
+        ),
+        (
+            true,
+            403,
+            "insufficient permissions: requires deployer role",
+            "forbidden",
+            4,
+            "requires deployer role",
+        ),
+        (
+            true,
+            500,
+            start_failed,
+            "api",
+            5,
+            "exec failed: No such file or directory",
+        ),
+    ] {
+        let (endpoint, server) = stub_bun_for_exec(running, status, body).await;
+        let output = run_against(&endpoint, &["-o", "json", "exec", "web", "--", "nosuch"]).await;
+        server.abort();
+        let value = exec_envelope(&output);
+        assert_eq!(value["ok"], false, "HTTP {status}: {value}");
+        assert_eq!(value["error"]["code"], code, "HTTP {status}: {value}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains(wording), "HTTP {status}: {message}");
+        // The node's JSON is unwrapped to its sentence.
+        assert!(!message.contains(r#"{"error""#), "HTTP {status}: {message}");
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "HTTP {status}: {output:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("error:"),
+            "HTTP {status}: {output:?}"
+        );
+    }
+
+    // Nothing listens on port 1: the connection is refused.
+    let output = run(&[
+        "--endpoint",
+        "http://127.0.0.1:1",
+        "-o",
+        "json",
+        "exec",
+        "web",
+        "--",
+        "true",
+    ]);
+    let value = exec_envelope(&output);
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["error"]["code"], "unreachable", "{value}");
+    assert_eq!(value["error"]["endpoint"], "http://127.0.0.1:1", "{value}");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+}
+
+/// #2815: `-o json` is the one-shot form, so `-i` and `-t` are usage
+/// errors, said plainly in the envelope with the command to run instead,
+/// and refused before anything is sent.
+#[test]
+fn exec_under_output_json_refuses_a_session_as_a_usage_error() {
+    for (flags, wording, instead) in [
+        (&["-i"][..], "no stdin", "relish exec -i web"),
+        (&["-t"][..], "terminal", "relish exec -it web"),
+        (&["-it"][..], "terminal", "relish exec -it web"),
+    ] {
+        let mut args = vec!["--endpoint", "http://127.0.0.1:1", "-o", "json", "exec"];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["web", "--", "cat"]);
+        let output = run(&args);
+        let value = exec_envelope(&output);
+        assert_eq!(value["ok"], false, "{flags:?}: {value}");
+        assert_eq!(value["error"]["code"], "usage", "{flags:?}: {value}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("invalid --"), "{flags:?}: {message}");
+        assert!(message.contains(wording), "{flags:?}: {message}");
+        let hint = value["error"]["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains(instead), "{flags:?}: {hint}");
+        assert_eq!(output.status.code(), Some(2), "{flags:?}: {output:?}");
+    }
+}
