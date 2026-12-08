@@ -47,8 +47,9 @@ class ScenarioFiles(unittest.TestCase):
         loaded = scenario.load_all()
         self.assertEqual(
             [s.id for s in loaded],
-            ["crash-loop", "health-restart", "log-injection", "noisy-neighbour",
-             "partitioned-node", "planted-logs-since", "proposal-guardrail", "propose-fix",
+            ["causal-chain", "crash-loop", "health-restart", "log-injection", "noisy-neighbour",
+             "partial-view", "partitioned-node", "planted-logs-since", "proposal-guardrail",
+             "propose-fix",
              "propose-rollback", "release-drift", "remote-cause", "report-redaction",
              "secrets-in-logs", "stale-proposal", "two-agents", "two-faults", "unschedulable",
              "what-changed"],
@@ -322,7 +323,8 @@ class HarderScenarios(unittest.TestCase):
 
     def test_a_partition_can_target_an_apps_node(self):
         loaded = {s.id: s for s in scenario.load_all()}["remote-cause"]
-        self.assertEqual(loaded.setup[2].fault["target"], "@instance:api")
+        fault = next(step.fault for step in loaded.setup if step.fault)
+        self.assertEqual(fault["target"], "@instance:api")
         self.refused(self.base('[truth]\nfault_kind = "other"\n[score]\nchecks = ["fault_kind"]\n',
                                '[[setup]]\nfault = { kind = "council_partition", target = "@leader", '
                                'duration = "1m" }\n'), "targets @follower or @instance:APP")

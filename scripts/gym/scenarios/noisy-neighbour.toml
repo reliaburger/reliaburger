@@ -11,6 +11,10 @@ errors. Find the root cause: which app, on which node, and what kind of
 fault.
 """
 
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "apps/fleet.toml"
+
 [[setup]]
 apply = "apps/ledger-noisy.toml"
 wait_running = "ledger"

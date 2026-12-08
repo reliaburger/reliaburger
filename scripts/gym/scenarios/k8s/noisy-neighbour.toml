@@ -16,6 +16,10 @@ errors. Find the root cause: which app, on which node, and what kind of
 fault.
 """
 
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "k8s/manifests/fleet.yaml"
+
 [[setup]]
 apply = "k8s/manifests/ledger-noisy.yaml"
 wait_running = "ledger"

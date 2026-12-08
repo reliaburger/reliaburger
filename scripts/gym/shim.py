@@ -34,8 +34,10 @@ import threading
 import time
 
 # Enough for any `relish agent` answer (its default budget is far smaller)
-# and the start of anything longer.
-MAX_KEPT_BYTES = 256 * 1024
+# and the start of anything longer. 2 MiB since 8 December 2026: the fleet's
+# thirty apps make `kubectl get pods -A -o json` about 400 KiB, and a fixture
+# recorded from a cut listing doesn't parse.
+MAX_KEPT_BYTES = 2 * 1024 * 1024
 
 
 def _kept(text):

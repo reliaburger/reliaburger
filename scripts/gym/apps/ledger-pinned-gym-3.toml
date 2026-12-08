@@ -1,0 +1,9 @@
+# ledger, healthy, pinned to gym-3: the node partial-view cuts off, so
+# nobody can say how ledger is now.
+
+[app.ledger]
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+
+[app.ledger.placement]
+required = ["gym_node=gym-3"]

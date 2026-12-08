@@ -11,6 +11,10 @@ timeouts. Nobody has touched `web`. Find the root cause: the app whose calls
 are failing, the node at fault, and what kind of fault.
 """
 
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "apps/fleet.toml"
+
 [[setup]]
 apply = "apps/api-v1-pinned.toml"
 wait_running = "api"

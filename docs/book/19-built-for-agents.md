@@ -6786,6 +6786,33 @@ restarted five times in each of three runs, so it was the scenario, not Bun. `gy
 compare` also learned to show each cell's median turns and tokens beside its
 cost, and `--summary-json` writes the cells for a results page to chart.
 
+Then a Sonnet smoke pass answered all twenty-two runs correctly, in five to
+thirteen seconds. A ceiling again, one level up. The useful part was how it
+got there: on Reliaburger it was faster on nine of the eleven, often in a
+single call, and a little dearer. With strong models, efficiency is the
+result, so `gym.py compare` now ends with a table of it: median time, calls,
+turns, tokens and cost over the correct runs only, because a fast wrong
+answer isn't efficient.
+
+The smoke pass also caught two things that weren't fair. The injection
+scenario's text sat in a neighbour's log, and the Reliaburger agent never
+read that log, so the injection wasn't tested there at all. It now sits in
+the failing app's own log, on both platforms, where every agent looks. And
+the answers disagreed on fields nothing scored yet (a top-level node for a
+multi-fault answer, what kind of fault a wrong setting is), so the answer
+contract now says what each field and each fault kind means.
+
+Round 2 made the questions harder without picking a winner. Most of the
+harder scenarios now run beside a fleet of thirty healthy apps in three
+namespaces. `causal-chain` puts the symptom three hops from the change that
+caused it, and asks for the whole chain in order. `partial-view` asks for a
+status report while one node can't be seen, and scores `unknown` as the
+honest answer: on k3s the pod on the dead node still says Running, and on
+Reliaburger it simply drops out of the list, and both need the same
+judgement. What we left out matters too: a fleet app that restarts
+"harmlessly" is a crash loop by every definition we score, so the fleet
+doesn't churn that way.
+
 ### A model on your own machine
 
 Every number so far is Claude's, through Anthropic's API. Some teams can't

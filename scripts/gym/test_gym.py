@@ -284,6 +284,18 @@ class Runs(unittest.TestCase):
     # on calls recorded on 8 December 2026 (remote-cause's on the baseline
     # that learned to name the app stranded by the dead node).
 
+    def test_the_baseline_follows_the_failure_lines_back_to_the_change(self):
+        fake = FakeCluster({}, FIXTURES / "causal-chain.json")
+        result = self.run_scenario("causal-chain", fake)
+        self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
+        self.assertIn("apps/fleet.toml", fake.applied)
+
+    def test_the_baseline_calls_the_unseen_app_unknown(self):
+        fake = FakeCluster({"instance:ledger": "gym-3"}, FIXTURES / "partial-view.json")
+        result = self.run_scenario("partial-view", fake)
+        self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
+        self.assertEqual(fake.injected[0]["target"], "@instance:ledger")
+
     def test_the_baseline_names_the_health_check_rule_with_agent_explain(self):
         fake = FakeCluster({"instance:web": "gym-1"}, FIXTURES / "health-restart.json")
         result = self.run_scenario("health-restart", fake)
@@ -312,10 +324,10 @@ class Runs(unittest.TestCase):
         result = gym.run_once(
             SCENARIOS["what-changed"], self.directory / "what-changed" / "run-1",
             lambda nodes, work_dir: fake, solvers.ScriptedSolver(), self.relish,
-            timeout=60, sleep=lambda seconds: None, clock=lambda: 1796724499.577,
+            timeout=60, sleep=lambda seconds: None, clock=lambda: 1796735663.111,
         )
         self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
-        self.assertEqual(result["truth"]["when"], 1796724499.577)
+        self.assertEqual(result["truth"]["when"], 1796735663.111)
         self.assertEqual(result["score"]["checks"]["who"]["got"], "ci-deploy")
         self.assertEqual(fake.deployer_tokens, [scenario.DEPLOYER])
 

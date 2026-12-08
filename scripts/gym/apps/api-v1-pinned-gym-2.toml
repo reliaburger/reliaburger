@@ -1,0 +1,10 @@
+# api, healthy, pinned to gym-2: the app partial-view's node fault doesn't
+# touch.
+
+[app.api]
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "@SECOND_PORT@"]
+port = @SECOND_PORT@
+
+[app.api.placement]
+required = ["gym_node=gym-2"]

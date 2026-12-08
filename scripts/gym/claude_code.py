@@ -190,6 +190,11 @@ def answer_schema(platform="reliaburger"):
             "who": text,
             "when": {"type": ["string", "number", "null"]},
             "setting": text,
+            "chain": {"type": ["array", "null"], "items": {"type": "string"}},
+            "states": {"type": ["object", "null"],
+                       "additionalProperties": {"type": "string",
+                                                "enum": ["running", "failing", "unknown"]}},
+            "unreachable": {"type": ["array", "null"], "items": {"type": "string"}},
         },
         "required": ["app", "namespace", "node", "fault_kind", "location", "patch", "summary"],
     }

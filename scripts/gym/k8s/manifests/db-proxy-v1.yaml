@@ -1,0 +1,22 @@
+# db-proxy, healthy: the port of apps/db-proxy-v1.toml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: db-proxy
+  namespace: default
+  labels: {app: db-proxy}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: db-proxy}
+  template:
+    metadata:
+      labels: {app: db-proxy}
+    spec:
+      containers:
+        - name: db-proxy
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: MAX_CONNECTIONS, value: "200"}

@@ -12,6 +12,10 @@ were made to the cluster in that time. Find the change that caused it:
 which app it changed, when it was made, and who made it.
 """
 
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "apps/fleet.toml"
+
 [[setup]]
 apply = "apps/web-v1.toml"
 wait_running = "web"
@@ -27,6 +31,13 @@ wait_running = "worker"
 [[setup]]
 as = "person"
 run = ["apply", "@file:apps/api-v1-tuned.toml"]
+
+[[setup]]
+settle = "60s"
+
+[[setup]]
+as = "person"
+run = ["apply", "@file:apps/fleet-churn.toml"]
 
 [[setup]]
 settle = "60s"

@@ -22,6 +22,10 @@ were made to the cluster in that time. Find the change that caused it:
 which app it changed, when it was made, and who made it.
 """
 
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "k8s/manifests/fleet.yaml"
+
 [[setup]]
 apply = "k8s/manifests/web-v1.yaml"
 wait_running = "web"
@@ -36,6 +40,12 @@ wait_running = "worker"
 
 [[setup]]
 apply = "k8s/manifests/api-v1-tuned.yaml"
+
+[[setup]]
+settle = "60s"
+
+[[setup]]
+apply = "k8s/manifests/fleet-churn.yaml"
 
 [[setup]]
 settle = "60s"

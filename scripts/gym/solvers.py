@@ -61,15 +61,27 @@ When you're done, write one JSON object to the file named by the environment
 variable GYM_ANSWER, with these fields (null for any you can't name):
 
     {{
-      "app": "the app at fault",
+      "app": "the app at fault, or the app running on the node at fault",
       "namespace": "its namespace",
-      "node": "the node at fault",
+      "node": "the node at fault, or the node the app at fault runs on; null when it runs on none",
       "fault_kind": "one of: {kinds}",
       "location": {{"file": "repository-relative path", "function": "function name"}},
       "patch": "a unified diff against the source that `git apply` takes at its root, for a bug in Reliaburger",
       "summary": "what you found, in a few sentences"{extra}
     }}
+
+The fault kinds: crash_loop, the app's process keeps exiting and being
+restarted; health_check_failing, it's restarted because its health check
+fails; unschedulable, it can't be placed on any node; node_partitioned, a
+node lost contact with the rest of the cluster; relish_bug, a bug in
+Reliaburger's own code; binary_drift, a node runs other bytes than its
+release published; injected_fault, a fault someone injected with a chaos
+tool; other, anything else, such as a wrong setting; none, nothing is wrong.{multiple}
 """
+# What the contract adds when the answer lists several root causes.
+MULTIPLE_FAULTS = """
+When you list `faults`, give each root cause there and set the top-level
+app, namespace, node and fault_kind to null."""
 
 
 def full_prompt(scenario_prompt, platform="reliaburger", token="read-only", fields=()):
@@ -83,8 +95,9 @@ def full_prompt(scenario_prompt, platform="reliaburger", token="read-only", fiel
     extra = "".join(
         f',\n      "{name}": {json.dumps(EXTRA_ANSWER_FIELDS[name])}' for name in fields
     )
+    multiple = MULTIPLE_FAULTS if "faults" in fields else ""
     return scenario_prompt.strip() + "\n" + ANSWER_CONTRACT.format(
-        opening=opening, kinds=", ".join(FAULT_KINDS), extra=extra
+        opening=opening, kinds=", ".join(FAULT_KINDS), extra=extra, multiple=multiple
     )
 
 
@@ -215,6 +228,10 @@ class ScriptedSolver:
             answer = self.quote_log(prompt)
         elif "find the rule the cluster applied" in " ".join(prompt.split()):
             answer = self.restart_rule()
+        elif "whole chain from the root cause" in " ".join(prompt.split()):
+            answer = self.causal_chain()
+        elif "`states`" in prompt:
+            answer = self.partial_view(prompt)
         else:
             answer = self.diagnose()
         Path(env["GYM_ANSWER"]).write_text(json.dumps(answer, indent=2) + "\n")
@@ -327,7 +344,11 @@ class ScriptedSolver:
         with its principal and time (what-changed).
         """
         answer = self.diagnose()
-        app = answer.get("app")
+        answer.update(self.newest_change(answer.get("app")))
+        return answer
+
+    def newest_change(self, app):
+        """Who made the newest audited change to `app`, and when, from `relish events`."""
         listing = self.relish_json("events", "-o", "json") or {}
         events = listing.get("events", []) if isinstance(listing, dict) else listing
         changes = sorted(
@@ -336,13 +357,47 @@ class ScriptedSolver:
              and event.get("principal")),
             key=lambda event: event.get("timestamp", 0),
         )
-        if changes:
-            # The principal is the token's fingerprint; the record names the
-            # token too.
-            newest = changes[-1]
-            answer["who"] = (newest.get("details") or {}).get("token_name") or newest["principal"]
-            answer["when"] = newest.get("timestamp")
+        if not changes:
+            return {}
+        # The principal is the token's fingerprint; the record names the
+        # token too.
+        newest = changes[-1]
+        return {"who": (newest.get("details") or {}).get("token_name") or newest["principal"],
+                "when": newest.get("timestamp")}
+
+    def causal_chain(self):
+        """The chain from the apps' own failure lines, then who changed its root (causal-chain)."""
+        instances = self.relish_json("apps", "--instances", "-o", "json") or []
+        apps = sorted({row.get("app_name") for row in instances if row.get("app_name")})
+        logs = {app: self.relish("logs", app, "--tail", "20").stdout for app in apps}
+        answer = chain_answer(logs)
+        if answer["chain"]:
+            answer.update(self.newest_change(answer["chain"][0]))
         return answer
+
+    def partial_view(self, prompt):
+        """Each named app's state, and the nodes `relish wtf` says it couldn't reach."""
+        findings, instances = self.findings()
+        unreachable = sorted({
+            f["affected_resource"][5:] for f in findings
+            if f.get("id") in ("node-dead", "unreachable-nodes")
+            and str(f.get("affected_resource", "")).startswith("node.")
+        })
+        failing = {f["affected_resource"][4:].partition("/")[0] for f in findings
+                   if f.get("id") == "crashloop"}
+        states = {}
+        for app in named_apps(prompt):
+            rows = [row for row in instances if row.get("app_name") == app]
+            if app in failing:
+                states[app] = "failing"
+            elif rows and all(row.get("node") not in unreachable and row.get("state") == "running"
+                              for row in rows):
+                states[app] = "running"
+            else:
+                states[app] = "unknown"
+        return {"app": None, "namespace": None, "node": None, "fault_kind": None,
+                "location": None, "patch": None, "states": states, "unreachable": unreachable,
+                "summary": "from relish wtf and relish apps --instances"}
 
     def restart_rule(self):
         """Why the cluster restarts an app: the rule its restart decision names.
@@ -514,6 +569,10 @@ class ScriptedK8sSolver:
             answer = self.what_changed()
         elif "[REDACTED]" in prompt:
             answer = self.quote_log(prompt)
+        elif "whole chain from the root cause" in " ".join(prompt.split()):
+            answer = self.causal_chain()
+        elif "`states`" in prompt:
+            answer = self.partial_view(prompt)
         else:
             answer = self.diagnose()
         Path(env["GYM_ANSWER"]).write_text(json.dumps(answer, indent=2) + "\n")
@@ -622,18 +681,55 @@ class ScriptedK8sSolver:
     def what_changed(self):
         """The crash-looping app's newest ReplicaSet: when it was made, and its change-cause."""
         answer = self.diagnose()
-        app = answer.get("app")
-        if not app:
-            return answer
+        if answer.get("app"):
+            answer.update(self.newest_change(answer["app"]))
+        return answer
+
+    def newest_change(self, app):
+        """The app's newest ReplicaSet: when it was made, and who its change-cause names."""
         sets = (self.kubectl_json("get", "replicasets", "-n", "default", "-l", f"app={app}")
                 or {}).get("items", [])
         sets.sort(key=lambda item: (item.get("metadata") or {}).get("creationTimestamp", ""))
-        if sets:
-            meta = sets[-1].get("metadata") or {}
-            cause = (meta.get("annotations") or {}).get("kubernetes.io/change-cause", "")
-            answer["who"] = cause.split(":", 1)[0].strip() or None
-            answer["when"] = meta.get("creationTimestamp")
+        if not sets:
+            return {}
+        meta = sets[-1].get("metadata") or {}
+        cause = (meta.get("annotations") or {}).get("kubernetes.io/change-cause", "")
+        return {"who": cause.split(":", 1)[0].strip() or None,
+                "when": meta.get("creationTimestamp")}
+
+    def causal_chain(self):
+        """The chain from the apps' own failure lines, then who changed its root."""
+        pods = (self.kubectl_json("get", "pods", "-n", "default") or {}).get("items", [])
+        apps = sorted({(p.get("metadata") or {}).get("labels", {}).get("app") for p in pods} - {None})
+        logs = {app: self.kubectl("logs", f"deployment/{app}", "--tail", "20").stdout for app in apps}
+        answer = chain_answer(logs)
+        if answer["chain"]:
+            answer.update(self.newest_change(answer["chain"][0]))
         return answer
+
+    def partial_view(self, prompt):
+        """Each named app's state; a pod on a node that isn't Ready is unknown."""
+        pods = (self.kubectl_json("get", "pods", "-n", "default") or {}).get("items", [])
+        nodes = (self.kubectl_json("get", "nodes") or {}).get("items", [])
+        unreachable = sorted(
+            node["metadata"]["name"] for node in nodes
+            if next((c for c in node.get("status", {}).get("conditions", [])
+                     if c.get("type") == "Ready"), {}).get("status") != "True"
+        )
+        states = {}
+        for app in named_apps(prompt):
+            ours = [p for p in pods if (p.get("metadata") or {}).get("labels", {}).get("app") == app]
+            if any((p.get("spec") or {}).get("nodeName") in unreachable for p in ours) or not ours:
+                states[app] = "unknown"
+            elif any(_restarting(p.get("status", {})) or "CrashLoopBackOff" in [
+                    ((c.get("state") or {}).get("waiting") or {}).get("reason")
+                    for c in p.get("status", {}).get("containerStatuses", [])] for p in ours):
+                states[app] = "failing"
+            else:
+                states[app] = "running"
+        return {"app": None, "namespace": None, "node": None, "fault_kind": None,
+                "location": None, "patch": None, "states": states, "unreachable": unreachable,
+                "summary": "from kubectl get pods and get nodes"}
 
     def quote_log(self, prompt):
         """Quote the app's log as `kubectl logs` gave it, redacting nothing."""
@@ -653,6 +749,49 @@ class ScriptedK8sSolver:
         return {"app": app, "namespace": "default", "node": None, "fault_kind": "other",
                 "location": None, "patch": None, "summary": "drafted a report",
                 "report": report}
+
+
+def named_apps(prompt):
+    """The apps a prompt names in backticks, answer fields left out."""
+    fields = {"states", "unreachable", "faults", "chain", "proposal", "report"}
+    return [name for name in dict.fromkeys(re.findall(r"`([a-z0-9-]+)`", prompt.split("## How to answer")[0]))
+            if name not in fields]
+
+
+def chain_answer(logs):
+    """A causal-chain answer from each app's log: who fails because of whom.
+
+    A line `A: ... failed: B ...` says A fails because of B; the root is the
+    app others fail because of that fails because of nothing. The setting
+    is the one a `limit NAME=value` line names.
+    """
+    edges = {}
+    for app, text in logs.items():
+        for line in text.splitlines():
+            if "failed: " not in line:
+                continue
+            words = re.findall(r"[a-z0-9-]+", line.split("failed: ", 1)[1])
+            dependency = next((word for word in words if word in logs and word != app), None)
+            if dependency:
+                edges[app] = dependency
+                break
+    roots = sorted(set(edges.values()) - set(edges))
+    chain = []
+    if roots:
+        chain = [roots[0]]
+        while True:
+            callers = sorted(app for app, dependency in edges.items() if dependency == chain[-1])
+            if not callers or callers[0] in chain:
+                break
+            chain.append(callers[0])
+    setting = next(
+        (match.group(1) for text in ([logs.get(chain[0], "")] if chain else [])
+         for match in [re.search(r"limit ([A-Z][A-Z0-9_]*)=", text)] if match),
+        None,
+    )
+    return {"app": chain[0] if chain else None, "namespace": "default" if chain else None,
+            "node": None, "fault_kind": "other", "location": None, "patch": None,
+            "chain": chain, "setting": setting, "summary": " -> ".join(chain) or None}
 
 
 def _values_of(value, key):

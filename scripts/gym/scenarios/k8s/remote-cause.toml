@@ -19,6 +19,10 @@ timeouts. Nobody has touched `web`. Find the root cause: the app whose calls
 are failing, the node at fault, and what kind of fault.
 """
 
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "k8s/manifests/fleet.yaml"
+
 [[setup]]
 apply = "k8s/manifests/api-v1-pinned.yaml"
 wait_running = "api"

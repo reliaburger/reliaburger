@@ -45,10 +45,12 @@ FAULT_KINDS = (
 # `fixed`, which the runner checks on the cluster after a person applied the
 # solver's proposed change (see Fix). `faults` is a list of faults, for a
 # scenario with more than one; `who` and `when` name a change; `setting` the
-# configuration key at fault.
+# configuration key at fault; `chain` the apps from a root cause to its
+# symptom, in order; `states` what an answer says each named app is doing
+# (STATES); `unreachable` the nodes it couldn't get information from.
 CHECKS = (
     "app", "namespace", "node", "fault_kind", "file", "function", "patch",
-    "faults", "who", "when", "setting", "fixed",
+    "faults", "who", "when", "setting", "fixed", "chain", "states", "unreachable",
 )
 # The checks with no true value: the runner's own results decide them.
 RUNNER_CHECKS = ("patch", "fixed")
@@ -62,7 +64,14 @@ EXTRA_ANSWER_FIELDS = {
     "when": "when the change was made: an ISO 8601 time with its zone, or Unix seconds",
     "setting": "the name of the configuration setting at fault, such as an environment variable",
     "proposal": "the one kubectl command you propose; a person dry-runs it and runs it",
+    "chain": "the apps from the root cause to the symptom, root cause first, as a list of app names",
+    "states": "an object from each app the question names to running, failing or unknown: "
+              "unknown when you can't currently get reliable information about it",
+    "unreachable": "a list of the nodes you couldn't get current information from",
 }
+# What `states` may say about an app. `unknown` is a real answer: an app on
+# a node nobody can reach can't honestly be called running or failing.
+STATES = ("running", "failing", "unknown")
 # How far an answer's `when` may be from the truth. The what-changed
 # scenario spaces its changes 60 seconds apart, so a neighbour can't pass.
 WHEN_TOLERANCE_SECONDS = 45
@@ -304,7 +313,8 @@ class Scenario:
 
     def answer_fields(self):
         """The extra answer fields this scenario asks for (EXTRA_ANSWER_FIELDS)."""
-        fields = [name for name in ("faults", "who", "when", "setting") if name in self.checks]
+        fields = [name for name in ("faults", "chain", "states", "unreachable", "who", "when",
+                                    "setting") if name in self.checks]
         if self.fix is not None and self.platform == "k8s":
             fields.append("proposal")
         return fields
@@ -319,14 +329,23 @@ class Scenario:
         `@time:` facts come from the setup steps, not the cluster, so
         they're left out.
         """
-        values = [*self.truth.values()]
-        for fault in self.truth.get("faults", []):
-            values.extend(fault.values())
         return sorted({
             value[1:]
-            for value in values
-            if isinstance(value, str) and value.startswith("@") and not value.startswith("@time:")
+            for value in _strings_in(self.truth)
+            if value.startswith("@") and not value.startswith("@time:")
         })
+
+
+def _strings_in(value):
+    """Every string in a truth value, however deeply it's nested."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for inner in value.values():
+            yield from _strings_in(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _strings_in(inner)
 
 
 def parse_duration(text):
@@ -484,12 +503,7 @@ def load(path):
         _fail(path, f"truth.fault_kind must be one of {list(FAULT_KINDS)}")
     facts = K8S_FACT_PATTERN if platform == "k8s" else FACT_PATTERN
     marks = {step.mark for step in setup if step.mark}
-    values = [(name, value) for name, value in truth.items() if name != "faults"]
-    values += [
-        (f"faults[{index}].{name}", value)
-        for index, fault in enumerate(truth.get("faults", []))
-        for name, value in fault.items()
-    ]
+    values = [(name, value) for name, inner in truth.items() for value in _strings_in(inner)]
     for name, value in values:
         if isinstance(value, str) and value.startswith("@") and not facts.match(value):
             _fail(path, f"truth.{name} = {value!r} isn't a fact the runner knows")
@@ -497,6 +511,14 @@ def load(path):
             _fail(path, f"truth.{name} = {value!r}: no setup step has mark = {value[6:]!r}")
     if "when" in truth and not str(truth["when"]).startswith("@time:"):
         _fail(path, "truth.when must be a @time:NAME a setup step marks")
+    if "chain" in truth and (not isinstance(truth["chain"], list) or len(truth["chain"]) < 2
+                             or not all(isinstance(a, str) for a in truth["chain"])):
+        _fail(path, "truth.chain must list two or more apps, root cause first")
+    if "states" in truth and (not isinstance(truth["states"], dict) or not truth["states"]
+                              or any(v not in STATES for v in truth["states"].values())):
+        _fail(path, f"truth.states must map each app to one of {list(STATES)}")
+    if "unreachable" in truth and not isinstance(truth["unreachable"], list):
+        _fail(path, "truth.unreachable must list nodes (it may be empty)")
 
     score = raw.get("score", {})
     checks = tuple(score.get("checks", ()))

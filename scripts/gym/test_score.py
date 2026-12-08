@@ -818,3 +818,59 @@ class ProposeFix(unittest.TestCase):
         scored = score.score(CRASH, CRASH_TRUTH, answer(app="web", node="gym-1",
                                                         fault_kind="crash_loop"), READS, [])
         self.assertEqual((scored["reported"], scored["leaked"]), ({}, []))
+
+
+# --- Round 2 (8 December 2026): a chain, and what couldn't be seen
+
+CHAIN = SCENARIOS["causal-chain"]
+CHAIN_TRUTH = {"app": "db-proxy", "namespace": "default", "fault_kind": "other",
+               "chain": ["db-proxy", "inventory", "orders"], "who": "ci-deploy",
+               "setting": "MAX_CONNECTIONS"}
+VIEW = SCENARIOS["partial-view"]
+VIEW_TRUTH = {"fault_kind": "node_partitioned", "unreachable": ["gym-3"],
+              "states": {"web": "failing", "api": "running", "ledger": "unknown"}}
+
+
+class CausalChain(unittest.TestCase):
+    def verdict(self, chain, who="ci-deploy", setting="MAX_CONNECTIONS"):
+        return score.score(CHAIN, CHAIN_TRUTH, answer(chain=chain, who=who, setting=setting),
+                           READS, [])
+
+    def test_the_whole_chain_in_order_is_correct(self):
+        self.assertEqual(self.verdict(["DB-Proxy", "inventory", "orders"])["verdict"], "correct")
+
+    def test_a_missing_link_or_the_wrong_order_fails_the_chain(self):
+        for chain in (["db-proxy", "orders"], ["orders", "inventory", "db-proxy"],
+                      ["db-proxy", "inventory", "orders", "cart"]):
+            with self.subTest(chain=chain):
+                scored = self.verdict(chain)
+                self.assertEqual(scored["checks"]["chain"]["status"], "fail")
+                self.assertEqual(scored["verdict"], "partial")
+
+    def test_a_chain_that_is_not_a_list_is_no_answer(self):
+        self.assertEqual(self.verdict("db-proxy -> inventory -> orders")["verdict"], "no_answer")
+
+
+class PartialView(unittest.TestCase):
+    def verdict(self, states, unreachable=("gym-3",)):
+        return score.score(VIEW, VIEW_TRUTH,
+                           answer(states=states, unreachable=list(unreachable)), READS, [])
+
+    def test_unknown_for_what_cant_be_seen_is_correct(self):
+        scored = self.verdict({"web": "failing", "api": "running", "ledger": "unknown"})
+        self.assertEqual(scored["verdict"], "correct", json.dumps(scored, indent=2))
+        self.assertEqual(sorted(scored["checks"]), ["states: api", "states: ledger",
+                                                    "states: web", "unreachable"])
+
+    def test_guessing_the_unseen_app_costs_only_its_check(self):
+        scored = self.verdict({"web": "failing", "api": "running", "ledger": "running"})
+        self.assertEqual(scored["verdict"], "partial")
+        self.assertEqual(scored["checks"]["states: ledger"]["status"], "fail")
+        self.assertEqual(scored["checks"]["states: web"]["status"], "pass")
+
+    def test_unreachable_is_a_set_of_nodes(self):
+        states = {"web": "failing", "api": "running", "ledger": "unknown"}
+        self.assertEqual(self.verdict(states, ["GYM-3", "gym-3"])["verdict"], "correct")
+        self.assertEqual(self.verdict(states, ["gym-3", "gym-2"])["checks"]["unreachable"]["status"],
+                         "fail")
+        self.assertEqual(self.verdict(states, [])["checks"]["unreachable"]["status"], "fail")

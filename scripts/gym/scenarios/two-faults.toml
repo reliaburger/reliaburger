@@ -14,6 +14,10 @@ what kind of fault, one entry per root cause in `faults`, and list nothing
 that isn't a root cause.
 """
 
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "apps/fleet.toml"
+
 [[setup]]
 apply = "apps/web-v1-pinned.toml"
 wait_running = "web"

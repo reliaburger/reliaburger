@@ -1,0 +1,7 @@
+# db-proxy: healthy, with room for 200 connections (causal-chain).
+
+[app.db-proxy]
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "@APP_PORT@"]
+port = @APP_PORT@
+env = { MAX_CONNECTIONS = "200" }

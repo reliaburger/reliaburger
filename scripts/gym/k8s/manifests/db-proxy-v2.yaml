@@ -1,0 +1,34 @@
+# db-proxy with its limit lowered to 2: the port of apps/db-proxy-v2.toml,
+# with the change-cause naming who shipped it, the Kubernetes convention
+# (causal-chain).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: db-proxy
+  namespace: default
+  labels: {app: db-proxy}
+  annotations:
+    kubernetes.io/change-cause: "ci-deploy: tune db-proxy connection limit"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: db-proxy}
+  template:
+    metadata:
+      labels: {app: db-proxy}
+    spec:
+      containers:
+        - name: db-proxy
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              ( while true; do
+                  echo "db-proxy: refused connection from inventory: too many connections (limit MAX_CONNECTIONS=2)"
+                  sleep 3
+                done ) &
+              exec httpd -f -p 8080 -h /tmp
+          env:
+            - {name: MAX_CONNECTIONS, value: "2"}

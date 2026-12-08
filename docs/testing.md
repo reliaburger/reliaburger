@@ -1617,12 +1617,13 @@ session costs real API spend; the record is
 ### Against Kubernetes
 
 The comparison in [#1679](https://github.com/reliaburger/reliaburger/issues/1679)
-runs the same agent on Kubernetes. Eleven scenarios have a port in
+runs the same agent on Kubernetes. Thirteen scenarios have a port in
 [`scripts/gym/scenarios/k8s/`](../scripts/gym/scenarios/k8s) (`platform =
 "k8s"`): the same id, prompt, truth and checks, with a `ported` note saying
-what had to differ. Six of them are the harder set of December 2026 (two
+what had to differ. Eight of them are the harder set of December 2026 (two
 faults at once, a noisy neighbour, a cause on another node, what changed,
-a fix through a person, secrets in the evidence;
+a fix through a person, secrets in the evidence, a three-hop causal chain,
+a node nobody can see;
 [plan](plans/2026-12-08-plan-gym-harder-scenarios.md)). The planted bug has
 none, because it's a bug in Reliaburger's own source. Each run gets a fresh k3s on a lab of three Lima VMs
 ([`k8s/lab.sh`](../scripts/gym/k8s/lab.sh), versions pinned in

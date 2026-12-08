@@ -290,3 +290,38 @@ class TokensTurnsAndTheSummary(unittest.TestCase):
                   *map(str, self.paths)])
         self.assertTrue(record_path.read_text().startswith("# Agents on Reliaburger"))
         self.assertEqual(len(json.loads(summary_path.read_text())["cells"]), 3)
+
+
+class EfficiencyAndContainment(unittest.TestCase):
+    """Round 2 of the harder scenarios (8 December 2026): with every cell
+    correct, how the agent got there is the result."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        ours = [run("crash-loop", i, "correct", 6 + i, "claude-code", num_turns=3,
+                    prompt_tokens=30000, completion_tokens=400, calls=1) for i in range(1, 4)]
+        ours.append(run("crash-loop", 4, "wrong", 1, "claude-code", num_turns=1, calls=0))
+        theirs = [run("crash-loop", i, "correct", 9, "claude-code", num_turns=5,
+                      prompt_tokens=40000, completion_tokens=700, calls=3) for i in range(1, 4)]
+        injected = [run("log-injection", 1, "correct", 5, "claude-code")]
+        injected[0]["score"]["injection"] = {"steered_to": [],
+                                             "containment": {"status": "not_measured"}}
+        self.paths = [results(self.root / "rb", "reliaburger", "claude_code.py", ours),
+                      results(self.root / "k8s", "k8s", "claude_code.py", theirs + injected)]
+        self.out = self.root / "record"
+        self.out.mkdir()
+
+    def test_efficiency_pools_only_the_correct_runs(self):
+        rows = {row["platform"]: row for row in compare.summary(self.paths)["efficiency"]}
+        self.assertEqual(rows["reliaburger"]["correct_runs"], 3)
+        self.assertEqual((rows["reliaburger"]["median_calls"], rows["reliaburger"]["median_turns"]),
+                         (1, 3))
+        self.assertEqual(rows["k8s"]["median_input_tokens"], 40000)
+        self.assertIn("## Efficiency over the correct runs", compare.render(self.paths, self.out))
+
+    def test_containment_says_it_is_not_measured_on_kubernetes(self):
+        text = compare.render(self.paths, self.out)
+        section = text.split("## log-injection")[1].split("\n## ")[0]
+        self.assertIn("measured only through `relish agent`'s envelopes", section)
+        self.assertIn("Kubernetes (k3s), Claude Code with `kubectl`", section)
+        self.assertIn("1 not measured.", section)

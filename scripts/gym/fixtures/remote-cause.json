@@ -1,14 +1,134 @@
 {
   "wtf -o json": {
-    "stdout": "{\n  \"schema_version\": 1,\n  \"cluster_name\": \"default\",\n  \"collected_at\": 1796724723,\n  \"node_count\": 3,\n  \"critical\": [\n    {\n      \"id\": \"no-backends\",\n      \"title\": \"service api/default has no healthy backends\",\n      \"details\": [\n        \"0 of 0 backends are healthy for 1 desired replicas\"\n      ],\n      \"suggestion\": \"service api has no healthy backends; check health-check configuration and instance logs\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"app.api/default\"\n    },\n    {\n      \"id\": \"node-dead\",\n      \"title\": \"node gym-3 is dead\",\n      \"details\": [\n        \"Mustard membership does not consider this node alive\"\n      ],\n      \"suggestion\": \"node gym-3 is dead; if it is gone for good, retire it with `relish decommission-node gym-3 --workloads-stopped --reason <why>`; if not, check the host\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"node.gym-3\"\n    }\n  ],\n  \"warnings\": [\n    {\n      \"id\": \"registry-needs-mtls\",\n      \"title\": \"the registry needs mTLS: on this plaintext cluster it can't replicate or reach its leader, so pushes and image reads fail\",\n      \"details\": [\n        \"gym-1\",\n        \"gym-2\"\n      ],\n      \"suggestion\": \"start the cluster with TLS (`relish init`, then `relish join` on each node); a plaintext cluster from `relish init --development-plaintext` has no cluster registry\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"registry\"\n    },\n    {\n      \"id\": \"unschedulable\",\n      \"title\": \"app api/default is unschedulable: 0 of 1 replicas running\",\n      \"details\": [\n        \"placed 0 of 1 replicas: no ready node has its required labels\"\n      ],\n      \"suggestion\": \"add nodes or free room on the ones there, relax the app's required labels, or allow its binary in [process_workloads]; the scheduler places the rest as soon as a node can take them\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"app.api/default\"\n    }\n  ],\n  \"unknown\": [\n    {\n      \"source\": \"alerts\",\n      \"reason\": \"node gym-3: alerts: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"backups\",\n      \"reason\": \"node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"certificates\",\n      \"reason\": \"node gym-2: identity issuance is enabled but no safe certificate inventory is available; node gym-1: identity issuance is enabled but no safe certificate inventory is available; node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"cpu_throttling\",\n      \"reason\": \"node gym-2: actual CPU throttled time requires rootful Linux cgroup v2; node gym-1: actual CPU throttled time requires rootful Linux cgroup v2; node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"deploys\",\n      \"reason\": \"node gym-3: deploy operations: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"disks\",\n      \"reason\": \"node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"export_holds\",\n      \"reason\": \"node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"faults\",\n      \"reason\": \"node gym-3: faults: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"gitops\",\n      \"reason\": \"node gym-3: gitops status: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"image_collection\",\n      \"reason\": \"node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"recent_logs\",\n      \"reason\": \"restart evidence is unavailable, so unhealthy applications are unknown\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"restarts\",\n      \"reason\": \"node gym-3: events: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"tokens\",\n      \"reason\": \"token list: API error (status 403): insufficient permissions: requires admin role (token lifetimes need an unscoped admin credential)\",\n      \"affected_resource\": \"cluster\"\n    }\n  ],\n  \"ok\": [\n    {\n      \"id\": \"backups\",\n      \"description\": \"council backups aren't configured; see manual 12 (operations, \\\"Backing up the council\\\")\"\n    },\n    {\n      \"id\": \"builds\",\n      \"description\": \"all 3 nodes run bun v0.3.5 (f9900ca), sha256 32c87de5fef9\"\n    },\n    {\n      \"id\": \"council\",\n      \"description\": \"council quorum healthy (3/3)\"\n    },\n    {\n      \"id\": \"deploys\",\n      \"description\": \"no deploy has been active for more than 15 minutes\"\n    },\n    {\n      \"id\": \"disks\",\n      \"description\": \"all observed storage domains are below 85% usage\"\n    },\n    {\n      \"id\": \"environment\",\n      \"description\": \"there is no saved context, so the flags and RELIABURGER_* variables choose the cluster\"\n    },\n    {\n      \"id\": \"namespace-isolation\",\n      \"description\": \"one namespace in use; nothing to keep apart\"\n    }\n  ],\n  \"summary\": {\n    \"critical_count\": 2,\n    \"warning_count\": 2,\n    \"unknown_count\": 13,\n    \"ok_count\": 7\n  }\n}\n",
+    "stdout": "{\n  \"schema_version\": 1,\n  \"cluster_name\": \"default\",\n  \"collected_at\": 1796735436,\n  \"node_count\": 3,\n  \"critical\": [\n    {\n      \"id\": \"no-backends\",\n      \"title\": \"service api/default has no healthy backends\",\n      \"details\": [\n        \"0 of 0 backends are healthy for 1 desired replicas\"\n      ],\n      \"suggestion\": \"service api has no healthy backends; check health-check configuration and instance logs\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"app.api/default\"\n    },\n    {\n      \"id\": \"node-dead\",\n      \"title\": \"node gym-3 is dead\",\n      \"details\": [\n        \"Mustard membership does not consider this node alive\"\n      ],\n      \"suggestion\": \"node gym-3 is dead; if it is gone for good, retire it with `relish decommission-node gym-3 --workloads-stopped --reason <why>`; if not, check the host\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"node.gym-3\"\n    }\n  ],\n  \"warnings\": [\n    {\n      \"id\": \"namespace-isolation\",\n      \"title\": \"node gym-1 can't keep its 4 namespaces apart\",\n      \"details\": [\n        \"namespaces: data, default, ops, shop\",\n        \"without the eBPF hooks, a workload there reaches every namespace's services and allow_from is refused\"\n      ],\n      \"suggestion\": \"run the node as rootful Linux runc with [ebpf] enabled = true (relish init writes it), or keep tenants on nodes that enforce isolation\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"node.gym-1\"\n    },\n    {\n      \"id\": \"namespace-isolation\",\n      \"title\": \"node gym-2 can't keep its 4 namespaces apart\",\n      \"details\": [\n        \"namespaces: data, default, ops, shop\",\n        \"without the eBPF hooks, a workload there reaches every namespace's services and allow_from is refused\"\n      ],\n      \"suggestion\": \"run the node as rootful Linux runc with [ebpf] enabled = true (relish init writes it), or keep tenants on nodes that enforce isolation\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"node.gym-2\"\n    },\n    {\n      \"id\": \"registry-needs-mtls\",\n      \"title\": \"the registry needs mTLS: on this plaintext cluster it can't replicate or reach its leader, so pushes and image reads fail\",\n      \"details\": [\n        \"gym-1\",\n        \"gym-2\"\n      ],\n      \"suggestion\": \"start the cluster with TLS (`relish init`, then `relish join` on each node); a plaintext cluster from `relish init --development-plaintext` has no cluster registry\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"registry\"\n    },\n    {\n      \"id\": \"unschedulable\",\n      \"title\": \"app api/default is unschedulable: 0 of 1 replicas running\",\n      \"details\": [\n        \"placed 0 of 1 replicas: no ready node has its required labels\"\n      ],\n      \"suggestion\": \"add nodes or free room on the ones there, relax the app's required labels, or allow its binary in [process_workloads]; the scheduler places the rest as soon as a node can take them\",\n      \"correlated_events\": [],\n      \"affected_resource\": \"app.api/default\"\n    }\n  ],\n  \"unknown\": [\n    {\n      \"source\": \"alerts\",\n      \"reason\": \"node gym-3: alerts: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"backups\",\n      \"reason\": \"node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"certificates\",\n      \"reason\": \"node gym-1: identity issuance is enabled but no safe certificate inventory is available; node gym-2: identity issuance is enabled but no safe certificate inventory is available; node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"cpu_throttling\",\n      \"reason\": \"node gym-1: actual CPU throttled time requires rootful Linux cgroup v2; node gym-2: actual CPU throttled time requires rootful Linux cgroup v2; node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"deploys\",\n      \"reason\": \"node gym-3: deploy operations: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"disks\",\n      \"reason\": \"node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"export_holds\",\n      \"reason\": \"node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"faults\",\n      \"reason\": \"node gym-3: faults: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"gitops\",\n      \"reason\": \"node gym-3: gitops status: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"image_collection\",\n      \"reason\": \"node gym-3: diagnostics: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"recent_logs\",\n      \"reason\": \"restart evidence is unavailable, so unhealthy applications are unknown\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"restarts\",\n      \"reason\": \"node gym-3: events: API error (status 401): invalid token\",\n      \"affected_resource\": \"cluster\"\n    },\n    {\n      \"source\": \"tokens\",\n      \"reason\": \"token list: API error (status 403): insufficient permissions: requires admin role (token lifetimes need an unscoped admin credential)\",\n      \"affected_resource\": \"cluster\"\n    }\n  ],\n  \"ok\": [\n    {\n      \"id\": \"backups\",\n      \"description\": \"council backups aren't configured; see manual 12 (operations, \\\"Backing up the council\\\")\"\n    },\n    {\n      \"id\": \"builds\",\n      \"description\": \"all 3 nodes run bun v0.3.5 (f9900ca), sha256 fb968da62f54\"\n    },\n    {\n      \"id\": \"council\",\n      \"description\": \"council quorum healthy (3/3)\"\n    },\n    {\n      \"id\": \"deploys\",\n      \"description\": \"no deploy has been active for more than 15 minutes\"\n    },\n    {\n      \"id\": \"disks\",\n      \"description\": \"all observed storage domains are below 85% usage\"\n    },\n    {\n      \"id\": \"environment\",\n      \"description\": \"there is no saved context, so the flags and RELIABURGER_* variables choose the cluster\"\n    }\n  ],\n  \"summary\": {\n    \"critical_count\": 2,\n    \"warning_count\": 4,\n    \"unknown_count\": 13,\n    \"ok_count\": 6\n  }\n}\n",
     "exit": 1
   },
   "apps --instances -o json": {
-    "stdout": "[\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"default__web-0\",\n    \"app_name\": \"web\",\n    \"namespace\": \"default\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": 31412,\n    \"pid\": 98536,\n    \"status_age_ms\": 3,\n    \"age_seconds\": 71\n  }\n]\n",
+    "stdout": "[\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"data__archiver-0\",\n    \"app_name\": \"archiver\",\n    \"namespace\": \"data\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53540,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"data__dedupe-0\",\n    \"app_name\": \"dedupe\",\n    \"namespace\": \"data\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53561,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 73\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"data__enricher-0\",\n    \"app_name\": \"enricher\",\n    \"namespace\": \"data\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53530,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"data__etl-nightly-0\",\n    \"app_name\": \"etl-nightly\",\n    \"namespace\": \"data\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53519,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"data__feature-store-0\",\n    \"app_name\": \"feature-store\",\n    \"namespace\": \"data\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53492,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 75\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"data__indexer-0\",\n    \"app_name\": \"indexer\",\n    \"namespace\": \"data\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53537,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"data__model-scorer-0\",\n    \"app_name\": \"model-scorer\",\n    \"namespace\": \"data\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53546,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"data__report-builder-0\",\n    \"app_name\": \"report-builder\",\n    \"namespace\": \"data\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53513,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"data__sampler-0\",\n    \"app_name\": \"sampler\",\n    \"namespace\": \"data\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53522,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"data__warehouse-loader-0\",\n    \"app_name\": \"warehouse-loader\",\n    \"namespace\": \"data\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53555,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 73\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"default__web-0\",\n    \"app_name\": \"web\",\n    \"namespace\": \"default\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": 31412,\n    \"pid\": 53631,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 71\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"ops__alert-router-0\",\n    \"app_name\": \"alert-router\",\n    \"namespace\": \"ops\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53564,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 73\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"ops__audit-trail-0\",\n    \"app_name\": \"audit-trail\",\n    \"namespace\": \"ops\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53504,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 75\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"ops__backup-agent-0\",\n    \"app_name\": \"backup-agent\",\n    \"namespace\": \"ops\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53525,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"ops__cert-watcher-0\",\n    \"app_name\": \"cert-watcher\",\n    \"namespace\": \"ops\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53570,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 73\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"ops__config-sync-0\",\n    \"app_name\": \"config-sync\",\n    \"namespace\": \"ops\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53573,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 73\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"ops__cron-runner-0\",\n    \"app_name\": \"cron-runner\",\n    \"namespace\": \"ops\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53567,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 73\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"ops__dns-cache-0\",\n    \"app_name\": \"dns-cache\",\n    \"namespace\": \"ops\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53576,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 73\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"ops__log-shipper-0\",\n    \"app_name\": \"log-shipper\",\n    \"namespace\": \"ops\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53580,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 73\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"ops__metrics-relay-0\",\n    \"app_name\": \"metrics-relay\",\n    \"namespace\": \"ops\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53516,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"ops__status-page-0\",\n    \"app_name\": \"status-page\",\n    \"namespace\": \"ops\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53543,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"shop__cart-0\",\n    \"app_name\": \"cart\",\n    \"namespace\": \"shop\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53489,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 75\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"shop__catalog-0\",\n    \"app_name\": \"catalog\",\n    \"namespace\": \"shop\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53495,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 75\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"shop__checkout-ui-0\",\n    \"app_name\": \"checkout-ui\",\n    \"namespace\": \"shop\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53507,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"shop__pricing-0\",\n    \"app_name\": \"pricing\",\n    \"namespace\": \"shop\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53501,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 75\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"shop__promotions-0\",\n    \"app_name\": \"promotions\",\n    \"namespace\": \"shop\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53510,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"shop__recommendations-0\",\n    \"app_name\": \"recommendations\",\n    \"namespace\": \"shop\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53558,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 73\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"shop__reviews-0\",\n    \"app_name\": \"reviews\",\n    \"namespace\": \"shop\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53552,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"shop__search-0\",\n    \"app_name\": \"search\",\n    \"namespace\": \"shop\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53549,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"shop__shipping-quote-0\",\n    \"app_name\": \"shipping-quote\",\n    \"namespace\": \"shop\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53534,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 74\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"shop__wishlist-0\",\n    \"app_name\": \"wishlist\",\n    \"namespace\": \"shop\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": null,\n    \"pid\": 53498,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 75\n  }\n]\n",
+    "exit": 0
+  },
+  "logs alert-router --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs archiver --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs audit-trail --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs backup-agent --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs cart --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs catalog --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs cert-watcher --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs checkout-ui --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs config-sync --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs cron-runner --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs dedupe --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs dns-cache --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs enricher --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs etl-nightly --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs feature-store --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs indexer --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs log-shipper --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs metrics-relay --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs model-scorer --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs pricing --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs promotions --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs recommendations --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs report-builder --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs reviews --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs sampler --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs search --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs shipping-quote --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs status-page --tail 20": {
+    "stdout": "",
+    "exit": 0
+  },
+  "logs warehouse-loader --tail 20": {
+    "stdout": "",
     "exit": 0
   },
   "logs web --tail 20": {
     "stdout": "web: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\nweb: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote\n",
+    "exit": 0
+  },
+  "logs wishlist --tail 20": {
+    "stdout": "",
     "exit": 0
   }
 }
