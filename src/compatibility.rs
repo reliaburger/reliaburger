@@ -354,6 +354,10 @@ pub struct Compatibility {
 /// so a re-apply of an earlier manifest after a later one is a new
 /// deployment; the record refuses unknown fields, so an older replica can't
 /// read it (#2637).
+/// Each node leaf record carries `NodeLeafRecord::installed_generation`, and
+/// `RaftRequest::AcknowledgeNodeTrust` carries `leaf_generation`, the Node CA
+/// that signed the leaf the acknowledging node authenticated with, so a Node
+/// CA rotation finalises only once each node has shown its new leaf (#2720).
 ///
 /// `relish port-forward` (#2111) adds routes and changes no existing format,
 /// so it needs no bump: `GET /v1/port-forward/{app}/{namespace}` and the

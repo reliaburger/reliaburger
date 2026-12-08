@@ -111,13 +111,20 @@ pub struct NodeLeafRecord {
     /// The serial allocated for the leaf.
     pub serial: SerialNumber,
     /// The generation of the Node CA that was active when the serial was
-    /// allocated, which is the CA that signs it.
+    /// allocated, which is the CA that signs it. An allocation isn't proof
+    /// the node installed the leaf: see `installed_generation`.
     pub ca_generation: u64,
     /// The newest Node CA generation the node has acknowledged trusting
     /// (F04 R4). A node acknowledges once it has installed the council's
     /// trust set, so a Node CA rotation re-issues leaves only after every
     /// node will accept them, and finalises only after that too.
     pub trust_generation: u64,
+    /// The newest Node CA generation the node has proven it holds a leaf
+    /// from, by authenticating a trust acknowledgement with that leaf
+    /// (#2720). Finalising a Node CA rotation counts this, not
+    /// `ca_generation`, because a renewal whose answer was lost leaves the
+    /// node holding only its old leaf.
+    pub installed_generation: u64,
 }
 
 /// An intermediate CA the council has made a key for and is waiting for the
