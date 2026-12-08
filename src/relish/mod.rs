@@ -279,6 +279,11 @@ pub enum RelishError {
     #[error("invalid --{flag} value: {reason}")]
     InvalidFlag { flag: String, reason: String },
 
+    /// A positional argument (`TARGET`, `PORTS`) could not be parsed, or
+    /// couldn't be used as given.
+    #[error("invalid {argument}: {reason}")]
+    InvalidArgument { argument: String, reason: String },
+
     /// An app or namespace name the cluster couldn't hold, refused before it
     /// goes into a request's path.
     #[error(
@@ -449,6 +454,15 @@ pub enum RelishError {
         .directory.display()
     )]
     BackupNotConfirmed { directory: std::path::PathBuf },
+
+    /// A command that reads Reliaburger TOML or Kubernetes YAML was given a
+    /// Docker Compose file, which only `relish import` converts (#2110).
+    #[error(
+        "this is a Docker Compose file, and this command reads Reliaburger TOML or Kubernetes \
+         YAML: convert it with `relish import -f FILE > stack.toml`, review the report, then \
+         use stack.toml"
+    )]
+    ComposeFile,
 
     /// TOML formatting failed.
     #[error("format failed: {0}")]

@@ -238,15 +238,27 @@ relish port-forward shop/api :80           # any free local port; it prints whic
 The target is `<namespace>/<app>[:instance]`. Name the instance by its id
 (`shop__api-1`), by its id without the namespace (`api-1`), or by its
 ordinal (`1`). Leave it out and you get the running instance with the
-lowest id, so the same command reaches the same instance every time. Without
-a namespace, the app is in `--namespace`'s (`default`). The ports are
+lowest id, so the same command reaches the same instance every time. Leave
+the namespace out and relish looks in `--namespace`, which is `default`
+unless you set it, so `relish port-forward api 8080:80` doesn't find an app
+in `shop`. The ports are
 `<local>:<remote>`, `<port>` for the same port on both ends, or `:<remote>`
 for any free local one. The local port listens on `127.0.0.1`; `--address`
 changes that, and anyone who can reach the address you give it then uses
 the instance with your token's authority.
 
+It takes the same right as `relish exec`: a Deployer token with `exec`
+permission on the app (see `security`). A read-only token is refused.
+
 It prints where it listens and which instance on which node it reaches,
-then runs until you press Ctrl-C. Every connection you make to the local
+then runs until you press Ctrl-C:
+
+```text
+Forwarding 127.0.0.1:8080 -> shop/api instance shop__api-0 port 80 (node node-01)
+Press Ctrl-C to stop.
+```
+
+Leave it running and use the port from another terminal. Every connection you make to the local
 port gets its own tunnel, so a browser opening six connections at once is
 fine. It's TCP only.
 
@@ -259,7 +271,9 @@ the diagnostics chapter). The node then connects to the instance:
   reaches any port inside its network namespace, not just its `port`;
 - an `exec` or `script` app, or anything else sharing the node's network,
   is reached on loopback and only on its own `port`: any other port there
-  belongs to some other process on the node, so the node refuses it.
+  belongs to some other process on the node, so the node refuses it, and
+  names the port it would take. An app that declares no `port` can't be
+  forwarded at all.
 
 Nothing is published and nothing is left behind. The node's half of a
 tunnel is one connection to the instance, and it closes when your side

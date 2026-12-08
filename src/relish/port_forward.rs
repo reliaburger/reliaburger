@@ -44,8 +44,8 @@ impl ForwardTargetSpec {
     /// Parse `<namespace>/<app>[:instance]`. Without a `/`, the app is in
     /// `default_namespace`.
     pub fn parse(text: &str, default_namespace: &str) -> Result<Self, RelishError> {
-        let invalid = |reason: &str| RelishError::InvalidFlag {
-            flag: "target".to_string(),
+        let invalid = |reason: &str| RelishError::InvalidArgument {
+            argument: "TARGET".to_string(),
             reason: format!("{text:?}: {reason}; expected <namespace>/<app>[:instance]"),
         };
         let (namespace, rest) = match text.split_once('/') {
@@ -89,8 +89,8 @@ pub struct ForwardPorts {
 impl ForwardPorts {
     /// Parse a port pair.
     pub fn parse(text: &str) -> Result<Self, RelishError> {
-        let invalid = |reason: &str| RelishError::InvalidFlag {
-            flag: "ports".to_string(),
+        let invalid = |reason: &str| RelishError::InvalidArgument {
+            argument: "PORTS".to_string(),
             reason: format!("{text:?}: {reason}; expected <local>:<remote>, <port> or :<remote>"),
         };
         let port = |part: &str| -> Result<u16, RelishError> {
@@ -203,7 +203,8 @@ pub async fn locate(
                 generation: None,
             },
         )
-        .await?;
+        .await
+        .map_err(readable_refusal)?;
     Ok(Located {
         node,
         client,
@@ -336,6 +337,41 @@ async fn watch_instance(
     }
 }
 
+/// An API refusal with the node's JSON reduced to its `error` text, so the
+/// person reads the reason, not `{"error":…}`.
+fn readable_refusal(error: RelishError) -> RelishError {
+    match error {
+        RelishError::ApiError { status, body } => RelishError::ApiError {
+            status,
+            body: refusal_reason(&body),
+        },
+        other => other,
+    }
+}
+
+/// Listen on `address` at the local port, saying what to do when it's taken.
+async fn listen(
+    address: IpAddr,
+    ports: ForwardPorts,
+) -> Result<tokio::net::TcpListener, RelishError> {
+    tokio::net::TcpListener::bind(SocketAddr::new(address, ports.local))
+        .await
+        .map_err(|error| {
+            let hint = if error.kind() == std::io::ErrorKind::AddrInUse {
+                format!(
+                    "; pick another local port, or :{} for any free one",
+                    ports.remote
+                )
+            } else {
+                String::new()
+            };
+            RelishError::InvalidArgument {
+                argument: "PORTS".to_string(),
+                reason: format!("can't listen on {address}:{}: {error}{hint}", ports.local),
+            }
+        })
+}
+
 /// The `error` of a node's JSON refusal, or the body as it came.
 fn refusal_reason(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
@@ -414,12 +450,7 @@ pub async fn port_forward(
     let ports = ForwardPorts::parse(ports)?;
     let entry = BunClient::default_local();
     let located = locate(&entry, &spec, ports.remote).await?;
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(address, ports.local))
-        .await
-        .map_err(|error| RelishError::InvalidFlag {
-            flag: "ports".to_string(),
-            reason: format!("can't listen on {address}:{}: {error}", ports.local),
-        })?;
+    let listener = listen(address, ports).await?;
     let local_address = listener
         .local_addr()
         .map_err(|error| RelishError::WebSocket(error.to_string()))?;
@@ -482,7 +513,7 @@ mod tests {
             assert!(
                 matches!(
                     ForwardTargetSpec::parse(text, "default"),
-                    Err(RelishError::InvalidFlag { .. })
+                    Err(RelishError::InvalidArgument { .. })
                 ),
                 "{text:?}"
             );
@@ -529,7 +560,7 @@ mod tests {
             assert!(
                 matches!(
                     ForwardPorts::parse(text),
-                    Err(RelishError::InvalidFlag { .. })
+                    Err(RelishError::InvalidArgument { .. })
                 ),
                 "{text:?}"
             );
@@ -543,5 +574,39 @@ mod tests {
             "instance default__web-0 was replaced"
         );
         assert_eq!(refusal_reason("plain text\n"), "plain text");
+    }
+
+    /// A node's 400 used to reach the terminal as `{"error":"…"}`.
+    #[test]
+    fn a_refused_target_reads_without_its_json() {
+        let error = readable_refusal(RelishError::ApiError {
+            status: 400,
+            body: r#"{"error":"only its own port can be forwarded (18080)"}"#.into(),
+        });
+        assert_eq!(
+            error.to_string(),
+            "API error (status 400): only its own port can be forwarded (18080)"
+        );
+    }
+
+    #[test]
+    fn a_bad_ports_argument_is_named_as_the_argument_not_a_flag() {
+        let error = ForwardPorts::parse("80:").unwrap_err().to_string();
+        assert!(error.starts_with("invalid PORTS: "), "{error}");
+        assert!(!error.contains("--ports"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_taken_local_port_says_how_to_pick_another() {
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ports = ForwardPorts {
+            local: taken.local_addr().unwrap().port(),
+            remote: 80,
+        };
+        let error = listen("127.0.0.1".parse().unwrap(), ports)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pick another local port, or :80"), "{error}");
     }
 }

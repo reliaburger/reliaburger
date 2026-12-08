@@ -2401,3 +2401,31 @@ We didn't let `relish apply DIR` read the directory. A sealed export's
 values open with the operator's key, not a cluster's, so applying them as
 they are would deploy apps that fail at launch. The files do apply one by
 one, and each one with sealed values says at its top to use the import.
+
+### Doing it cold
+
+Then we did it the way a reader of the manual would: a key, an export, a
+wiped cluster, an import, on a one-node process-runtime cluster on a Mac. It
+worked first time, and the secret came back as the app's environment. The
+friction was all in the gaps between the steps.
+
+The first gap nearly hurt. `relish` talks to the cluster its saved context
+names, and on the laptop we used, that was a real lab cluster, not the one
+we'd just started. `relish cluster import` would have applied a test stack
+to it. The manual said "point relish at it" and stopped there, so now it
+says how, and puts `relish status` right before the import.
+
+The others were smaller. `--seal-to export.key` is the obvious thing to type,
+and the error only said the file's path wasn't an age key; now it says
+that's the private half and where the public one is. An export without
+`--seal-to` said "secrets: none written", true but not much help when there
+were secrets; now it counts them and says how to carry them. `keygen` printed
+a public key and nothing about where each half goes. A standalone node
+refused the export with "this node is standalone" and no next step.
+
+And one we only saw by running the import twice: every app with a secret
+rolled again. age seals with a fresh random key each time, so the second
+import's ciphertext differs from the first, and a different `env` value is a
+changed spec. The manual says so now. Comparing plaintexts instead would
+mean the import reading the cluster's secrets back, which is exactly what it
+shouldn't be able to do.
