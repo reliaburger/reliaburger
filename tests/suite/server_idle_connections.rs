@@ -9,7 +9,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Body;
 use reliaburger::sesame::connection::{
@@ -104,7 +104,8 @@ async fn read_response_head<S: AsyncRead + Unpin>(stream: &mut S) -> String {
 
 /// Wait for the server to close the connection; returns how long it took.
 async fn wait_for_close<S: AsyncRead + Unpin>(stream: &mut S) -> Duration {
-    let started = Instant::now();
+    // Tokio's clock, so a test on a paused clock measures virtual time.
+    let started = tokio::time::Instant::now();
     let mut buf = [0u8; 1024];
     let closed = tokio::time::timeout(CLOSE_WITHIN, async {
         loop {
@@ -220,7 +221,10 @@ async fn plain_listener_closes_many_idle_keep_alive_connections() {
     shutdown.cancel();
 }
 
-#[tokio::test]
+// On a paused clock, so a busy host can't stretch a 100 ms gap past the
+// 300 ms idle deadline (#2801). Client and server share the runtime, and
+// the clock only jumps when both are waiting, so each gap is exact.
+#[tokio::test(start_paused = true)]
 async fn keep_alive_connection_serves_requests_until_it_goes_idle() {
     let (address, shutdown) = plain_server(quick_timeouts()).await;
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -570,7 +574,7 @@ async fn plain_listener_refuses_connections_past_its_cap() {
         held.push(stream);
     }
     // The listener accepts in order; give it a moment to hold all four.
-    let started = Instant::now();
+    let started = std::time::Instant::now();
     while cap.available_permits() > 0 && started.elapsed() < CLOSE_WITHIN {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -597,7 +601,7 @@ async fn plain_listener_refuses_connections_past_its_cap() {
     }
 
     drop(held.pop());
-    let started = Instant::now();
+    let started = std::time::Instant::now();
     while cap.available_permits() == 0 {
         assert!(
             started.elapsed() < CLOSE_WITHIN,
