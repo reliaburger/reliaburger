@@ -5586,6 +5586,19 @@ passes `Display` straight through to the wrapped error. One method,
 authorised (it may have run), `Refused` for a refusal or a spec the runtime
 won't accept, and `LaunchFailed` for the rest.
 
+The runc test that proves the revocation refusal,
+`runc_reusable_admission_preserves_warm_capacity_and_rechecks_queued_secrets`,
+needs one command running before it queues a second behind it. It used to
+give the first command 10 s to show as active, and on a loaded CI runner
+starting the container took longer (#2679). Freezing the executor's cgroup
+for 12 s, by writing `1` to its `cgroup.freeze`, fails it the same way every
+time. A longer budget would only move the line. The wait now ends on one of
+two events: the command shows as active, or its attempt ends, which it must
+by the attempt's own 30 s deadline. An attempt that ended can't become
+active, so the test then fails with that attempt's outcome, which says why.
+`JoinHandle::is_finished` asks a spawned task whether it has finished
+without waiting for it, so the loop can check it between polls.
+
 The reusable pools already had `ExecutorError::is_transient` for their own
 cold-start retry. Two changes made it agree. A runtime error now asks
 `refuses_spec` instead of counting as transient wholesale, and a pull failure

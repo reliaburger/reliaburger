@@ -2480,13 +2480,25 @@ async fn runc_reusable_admission_preserves_warm_capacity_and_rechecks_queued_sec
         let task = task.clone();
         async move { runner.run(&task, Duration::from_secs(30), &cancel).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while runner.active_commands(42, Some(&template)).await != Some(1) {
-            tokio::time::sleep(Duration::from_millis(10)).await
+    // Wait until the first command runs, or its attempt ends without ever
+    // running. No wall-clock budget of its own: a 10 s one timed out on a
+    // loaded runner while the container was still starting (#2679). The
+    // attempt's own 30 s deadline bounds this wait, and an attempt that
+    // ended can't become active, so its outcome is the failure to report.
+    let launched = std::time::Instant::now();
+    loop {
+        if runner.active_commands(42, Some(&template)).await == Some(1) {
+            eprintln!("first command active after {:?}", launched.elapsed());
+            break;
         }
-    })
-    .await
-    .unwrap();
+        if active.is_finished() {
+            panic!(
+                "the first command's attempt ended before it ran: {:?}",
+                active.await.unwrap()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await
+    }
     task.index = 1;
     task.args = vec![
         "/bin/sh".into(),
