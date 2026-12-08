@@ -1216,9 +1216,9 @@ mod tests {
             text.contains("dial tcp node-3:5432 and ipv4-1:5432: i/o timeout"),
             "{text}"
         );
-        assert_eq!(answer.data.redactions.node_addresses, 1);
-        assert_eq!(answer.data.redactions.ipv4_addresses, 1);
-        assert_eq!(answer.data.redactions.secrets["reliaburger_token"], 1);
+        assert_eq!(answer.data.redactions.count("node_address"), 1);
+        assert_eq!(answer.data.redactions.count("ipv4_address"), 1);
+        assert_eq!(answer.data.redactions.count("reliaburger_token"), 1);
     }
 
     #[test]

@@ -97,12 +97,13 @@ prices on 10.0.0.3:8080 timed out` reads `calling prices on node-3:8080 timed
 out`. Any other address becomes an alias, `ipv4-1` or `ipv6-1`, the same on
 every line of that answer, so lines stay comparable; the next call numbers
 them again. Loopback and unspecified addresses (`127.0.0.1`, `::`) stay.
-Each answer counts what it replaced in `redactions`
-(`data.summary.redactions` for `logs`):
+Each answer counts what it replaced, by rule, in `redactions`
+(`data.summary.redactions` for `logs`), with the rule names `relish agent
+report` uses:
 
 ```json
-{"redactions": {"secrets": {"reliaburger_token": 1}, "ipv4_addresses": 3,
-  "ipv6_addresses": 1, "node_addresses": 1}}
+{"redactions": {"reliaburger_token": 1, "ipv4_address": 3,
+  "ipv6_address": 1, "node_address": 1}}
 ```
 
 Retention and export are node config:

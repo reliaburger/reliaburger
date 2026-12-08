@@ -1255,8 +1255,9 @@ secrets (#2810). One `Redactor` per answer maps each address to the name of
 the cluster node it belongs to (from `/v1/cluster/nodes`, gossip and API
 addresses; an address two nodes share isn't mapped) or to a per-answer alias,
 `ipv4-N` or `ipv6-N`. Loopback and unspecified addresses stay. Each answer
-reports a `redactions` summary: secrets by rule, and IPv4, IPv6 and node
-address counts. The detector is the one `relish agent report` uses, so the
+reports a `redactions` map of rule to count: the secret rules, and
+`ipv4_address`, `ipv6_address` and `node_address`, as the report's manifest
+names them. The detector is the one `relish agent report` uses, so the
 two agree on what an address is. The human `relish logs` and `relish
 timeline` show addresses unchanged.
 

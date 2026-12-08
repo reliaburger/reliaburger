@@ -128,12 +128,7 @@ expression: value
       }
     ],
     "redactions": {
-      "ipv4_addresses": 0,
-      "ipv6_addresses": 0,
-      "node_addresses": 0,
-      "secrets": {
-        "reliaburger_token": 1
-      }
+      "reliaburger_token": 1
     },
     "summary": {
       "critical": 1,

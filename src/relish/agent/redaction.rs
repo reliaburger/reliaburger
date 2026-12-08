@@ -173,17 +173,34 @@ fn ip_of(address: &str) -> Option<IpAddr> {
         .ok()
 }
 
-/// What an answer replaced in the text it carries.
+/// The rule name for an IPv4 address replaced with an alias such as
+/// `ipv4-1`, as `relish agent report`'s manifest names it.
+pub const IPV4_ADDRESS: &str = "ipv4_address";
+/// The rule name for an IPv6 address replaced with an alias such as `ipv6-1`.
+pub const IPV6_ADDRESS: &str = "ipv6_address";
+/// The rule name for a cluster node's address replaced with its name.
+pub const NODE_ADDRESS: &str = "node_address";
+
+/// How many times each rule replaced something in an answer's text: the
+/// secret rules (`reliaburger_token`, `jwt` and so on) and `ipv4_address`,
+/// `ipv6_address` and `node_address`. A rule that never fired is absent.
+// For the Rust reader: `transparent` serialises the struct as the one map
+// it wraps, the way `relish agent report`'s manifest lists rules. A map
+// rather than a field per rule keeps the schema every agent answer carries
+// small (#2810).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct RedactionSummary {
-    /// Secrets redacted, by rule.
-    pub secrets: BTreeMap<String, usize>,
-    /// IPv4 addresses aliased (`ipv4-1`; the same alias within an answer).
-    pub ipv4_addresses: usize,
-    /// IPv6 addresses aliased (`ipv6-1`).
-    pub ipv6_addresses: usize,
-    /// Cluster node addresses replaced with the node's name.
-    pub node_addresses: usize,
+#[serde(transparent)]
+pub struct RedactionSummary(BTreeMap<String, usize>);
+
+impl RedactionSummary {
+    /// How many times `rule` fired.
+    pub fn count(&self, rule: &str) -> usize {
+        self.0.get(rule).copied().unwrap_or(0)
+    }
+
+    fn add(&mut self, rule: &str, count: usize) {
+        *self.0.entry(rule.to_string()).or_insert(0) += count;
+    }
 }
 
 /// Replaces the addresses in one answer's text and counts what it, and the
@@ -217,8 +234,8 @@ impl Redactor {
     ///     redactor.addresses("10.0.0.3 timed out; retrying 192.168.1.7, then 192.168.1.7"),
     ///     "node-3 timed out; retrying ipv4-1, then ipv4-1"
     /// );
-    /// assert_eq!(redactor.summary().ipv4_addresses, 2);
-    /// assert_eq!(redactor.summary().node_addresses, 1);
+    /// assert_eq!(redactor.summary().count("ipv4_address"), 2);
+    /// assert_eq!(redactor.summary().count("node_address"), 1);
     /// ```
     pub fn addresses(&mut self, text: &str) -> String {
         let text = replace_ipv4(text, |_, address| self.replacement(IpAddr::V4(address)));
@@ -228,11 +245,7 @@ impl Redactor {
     /// Count the secrets the rules redacted from a text this answer carries.
     pub(crate) fn count_secrets(&mut self, counts: &RedactionCounts) {
         for (rule, count) in counts.iter() {
-            *self
-                .summary
-                .secrets
-                .entry(rule.name().to_string())
-                .or_insert(0) += count;
+            self.summary.add(rule.name(), count);
         }
     }
 
@@ -245,12 +258,12 @@ impl Redactor {
     /// one the first time it's seen.
     fn replacement(&mut self, address: IpAddr) -> String {
         if let Some(node) = self.nodes.by_address.get(&address) {
-            self.summary.node_addresses += 1;
+            self.summary.add(NODE_ADDRESS, 1);
             return node.clone();
         }
         match address {
-            IpAddr::V4(_) => self.summary.ipv4_addresses += 1,
-            IpAddr::V6(_) => self.summary.ipv6_addresses += 1,
+            IpAddr::V4(_) => self.summary.add(IPV4_ADDRESS, 1),
+            IpAddr::V6(_) => self.summary.add(IPV6_ADDRESS, 1),
         }
         if let Some(alias) = self.aliases.get(&address) {
             return alias.clone();
@@ -296,9 +309,9 @@ mod tests {
         assert_eq!(first, "dial ipv4-1:5432: refused; dial ipv4-2 ok");
         assert_eq!(second, "dial ipv4-1:5432 again, ipv6-1 and [ipv6-1]:80");
         let summary = redactor.summary();
-        assert_eq!(summary.ipv4_addresses, 3);
-        assert_eq!(summary.ipv6_addresses, 2);
-        assert_eq!(summary.node_addresses, 0);
+        assert_eq!(summary.count(IPV4_ADDRESS), 3);
+        assert_eq!(summary.count(IPV6_ADDRESS), 2);
+        assert_eq!(summary.count(NODE_ADDRESS), 0);
     }
 
     #[test]
@@ -308,7 +321,7 @@ mod tests {
             redactor.addresses("GET http://10.0.0.2:8080/prices from fd00::6 timed out"),
             "GET http://node-2:8080/prices from node-6 timed out"
         );
-        assert_eq!(redactor.summary().node_addresses, 2);
+        assert_eq!(redactor.summary().count(NODE_ADDRESS), 2);
     }
 
     #[test]
@@ -341,8 +354,8 @@ mod tests {
         let mut redactor = redactor(&[]);
         redactor.count_secrets(&counts);
         assert_eq!(
-            redactor.summary().secrets,
-            BTreeMap::from([("reliaburger_token".to_string(), 2)])
+            serde_json::to_value(redactor.summary()).unwrap(),
+            serde_json::json!({"reliaburger_token": 2})
         );
     }
 }

@@ -2402,9 +2402,14 @@ three of its four octets would slip through. So `Untrusted` now keeps the
 uncapped lines too, behind `#[serde(skip)]`, and `redact_addresses` replaces
 the addresses in those and caps again.
 
-Each answer says what it replaced, in a `redactions` object: the secrets by
-rule, and the counts of IPv4, IPv6 and node addresses. `logs` has it in
-`summary`, and `timeline`, `context` and `diagnose` at the top of `data`.
+Each answer says what it replaced, in a `redactions` map from rule to count:
+`reliaburger_token`, `ipv4_address`, `node_address` and so on, the names
+`relish agent report`'s manifest already used. The first draft had a field
+per kind, and every agent answer's output schema grew by a kilobyte for it;
+`relish mcp` lists those schemas in `tools/list`, which has a ceiling, so the
+struct became a newtype over a `BTreeMap` with `#[serde(transparent)]`, which
+serialises it as the bare map. `logs` has it in `summary`, and `timeline`,
+`context` and `diagnose` at the top of `data`.
 A rebuilt answer, trimmed to fit the byte budget, gets a fresh `Redactor`, so
 the counts are those of the lines it shows. `relish logs` and `relish
 timeline` for a person are unchanged: someone at a terminal wants the real

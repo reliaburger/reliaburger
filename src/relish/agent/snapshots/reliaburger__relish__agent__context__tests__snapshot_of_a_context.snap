@@ -64,12 +64,7 @@ expression: value
       "reason": null,
       "state": "known"
     },
-    "redactions": {
-      "ipv4_addresses": 0,
-      "ipv6_addresses": 0,
-      "node_addresses": 0,
-      "secrets": {}
-    },
+    "redactions": {},
     "status": {
       "source": "complete",
       "value": {

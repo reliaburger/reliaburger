@@ -1096,8 +1096,8 @@ mod tests {
             ]
         );
         let redactions = answer.data.redactions.unwrap();
-        assert_eq!(redactions.ipv4_addresses, 2);
-        assert_eq!(redactions.node_addresses, 1);
+        assert_eq!(redactions.count("ipv4_address"), 2);
+        assert_eq!(redactions.count("node_address"), 1);
     }
 
     #[test]

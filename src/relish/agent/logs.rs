@@ -808,10 +808,10 @@ mod tests {
         assert_eq!(
             value["data"]["summary"]["redactions"],
             serde_json::json!({
-                "secrets": {"reliaburger_token": 1},
-                "ipv4_addresses": 3,
-                "ipv6_addresses": 1,
-                "node_addresses": 1,
+                "reliaburger_token": 1,
+                "ipv4_address": 3,
+                "ipv6_address": 1,
+                "node_address": 1,
             })
         );
         insta::assert_json_snapshot!(value);
