@@ -10,6 +10,9 @@ mod bundle;
 pub mod capture;
 pub mod cgroup;
 pub mod command;
+// Only runc stages host paths; the unit tests run everywhere.
+#[cfg(any(target_os = "linux", test))]
+pub mod host_mounts;
 pub mod image;
 pub mod image_config;
 mod inventory;

@@ -620,11 +620,18 @@ container. Two gates stand in the way:
   resolved path it checked, not the path as written. A `source` of
   `/srv/import/current` that is a symlink to `/srv/import/releases/v2` mounts
   `/srv/import/releases/v2`, and swapping the link afterwards doesn't change
-  what's mounted, until the next deploy checks it again. One race remains:
-  runc mounts the resolved path by name, so anyone who can write under a
-  listed prefix can still replace a directory on that path with a symlink
-  between the check and the mount (or a later restart). Only list
-  directories whose contents you trust to that extent.
+  what's mounted, until the next deploy checks it again. Just before runc
+  starts each container, including on a restart, the node opens the
+  resolved path one component at a time without following any symlink, and
+  has runc mount the directory or file it opened rather than the name. If
+  someone who can write under a listed prefix has replaced a directory on
+  that path with a symlink since the check, the container fails to start,
+  with an error naming the path; it never gets what the symlink points at.
+  A new real directory at the same path is still under the prefix you
+  listed, so it's mounted. On a rootless node the node can't mount, so it
+  checks the path again a moment before runc mounts it by name, and a
+  symlink swapped into that last moment is still followed. List only
+  directories whose contents you're happy for the app to see.
 - **A token with a `[permission]` block needs `host-exec`** as well as
   `deploy` for an app with any `source` (see `security`).
 

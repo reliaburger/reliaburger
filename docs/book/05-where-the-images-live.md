@@ -404,7 +404,68 @@ pub fn approve_app<'a>(&self, spec: &'a AppSpec) -> Result<Cow<'a, AppSpec>, Hos
 
 The agent calls this through `WorkloadSupervisor::approve_host_paths` right before it builds each OCI spec: for a fresh instance, and for every rolling or blue-green replacement. That second call site fixed a hole of its own. Replacements never went through `admit_app`, so adding a `source` to an app that was already running skipped the allowlist entirely. Now there is one rule: no OCI spec for an app is built from a `source` the policy hasn't just approved.
 
-That shrinks the race without closing it. The mounted path has no symlinks when it's checked, but runc mounts it by name later, after the image pull, and again on every restart, which reuses the stored spec. If someone with write access to an allowlisted directory replaces a directory on the resolved path with a symlink in between (or creates a source that didn't exist yet as one), the kernel still follows it. Closing that would mean opening the source component by component without following links (`openat2` with `RESOLVE_NO_SYMLINKS`) and handing runc the open file descriptor instead of a name, which runc's bundle format doesn't offer. We accept the remainder: it needs write access inside a directory the operator chose to trust, and the refusals that matter, another tenant's volume and the node's own secrets, hold for the path that's checked.
+That shrank the race without closing it. The mounted path had no symlinks when it was checked, but runc mounted it by name later, after the image pull, and again on every restart, which reuses the stored spec. If someone with write access to an allowlisted directory replaced a directory on the resolved path with a symlink in between (or created a source that didn't exist yet as one), the kernel followed it. For a while we accepted that, and the manual said so. Then the features review decided the row couldn't be Ready with a documented hole in it (#2644).
+
+The textbook fix is to stop passing names. Open the path once, without following links, check what you opened, and mount *that*: the open file descriptor, not a string the kernel resolves again. Linux has two ways to open without following links. `openat2(2)` with `RESOLVE_NO_SYMLINKS` does it in one call, from kernel 5.6. The older way is to walk the path yourself, one `openat(2)` per component, each with `O_NOFOLLOW`. The trouble is the second half: runc's bundle format is a JSON file of mount *paths*, and there's no field for "this descriptor".
+
+There is a path that names a descriptor, though. Every open file a process holds shows up as `/proc/<pid>/fd/<n>`, and those entries aren't ordinary symlinks. The kernel calls them magic links: resolving one doesn't read a name and look it up again, it jumps straight to the file the descriptor refers to, wherever it lives now and whatever has been renamed since. So the first version of the fix wrote Bun's own `/proc/<pid>/fd/<n>` into `config.json` as the mount's source and held the descriptor open while runc started. The unit tests passed. The swapped-symlink test on a real runc passed too, because the swap now failed the start. And the plain happy-path test failed:
+
+```text
+error mounting "/proc/498688/fd/11" to rootfs at "/work": ... flags=MS_BIND: invalid argument
+```
+
+runc does its mounts from `runc init`, which runs in the container's new mount namespace. A descriptor Bun opened points at a mount in *Bun's* namespace, and the kernel refuses to bind-mount from a mount that isn't in the caller's own namespace. That's an `EINVAL` with no further explanation, and no unit test on a Mac was ever going to find it.
+
+So the fix takes the other route the issue suggested. Bun can bind from its own descriptor, because Bun is in Bun's namespace. Just before `runc run`, `grill::host_mounts` opens each approved source, bind-mounts `/proc/self/fd/<n>` onto a staging point inside the instance's bundle (`host-paths/<mount index>`), and rewrites that mount's `source` in `config.json` to the staging point. runc still mounts by name, but now the name is in a directory only root can write, and what's mounted there is the object Bun opened. When runc reports the container running (or gone), Bun detaches the staging points. The container keeps its mount, which is its own copy in its own namespace.
+
+The walk is plain `nix` calls:
+
+```rust
+let directory = REFERENCE | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+let mut current = open("/", directory, Mode::empty()).map_err(failed)?;
+let last = names.len().saturating_sub(1);
+for (index, name) in names.iter().enumerate() {
+    let mut flags = REFERENCE | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    if index < last {
+        flags |= OFlag::O_DIRECTORY;
+    }
+    current = openat(&current, *name, flags, Mode::empty()).map_err(failed)?;
+}
+let kind = fstat(&current).map_err(failed)?.st_mode & SFlag::S_IFMT.bits();
+if kind == SFlag::S_IFLNK.bits() {
+    return Err(PinError::Symlink { path: path.to_path_buf() });
+}
+Ok(current)
+```
+
+`REFERENCE` is `O_PATH` on Linux: a descriptor that names the object without opening it for reading, so Bun can pin a directory it couldn't list. `O_NOFOLLOW` refuses a symlink as the last component and `O_DIRECTORY` makes every earlier one a real directory, so a link anywhere on the path fails the walk. One trap: with `O_PATH`, `O_NOFOLLOW` doesn't fail on a symlink, it opens the link itself. Hence the `fstat` at the end.
+
+Look at the line `current = openat(&current, ...)`. In C this is a leak waiting to happen: you'd need a `close(prev)` after every step, and on every error path. Here `current` is an `OwnedFd`, which closes its descriptor when it's dropped. Assigning the new one drops the old, and `?` returning early drops whatever is held at that moment. The borrow `&current` is fine as an argument because `openat` only needs it for the duration of the call (its parameter is `impl AsFd`, "anything that can lend a descriptor"); the compiler checks that the borrow ends before the assignment replaces it.
+
+The staging points have to outlive the call that makes them, and then go away. That's a job for `Drop` again. `StagedSources` holds the list of mount points, and its `Drop` detaches each one, so the launch only has to keep it alive for as long as runc needs it:
+
+```rust
+let _staged = match stage_host_paths(runtime.rootless, bundle, sources).await? {
+    Ok(staged) => staged,
+    Err(error) => {
+        return Ok(Some(RuncRunFailure::Failed(error.to_string())));
+    }
+};
+```
+
+Note `_staged`, not `_`. A binding named `_staged` is a real variable that lives to the end of the block, and the leading underscore only tells the compiler we never read it. A bare `_` isn't a binding at all: the value would be dropped on the spot, detaching every staging point before runc ran, and each mount would fail. It's the same distinction that bites people with lock guards (`let _ = mutex.lock()` unlocks straight away).
+
+`Drop` doesn't run if Bun is killed, though, and a staging point left mounted inside a bundle is a trap: `std::fs::remove_dir_all` doesn't stop at mount points, so removing that bundle would walk into the operator's directory and delete it. Forgetting a retired bundle now detaches whatever is under `host-paths` first, and staging a new launch detaches anything left at its staging point before mounting there.
+
+The staging code takes the mount itself as a parameter, `bind: impl FnMut(&OwnedFd, &Path)`, and production passes `bind_descriptor`, the one function that calls `mount(2)`. That's what lets the unit tests run without root, on a Mac, and it's what lets them put the swap exactly where the race was: inside `bind`, after the open and before the mount.
+
+Why not `openat2`? It would save a few syscalls and give us `RESOLVE_BENEATH` for free, but the walk works on every kernel Bun supports and on macOS, where the unit tests run, and it doesn't need `RESOLVE_BENEATH`: the path it walks is the one the policy already approved, so getting there without a symlink means getting to the approved place. And why not leave the paths alone and only check again just before runc runs? Because that's the same race with a shorter window. Any check that ends in a name has a gap after it.
+
+That last point is also the honest limit of the fix. Rootless Bun can't mount anything, so it can't stage. On a rootless node it does exactly the check we just called a shorter window: it re-opens each path without following links a moment before `runc run`, fails the start if one has become a symlink, and leaves runc to mount by name. The gap is now milliseconds instead of an image pull, but it's still there, and the manual says so.
+
+Two other details. Only the mounts the spec records in `host_path_sources` are staged: the node's own bind mounts (managed volumes, inline config files, the identity directory) live in directories no tenant can write. And a refused stage is a failed start with the path in its reason, not a refused app. The restarts that follow ask the policy about the stored path again, and either the policy refuses it or the open fails once more, since that path still runs through a link, until a deploy resolves the source afresh. That's deliberate: the approved path is the one thing we know was checked, and quietly following the new link on a restart would be the old race back again.
+
+The tests replay the race in order. `a_directory_swapped_for_a_symlink_after_the_check_is_never_staged` has the policy approve `allowed/data`, swaps that directory for a link to a `secret` directory the policy refuses, and expects staging to fail with nothing bound and `config.json` unchanged. `what_is_mounted_is_the_directory_that_was_opened_not_what_the_name_holds_later` swaps inside `bind` and checks that `bind` was still handed the approved directory's device and inode. On Linux, `runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check` in `tests/owned_runc.rs` runs the real thing: it creates a container, swaps the directory between create and start, and checks that the container never wrote into `secret`. Before the fix that test failed, because the container wrote straight through the link. `runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches` is the one that caught the namespace problem: the container reads the approved directory, the staging point is gone from the node's mount table once the start returns, and a file written after that still reaches the container. `forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it` mounts a leftover staging point by hand, forgets the bundle, and checks the operator's file is still there.
 
 ## Under the hood: key patterns
 

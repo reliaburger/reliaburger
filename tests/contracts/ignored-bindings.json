@@ -2040,6 +2040,24 @@
     "test": "runc_a_test_after_a_killed_test_releases_its_root_and_takes_the_same_address"
   },
   {
+    "source": "tests/owned_runc.rs",
+    "function": "runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check",
+    "binary": "reliaburger::owned_runc",
+    "test": "runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check"
+  },
+  {
+    "source": "tests/owned_runc.rs",
+    "function": "runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches",
+    "binary": "reliaburger::owned_runc",
+    "test": "runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches"
+  },
+  {
+    "source": "tests/owned_runc.rs",
+    "function": "forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it",
+    "binary": "reliaburger::owned_runc",
+    "test": "forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it"
+  },
+  {
     "source": "tests/cluster_task_arrays.rs",
     "function": "a_task_array_survives_losing_a_node_mid_run",
     "binary": "reliaburger::cluster_task_arrays",
