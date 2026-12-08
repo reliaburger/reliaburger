@@ -1403,7 +1403,14 @@ answers:
 The reversals are `fault.cleared` (by id), `fault.cleared-by-service` and
 `fault.cleared-all-workload`, attributed to the caller, and `fault.expired`,
 which the agent records as principal `system` when a fault's duration runs
-out and it reverses the effect. The agent loop doesn't wait for the disk, so
+out and it reverses the effect. When a person approves an agent's `clear_fault`
+proposal, the approval clears the fault through the same handler with
+`?proposal=N` (carried along when the clear is forwarded to the fault's
+node), and `fault.cleared` then also carries the proposal's `proposal`,
+`kind`, `author`, `author_kind`, `reason` and `approved_by`. The node adds
+them only when proposal N is a pending `clear_fault` for that very fault on
+that node, so a hand-run clear can't borrow another proposal's facts
+([#2116](https://github.com/reliaburger/reliaburger/issues/2116)). The agent loop doesn't wait for the disk, so
 an expiry reaches the log a moment after it happens.
 
 Permission evaluation flow:
