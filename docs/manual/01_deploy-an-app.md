@@ -563,11 +563,14 @@ The flags are `docker exec`'s and `kubectl exec`'s:
   interrupts what runs in the shell, not `relish`, and `exit` or Ctrl-D at an
   empty prompt ends the session. `relish` puts your terminal back however
   the session ends. `-t` needs your stdin to be a terminal.
-- `--instance` picks one instance by name (see [instance names](#instance-names)).
-  Without it, `relish exec` runs in an instance on the node you're connected
+- `--instance` picks one instance by name (see [instance names](#instance-names)):
+  the whole id (`default__web-0`), the id without its namespace (`web-0`), or
+  just the ordinal (`0`), as `port-forward` takes them. Without it, `relish exec` runs in an instance on the node you're connected
   to when that node runs one, and otherwise on the lowest-named node that does.
   Either way it says where, on stderr, before the command starts:
   `exec: default__web-1 on node-2`. Your stdout gets only the command's output.
+  When no reachable node runs one, `relish exec` says so and points at
+  `relish apps web --namespace default`, which shows where the app is placed.
 
 Without `-t`, Ctrl-C ends the session: the command is killed, and `relish`
 exits `130`. Closing the session any other way kills it too: losing the

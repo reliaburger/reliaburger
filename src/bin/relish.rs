@@ -817,8 +817,8 @@ enum Command {
         /// Ctrl-C and Ctrl-D reach the command. Needs stdin to be a terminal.
         #[arg(short = 't', long)]
         tty: bool,
-        /// Run in this instance (see `relish inspect APP`) instead of any
-        /// running one.
+        /// Run in this instance instead of any running one: its id
+        /// (`default__web-0`), `web-0`, or just `0` (see `relish apps APP`).
         #[arg(long)]
         instance: Option<String>,
         /// App name.

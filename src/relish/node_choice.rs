@@ -114,16 +114,19 @@ pub(crate) struct ExecTarget {
 }
 
 /// Where `relish exec` runs: a running instance of `namespace/app`, the one
-/// called `instance` when that's given, on the node [`choose_node`]'s rule
-/// picks.
+/// `instance` names when that's given (its id, `web-0` or `0`), on the node
+/// [`choose_node`]'s rule picks.
 pub(crate) async fn exec_client(
     entry: &BunClient,
     app: &str,
     namespace: &str,
     instance: Option<&str>,
 ) -> Result<ExecTarget, RelishError> {
+    // `--instance` takes port-forward's short names too: `web-0`, or `0`.
     let chosen = choose_node(entry, app, namespace, |candidate| {
-        instance.is_none_or(|wanted| candidate.id == wanted)
+        instance.is_none_or(|wanted| {
+            crate::bun::port_forward::names_instance(&candidate.id, app, namespace, wanted)
+        })
     })
     .await?;
     chosen
@@ -137,15 +140,23 @@ pub(crate) async fn exec_client(
         })
         .ok_or_else(|| RelishError::ApiError {
             status: 404,
-            body: match instance {
-                Some(instance) => format!(
-                    "no running instance {instance} of {namespace}/{app} was found on a reachable node"
-                ),
-                None => {
-                    format!("no running instance of {namespace}/{app} was found on a reachable node")
-                }
-            },
+            body: no_running_instance(app, namespace, instance),
         })
+}
+
+/// Why `relish exec` found nowhere to run, and where to look next.
+fn no_running_instance(app: &str, namespace: &str, instance: Option<&str>) -> String {
+    let apps = format!("`relish apps {app} --namespace {namespace}`");
+    match instance {
+        Some(instance) => format!(
+            "no running instance {instance} of {namespace}/{app} on any reachable node; \
+             {apps} lists its instances"
+        ),
+        None => format!(
+            "no running instance of {namespace}/{app} on any reachable node; \
+             {apps} shows where it's placed and why"
+        ),
+    }
 }
 
 /// The entry node's own name, from its `/v1/version`.
@@ -153,5 +164,24 @@ async fn entry_name(entry: &BunClient) -> String {
     match tokio::time::timeout(DISCOVERY_TIMEOUT, entry.version()).await {
         Ok(Ok(version)) => version.node.unwrap_or_else(|| UNNAMED_NODE.to_string()),
         Ok(Err(_)) | Err(_) => UNNAMED_NODE.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_instance_says_none_runs_and_points_at_relish_apps() {
+        assert_eq!(
+            no_running_instance("web", "shop", None),
+            "no running instance of shop/web on any reachable node; \
+             `relish apps web --namespace shop` shows where it's placed and why"
+        );
+        assert_eq!(
+            no_running_instance("web", "shop", Some("2")),
+            "no running instance 2 of shop/web on any reachable node; \
+             `relish apps web --namespace shop` lists its instances"
+        );
     }
 }

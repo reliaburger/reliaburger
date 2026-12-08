@@ -1681,6 +1681,43 @@ async fn exec_runs_on_the_node_relish_is_connected_to_when_it_has_an_instance() 
     }
 }
 
+/// `relish exec --instance` takes an instance's short names, as
+/// port-forward does: `web-0` and `0` find node-1's `default__web-0` from
+/// node-2, and the request then names the full id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_finds_an_instance_by_its_short_name_on_another_node() {
+    let cluster = web_on_two_of_three_nodes().await;
+    for wanted in ["default__web-0", "web-0", "0"] {
+        let target = crate::relish::node_choice::exec_client(
+            &operator_at(&cluster, 1),
+            "web",
+            "default",
+            Some(wanted),
+        )
+        .await
+        .unwrap();
+        assert_eq!(target.node, "node-1", "--instance {wanted}");
+        assert_eq!(target.instance, "default__web-0", "--instance {wanted}");
+    }
+    let missing = crate::relish::node_choice::exec_client(
+        &operator_at(&cluster, 1),
+        "web",
+        "default",
+        Some("7"),
+    )
+    .await;
+    assert!(
+        matches!(
+            &missing,
+            Err(crate::relish::RelishError::ApiError { status: 404, body })
+                if body.contains("no running instance 7 of default/web")
+                    && body.contains("relish apps web --namespace default")
+        ),
+        "{:?}",
+        missing.err()
+    );
+}
+
 /// #2682: `relish path` sent to node-2 probes from node-2's instance, not
 /// from node-1's, and its answer names node-2.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

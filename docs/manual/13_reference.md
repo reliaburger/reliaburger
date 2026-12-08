@@ -525,7 +525,7 @@ a session without a terminal with Ctrl-C. With `-o json` it prints at most
 |---|---|
 | `-i`, `--interactive` | Send your stdin to the command; its end is the command's end of input |
 | `-t`, `--tty` | Give the command a terminal of your terminal's size; with `-i`, your terminal goes raw for the session. Needs stdin to be a terminal |
-| `--instance NAME` | Run in this instance. Without it: an instance on the node you're connected to, or else on the lowest-named node with one |
+| `--instance NAME` | Run in this instance: its id (`default__web-0`), `web-0` or just `0`. Without it: an instance on the node you're connected to, or else on the lowest-named node with one. Either way relish names the instance and node, on stderr (`exec: default__web-0 on node-1`) or in `-o json` |
 | `--namespace NS` | The app's namespace (default `default`) |
 
 `relish port-forward` (0.3.6, not in 0.3.5) exits `0` when you stop it with Ctrl-C, and `1` with
