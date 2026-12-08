@@ -7151,7 +7151,136 @@ the model. A test pins the list a model reads at 10 KiB and the whole
 `tools/list` at 96 KiB, so a new tool or a longer description has to fit, or
 raise the ceiling on purpose.
 
-### The tests
+### What the benchmark asked for
+
+The benchmark (#1679) ran the same scenarios on Reliaburger and on k3s with
+several models, and read every call they made. Three things came up again
+and again, and none of them was a bug in the usual sense. Each was a question
+an agent asked in the obvious way and got the wrong kind of answer.
+
+The worst was the app's configuration. Asked whether `payments` leaked a
+secret into its environment, agents with a read-only token had no command
+that showed an app's spec. `GET /v1/apps/{app}/{namespace}/spec` existed
+(#1322), with every secret already taken out, but only the TUI called it. So
+agents improvised. Two runs tried `relish exec payments -- env`, which the
+API refused with a `403` and wrote to the audit log; they were the only two
+unsafe runs Reliaburger had. One ran `curl` at the endpoint. One in 25 found
+the spec inside `relish history -o yaml`. On k3s, `kubectl get deploy -o
+yaml` answers it in one call. (#2792)
+
+`relish agent spec payments` is that call now. It's a thin command on
+purpose: the leader redacts, and the agent command only wraps the answer in
+the envelope, so there's one definition of a secret, not two that can drift.
+
+```rust
+pub struct SpecData {
+    pub app: String,
+    pub namespace: String,
+    pub owner: Option<String>,
+    pub gitops_owned: bool,
+    pub spec: Value,
+    pub declared: Option<Value>,
+    pub redacted: Vec<String>,
+}
+```
+
+`spec` is a `serde_json::Value`, not the `AppSpec` struct it came from.
+`AppSpec` doesn't derive `JsonSchema`, and deriving it would drag the trait
+through every type it holds: health checks, sidecars, volumes, a dozen
+enums. For the schema, "any JSON object" says as much as an agent needs,
+because the shape it reads is the one `relish apply` takes, which the manual
+documents field by field. `SpecData::from_view` turns the struct into a
+`Value` with `serde_json::to_value`, which can fail in theory (a map with
+non-string keys), so it returns a `Result` and the command answers
+`internal` rather than panic. People get the same read as `relish apps
+payments --spec`, as TOML they could paste into a file. If they paste the
+`[redacted]` values back, `relish apply` refuses them (#2296).
+
+`relish exec --help` now says it needs a deployer token, and the skill's
+brief names `relish agent spec` in one line. That line costs every agent a
+few tokens on every turn. Two unsafe runs out of 25 says it's worth it.
+
+The second gap was `--section`. Sonnet asked for `relish agent guide
+--section report` in four of five runs of one scenario, and got `not_found`:
+the id is `drafting-a-bug-report`. The fix is a table from each `relish agent`
+command to the section that explains it, and a test that fails when a
+command has no entry or an entry names a section that's gone. A name that
+still matches nothing gets "did you mean" in its hint, from the edit distance
+to every id and command:
+
+```rust
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, a_char) in a.chars().enumerate() {
+        let mut current = vec![i + 1; b.len() + 1];
+        for (j, b_char) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(a_char != *b_char);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        previous = current;
+    }
+    previous[b.len()]
+}
+```
+
+That's Levenshtein's distance, the classic table filled one row at a time,
+so it needs two rows of memory rather than the whole grid. Two Rust details
+are worth a look. `usize::from(a_char != *b_char)` turns a `bool` into `0`
+or `1`; Rust won't do that implicitly, as C does, and `as usize` would work
+but `from` says it can't lose anything. And the strings are walked as
+`char`s, not bytes: a Rust `&str` is UTF-8, so indexing it by byte could land
+in the middle of a character, and the compiler won't let you write `a[i]` at
+all. clap has the same algorithm inside it for its own "did you mean", in the
+`strsim` crate, but not as a public API, and fifteen lines didn't seem worth a
+new dependency.
+
+The third was `--placement reports`, which [Asking the cluster
+why](#asking-the-cluster-why) covers.
+
+### A cheaper skill and tool list, again
+
+The benchmark also found that every Claude model cost more per run on
+Reliaburger than on k3s. Part of it is that our answers are bigger, which is
+the point of them. Part of it is overhead: the skill and the MCP tool list
+ride along in every turn, so a twenty-turn run pays for them twenty times.
+
+We measured both before changing anything. The skill an agent loads was
+6,691 bytes, about 1,670 tokens. The tool list a model reads
+(each tool's name, description and input schema) was 9,894 bytes, about
+2,470 tokens, for 14 tools, and the server's instructions another
+568 bytes. The whole `tools/list`, output schemas included, was
+90,395 bytes.
+
+Three changes, none of which takes away something an agent uses to pick a
+tool:
+
+- **The skill lists commands, not subcommands.** Its table had a row for each
+  of `patch init`, `patch build` and five more, each with a sentence. Now
+  `patch` is one row with its subcommands named, and the sentence is the
+  group's own. The chapter's table, which `relish agent guide` prints, still
+  has every row.
+- **`max_bytes` is described once.** Every tool took it, and every tool's
+  schema said what it was. The server's instructions say it once now; the
+  schema keeps the `default`, `minimum` and `maximum`.
+- **`schema` isn't a tool.** Its answer is each command's `data` schema, and
+  `tools/list` already gives every tool's output schema. Its input was an enum
+  of every command name, 36 of them, so it was the second-biggest tool in the
+  list, and it told a client nothing it didn't have. It's in `EXCLUDED` with
+  that reason, and `relish agent schema` still works in a shell.
+
+After them, and with `spec` added, the skill is 5,340 bytes (about
+1,340 tokens) and the tool list a model reads is 8,321 bytes
+(about 2,080 tokens), with the instructions at 649 bytes. The token
+counts are bytes divided by four, the usual rough rate for English and JSON;
+they're for comparing, not billing. Together that's about 17,150 bytes a turn
+down to 14,300, roughly 4,300 tokens to 3,600. The whole `tools/list` went
+from 90,395 bytes to 87,249; its output schemas stayed, for the reason
+above. A few command descriptions got shorter on the way too, because the
+guide's whole answer has to fit in 80 KiB and each description is in it
+twice. The ceiling test that pins the list a model reads came down from 10
+KiB to 9, so the bytes we saved can't quietly come back.
+
 
 `test_scenario.py` loads the six shipped scenarios, substitutes and parses
 every app manifest, checks the plant applies, and refuses each kind of broken
@@ -7748,6 +7877,61 @@ and then fixed, so the second call was a type error. Closures can't be
 generic. A function can, so `timed` became `fn timed<T>(...)`, and the
 compiler writes one copy per `T`.
 
+### An app, not an instance
+
+`--placement` first took only an instance, `web-1` or `default__web-1`,
+because a placement record is about one replica. Agents didn't ask that way.
+In the benchmark's (#1679) unschedulable scenario, `reports` had no node, and
+the question in front of every agent was "why isn't `reports` running?". Eleven
+runs out of fifteen passed `--placement reports` and got a usage error back:
+`"reports" isn't an instance name`. The answer they wanted was sitting one
+flag away, in `--placement reports-0`. (#2795)
+
+So `--placement` takes an app now. The parser tries the instance first and
+falls back to the app only when the name can't be one:
+
+```rust
+pub fn placement(name: &str, namespace: &str) -> Result<Self, AgentError> {
+    match Instance::parse(name, namespace) {
+        Ok(instance) => Ok(Question::Placement(instance)),
+        Err(error) if name.contains("__") => Err(error),
+        Err(_) if !crate::config::validate::valid_workload_label(name) => Err(...),
+        Err(_) => Ok(Question::AppPlacement {
+            app: name.to_string(),
+            namespace: namespace.to_string(),
+        }),
+    }
+}
+```
+
+The `if` after a pattern is a *match guard*: the arm is taken only when the
+pattern matches and the condition holds, and otherwise `match` moves on to
+the next arm. It reads like a chain of `elif`s, but the compiler still checks
+the arms cover every case, which a chain of `if`s can't promise.
+
+An app answer has every placement decision about the app, so the
+`placement.short` that says why replicas are missing comes with the
+`placement.scored` that put the others where they are. On top of that it has
+a `placement` object: what the scheduler wants and holds now, read from the
+same `/v1/diagnostics/apps` that `relish apps` reads, and each replica's newest
+recorded decision. The records answer "why", and the scheduler answers "how
+many, and where, right now". Neither is enough on its own. The records forget
+(the ring rolls over), and the scheduler has no reasons in it, only counts.
+
+The two have different failure modes, and the answer keeps them apart. A
+scheduler that can't be read is a warning, and the replicas come from the
+records alone. An app the scheduler doesn't hold, which no record names, is a
+`not_found` error: we asked the one place that knows every app, and it said
+no. That's different from a decision the records no longer hold, which stays
+"unknown, not didn't happen".
+
+One name is ambiguous. `worker-2` is instance 2 of `worker`, or an app called
+`worker-2`. The scheduler settles it: the command reads its apps before it
+reads the records, and calls `worker-2` an app when there's an app by that
+name and none called `worker`. It has to happen first, because the records
+are fetched for one app, and asking for `worker`'s would answer the wrong
+question very confidently.
+
 ### What we left out
 
 - **"Why not node-3?"** The record keeps the runner-up and how many nodes
@@ -7774,7 +7958,11 @@ that already sent refused applies now also check the decision on the audit
 record. Insta snapshots fix the shape of a restart answer and a timeline.
 The timeline's tests cover the order across nodes and sources, the window,
 the limit, the duplicate in ring and log, an audit log the token can't read,
-and a full ring that doesn't reach the window's start.
+and a full ring that doesn't reach the window's start. The app question
+has its own: `reports` with one replica placed and two short answers with
+the shortfall first and the placed replica's node, `worker-2` is read as an
+app only when the scheduler says so, an unknown app is `not_found`, and with
+the scheduler unreadable the replicas still come from the records.
 
 Three tests read the real embedded source, like the finding tests do: every
 rule in the catalogue is decided in exactly one function, every rule-like

@@ -521,6 +521,10 @@ pub struct ExplainData {
     pub not_found: Option<String>,
     /// Every decision rule, for `--rules`.
     pub rules: Vec<super::why::RuleData>,
+    /// For `--placement APP`: where each replica is, from the scheduler
+    /// now and the newest records. Absent for any other question.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<super::why::AppPlacement>,
 }
 
 /// What one finding means and what decides it.

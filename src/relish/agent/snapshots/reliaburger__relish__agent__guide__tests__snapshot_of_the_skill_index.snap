@@ -7,7 +7,7 @@ expression: "artefact(paths::SKILL_INDEX)"
   "skills": [
     {
       "description": "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is an orchestrator. Its CLI is `relish`.",
-      "digest": "sha256:17cafc18f31ac3b0f1ba6cf1f81dbf5b2812b129296c1c8d7b08484f4d54544a",
+      "digest": "sha256:f9552c9bcd3153f81862d7635380d166cac7fbf2f9246d550fd13eec39a8bdf4",
       "name": "reliaburger",
       "type": "skill-md",
       "url": "/.well-known/agent-skills/reliaburger/SKILL.md"

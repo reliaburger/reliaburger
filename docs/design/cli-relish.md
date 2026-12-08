@@ -565,6 +565,7 @@ relish status --check               # Exit 1 on DEGRADED, 2 on DOWN; no answer: 
 relish apps                         # One row per app (state, ready, restarts, nodes, age), problems first
 relish apps <app>                   # That app's instances (node, state, PID, restarts, age) and why any isn't running
 relish apps --instances             # Every instance of every app
+relish apps <app> --spec            # The spec the cluster runs, env values and secrets redacted (#2792)
 relish apps --namespace <ns> --unhealthy --node <node>  # Narrow the list
 relish apply <path>                 # Apply a TOML config file or directory
 relish apply -f <path-or-https-url> # Same; also takes Kubernetes YAML (imported in memory)
@@ -893,6 +894,18 @@ APP NAMESPACE STATE PID RESTARTS AGE`, then the same reasons in full), and
 `--instances` lists every instance of every app that way. A node that didn't
 answer is a warning on stderr. `-o json` prints the rows, or with `NAME` or
 `--instances` the instance records.
+
+`relish apps NAME --spec` prints the app's spec instead (#2792), from `GET
+/v1/apps/{app}/{namespace}/spec` (#1322), which any token may read: the spec
+the cluster runs, as the TOML `relish apply` reads, and the declared one when
+it differs, under a comment that counts the values left out. Every env value
+except a provider reference, every inline config file and every secret the
+redaction rules find in a command line reads `[redacted]`; the leader redacts
+before it answers. `-o json` prints the API's answer, whose `redacted` lists
+each path. `relish agent spec NAME` is the same read in the agent envelope.
+It exists because a read-only agent asked about an app's configuration had no
+command for it, and reached for `relish exec APP -- env`, which a read-only
+token can't run.
 
 **`relish nodes`**
 
@@ -1324,6 +1337,9 @@ instance is running, `504` when it outlives its limit, `500` otherwise. The
 limit is `timeout_seconds`, held between 1 s and five minutes; without one it's
 five minutes. `relish test` asks for at most 55 s (#2128). The MCP server and
 `relish agent` use this path, and `relish -o json exec` refuses `-i` and `-t`.
+Both paths need a Deployer token with the `exec` permission on the app, which
+`relish exec --help` says, pointing a read-only caller at `relish apps NAME
+--spec` for the app's configuration.
 
 **A session (a person at a terminal, #710).** `relish exec` without `-o`
 opens a WebSocket:
