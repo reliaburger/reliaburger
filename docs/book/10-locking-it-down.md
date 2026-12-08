@@ -1930,6 +1930,29 @@ The cluster root stays fixed across a `replace`. Its fingerprint names the clust
 
 Can you see the gap in the workload story? The new Workload CA signs from the moment the rotation begins, but a peer only trusts it after its own next rotation, up to thirty minutes later. Nodes have the same gap, measured in seconds (the refresh interval). Closing it means trusting a new CA before anything signs with it, and that belongs to the operator-facing rotation flow, where the council can wait until every node has acknowledged the new set.
 
+The gap had a twin at the other end, and the 8-hour soak rehearsal found it ([#2758](https://github.com/reliaburger/reliaburger/issues/2758)). The soak finalises its Workload CA rotation once the hour of the retiring CA's last leaves is up, then reads every workload's `ca.pem`. Twenty of 321 reads still named the retired CA, on all three nodes, check after check. Those workloads had renewed a few minutes before the finalise, while both CAs were trusted, so their bundles held both and weren't due again for half an hour. A retired CA that a workload still trusts is exactly what finalise is meant to end.
+
+Both ends have the same cause: a workload's trust only changes when its leaf does. So Bun now treats a changed trust set as a reason to renew. On every health tick it builds the bundle a workload issued now would get, from its view of the council's security state:
+
+```rust
+pub(super) async fn workload_trust_bundle(&self) -> Option<String> {
+    let council = self.cluster.as_ref()?.council.as_ref()?;
+    let state = council.security_state().await;
+    let bundle = crate::sesame::trust::workload_ca_bundle(&state);
+    (!bundle.is_empty()).then(|| crate::sesame::identity::ca_bundle_pem(&bundle))
+}
+```
+
+The `?` after `as_ref()` works on `Option` the way it does on `Result`: if there's no cluster, or no council, the function returns `None` there and then. `bool::then` turns `true` into `Some(...)` of the closure's value and `false` into `None`, so an empty bundle (a council not seeded yet) means "nothing to judge by". `check_identity_rotation` then renews any identity that isn't due yet but whose `ca.pem` differs from that bundle, through the same signing path as an ordinary rotation. Comparing the PEM text is enough, because the leader builds each workload's bundle with the same function, in the same order.
+
+That closes the gap at begin too: every workload soon holds a leaf from the new CA and trusts both. It isn't free. Each signing costs the leader a confirmed read of its state, a Raft write to allocate the serial and an ECDSA signature, and a rotation asks for one per running instance on every node at once. Done naively, all of them land in the same tick, every identity in the cluster ends up issued in the same second, and the half-hourly rotations after that stay in lockstep. Worse, a node whose view of the security state stopped refreshing, or whose identity files couldn't be written, would see the mismatch on every tick and re-sign every instance every second, for ever.
+
+So a `BundleRenewals` map on the agent decides when a mismatched identity's turn comes. The first time it sees the mismatch, it gives the instance an offset into a one-minute window, from a hash of the instance id, so the same instance gets the same slot on every tick and different instances spread across the minute. An identity younger than a minute waits: it was issued against a state this node hasn't caught up with yet, or it is the renewal for this very mismatch. And after a renewal, the same instance isn't renewed for a mismatch again for five minutes. A stuck view then costs one signing per instance every five minutes, not every second. Once the bundle matches, the instance is forgotten.
+
+The hash comes from `std::collections::hash_map::DefaultHasher::new()`. A `HashMap` normally seeds its hasher randomly per map, to resist collision attacks, but `DefaultHasher::new()` uses fixed keys, so the same id hashes to the same offset for the life of the process, which is all we need.
+
+The agent's tests cover each part. `identity_whose_ca_bundle_the_council_no_longer_trusts_is_renewed` gives an identity a two-CA bundle, and checks that a tick renews it only once the council's bundle has dropped the retiring CA, and only once while the mismatch lasts. `bundle_renewals_are_spread_over_a_minute_and_retried_after_five` checks the spread and the retry, and `a_bundle_mismatch_waits_until_the_identity_is_a_minute_old` the age rule. The test the whole fix leans on is `the_trust_bundle_bun_compares_with_is_the_one_the_leader_signs_with`. It has a real leader sign an identity through the agent's own signing path before a Workload CA rotation, after its begin and after its finalise, and checks the bundle Bun compares with is the one the leader handed out each time. If those two ever drifted apart, every identity would look out of date on every tick.
+
 ### The tests
 
 `tests/suite/ca_trust_rotation.rs` runs real TLS handshakes over an in-memory pipe, through the same live builders Bun uses:
