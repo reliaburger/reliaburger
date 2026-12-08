@@ -208,6 +208,25 @@ host binary, or no room. `relish apps` prints the same reason, and `wtf`
 reports it as an `unschedulable` warning with that reason (see
 `deploy-an-app`).
 
+A replica placed on a node gossip calls suspect or dead is a different
+matter: it may still be running there, and nobody can see it. That's typical
+of a network partition, and of an app pinned to the node with a required
+label, which the scheduler keeps where it is because no other node may take
+it. While such replicas make up what an app is missing, the app is
+`unknown`, not `down`, and isn't counted as unschedulable. `relish status`
+names where they were last seen on its `apps` line, `relish apps` prints the
+same as the reason, and `wtf` reports a `replicas-unknown` warning instead of
+`unschedulable`:
+
+```text
+apps     3: 2 running, 1 unknown; ledger: 1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node unreachable)
+```
+
+The time is when the node you asked first saw `gym-3` stop being alive. Look
+at the node and the network to it, not at the app's labels or capacity.
+`unschedulable` is kept for a real shortfall: replicas that have no node at
+all.
+
 An app whose current spec failed to roll out on a node is marked
 `RolloutFailed`: the leader holds its other nodes on the previous version and
 won't try the failed spec again. `wtf` reports it as a `rollout-failed`
@@ -273,6 +292,7 @@ means, the numbers that decide it and the line of code that does (see
 | `sidecar-refused` | warning | An app runs without a sidecar the node refused to start again |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
 | `volume-home-away` | critical | An app waits for the node holding its volume |
+| `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |
 | `under-replicated` | warning | An app runs fewer replicas than it wants |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
@@ -532,6 +552,10 @@ and each cause has its own fix:
   `RELIABURGER_*` variables from another cluster are still exported. The
   error names them; `unset` them, or check with `relish wtf`
   ([variables and the saved context](10_security.md#variables-and-the-saved-context)).
+- A 503 "can't verify credentials while partitioned from the council" is
+  not a token problem: that node is cut off from the council and doesn't
+  know tokens created since. Look for the partition with
+  `relish council status` and `relish fault list`, or ask another node.
 - "the relish context for … can't be used: its CA certificate … is gone"
   means `context.json` still points at a cluster whose directory was
   deleted. Remove `~/.reliaburger/context.json` if that cluster is gone,
