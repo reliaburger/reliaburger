@@ -262,24 +262,10 @@ The rest of `relish` keeps the same rule under `-o json` and `-o yaml`:
 `relish exec` and `relish batch logs` the `output` in an `untrusted` object,
 with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.
 
-Four commands outside `relish agent` answer in the envelope itself, and
-`relish agent schema` describes their `data` too: `relish status -o json`,
-`relish setup --ssh ... --remove -o json`, `relish exec -o json` and
-`relish apply --wait -o json`.
-
-`relish exec -o json` runs a command once in a running instance. A command
-that ran is `ok: true`, whatever its exit code: the code is in
-`data.exit_code`, the output in `data.output` (an `untrusted` object), and
-the process exits with the command's code. `ok: false` means the command
-never ran: `not_found` (no running instance; `hint` names the command that
-shows why), `forbidden` (the token needs the Deployer role and `exec` on the
-app), `unreachable`, `usage` (`-i` and `-t` don't go with `-o json`) or
-`api`. Then the process exits 2, 3, 4 or 5, which a command can exit with
-too, so read `ok` first. On most nodes a missing binary counts as a command
-that ran and exited 1, with the error in `output`. Exec changes what runs in
-the instance, so ask your human first.
-
-`relish apply --wait -o json` applies a file and returns
+Four commands outside `relish agent` answer in the envelope, and `relish
+agent schema` describes their `data`: `relish status`, `relish exec`,
+`relish setup --ssh ... --remove` and `relish apply --wait`, with `-o
+json`. The last applies a file and returns
 once its apps run and pass their health checks. `ok` is `true` whenever the
 apply went through; `data.ready` says whether every app got there before
 `--timeout` (5 minutes by default), and `data.apps` gives each one's
