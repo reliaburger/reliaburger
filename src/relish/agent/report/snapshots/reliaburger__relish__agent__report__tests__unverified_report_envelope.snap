@@ -6,6 +6,7 @@ expression: envelope
   "command": "report",
   "data": {
     "dir": "<tmp>/report",
+    "draft": null,
     "duplicate_of": null,
     "files": [
       {
