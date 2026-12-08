@@ -126,13 +126,21 @@ class Classify(unittest.TestCase):
 
 
 class Recording(unittest.TestCase):
+    def test_one_client_makes_every_kind_of_operation(self):
+        # One client, so the history depends only on the seeds. With three,
+        # which kinds appeared was up to the scheduler: a loaded host could
+        # run one thread flat out, its grants all refused as owned, while the
+        # two starved holders never renewed before the budget ran out.
+        events = run_fake(FakeCouncil(), operations=60, clients=1)
+        calls = [event for event in events if event["event"] == "call"]
+        self.assertGreaterEqual(len(calls), 60)
+        self.assertEqual({call["op"] for call in calls}, {"grant", "renew", "read", "release"})
+
     def test_every_operation_is_a_call_then_a_return(self):
         events = run_fake(FakeCouncil(), operations=60)
         calls = [event for event in events if event["event"] == "call"]
         returns = {event["id"]: event for event in events if event["event"] == "return"}
         self.assertGreaterEqual(len(calls), 60)
-        self.assertEqual({op for op in ("grant", "renew", "read", "release") if any(c["op"] == op for c in calls)},
-                         {"grant", "renew", "read", "release"})
         for call in calls:
             self.assertIn(call["id"], returns)
             self.assertLessEqual(call["mono"], returns[call["id"]]["mono"])
