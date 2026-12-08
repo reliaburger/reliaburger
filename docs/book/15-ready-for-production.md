@@ -5406,6 +5406,27 @@ was running on node 2, and the exec went to node 1. No spec was lagging. The
 node answered truthfully about itself, in words that sound like they're about
 the cluster.
 
+So the words changed too
+([#2764](https://github.com/reliaburger/reliaburger/issues/2764)). The agent's
+lookup now returns `BunError::NotRunningHere` instead of `AppNotFound`, and the
+API, which knows the node's name and holds the council's copy of the desired
+state, finishes the sentence:
+
+```text
+no running instance of app "fw-allowed" in namespace "rbtest-…-06-peer" on node "node-1"; it's placed on node-2 (relish exec finds the node for you)
+```
+
+An app placed on this node that isn't running says so, and so does one
+`relish stop` stopped. The placements come from the node's own replica (`read_desired`, which
+borrows the state rather than cloning it), so the 404 costs no extra round
+trip. They're the desired state, not a census of running processes, so the
+message says "placed", not "runs". The status stays `404`, which keeps the
+agent envelope's `error.code` at `not_found`. One Rust detail made the
+variant cheap to add: `thiserror`'s `#[error("{}", no_running_instance(...))]`
+takes any expression after the format string, with a leading dot
+(`.app_name`) naming the variant's own fields, so the plain message and the API's longer one share a
+function instead of two copies of a format string.
+
 The probe now asks `TestContext::node_running` for the node that runs the
 caller and execs there with `exec_on_node`, the same bounded exec
 `exec_in_workload` uses. The cross-node case, which picks its caller's node on
@@ -13176,6 +13197,52 @@ channel to close, which it never did, so it never noticed it had been told to
 stop. Dropping the `Command` right after `spawn` fixed it. One-shot exec only
 got away with it because a temporary `Command` drops at the end of its
 statement.
+
+### Doing it cold
+
+Once it merged, we read the manual and `relish exec --help` as someone who'd
+never seen them, and then used the command on a two-node cluster of
+`--runtime process` nodes on a Mac, one app pinned to each node. The streaming,
+`-i`, `-it` and Ctrl-C all did what the manual said. The rough edges were
+around the outside.
+
+`relish exec web`, with no command, reached the node and came back as the
+node's own JSON: ``API error (status 400): {"error":"no command to run: add
+one or more `command` parameters"}``. The `command` parameters are the WebSocket's
+query string, which nobody typing at a shell has seen. One attribute fixes
+it: `#[arg(trailing_var_arg = true, required = true)]`, and clap refuses the
+line before anything is sent.
+
+Two more stayed as they were, because another change was already rewriting
+the code that picks the node: `--instance` takes only the full id
+(`default__web-1`), while `relish port-forward` also takes `web-1` and `1`;
+and when nothing matches, a typo, the wrong `--namespace`, a stopped app and
+a crashed one all get the same `no running instance of default/nope was found
+on a reachable node`. The manual says so, and points at `relish apps`.
+
+The last rough edge only showed up because we drove `-it` from a
+pseudo-terminal we opened ourselves, as a CI job or `script` would. Nobody had
+told that terminal its size, so it reported 0 by 0, and the remote shell got
+a 1-by-1 terminal (`stty size` printed `1 1`). A zero dimension now counts as
+"unknown", which is 24 by 80:
+
+```rust
+match size {
+    Ok((cols, rows)) if cols > 0 && rows > 0 => TerminalSize { rows, cols },
+    Ok(_) | Err(_) => TerminalSize::DEFAULT,
+}
+```
+
+The `if` after the pattern is a match guard: the arm matches only when the
+pattern does *and* the condition holds, and anything else falls through to
+the next arm.
+
+What we didn't fix: a command that isn't in the instance (`relish exec web
+nosuch`) prints `Error: No such file or directory (os error 2)` and exits
+`1`, where a shell would say `nosuch: command not found` and exit `127`. The
+message comes from the gate that replaces itself with the command, which
+every host workload's start shares, so it's a change for that code's own
+issue, not a read-through.
 
 ### What we left out
 

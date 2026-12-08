@@ -72,6 +72,19 @@ fn full_screen_commands_fail_fast_without_a_terminal() {
     }
 }
 
+/// `relish exec web` with no command used to reach the node, which
+/// answered with its wire-level JSON: `API error (status 400):
+/// {"error":"no command to run: add one or more `command` parameters"}`.
+/// It's a usage error, caught before anything is sent.
+#[test]
+fn exec_without_a_command_is_a_usage_error() {
+    let output = run(&["--endpoint", "http://127.0.0.1:1", "exec", "web"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("<COMMAND>"), "{stderr}");
+    assert!(!stderr.contains("API error"), "{stderr}");
+}
+
 #[test]
 fn invalid_output_format_exits_with_clap_error() {
     let output = run(&["--output", "xml", "status"]);
@@ -1258,6 +1271,182 @@ fn agent_report_writes_a_redacted_draft_and_posts_nothing() {
             assert!(!text.contains(planted), "{planted} in {name}");
         }
     }
+}
+
+/// The secrets and addresses [`stub_bun_with_leaky_logs`] plants.
+const LEAKY_PLANTED: &[&str] = &["rbrg_0123abcd", "logpw-hunter2", "10.1.2.3", "wolf4"];
+
+/// A stub Bun whose `payments` app logged a token, a password and an
+/// address on node `wolf4`; everything else it's asked answers 404 (#2793).
+async fn stub_bun_with_leaky_logs() -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{Json, Router, routing::get};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let entries = serde_json::json!({
+        "entries": [
+            {"timestamp": now - 60, "sequence": 1, "instance": "payments-0", "node": "wolf4",
+             "stream": "Stderr", "line": "checkout failed: token rbrg_0123abcd refused by 10.1.2.3"},
+            {"timestamp": now - 59, "sequence": 2, "instance": "payments-0", "node": "wolf4",
+             "stream": "Stderr", "line": "login failed user=bob password=logpw-hunter2"},
+        ],
+        "node_count": 1,
+        "warnings": [],
+    });
+    let app = Router::new()
+        .route(
+            "/v1/health",
+            get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route(
+            "/v1/logs/query/{app}/{namespace}",
+            get(move || {
+                let entries = entries.clone();
+                async move { Json(entries) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), server)
+}
+
+/// The text flags every report needs.
+const REPORT_FIELDS: &[&str] = &[
+    "--title",
+    "payments logs a token",
+    "--what-happened",
+    "the payments app wrote its token to stderr",
+    "--expected",
+    "no token in the logs",
+    "--not-tested",
+    "any other app",
+    "--caught-by",
+    "test",
+    "--finding",
+    "token-in-logs",
+];
+
+/// #2793: `--collect` reads the app's logs and a diagnosis from the
+/// cluster, and the report redacts them: the bundle holds the log lines,
+/// the manifest counts what was taken out, and no planted string is in any
+/// file or the answer.
+#[tokio::test]
+async fn agent_report_collects_logs_and_a_diagnosis_and_redacts_them() {
+    let (endpoint, server) = stub_bun_with_leaky_logs().await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("report");
+    let mut args = vec!["agent", "report"];
+    args.extend_from_slice(REPORT_FIELDS);
+    args.extend([
+        "--collect",
+        "logs=payments",
+        "--collect",
+        "diagnose=payments",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    let output = run_against(&endpoint, &args).await;
+    server.abort();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let value = agent_envelope(&output);
+    assert_eq!(value["ok"], true, "{value}");
+    let mut texts = vec![("the answer".to_string(), stdout)];
+    for name in ["issue.md", "bundle.json", "MANIFEST.json"] {
+        texts.push((
+            name.to_string(),
+            std::fs::read_to_string(out.join(name)).unwrap(),
+        ));
+    }
+    for (name, text) in &texts {
+        for planted in LEAKY_PLANTED {
+            assert!(!text.contains(planted), "{planted} in {name}:\n{text}");
+        }
+    }
+    let bundle = &texts[2].1;
+    assert!(bundle.contains("checkout failed: token rbrg_"), "{bundle}");
+    assert!(
+        bundle.contains("relish agent diagnose --app payments"),
+        "{bundle}"
+    );
+    let manifest: serde_json::Value = serde_json::from_str(&texts[3].1).unwrap();
+    assert_eq!(manifest["logs"], "collected_only");
+    let logs = manifest["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "relish agent logs payments")
+        .unwrap();
+    assert_eq!(logs["kind"], "collected");
+    assert!(
+        !logs["redactions"].as_object().unwrap().is_empty(),
+        "{logs}"
+    );
+}
+
+/// #2793 and #2794: `--evidence -` reads standard input, and `--out -`
+/// answers with the draft and writes nothing.
+#[test]
+fn agent_report_reads_stdin_and_prints_the_draft_without_writing() {
+    use std::io::Write as _;
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut args = vec!["agent", "report"];
+    args.extend_from_slice(REPORT_FIELDS);
+    args.extend(["--evidence", "-", "--out", "-"]);
+    let mut child = relish_command(home.path())
+        .args(&args)
+        .current_dir(cwd.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env_remove("TERM")
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"payments-0 at 10.1.2.3 printed rbrg_0123abcd and password=logpw-hunter2\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    // A bare host name in prose isn't recognised (manual 16), so this
+    // input carries only the shapes the rules know.
+    for planted in ["rbrg_0123abcd", "logpw-hunter2", "10.1.2.3"] {
+        assert!(!stdout.contains(planted), "{planted}: {stdout}");
+    }
+    let value = agent_envelope(&output);
+    let draft = &value["data"]["draft"];
+    assert!(
+        draft["issue_md"]
+            .as_str()
+            .unwrap()
+            .contains("### What happened"),
+        "{draft}"
+    );
+    assert_eq!(draft["bundle"]["evidence"][0]["name"], "stdin");
+    assert!(
+        !draft["manifest"]["redactions"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(value["data"]["dir"], serde_json::Value::Null);
+    assert_eq!(
+        std::fs::read_dir(cwd.path()).unwrap().count(),
+        0,
+        "--out - wrote something"
+    );
+    let post = value["next"].as_array().unwrap().last().unwrap();
+    assert_eq!(post["read_only"], false);
+    assert!(
+        post["run"].as_str().unwrap().ends_with("--body-file -"),
+        "{post}"
+    );
 }
 
 /// A stub Bun that answers `/v1/events` with one health-check restart of

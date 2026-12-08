@@ -230,6 +230,16 @@ impl Scrubber {
         }
     }
 
+    /// [`Self::json`], keeping workload log lines whatever
+    /// `--include-logs` says: for `--collect logs=APP`, which asked for
+    /// them. They're still redacted.
+    pub(super) fn json_keeping_logs(&mut self, value: Value, counts: &mut ItemCounts) -> Value {
+        let include_logs = std::mem::replace(&mut self.include_logs, true);
+        let value = self.json(value, counts);
+        self.include_logs = include_logs;
+        value
+    }
+
     /// The alias for `real`, handing out the next one of `kind` the first
     /// time it's seen.
     fn alias(&mut self, real: &str, kind: AddressKind, counts: &mut ItemCounts) -> String {

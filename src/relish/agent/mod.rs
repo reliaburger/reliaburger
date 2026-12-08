@@ -3,8 +3,9 @@
 //! Every command here prints one JSON document on stdout, the
 //! `relish.agent/v1` [`Envelope`], within a byte budget, and exits with a
 //! code that says only whether it answered. None of them is interactive: no
-//! prompt, no TUI, no stdin. `-o` is accepted and ignored, because there is
-//! only one format.
+//! prompt and no TUI, and only `report --evidence -` reads stdin, which it
+//! refuses when stdin is a terminal. `-o` is accepted and ignored, because
+//! there is only one format.
 //!
 //! This module holds the contract ([`envelope`], [`budget`], and
 //! [`untrusted`] for text a workload wrote), the first two commands,
@@ -107,6 +108,7 @@ pub enum AgentCommand {
     /// `verified`, `mismatch` or `unknown`.
     Verify(verify::VerifyArgs),
     /// Draft a redacted bug report for a human to post. Never posts.
+    #[command(after_help = "A text flag starting with @ is read from that file, as curl does.")]
     Report(Box<report::ReportArgs>),
     /// Build, test and try a fix on a throwaway cluster.
     Patch(patch::PatchOptions),
@@ -160,8 +162,10 @@ impl AgentCommand {
             AgentCommand::Guide(_)
             | AgentCommand::Version
             | AgentCommand::Schema { .. }
-            | AgentCommand::Manual { .. }
-            | AgentCommand::Report(_) => ClusterUse::None,
+            | AgentCommand::Manual { .. } => ClusterUse::None,
+            // `--collect` reads the cluster; otherwise a report reads only
+            // what it's given.
+            AgentCommand::Report(args) if args.collect.is_empty() => ClusterUse::None,
             // A finding id or `--rules` reads only this binary; a decision
             // question reads the cluster's records.
             AgentCommand::Explain(args)
@@ -179,6 +183,7 @@ impl AgentCommand {
             | AgentCommand::Timeline(_)
             | AgentCommand::UpgradeCheck(_)
             | AgentCommand::Verify(_)
+            | AgentCommand::Report(_)
             | AgentCommand::Patch(_)
             | AgentCommand::Setup(_)
             | AgentCommand::Lease(_)
@@ -270,7 +275,7 @@ pub async fn run(options: &AgentOptions, rerun: &str) -> Rendered {
         AgentCommand::Timeline(args) => timeline::run(args, max_bytes, rerun).await,
         AgentCommand::UpgradeCheck(args) => upgrade_check::run(args, max_bytes, rerun).await,
         AgentCommand::Verify(args) => verify::run(args, max_bytes, rerun).await,
-        AgentCommand::Report(args) => report::run(args, max_bytes, rerun),
+        AgentCommand::Report(args) => report::run(args, max_bytes, rerun).await,
         AgentCommand::Patch(patch) => patch::run(patch, max_bytes, rerun).await,
         AgentCommand::Setup(setup) => setup::run(setup, max_bytes, rerun).await,
         AgentCommand::Lease(lease) => lease::run(lease, max_bytes, rerun).await,

@@ -219,9 +219,18 @@ impl Drop for RawTerminal {
 
 /// The local terminal's size, or 24 by 80 when it can't be read.
 pub fn local_terminal_size() -> TerminalSize {
-    crossterm::terminal::size()
-        .map(|(cols, rows)| TerminalSize { rows, cols })
-        .unwrap_or(TerminalSize::DEFAULT)
+    terminal_size_or_default(crossterm::terminal::size())
+}
+
+/// `crossterm`'s `(cols, rows)` as a [`TerminalSize`]. A terminal that
+/// reports a zero dimension hasn't been given a size (a pseudo-terminal
+/// opened by a script, a serial console), and a 1-by-1 remote terminal is
+/// no use to anyone, so that's 24 by 80 too.
+fn terminal_size_or_default(size: std::io::Result<(u16, u16)>) -> TerminalSize {
+    match size {
+        Ok((cols, rows)) if cols > 0 && rows > 0 => TerminalSize { rows, cols },
+        Ok(_) | Err(_) => TerminalSize::DEFAULT,
+    }
 }
 
 /// Run one session against the real terminal.
@@ -326,6 +335,28 @@ async fn wait_for_termination() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pseudo-terminal nobody sized reports 0 by 0, which reached the
+    /// remote shell as a 1-by-1 terminal (`stty size` said `1 1`).
+    #[test]
+    fn an_unsized_terminal_counts_as_24_by_80() {
+        assert_eq!(terminal_size_or_default(Ok((0, 0))), TerminalSize::DEFAULT);
+        assert_eq!(
+            terminal_size_or_default(Ok((120, 0))),
+            TerminalSize::DEFAULT
+        );
+        assert_eq!(
+            terminal_size_or_default(Err(std::io::Error::other("no tty"))),
+            TerminalSize::DEFAULT
+        );
+        assert_eq!(
+            terminal_size_or_default(Ok((120, 40))),
+            TerminalSize {
+                rows: 40,
+                cols: 120
+            }
+        );
+    }
 
     #[test]
     fn exit_codes_pass_through_and_the_rest_are_named() {
