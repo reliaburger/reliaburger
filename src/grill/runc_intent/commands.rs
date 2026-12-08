@@ -65,6 +65,22 @@ impl RoleExecution {
     }
 }
 
+impl RoleExecution {
+    /// Start a streaming exec through the captured owner (#710). The
+    /// returned session holds the owner socket; dropping it kills the
+    /// command.
+    pub(crate) async fn attach(
+        &self,
+        command: &[String],
+        request: &crate::grill::exec_stream::AttachRequest,
+    ) -> io::Result<crate::grill::exec_stream::ExecSession> {
+        self.commands
+            .attach(&self.id, command, request)
+            .await
+            .map_err(io::Error::other)
+    }
+}
+
 impl IntentClaim {
     /// Attach short runtime mutations to this exact published generation.
     /// The Bun executable provides the independent foreground command owner.

@@ -2356,5 +2356,35 @@
     "function": "gitops_demo_syncs_a_repository_and_leaves_applied_apps_alone",
     "binary": "reliaburger::demos",
     "test": "gitops_demo_syncs_a_repository_and_leaves_applied_apps_alone"
+  },
+  {
+    "source": "tests/runc_exec.rs",
+    "function": "runc_exec_with_tty_reports_a_terminal",
+    "binary": "reliaburger::runc_exec",
+    "test": "runc_exec_with_tty_reports_a_terminal"
+  },
+  {
+    "source": "tests/runc_exec.rs",
+    "function": "runc_exec_resize_reaches_the_container",
+    "binary": "reliaburger::runc_exec",
+    "test": "runc_exec_resize_reaches_the_container"
+  },
+  {
+    "source": "tests/runc_exec.rs",
+    "function": "runc_exec_pipes_stdin_and_passes_the_exit_code",
+    "binary": "reliaburger::runc_exec",
+    "test": "runc_exec_pipes_stdin_and_passes_the_exit_code"
+  },
+  {
+    "source": "tests/runc_exec.rs",
+    "function": "closing_a_runc_session_kills_the_command",
+    "binary": "reliaburger::runc_exec",
+    "test": "closing_a_runc_session_kills_the_command"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "exec_attach_through_the_relay_reaches_another_node",
+    "binary": "reliaburger::placement",
+    "test": "exec_attach_through_the_relay_reaches_another_node"
   }
 ]

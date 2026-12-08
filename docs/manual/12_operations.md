@@ -538,6 +538,35 @@ your own unit, copy `OOMScoreAdjust=-900` from
 [Linux servers](https://github.com/reliaburger/reliaburger/blob/main/docs/linux-servers.md);
 without it Bun runs at 0 and can lose to any daemon that asked for less.
 
+### Small devices
+
+Bun locks the code pages it has run into memory. Without the lock, a node
+short of memory has the kernel drop pages of Bun's own code and read them back
+from disk when they next run, and Bun's agent loop stalls while it waits. The
+lock costs memory the kernel can't reclaim: about 100 MB on a 2 GB node,
+measured in the 0.3.6 rehearsal, which is 5% of the machine.
+
+On a node where that 100 MB matters more than the stalls, turn the lock off:
+
+```toml
+[node]
+lock_code_in_memory = false
+```
+
+Bun says so once at startup (`bun: not locking its code in memory`). The
+trade-off is the stalls: under memory pressure, agent-loop turns can run long
+again, and the loop-stall watchdog may write snapshots to the journal.
+
+Keeping the lock and raising the memory alerts is the other way. Every alert
+threshold is in `[alerts.thresholds]` ([alerts](04_observability.md#alerts));
+on a fleet of 2 GB nodes, for example:
+
+```toml
+[alerts.thresholds]
+memory_high = 90
+oom_risk = 97
+```
+
 ## GitOps
 
 Point the config at a repository and the council leader keeps the cluster in

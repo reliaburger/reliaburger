@@ -51,7 +51,7 @@ Reading the cluster:
 | `upgrade status` | `scope` (`cluster` or `node`) and the run record as the node keeps it, under `state` |
 | `verify` | the `verdict` (`verified`, `mismatch`, `unknown`), the `reasons`, each node's and `relish`'s `sha256`, `published_sha256`, `hash` and `signature` checks, the `metadata` sources and the `trusted_keys` |
 | `secret pubkey` | `public_key`, and the `namespace` it belongs to |
-| `exec` | `exit_code` and the command's `output`, an `untrusted` object; relish still exits with that code |
+| `exec` | `exit_code` and the command's `output`, an `untrusted` object; relish still exits with that code. Always the one-shot exec: `-i` and `-t` are refused |
 | `port-forward` | once it listens: `local_address`, `namespace`, `app`, `instance`, `node` and `port`; then it serves until stopped |
 
 Changing it:
@@ -125,8 +125,9 @@ asks you to compare each machine's claim key with its console), or serve or
 listen until stopped (`netboot`, `machines logs`), so there's nothing to print as data. Bare `relish -o json` is
 `relish -o json tui`, so it refuses too. `setup --quickstart` and `setup
 --ssh` aren't among them: they never ask, so they print what they built, and
-an agent that ran them can quote it. `exec` isn't one of them either: it runs a
-command once, with no stdin and no terminal, and prints what it said. Nor is
+an agent that ran them can quote it. `exec` isn't one of them either: with
+`-o json` it runs a command once, with no stdin and no terminal, and prints
+what it said, where a person at a terminal gets the output as it comes. Nor is
 `port-forward`: it prints where it listens and what it reaches, as data, then
 serves until it's stopped. `-f` on
 `logs` refuses `-o json` until a followed line carries its time and stream.
@@ -421,7 +422,7 @@ builds for tests and is ignored in a release build.
 
 | Section | For |
 |---------|-----|
-| `[node]` | `name` (one DNS label: 1 to 63 lowercase letters, digits and `-`, not starting or ending with `-`; default `node-<gossip_port>`), `labels` (matched by `placement`), `loop_stall_snapshot_ms` (750: when one turn of Bun's agent loop runs this long, a watchdog thread writes a snapshot of every Bun thread to the journal, starting `bun: agent loop stalled`; at most ten an hour; `0` turns it off) |
+| `[node]` | `name` (one DNS label: 1 to 63 lowercase letters, digits and `-`, not starting or ending with `-`; default `node-<gossip_port>`), `labels` (matched by `placement`), `loop_stall_snapshot_ms` (750: when one turn of Bun's agent loop runs this long, a watchdog thread writes a snapshot of every Bun thread to the journal, starting `bun: agent loop stalled`; at most ten an hour; `0` turns it off), `lock_code_in_memory` (true: Bun locks the code pages it has run in memory, so memory pressure can't stall its loop; it pins about 100 MB; see `operations`, "Small devices") |
 | `[cluster]` | `name`, `join`, ports, `council_size` (unset: the council grows to seven voters; an odd number from 1 to 7 caps it lower; only the node that bootstraps the cluster reads it), `environment` (a free-form tag such as `"production"`, descriptive only: safety gates read `[testing] safety_class`), `[cluster.backup]` (see `operations`) |
 | `[storage]` | data directories, `allowed_host_paths`, `audit_max_bytes` (see `security`), `[storage.snapshots]` (see `images-and-volumes`) |
 | `[resources]` | CPU and memory held back for the node itself: `reserved_cpu` (`"500m"`, or `"0.5"` cores), `reserved_memory` (`"512Mi"`); `gpu_enabled` (true: detect NVIDIA GPUs at startup); `profile` (`"standard"`, or `"lite"` for a 1 GiB node: a smaller metrics buffer; `relish setup --profile lite` writes it with 60 s metrics intervals) |
@@ -432,7 +433,7 @@ builds for tests and is ignored in a release build.
 | `[images]` | registry, storage caps (`max_storage`, unlimited by default; `max_files`, 65,536 by default), pull-through cache, mirrors, trust policy and upstream rules (see `security`), builds (`build_timeout_secs`, `max_context_bytes`, `build_cache_max_bytes`: 100 GiB, 2 GiB on a quickstart, 1 GiB on an appliance; see `images-and-volumes`), `registry_bind` (`"127.0.0.1"`: the address the registry listens on; a clustered node's explicit bind must cover its advertised address), `p2p_concurrency` (4 layers fetched at once per peer-to-peer pull), `pull_through` (true: external images go through the cluster's cache, so a later pull anywhere comes from a peer), `cache_recheck_secs` (3600: how long a cached upstream image is served before Pickle checks whether its tag moved) |
 | `[metrics]` | `collection_interval_secs` (10, not 0: node and process metrics), `scrape_interval_secs` (30: static `scrape_targets`), `app_scrape_interval_secs` (10, not 0: apps that declare `metrics`), `alerts_enabled` (true: evaluate the built-in alerts), `rollup_interval_secs` (60, not 0: how often rollups go to the council), `rollup_retention_hours` (24: how long council members keep them), `export_path` (unset; a path, `file://`, `s3://` or `gs://` URL for Parquet export), and retention and storage (see `observability`) |
 | `[logs]` | retention, storage and export (see `observability`) |
-| `[alerts]` | `evaluation_interval_secs` (30, not 0: how often the alert rules run), and webhook destinations (see `observability`) |
+| `[alerts]` | `evaluation_interval_secs` (30, not 0: how often the alert rules run), webhook destinations, and `[alerts.thresholds]`: `cpu_throttle` (90), `oom_risk` (95), `memory_high` (85, at most `oom_risk`) and `disk_high` (80), each a percentage above 0 and at most 100 (see `observability`) |
 | `[gitops]` | see `operations` |
 | `[upgrades]` | see `operations`; `binary_dir` (unset: the directory of the running binary, which holds the versioned binaries and the `bun` symlink), `boot_grace_secs` (30: how long a new binary must stay up after it answers `/v1/version` before the upgrade counts), `gossip_rejoin_secs` (60: how long it has to rejoin gossip, in a cluster, or to lead its own council if it had no live peer when the upgrade started), `max_boot_attempts` (2, not 0: boots on the new version before Bun reverts) |
 | `[smoker]`, `[testing]` | fault durations, `default_duration_secs` (600) and `max_duration_secs` (3600), where `0 < default <= max <= 86400`, and the fault and test policy (see `chaos`), including `[testing] max_lease_seconds` (3600, at most 86400: the longest test lease this node issues) |
@@ -514,9 +515,18 @@ prints a failed envelope with `"command": "local status"` and `error.code`
 
 `relish exec` exits with the remote command's own exit code, so
 `relish exec web ls /ready` works in a shell `if`. It exits `1` when it
-can't run the command at all, with an `error:` line on stderr.
-It prints at most 1 MiB of the command's output; longer output is cut and
-ends with the line `[output cut at 1 MiB]`.
+can't run the command at all, with an `error:` line on stderr, and when a
+signal killed the command, with a line saying so. It exits `130` when you end
+a session without a terminal with Ctrl-C. With `-o json` it prints at most
+1 MiB of the command's output; longer output is cut and ends with the line
+`[output cut at 1 MiB]`. A session streams everything.
+
+| `relish exec` flag | What it does |
+|---|---|
+| `-i`, `--interactive` | Send your stdin to the command; its end is the command's end of input |
+| `-t`, `--tty` | Give the command a terminal of your terminal's size; with `-i`, your terminal goes raw for the session. Needs stdin to be a terminal |
+| `--instance NAME` | Run in this instance. Without it: an instance on the node you're connected to, or else on the lowest-named node with one |
+| `--namespace NS` | The app's namespace (default `default`) |
 
 `relish port-forward` (0.3.6, not in 0.3.5) exits `0` when you stop it with Ctrl-C, and `1` with
 `error: the forward has closed: ...` when its instance stops or is replaced.
@@ -603,7 +613,7 @@ See [deploy an app](01_deploy-an-app.md) and [writing a controller](15_writing-a
 - `relish status`: Is the cluster all right? One screen: a verdict, then one line per part of the cluster with the command that lists the detail
 - `relish apps [NAME]`: List apps with their state, problems first; with NAME, that app's instances
 - `relish inspect <NAME>`: Show every instance of an app across the cluster, with its node
-- `relish exec <APP> [COMMAND]...`: Run a command once inside a running instance and exit with its exit code. Not interactive: no stdin and no terminal
+- `relish exec <APP> [COMMAND]...`: Run a command inside a running instance, streaming its output, and exit with its exit code. `-it` gives it your terminal: `relish exec -it web -- sh` is a shell
 - `relish deploy <PATH>`: Trigger a rolling deploy for an app
 - `relish cancel-deploy <OPERATION_ID>`: Cancel a node-local deploy and wait for its current work to finish
 - `relish history <APP>`: Show deploy history for an app, from every node

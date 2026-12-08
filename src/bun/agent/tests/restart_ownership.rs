@@ -543,7 +543,7 @@ async fn a_replica_never_healthy_without_its_identity_is_restarted_not_failed() 
     // for the identity while the replica waits, the leader signs, and the
     // app's first healthy probe makes it Running.
     agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
-    agent.check_identity_rotation();
+    agent.check_identity_rotation(None);
     assert_eq!(
         agent.identity_signings.len(),
         1,

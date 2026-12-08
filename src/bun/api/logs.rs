@@ -1146,7 +1146,7 @@ pub(super) async fn logs_cross_node_handler(
         match fan_out_query(
             &log_query,
             &nodes,
-            state.cluster_http.client(),
+            &state.cluster_http.client(),
             timeout,
             state.service_token.as_deref(),
         )

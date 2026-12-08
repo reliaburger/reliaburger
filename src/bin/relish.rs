@@ -803,9 +803,24 @@ enum Command {
     /// a counter's rate, a histogram's mean. With --name, one line per
     /// instance with a sparkline.
     Metrics(Box<MetricsOptions>),
-    /// Run a command once inside a running instance and exit with its exit
-    /// code. Not interactive: no stdin and no terminal.
+    /// Run a command inside a running instance, streaming its output, and
+    /// exit with its exit code. `-it` gives it your terminal:
+    /// `relish exec -it web -- sh` is a shell.
+    ///
+    /// With `-o json` the command runs once, without stdin or a terminal,
+    /// and its output comes back when it exits.
     Exec {
+        /// Send your stdin to the command.
+        #[arg(short = 'i', long)]
+        interactive: bool,
+        /// Give the command a terminal; your own goes into raw mode, so
+        /// Ctrl-C and Ctrl-D reach the command. Needs stdin to be a terminal.
+        #[arg(short = 't', long)]
+        tty: bool,
+        /// Run in this instance (see `relish inspect APP`) instead of any
+        /// running one.
+        #[arg(long)]
+        instance: Option<String>,
         /// App name.
         app: String,
         /// Namespace the app lives in (as derived by `compile` from its
@@ -2868,10 +2883,22 @@ async fn main() -> ExitCode {
             .await
         }
         Command::Exec {
+            interactive,
+            tty,
+            ref instance,
             ref app,
             ref command,
             ref namespace,
-        } => return finish_outcome(commands::exec(app, command, namespace, cli.output).await),
+        } => {
+            let options = commands::ExecOptions {
+                stdin: interactive,
+                tty,
+                instance: instance.clone(),
+            };
+            return finish_outcome(
+                commands::exec(app, command, namespace, &options, cli.output).await,
+            );
+        }
         Command::PortForward {
             ref target,
             ref ports,
@@ -6169,6 +6196,60 @@ mod tests {
         );
         let cli = parse(&["relish", "exec", "web", "--namespace", "team-a", "sh"]).unwrap();
         assert!(matches!(cli.command, Command::Exec { namespace, .. } if namespace == "team-a"));
+    }
+
+    #[test]
+    fn exec_flags_parse_like_docker() {
+        let cli = parse(&["relish", "exec", "-it", "web", "--", "sh"]).unwrap();
+        match cli.command {
+            Command::Exec {
+                interactive,
+                tty,
+                instance,
+                app,
+                command,
+                ..
+            } => {
+                assert!(interactive && tty);
+                assert_eq!(instance, None);
+                assert_eq!(app, "web");
+                assert_eq!(command, vec!["sh"]);
+            }
+            _ => panic!("expected Exec command"),
+        }
+        let cli = parse(&[
+            "relish",
+            "exec",
+            "-i",
+            "--instance",
+            "default__web-1",
+            "web",
+            "cat",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Exec {
+                interactive,
+                tty,
+                instance,
+                command,
+                ..
+            } => {
+                assert!(interactive && !tty);
+                assert_eq!(instance.as_deref(), Some("default__web-1"));
+                assert_eq!(command, vec!["cat"]);
+            }
+            _ => panic!("expected Exec command"),
+        }
+        // A flag after the app belongs to the command, as with `docker exec`.
+        let cli = parse(&["relish", "exec", "web", "ls", "-t"]).unwrap();
+        match cli.command {
+            Command::Exec { tty, command, .. } => {
+                assert!(!tty);
+                assert_eq!(command, vec!["ls", "-t"]);
+            }
+            _ => panic!("expected Exec command"),
+        }
     }
 
     #[test]
