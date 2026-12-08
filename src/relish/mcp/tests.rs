@@ -52,8 +52,8 @@ enum FakeCommand {
         #[arg(long)]
         app: Option<String>,
     },
-    /// Draft a bug report.
-    Report,
+    /// Wire up the agents on this machine.
+    Setup,
     /// Build and try a fix.
     Patch,
     /// Can the cluster take the latest release?
@@ -175,7 +175,6 @@ fn the_exclusions_are_the_commands_that_write_build_or_reach_past_the_cluster() 
         excluded,
         [
             "source extract",
-            "report",
             "patch",
             "upgrade-check",
             "verify",
@@ -196,7 +195,7 @@ fn the_exclusions_are_the_commands_that_write_build_or_reach_past_the_cluster() 
     }
     // The stand-in has four of them; none comes through.
     let offered = names(&fake_tools());
-    for excluded in ["source_extract", "report", "patch", "upgrade_check"] {
+    for excluded in ["source_extract", "setup", "patch", "upgrade_check"] {
         assert!(!offered.iter().any(|name| name == excluded), "{excluded}");
     }
 }
@@ -438,8 +437,9 @@ fn every_real_tool_is_read_only_closed_world_and_not_excluded() {
         );
         assert_eq!(annotations.open_world_hint, Some(false), "{}", spec.command);
     }
+    // `report` (#2794) is the fifteenth.
     assert!(
-        tools.len() < 15,
+        tools.len() <= 15,
         "MCP clients slow down past about 15 tools"
     );
 }
@@ -522,7 +522,9 @@ fn model_facing_bytes(tools: &[Tool]) -> usize {
 /// The 14 tools cost a small model about 3,000 tokens on every turn
 /// (#1687): 11,369 bytes before the first trim, 9,872 after. A new tool or
 /// a longer description has to fit under this, or raise it deliberately.
-const MODEL_FACING_CEILING: usize = 10 * 1024;
+/// Raised from 10 KiB for `report` (#2794), whose form fields are about
+/// 2 KiB: an MCP-only agent couldn't draft a report at all without it.
+const MODEL_FACING_CEILING: usize = 12 * 1024;
 
 /// The whole `tools/list` answer, output schemas and annotations included:
 /// 88,998 bytes before the first trim. Most of it is the output schemas,
@@ -1392,13 +1394,7 @@ fn propose_adds_exactly_the_proposing_tools() {
         }
     }
     // The rest stay out.
-    for excluded in [
-        "patch_init",
-        "setup",
-        "report",
-        "source_extract",
-        "upgrade_check",
-    ] {
+    for excluded in ["patch_init", "setup", "source_extract", "upgrade_check"] {
         assert!(!proposing.iter().any(|name| name == excluded), "{excluded}");
     }
 }
@@ -1972,4 +1968,120 @@ async fn token_management_falls_over_when_the_node_it_started_on_goes_down() {
         .unwrap();
     assert_eq!(saved.last_answered, Some(second), "node 2 is remembered");
     still_up.cancel();
+}
+
+// ---------------------------------------------------------------------------
+// `report`, as a draft that writes nothing (#2794).
+
+fn report_arguments() -> serde_json::Map<String, Value> {
+    object(json!({
+        "title": "payments logs a token",
+        "what_happened": "the payments app wrote rbrg_0123abcd to stderr on wolf4",
+        "expected": "no token in the logs",
+        "not_tested": "any other app",
+        "caught_by": "test",
+        "finding": "token-in-logs",
+    }))
+}
+
+#[tokio::test]
+async fn the_report_tool_returns_the_draft_and_writes_nothing() {
+    let server = Server::new(&Selection::default()).unwrap();
+    let result = server.call("report", &report_arguments()).await.unwrap();
+    assert_ne!(result.is_error, Some(true), "{}", result_text(&result));
+    let envelope = result.structured_content.clone().unwrap();
+    let data = &envelope["data"];
+    assert_eq!(data["dir"], Value::Null);
+    let issue = data["draft"]["issue_md"].as_str().unwrap();
+    assert!(issue.contains("### What happened"), "{issue}");
+    assert!(!issue.contains("rbrg_0123abcd"), "{issue}");
+    assert_eq!(
+        data["draft"]["manifest"]["schema"],
+        "relish.agent.report-manifest/v1"
+    );
+    assert!(
+        data["draft"]["manifest"]["redactions"]["reliaburger_token"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        !std::path::Path::new("-").exists(),
+        "--out - made a directory"
+    );
+    // The post appears once, as the one step that isn't read-only.
+    let next = envelope["next"].as_array().unwrap();
+    let writes: Vec<&Value> = next
+        .iter()
+        .filter(|step| step["read_only"] != true)
+        .collect();
+    assert_eq!(writes.len(), 1, "{next:?}");
+    assert_eq!(writes[0]["read_only"], false);
+    let post = writes[0]["run"].as_str().unwrap();
+    assert!(post.starts_with("gh issue create "), "{post}");
+    let mentions = next
+        .iter()
+        .filter(|step| step["run"].as_str().unwrap().contains("gh issue create"))
+        .count();
+    assert_eq!(mentions, 1, "{next:?}");
+}
+
+#[test]
+fn the_report_tool_takes_no_file_and_no_out_directory() {
+    let tools = real_tools();
+    let report = find(&tools, "report");
+    let schema = Value::Object((*report.tool.input_schema).clone());
+    let properties = schema["properties"].as_object().unwrap();
+    for gone in ["out", "evidence", "patch"] {
+        assert!(!properties.contains_key(gone), "{gone}: {schema}");
+    }
+    assert!(
+        !schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("out"))
+    );
+    for kept in ["collect", "namespace", "title", "what_happened"] {
+        assert!(properties.contains_key(kept), "{kept}: {schema}");
+    }
+    assert!(report.returns_workload_text, "--no-logs leaves it out");
+    let annotations = report.tool.annotations.as_ref().unwrap();
+    assert_eq!(annotations.read_only_hint, Some(true));
+}
+
+#[tokio::test]
+async fn the_report_tool_refuses_local_files() {
+    let server = Server::new(&Selection::default()).unwrap();
+    let cases = [
+        ("out", json!("/tmp/report"), "fixed"),
+        ("evidence", json!(["/etc/hosts"]), "takes no argument"),
+        ("patch", json!("fix.diff"), "takes no argument"),
+        ("what_happened", json!("@/etc/hosts"), "starts with @"),
+        ("collect", json!(["@logs"]), "starts with @"),
+    ];
+    for (property, value, said) in cases {
+        let mut arguments = report_arguments();
+        arguments.insert(property.to_string(), value);
+        let result = server.call("report", &arguments).await.unwrap();
+        assert_eq!(result.is_error, Some(true), "{property}");
+        let envelope = result.structured_content.clone().unwrap();
+        assert_eq!(envelope["error"]["code"], "usage", "{property}");
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains(said), "{property}: {message}");
+    }
+}
+
+#[test]
+fn no_logs_leaves_the_report_tool_out() {
+    let server = Server::new(&Selection {
+        no_logs: true,
+        ..Selection::default()
+    })
+    .unwrap();
+    let names: Vec<String> = server
+        .tools()
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert!(!names.contains(&"report".to_string()), "{names:?}");
 }

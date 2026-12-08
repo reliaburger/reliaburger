@@ -1300,6 +1300,29 @@ DONE TOTAL`. A member that didn't answer is a `warning: history incomplete: …`
 line on stderr, so `-o json` stays parseable. Scale events, restarts, alerts
 and actors, and `--since`, are **planned — not yet implemented**.
 
+**`relish agent report`**
+
+Drafts a redacted bug report for a human to post; it never posts. The
+`relish agent` commands are specified in the manual's agent chapter, which
+`relish agent guide` prints; what follows is the report's shape.
+
+- **Out:** `issue.md` (one `###` section per field of the agent-drafted issue
+  form), `bundle.json` (the redacted evidence) and `MANIFEST.json` (every
+  item, its size, and each redaction rule's count), written into `--out`,
+  which must be new or empty. `--out -` writes nothing and returns the three
+  in the envelope as `data.draft` (#2794).
+- **Evidence:** `--evidence FILE` (`-` is standard input, refused when it's a
+  terminal), and `--collect logs=APP | diagnose[=APP] | timeline=APP`, which
+  runs that read-only `relish agent` command in the same process, against the
+  cluster, and redacts its envelope like a file (#2793). `logs=APP` keeps the
+  app's log lines; every other workload log line stays out without
+  `--include-logs`. `--namespace` names the apps' namespace.
+- **Network:** only `--collect`'s read-only cluster requests. Nothing goes to
+  GitHub: the `gh` search and post commands are `next` steps, and the post is
+  `read_only: false`.
+- **Over MCP:** a tool with `out` pinned to `-`, and no `evidence`, `patch`
+  or `@file` text (`tools::NARROWED`), so it reads and writes no local file.
+
 #### Interactive Commands
 
 **`relish exec [-i] [-t] [--instance NAME] <app> [--] <cmd...>`**
@@ -1319,8 +1342,10 @@ node runs it in exactly that instance or answers `404`.
 **One-shot (`-o json`, and agents).** `POST /v1/exec/{app}/{namespace}` with
 `{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`
 with `{"output", "exit_code"}` whatever the code, and relish exits with that
-code (D34). Only failing to run the command is an HTTP error: `404` when no
-instance is running, `504` when it outlives its limit, `500` otherwise. The
+code (D34). Only failing to run the command is an HTTP error: `404` when this
+node runs no running instance (the message names the node, then the nodes the
+app is placed on or that it's stopped, from its copy of the desired state,
+#2764), `504` when it outlives its limit, `500` otherwise. The
 limit is `timeout_seconds`, held between 1 s and five minutes; without one it's
 five minutes. `relish test` asks for at most 55 s (#2128). The MCP server and
 `relish agent` use this path, and `relish -o json exec` refuses `-i` and `-t`.
@@ -1588,7 +1613,8 @@ green skip. Full profiles fail on a skipped required case, any `Fail`, any
 `Unknown`, or unconfirmed cleanup.
 
 A node's `POST /v1/exec` runs only in that node's own instances, and answers
-`404` ("app … not found in namespace …") for an app that runs on another node.
+`404` ("no running instance of app … in namespace … on node …", then the nodes
+the app is placed on) for an app that runs on another node (#2764).
 So a case that execs into a workload never sends it to the entry node blindly:
 it finds the node running the instance from each node's `/v1/status`
 (`TestContext::node_running`, or `exec_in_workload`, which does both) and execs

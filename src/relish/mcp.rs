@@ -12,7 +12,9 @@
 //! It speaks over stdin and stdout only. There's no network listener, no
 //! write tool and no tool that reaches anything but the cluster API the
 //! current `relish` context points at; [`tools::EXCLUDED`] lists the
-//! commands left out and why. Authorisation stays in `bun`: the server is
+//! commands left out and why, and [`tools::NARROWED`] the ones offered with
+//! fewer arguments, such as `report`, which drafts into the answer and
+//! writes nothing. Authorisation stays in `bun`: the server is
 //! one more API client with the caller's token.
 //!
 //! The protocol comes from `rmcp`, the official Rust SDK, with only its
