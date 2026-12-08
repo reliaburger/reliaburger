@@ -39,7 +39,7 @@ pub const REPOSITORY_URL: &str = "https://github.com/reliaburger/reliaburger";
 /// `relish agent source`'s own flags and its subcommand.
 #[derive(Debug, Clone, clap::Args)]
 pub struct SourceOptions {
-    /// Don't ask the cluster which commit its nodes run.
+    /// Skip asking which commit the nodes run.
     #[arg(long, global = true)]
     pub offline: bool,
 
@@ -57,8 +57,8 @@ pub enum SourceCommand {
     Tree {
         /// Only paths under this one, e.g. `src/relish`.
         prefix: Option<String>,
-        /// Roll up everything deeper than this many levels below the prefix
-        /// into one entry per directory.
+        /// Roll up paths deeper than this many levels below the prefix, one
+        /// entry per directory.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         depth: Option<u32>,
     },

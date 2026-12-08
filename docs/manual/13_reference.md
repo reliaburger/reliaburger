@@ -127,7 +127,10 @@ listen until stopped (`netboot`, `machines logs`), so there's nothing to print a
 --ssh` aren't among them: they never ask, so they print what they built, and
 an agent that ran them can quote it. `exec` isn't one of them either: with
 `-o json` it runs a command once, with no stdin and no terminal, and prints
-what it said, where a person at a terminal gets the output as it comes. Nor is
+what it said, where a person at a terminal gets the output as it comes. It
+takes a deployer token with `exec` permission on the app, so an agent with a
+read-only token reads an app's configuration with `relish agent spec APP`
+(0.3.6, not in 0.3.5) instead. Nor is
 `port-forward`: it prints where it listens and what it reaches, as data, then
 serves until it's stopped. `-f` on
 `logs` refuses `-o json` until a followed line carries its time and stream.
@@ -139,7 +142,7 @@ Three commands answer "is it all right?" at three depths:
 | Command | Flags | What it shows |
 |---|---|---|
 | `relish status` | `--quick` skips `wtf`'s checks (otherwise run with a 2 s budget); `--check` sets the exit code from the verdict | one screen: a verdict (`HEALTHY`, `DEGRADED` or `DOWN`), then one line per part of the cluster, each needing attention ending in the command that shows the detail |
-| `relish apps [NAME]` | `--namespace NS`, `--unhealthy` (not running and ready), `--node NODE`, `--instances` | one row per app, problems first, then why each isn't fully running; with `NAME` or `--instances`, one row per instance with its PID, restarts and age, and its sidecars under it |
+| `relish apps [NAME]` | `--namespace NS`, `--unhealthy` (not running and ready), `--node NODE`, `--instances`, `--spec` (with `NAME`; 0.3.6, not in 0.3.5) | one row per app, problems first, then why each isn't fully running; with `NAME` or `--instances`, one row per instance with its PID, restarts and age, and its sidecars under it; with `NAME --spec`, the spec the cluster runs as TOML, every env value and secret reading `[redacted]` (a read-only token may; `-o json` adds the paths it left out) |
 | `relish nodes` | `--unhealthy` (not alive, cordoned, under disk pressure or not answering) | one row per node: gossip state, council seat, leader, version, CPU, memory and disk use, and what the scheduler allocated |
 
 An app's state in `relish apps` is, worst first, `down` (it wants replicas
@@ -684,7 +687,7 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
 - `relish agent`: Commands for LLM agents: one JSON envelope, bounded, never interactive
   - `relish agent guide`: How to use relish as an agent: the manual chapter, as Markdown sections
   - `relish agent version`: This binary's version, commit, target and cluster formats
-  - `relish agent schema [guide|version|schema|source-version|source-tree|source-grep|source-show|source-extract|logs|manual-search|manual-show|context|diagnose|explain|timeline|upgrade-check|verify|report|patch-init|patch-build|patch-test|patch-try|patch-diff|patch-apply|patch-destroy|setup|lease-take|lease-renew|lease-release|propose|proposals|withdraw|undo|status|apply|setup-remove]`: The JSON Schema of the envelope and of each command's data
+  - `relish agent schema [guide|version|schema|source-version|source-tree|source-grep|source-show|source-extract|logs|spec|manual-search|manual-show|context|diagnose|explain|timeline|upgrade-check|verify|report|patch-init|patch-build|patch-test|patch-try|patch-diff|patch-apply|patch-destroy|setup|lease-take|lease-renew|lease-release|propose|proposals|withdraw|undo|status|apply|setup-remove]`: The JSON Schema of the envelope and of each command's data
   - `relish agent source`: The source this binary was built from: search it, read it, extract it
     - `relish agent source version`: This binary's source: version, commit, digest, file count, and the commit every node runs
     - `relish agent source tree [PREFIX]`: Files with their size in bytes and their line count
@@ -692,10 +695,11 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
     - `relish agent source show <TARGET>`: Print up to 400 numbered lines of one file: `path` or `path:from-to`
     - `relish agent source extract <DIR>`: Write the source into a new or empty directory, as a git repository when git is installed
   - `relish agent logs <APP>`: An app's recent log lines, newest kept, each wrapped as untrusted
+  - `relish agent spec <APP>`: An app's declared and running spec, env values and secrets redacted *(0.3.6, not in 0.3.5)*
   - `relish agent manual`: The manual compiled into this binary: search it, show a section
-    - `relish agent manual search <WORDS>...`: Up to ten sections that mention every word, best first, each with a short excerpt and the `show` command that prints it
-    - `relish agent manual show <TARGET>`: One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#relish-path-can-a-reach-b`
-  - `relish agent context`: The first call: `relish status`'s screen and summary, findings, unknowns, active faults and the newest events, in one bounded answer
+    - `relish agent manual search <WORDS>...`: Up to ten sections that mention every word, best first, with excerpts
+    - `relish agent manual show <TARGET>`: One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#SECTION`
+  - `relish agent context`: The first call: the cluster's status, findings, unknowns, faults, leases, proposals and newest events
   - `relish agent diagnose`: Every finding with its evidence, read-only next steps, and pointers into the manual and the source
   - `relish agent explain [ID]`: What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal
   - `relish agent timeline`: What changed in a window: events, audit and deploys, newest first
@@ -704,18 +708,18 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
   - `relish agent report --title <TITLE> --what-happened <WHAT_HAPPENED> --expected <EXPECTED> --not-tested <NOT_TESTED> --caught-by <CAUGHT_BY> --out <OUT>`: Draft a redacted bug report for a human to post. Never posts
   - `relish agent patch`: Build, test and try a fix on a throwaway cluster
     - `relish agent patch init <DIR>`: Extract this binary's source into a new workspace, on a `patch` branch
-    - `relish agent patch build <DIR>`: Build the workspace: `relish` for this machine, `bun` and a Linux `relish` for the nodes (in the build VM on macOS). Both by default
+    - `relish agent patch build <DIR>`: Build the workspace's `relish` for this machine and `bun` for the nodes (in the build VM on macOS)
     - `relish agent patch test <DIR> [FILTER]`: Run the portable test suite in the workspace, optionally filtered
     - `relish agent patch try <DIR>`: Boot a throwaway cluster from the workspace's binaries, with its own `RELIABURGER_HOME`
     - `relish agent patch diff <DIR>`: The change against the extracted source, and the tests that ran
-    - `relish agent patch apply <DIR> <DIFF>`: Apply a unified diff to the workspace, matching each hunk by its lines rather than its header's counts. All or nothing
-    - `relish agent patch destroy [DIR]`: Remove the workspace's throwaway cluster, or every one with `--all`. The workspace and its source stay
+    - `relish agent patch apply <DIR> <DIFF>`: Apply a unified diff to the workspace, all or nothing, matching hunks by their lines
+    - `relish agent patch destroy [DIR]`: Remove the workspace's throwaway cluster, or every one with `--all`
   - `relish agent setup [claude-code|codex|cursor|vscode|goose|gemini]...`: Wire Reliaburger into the AI agents on this machine. Shows the diff; writes only with --yes
   - `relish agent lease`: Take, renew or release a lease on an app or a namespace
     - `relish agent lease take <app|namespace> <NAME>`: Take a lease before changing an app or a namespace, or renew yours
     - `relish agent lease renew <app|namespace> <NAME>`: Extend a lease you hold
     - `relish agent lease release <app|namespace> <NAME>`: Give up a lease you hold
-  - `relish agent propose --reason <REASON> <apply|scale|rollback|stop|delete|restart|cancel-deploy|clear-fault> <TARGET>`: Propose a change for a person to approve: apply, scale, rollback, stop or delete. Shows the summary, blast radius and undo command
+  - `relish agent propose --reason <REASON> <apply|scale|rollback|stop|delete|restart|cancel-deploy|clear-fault> <TARGET>`: Propose a change for a person to approve, with its blast radius and undo command
   - `relish agent proposals [ID]`: Proposals you can see, newest first; one when given its number
   - `relish agent withdraw <ID>`: Withdraw a pending proposal you made
   - `relish agent undo --reason <REASON> <ID>`: Propose undoing an applied proposal, for a person to approve

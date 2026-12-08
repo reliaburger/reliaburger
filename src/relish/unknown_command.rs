@@ -57,6 +57,7 @@ pub const READ_ONLY_AGENT_COMMANDS: &[&str] = &[
     "manual",
     "schema",
     "source",
+    "spec",
     "timeline",
     "upgrade-check",
     "verify",

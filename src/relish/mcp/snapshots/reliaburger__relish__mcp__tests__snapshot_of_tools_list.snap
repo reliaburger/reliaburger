@@ -17,13 +17,12 @@ expression: listed_for_snapshot(server.tools())
       "properties": {
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
         },
         "section": {
-          "description": "Only this section, by its id in `contents` (such as `the-envelope`) or its heading",
+          "description": "Only this section: its id in `contents` (`the-envelope`), its heading, or a command it explains (`report`)",
           "type": "string"
         }
       },
@@ -90,7 +89,6 @@ expression: listed_for_snapshot(server.tools())
       "properties": {
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
@@ -151,117 +149,6 @@ expression: listed_for_snapshot(server.tools())
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": true,
-      "title": "relish agent schema"
-    },
-    "description": "The JSON Schema of the envelope and of each command's data",
-    "inputSchema": {
-      "additionalProperties": false,
-      "properties": {
-        "command": {
-          "description": "Only this command's data schema",
-          "enum": [
-            "guide",
-            "version",
-            "schema",
-            "source-version",
-            "source-tree",
-            "source-grep",
-            "source-show",
-            "source-extract",
-            "logs",
-            "manual-search",
-            "manual-show",
-            "context",
-            "diagnose",
-            "explain",
-            "timeline",
-            "upgrade-check",
-            "verify",
-            "report",
-            "patch-init",
-            "patch-build",
-            "patch-test",
-            "patch-try",
-            "patch-diff",
-            "patch-apply",
-            "patch-destroy",
-            "setup",
-            "lease-take",
-            "lease-renew",
-            "lease-release",
-            "propose",
-            "proposals",
-            "withdraw",
-            "undo",
-            "status",
-            "apply",
-            "setup-remove"
-          ],
-          "type": "string"
-        },
-        "max_bytes": {
-          "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
-          "maximum": 131072,
-          "minimum": 1024,
-          "type": "integer"
-        }
-      },
-      "type": "object"
-    },
-    "name": "schema",
-    "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
-      "properties": {
-        "command": {
-          "type": "string"
-        },
-        "data": "<relish agent schema data schema>",
-        "error": {
-          "description": "Why the command couldn't answer: code, message, endpoint, status, hint.",
-          "type": "object"
-        },
-        "next": {
-          "description": "Commands worth running next, each with run, why and read_only.",
-          "type": "array"
-        },
-        "ok": {
-          "type": "boolean"
-        },
-        "relish": {
-          "description": "The build of relish that answered.",
-          "type": "object"
-        },
-        "schema": {
-          "const": "relish.agent/v1"
-        },
-        "truncated": {
-          "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
-          "type": "boolean"
-        },
-        "warnings": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "schema",
-        "command",
-        "ok",
-        "relish"
-      ],
-      "type": "object"
-    },
-    "title": "relish agent schema"
-  },
-  {
-    "annotations": {
-      "destructiveHint": false,
-      "idempotentHint": true,
-      "openWorldHint": false,
-      "readOnlyHint": true,
       "title": "relish agent source version"
     },
     "description": "This binary's source: version, commit, digest, file count, and the commit every node runs",
@@ -270,13 +157,12 @@ expression: listed_for_snapshot(server.tools())
       "properties": {
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
         },
         "offline": {
-          "description": "Don't ask the cluster which commit its nodes run",
+          "description": "Skip asking which commit the nodes run",
           "type": "boolean"
         }
       },
@@ -342,18 +228,17 @@ expression: listed_for_snapshot(server.tools())
       "additionalProperties": false,
       "properties": {
         "depth": {
-          "description": "Roll up everything deeper than this many levels below the prefix into one entry per directory",
+          "description": "Roll up paths deeper than this many levels below the prefix, one entry per directory",
           "type": "integer"
         },
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
         },
         "offline": {
-          "description": "Don't ask the cluster which commit its nodes run",
+          "description": "Skip asking which commit the nodes run",
           "type": "boolean"
         },
         "prefix": {
@@ -433,7 +318,6 @@ expression: listed_for_snapshot(server.tools())
         },
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
@@ -444,15 +328,15 @@ expression: listed_for_snapshot(server.tools())
           "type": "integer"
         },
         "offline": {
-          "description": "Don't ask the cluster which commit its nodes run",
+          "description": "Skip asking which commit the nodes run",
           "type": "boolean"
         },
         "path": {
-          "description": "Only files whose repository-relative path matches this glob: `*` and `?` within a path segment, `**` across them. A glob without `/` matches file names, and a directory matches everything under it",
+          "description": "Only files matching this glob (`**` crosses directories); one without `/` matches file names, a directory everything under it",
           "type": "string"
         },
         "pattern": {
-          "description": "A Rust regular expression (the `regex` crate's syntax), matched against one line at a time",
+          "description": "A Rust regular expression (`regex` crate syntax), matched one line at a time",
           "type": "string"
         }
       },
@@ -522,13 +406,12 @@ expression: listed_for_snapshot(server.tools())
       "properties": {
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
         },
         "offline": {
-          "description": "Don't ask the cluster which commit its nodes run",
+          "description": "Skip asking which commit the nodes run",
           "type": "boolean"
         },
         "target": {
@@ -614,12 +497,11 @@ expression: listed_for_snapshot(server.tools())
         },
         "line_bytes": {
           "default": 512,
-          "description": "The longest a line may be, in bytes (at least 64); longer ones are cut and end in `…[cut]`",
+          "description": "Longest line in bytes (at least 64); a longer one ends in `…[cut]`",
           "type": "integer"
         },
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
@@ -710,15 +592,94 @@ expression: listed_for_snapshot(server.tools())
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": true,
+      "title": "relish agent spec"
+    },
+    "description": "An app's declared and running spec, env values and secrets redacted",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "description": "The app whose spec to read",
+          "type": "string"
+        },
+        "max_bytes": {
+          "default": 8192,
+          "maximum": 131072,
+          "minimum": 1024,
+          "type": "integer"
+        },
+        "namespace": {
+          "default": "default",
+          "description": "The namespace it lives in",
+          "type": "string"
+        }
+      },
+      "required": [
+        "app"
+      ],
+      "type": "object"
+    },
+    "name": "spec",
+    "outputSchema": {
+      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "data": "<relish agent spec data schema>",
+        "error": {
+          "description": "Why the command couldn't answer: code, message, endpoint, status, hint.",
+          "type": "object"
+        },
+        "next": {
+          "description": "Commands worth running next, each with run, why and read_only.",
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "relish": {
+          "description": "The build of relish that answered.",
+          "type": "object"
+        },
+        "schema": {
+          "const": "relish.agent/v1"
+        },
+        "truncated": {
+          "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
+          "type": "boolean"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema",
+        "command",
+        "ok",
+        "relish"
+      ],
+      "type": "object"
+    },
+    "title": "relish agent spec"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
       "title": "relish agent manual search"
     },
-    "description": "Up to ten sections that mention every word, best first, each with a short excerpt and the `show` command that prints it",
+    "description": "Up to ten sections that mention every word, best first, with excerpts",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
@@ -791,19 +752,18 @@ expression: listed_for_snapshot(server.tools())
       "readOnlyHint": true,
       "title": "relish agent manual show"
     },
-    "description": "One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#relish-path-can-a-reach-b`",
+    "description": "One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#SECTION`",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
         },
         "target": {
-          "description": "A chapter (its short name, part of it, or part of its title), optionally followed by `#` and a section's anchor",
+          "description": "A chapter (its short name or part of its title), optionally with `#` and a section's anchor",
           "type": "string"
         }
       },
@@ -867,7 +827,7 @@ expression: listed_for_snapshot(server.tools())
       "readOnlyHint": true,
       "title": "relish agent context"
     },
-    "description": "The first call: `relish status`'s screen and summary, findings, unknowns, active faults and the newest events, in one bounded answer",
+    "description": "The first call: the cluster's status, findings, unknowns, faults, leases, proposals and newest events",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -878,7 +838,6 @@ expression: listed_for_snapshot(server.tools())
         },
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
@@ -951,7 +910,6 @@ expression: listed_for_snapshot(server.tools())
         },
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
@@ -1024,7 +982,6 @@ expression: listed_for_snapshot(server.tools())
         },
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
@@ -1035,7 +992,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "string"
         },
         "placement": {
-          "description": "Why this instance is on its node, or why it has none",
+          "description": "Why this instance (`web-0`) is on its node, or has none; for an app (`web`), every replica",
           "type": "string"
         },
         "refusal": {
@@ -1047,7 +1004,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "string"
         },
         "rules": {
-          "description": "Every decision rule: what it means, its evidence and where it's decided. Reads only this binary",
+          "description": "Every decision rule: meaning, evidence and where it's decided. Reads only this binary",
           "type": "boolean"
         }
       },
@@ -1123,7 +1080,6 @@ expression: listed_for_snapshot(server.tools())
         },
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
@@ -1255,7 +1211,6 @@ expression: listed_for_snapshot(server.tools())
         },
         "max_bytes": {
           "default": 8192,
-          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
           "maximum": 131072,
           "minimum": 1024,
           "type": "integer"
