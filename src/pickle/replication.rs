@@ -545,7 +545,7 @@ impl super::api::PickleState {
                 repository: repository.to_string(),
                 tag: digest.to_string(),
             })?;
-        let timeout = Duration::from_secs(30);
+        let limits = super::pull::PeerTransferLimits::default();
         for blob in manifest.referenced_digests() {
             let mut copied = false;
             let mut last_error = None;
@@ -556,7 +556,7 @@ impl super::api::PickleState {
                         repository,
                         blob,
                         client,
-                        timeout,
+                        limits,
                         Some(access.clone()),
                     )
                     .await
@@ -780,7 +780,10 @@ mod tests {
             &digest,
             &store,
             &client,
-            timeout,
+            super::super::pull::PeerTransferLimits {
+                idle: timeout,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();

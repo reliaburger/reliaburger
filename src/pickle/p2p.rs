@@ -119,7 +119,7 @@ pub(crate) async fn pull_layers_parallel(
     access: &super::lease::RegistryWriteAccess,
     client: &reqwest::Client,
     concurrency: usize,
-    timeout: Duration,
+    limits: super::pull::PeerTransferLimits,
 ) -> Result<(), PickleError> {
     let concurrency = concurrency.max(1);
     let mut queue = plan.fetches.into_iter();
@@ -141,7 +141,7 @@ pub(crate) async fn pull_layers_parallel(
                         &repository,
                         &fetch.digest,
                         &client,
-                        timeout,
+                        limits,
                         Some(access),
                     )
                     .await;
@@ -179,7 +179,7 @@ pub(crate) async fn pull_layers_parallel(
                     repository,
                     &digest,
                     client,
-                    timeout,
+                    limits,
                     Some(access.clone()),
                 )
                 .await
@@ -444,7 +444,7 @@ impl ClusterSource {
             &access,
             &self.client,
             self.concurrency,
-            Duration::from_secs(30),
+            super::pull::PeerTransferLimits::default(),
         )
         .await?;
 
