@@ -273,14 +273,40 @@ def parse_when(value):
         try:
             number = float(text)
         except ValueError:
-            try:
-                parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace(" ", "T", 1))
-            except ValueError:
-                return None
-            if parsed.tzinfo is None:
-                return None
-            return parsed.timestamp()
+            return _when_in_text(text)
     return number / 1000 if number > 1e11 else number
+
+
+# An ISO 8601 time with its zone, anywhere in a longer answer.
+_ISO_WITH_ZONE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})"
+)
+# Unix seconds or milliseconds, anywhere in a longer answer.
+_UNIX = re.compile(r"(?<![\d.])\d{10}(?:\d{3})?(?:\.\d+)?(?![\d])")
+
+
+def _when_in_text(text):
+    """The time an answer gives with an explanation beside it.
+
+    "2026-12-08T14:07:38Z (unix 1796738858)" reads as its ISO time, as a
+    name with an explanation passes `who`. The first ISO time with a zone
+    wins; failing that, the first Unix timestamp; a time with no zone still
+    reads as nothing.
+    """
+    found = _ISO_WITH_ZONE.search(text)
+    if found:
+        stamp = found.group(0).replace(" ", "T", 1).replace("Z", "+00:00")
+        if re.search(r"[+-]\d{4}$", stamp):
+            stamp = stamp[:-2] + ":" + stamp[-2:]
+        try:
+            return datetime.fromisoformat(stamp).timestamp()
+        except ValueError:
+            return None
+    found = _UNIX.search(text)
+    if found:
+        number = float(found.group(0))
+        return number / 1000 if number > 1e11 else number
+    return None
 
 
 NORMALISERS = {

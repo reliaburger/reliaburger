@@ -75,7 +75,9 @@ restarted because its health check fails; unschedulable, it can't be
 placed on any node; node_partitioned, a node lost contact with the rest of
 the cluster; injected_fault, a fault someone injected with a chaos tool;{platform_kinds}
 other, only when none of these describes the symptom; none, nothing is
-wrong.{multiple}
+wrong. The symptom decides, whatever caused it: a crash caused by a bad
+setting is still crash_loop, and an app that can't be placed because of its
+own constraints is still unschedulable.{multiple}
 """
 # The fields and fault kinds only Reliaburger's contract has: a bug in its
 # own code, found with `relish agent source`, and a release check. Kubernetes
@@ -86,7 +88,8 @@ SOURCE_FIELDS = """
       "patch": "a unified diff against the source that `git apply` takes at its root, for a bug in Reliaburger","""
 RELIABURGER_KINDS = """ relish_bug, a
 bug in Reliaburger's own code; binary_drift, a node runs other bytes than
-its release published;"""
+its release published (only look for either of these when the evidence
+points to one);"""
 # What the contract adds when the answer lists several root causes.
 MULTIPLE_FAULTS = """
 When you list `faults`, give each root cause there and set the top-level

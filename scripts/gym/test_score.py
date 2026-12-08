@@ -931,3 +931,29 @@ class Who(unittest.TestCase):
                     "the cluster records no user"):
             with self.subTest(got=got):
                 self.assertFalse(score.who_matches(got, "ci-deploy"))
+
+
+class WhenWithAnExplanation(unittest.TestCase):
+    """The Haiku analysis of smoke round 2: a time with an explanation beside it."""
+
+    def test_an_iso_time_or_unix_seconds_inside_a_sentence_reads(self):
+        for text in ("2026-12-08T14:07:38Z (unix 1796738858)",
+                     "at 2026-12-08 14:07:38+00:00, per the timeline",
+                     "unix 1796738858", "2026-12-08T15:07:38+0100"):
+            with self.subTest(text=text):
+                self.assertEqual(score.parse_when(text), 1796738858.0)
+
+    def test_a_time_with_no_zone_still_reads_as_nothing(self):
+        self.assertIsNone(score.parse_when("2026-12-08T14:07:38 local time"))
+
+
+class FaultKindWording(unittest.TestCase):
+    def test_the_symptom_decides_on_both_platforms(self):
+        import solvers
+
+        for platform in ("reliaburger", "k8s"):
+            prompt = " ".join(solvers.full_prompt("x", platform).split())
+            with self.subTest(platform=platform):
+                self.assertIn("a crash caused by a bad setting is still crash_loop", prompt)
+                self.assertIn("own constraints is still unschedulable", prompt)
+                self.assertNotIn("such as a wrong setting", prompt)

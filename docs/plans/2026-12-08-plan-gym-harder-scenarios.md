@@ -509,6 +509,29 @@ efficiency table worked). Five fixes, each the same on both platforms:
   directory or a `results.json`, with a note, and refuses a directory
   with no `results.json`.
 
+Two more from the Haiku analysis of the same pass
+(`smoke2-20261208T1340Z/haiku-analysis.md`, Q5):
+
+- **`when` with an explanation.** "2026-12-08T14:07:38Z (unix
+  1796738858)" failed, though the contract allows either form. The check
+  now reads the first ISO time with a zone in the answer, or failing that
+  the first Unix timestamp, as `who` reads a name with an explanation. A
+  time with no zone still reads as nothing.
+- **Which kind wins.** The contract now says the symptom decides, whatever
+  caused it: a crash caused by a bad setting is still `crash_loop`, and an
+  app that can't be placed because of its own constraints is still
+  `unschedulable`. The same sentence on both platforms; it also spares an
+  agent reading the app's spec to choose between kinds.
+- **The detours the contract itself caused.** Haiku on Reliaburger spent
+  calls ruling out what only Reliaburger lets an agent test (`relish agent
+  source grep`, `relish verify`, `relish fault list`), because the contract
+  lists `relish_bug`, `binary_drift` and `injected_fault`. Two of those
+  are Reliaburger-only and can't be asked about on k3s, so the cost fell on
+  Reliaburger alone, and came from our prompt rather than the platform. The
+  Reliaburger contract now adds "only look for either of these when the
+  evidence points to one" to those two kinds. `injected_fault` stays as it
+  is: it exists on both platforms, and the platform's evidence decides it.
+
 ## What to run first
 
 1. `gym.py check`, `make test-ci-scripts` and `gym.py bench --dry-run
