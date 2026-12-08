@@ -132,7 +132,8 @@ fn exec_into_a_process_app_streams_pipes_and_passes_the_exit_code() {
     assert_eq!(text(&output.stdout), "PIPED THROUGH\n", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 
-    // `-o json` is still the one-shot answer agents rely on.
+    // `-o json` is still the one-shot answer agents rely on, in the agent
+    // envelope (#2815): a command that ran is `ok`, whatever its code.
     let output = run(
         node.relish(&[
             "-o",
@@ -148,8 +149,9 @@ fn exec_into_a_process_app_streams_pipes_and_passes_the_exit_code() {
     );
     let answer: serde_json::Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("{error}: {output:?}"));
-    assert_eq!(answer["exit_code"], 3, "{answer}");
-    assert_eq!(answer["command"][0], "sh", "{answer}");
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["data"]["exit_code"], 3, "{answer}");
+    assert_eq!(answer["data"]["command"][0], "sh", "{answer}");
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     // And it refuses a session's flags rather than ignoring them.
     let output = run(
