@@ -773,6 +773,27 @@ mod tests {
         assert_eq!(trusted[0].generation, 1);
     }
 
+    /// #2720: a renewal whose response was lost. The council allocated the
+    /// serial under the new CA, but the node never installed the leaf, so it
+    /// still holds only the old one and finalise must wait.
+    #[test]
+    fn finalise_is_refused_while_an_allocated_renewal_is_not_installed() {
+        let hierarchy = hierarchy();
+        let mut state = state_from(&hierarchy);
+        record_node_leaf(&mut state, "node-a", 5);
+        let new_ca = successor(&hierarchy, CaRole::Node, 1);
+        begin(&mut state, CaRole::Node, &new_ca).unwrap();
+        let during = new_ca.not_before + Duration::from_secs(60);
+        acknowledge_trust(&mut state, "node-a", 1).unwrap();
+
+        record_node_leaf(&mut state, "node-a", 11);
+        assert_eq!(
+            finalize(&mut state, CaRole::Node, during),
+            Err(CaRotationError::LiveNodeLeaves(vec!["node-a".into()]))
+        );
+        assert!(state.retiring_ca(CaRole::Node).is_some());
+    }
+
     #[test]
     fn a_decommissioned_node_does_not_hold_up_finalise() {
         let hierarchy = hierarchy();
