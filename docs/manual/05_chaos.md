@@ -12,7 +12,7 @@ relish fault dns redis nxdomain --acknowledge              # DNS misery
 relish fault partition web --from payment --acknowledge    # block traffic between apps
 relish fault kill web --count 1 --acknowledge              # SIGKILL an instance
 relish fault pause web --instance ID --acknowledge         # SIGSTOP (freeze) one instance
-relish fault cpu web 50% --acknowledge                     # burn CPU in the cgroup
+relish fault cpu web 50% --acknowledge                     # cap CPU: it keeps half
 relish fault memory web 90% --acknowledge                  # push toward the limit
 relish fault disk-io web 10mbps --write-only --acknowledge # throttle disk I/O
 relish fault resume web --acknowledge                      # SIGCONT a paused app
@@ -23,6 +23,14 @@ relish fault node-pressure node-03 --cpu 80% --memory 90% --acknowledge
 
 Workload faults take `--namespace` (default `default`), `--instance` to hit
 one instance, `--duration` and `--reason`, which is recorded with the fault.
+
+A CPU fault starves the app; it doesn't load it. Bun lowers the instance's
+`cpu.max`, so `50%` leaves it half the CPU it had. `--cores N` counts that
+half from N cores instead of from as many as the app has. The app slows down
+and its latency climbs, but its CPU usage goes down, so an autoscaler watching
+CPU sees less work, not more. To test an autoscaler, make the app busy itself:
+send it more requests, or give it a busy loop it starts on demand, say when
+`relish exec web touch /tmp/busy` creates a file it watches for.
 
 On runc a pause freezes every process in the container. Kill signals the
 instance's pid, as `relish apps NAME` shows it.

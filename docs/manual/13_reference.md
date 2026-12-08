@@ -731,7 +731,7 @@ See [chaos](05_chaos.md).
   - `relish fault dns <TARGET> <FAULT_TYPE>`: Return NXDOMAIN for DNS resolution
   - `relish fault partition <TARGET>`: Block traffic between services
   - `relish fault bandwidth <TARGET> <LIMIT>`: Throttle bandwidth to a service (not implemented yet: Bun refuses it, #366)
-  - `relish fault cpu <TARGET> <PERCENTAGE>`: Consume CPU in a service's cgroup
+  - `relish fault cpu <TARGET> <PERCENTAGE>`: Cap a service's CPU, so it gets less than it's entitled to
   - `relish fault memory <TARGET> <VALUE>`: Push memory usage toward a service's limit
   - `relish fault disk-io <TARGET> <LIMIT>`: Throttle disk I/O for a service
   - `relish fault kill <TARGET>`: Kill instances of a service, or running attempts of a job (SIGKILL)

@@ -1109,7 +1109,7 @@ Smoker is Reliaburger's built-in chaos engineering system. Because Onion's eBPF 
 relish fault delay redis 200ms --acknowledge       # tc netem on each caller's interface
 relish fault drop api 10% --acknowledge            # fail 10% of connections
 relish fault dns redis nxdomain --acknowledge      # DNS failure
-relish fault cpu inference 50% --acknowledge       # CPU stress in cgroup
+relish fault cpu inference 50% --acknowledge       # cap CPU in cgroup
 relish fault kill web --count 1 --acknowledge      # kill one replica
 relish fault scenario chaos/scenario.toml --acknowledge # scripted multi-step scenario
 ```

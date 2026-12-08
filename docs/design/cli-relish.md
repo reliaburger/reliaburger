@@ -704,7 +704,7 @@ relish fault drop <app> <percent> --acknowledge         # Fail percentage of con
 relish fault partition <app> --from <app> --acknowledge # Block traffic between apps
 relish fault dns <app> nxdomain --acknowledge           # DNS resolution failure
 relish fault bandwidth <app> <rate> --acknowledge       # Reserved; rejected until TC ships
-relish fault cpu <app> <percent> --acknowledge          # Consume CPU allocation
+relish fault cpu <app> <percent> --acknowledge          # Cap CPU allocation
 relish fault memory <app> <percent> --acknowledge       # Push memory toward memory.high
 relish fault disk-io <app> <rate> --acknowledge         # Throttle disk I/O
 relish fault kill <instance> --acknowledge              # Kill specific instance

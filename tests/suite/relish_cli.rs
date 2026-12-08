@@ -24,6 +24,18 @@ fn version_reports_the_compiled_binary() {
     assert!(output.stderr.is_empty());
 }
 
+/// #2683: a CPU fault lowers the app's `cpu.max`, so the app gets less CPU.
+/// Help that says it "consumes" CPU sends anyone testing an autoscaler the
+/// wrong way: the autoscaler sees less usage, not more.
+#[test]
+fn fault_cpu_help_says_it_caps_the_apps_cpu() {
+    let output = run(&["fault", "cpu", "--help"]);
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Cap a service's CPU"), "{help}");
+    assert!(!help.to_lowercase().contains("consum"), "{help}");
+}
+
 /// Run `relish` the way an agent's shell does: no terminal on stdin or
 /// stdout. Gives up after 20 s, so a reader that hangs fails the test
 /// instead of the run.
