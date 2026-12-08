@@ -426,12 +426,15 @@ def rescore_pass(out, suffix):
 
     Writes `results-SUFFIX.json` and `record-SUFFIX.md` next to
     `results.json`, which stays as it was; each scored run keeps its first
-    verdict as `original_verdict`. Refuses to overwrite an earlier rescore.
+    verdict as `original_verdict`. A `gym.py bench` pass also gets
+    `benchmark-SUFFIX.json`, its v1 result with the new verdicts. Refuses to
+    overwrite an earlier rescore.
     """
     out = Path(out)
     written = out / f"results-{suffix}.json"
     record_path = out / f"record-{suffix}.md"
-    for path in (written, record_path):
+    result_path = out / f"benchmark-{suffix}.json"
+    for path in (written, record_path, result_path):
         if path.exists():
             raise SystemExit(f"{path} exists: name another suffix")
     document = json.loads((out / "results.json").read_text())
@@ -451,6 +454,13 @@ def rescore_pass(out, suffix):
     written.write_text(json.dumps(rescored, indent=2) + "\n")
     platform_ = document.get("context", {}).get("platform", "reliaburger")
     record_path.write_text(record.render(rescored, scenario_module.load_all(platform=platform_)))
+    if (out / "benchmark.json").is_file():
+        result = json.loads((out / "benchmark.json").read_text())
+        rebuilt = benchmark.rebuild(result, rescored, out)
+        problems = benchmark.validate(rebuilt)
+        if problems:
+            raise SystemExit(f"the rebuilt {result_path.name} doesn't validate: {problems}")
+        result_path.write_text(json.dumps(rebuilt, indent=2) + "\n")
     return written
 
 
@@ -462,6 +472,9 @@ def command_rescore(args):
             print(f"{run['scenario']} {run['run']}: {run['original_verdict']} -> "
                   f"{run['score']['verdict']}")
     print(f"results in {written}")
+    result_path = Path(args.out) / f"benchmark-{args.suffix}.json"
+    if result_path.is_file():
+        print(f"benchmark result in {result_path}")
     return 0
 
 
