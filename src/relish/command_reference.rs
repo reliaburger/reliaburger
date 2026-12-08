@@ -131,7 +131,7 @@ pub const GROUPS: &[CommandGroup] = &[
             label: "networking and ingress",
             path: "03_networking.md",
         }],
-        commands: &["resolve", "routes"],
+        commands: &["resolve", "routes", "port-forward"],
     },
     CommandGroup {
         title: "Watch what's running",

@@ -1162,6 +1162,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// Move a Stopped instance whose execution failed back to Pending, if
     /// its restart budget and backoff allow.
     pub(super) async fn retry_restart(&mut self, id: &InstanceId) {
+        // A restart for a missing identity carries the probe evidence, so an
+        // operator can tell a signer outage from a wrong probe. It is read
+        // here because the restart resets the counters.
+        let probe_evidence = self
+            .supervisor
+            .get_instance(id)
+            .filter(|instance| instance.restart_cause == Some(RestartCause::IdentityMissing))
+            .map(super::health_checks::health_evidence)
+            .unwrap_or_default();
         // LOOP-INLINE: in-memory lock, no I/O
         match self.supervisor.maybe_restart(id, Instant::now()).await {
             Ok(true) => {
@@ -1177,16 +1186,23 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 let rule = match cause {
                     RestartCause::ProcessExited => "restart.process_exited",
                     RestartCause::StartFailed => "restart.start_failed",
+                    RestartCause::IdentityMissing => "restart.identity_missing",
                     // `maybe_restart` marks a never-healthy instance Failed
                     // instead of restarting it, so none gets here.
                     RestartCause::NeverHealthy => return,
                 };
-                let decision = crate::bun::restart::restart_decision(
+                let mut decision = crate::bun::restart::restart_decision(
                     rule,
                     &id.0,
                     instance.restart_count,
                     &instance.restart_policy,
                 );
+                for (key, value) in probe_evidence
+                    .into_iter()
+                    .filter(|(key, _)| *key != "threshold")
+                {
+                    decision = decision.with(key, value);
+                }
                 let (app, namespace, attempt) = (
                     instance.app_name.clone(),
                     instance.namespace.clone(),

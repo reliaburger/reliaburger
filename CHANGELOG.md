@@ -17,6 +17,7 @@ Not released yet: this is what the train carries.
 
 ### Added
 
+- `relish port-forward <namespace>/<app>[:instance] <local>:<remote>` tunnels a local port to one port of one running instance over the API connection, with the caller's token and `relish exec`'s authorisation. TCP only; each connection is audited as `app.port_forward`, nothing is published or left on the node, and the forward ends, saying so, when its instance stops or is replaced. A runc instance is reached on any port in its own network namespace, a host app only on its own `port`. The node relay streams the tunnel to the node that runs the instance ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)).
 - `[node] lock_code_in_memory = false` turns off the lock that keeps Bun's code pages in memory (on by default). The lock pins about 100 MB on a 2 GB node; without it, agent-loop turns can stall again under memory pressure. Bun says once at startup when it's off ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
 - `[alerts.thresholds]` sets the four built-in alert rules' percentages per node: `cpu_throttle`, `oom_risk`, `memory_high` and `disk_high`. Bun refuses a value outside (0, 100] and a `memory_high` above `oom_risk`, and each alert's description quotes the value in force ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
 

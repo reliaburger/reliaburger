@@ -1517,6 +1517,16 @@ collector error, ambiguous result or uncertain cleanup is `Unknown`, never a
 green skip. Full profiles fail on a skipped required case, any `Fail`, any
 `Unknown`, or unconfirmed cleanup.
 
+A node's `POST /v1/exec` runs only in that node's own instances, and answers
+`404` ("app … not found in namespace …") for an app that runs on another node.
+So a case that execs into a workload never sends it to the entry node blindly:
+it finds the node running the instance from each node's `/v1/status`
+(`TestContext::node_running`, or `exec_in_workload`, which does both) and execs
+there, directly or through the entry node's relay. A case that places its
+caller on a chosen node, like the firewall's cross-node case, execs on that
+node with `exec_on_node`. A catalogue unit test fails if a case calls
+`.client.exec(` on its entry client (#2755).
+
 Subsystems tested: scheduling, service discovery, deployments, health checks, secrets & config, firewall, workload identity, ingress, volumes, process workloads, jobs, image registry (Pickle), cluster coordination.
 
 `--parallel <n>` controls concurrency. `--filter <groups>` selects specific

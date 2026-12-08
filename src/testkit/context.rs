@@ -320,7 +320,9 @@ impl ExecFailure {
                  no answer within {} s",
                 wait.as_secs()
             ),
-            ExecFailure::Failed(error) => format!("workload inspection failed on {node}: {error}"),
+            ExecFailure::Failed(error) => {
+                format!("{step}: exec in {namespace}/{app} failed on node {node}: {error}")
+            }
         }
     }
 }
@@ -334,6 +336,27 @@ impl TestContext {
     pub async fn exec_in_workload(&self, app: &str, command: &[String]) -> Result<String, String> {
         let step = format!("exec in {app}");
         self.step(&step, async {
+            let (node, client) = self.node_running(app).await?;
+            self.bounded_exec(&client, app, command)
+                .await
+                .map_err(|failure| {
+                    failure.describe("inspect workload contents", &self.namespace, app, &node)
+                })
+        })
+        .await?
+    }
+
+    /// The first node, in [`Self::node_clients`] order, that runs a
+    /// `running` instance of `app` in this namespace, with a client for its
+    /// API.
+    ///
+    /// A node's `POST /v1/exec` only runs a command in its own instances,
+    /// and answers `404` for an app that runs elsewhere. So an exec goes to
+    /// the node this names, never straight to the entry node: that worked
+    /// only while the scheduler put the app there (#2755). The search runs
+    /// under the case deadline.
+    pub async fn node_running(&self, app: &str) -> Result<(String, BunClient), String> {
+        let search = async {
             for (node, client) in self.node_clients().await? {
                 let instances = client
                     .status()
@@ -344,23 +367,36 @@ impl TestContext {
                         && instance.namespace == self.namespace
                         && instance.state == "running"
                 }) {
-                    return self
-                        .bounded_exec(&client, app, command)
-                        .await
-                        .map_err(|failure| {
-                            failure.describe(
-                                "inspect workload contents",
-                                &self.namespace,
-                                app,
-                                &node,
-                            )
-                        });
+                    return Ok((node, client));
                 }
             }
             Err(format!(
                 "no running instance of {}/{app} found",
                 self.namespace
             ))
+        };
+        self.deadline
+            .run(&format!("find the node running {app}"), search)
+            .await
+            .map_err(|error| error.to_string())?
+    }
+
+    /// Run `command` in `app`'s instance on `node`, through `client`, under
+    /// the same bound as [`Self::exec_in_workload`]. For a case that chose
+    /// the node itself; `purpose` names what the exec was for in a failure.
+    pub async fn exec_on_node(
+        &self,
+        purpose: &str,
+        node: &str,
+        client: &BunClient,
+        app: &str,
+        command: &[String],
+    ) -> Result<String, String> {
+        let step = format!("exec in {app} on {node}");
+        self.step(&step, async {
+            self.bounded_exec(client, app, command)
+                .await
+                .map_err(|failure| failure.describe(purpose, &self.namespace, app, node))
         })
         .await?
     }

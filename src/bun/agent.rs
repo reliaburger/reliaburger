@@ -105,6 +105,7 @@ mod logs;
 mod networking;
 mod node_pressure_work;
 mod off_loop_work;
+mod port_forward;
 mod producer_release;
 mod records;
 mod resource_faults;
@@ -179,7 +180,7 @@ impl Default for InitWait {
 const INIT_FAILURE_STDERR_BYTES: u64 = 400;
 
 /// How many event-loop ticks (~1s each) between attempts to provision an
-/// identity for a running instance that has none — frequent enough to heal
+/// identity for a started instance that has none — frequent enough to heal
 /// promptly, infrequent enough not to hammer an unreachable council.
 const IDENTITY_RETRY_TICKS: u32 = 30;
 
@@ -1038,7 +1039,7 @@ pub struct BunAgent<G: Grill> {
     /// Set while an upgrade is staged/executing: new deploys are refused,
     /// running workloads are untouched.
     draining: Arc<std::sync::atomic::AtomicBool>,
-    /// Ticks since the last attempt to provision identities for running
+    /// Ticks since the last attempt to provision identities for started
     /// instances that have none (see `IDENTITY_RETRY_TICKS`).
     identity_retry_ticks: u32,
     /// Sender cloned into each spawned deploy task so it can ask the loop to

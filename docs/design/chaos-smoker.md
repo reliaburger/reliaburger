@@ -1037,6 +1037,8 @@ fn simulate_node_drain(node_id: &str, duration: Duration) -> Result<()> {
 }
 ```
 
+> **Status (shipped, narrower than the sketch).** The drain evicts nothing. Bun on the target registers a critical readiness subsystem, `node:chaos-drain`, and marks it degraded (`FaultType::NodeDrain` in `src/bun/agent/faults.rs`); clearing the fault makes it ready again. The node's readiness reports carry that to the leader, and for the drain's length the leader treats it as not ready: the app scheduler places nothing new there and moves its replicas as it would off any unready node ([scheduler-meat.md](scheduler-meat.md)), and the task-array leader grants it no new job chunks, so cron occurrences and other runs go to the other ready nodes or wait for one (#2754). Chunks the node already holds finish there.
+
 #### 5.4.2 Node Kill
 
 Simulates an abrupt node failure. Bun on the target node immediately stops responding to gossip heartbeats, stops reporting via the reporting tree, and freezes all local coordination. From the cluster's perspective, the node has vanished. This tests failure detection, leader reconstruction, and rescheduling -- the full disaster recovery path.
