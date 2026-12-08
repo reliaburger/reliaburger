@@ -298,6 +298,12 @@ against `default`. The leader checks every second and prunes expired runs with
 one replicated write, whether or not anyone submits new work; workers then
 delete the run's ledger, index and kept output on their next sync. For a mixed manifest,
 the clock starts when its last profile finishes; profiles are pruned together.
+
+The `jobs` line of `relish status` counts the runs that finished in the last
+hour from what the cluster keeps, so a busy namespace can finish more than it
+remembers. When a namespace has already dropped some of the last hour's runs,
+the line says so: `20 or more succeeded in the last hour`.
+
 A run's outcome outlives its detail: see [Job history](#job-history-metrics-and-events).
 Permanent worker or disk loss can lose
 individual results even when accepted aggregate counts remain replicated.

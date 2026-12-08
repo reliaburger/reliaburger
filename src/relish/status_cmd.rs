@@ -595,6 +595,7 @@ mod tests {
             tasks_queued: 340,
             succeeded_last_hour: 9,
             failed_last_hour: 3,
+            last_hour_at_least: false,
             scheduled: 0,
         });
         let data = status_data(summary, checked(1, 1));
@@ -991,6 +992,7 @@ mod tests {
             tasks_queued: 340,
             succeeded_last_hour: 9,
             failed_last_hour: 3,
+            last_hour_at_least: false,
             scheduled: 2,
         });
         assert_eq!(
@@ -1009,6 +1011,17 @@ mod tests {
             ..JobsSection::default()
         });
         assert_eq!(failed_only.text, "1 failed in the last hour");
+        // #2643: counts the cluster may have trimmed say so.
+        let trimmed = jobs_line(&JobsSection {
+            succeeded_last_hour: 20,
+            failed_last_hour: 2,
+            last_hour_at_least: true,
+            ..JobsSection::default()
+        });
+        assert_eq!(
+            trimmed.text,
+            "2 or more failed and 20 or more succeeded in the last hour"
+        );
     }
 
     /// Every next command starts in the same column, however long a line's
@@ -1137,6 +1150,7 @@ mod tests {
             tasks_queued: 340,
             succeeded_last_hour: 9,
             failed_last_hour: 3,
+            last_hour_at_least: false,
             scheduled: 2,
         });
         problems.faults = Section::complete(FaultsSection {

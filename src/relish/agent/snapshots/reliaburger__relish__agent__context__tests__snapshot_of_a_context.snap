@@ -272,6 +272,7 @@ expression: value
             "source": "complete",
             "value": {
               "failed_last_hour": 0,
+              "last_hour_at_least": false,
               "running": 0,
               "scheduled": 0,
               "succeeded_last_hour": 0,

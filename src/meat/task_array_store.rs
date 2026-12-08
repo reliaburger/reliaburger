@@ -1531,8 +1531,50 @@ impl TaskArrays {
         }
     }
 
+    /// The namespaces where runs that finished at or after `since_epoch_secs`
+    /// may have been dropped already, so counting the finished runs the store
+    /// keeps from then on gives a lower bound, not the total (#2643).
+    ///
+    /// Retention drops each namespace's oldest finished runs first, once it
+    /// holds [`MAX_TERMINAL_PER_NAMESPACE`] or the cluster holds
+    /// [`MAX_TERMINAL_ARRAYS`]. A namespace at either cap whose oldest kept
+    /// run finished inside the window may have lost runs inside it too. One
+    /// whose oldest kept run is older lost only older runs.
+    pub fn namespaces_trimmed_since(
+        &self,
+        since_epoch_secs: u64,
+    ) -> std::collections::BTreeSet<String> {
+        let units = self.retention_units();
+        let at_global_cap = units.len() >= MAX_TERMINAL_ARRAYS;
+        // Oldest kept finish and count per namespace; `units` is sorted
+        // oldest first, so the first one seen is the oldest.
+        let mut namespaces: BTreeMap<&str, (u64, usize)> = BTreeMap::new();
+        for unit in &units {
+            namespaces
+                .entry(unit.namespace)
+                .or_insert((unit.finished_at, 0))
+                .1 += 1;
+        }
+        namespaces
+            .into_iter()
+            .filter(|(_, (oldest, kept))| {
+                *oldest >= since_epoch_secs
+                    && (at_global_cap || *kept >= MAX_TERMINAL_PER_NAMESPACE)
+            })
+            .map(|(namespace, _)| namespace.to_string())
+            .collect()
+    }
+
     /// Finished retention units to drop, as `(id, is_manifest_parent)`.
     fn expired(&self, now_epoch_secs: u64, retention_secs: u64) -> Vec<(u64, bool)> {
+        let terminal = self.retention_units();
+        retention_evictions(&terminal, now_epoch_secs, retention_secs)
+    }
+
+    /// Every finished retention unit, oldest first: a run, or a manifest with
+    /// all its profiles once the last one finishes. Runs a deployment still
+    /// pins aren't units.
+    fn retention_units(&self) -> Vec<RetentionUnit<'_>> {
         let pinned: std::collections::BTreeSet<_> = self
             .deployments
             .values()
@@ -1575,7 +1617,7 @@ impl TaskArrays {
             }))
             .collect();
         terminal.sort_unstable_by_key(|unit| (unit.finished_at, unit.id));
-        retention_evictions(&terminal, now_epoch_secs, retention_secs)
+        terminal
     }
 
     /// Refuse a new run when its share of the active-run slots is full.
@@ -2801,6 +2843,42 @@ mod tests {
         }
         assert_eq!(leader, follower);
         assert!(!leader.has_expired(201 + TERMINAL_RETENTION_SECS, TERMINAL_RETENTION_SECS));
+    }
+
+    /// #2643: once a namespace keeps only its newest finished runs, a count
+    /// of the runs that finished since a moment can miss the ones it
+    /// dropped. Each run here finishes one second after the last.
+    #[test]
+    fn a_namespace_at_its_cap_may_have_dropped_runs_inside_the_window() {
+        let finish = |arrays: &mut TaskArrays, ids: std::ops::RangeInclusive<u64>| {
+            for id in ids {
+                registered(arrays, &register(4, 4, 1000 + id), id);
+                arrays
+                    .apply(
+                        &TaskArrayWrite::Cancel {
+                            now_epoch_secs: 1000 + id,
+                            batch_id: id,
+                        },
+                        || 0,
+                    )
+                    .unwrap();
+            }
+        };
+        let mut few = TaskArrays::default();
+        finish(&mut few, 1..=5);
+        assert!(few.namespaces_trimmed_since(0).is_empty());
+
+        let mut many = TaskArrays::default();
+        finish(&mut many, 1..=(MAX_TERMINAL_PER_NAMESPACE as u64 + 5));
+        // A registration prunes the store down to the cap.
+        registered(&mut many, &register(4, 4, 2000), 1000);
+        // Runs 6 to 25 are kept, so 1 to 5 were dropped.
+        assert_eq!(
+            many.namespaces_trimmed_since(1006),
+            std::collections::BTreeSet::from(["default".to_string()])
+        );
+        // From after the oldest kept run, every dropped run is older still.
+        assert!(many.namespaces_trimmed_since(1007).is_empty());
     }
 
     #[test]
