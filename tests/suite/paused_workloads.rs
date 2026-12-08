@@ -102,15 +102,21 @@ fn is_stopped(pid: u32) -> bool {
         .starts_with('T')
 }
 
+/// Wait until `ps` reports `pid` as `stopped`, then give the owner time to
+/// see it.
+///
+/// On a loaded host the signal can take a while to take effect, and each
+/// `ps` a while to run, so this waits for the state, not for a time. The
+/// bound only stops a signal that never took effect from hanging the test
+/// (#2801: a 5 s deadline ran out at load 24).
 async fn wait_until_stopped(pid: u32, stopped: bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while is_stopped(pid) != stopped {
-        assert!(
-            Instant::now() < deadline,
-            "pid {pid} never became stopped={stopped}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while is_stopped(pid) != stopped {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("pid {pid} never became stopped={stopped}"));
     // Let the owner's 10 ms tick see the change.
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
