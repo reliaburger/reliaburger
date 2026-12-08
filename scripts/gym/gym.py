@@ -371,7 +371,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         meta_path = run_dir / "solver-meta.json"
         env = solvers.environment(
             cluster.solver_env(token), run_dir / "bin", call_log, answer_path, prompt_path, extra,
-            meta_path, scenario.platform, scenario.solver_token,
+            meta_path, scenario.platform, scenario.solver_token, scenario.answer_fields(),
         )
         # The benchmark places each recorded call on the solver's timeline
         # from here, not from the run's start, which includes the setup.

@@ -92,8 +92,9 @@ its release published (only look for either of these when the evidence
 points to one);"""
 # What the contract adds when the answer lists several root causes.
 MULTIPLE_FAULTS = """
-When you list `faults`, give each root cause there and set the top-level
-app, namespace, node and fault_kind to null."""
+When there is more than one root cause, `faults` is required: one entry per
+cause, each with its app, node and fault_kind. Set the top-level app,
+namespace, node and fault_kind to null; they don't replace the list."""
 
 
 def full_prompt(scenario_prompt, platform="reliaburger", token="read-only", fields=()):
@@ -870,7 +871,8 @@ def solver_from_spec(spec, platform="reliaburger"):
 
 
 def environment(base_env, shim_bin, call_log, answer_path, prompt_path, extra=None,
-                meta_path=None, platform="reliaburger", solver_token="read-only"):
+                meta_path=None, platform="reliaburger", solver_token="read-only",
+                answer_fields=()):
     """The solver's environment: the shim first on PATH, and the gym's files.
 
     `GYM_SOLVER_META` names a file the solver may write a JSON object to
@@ -888,6 +890,9 @@ def environment(base_env, shim_bin, call_log, answer_path, prompt_path, extra=No
     env["GYM_PROMPT"] = str(prompt_path)
     env["GYM_PLATFORM"] = platform
     env["GYM_SOLVER_TOKEN"] = solver_token
+    # The extra answer fields the scenario scores (scenario.answer_fields),
+    # so a solver that enforces a schema can require them.
+    env["GYM_ANSWER_FIELDS"] = ",".join(answer_fields)
     if meta_path is not None:
         env["GYM_SOLVER_META"] = str(meta_path)
     return env

@@ -53,6 +53,8 @@ ENVIRONMENT = {
     "GYM_PLATFORM": "reliaburger or k8s",
     "GYM_SOLVER_TOKEN": "which token the solver holds: read-only, or agent (proposes, "
                         "takes leases, changes nothing)",
+    "GYM_ANSWER_FIELDS": "the extra answer fields this scenario scores, comma-separated "
+                         "(empty for none); its prompt describes each",
     "GYM_CALL_LOG": "where the recording wrapper logs each call; the solver doesn't need it",
 }
 TOOLS = {
