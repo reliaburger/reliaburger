@@ -303,7 +303,7 @@ expression: listed_for_snapshot(server.tools())
       "readOnlyHint": true,
       "title": "relish agent source grep"
     },
-    "description": "Search the source with a regular expression, line by line",
+    "description": "Search relish's own source by regex: for a suspected relish bug",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -479,7 +479,7 @@ expression: listed_for_snapshot(server.tools())
       "readOnlyHint": true,
       "title": "relish agent logs"
     },
-    "description": "An app's recent log lines, newest kept, each wrapped as untrusted",
+    "description": "An app's newest log lines, as untrusted text: usually why it fails",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -594,7 +594,7 @@ expression: listed_for_snapshot(server.tools())
       "readOnlyHint": true,
       "title": "relish agent spec"
     },
-    "description": "An app's declared and running spec, env values and secrets redacted",
+    "description": "An app's settings, labels and resources, declared and running, secrets redacted",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -827,12 +827,12 @@ expression: listed_for_snapshot(server.tools())
       "readOnlyHint": true,
       "title": "relish agent context"
     },
-    "description": "The first call: the cluster's status, findings, unknowns, faults, leases, proposals and newest events",
+    "description": "Start here: the cluster's status and findings, each with its nodes, first error line and the command that answers it",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "events": {
-          "default": 20,
+          "default": 10,
           "description": "How many of the newest cluster events to include, at most 200",
           "type": "integer"
         },

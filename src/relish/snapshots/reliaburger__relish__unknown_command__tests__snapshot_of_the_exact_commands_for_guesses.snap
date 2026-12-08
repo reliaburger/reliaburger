@@ -1,0 +1,22 @@
+---
+source: src/relish/unknown_command.rs
+expression: "table.join(\"\\n\")"
+---
+Top get app reports -n default -o yaml: relish agent spec reports (the app's settings)
+Top get nodes: relish nodes (every node)
+Top describe pod web-0: relish agent spec web-0 (the app's settings)
+Top app show billing: relish apps billing (its instances)
+Top node gym-1: relish nodes (every node)
+Top versions : relish nodes (each node with the version it runs)
+Top faults : relish fault list (the active faults)
+Top deploys web: relish history web (its deploys)
+Top explain --placement ledger: relish agent explain --placement ledger (an agent command)
+Agent apps : relish apps -o json (every app)
+Agent apps web: relish apps web -o json (its instances)
+Agent nodes : relish nodes -o json (every node)
+Agent status : relish agent context (the cluster's status and findings)
+Agent deploys web: relish agent timeline --app web (what changed it, deploys included)
+Agent faults : relish fault list -o json (the active faults)
+Agent get web: relish agent spec web (the app's settings)
+Agent versions : relish agent version (this binary's version; `relish nodes` has each node's)
+Nested faults : none

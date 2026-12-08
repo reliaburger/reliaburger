@@ -9,6 +9,13 @@
 //! summary as counts and the worst few, so the answer is the same size on
 //! three nodes or three hundred. `relish agent diagnose` has the detail
 //! behind every finding.
+//!
+//! A small model follows `next` as a to-do list and doesn't stop on its
+//! own (#2828), so the answer leads to the answer: each finding names its
+//! nodes and, for a crash loop, the app's first error line, and `next`
+//! starts with the one command that usually finishes the job (`logs`,
+//! `spec` or `timeline` for the app). `explain` comes last, for when the
+//! agent suspects Reliaburger itself is wrong.
 
 use std::time::Duration;
 
@@ -19,13 +26,13 @@ use super::budget::Rendered;
 use super::diagnose::{ClusterHeader, Summary, UnknownLine, unknown_lines};
 use super::envelope::{AgentError, BuildInfo, CommandName, NextStep};
 use super::lease::LeaseLine;
-use super::source::{Answer, render_answer};
+use super::source::{Answer, render_answer, render_answer_expendable};
 use super::untrusted::{Origin, Untrusted};
 use crate::bun::cluster_view::ClusterEvents;
 use crate::bun::events::ClusterEvent;
 pub use crate::bun::summary::AppState;
 use crate::bun::summary::verdict::{Line, Verdict, assess, problems, verdict};
-use crate::bun::summary::{ClusterSummary, Section as SummarySection};
+use crate::bun::summary::{AppsSection, ClusterSummary, Section as SummarySection};
 use crate::proposal::lease::LeaseListing;
 use crate::proposal::view::ProposalListing;
 use crate::relish::RelishError;
@@ -33,8 +40,10 @@ use crate::relish::client::BunClient;
 use crate::relish::status_cmd::wtf_check;
 use crate::relish::wtf::{self, Evidence, FaultObservation, WtfFinding, WtfInputs, WtfReport};
 
-/// How many events `--events` asks for unless told otherwise.
-pub const DEFAULT_EVENTS: usize = 20;
+/// How many events `--events` asks for unless told otherwise. Ten, not
+/// twenty: a model re-reads this answer on every turn after it, and the
+/// findings already name what the events would show (#2828).
+pub const DEFAULT_EVENTS: usize = 10;
 
 /// The most events `--events` accepts.
 pub const MAX_EVENTS: usize = 200;
@@ -42,6 +51,24 @@ pub const MAX_EVENTS: usize = 200;
 /// The longest an event's message may be, in bytes. Events are one line
 /// each here; `relish events` has the rest.
 pub const EVENT_LINE_BYTES_MAX: usize = 200;
+
+/// The longest first error line a finding quotes, in bytes. `relish agent
+/// logs` has the whole line.
+pub const FIRST_ERROR_BYTES_MAX: usize = 300;
+
+/// The most nodes a finding names. An app placed on more has its replicas
+/// in `relish agent explain --placement`.
+pub const FINDING_NODES_MAX: usize = 5;
+
+/// How many lines the `logs` step asks for.
+pub const LOGS_STEP_TAIL: u32 = 20;
+
+/// The most finding-specific steps `next` starts with.
+const FINDING_STEPS_MAX: usize = 3;
+
+/// `data` paths the budget may cut without offering a bigger budget: the
+/// oldest events, which `relish agent timeline` has (#2828).
+const EXPENDABLE: &[&str] = &["/timeline/items"];
 
 /// How long the events request may take. The answer goes out without the
 /// timeline rather than waiting longer.
@@ -104,7 +131,9 @@ pub struct ContextData {
 }
 
 /// `relish status`'s screen: the verdict, one line per section of the
-/// cluster summary (with `wtf`'s counts as the last), and the summary.
+/// cluster summary (with `wtf`'s counts as the last), and the apps section
+/// the worst apps come from. The rest of the summary says what the lines
+/// say, so it stays in `relish status -o json` (#2828).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct StatusView {
     /// `healthy`, `degraded` or `down`, as `relish status` says it.
@@ -115,24 +144,8 @@ pub struct StatusView {
     /// saw only some nodes says `partial (n of m nodes)` and is a problem;
     /// one that saw nothing says `unknown:` and why.
     pub lines: Vec<Line>,
-    /// The cluster summary the lines were drawn from.
-    #[schemars(schema_with = "summary_schema")]
-    pub summary: ClusterSummary,
-}
-
-/// The summary's schema by reference rather than in full: in full it would
-/// take most of this command's budget (and every MCP client's tool list)
-/// for a shape `relish agent schema status` already describes.
-fn summary_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({
-        "type": "object",
-        "description": "The cluster summary from `GET /v1/cluster/summary`, \
-            as `relish status -o json` prints it in `data.summary`. \
-            `relish agent schema status` describes every field. Each \
-            section has `source` (`complete`, `partial` or `missing`) and a \
-            `value` that is `null` exactly when it's `missing`: absent \
-            never means zero.",
-    })
+    /// The summary's apps section: counts by state and the worst few.
+    pub apps: SummarySection<AppsSection>,
 }
 
 /// A list that may be incomplete, and says so.
@@ -240,8 +253,8 @@ impl FaultList {
     }
 }
 
-/// A finding in one line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+/// A finding in one line, with what usually answers it.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct FindingLine {
     /// The finding's id.
     pub id: String,
@@ -249,6 +262,14 @@ pub struct FindingLine {
     pub title: String,
     /// What it's about.
     pub resource: String,
+    /// The nodes it's on: the node itself, or where the app's replicas are
+    /// placed. Left out when it's about neither.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<String>,
+    /// For a crash loop, the app's first error line in the last half hour:
+    /// often the whole answer. Left out when there's none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_error: Option<Untrusted>,
 }
 
 /// One cluster event.
@@ -298,7 +319,7 @@ pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered 
     let leases = leases.unwrap_or(Err(RelishError::RequestTimeout));
     let proposals = proposals.unwrap_or(Err(RelishError::RequestTimeout));
     let report = wtf::diagnose(&inputs);
-    render_answer(
+    render_answer_expendable(
         CommandName::Context,
         BuildInfo::current(),
         Ok(context(
@@ -313,6 +334,7 @@ pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered 
         &[],
         max_bytes,
         rerun,
+        EXPENDABLE,
     )
 }
 
@@ -331,11 +353,7 @@ pub fn context(
     let lines = |findings: &[WtfFinding]| -> Vec<FindingLine> {
         findings
             .iter()
-            .map(|finding| FindingLine {
-                id: finding.id.clone(),
-                title: finding.title.clone(),
-                resource: finding.affected_resource.clone(),
-            })
+            .map(|finding| finding_line(inputs, finding))
             .collect()
     };
     let data = ContextData {
@@ -350,25 +368,176 @@ pub fn context(
         proposals: proposal_section(proposals),
         timeline: timeline(events, limit),
     };
-    let mut next = vec![NextStep {
-        run: "relish agent diagnose".to_string(),
-        why: "the evidence behind every finding".to_string(),
-        read_only: true,
-    }];
-    if let Some(first) = report.critical.first().or(report.warnings.first()) {
-        next.push(NextStep {
-            run: format!("relish agent explain {}", super::shell_quote(&first.id)),
-            why: format!("what {} means and what decides it", first.id),
-            read_only: true,
-        });
+    let next = next_steps(inputs, report, &data);
+    Answer {
+        data,
+        next,
+        warnings: Vec::new(),
     }
+}
+
+/// `finding` in one line, with its nodes and, for a crash loop, the app's
+/// first error line.
+fn finding_line(inputs: &WtfInputs, finding: &WtfFinding) -> FindingLine {
+    let app = app_of(&finding.affected_resource);
+    // `wtf` puts the app's first error line in the finding's events as a
+    // `log` event; it's the app's own text, so it travels as untrusted.
+    let first_error = finding
+        .correlated_events
+        .iter()
+        .find(|event| event.kind == "log" && !event.message.is_empty())
+        .map(|event| {
+            let line = Untrusted::with_line_bytes_max(
+                Origin::WorkloadLog,
+                [event.message.as_str()],
+                FIRST_ERROR_BYTES_MAX,
+            );
+            match app {
+                Some((name, namespace)) => line.for_app(name, namespace),
+                None => line,
+            }
+        });
+    FindingLine {
+        id: finding.id.clone(),
+        title: finding.title.clone(),
+        resource: finding.affected_resource.clone(),
+        nodes: finding_nodes(inputs, &finding.affected_resource),
+        first_error,
+    }
+}
+
+/// The app and namespace a finding's resource names, as `app.web/default`.
+fn app_of(resource: &str) -> Option<(&str, &str)> {
+    resource.strip_prefix("app.")?.split_once('/')
+}
+
+/// The nodes `resource` is on: a node's own name, or the nodes an app's
+/// replicas are placed on, at most [`FINDING_NODES_MAX`].
+fn finding_nodes(inputs: &WtfInputs, resource: &str) -> Vec<String> {
+    if let Some(node) = resource
+        .strip_prefix("node.")
+        .or_else(|| resource.strip_prefix("node/"))
+    {
+        return vec![node.to_string()];
+    }
+    let Some((app, namespace)) = app_of(resource) else {
+        return Vec::new();
+    };
+    let Some(replicas) = inputs.applications.replicas.value() else {
+        return Vec::new();
+    };
+    replicas
+        .iter()
+        .filter(|replica| replica.app == app && replica.namespace == namespace)
+        .flat_map(|replica| replica.placed.iter())
+        .filter(|(_, count)| **count > 0)
+        .map(|(node, _)| node.clone())
+        .take(FINDING_NODES_MAX)
+        .collect()
+}
+
+/// What a finding's answer usually needs next, for the findings about an
+/// app: its log lines, its spec or what changed it. `None` for the rest,
+/// whose evidence `relish agent diagnose` has.
+pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
+    let (app, namespace) = app_of(resource)?;
+    let namespace_flag = if namespace == "default" {
+        String::new()
+    } else {
+        format!(" --namespace {}", super::shell_quote(namespace))
+    };
+    let app = super::shell_quote(app);
+    let (run, why) = match id {
+        "crashloop" | "no-backends" | "under-replicated" | "alerts-firing" => (
+            format!("relish agent logs {app} --tail {LOGS_STEP_TAIL}{namespace_flag}"),
+            "the app's last lines, which usually say why it fails",
+        ),
+        "unschedulable" | "launch-failed" | "sidecar-refused" | "quota-blocked"
+        | "volume-home-away" | "cpu-throttling" => (
+            format!("relish agent spec {app}{namespace_flag}"),
+            "its settings, required labels and resources, secrets left out",
+        ),
+        "rollout-failed" | "deploy-stuck" => (
+            format!("relish agent timeline --app {app}{namespace_flag}"),
+            "the deploys and events that led here",
+        ),
+        _ => return None,
+    };
+    Some(NextStep {
+        run,
+        why: why.to_string(),
+        read_only: true,
+    })
+}
+
+/// For a crash loop, the restart decision of the app's most-restarted
+/// instance: the rule that restarted it, which tells a failed health check
+/// from a crash when the logs show none.
+fn restart_step(inputs: &WtfInputs, resource: &str) -> Option<NextStep> {
+    let (app, namespace) = app_of(resource)?;
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let instances = inputs
+        .applications
+        .restarts
+        .value()?
+        .iter()
+        .filter(|restart| restart.app == app && restart.namespace == namespace)
+        .filter_map(|restart| restart.instance.as_deref());
+    for instance in instances {
+        *counts.entry(instance).or_default() += 1;
+    }
+    let (instance, _) = counts.into_iter().max_by_key(|(_, count)| *count)?;
+    Some(NextStep {
+        run: format!(
+            "relish agent explain --restart {}",
+            super::shell_quote(instance)
+        ),
+        why: "if the logs show no crash: the rule that restarted it, such as a failed health check"
+            .to_string(),
+        read_only: true,
+    })
+}
+
+/// `next` for a context: the one command that usually finishes each of the
+/// first findings, then the evidence for any finding without one, then the
+/// faults. `explain` comes last, for when the agent suspects Reliaburger
+/// itself got it wrong (#2828).
+fn next_steps(inputs: &WtfInputs, report: &WtfReport, data: &ContextData) -> Vec<NextStep> {
+    let findings: Vec<&WtfFinding> = if report.critical.is_empty() {
+        report.warnings.iter().collect()
+    } else {
+        report.critical.iter().collect()
+    };
+    let mut next: Vec<NextStep> = Vec::new();
+    let mut without_step = Vec::new();
+    for finding in &findings {
+        match finding_step(&finding.id, &finding.affected_resource) {
+            Some(step) => {
+                let restart = (finding.id == "crashloop")
+                    .then(|| restart_step(inputs, &finding.affected_resource))
+                    .flatten();
+                for step in std::iter::once(step).chain(restart) {
+                    let seen = next.iter().any(|known| known.run == step.run);
+                    if !seen && next.len() < FINDING_STEPS_MAX {
+                        next.push(step);
+                    }
+                }
+            }
+            None => without_step.push(finding.id.as_str()),
+        }
+    }
+    let named = |app: &str, namespace: &str| {
+        findings
+            .iter()
+            .any(|finding| app_of(&finding.affected_resource) == Some((app, namespace)))
+    };
     let worst = data
         .status
         .value
         .as_ref()
-        .and_then(|view| view.summary.apps.value.as_ref())
+        .and_then(|view| view.apps.value.as_ref())
         .and_then(|apps| apps.worst.first())
-        .filter(|app| app.state < AppState::Unknown);
+        .filter(|app| app.state < AppState::Unknown && !named(&app.app, &app.namespace));
     if let Some(worst) = worst {
         next.push(NextStep {
             run: format!(
@@ -379,6 +548,18 @@ pub fn context(
             read_only: true,
         });
     }
+    if findings.is_empty() || !without_step.is_empty() {
+        let why = if without_step.is_empty() {
+            "every check and its evidence".to_string()
+        } else {
+            format!("the evidence behind {}", without_step.join(", "))
+        };
+        next.push(NextStep {
+            run: "relish agent diagnose".to_string(),
+            why,
+            read_only: true,
+        });
+    }
     if data.faults.active.is_some_and(|active| active > 0) {
         next.push(NextStep {
             run: "relish fault list".to_string(),
@@ -386,11 +567,17 @@ pub fn context(
             read_only: true,
         });
     }
-    Answer {
-        data,
-        next,
-        warnings: Vec::new(),
+    if let Some(first) = findings.first() {
+        next.push(NextStep {
+            run: format!("relish agent explain {}", super::shell_quote(&first.id)),
+            why: format!(
+                "only if you suspect Reliaburger itself is wrong: what {} means and what decides it",
+                first.id
+            ),
+            read_only: true,
+        });
     }
+    next
 }
 
 /// `relish status`'s screen for `summary`, with `wtf`'s counts from
@@ -408,7 +595,7 @@ fn status_view(
         verdict: verdict(&lines),
         problems: problems(&lines),
         lines,
-        summary,
+        apps: summary.apps,
     })
 }
 
@@ -562,7 +749,7 @@ mod tests {
     use crate::relish::agent::{BuildInfo, DEFAULT_MAX_BYTES, Rendered};
     use crate::relish::wtf::{
         AlertObservation, ApplicationEvidence, ClusterEvidence, CouncilObservation, Evidence,
-        FaultObservation, GitOpsObservation, IsolationObservation, NodeObservation,
+        FaultObservation, GitOpsObservation, IsolationObservation, LogObservation, NodeObservation,
         ReplicaObservation, RestartObservation, WtfInputs,
     };
     use serde_json::Value;
@@ -666,7 +853,22 @@ mod tests {
                     message: "web error rate above 5%".to_string(),
                 }]),
                 cpu_throttling: available(Vec::new()),
-                recent_logs: available(Vec::new()),
+                recent_logs: available(vec![
+                    LogObservation {
+                        app: "web".to_string(),
+                        namespace: "default".to_string(),
+                        timestamp: NOW - 290,
+                        is_error: true,
+                        line: "config file /etc/web/web.toml not found".to_string(),
+                    },
+                    LogObservation {
+                        app: "web".to_string(),
+                        namespace: "default".to_string(),
+                        timestamp: NOW - 280,
+                        is_error: true,
+                        line: "exiting".to_string(),
+                    },
+                ]),
             },
         }
     }
@@ -903,13 +1105,14 @@ mod tests {
             Ok(ProposalListing::default()),
             limit,
         );
-        let rendered = render_answer(
+        let rendered = render_answer_expendable(
             CommandName::Context,
             fixture_build(),
             Ok(answer),
             &[],
             max_bytes,
             "relish agent context",
+            EXPENDABLE,
         );
         let value = serde_json::from_str(&rendered.json).unwrap();
         (rendered, value)
@@ -967,12 +1170,204 @@ mod tests {
             line("wtf")
         );
         assert_eq!(
-            status["value"]["summary"]["apps"]["value"]["worst"][0]["app"],
+            status["value"]["apps"]["value"]["worst"][0]["app"],
             "worker"
         );
+        assert!(
+            status["value"].get("summary").is_none(),
+            "the lines say what the summary would (#2828)"
+        );
+    }
+
+    /// What `next` lists, in order.
+    fn runs(value: &Value) -> Vec<String> {
+        value["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["run"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A crash loop's line carries the node and the app's first error line,
+    /// untrusted, so `context` alone answers a crash (#2828).
+    #[test]
+    fn a_crash_loop_names_its_node_and_first_error_line() {
+        let (_, value) = rendered(
+            &inputs(),
+            Ok(summary()),
+            Ok(events(0)),
+            DEFAULT_EVENTS,
+            DEFAULT_MAX_BYTES,
+        );
+        let crashloop = &value["data"]["critical"][0];
+        assert_eq!(crashloop["id"], "crashloop");
+        assert_eq!(crashloop["nodes"], serde_json::json!(["node-1"]));
+        let untrusted = &crashloop["first_error"]["untrusted"];
+        assert_eq!(untrusted["origin"], "workload_log");
+        assert_eq!(untrusted["app"], "web");
         assert_eq!(
-            value["next"][2]["run"],
-            "relish agent diagnose --app worker"
+            untrusted["lines"],
+            serde_json::json!(["config file /etc/web/web.toml not found"])
+        );
+        // A finding about the cluster has neither, and says nothing of them.
+        let cluster_wide = value["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| !finding["resource"].as_str().unwrap().starts_with("app."));
+        if let Some(finding) = cluster_wide {
+            assert!(finding.get("nodes").is_none(), "{finding}");
+            assert!(finding.get("first_error").is_none(), "{finding}");
+        }
+    }
+
+    /// `next` starts with the command that usually finishes the job, and
+    /// `explain` comes last, only for a suspected Reliaburger bug (#2828).
+    #[test]
+    fn next_leads_with_the_app_logs_and_leaves_explain_for_last() {
+        let (_, value) = rendered(
+            &inputs(),
+            Ok(summary()),
+            Ok(events(0)),
+            DEFAULT_EVENTS,
+            DEFAULT_MAX_BYTES,
+        );
+        let runs = runs(&value);
+        assert_eq!(runs[0], "relish agent logs web --tail 20", "{runs:?}");
+        assert_eq!(runs[1], "relish agent explain --restart web-0", "{runs:?}");
+        assert!(
+            !runs.contains(&"relish agent diagnose".to_string()),
+            "every critical finding has its own step: {runs:?}"
+        );
+        let last = value["next"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["run"], "relish agent explain crashloop");
+        assert!(
+            last["why"]
+                .as_str()
+                .unwrap()
+                .starts_with("only if you suspect Reliaburger itself is wrong"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn each_app_finding_gets_the_command_that_answers_it() {
+        let step = |id: &str, resource: &str| finding_step(id, resource).map(|step| step.run);
+        assert_eq!(
+            step("crashloop", "app.web/default").as_deref(),
+            Some("relish agent logs web --tail 20")
+        );
+        assert_eq!(
+            step("unschedulable", "app.reports/shop").as_deref(),
+            Some("relish agent spec reports --namespace shop")
+        );
+        assert_eq!(
+            step("rollout-failed", "app.web/default").as_deref(),
+            Some("relish agent timeline --app web")
+        );
+        assert_eq!(step("node-dead", "node.node-3"), None);
+        assert_eq!(step("registry-needs-mtls", "registry"), None);
+    }
+
+    /// A finding without its own step sends the agent to `diagnose` for its
+    /// evidence, and a node's finding names the node.
+    #[test]
+    fn a_node_finding_names_the_node_and_points_at_diagnose() {
+        let mut inputs = inputs();
+        inputs.applications.restarts = available(Vec::new());
+        inputs.cluster.nodes = available(vec![
+            NodeObservation {
+                node_id: "node-1".to_string(),
+                membership_state: "Alive".to_string(),
+                agent_reachable: true,
+            },
+            NodeObservation {
+                node_id: "node-3".to_string(),
+                membership_state: "Dead".to_string(),
+                agent_reachable: false,
+            },
+        ]);
+        let (_, value) = rendered(
+            &inputs,
+            Ok(summary()),
+            Ok(events(0)),
+            DEFAULT_EVENTS,
+            DEFAULT_MAX_BYTES,
+        );
+        let dead = value["data"]["critical"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["id"] == "node-dead")
+            .unwrap_or_else(|| panic!("{}", value["data"]["critical"]))
+            .clone();
+        assert_eq!(dead["nodes"], serde_json::json!(["node-3"]));
+        let diagnose = value["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["run"] == "relish agent diagnose")
+            .unwrap_or_else(|| panic!("{}", value["next"]))
+            .clone();
+        assert!(
+            diagnose["why"].as_str().unwrap().contains("node-dead"),
+            "{diagnose}"
+        );
+    }
+
+    /// When only old events are cut to fit, `next` doesn't offer a bigger
+    /// budget: the rerun would add only old events (#2828).
+    #[test]
+    fn cutting_old_events_offers_no_bigger_budget() {
+        let long = ClusterEvents {
+            events: (0..MAX_EVENTS as u64)
+                .map(|sequence| {
+                    event(
+                        sequence,
+                        &format!("instance web-0 restarted ({sequence}) {}", "x".repeat(150)),
+                    )
+                })
+                .collect(),
+            warnings: Vec::new(),
+        };
+        let (rendered, value) = rendered(
+            &inputs(),
+            Ok(summary()),
+            Ok(long),
+            MAX_EVENTS,
+            DEFAULT_MAX_BYTES,
+        );
+        assert!(rendered.json.len() <= DEFAULT_MAX_BYTES);
+        assert_eq!(value["truncated"], true);
+        let runs = runs(&value);
+        assert!(
+            runs.iter().all(|run| !run.contains("--max-bytes")),
+            "{runs:?}"
+        );
+        assert_eq!(runs[0], "relish agent logs web --tail 20");
+        let warnings = value["warnings"].to_string();
+        assert!(
+            warnings.contains("/data/timeline/items: kept "),
+            "{warnings}"
+        );
+    }
+
+    /// The crash-loop fixture's whole answer stays small: a model re-reads
+    /// it on every turn after the first (#2828).
+    #[test]
+    fn a_crash_loop_context_stays_small() {
+        let (rendered, _) = rendered(
+            &inputs(),
+            Ok(summary()),
+            Ok(events(DEFAULT_EVENTS as u64)),
+            DEFAULT_EVENTS,
+            DEFAULT_MAX_BYTES,
+        );
+        assert!(
+            rendered.json.len() <= 8 * 1024,
+            "{} bytes",
+            rendered.json.len()
         );
     }
 

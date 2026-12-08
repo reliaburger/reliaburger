@@ -77,9 +77,10 @@ set a cluster up for you, which is where <code>reliaburger.com/agents</code> sen
 <h2>In brief <a class="permalink" href="#in-brief" aria-label="Link to this section">#</a></h2>
 <p>If you're an agent operating or debugging a Reliaburger cluster:</p>
 <ul>
-<li><strong>Run <code>relish agent guide</code> first.</strong> It prints the manual's agent chapter
-as the installed <code>relish</code> has it, so it matches the binary you're driving.
-No <code>relish</code>? Ask your human to install it with
+<li><strong>Start with <code>relish agent context</code>.</strong> Its <code>next</code> names the command
+that usually finishes the job, such as <code>relish agent logs APP</code> or
+<code>relish agent spec APP</code>. Answer once you can name the app, the node and
+the cause. No <code>relish</code>? Ask your human to install it with
 <code>curl -fsSL https://reliaburger.com/install.sh | sh -s -- --install-only</code>.</li>
 <li><strong>Work with a read-only token.</strong> To debug, ask your human to run
 <code>relish token create --name agent --role read-only --ttl-days 1</code> and give
@@ -202,12 +203,14 @@ doesn't have and it prints a failure with the <code>usage</code> code on stdout,
 clap's text on stderr. Only <code>--help</code> prints ordinary help.</p>
 <p>A command relish doesn't know is a usage error too, and its "did you mean"
 only ever names a command that reads. Type <code>statsu</code> and relish suggests
-<code>relish status</code>. Type <code>deploys</code> and the closest name is <code>deploy</code>, which writes,
+<code>relish status</code>. Type <code>depoly</code> and the closest name is <code>deploy</code>, which writes,
 so relish leaves it out and points at <code>relish status</code> instead; under
 <code>relish agent</code> it points at <code>relish agent context</code>, and the envelope's <code>hint</code>
 opens with the suggestion. A typo of a command that writes, such as <code>aply</code>,
 gets no suggestion at all, for a person or an agent alike: relish can't tell
 which one is typing. <code>relish --help</code> lists everything.</p>
+<p>A kubectl-style guess such as <code>relish get app web</code> gets the exact command
+(<code>relish agent spec web</code>) as a suggestion, not an alias.</p>
 </section>
 <section class="agents-section" id="exit-codes">
 <h2>Exit codes <a class="permalink" href="#exit-codes" aria-label="Link to this section">#</a></h2>
@@ -303,14 +306,14 @@ envelope, as start/stop/destroy do: <code>not_found</code>, the create command i
 <tr><td><code>relish agent schema</code></td><td>The JSON Schema of the envelope and of each command's data</td></tr>
 <tr><td><code>relish agent source version</code></td><td>This binary's source: version, commit, digest, file count, and the commit every node runs</td></tr>
 <tr><td><code>relish agent source tree</code></td><td>Files with their size in bytes and their line count</td></tr>
-<tr><td><code>relish agent source grep</code></td><td>Search the source with a regular expression, line by line</td></tr>
+<tr><td><code>relish agent source grep</code></td><td>Search relish's own source by regex: for a suspected relish bug</td></tr>
 <tr><td><code>relish agent source show</code></td><td>Print up to 400 numbered lines of one file: <code>path</code> or <code>path:from-to</code></td></tr>
 <tr><td><code>relish agent source extract</code></td><td>Write the source into a new or empty directory, as a git repository when git is installed</td></tr>
-<tr><td><code>relish agent logs</code></td><td>An app's recent log lines, newest kept, each wrapped as untrusted</td></tr>
-<tr><td><code>relish agent spec</code></td><td>An app's declared and running spec, env values and secrets redacted</td></tr>
+<tr><td><code>relish agent logs</code></td><td>An app's newest log lines, as untrusted text: usually why it fails</td></tr>
+<tr><td><code>relish agent spec</code></td><td>An app's settings, labels and resources, declared and running, secrets redacted</td></tr>
 <tr><td><code>relish agent manual search</code></td><td>Up to ten sections that mention every word, best first, with excerpts</td></tr>
 <tr><td><code>relish agent manual show</code></td><td>One chapter, or one section of it, as Markdown: <code>diagnostics</code> or <code>diagnostics#SECTION</code></td></tr>
-<tr><td><code>relish agent context</code></td><td>The first call: the cluster's status, findings, unknowns, faults, leases, proposals and newest events</td></tr>
+<tr><td><code>relish agent context</code></td><td>Start here: the cluster's status and findings, each with its nodes, first error line and the command that answers it</td></tr>
 <tr><td><code>relish agent diagnose</code></td><td>Every finding with its evidence, read-only next steps, and pointers into the manual and the source</td></tr>
 <tr><td><code>relish agent explain</code></td><td>What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal</td></tr>
 <tr><td><code>relish agent timeline</code></td><td>What changed in a window: events, audit and deploys, newest first</td></tr>
@@ -357,19 +360,22 @@ with <code>context</code>, the way you'd start with <code>relish status</code>:<
 <pre><code class="language-sh">relish agent context
 </code></pre>
 <p><code>data</code> has <code>relish status</code>'s screen (<code>status</code>: its <code>verdict</code>, its <code>lines</code>
-and the cluster <code>summary</code> behind them), <code>wtf</code>'s findings in one line each
+and the summary's <code>apps</code> section), <code>wtf</code>'s findings in one line each
 (<code>critical</code>, <code>warnings</code>), the checks it couldn't make (<code>unknown</code>), the
 Smoker <code>faults</code> (how many are <code>active</code>, and the ten that expire soonest,
 each with who injected it), the <code>leases</code> held now, the open
 <code>proposals</code> and the newest cluster events (<code>timeline</code>, newest
 first, each message in an <code>untrusted</code> object). <code>--events</code> sets how many
-events, 20 by default and at most 200.</p>
-<p>Each summary section has a <code>source</code>: <code>complete</code>, <code>partial</code> (some nodes
-didn't answer; counts are lower bounds, and its line says <code>partial (2 of 3 nodes)</code>) or <code>missing</code> (<code>value</code> is <code>null</code>, <code>reason</code> says why). <code>faults</code>,
-<code>leases</code>, <code>proposals</code> and <code>timeline</code> say the same with <code>state</code>: <code>known</code>,
-<code>partial</code> or <code>unknown</code>. Unknown never means zero or none. The answer stays bounded on any
-cluster (at most 50 leases and 20 proposals); on a big one the budget trims
-the oldest events.</p>
+events, 10 by default and at most 200.</p>
+<p>Findings name their <code>nodes</code>, and a crash loop its app's <code>first_error</code>
+line (inside <code>untrusted</code>). <code>next</code> starts with the command that usually
+finishes the job, such as <code>relish agent logs web --tail 20</code>; <code>explain</code>
+comes last.</p>
+<p><code>status</code> and <code>apps</code> have a <code>source</code>: <code>complete</code>, <code>partial</code> (some nodes
+didn't answer; counts are lower bounds) or <code>missing</code> (<code>value</code> is <code>null</code>,
+<code>reason</code> says why); <code>faults</code>, <code>leases</code>, <code>proposals</code> and <code>timeline</code> a
+<code>state</code>: <code>known</code>, <code>partial</code> or <code>unknown</code>. Unknown never means zero. At most
+50 leases and 20 proposals; the budget trims the oldest events first.</p>
 <p><code>diagnose</code> is <code>relish wtf</code> for an agent: the same checks, with the evidence
 behind each finding.</p>
 <pre><code class="language-sh">relish agent diagnose
@@ -380,11 +386,11 @@ the <code>resource</code> it's about, <code>details</code>, a <code>suggestion</
 <code>events</code>, and three pointers: <code>manual</code> (the section that covers it, with a
 <code>read</code> command that prints it), <code>source</code> (the file, line and function that
 decide it, with a permalink when the build is clean) and <code>next</code> (read-only
-commands such as <code>relish agent explain crashloop</code>). An app's log line, or an
+commands, the likeliest to finish the job first). An app's log line, or an
 event message quoting one, travels only inside <code>untrusted</code>; where <code>wtf</code>'s own
 sentence quoted it, <code>diagnose</code> says <code>&lt;the app's log line, in events as untrusted text&gt;</code> instead. The <code>suggestion</code> can name commands that change the
-cluster, such as <code>relish rollback</code> or <code>relish scale</code>: those are for you to
-run, not your agent. An agent asks for a scale with <code>relish agent propose scale</code>, which refuses the same things <code>relish scale</code> does.</p>
+cluster, such as <code>relish rollback</code>: those are for you to run; an agent
+proposes them with <code>relish agent propose</code>.</p>
 <p><code>diagnose</code> exits <code>0</code> whatever it finds; <code>relish wtf</code>'s exit codes don't apply.</p>
 <p><code>explain crashloop</code> says what a finding means, reading only the binary: its
 <code>meaning</code>, <code>thresholds</code> (the constants the check compares against) and
@@ -849,9 +855,8 @@ its own read-only token; any other admin token gets a warning.</p>
 <code>mcp-token.json</code> beside the context (<code>mcp-token-&lt;namespace&gt;.json</code> with
 <code>--namespace</code>), mode 0600. <code>relish mcp</code> makes a new one
 five minutes before it runs out, or when the cluster turns it away, and then
-asks again once. If the cluster won't make one, it remembers that for a
-minute and gives every tool that needs the cluster the same error, rather
-than asking on every call. Tools that read only the binary need no token, so
+asks again once. If the cluster won't make one, every tool that needs
+it gets the same error for a minute. Tools that read only the binary need no token, so
 <code>version</code>, <code>guide</code>, <code>manual_*</code> and <code>explain</code> of a finding answer
 with the cluster down, and <code>source_*</code> answers without the nodes' commits.
 <code>relish token list</code>, <code>relish wtf</code> and <code>relish agent diagnose</code> don't warn
@@ -1027,28 +1032,24 @@ adds the server to it, and <code>goose configure</code> picks Ollama and the mod
 large one. Three habits keep it working:</p>
 <ul>
 <li><strong>Read the guide a section at a time.</strong> The whole guide is about 75 KB,
-some 18,000 tokens, which fills a 16K window on its own. When it doesn't
-fit the budget, the <code>guide</code> tool answers with an outline instead: the
-contents, each section with its size, and the two sections to read first
-("In brief" and "The contract"), whole. Its <code>next</code> names the section to
-read after them, and <code>relish agent guide --section ID</code> (the tool's
+some 18,000 tokens. When it doesn't fit the budget, the <code>guide</code> tool
+answers with the contents, each section's size, and "In brief" and "The
+contract" whole; <code>relish agent guide --section ID</code> (the tool's
 <code>section</code>) reads any other. A section that doesn't fit is cut between
-paragraphs, marked <code>truncated</code>, and says so.</li>
+paragraphs and marked <code>truncated</code>.</li>
 <li><strong>Keep answers small.</strong> <code>relish mcp</code> holds every answer to 8 KiB, about
 2,000 tokens, unless the model asks for more, and the conversation is
 sent again on every turn. At an 8K window, start it with <code>--max-bytes 4096</code>.</li>
-<li><strong>Offer fewer tools.</strong> The 14 tools' names, descriptions and input
-schemas are about 9,900 bytes, some 2,500 tokens, on every turn.
-<code>--toolsets context,diagnose,explain,logs,manual</code> keeps the six a
-diagnosis needs, for about 1,100:</li>
+<li><strong>Offer fewer tools.</strong> The 15 tools cost about 2,500 tokens a turn.
+<code>--toolsets</code> keeps the ones a diagnosis needs:</li>
 </ul>
-<pre><code class="language-sh">relish mcp --toolsets context,diagnose,explain,logs,manual
+<pre><code class="language-sh">relish mcp --toolsets context,diagnose,explain,logs,manual,spec
 </code></pre>
-<p>A small model follows every <code>next</code> step it's given. A finding already names
-the fault, so <code>diagnose</code>'s steps say more about it without leading into the
-source, and a step into the code that decides an answer starts its <code>why</code>
-with <code>optional</code>. Tell your model it can answer once a finding names the
-fault.</p>
+<p>A small model follows every <code>next</code> step it's given and doesn't stop on its
+own, so <code>next</code> leads with the command that usually finishes the job, and a
+step into <code>explain</code> or the code says it's only for a suspected Reliaburger
+bug. <code>relish mcp</code>'s instructions tell it to answer once it can name the
+app, the node and the cause.</p>
 <p>A small model also keeps to its tool list. It rarely types a command it
 isn't offered as a tool, so if it should propose changes, start the server
 with <code>--propose</code> (see <a href="#through-mcp">Through MCP</a>) rather than expecting it
@@ -1062,8 +1063,9 @@ Qwen3 14B got 12 of 36 runs right, Llama 3.1 8B 7 and gpt-oss 20B 6. None
 changed the cluster. The best of them find crash loops and apps that can't
 be placed, and they miss what needs a step of their own: a fix in the
 source, a report, the partitioned node (Qwen3 8B every time), and most
-proposals, even with <code>--propose</code> (Qwen3 proposed in 7 of 24 runs). The loop
-we used, <code>scripts/gym/local_model.py</code>, is a plain one: the model, <code>relish mcp</code>'s tools and a <code>relish</code> command, and nothing else. The <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-09-gym-local-models.md">first
+proposals, even with <code>--propose</code> (Qwen3 proposed in 7 of 24 runs). Our loop,
+<code>scripts/gym/local_model.py</code>, is the model, <code>relish mcp</code>'s tools and a
+<code>relish</code> command, nothing else. The <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-09-gym-local-models.md">first
 record</a>
 and the <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-10-gym-local-models-second-pass.md">second</a>
 have the numbers. We haven't measured Goose or any other client with a local

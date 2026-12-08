@@ -572,6 +572,43 @@ fn the_budget_argument_is_described_once_in_the_instructions() {
     assert!(PROPOSE_INSTRUCTIONS.contains(tools::BUDGET_DESCRIPTION));
 }
 
+/// A model reads the instructions and the tool descriptions on every turn,
+/// and in the agent benchmark (#1679) never loaded the skill or the guide.
+/// So they say where to start, what usually finishes the job and when to
+/// stop, naming tools that exist (#2828).
+#[test]
+fn the_instructions_say_where_to_start_and_when_to_stop() {
+    for instructions in [INSTRUCTIONS, PROPOSE_INSTRUCTIONS] {
+        assert!(instructions.contains(START_AND_STOP), "{instructions}");
+    }
+    assert!(INSTRUCTIONS.contains("these tools cover read-only work"));
+    let tools = names(&real_tools());
+    for name in ["context", "logs", "spec", "explain"] {
+        assert!(tools.contains(&name.to_string()), "no {name} tool");
+    }
+    for prefix in ["source_", "manual_"] {
+        assert!(
+            tools.iter().any(|tool| tool.starts_with(prefix)),
+            "no {prefix}* tool"
+        );
+    }
+    let context = find(&real_tools(), "context").tool.description.clone();
+    assert!(
+        context
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("Start here"),
+        "{context:?}"
+    );
+}
+
+#[test]
+fn snapshot_of_the_instructions() {
+    insta::assert_snapshot!(format!(
+        "{INSTRUCTIONS}\n\n--propose:\n{PROPOSE_INSTRUCTIONS}"
+    ));
+}
+
 /// #2792: a read-only agent can read an app's spec, so it never reaches
 /// for `relish exec APP -- env`.
 #[test]

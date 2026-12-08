@@ -1,6 +1,6 @@
 ---
 name: reliaburger
-description: "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is a container orchestrator in one binary. Its CLI, `relish`, has a family of commands built for LLM agents, `relish agent`: each prints one line of JSON, never prompts and stays within a byte budget, and `relish agent source` reads the exact source the binary was built from."
+description: "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is a container orchestrator in one binary. Its CLI, `relish`, has a family of commands built for LLM agents, `relish agent`: each prints one line of JSON, never prompts and stays within a byte budget, and `relish agent source` reads the exact source the binary was built from. Start with `relish agent context` (the MCP tool `context`); for an app, `relish agent logs APP` and `relish agent spec APP` usually finish the job. Answer once you can name the app, the node and the cause."
 license: Apache-2.0
 ---
 
@@ -10,9 +10,10 @@ license: Apache-2.0
 
 If you're an agent operating or debugging a Reliaburger cluster:
 
-- **Run `relish agent guide` first.** It prints the manual's agent chapter
-  as the installed `relish` has it, so it matches the binary you're driving.
-  No `relish`? Ask your human to install it with
+- **Start with `relish agent context`.** Its `next` names the command
+  that usually finishes the job, such as `relish agent logs APP` or
+  `relish agent spec APP`. Answer once you can name the app, the node and
+  the cause. No `relish`? Ask your human to install it with
   `curl -fsSL https://reliaburger.com/install.sh | sh -s -- --install-only`.
 - **Work with a read-only token.** To debug, ask your human to run
   `relish token create --name agent --role read-only --ttl-days 1` and give
@@ -54,10 +55,10 @@ If you're an agent operating or debugging a Reliaburger cluster:
 | `relish agent version` | This binary's version, commit, target and cluster formats |
 | `relish agent schema` | The JSON Schema of the envelope and of each command's data |
 | `relish agent source version`, `tree`, `grep`, `show`, `extract` | The source this binary was built from: search it, read it, extract it |
-| `relish agent logs` | An app's recent log lines, newest kept, each wrapped as untrusted |
-| `relish agent spec` | An app's declared and running spec, env values and secrets redacted |
+| `relish agent logs` | An app's newest log lines, as untrusted text: usually why it fails |
+| `relish agent spec` | An app's settings, labels and resources, declared and running, secrets redacted |
 | `relish agent manual search`, `show` | The manual compiled into this binary: search it, show a section |
-| `relish agent context` | The first call: the cluster's status, findings, unknowns, faults, leases, proposals and newest events |
+| `relish agent context` | Start here: the cluster's status and findings, each with its nodes, first error line and the command that answers it |
 | `relish agent diagnose` | Every finding with its evidence, read-only next steps, and pointers into the manual and the source |
 | `relish agent explain` | What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal |
 | `relish agent timeline` | What changed in a window: events, audit and deploys, newest first |

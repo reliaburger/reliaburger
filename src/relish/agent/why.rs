@@ -940,7 +940,7 @@ mod tests {
         // The decision already names the rule: the code is for checking it.
         let code = answer.next.last().unwrap();
         assert!(code.run.starts_with("relish agent source show"));
-        assert!(code.why.starts_with("optional"), "{}", code.why);
+        assert!(code.why.starts_with("only if you suspect"), "{}", code.why);
     }
 
     #[test]

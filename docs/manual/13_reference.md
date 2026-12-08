@@ -691,15 +691,15 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
   - `relish agent source`: The source this binary was built from: search it, read it, extract it
     - `relish agent source version`: This binary's source: version, commit, digest, file count, and the commit every node runs
     - `relish agent source tree [PREFIX]`: Files with their size in bytes and their line count
-    - `relish agent source grep <PATTERN>`: Search the source with a regular expression, line by line
+    - `relish agent source grep <PATTERN>`: Search relish's own source by regex: for a suspected relish bug
     - `relish agent source show <TARGET>`: Print up to 400 numbered lines of one file: `path` or `path:from-to`
     - `relish agent source extract <DIR>`: Write the source into a new or empty directory, as a git repository when git is installed
-  - `relish agent logs <APP>`: An app's recent log lines, newest kept, each wrapped as untrusted
-  - `relish agent spec <APP>`: An app's declared and running spec, env values and secrets redacted *(0.3.6, not in 0.3.5)*
+  - `relish agent logs <APP>`: An app's newest log lines, as untrusted text: usually why it fails
+  - `relish agent spec <APP>`: An app's settings, labels and resources, declared and running, secrets redacted *(0.3.6, not in 0.3.5)*
   - `relish agent manual`: The manual compiled into this binary: search it, show a section
     - `relish agent manual search <WORDS>...`: Up to ten sections that mention every word, best first, with excerpts
     - `relish agent manual show <TARGET>`: One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#SECTION`
-  - `relish agent context`: The first call: the cluster's status, findings, unknowns, faults, leases, proposals and newest events
+  - `relish agent context`: Start here: the cluster's status and findings, each with its nodes, first error line and the command that answers it
   - `relish agent diagnose`: Every finding with its evidence, read-only next steps, and pointers into the manual and the source
   - `relish agent explain [ID]`: What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal
   - `relish agent timeline`: What changed in a window: events, audit and deploys, newest first

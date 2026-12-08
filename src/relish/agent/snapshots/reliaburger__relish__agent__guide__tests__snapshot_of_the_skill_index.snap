@@ -6,8 +6,8 @@ expression: "artefact(paths::SKILL_INDEX)"
   "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
   "skills": [
     {
-      "description": "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is an orchestrator. Its CLI is `relish`.",
-      "digest": "sha256:f9552c9bcd3153f81862d7635380d166cac7fbf2f9246d550fd13eec39a8bdf4",
+      "description": "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is an orchestrator. Its CLI is `relish`. Start with `relish agent context` (the MCP tool `context`); for an app, `relish agent logs APP` and `relish agent spec APP` usually finish the job. Answer once you can name the app, the node and the cause.",
+      "digest": "sha256:4c320815279e1563ab074d617f8e4075654e432d9eba02b5ba0d39d4991a1df2",
       "name": "reliaburger",
       "type": "skill-md",
       "url": "/.well-known/agent-skills/reliaburger/SKILL.md"

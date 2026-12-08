@@ -62,7 +62,7 @@ pub enum SourceCommand {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         depth: Option<u32>,
     },
-    /// Search the source with a regular expression, line by line.
+    /// Search relish's own source by regex: for a suspected relish bug.
     Grep(GrepArgs),
     /// Print up to 400 numbered lines of one file: `path` or `path:from-to`.
     Show {
@@ -287,6 +287,29 @@ pub fn render_answer<T: Serialize>(
     max_bytes: usize,
     rerun: &str,
 ) -> Rendered {
+    render_answer_expendable(
+        command,
+        build,
+        result,
+        cluster_warnings,
+        max_bytes,
+        rerun,
+        &[],
+    )
+}
+
+/// [`render_answer`], where cutting the arrays at the `expendable` JSON
+/// Pointers into `data` is fine on its own: when cutting only those makes
+/// the answer fit, it doesn't offer a bigger budget ([`budget::render_expendable`]).
+pub fn render_answer_expendable<T: Serialize>(
+    command: CommandName,
+    build: BuildInfo,
+    result: Result<Answer<T>, AgentError>,
+    cluster_warnings: &[String],
+    max_bytes: usize,
+    rerun: &str,
+    expendable: &[&str],
+) -> Rendered {
     match result {
         Ok(answer) => {
             let mut envelope = Envelope::answered(command, build, answer.data);
@@ -296,7 +319,7 @@ pub fn render_answer<T: Serialize>(
             for step in answer.next {
                 envelope = envelope.with_next(step);
             }
-            budget::render(&envelope, max_bytes, rerun)
+            budget::render_expendable(&envelope, max_bytes, rerun, expendable)
         }
         Err(error) => {
             let envelope: Envelope<()> = Envelope::failed(command, build, error);
