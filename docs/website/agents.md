@@ -174,7 +174,7 @@ opens with the suggestion. A typo of a command that writes, such as `aply`,
 gets no suggestion at all, for a person or an agent alike: relish can't tell
 which one is typing. `relish --help` lists everything.
 
-A kubectl-style guess such as `relish get app web` gets the exact command
+A kubectl-style guess such as `get app web` gets the exact command
 (`relish agent spec web`) as a suggestion, not an alias.
 
 ## Exit codes
