@@ -127,6 +127,10 @@ pub struct AgentVersion {
     /// The cluster formats the agent speaks.
     #[serde(default)]
     pub compatibility: Option<crate::compatibility::Compatibility>,
+    /// The node's name in the cluster (`local` for a standalone node), so a
+    /// caller knows which node it's connected to (#2682).
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 /// Client for the Bun agent HTTP API.

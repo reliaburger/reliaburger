@@ -2195,7 +2195,20 @@ The two halves borrow different parts of the split socket mutably at the same ti
 
 ### The tunnel goes where the instance is
 
-`relish exec` used to pick the lowest-named node with any instance of the app ([#2682](https://github.com/reliaburger/reliaburger/issues/2682)). A forward is pinned to one instance from the start. `relish` lists every node's instances, picks the one you named (`shop/api:1`) or, failing that, the lowest instance id across the cluster, and asks *that* node, through `GET /v1/port-forward/{app}/{namespace}?port=80&instance=...`, where its tunnel would go. The answer carries the instance's start time (`generation`), and every tunnel asks for that instance and that start. A replacement that reuses the id (`shop__api-0` again) has a later start, and the node refuses it with `410 Gone`.
+A forward is pinned to one instance from the start. `relish` picks the node first, by the rule `relish exec` and `relish path` use too: the node it's connected to, when that node runs a matching instance, and otherwise the lowest-named node that does. On that node it takes the instance you named (`shop/api:1`) or, failing that, the lowest instance id, and asks *that* node, through `GET /v1/port-forward/{app}/{namespace}?port=80&instance=...`, where its tunnel would go. The answer carries the instance's start time (`generation`), and every tunnel asks for that instance and that start. A replacement that reuses the id (`shop__api-0` again) has a later start, and the node refuses it with `410 Gone`.
+
+All three commands used to go straight to the lowest-named node with an instance ([#2682](https://github.com/reliaburger/reliaburger/issues/2682)). That's deterministic, but it ignores what you asked for: with `web` on `node-a` and `node-b`, `relish --endpoint https://node-b:9117 exec web -- hostname` answered from `node-a`. The soak harness read node 1's certificate three times, once per node, and recorded it as three nodes' evidence. Pointing `relish` at a node is how you say which node you mean, so the rule now starts there. The rule lives in one function, `relish::node_choice::choose_node`, which takes the test for "a matching instance" as a closure:
+
+```rust
+pub(crate) async fn choose_node(
+    entry: &BunClient,
+    app: &str,
+    namespace: &str,
+    wanted: impl Fn(&InstanceStatus) -> bool,
+) -> Result<Option<ChosenNode>, RelishError>
+```
+
+`impl Fn(&InstanceStatus) -> bool` in argument position is a closure the function can call any number of times without changing it. Exec passes "has this id, if one was named", port-forward passes its looser `names_instance` (`1`, `api-1` or `shop__api-1`), and path passes one that accepts anything. Each call site is compiled with its own closure type, so the closure is inlined rather than called through a pointer. The answer carries the node's name, which `relish` learns for the node it's connected to from that node's `GET /v1/version`, so port-forward can say where it went. `exec_runs_on_the_node_relish_is_connected_to_when_it_has_an_instance`, `path_probes_from_the_node_relish_is_connected_to_when_it_has_an_instance` and `a_forward_reaches_the_instance_on_the_node_relish_is_connected_to` run three real routers with scripted agents, connect to the second and the third in turn, and check which node answered.
 
 The node resolves the address with one pure function, `choose_target`, so the rules are unit-tested without a container in sight:
 
