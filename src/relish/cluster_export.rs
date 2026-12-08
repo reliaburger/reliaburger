@@ -1148,6 +1148,26 @@ mod tests {
         ));
     }
 
+    /// An operator's export key made by `relish secret keygen` on an age
+    /// 0.11.5 build, and a value sealed to it then, must still open after
+    /// the move to age 0.13 (#2568): the key outlives the build that made it.
+    #[test]
+    fn a_key_written_by_age_0_11_still_opens_what_was_sealed_to_it() {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/age/0.11");
+        let identity = read_key(&fixtures.join("operator-key.txt")).unwrap();
+        let key_file = std::fs::read_to_string(fixtures.join("operator-key.txt")).unwrap();
+        assert_eq!(
+            key_file.lines().next().unwrap(),
+            format!("# public key: {}", identity.to_public())
+        );
+        let sealed = std::fs::read_to_string(fixtures.join("secret-env.txt")).unwrap();
+        assert_eq!(
+            decrypt_secret(sealed.trim(), &identity).unwrap(),
+            "fixture-secret-value"
+        );
+    }
+
     #[test]
     fn keygen_writes_a_key_read_key_reads_and_never_overwrites_one() {
         let keys = tempfile::tempdir().unwrap();

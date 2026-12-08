@@ -549,6 +549,54 @@ mod tests {
         verify_fixture_backup(&opened);
     }
 
+    // The same backups sealed by an age 0.11.5 build (Reliaburger 0.2.3 to
+    // 0.3.x), checked in before the move to age 0.13 (#2568).
+    const AGE_0_11_PASSPHRASE_BACKUP: &[u8] =
+        include_bytes!("../../tests/fixtures/age/0.11/root-backup-passphrase.age");
+    const AGE_0_11_RECIPIENT_BACKUP: &[u8] =
+        include_bytes!("../../tests/fixtures/age/0.11/root-backup-recipient.age");
+    const AGE_0_11_KEY: &str = include_str!("../../tests/fixtures/age/0.11/operator-key.txt");
+    const AGE_0_11_FINGERPRINT: &str =
+        include_str!("../../tests/fixtures/age/0.11/fingerprint.txt");
+
+    fn verify_age_0_11_backup(opened: &RootBackup) {
+        assert_eq!(opened.cluster, "fixture");
+        assert_eq!(opened.fingerprint, AGE_0_11_FINGERPRINT.trim());
+        let before_expiry = UNIX_EPOCH + Duration::from_secs(opened.not_after as u64 - 86_400);
+        opened.verify(AGE_0_11_FINGERPRINT, before_expiry).unwrap();
+    }
+
+    #[test]
+    fn a_passphrase_backup_sealed_by_age_0_11_still_opens() {
+        assert_eq!(
+            seal_kind(AGE_0_11_PASSPHRASE_BACKUP).unwrap(),
+            SealKind::Passphrase
+        );
+        let opened = RootBackup::open(
+            AGE_0_11_PASSPHRASE_BACKUP,
+            &BackupOpener::Passphrase(passphrase(PASSPHRASE)),
+        )
+        .unwrap();
+        verify_age_0_11_backup(&opened);
+    }
+
+    #[test]
+    fn a_recipient_backup_sealed_by_age_0_11_still_opens() {
+        assert_eq!(
+            seal_kind(AGE_0_11_RECIPIENT_BACKUP).unwrap(),
+            SealKind::Recipient
+        );
+        let identity: age::x25519::Identity = AGE_0_11_KEY
+            .lines()
+            .find(|line| line.starts_with("AGE-SECRET-KEY-1"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let opened =
+            RootBackup::open(AGE_0_11_RECIPIENT_BACKUP, &BackupOpener::Identity(identity)).unwrap();
+        verify_age_0_11_backup(&opened);
+    }
+
     #[test]
     fn a_passphrase_sealed_backup_round_trips_and_verifies() {
         let backup = root_backup("prod");
