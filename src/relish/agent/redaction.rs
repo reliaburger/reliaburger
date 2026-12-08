@@ -331,7 +331,8 @@ mod tests {
 
     #[test]
     fn host_names_in_the_node_list_are_skipped() {
-        let nodes = NodeAddresses::from_pairs([("node-1".to_string(), "wolf4.lan:9443".to_string())]);
+        let nodes =
+            NodeAddresses::from_pairs([("node-1".to_string(), "wolf4.lan:9443".to_string())]);
         assert_eq!(nodes, NodeAddresses::default());
     }
 

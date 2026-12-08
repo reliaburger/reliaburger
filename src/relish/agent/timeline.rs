@@ -1061,13 +1061,17 @@ mod tests {
             &scope(None, DEFAULT_ENTRIES),
         );
         assert_eq!(human.data.redactions, None);
-        assert_eq!(human.data.entries[0].message.lines(), [second.message.as_str()]);
+        assert_eq!(
+            human.data.entries[0].message.lines(),
+            [second.message.as_str()]
+        );
 
         let mut answer = timeline(
             inputs(vec![first, second], Vec::new(), None),
             &scope(None, DEFAULT_ENTRIES),
         );
-        let nodes = NodeAddresses::from_pairs([("node-2".to_string(), "10.0.0.2:9443".to_string())]);
+        let nodes =
+            NodeAddresses::from_pairs([("node-2".to_string(), "10.0.0.2:9443".to_string())]);
         redact_addresses(&mut answer.data, nodes);
 
         let lines: Vec<&str> = answer

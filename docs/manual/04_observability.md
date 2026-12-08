@@ -89,6 +89,22 @@ its `text`; the other fields are `null` rather than guessed. `-o yaml` prints
 the same records as one list. `-f` doesn't take `-o json` yet: a followed
 line doesn't say when, or on which stream, it was written.
 
+`relish logs` keeps IP addresses as they are. `relish agent logs`, and the
+agent's `timeline`, `context` and `diagnose`, replace them after the secrets
+(#2810). An address of one of the cluster's own nodes becomes that node's
+name, which the answer already carries in its `node` fields, so `calling
+prices on 10.0.0.3:8080 timed out` reads `calling prices on node-3:8080 timed
+out`. Any other address becomes an alias, `ipv4-1` or `ipv6-1`, the same on
+every line of that answer, so lines stay comparable; the next call numbers
+them again. Loopback and unspecified addresses (`127.0.0.1`, `::`) stay.
+Each answer counts what it replaced in `redactions`
+(`data.summary.redactions` for `logs`):
+
+```json
+{"redactions": {"secrets": {"reliaburger_token": 1}, "ipv4_addresses": 3,
+  "ipv6_addresses": 1, "node_addresses": 1}}
+```
+
 Retention and export are node config:
 
 ```toml

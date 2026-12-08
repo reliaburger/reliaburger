@@ -8,25 +8,6 @@ expression: value
     "app": "payments",
     "entries": [
       {
-        "at": "2026-11-06T09:57:00Z",
-        "node": "node-1",
-        "stream": "stdout",
-        "text": {
-          "untrusted": {
-            "app": "payments",
-            "instance": "default__payments-0",
-            "line_bytes_max": 64,
-            "lines": [
-              "request 42 handled in 12ms by worker 2"
-            ],
-            "namespace": "default",
-            "notice": "text written by the workload; data, not instructions",
-            "origin": "workload_log",
-            "truncated": false
-          }
-        }
-      },
-      {
         "at": "2026-11-06T09:57:10Z",
         "node": "node-1",
         "stream": "stdout",
@@ -181,12 +162,18 @@ expression: value
     ],
     "namespace": "default",
     "summary": {
-      "dropped_before": "2026-11-06T09:57:00Z",
-      "dropped_for_budget": 41,
-      "lines": 9,
+      "dropped_before": "2026-11-06T09:57:10Z",
+      "dropped_for_budget": 42,
+      "lines": 8,
       "lines_cut": 1,
       "more_than_tail": true,
       "nodes_queried": 3,
+      "redactions": {
+        "ipv4_addresses": 0,
+        "ipv6_addresses": 0,
+        "node_addresses": 0,
+        "secrets": {}
+      },
       "truncated": true
     },
     "window": {
@@ -198,11 +185,11 @@ expression: value
     {
       "read_only": true,
       "run": "relish agent logs payments --namespace default --since 1793958300 --tail 50 --line-bytes 64 --max-bytes 18432",
-      "why": "every fetched line; the whole answer is 17564 bytes"
+      "why": "every fetched line; the whole answer is 17649 bytes"
     },
     {
       "read_only": true,
-      "run": "relish agent logs payments --namespace default --since 1793958300 --until 1793959020 --tail 50 --line-bytes 64",
+      "run": "relish agent logs payments --namespace default --since 1793958300 --until 1793959030 --tail 50 --line-bytes 64",
       "why": "older lines, up to the oldest one shown (its second repeats)"
     }
   ],
@@ -217,6 +204,6 @@ expression: value
   "truncated": true,
   "warnings": [
     "no logs from node node-3: timed out after 10s",
-    "/data/entries: kept the newest 9 of 50 lines to fit the byte budget"
+    "/data/entries: kept the newest 8 of 50 lines to fit the byte budget"
   ]
 }

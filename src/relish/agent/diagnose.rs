@@ -360,11 +360,12 @@ fn cause_first(findings: &[Finding]) -> Option<NextStep> {
         }
     }
     // The first of the most, so ties keep the report's order.
-    let (resource, count) = caused
-        .into_iter()
-        .rev()
-        .max_by_key(|(_, count)| *count)?;
-    let what = if count == 1 { "finding follows" } else { "findings follow" };
+    let (resource, count) = caused.into_iter().rev().max_by_key(|(_, count)| *count)?;
+    let what = if count == 1 {
+        "finding follows"
+    } else {
+        "findings follow"
+    };
     Some(NextStep {
         run: NODES_STEP.to_string(),
         why: format!("start with {resource}: {count} other {what} from it"),
@@ -1192,18 +1193,27 @@ mod tests {
     #[test]
     fn addresses_in_a_findings_events_are_replaced_and_counted() {
         let mut report = report();
-        report.critical[0].correlated_events.push(wtf::CorrelatedEvent {
-            timestamp: 1_999_300,
-            kind: "log".to_string(),
-            message: "dial tcp 10.0.0.3:5432 and 172.16.4.4:5432: i/o timeout".to_string(),
-        });
-        let nodes = NodeAddresses::from_pairs([("node-3".to_string(), "10.0.0.3:9443".to_string())]);
+        report.critical[0]
+            .correlated_events
+            .push(wtf::CorrelatedEvent {
+                timestamp: 1_999_300,
+                kind: "log".to_string(),
+                message: "dial tcp 10.0.0.3:5432 and 172.16.4.4:5432: i/o timeout".to_string(),
+            });
+        let nodes =
+            NodeAddresses::from_pairs([("node-3".to_string(), "10.0.0.3:9443".to_string())]);
 
         let answer = diagnosis(&report, None, None, nodes);
 
         let text = serde_json::to_string(&answer.data).unwrap();
-        assert!(!text.contains("10.0.0.3") && !text.contains("172.16.4.4"), "{text}");
-        assert!(text.contains("dial tcp node-3:5432 and ipv4-1:5432: i/o timeout"), "{text}");
+        assert!(
+            !text.contains("10.0.0.3") && !text.contains("172.16.4.4"),
+            "{text}"
+        );
+        assert!(
+            text.contains("dial tcp node-3:5432 and ipv4-1:5432: i/o timeout"),
+            "{text}"
+        );
         assert_eq!(answer.data.redactions.node_addresses, 1);
         assert_eq!(answer.data.redactions.ipv4_addresses, 1);
         assert_eq!(answer.data.redactions.secrets["reliaburger_token"], 1);

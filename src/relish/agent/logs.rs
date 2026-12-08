@@ -492,8 +492,9 @@ pub async fn run_with(
         Ok(request) => request,
         Err(error) => return failure(build, error, max_bytes, rerun),
     };
+    let options = request.options();
     let (result, nodes) = tokio::join!(
-        client.log_query(&request.app, &request.namespace, &request.options()),
+        client.log_query(&request.app, &request.namespace, &options),
         NodeAddresses::fetch(client),
     );
     match result {
@@ -784,7 +785,11 @@ mod tests {
             "relish agent logs payments",
         );
         for raw in ["10.20.30.40", "2001:db8::17", "10.0.0.3", "203.0.113.9"] {
-            assert!(!rendered.json.contains(raw), "{raw} leaked: {}", rendered.json);
+            assert!(
+                !rendered.json.contains(raw),
+                "{raw} leaked: {}",
+                rendered.json
+            );
         }
         let value = json(&rendered);
         let lines: Vec<&str> = value["data"]["entries"]

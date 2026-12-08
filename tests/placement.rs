@@ -2556,7 +2556,15 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
         stale_node_grace: Some(Duration::from_secs(5)),
         ..NodeSetup::default()
     };
-    let n1 = start_node_with("c1", base, vec![], &shutdown, Some(auth.clone()), setup("a")).await;
+    let n1 = start_node_with(
+        "c1",
+        base,
+        vec![],
+        &shutdown,
+        Some(auth.clone()),
+        setup("a"),
+    )
+    .await;
     let n2 = start_node_with(
         "c2",
         base + 4,
@@ -2679,7 +2687,11 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
         .unwrap();
     for (index, finding) in report.critical.iter().enumerate() {
         if finding.cause.is_some() {
-            assert!(index > node_dead, "{} ranks above its cause: {report:#?}", finding.id);
+            assert!(
+                index > node_dead,
+                "{} ranks above its cause: {report:#?}",
+                finding.id
+            );
         }
     }
 

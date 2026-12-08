@@ -74,6 +74,12 @@ expression: value
       "lines_cut": 0,
       "more_than_tail": false,
       "nodes_queried": 3,
+      "redactions": {
+        "ipv4_addresses": 0,
+        "ipv6_addresses": 0,
+        "node_addresses": 0,
+        "secrets": {}
+      },
       "truncated": false
     },
     "window": {

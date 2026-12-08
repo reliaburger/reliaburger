@@ -13,6 +13,7 @@ expression: value
     },
     "critical": [
       {
+        "cause": null,
         "id": "crashloop",
         "resource": "app.web/default",
         "title": "app web/default restarted repeatedly"
@@ -62,6 +63,12 @@ expression: value
       "items": [],
       "reason": null,
       "state": "known"
+    },
+    "redactions": {
+      "ipv4_addresses": 0,
+      "ipv6_addresses": 0,
+      "node_addresses": 0,
+      "secrets": {}
     },
     "status": {
       "source": "complete",
@@ -405,21 +412,25 @@ expression: value
     ],
     "warnings": [
       {
+        "cause": null,
         "id": "active-faults",
         "resource": "cluster",
         "title": "1 Smoker fault(s) are active"
       },
       {
+        "cause": null,
         "id": "alerts-firing",
         "resource": "app.web/default",
         "title": "web error rate above 5%"
       },
       {
+        "cause": null,
         "id": "under-replicated",
         "resource": "app.web/default",
         "title": "app web/default runs 1 of 3 replicas"
       },
       {
+        "cause": null,
         "id": "under-replicated",
         "resource": "app.worker/default",
         "title": "app worker/default runs 0 of 1 replicas"

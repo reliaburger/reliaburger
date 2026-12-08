@@ -229,7 +229,14 @@ app, and each of the app's findings ends with `caused by node node-3, which
 is dead: ...`, its next step starts with the node, and it sorts after every
 finding of its severity that has no cause. `--short` adds a `caused by:`
 line, and `--output json` carries `cause` and `strands` (see
-`working-with-an-ai-agent`). The ids don't change.
+`working-with-an-ai-agent`). The ids don't change. A `cause` looks like
+`{"id": "node-dead", "affected_resource": "node.node-3", "relation":
+"pinned"}`, and `relation` is one of `pinned` (no live node has the app's
+required labels), `no_other_placement` (no other node can take it, for room
+or another reason), `volume_home` (the node holds its volume) or
+`awaiting_replacement` (the scheduler will move it soon). `relish agent
+diagnose` gives each such finding `relish nodes --unhealthy` as its first
+next step, and starts its answer's `next` with the node that causes the most.
 
 ### Every finding
 

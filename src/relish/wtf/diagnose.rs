@@ -2182,12 +2182,11 @@ pub(super) mod tests {
     use crate::council::backup::{BackupProgress, BackupStatus};
     use crate::relish::wtf::{
         AlertObservation, BackupObservation, CauseRelation, CertificateObservation,
-        CouncilObservation,
-        CpuThrottleObservation, DeployObservation, DiskObservation, ExportHoldObservation,
-        FaultObservation, GitOpsObservation, ImageCollectionObservation, IsolationObservation,
-        LaunchFailureObservation, LogObservation, NodeGitOpsDifference, NodeIsolation,
-        NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
-        ServiceObservation, TokenObservation, WtfCause,
+        CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
+        ExportHoldObservation, FaultObservation, GitOpsObservation, ImageCollectionObservation,
+        IsolationObservation, LaunchFailureObservation, LogObservation, NodeGitOpsDifference,
+        NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation,
+        RestartObservation, ServiceObservation, TokenObservation, WtfCause,
     };
 
     pub(in crate::relish::wtf) const NOW: u64 = 2_000_000;
@@ -4127,8 +4126,10 @@ pub(super) mod tests {
         );
         assert_eq!(node.strands, ["app.api/default"]);
         assert!(
-            node.details
-                .contains(&"strands app api/default (pinned to it); its findings follow from this one".to_string()),
+            node.details.contains(
+                &"strands app api/default (pinned to it); its findings follow from this one"
+                    .to_string()
+            ),
             "{:?}",
             node.details
         );
