@@ -1981,11 +1981,14 @@ and both refusals), and three tests in the `relish_cli` suite run the
 binary against a stub Bun and check stdout, `ok`, `error.code` and the exit
 code together.
 
-One case stays an answer. A node that runs the command through a process
-owner reports a missing binary as the command's exit `1`, with the error in
-`output`, because the owner's helper exits 1 when its `exec` fails. Telling
-that apart from the command's own exit 1 needs the node to report the
-failed `exec` separately, which is a change to Bun, not to `relish`.
+One case stayed an answer at first. A node that runs the command through
+a process owner reported a missing binary as the command's exit `1`, with
+the error in `output`, because the owner's helper exits 1 when its `exec`
+fails. Telling that apart from the command's own exit 1 needed the node to
+report the failed `exec` separately, a change to Bun, not to `relish`. 0.4.0
+made it (#2830): the answer carries a `start_failure` with the errno, and
+`relish exec -o json` turns it into `ok: false`, `not_found` for a missing
+command, exiting `127` as a shell would.
 
 ### What else moved
 

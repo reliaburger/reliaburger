@@ -9747,6 +9747,7 @@ async fn exec_answers_with_the_exit_code_and_distinct_failure_statuses() {
         Ok(crate::grill::ExecOutput {
             output: "boom\n".into(),
             exit_code: 3,
+            start_failure: None,
         }),
         Err(crate::bun::BunError::ExecTimeout {
             app_name: "web".into(),
@@ -9784,6 +9785,7 @@ async fn exec_passes_the_requested_timeout_to_the_agent_capped() {
                 let _ = response.send(Ok(crate::grill::ExecOutput {
                     output: String::new(),
                     exit_code: 0,
+                    start_failure: None,
                 }));
                 if timeouts.len() == 3 {
                     break;

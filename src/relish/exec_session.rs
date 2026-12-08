@@ -20,24 +20,30 @@ use crate::bun::exec_wire::{
 use crate::grill::exec_stream::TerminalSize;
 
 /// How a session ended, as far as the client is concerned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionOutcome {
     /// The remote command exited with this code, or a signal killed it.
     Exited(Option<i32>),
     /// The person interrupted `relish` (Ctrl-C without a terminal), which
     /// ended the session and killed the command.
     Interrupted,
+    /// The node couldn't start the command at all: nothing of it ran
+    /// (#2830).
+    NotStarted(crate::grill::StartFailure),
 }
 
 impl SessionOutcome {
     /// The exit code `relish` exits with: the command's own, 130 after an
-    /// interrupt (as a shell reports SIGINT), and 1 for a command a signal
-    /// killed, whose signal the node doesn't report.
-    pub fn exit_code(self) -> u8 {
+    /// interrupt (as a shell reports SIGINT), 1 for a command a signal
+    /// killed, whose signal the node doesn't report, and 127 or 126 for a
+    /// command that couldn't start, as a shell says "not found" and "can't
+    /// run".
+    pub fn exit_code(&self) -> u8 {
         match self {
-            SessionOutcome::Exited(Some(code)) => u8::try_from(code).unwrap_or(1),
+            SessionOutcome::Exited(Some(code)) => u8::try_from(*code).unwrap_or(1),
             SessionOutcome::Exited(None) => 1,
             SessionOutcome::Interrupted => 130,
+            SessionOutcome::NotStarted(failure) => failure.shell_exit_code(),
         }
     }
 }
@@ -92,6 +98,9 @@ where
                     Message::Text(text) => match serde_json::from_str::<ServerControl>(&text) {
                         Ok(ServerControl::Started { .. }) => {}
                         Ok(ServerControl::Exit { code }) => break Ok(SessionOutcome::Exited(code)),
+                        Ok(ServerControl::NotStarted(failure)) => {
+                            break Ok(SessionOutcome::NotStarted(failure));
+                        }
                         Ok(ServerControl::Error { message }) => {
                             break Err(RelishError::WebSocket(message));
                         }
@@ -641,6 +650,35 @@ mod tests {
             next_client_message(&mut server).await,
             Message::Close(_)
         ));
+    }
+
+    /// A command the node couldn't start ends the session as not started,
+    /// with the errno, and relish exits as a shell would: 127 for a
+    /// command that isn't there, 126 for one it can't run (#2830, #2816).
+    #[tokio::test]
+    async fn a_command_the_node_could_not_start_is_not_started_and_exits_like_a_shell() {
+        let (client, mut server) = fake_node().await;
+        let (_resize_tx, resizes) = mpsc::channel(1);
+        let missing = crate::grill::StartFailure::from_errno(nix::libc::ENOENT);
+        server
+            .send(server_control(&ServerControl::NotStarted(missing.clone())))
+            .await
+            .unwrap();
+        let outcome = drive(
+            client,
+            None,
+            false,
+            Vec::new(),
+            Vec::new(),
+            resizes,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, SessionOutcome::NotStarted(missing.clone()));
+        assert_eq!(outcome.exit_code(), 127);
+        let unexecutable = crate::grill::StartFailure::from_errno(nix::libc::EACCES);
+        assert_eq!(SessionOutcome::NotStarted(unexecutable).exit_code(), 126);
     }
 
     #[tokio::test]

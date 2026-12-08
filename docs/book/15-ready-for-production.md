@@ -13237,12 +13237,15 @@ The `if` after the pattern is a match guard: the arm matches only when the
 pattern does *and* the condition holds, and anything else falls through to
 the next arm.
 
-What we didn't fix: a command that isn't in the instance (`relish exec web
-nosuch`) prints `Error: No such file or directory (os error 2)` and exits
-`1`, where a shell would say `nosuch: command not found` and exit `127`. The
-message comes from the gate that replaces itself with the command, which
-every host workload's start shares, so it's a change for that code's own
-issue, not a read-through.
+What we didn't fix then: a command that isn't in the instance (`relish exec
+web nosuch`) printed `Error: No such file or directory (os error 2)` and
+exited `1`, where a shell would say `nosuch: command not found` and exit
+`127`. The message comes from the gate that replaces itself with the
+command, which every host workload's start shares, so it was a change for
+that code's own issue, not a read-through. 0.4.0 made it (#2830, #2816):
+the gate's errno now reaches `relish`, which says `command not found in the
+instance: nosuch` and exits `127`, or `126` for a file it can't run.
+"Breaking Things on Purpose" has the details.
 
 ### What we left out
 

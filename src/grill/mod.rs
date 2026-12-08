@@ -223,8 +223,50 @@ impl fmt::Display for InstanceIdentity {
 pub struct ExecOutput {
     /// Standard output, then standard error.
     pub output: String,
-    /// The command's own exit code.
+    /// The command's own exit code. When `start_failure` is set, the code
+    /// is the runtime's, not the command's: the command never ran.
     pub exit_code: i32,
+    /// Why the command never started, when the runtime couldn't run it
+    /// (#2830). Absent for a command that ran, whatever its exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_failure: Option<StartFailure>,
+}
+
+/// Why an exec's command never started: the runtime's `exec` of it failed,
+/// so nothing of the command ran (#2830).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartFailure {
+    /// The OS error `exec` returned (`ENOENT`, `EACCES`, ...), or `None`
+    /// when the runtime failed before it got to `exec`.
+    #[serde(default)]
+    pub errno: Option<i32>,
+    /// What went wrong, for a person: the error's own text, such as
+    /// "No such file or directory" for `ENOENT`.
+    pub reason: String,
+}
+
+impl StartFailure {
+    /// A failure whose `exec` returned `errno`, with the system's text for
+    /// it as the reason.
+    pub fn from_errno(errno: i32) -> Self {
+        StartFailure {
+            errno: Some(errno),
+            reason: nix::errno::Errno::from_raw(errno).desc().to_string(),
+        }
+    }
+
+    /// Whether the command wasn't there: no such file at its path or on
+    /// `PATH` (`ENOENT`, or `ENOTDIR` for a path through a file).
+    pub fn not_found(&self) -> bool {
+        matches!(self.errno, Some(nix::libc::ENOENT | nix::libc::ENOTDIR))
+    }
+
+    /// The code a shell exits with for this failure: 127 for a command it
+    /// can't find, 126 for one it found but couldn't run.
+    pub fn shell_exit_code(&self) -> u8 {
+        if self.not_found() { 127 } else { 126 }
+    }
 }
 
 /// Errors from Grill operations.

@@ -2093,6 +2093,64 @@ image nginx:1.27, and this node's runtime is process`, and the instance shows
 scheduler keeps image apps off such nodes in the first place (see "Finding
 Friends").
 
+### The same report, for `relish exec`
+
+`relish exec` runs its command through the workload's owner too: the owner
+starts a helper, the helper's gate `exec`s the command, and the helper
+answers with the output and the exit code. Until 0.4.0 that answer threw the
+gate's report away. A missing command came back as the gate's own exit `1`,
+with `Error: No such file or directory (os error 2)` in the output, and
+nobody could tell it from a command that ran and exited `1` (#2830). An
+agent reading `relish exec -o json` got `ok: true`, which is wrong: the
+command never ran, so there's no answer of its own to report.
+
+The helper's durable record already held the `gate` field, so the fix is
+mostly plumbing. When the helper retires, it turns a failed gate into a
+`StartFailure`:
+
+```rust
+pub fn start_failure(&self) -> Option<super::StartFailure> {
+    match self {
+        GateReport::Failed {
+            errno: Some(errno), ..
+        } => Some(super::StartFailure::from_errno(*errno)),
+        GateReport::Failed {
+            errno: None,
+            reason,
+        } => Some(super::StartFailure {
+            errno: None,
+            reason: reason.clone(),
+        }),
+        GateReport::Closed | GateReport::Unanswered => None,
+    }
+}
+```
+
+The first arm's `..` ignores the fields it doesn't name, and `*errno`
+copies the `i32` out of the borrow: `self` is a reference, so the pattern
+binds references to its fields. `StartFailure::from_errno` takes its
+readable reason from `nix::errno::Errno::desc`, the same text `strerror`
+gives in C, so ENOENT reads "No such file or directory" without the
+`(os error 2)` that Rust's `io::Error` adds.
+
+The failure travels as an optional field. The one-shot answer,
+`ExecOutput`, gains `start_failure`, marked `#[serde(default,
+skip_serializing_if = "Option::is_none")]`: a command that ran serialises
+exactly as before, and a reader that's never heard of the field gets
+`None`. The streaming session's last message is a new `not_started`
+control message instead of `exit`, because a code there would be the
+gate's, not the command's.
+
+`relish` then does what a shell does. A command that isn't there exits
+`127` with `relish: command not found in the instance: nosuchcmd`; one
+that's there but can't be executed exits `126`; and under `-o json` either
+is `ok: false`, with `error.code` `not_found` for the first and `api` for
+the second (#2816). The tests start a real owner and ask it to run
+`/nonexistent/program`, one-shot and streaming, and check for ENOENT, then a
+file without its execute bit, for EACCES. A runc instance isn't covered:
+its gate `exec`s `runc exec`, which is always there, and runc reports the
+missing command as its own exit code.
+
 ## Batch scheduling
 
 The allocator below explains the original finite-batch design. Public jobs now

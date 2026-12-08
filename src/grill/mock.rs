@@ -1190,6 +1190,7 @@ impl super::Grill for MockGrill {
             .map(|output| super::ExecOutput {
                 output,
                 exit_code: 0,
+                start_failure: None,
             })
             .ok_or_else(|| GrillError::NotFound {
                 instance: instance.clone(),
@@ -1226,7 +1227,7 @@ impl super::Grill for MockGrill {
                 }
             }
             let _ = events_tx
-                .send(ExecEvent::Exit(ExecExit { code: Some(0) }))
+                .send(ExecEvent::Exit(ExecExit::exited(Some(0))))
                 .await;
         });
         Ok(super::exec_stream::ExecSession::from_channels(

@@ -153,6 +153,28 @@ fn exec_into_a_process_app_streams_pipes_and_passes_the_exit_code() {
     assert_eq!(answer["data"]["exit_code"], 3, "{answer}");
     assert_eq!(answer["data"]["command"][0], "sh", "{answer}");
     assert_eq!(output.status.code(), Some(3), "{output:?}");
+    // A command that isn't in the instance never ran (#2830). relish says
+    // so in a shell's words and exits 127 (#2816), in a session and in the
+    // one-shot envelope, which is `ok: false`, not an answer with exit 1.
+    let output = run(node.relish(&["exec", "shell", "--", "nosuchcmd"]), b"");
+    assert_eq!(output.status.code(), Some(127), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("relish: command not found in the instance: nosuchcmd"),
+        "{output:?}"
+    );
+    let output = run(
+        node.relish(&["-o", "json", "exec", "shell", "--", "nosuchcmd"]),
+        b"",
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    assert_eq!(
+        answer["error"]["message"], "command not found in the instance: nosuchcmd",
+        "{answer}"
+    );
+    assert_eq!(output.status.code(), Some(127), "{output:?}");
     // And it refuses a session's flags rather than ignoring them.
     let output = run(
         node.relish(&["-o", "json", "exec", "-it", "shell", "--", "sh"]),

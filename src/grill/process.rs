@@ -1458,6 +1458,7 @@ impl super::Grill for ProcessGrill {
             output: result,
             // A signal-killed command has no code; report a plain failure.
             exit_code: status.code().unwrap_or(1),
+            start_failure: None,
         })
     }
 

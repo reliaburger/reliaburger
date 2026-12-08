@@ -1345,7 +1345,12 @@ node runs it in exactly that instance or answers `404`.
 **One-shot (`-o json`, and agents).** `POST /v1/exec/{app}/{namespace}` with
 `{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`
 with `{"output", "exit_code"}` whatever the code, and relish exits with that
-code (D34). Only failing to run the command is an HTTP error: `404` when this
+code (D34). A command the runtime couldn't start at all (a missing binary on
+an owned runtime, #2830) still answers `200`, with
+`"start_failure": {"errno": E, "reason": R}` beside the runtime's exit code;
+relish reports it as `ok: false` and exits `127` (ENOENT) or `126`. The field
+is absent for a command that ran. Otherwise only failing to run the command is an
+HTTP error: `404` when this
 node runs no running instance (the message names the node, then the nodes the
 app is placed on or that it's stopped, from its copy of the desired state,
 #2764), `504` when it outlives its limit, `500` otherwise. The
@@ -1379,12 +1384,13 @@ Once upgraded, the socket carries two kinds of message:
 | node → client | binary, first byte `1` | stdout bytes (the terminal's output with `tty`) |
 | node → client | binary, first byte `2` | stderr bytes (never with `tty`) |
 | node → client | text `{"type":"exit","code":C}` | the command exited, after all its output; `code` is `null` when a signal killed it |
+| node → client | text `{"type":"not_started","errno":E,"reason":R}` | the runtime couldn't start the command, so none of it ran (#2830): `errno` is the failed `exec`'s (`2` for ENOENT, `null` for a failure before `exec`) and `reason` its text; sent instead of `exit` |
 | node → client | text `{"type":"error","message":M}` | the session failed or the node ended it; the command has been killed |
 
 Control messages are a tagged serde enum (`bun::exec_wire::ClientControl`
 and `ServerControl`) that refuses unknown types and fields. The node sends
-`started`, then output as the command writes it, then exactly one `exit` or
-`error`, then closes. A client closing the socket, or going away, ends the
+`started`, then output as the command writes it, then exactly one `exit`,
+`not_started` or `error`, then closes. A client closing the socket, or going away, ends the
 session and the node kills the command. So do 30 minutes with no input and
 no output, and the token that opened the session being revoked or expiring
 (`error` says which). Every queue between the command and the socket is
