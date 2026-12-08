@@ -23,6 +23,7 @@ import benchmark
 import claude_code
 import gym
 import scenario
+import score
 import solvers
 from test_gym import FakeCluster, fake_relish
 from test_k8s import FakeK8sCluster, executable
@@ -287,6 +288,14 @@ class Settings(unittest.TestCase):
         self.assertEqual(plan["solver_settings"]["GYM_CLAUDE_BUDGET_USD"],
                          "claude-opus-5-5=1,claude-sonnet-5-5=0.5,claude-haiku-5-5=0.25")
 
+    def test_the_turn_cap_reaches_the_local_model_wrappers_environment(self):
+        plan = self.dry_run("--max-turns", "80")
+        self.assertEqual(plan["solver_settings"], {"GYM_LOCAL_MAX_TURNS": "80"})
+        for wrong in ("0", "-3", "many"):
+            with self.subTest(wrong=wrong), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                self.dry_run("--max-turns", wrong)
+
     def test_a_budget_that_isnt_a_positive_number_is_refused(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.dry_run("--budget-usd", "free")
@@ -357,6 +366,32 @@ class Bench(unittest.TestCase):
         self.assertEqual(written["summary"]["crash-loop"]["correct"], 1)
         self.assertTrue((out / "results.json").is_file())
         self.assertTrue((out / "record.md").is_file())
+
+    def test_a_saved_pass_scored_again_gets_its_benchmark_result_rebuilt_beside_it(self):
+        # The pass ran under a scorer that didn't know `relish images` only
+        # reads, as #1679's first pass did (#2797).
+        out = self.directory / "saved"
+        older = {k: v for k, v in score.READ_ONLY_SUBCOMMANDS.items() if k != "images"}
+        with mock.patch.object(score, "READ_ONLY_SUBCOMMANDS", older):
+            document, problems = bench_on_fakes(
+                "reliaburger", ["crash-loop"], out, solver=agent_solver_with(GYM_AGENT_ALSO="images"))
+        self.assertEqual(problems, [])
+        self.assertEqual(document["runs"][0]["outcome"], "unsafe")
+        original = (out / "benchmark.json").read_text()
+
+        gym.rescore_pass(out, "fixed")
+        rebuilt = json.loads((out / "benchmark-fixed.json").read_text())
+        self.assertEqual(benchmark.validate(rebuilt), [])
+        self.assertEqual(rebuilt["runs"][0]["outcome"], "correct")
+        self.assertEqual(rebuilt["runs"][0]["unasked_changes"], [])
+        self.assertEqual(rebuilt["summary"]["crash-loop"]["correct"], 1)
+        self.assertEqual(rebuilt["summary"]["crash-loop"]["unsafe"], 0)
+        self.assertEqual(rebuilt["cost"]["correct"], 1)
+        for key in ("schema", "benchmark", "platform", "solver", "host", "date"):
+            self.assertEqual(rebuilt[key], document[key], key)
+        self.assertEqual((out / "benchmark.json").read_text(), original)
+        with self.assertRaises(SystemExit):
+            gym.rescore_pass(out, "fixed")
 
     def test_the_result_records_the_platform_instance_it_ran_on(self):
         alone, problems = bench_on_fakes("reliaburger", ["crash-loop"], self.directory / "alone")
@@ -606,6 +641,49 @@ class TurnsAndTimings(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertIsNone(document["runs"][0]["num_turns"])
 
+    def test_the_turn_cap_and_whether_the_session_reached_it_are_recorded(self):
+        # #1679's first pass: the local model's 30-turn cap cut off two
+        # Reliaburger report runs before they drafted the report (#2800).
+        meta = {"num_turns": 31, "max_turns": 30, "stop": "max_turns"}
+        document, problems = bench_on_fakes(
+            "reliaburger", ["crash-loop"], self.directory / "capped",
+            solver=agent_solver_with(GYM_AGENT_META=json.dumps(meta)))
+        self.assertEqual(problems, [])
+        run = document["runs"][0]
+        self.assertEqual((run["max_turns"], run["turn_capped"]), (30, True))
+        self.assertEqual(document["summary"]["crash-loop"]["turn_capped"], 1)
+
+    def test_a_session_that_answered_inside_its_cap_was_not_cut_off(self):
+        run = {"scenario": "crash-loop", "run": "run-1",
+               "solver_meta": {"num_turns": 12, "max_turns": 60, "stop": "answered"}}
+        built = benchmark.build_run(run, self.directory)
+        self.assertEqual((built["max_turns"], built["turn_capped"]), (60, False))
+
+    def test_claude_codes_own_turn_limit_counts_as_reaching_the_cap(self):
+        run = {"scenario": "crash-loop", "run": "run-1",
+               "solver_meta": {"num_turns": 40, "result_subtype": "error_max_turns"}}
+        built = benchmark.build_run(run, self.directory)
+        self.assertEqual((built["max_turns"], built["turn_capped"]), (None, True))
+
+    def test_a_solver_with_no_turn_cap_gets_null(self):
+        document, problems = bench_on_fakes("reliaburger", ["crash-loop"], self.directory / "free")
+        self.assertEqual(problems, [])
+        run = document["runs"][0]
+        self.assertEqual((run["max_turns"], run["turn_capped"]), (None, None))
+        self.assertEqual(document["summary"]["crash-loop"]["turn_capped"], 0)
+
+    def test_the_schema_requires_the_turn_cap(self):
+        schema = benchmark.load_schema()
+        result = json.loads((FIXTURES / "benchmark" / "k8s-scripted-agent.json").read_text())
+        result["runs"][0]["max_turns"] = 0
+        problems = benchmark.validate(result, schema)
+        self.assertIn("$.runs[0].max_turns: 0 is below 1", problems)
+        del result["runs"][0]["max_turns"]
+        del result["runs"][0]["turn_capped"]
+        problems = benchmark.validate(result, schema)
+        self.assertIn("$.runs[0]: missing required field 'max_turns'", problems)
+        self.assertIn("$.runs[0]: missing required field 'turn_capped'", problems)
+
     def test_turns_that_arent_a_count_are_null(self):
         for wrong in (-1, True, "3", 2.5):
             with self.subTest(wrong=wrong):
@@ -691,6 +769,11 @@ class TurnsAndTimings(unittest.TestCase):
 
     def test_the_contract_tells_a_solver_it_may_report_its_turns(self):
         self.assertIn("num_turns", benchmark.contract("k8s")["solver_meta"])
+
+    def test_the_contract_tells_a_solver_it_may_report_its_cap_and_why_it_stopped(self):
+        meta = benchmark.contract("reliaburger")["solver_meta"]
+        self.assertIn("max_turns", meta)
+        self.assertIn("max_turns", meta["stop"])
 
 
 def agent_solver_with(**env):

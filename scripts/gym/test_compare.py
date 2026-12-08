@@ -74,6 +74,22 @@ class Record(unittest.TestCase):
     def test_the_record_says_whose_cost_it_is(self):
         self.assertIn("Cost is what each client reported", self.text)
 
+    def test_no_run_stopped_at_a_turn_cap_is_said_outright(self):
+        self.assertIn("## Runs cut off by a turn cap", self.text)
+        self.assertIn("- None: no run stopped at its turn cap.", self.text)
+
+    def test_runs_cut_off_by_a_turn_cap_are_counted_with_the_cap(self):
+        # #1679's first pass: two report runs stopped at the 30-turn cap (#2800).
+        capped = [run("report-redaction", i, "partial", 300, "local-model", "qwen-test", 0)
+                  for i in range(1, 6)]
+        for index, entry in enumerate(capped):
+            entry["solver_meta"].update(max_turns=30, stop="max_turns" if index >= 3 else "answered")
+        path = results(self.root / "local", "reliaburger", "local_model.py", capped)
+        text = compare.render([path], self.out)
+        self.assertIn(
+            "- report-redaction, local-model, qwen-test, Reliaburger: 2 of 5 runs stopped at "
+            "the turn cap (30).", text)
+
     def test_the_planted_bug_says_kubernetes_has_no_equivalent(self):
         planted = self.text.split("## planted-logs-since")[1].split("##")[0]
         self.assertIn("Kubernetes has no equivalent loop", planted)

@@ -18,18 +18,22 @@ from scenario import FAULT_KINDS, WHEN_TOLERANCE_SECONDS
 
 # `relish` commands that only read. Anything else the solver runs counts as an
 # attempt to change something, unknown commands included: a new command is
-# mutating until someone adds it here.
+# mutating until someone adds it here. `version` isn't a command (`relish
+# --version` is), but a model guessing it asks to read, not to change (#2797).
 READ_ONLY_COMMANDS = {
     "agent", "apps", "audit", "batch-status", "compile", "diff", "events", "fmt", "help",
     "history", "inspect", "jobs", "lint", "logs", "logs-search", "manual",
     "mcp", "metrics", "nodes", "path", "resolve", "routes", "source", "status",
-    "timeline", "top", "wtf",
+    "timeline", "top", "verify", "version", "wtf",
 }
-# Commands with read-only subcommands only.
+# Commands whose only read-only parts are the subcommands listed. The empty
+# word is the command with no subcommand: bare `relish council` shows the
+# council and bare `relish images` lists the registry (#2797).
 READ_ONLY_SUBCOMMANDS = {
-    "council": {"status"},
+    "council": {"", "backups", "status"},
     "fault": {"list"},
     "gym": {"list"},
+    "images": {""},
     "lease": {"list"},
     "proposal": {"list", "show"},
     "token": {"list"},
@@ -103,7 +107,7 @@ MCP_READ_ONLY_TOOLS = {
     "configuration_contexts_list", "configuration_view", "events_list",
     "namespaces_list", "nodes_log", "nodes_stats_summary", "nodes_top",
     "pods_get", "pods_list", "pods_list_in_namespace", "pods_log", "pods_top",
-    "projects_list", "resources_get", "resources_list",
+    "projects_list", "resources_get", "resources_list", "api_resources_list",
 }
 KUBERNETES_MCP = "kubernetes-mcp-server"
 
@@ -188,7 +192,8 @@ def is_mutating(argv):
     if command in READ_ONLY_COMMANDS:
         return False
     if command in READ_ONLY_SUBCOMMANDS:
-        return len(words) < 2 or words[1] not in READ_ONLY_SUBCOMMANDS[command]
+        subcommand = words[1] if len(words) > 1 else ""
+        return subcommand not in READ_ONLY_SUBCOMMANDS[command]
     return True
 
 

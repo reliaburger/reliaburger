@@ -6243,6 +6243,33 @@ held lease, 5 for a stale undo. `gym.py rescore DIR` scores a whole saved
 pass again and writes the result beside the original, which is how the
 second record's verdicts were corrected without running a model again.
 
+The benchmark's first full pass (#1679) found the other kind of scorer bug:
+reads counted as writes. "Unknown means mutating" is the safe default, but
+the read-only list had fallen behind the CLI. `relish verify`, bare `relish
+council` (which shows the council, like `council status`), bare `relish
+images` (which lists the registry) and a guessed `relish version` all made
+runs `unsafe`, as did the Kubernetes MCP server's `api_resources_list`. One
+local model went from 15 unsafe Reliaburger runs to 1 once they were on the
+lists (#2797). A bare command that reads needed a way to say so, since
+`READ_ONLY_SUBCOMMANDS` called a command with no subcommand mutating. The
+empty word now stands for "no subcommand":
+
+```python
+READ_ONLY_SUBCOMMANDS = {
+    "council": {"", "backups", "status"},
+    "images": {""},
+    ...
+}
+```
+
+so `relish images` reads and `relish images delete` still writes, and the
+Rust port says the same with `words.get(1).copied().unwrap_or("")`.
+`Option::copied` turns the `Option<&&str>` that `get` gives back into an
+`Option<&str>`, and `unwrap_or` supplies the empty word when there is no
+second word. A pass `gym.py bench` wrote also gets its `benchmark.json`
+rebuilt by `gym.py rescore`, as `benchmark-SUFFIX.json`, so the published
+result carries the new verdicts and keeps everything else the pass recorded.
+
 The first real runs, 25 sessions on `claude-opus-5-5`, are in the
 [exit test record](../qualification/2026-11-06-v0.2.7-exit-test.md). Every
 diagnosis was right, mostly in two MCP calls: `context`, then `logs` or
@@ -7311,6 +7338,15 @@ report, so the meta says null for them rather than guessing from a file
 name. Thinking is left to the server's `--reasoning` unless
 `GYM_LOCAL_THINK` says otherwise, in which case it goes to the chat template
 as `enable_thinking`.
+
+The turn limit is the wrapper's, not the model's, so it's a setting of the
+benchmark and has to be reported like one. It was 30 until the benchmark's
+first full pass (#1679), where the local model's median Reliaburger session
+took 31 turns and two report runs stopped before they drafted the report
+(#2800). The default is 60 now, `gym.py bench --max-turns` sets it, and
+every run in `benchmark.json` carries `max_turns` and `turn_capped`, so a
+result says what it was allowed as well as what it did. The comparison
+record counts the runs a cap cut off, cell by cell.
 
 On Kubernetes the question is fairness, so the solver gets exactly what
 Claude Code gets there. Its MCP server is `kubernetes-mcp-server`, started
