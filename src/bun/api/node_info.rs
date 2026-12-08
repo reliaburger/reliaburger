@@ -401,6 +401,14 @@ pub(super) fn council_app_evidence(
     live: Option<&HashSet<String>>,
 ) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
     let live_nodes = live.map_or(1, |live| live.len().max(1));
+    // The autoscaler's target, keyed `namespace/name` as desired state keeps
+    // it: what the scheduler places, so `relish apps` compares like with
+    // like (#2684). A stopped app keeps showing its file's count.
+    let autoscaled: std::collections::HashMap<&str, u32> = desired
+        .autoscale_overrides
+        .iter()
+        .map(|(app, replicas)| (app.as_str(), *replicas))
+        .collect();
     let mut apps = desired
         .apps
         .iter()
@@ -408,10 +416,13 @@ pub(super) fn council_app_evidence(
             |(app_id, spec)| crate::bun::diagnostics::DesiredAppEvidence {
                 app: app_id.name.clone(),
                 namespace: app_id.namespace.clone(),
-                desired_replicas: crate::bun::diagnostics::desired_replica_count(
-                    spec.replicas,
-                    live_nodes,
-                ),
+                desired_replicas: autoscaled
+                    .get(app_id.to_string().as_str())
+                    .copied()
+                    .filter(|_| !desired.stopped_apps.contains(app_id))
+                    .unwrap_or_else(|| {
+                        crate::bun::diagnostics::desired_replica_count(spec.replicas, live_nodes)
+                    }),
                 scheduled_replicas: desired.scheduling.get(app_id).map_or(0, |placements| {
                     placements.len().try_into().unwrap_or(u32::MAX)
                 }),

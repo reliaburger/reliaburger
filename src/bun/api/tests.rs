@@ -9246,6 +9246,27 @@ fn council_app_evidence_carries_the_quota_block() {
     assert_eq!(evidence[1].blocked, Some(reason));
 }
 
+/// #2684: an autoscaled app's desired count is the autoscaler's target,
+/// the count the scheduler places, not the `replicas` in its file. An app
+/// the autoscaler took to 2 used to show as 2/1 in `relish apps`.
+#[test]
+fn council_app_evidence_desires_the_autoscalers_target() {
+    let mut desired = crate::council::types::DesiredState::default();
+    let scaled = crate::meat::types::AppId::new("scaled", "prod");
+    let fixed = crate::meat::types::AppId::new("fixed", "prod");
+    let spec: crate::config::app::AppSpec =
+        toml::from_str("image = \"x:1\"\nreplicas = 1").unwrap();
+    desired.apps.insert(scaled.clone(), spec.clone());
+    desired.apps.insert(fixed.clone(), spec);
+    desired.autoscale_overrides.push((scaled.to_string(), 2));
+
+    let evidence = council_app_evidence(&desired, None);
+    assert_eq!(evidence[0].app, "fixed");
+    assert_eq!(evidence[0].desired_replicas, 1);
+    assert_eq!(evidence[1].app, "scaled");
+    assert_eq!(evidence[1].desired_replicas, 2);
+}
+
 /// #423: a volume app whose home node is out of the cluster carries that
 /// node, so status, inspect, the dashboard and wtf can say what it waits
 /// for. A decommissioned home, a live one, or a stopped app carries none.

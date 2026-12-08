@@ -393,6 +393,10 @@ running replicas, so an app at zero would have nothing to scale back up on, and
 `relish apply` refuses `min = 0`. To park an app at zero by hand, use
 `relish stop`.
 
+`relish apps`, `relish status` and `GET /v1/diagnostics/apps` show an
+autoscaled app's desired count as the autoscaler's current target, not the
+file's `replicas`, so `3/3` means the three it wants now are running.
+
 ## Namespace quotas
 
 A `[namespace]` block gives a namespace a budget:
