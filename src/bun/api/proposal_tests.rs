@@ -65,6 +65,15 @@ fn web_spec(replicas: u32) -> Box<crate::config::app::AppSpec> {
 }
 
 async fn cluster(tag: &str) -> Cluster {
+    cluster_with(tag, crate::bun::capabilities::StaticCapabilities::default()).await
+}
+
+/// A cluster whose node holds `capabilities`, such as the test policy that
+/// lets a person inject and clear workload faults.
+async fn cluster_with(
+    tag: &str,
+    capabilities: crate::bun::capabilities::StaticCapabilities,
+) -> Cluster {
     let council = seeded_council(tag).await;
     for (name, namespace) in [("web", "shop"), ("api", "shop"), ("ledger", "billing")] {
         let mut spec = web_spec(3);
@@ -113,7 +122,7 @@ async fn cluster(tag: &str) -> Cluster {
         ],
         None,
         crate::bun::readiness::ReadinessTracker::new(),
-        crate::bun::capabilities::StaticCapabilities::default(),
+        capabilities,
         None,
         Some(Arc::clone(&events)),
         Some(Arc::clone(&council)),
@@ -1312,6 +1321,98 @@ async fn a_clear_fault_proposal_needs_an_active_fault() {
             .contains("there's no active fault 7"),
         "{body}"
     );
+}
+
+/// #2116: the `fault.cleared` record an approved `clear_fault` proposal
+/// writes is the change's own record, as `app.applied` is for an apply, so
+/// it names the proposal, its agent author, the author's reason and the
+/// person who approved it, not only the person's token. A person's own
+/// `relish fault clear` writes no proposal facts, and can't borrow them by
+/// naming a proposal for another fault.
+#[tokio::test]
+async fn a_cleared_faults_record_names_the_proposal_the_agent_and_the_approver() {
+    let cluster = cluster_with(
+        "proposal-clear-record",
+        super::tests::workload_fault_static_capabilities(),
+    )
+    .await;
+    let inject = |service: &str| {
+        serde_json::json!({
+            "fault_type": {"type": "DnsNxdomain"},
+            "target_service": service,
+            "namespace": "shop",
+            "target_instance": null,
+            "target_node": null,
+            "duration": {"secs": 600, "nanos": 0},
+            "injected_by": "alice",
+            "reason": "chaos experiment",
+            "include_leader": false,
+            "override_safety": false,
+            "acknowledged": true,
+        })
+        .to_string()
+    };
+    let (status, web_fault) = cluster
+        .post("/v1/fault", &cluster.alice, inject("web"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{web_fault}");
+    let (status, api_fault) = cluster
+        .post("/v1/fault", &cluster.alice, inject("api"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{api_fault}");
+
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            serde_json::json!({
+                "kind": "clear_fault", "fault": web_fault["id"],
+                "reason": "left over from the experiment",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = cluster
+        .post("/v1/proposals/1/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "applied", "{body}");
+
+    let cleared = cluster.records("fault.cleared").await;
+    assert_eq!(cleared.len(), 1, "{cleared:?}");
+    let record = &cleared[0];
+    assert_eq!(record.details["fault_id"], web_fault["id"].to_string());
+    assert_eq!(record.details["token_name"], "bob");
+    assert_eq!(record.details["proposal"], "1");
+    assert_eq!(record.details["kind"], "clear_fault");
+    assert_eq!(record.details["author"], "holmes");
+    assert_eq!(record.details["author_kind"], "agent");
+    assert_eq!(record.details["reason"], "left over from the experiment");
+    assert_eq!(record.details["approved_by"], "bob");
+    assert_eq!(
+        record.principal_kind,
+        crate::sesame::types::PrincipalKind::Human
+    );
+
+    // A person clearing the other fault by hand, naming proposal 1, which
+    // was for another fault: the record is theirs alone.
+    let uri = format!("/v1/fault/{}?proposal=1", api_fault["id"]);
+    let (status, body) = cluster
+        .send(
+            axum::http::Request::delete(uri.as_str()),
+            &cluster.alice,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let api_fault_id = api_fault["id"].to_string();
+    let cleared = cluster.records("fault.cleared").await;
+    let by_hand = cleared
+        .iter()
+        .find(|record| record.details["fault_id"] == api_fault_id)
+        .unwrap();
+    assert_eq!(by_hand.details["token_name"], "alice");
+    assert!(!by_hand.details.contains_key("proposal"), "{by_hand:?}");
+    assert!(!by_hand.details.contains_key("author"), "{by_hand:?}");
 }
 
 /// A `clear_fault` proposal applies only through an approval that clears

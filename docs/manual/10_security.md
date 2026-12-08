@@ -1104,8 +1104,9 @@ A proposal's apply writes the same records as the direct command would:
 by what happened to the app. They're attributed to whoever approved it (a
 person, or `policy:<name>` as `policy`), and they also carry the proposal's
 facts: `proposal`, `kind`, `author`, `author_kind`, `reason` and
-`approved_by`. An undo writes them too, with `undo` set. So "which agent made
-this change, and why" has its answer in the change's own record, and
+`approved_by`. An undo writes them too, with `undo` set. An approved
+`clear_fault` proposal writes `fault.cleared` with the same facts. So "which
+agent made this change, and why" has its answer in the change's own record, and
 `--proposal 17` finds the proposal's records and every app record it wrote.
 The table shows it on a line of its own, with the reason marked as the
 author's words, which nothing has checked:
