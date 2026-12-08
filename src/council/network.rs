@@ -2436,7 +2436,12 @@ mod tests {
         let (address, _) = deaf_peer().await;
         let mut network = client_for(address).await;
         // 45 MiB, under the send limit: well over 40 ms to encode.
-        let request = append_request(entries_of(3, 15 * 1024 * 1024));
+        let request = AppendEntriesRequest {
+            vote: openraft::Vote::new_committed(1, 1),
+            prev_log_id: None,
+            entries: entries_of(3, 15 * 1024 * 1024),
+            leader_commit: None,
+        };
         // Copied up front, so the attempts follow each other within ~40 ms.
         let attempts: Vec<_> = (0..4).map(|_| request.clone()).collect();
         for request in attempts {
