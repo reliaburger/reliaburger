@@ -7386,7 +7386,7 @@ ride along in every turn, so a twenty-turn run pays for them twenty times.
 We measured both before changing anything. The skill an agent loads was
 6,691 bytes, about 1,670 tokens. The tool list a model reads
 (each tool's name, description and input schema) was 11,997 bytes, about
-3,000 tokens, for 14 tools, and the server's instructions another 568
+3,000 tokens, for 15 tools, and the server's instructions another 568
 bytes. A good sixth of that list was brand new: `report` had just become a
 tool (#2794), and its form's fields are about 2 KiB on their own, so the
 ceiling test that pinned the list at 10 KiB had gone up to 12.
@@ -7415,11 +7415,11 @@ each command's description is in it twice.
 
 After them, with `spec` added and `report` kept, the skill is 5,340 bytes
 (about 1,340 tokens) and the tool list a model reads is 10,118 bytes (about
-2,530 tokens) for 15 tools, with the instructions at 649 bytes. The token
+2,530 tokens), still 15 tools, with the instructions at 649 bytes. The token
 counts are bytes divided by four, the usual rough rate for English and JSON;
 they're for comparing, not billing. Together that's about 19,250 bytes a turn
-down to 16,100, roughly 4,800 tokens to 4,000, with one more tool than
-before. The ceiling test is back at 10 KiB, so the bytes we saved can't
+down to 16,100, roughly 4,800 tokens to 4,000, with `spec` in
+`schema`'s place. The ceiling test is back at 10 KiB, so the bytes we saved can't
 quietly come back. The whole `tools/list` is bigger than the list a model
 reads, 94,605 bytes, because its output schemas stayed, for the reason above.
 
