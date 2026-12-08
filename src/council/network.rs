@@ -1352,6 +1352,8 @@ pub struct TcpRaftNetwork {
 /// stops the task.
 struct InFlightAppend {
     key: AppendKey,
+    /// The recovery claim its frame is, or will be, stamped with.
+    claim: Option<RecoveryClaim>,
     stage: AppendStage,
 }
 
@@ -1493,9 +1495,11 @@ impl TcpRaftNetwork {
         // it returns, so its answer gets the transport's 10 s, not
         // openraft's deadline.
         let sender = self.sender();
+        let claim = encoded.claim;
         let task = tokio::spawn(async move { sender.send_encoded(&encoded, None).await });
         self.in_flight = Some(InFlightAppend {
             key,
+            claim: Some(claim),
             stage: AppendStage::Sending(task),
         });
         self.collect_detached_send().await
@@ -1519,8 +1523,11 @@ impl TcpRaftNetwork {
             let sender = self.sender();
             let task =
                 tokio::spawn(async move { sender.encode(RaftRpc::AppendEntries(request)).await });
+            // The encoding stamps whatever claim the fence holds when it
+            // runs; this is the one it would stamp now.
             self.in_flight = Some(InFlightAppend {
                 key,
+                claim: self.fence.outbound_claim(),
                 stage: AppendStage::Encoding(task),
             });
         }
@@ -1841,6 +1848,18 @@ impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
             // A fault or a quiesce stops a detached send too.
             self.in_flight = None;
             return Err(RPCError::Unreachable(refused));
+        }
+        // A detached send carries the recovery claim it was encoded under.
+        // If this node's claim has moved since (it was fenced, say), stop
+        // it rather than let a joined attempt send the old claim for up to
+        // 10 s. The receiver enforces the fence either way.
+        let claim = self.fence.outbound_claim();
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|in_flight| in_flight.claim != claim)
+        {
+            self.in_flight = None;
         }
         self.forget_superseded_send(&rpc);
         if sent > 1 && self.in_flight.is_some() {
@@ -2822,6 +2841,72 @@ mod tests {
         );
         assert!(append_until_answered(&mut network, &request, Duration::from_secs(10)).await);
         assert_eq!(single_entries(&peer).len(), 1, "the entry was sent once");
+    }
+
+    /// A batch that arrives after the entry's send has finished is still
+    /// asked for the entry alone, and the stored answer then serves it.
+    #[tokio::test]
+    async fn a_batch_after_the_send_finished_is_deflected_to_the_stored_answer() {
+        let peer = test_peer(PeerBehaviour::SlowReader).await;
+        let mut network = client_for(peer.address).await;
+        let request = one_entry(1, 0, LARGE);
+        start_detached_send(&mut network, &request).await;
+        tokio::time::sleep(OUTLAST_A_SEND).await;
+        let mut batch = request.clone();
+        batch.entries.extend(one_entry(1, 1, 16).entries);
+        match attempt(&mut network, &batch).await {
+            Ok(Err(RPCError::PayloadTooLarge(too_large))) => {
+                assert_eq!(too_large.entries_hint(), 1);
+            }
+            other => panic!("the batch got {other:?}"),
+        }
+        let answered = attempt(&mut network, &request).await;
+        assert!(
+            matches!(answered, Ok(Ok(AppendEntriesResponse::Success))),
+            "got {answered:?}"
+        );
+        assert_eq!(single_entries(&peer).len(), 1, "the entry was sent once");
+    }
+
+    /// A batch from another place in the log means openraft has moved on:
+    /// the send stops.
+    #[tokio::test]
+    async fn a_batch_from_another_place_stops_the_send() {
+        let peer = test_peer(PeerBehaviour::SlowReader).await;
+        let mut network = client_for(peer.address).await;
+        start_detached_send(&mut network, &one_entry(1, 0, LARGE)).await;
+        let mut batch = one_entry(1, 1, 16);
+        batch.entries.extend(one_entry(1, 2, 16).entries);
+        let _ = attempt(&mut network, &batch).await;
+        assert!(network.in_flight.is_none(), "the batch must stop the send");
+        tokio::time::sleep(OUTLAST_A_SEND).await;
+        assert!(
+            single_entries(&peer).is_empty(),
+            "the stopped entry must not arrive"
+        );
+    }
+
+    /// A send detached under one recovery claim stops once this node's
+    /// claim moves, here because a peer on a newer epoch fenced it.
+    #[tokio::test]
+    async fn a_send_stops_when_this_nodes_recovery_claim_moves() {
+        let peer = test_peer(PeerBehaviour::SlowReader).await;
+        let fence = RecoveryFence::serving(0);
+        let mut factory = TcpRaftNetworkFactory::new(1).with_fence(fence.clone());
+        let mut network = factory.new_client(2, &peer_info(peer.address)).await;
+        let request = one_entry(1, 0, LARGE);
+        start_detached_send(&mut network, &request).await;
+        assert!(fence.observe_peer(RecoveryClaim { epoch: 1, id: None }));
+        let _ = attempt(&mut network, &request).await;
+        assert!(
+            network.in_flight.is_none(),
+            "a send under the old claim must stop"
+        );
+        tokio::time::sleep(OUTLAST_A_SEND).await;
+        assert!(
+            single_entries(&peer).is_empty(),
+            "the old claim's frame must not arrive"
+        );
     }
 
     /// A heartbeat that doesn't yet cover the entry, which openraft can
