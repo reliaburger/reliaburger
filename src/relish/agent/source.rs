@@ -119,6 +119,32 @@ impl SourceBuild {
     }
 }
 
+/// The environment variable naming paths `relish agent source` leaves out of
+/// its tree, grep and show: repository-relative files or directories,
+/// separated by commas. The agent gym sets it for the `relish` its solver
+/// runs, so the gym's own description of its scenarios, which is their
+/// answer key, can't be read back (#2799). Extraction still writes every
+/// file, so a patch builds.
+pub const HIDE_VARIABLE: &str = "RELIABURGER_SOURCE_HIDE";
+
+/// The paths a [`HIDE_VARIABLE`] value names, without surrounding spaces or
+/// trailing slashes.
+pub fn hidden_paths(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(|path| path.trim().trim_end_matches('/'))
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `path` is `hidden` or a file under it.
+fn is_under(path: &str, hidden: &str) -> bool {
+    path.strip_prefix(hidden)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// The source bundle, unpacked in memory, and the build it belongs to.
 #[derive(Debug, Clone)]
 pub struct Bundle {
@@ -127,12 +153,16 @@ pub struct Bundle {
     digest: String,
     files: Vec<SourceFile>,
     tar: Vec<u8>,
+    /// The paths hidden from reads, and how many files they hid.
+    hidden: Vec<String>,
+    hidden_files: usize,
 }
 
 impl Bundle {
-    /// This binary's bundle.
+    /// This binary's bundle, without the paths [`HIDE_VARIABLE`] names.
     pub fn load() -> Result<Self, SourceBundleError> {
-        Self::from_tar(source_bundle::tarball()?, SourceBuild::current())
+        let hidden = hidden_paths(std::env::var(HIDE_VARIABLE).ok().as_deref());
+        Ok(Self::from_tar(source_bundle::tarball()?, SourceBuild::current())?.hiding(&hidden))
     }
 
     /// A bundle from an uncompressed tarball, as `source_bundle` packs one.
@@ -143,6 +173,30 @@ impl Bundle {
             build,
             files,
             tar,
+            hidden: Vec::new(),
+            hidden_files: 0,
+        })
+    }
+
+    /// This bundle with the files under `hidden` left out of tree, grep and
+    /// show. The digest and the tarball stay whole: they name the build.
+    pub fn hiding(mut self, hidden: &[String]) -> Self {
+        let before = self.files.len();
+        self.files
+            .retain(|file| !hidden.iter().any(|path| is_under(&file.path, path)));
+        self.hidden_files += before - self.files.len();
+        self.hidden.extend(hidden.iter().cloned());
+        self
+    }
+
+    /// The warning an answer carries when paths are hidden, if any are.
+    fn hidden_warning(&self) -> Option<String> {
+        (!self.hidden.is_empty()).then(|| {
+            format!(
+                "source_hidden: {} files under {} are hidden from this relish by {HIDE_VARIABLE}",
+                self.hidden_files,
+                self.hidden.join(", ")
+            )
         })
     }
 
@@ -233,6 +287,12 @@ impl<T> Answer<T> {
 
 /// The `not_found` failure for `path`, with the closest paths as a hint.
 fn not_found(bundle: &Bundle, path: &str) -> AgentError {
+    if let Some(hidden) = bundle.hidden.iter().find(|hidden| is_under(path, hidden)) {
+        return AgentError::new(
+            ErrorCode::NotFound,
+            format!("{path} is under {hidden}, which {HIDE_VARIABLE} hides from this relish"),
+        );
+    }
     let close = close_paths(bundle, path);
     let hint = if close.is_empty() {
         "relish agent source tree lists every path".to_string()
@@ -339,7 +399,8 @@ pub fn answer(
     max_bytes: usize,
     rerun: &str,
 ) -> Rendered {
-    let warnings = nodes::warnings(bundle.build.commit.as_deref(), cluster);
+    let mut warnings = nodes::warnings(bundle.build.commit.as_deref(), cluster);
+    warnings.extend(bundle.hidden_warning());
     let build = bundle.build_info();
     let name = command.name();
     match command {
@@ -619,6 +680,92 @@ mod tests {
         assert_eq!(value["data"]["cluster"]["state"], "unreachable");
         assert_eq!(value["warnings"], serde_json::json!([]));
         assert_eq!(value["data"]["files"], 6);
+    }
+
+    // The agent gym hides its own description of its scenarios from the
+    // solver it tests, so the answer key can't be read back (#2799).
+    #[test]
+    fn hidden_paths_are_left_out_of_every_read_and_said_so() {
+        let bundle = bundle().hiding(&hidden_paths(Some(" docs/book/ ,src/bin")));
+        let (shown, exit) = answer_json(
+            &bundle,
+            &SourceCommand::Show {
+                target: "docs/book/01-hello.md".to_string(),
+            },
+            &ClusterSource::Offline,
+            DEFAULT_MAX_BYTES,
+        );
+        assert_eq!(exit, 5, "{shown}");
+        assert_eq!(shown["error"]["code"], "not_found");
+        assert!(
+            shown["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("RELIABURGER_SOURCE_HIDE hides"),
+            "{shown}"
+        );
+        let (found, _) = answer_json(
+            &bundle,
+            &SourceCommand::Grep(grep::GrepArgs::new("client")),
+            &ClusterSource::Offline,
+            DEFAULT_MAX_BYTES,
+        );
+        let paths: Vec<&str> = found["data"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["path"].as_str().unwrap())
+            .collect();
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|path| !path.starts_with("docs/book/")));
+        assert!(
+            found["warnings"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("source_hidden: 2 files"),
+            "{found}"
+        );
+        let (version, _) = answer_json(
+            &bundle,
+            &SourceCommand::Version,
+            &ClusterSource::Offline,
+            DEFAULT_MAX_BYTES,
+        );
+        assert_eq!(version["data"]["files"], 4);
+        // The build's identity doesn't change: the digest is the whole tar's.
+        assert_eq!(
+            version["relish"]["source_digest"],
+            format!("sha256:{}", source_bundle::digest_of(&tar()))
+        );
+    }
+
+    #[test]
+    fn a_hidden_path_is_a_whole_name_not_a_prefix_of_one() {
+        let bundle = bundle().hiding(&hidden_paths(Some("src/client")));
+        let (shown, exit) = answer_json(
+            &bundle,
+            &SourceCommand::Show {
+                target: "src/client.rs".to_string(),
+            },
+            &ClusterSource::Offline,
+            DEFAULT_MAX_BYTES,
+        );
+        assert_eq!(exit, 0, "{shown}");
+        assert!(
+            shown["warnings"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("source_hidden: 0 files"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn nothing_is_hidden_without_the_variable() {
+        assert!(hidden_paths(None).is_empty());
+        assert!(hidden_paths(Some(" , ")).is_empty());
+        let bundle = bundle().hiding(&hidden_paths(None));
+        assert_eq!(bundle.files.len(), 6);
     }
 
     #[test]
