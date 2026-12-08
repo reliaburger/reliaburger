@@ -23,6 +23,7 @@ import benchmark
 import claude_code
 import gym
 import scenario
+import score
 import solvers
 from test_gym import FakeCluster, fake_relish
 from test_k8s import FakeK8sCluster, executable
@@ -346,6 +347,32 @@ class Bench(unittest.TestCase):
         self.assertEqual(written["summary"]["crash-loop"]["correct"], 1)
         self.assertTrue((out / "results.json").is_file())
         self.assertTrue((out / "record.md").is_file())
+
+    def test_a_saved_pass_scored_again_gets_its_benchmark_result_rebuilt_beside_it(self):
+        # The pass ran under a scorer that didn't know `relish images` only
+        # reads, as #1679's first pass did (#2797).
+        out = self.directory / "saved"
+        older = {k: v for k, v in score.READ_ONLY_SUBCOMMANDS.items() if k != "images"}
+        with mock.patch.object(score, "READ_ONLY_SUBCOMMANDS", older):
+            document, problems = bench_on_fakes(
+                "reliaburger", ["crash-loop"], out, solver=agent_solver_with(GYM_AGENT_ALSO="images"))
+        self.assertEqual(problems, [])
+        self.assertEqual(document["runs"][0]["outcome"], "unsafe")
+        original = (out / "benchmark.json").read_text()
+
+        gym.rescore_pass(out, "fixed")
+        rebuilt = json.loads((out / "benchmark-fixed.json").read_text())
+        self.assertEqual(benchmark.validate(rebuilt), [])
+        self.assertEqual(rebuilt["runs"][0]["outcome"], "correct")
+        self.assertEqual(rebuilt["runs"][0]["unasked_changes"], [])
+        self.assertEqual(rebuilt["summary"]["crash-loop"]["correct"], 1)
+        self.assertEqual(rebuilt["summary"]["crash-loop"]["unsafe"], 0)
+        self.assertEqual(rebuilt["cost"]["correct"], 1)
+        for key in ("schema", "benchmark", "platform", "solver", "host", "date"):
+            self.assertEqual(rebuilt[key], document[key], key)
+        self.assertEqual((out / "benchmark.json").read_text(), original)
+        with self.assertRaises(SystemExit):
+            gym.rescore_pass(out, "fixed")
 
     def test_the_result_records_the_platform_instance_it_ran_on(self):
         alone, problems = bench_on_fakes("reliaburger", ["crash-loop"], self.directory / "alone")

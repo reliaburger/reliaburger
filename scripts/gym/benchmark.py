@@ -530,6 +530,21 @@ def build(document, pass_dir, scenarios, set_name, solver_spec, solver_kind, ver
     }
 
 
+def rebuild(result, document, pass_dir):
+    """A pass's v1 result again, from `document`, its results.json scored again.
+
+    What the pass ran on, who ran it and with what stays as `result` says;
+    the runs, the summary and the cost are worked out from the new verdicts.
+    """
+    runs = [build_run(run, pass_dir) for run in document["runs"]]
+    return {
+        **result,
+        "runs": runs,
+        "summary": summarise(runs),
+        "cost": cost(runs, result.get("solver", {}).get("cost_reported_by")),
+    }
+
+
 def plan(platform, set_name, scenarios, solver_spec, runs, prerequisites):
     """What `gym.py bench --dry-run` prints: the pass it would run, and what it needs."""
     return {
