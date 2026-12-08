@@ -176,16 +176,13 @@ fn ip_of(address: &str) -> Option<IpAddr> {
 /// What an answer replaced in the text it carries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct RedactionSummary {
-    /// Secrets replaced with `[redacted]`, by rule (`reliaburger_token`,
-    /// `jwt`, `secret_key_value` and so on). Empty when there were none.
+    /// Secrets redacted, by rule.
     pub secrets: BTreeMap<String, usize>,
-    /// IPv4 addresses replaced with an alias such as `ipv4-1`. Within one
-    /// answer the same address always has the same alias; the next call
-    /// numbers them again.
+    /// IPv4 addresses aliased (`ipv4-1`; the same alias within an answer).
     pub ipv4_addresses: usize,
-    /// IPv6 addresses replaced with an alias such as `ipv6-1`, the same way.
+    /// IPv6 addresses aliased (`ipv6-1`).
     pub ipv6_addresses: usize,
-    /// Addresses of the cluster's own nodes replaced with the node's name.
+    /// Cluster node addresses replaced with the node's name.
     pub node_addresses: usize,
 }
 

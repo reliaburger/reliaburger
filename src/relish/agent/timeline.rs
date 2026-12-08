@@ -349,10 +349,7 @@ pub struct TimelineData {
     pub entries: Vec<TimelineEntry>,
     /// Entries in the window beyond `--limit`, the oldest ones.
     pub omitted: usize,
-    /// What was replaced in the entries' messages and author text: secrets,
-    /// and IP addresses, each an alias such as `ipv4-1` (the same one
-    /// throughout this answer) or a cluster node's name (#2810). Null in
-    /// `relish timeline`, which shows a person the addresses as they are.
+    /// What was redacted (#2810); null in `relish timeline`.
     pub redactions: Option<RedactionSummary>,
 }
 

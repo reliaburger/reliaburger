@@ -149,17 +149,13 @@ pub struct DiagnoseData {
     pub cluster: ClusterHeader,
     /// How many checks came out each way.
     pub summary: Summary,
-    /// Critical findings first, then warnings. Within each, a finding with
-    /// a `cause` comes after the ones without, so a dead node comes before
-    /// the apps it strands (#2809).
+    /// Critical findings first, then warnings; causes first.
     pub findings: Vec<Finding>,
     /// Checks with no verdict.
     pub unknown: Vec<UnknownLine>,
     /// Checks that passed.
     pub ok: Vec<OkLine>,
-    /// What was replaced in the events' text: secrets, and IP addresses,
-    /// each an alias such as `ipv4-1` (the same one throughout this answer)
-    /// or a cluster node's name (#2810).
+    /// What was redacted in the events (#2810).
     pub redactions: RedactionSummary,
 }
 
@@ -180,13 +176,9 @@ pub struct Finding {
     /// What a human would do about it. It may name commands that change the
     /// cluster; those are for a human to run, not an agent.
     pub suggestion: String,
-    /// The finding that causes this one, when another finding explains it:
-    /// an app pinned to a dead node names the node's `node-dead` finding
-    /// (#2809). Start with the cause; this finding follows from it. Null
-    /// when there's none.
+    /// The finding causing this one; start there (#2809).
     pub cause: Option<WtfCause>,
-    /// On a `node-dead` finding, the apps the node strands
-    /// (`app.<name>/<namespace>`), whose findings name it as their `cause`.
+    /// On `node-dead`, the apps it strands.
     pub strands: Vec<String>,
     /// Related events, oldest first.
     pub events: Vec<FindingEvent>,

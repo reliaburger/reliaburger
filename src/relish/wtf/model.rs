@@ -580,14 +580,14 @@ pub struct WtfFinding {
     pub strands: Vec<String>,
 }
 
-/// The finding that causes another, and how (#2809).
+/// The finding causing another (#2809).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WtfCause {
-    /// The causing finding's id, such as `node-dead`.
+    /// Its id, e.g. `node-dead`.
     pub id: String,
-    /// The causing finding's resource, such as `node.node-3`.
+    /// Its resource, e.g. `node.node-3`.
     pub affected_resource: String,
-    /// How it causes this one.
+    /// How.
     pub relation: CauseRelation,
 }
 
@@ -595,17 +595,13 @@ pub struct WtfCause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CauseRelation {
-    /// No live node has the app's required labels, so it's pinned to the
-    /// dead one and has nowhere else to go.
+    /// No live node has the app's required labels.
     Pinned,
-    /// The app's replicas were on the dead node, and no other node can take
-    /// them, for a reason other than its labels, such as room.
+    /// No other node can take it, e.g. for room.
     NoOtherPlacement,
-    /// The dead node holds the app's managed volume, so the app waits for
-    /// it.
+    /// The node holds its volume.
     VolumeHome,
-    /// The app's replicas were on the dead node, and the scheduler hasn't
-    /// placed them on another one yet.
+    /// The scheduler hasn't moved it yet.
     AwaitingReplacement,
 }
 

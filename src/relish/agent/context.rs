@@ -105,9 +105,7 @@ pub struct ContextData {
     pub proposals: Section<ProposalLine>,
     /// The newest cluster events, newest first.
     pub timeline: Section<TimelineEntry>,
-    /// What was replaced in the events' messages: secrets, and IP
-    /// addresses, each an alias such as `ipv4-1` (the same one throughout
-    /// this answer) or a cluster node's name (#2810).
+    /// What was redacted in the events (#2810).
     pub redactions: RedactionSummary,
 }
 
@@ -257,8 +255,7 @@ pub struct FindingLine {
     pub title: String,
     /// What it's about.
     pub resource: String,
-    /// The finding that causes this one, such as the dead node an app is
-    /// pinned to (#2809); start there. Null when there's none.
+    /// The finding causing this one; start there (#2809).
     pub cause: Option<WtfCause>,
 }
 

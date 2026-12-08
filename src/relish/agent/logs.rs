@@ -258,10 +258,7 @@ pub struct LogsSummary {
     /// How many nodes the cluster asked. A node that didn't answer is a
     /// warning.
     pub nodes_queried: usize,
-    /// What was replaced in the lines shown: secrets, and IP addresses
-    /// (#2810). An address becomes an alias such as `ipv4-1`, the same one
-    /// on every line of this answer, or the node's name when it's one of
-    /// the cluster's own nodes.
+    /// What was redacted in the lines shown (#2810).
     pub redactions: RedactionSummary,
 }
 
