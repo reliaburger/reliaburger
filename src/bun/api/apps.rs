@@ -676,6 +676,10 @@ pub(super) async fn stop_local(state: &ApiState, app: String, namespace: String)
 #[derive(Deserialize)]
 pub(super) struct ExecRequest {
     pub(super) command: Vec<String>,
+    /// The instance to run in; any running one of the app's on this node
+    /// when absent (#2682).
+    #[serde(default)]
+    pub(super) instance: Option<String>,
     /// How long the command may run, in seconds. Absent means the
     /// agent's cap; a larger value is held to it.
     #[serde(default)]
@@ -711,6 +715,7 @@ pub(super) async fn exec_handler(
     match ask_agent(&state.cmd_tx, |response| AgentCommand::Exec {
         app_name: app,
         namespace,
+        instance: body.instance,
         command: body.command,
         timeout: crate::bun::agent::exec_timeout(body.timeout_seconds),
         response,
@@ -720,22 +725,25 @@ pub(super) async fn exec_handler(
         // A command that ran answers 200 whatever its exit code: the code is
         // the command's answer, not the API's (D34).
         Ok(Ok(output)) => Json(output).into_response(),
-        Ok(Err(error)) => {
-            let status = match error {
-                crate::bun::BunError::AppNotFound { .. }
-                | crate::bun::BunError::InstanceNotFound { .. }
-                | crate::bun::BunError::Grill(crate::grill::GrillError::NotFound { .. }) => {
-                    StatusCode::NOT_FOUND
-                }
-                crate::bun::BunError::ExecTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (
-                status,
-                Json(serde_json::json!({ "error": error.to_string() })),
-            )
-                .into_response()
-        }
+        Ok(Err(error)) => exec_error_response(&error),
         Err(response) => response,
     }
+}
+
+/// The answer to an exec, one-shot or streaming, that couldn't run.
+pub(super) fn exec_error_response(error: &crate::bun::BunError) -> Response {
+    let status = match error {
+        crate::bun::BunError::AppNotFound { .. }
+        | crate::bun::BunError::InstanceNotFound { .. }
+        | crate::bun::BunError::Grill(crate::grill::GrillError::NotFound { .. }) => {
+            StatusCode::NOT_FOUND
+        }
+        crate::bun::BunError::ExecTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": error.to_string() })),
+    )
+        .into_response()
 }

@@ -887,33 +887,107 @@ impl std::fmt::Display for SearchRows {
     }
 }
 
+/// How `relish exec` runs its command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecOptions {
+    /// `-i`: send local stdin to the command.
+    pub stdin: bool,
+    /// `-t`: give the command a terminal.
+    pub tty: bool,
+    /// `--instance`: run in this instance rather than any running one.
+    pub instance: Option<String>,
+}
+
 /// Execute a command inside a running container.
 ///
-/// One-shot: no stdin and no terminal, so an interactive shell exits at
-/// once. Relish exits with the command's own exit code (D34).
+/// Printed for a person, the command's output streams as it writes it:
+/// stdout to stdout, stderr to stderr. `-i` sends stdin, and `-t` gives
+/// the command a terminal, with the local one in raw mode, so
+/// `relish exec -it web -- sh` is a shell (#710). Relish exits with the
+/// command's own exit code (D34).
 ///
-/// `-o json` prints `{app, namespace, command, exit_code, output}`; relish
-/// still exits with the command's exit code.
+/// `-o json` stays one-shot: no stdin and no terminal, and it prints
+/// `{app, namespace, command, exit_code, output}` once the command has
+/// exited; relish still exits with the command's exit code.
 pub async fn exec(
     app: &str,
     command: &[String],
     namespace: &str,
+    options: &ExecOptions,
     output: OutputFormat,
 ) -> Result<super::CommandOutcome, RelishError> {
-    exec_with_client(app, namespace, command, output, &BunClient::default_local()).await
+    let client = BunClient::default_local();
+    if output == OutputFormat::Human {
+        return exec_streaming(app, namespace, command, options, &client).await;
+    }
+    if options.stdin || options.tty {
+        return Err(RelishError::InvalidFlag {
+            flag: if options.tty { "tty" } else { "interactive" }.to_string(),
+            reason: "a session streams to the terminal, so it can't be combined with \
+                     -o json or -o yaml; drop -i and -t for a one-shot answer"
+                .to_string(),
+        });
+    }
+    exec_with_client(
+        app,
+        namespace,
+        command,
+        options.instance.as_deref(),
+        output,
+        &client,
+    )
+    .await
+}
+
+/// `relish exec` for a person: a streaming session (#710).
+async fn exec_streaming(
+    app: &str,
+    namespace: &str,
+    command: &[String],
+    options: &ExecOptions,
+    client: &BunClient,
+) -> Result<super::CommandOutcome, RelishError> {
+    use std::io::IsTerminal;
+    if options.tty && !std::io::stdin().is_terminal() {
+        return Err(RelishError::InvalidFlag {
+            flag: "tty".to_string(),
+            reason: "the input device is not a terminal; drop -t to pipe input with -i".to_string(),
+        });
+    }
+    let target =
+        super::path_cmd::find_exec_client(client, app, namespace, options.instance.as_deref())
+            .await?;
+    let parameters = crate::bun::exec_wire::SessionParameters {
+        command: command.to_vec(),
+        stdin: options.stdin,
+        terminal: options.tty.then(super::exec_session::local_terminal_size),
+        instance: options.instance.clone(),
+    };
+    let socket = target.exec_session(app, namespace, &parameters).await?;
+    let outcome = super::exec_session::run(socket, options.stdin, options.tty).await?;
+    if outcome == super::exec_session::SessionOutcome::Exited(None) {
+        eprintln!("relish: the command was killed by a signal");
+    }
+    Ok(match outcome.exit_code() {
+        0 => super::CommandOutcome::Clean,
+        code => super::CommandOutcome::Exited(code),
+    })
 }
 
 async fn exec_with_client(
     app: &str,
     namespace: &str,
     command: &[String],
+    instance: Option<&str>,
     output: OutputFormat,
     client: &BunClient,
 ) -> Result<super::CommandOutcome, RelishError> {
     // The entry node only runs its own instances; exec on the node that
     // runs this app (through the entry node's relay on a laptop cluster).
-    let target = super::path_cmd::find_source_client(client, app, namespace).await?;
-    let answer = target.exec(app, namespace, command).await?;
+    let target = super::path_cmd::find_exec_client(client, app, namespace, instance).await?;
+    let answer = target
+        .exec_in(app, namespace, command, instance, None)
+        .await?;
     print_output(
         &ExecReport::new(app, namespace, command, answer.exit_code, &answer.output),
         output,
@@ -6329,7 +6403,8 @@ spec:
             "web",
             "default",
             &["sh".to_string()],
-            OutputFormat::Human,
+            None,
+            OutputFormat::Json,
             &bogus_client(),
         )
         .await

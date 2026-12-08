@@ -527,7 +527,8 @@ relish apply app.toml --wait     # ...and return once its apps run and pass thei
 relish apply app.toml --dry-run  # preview; no-agent output states its offline assumption
 relish lint app.toml             # validate only
 relish logs web -f               # stream logs from every node (--tail 20 for the last 20)
-relish exec web env              # run a command once inside an instance; exits with its exit code
+relish exec web env              # run a command inside an instance; exits with its exit code
+relish exec -it web -- sh        # a shell inside an instance
 relish events --app web          # the cluster's recent events for one app
 relish top                       # every workload on every node, with CPU and memory
 relish inspect web               # every instance on every node, desired vs running
@@ -536,14 +537,51 @@ relish stop web                  # scale to zero; `relish apply` starts it again
 relish delete web                # remove the app from the cluster
 ```
 
-`relish exec` runs its command once, with no stdin and no terminal, so
-`relish exec web sh` exits straight away: name the command you want, as in
-`relish exec web ls /data`. Relish prints the output and exits with the
-command's exit code. It returns at most 1 MiB of output, stdout first and
-then stderr. Past that the output is cut, and its last line reads
-`[output cut at 1 MiB]`; the command still runs to the end and keeps its
-exit code. For more, have the command write to a file in a volume, or pipe
-it through `head`, `tail` or `grep` inside the instance.
+### A shell in an instance
+
+`relish exec` runs a command inside a running instance, where the app runs:
+in its container for an image app, as the app's own user and environment for
+a host app. Its output streams back as the command writes it, stdout to your
+stdout and stderr to your stderr, and `relish` exits with the command's own
+exit code, so `relish exec web ls /ready` works in a shell `if`.
+
+```sh
+relish exec -it web -- sh                     # a shell, with a terminal
+relish exec web -- tail -f /var/log/app.log   # follow a file until Ctrl-C
+relish exec -i web -- psql < migrate.sql      # pipe a file into a command
+relish exec --instance default__web-1 web -- env   # one instance in particular
+```
+
+The flags are `docker exec`'s and `kubectl exec`'s:
+
+- `-i` sends your stdin to the command. When your stdin ends (end of the
+  file, or Ctrl-D at a terminal), so does the command's.
+- `-t` gives the command a terminal of your terminal's size, and follows
+  when you resize your window. With `-i` as well, your terminal goes into raw
+  mode for the session: every key, Ctrl-C and Ctrl-D included, goes to the
+  remote terminal, which does the echoing and line editing. Ctrl-C then
+  interrupts what runs in the shell, not `relish`, and `exit` or Ctrl-D at an
+  empty prompt ends the session. `relish` puts your terminal back however
+  the session ends. `-t` needs your stdin to be a terminal.
+- `--instance` picks one instance by name (see [instance names](#instance-names)).
+  Without it, `relish exec` runs in an instance on the node you're connected
+  to when that node runs one, and otherwise on the lowest-named node that does.
+
+Without `-t`, Ctrl-C ends the session: the command is killed, and `relish`
+exits `130`. Closing the session any other way kills it too: losing the
+connection, killing `relish`, or the node's own limits. A session that sees no
+input and no output for 30 minutes is closed, a node runs at most 16 sessions
+at once, and a session ends when the token that opened it is revoked or
+expires. A command killed by a signal makes `relish` exit `1`, with a line
+saying so.
+
+Output arrives while the command runs, so a session has no time limit of its
+own. Ask for `-o json` and you get the one-shot answer
+instead: the command runs once with no stdin and no terminal, for at most five
+minutes, and `relish` prints `{app, namespace, command, exit_code, output}`
+once it has exited. The output is at most 1 MiB, stdout first and then stderr;
+past that it's cut, and its last line reads `[output cut at 1 MiB]`. That's
+what an agent wants, so `-o json` with `-i` or `-t` is refused.
 
 `apply` and `deploy` check the file's syntax and field values locally. In a cluster, the leader checks permission/build namespace references against both the file and namespaces already created. You don't need to repeat a namespace declaration, which could replace its existing budget. `relish lint` works offline, so it requires those references to be declared in the file. Applying a build declaration validates its namespace; use `relish build` to execute the build.
 

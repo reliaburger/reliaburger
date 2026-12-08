@@ -124,7 +124,9 @@ mod trace;
 mod volumes;
 
 use app_stop::{PendingStops, StopPurpose};
-pub use commands::{AgentCommand, ApplyEvent, FaultClearance, LogExecutionSelection};
+pub use commands::{
+    AgentCommand, ApplyEvent, AttachedSession, FaultClearance, LogExecutionSelection,
+};
 pub use consumer::ConsumerUpdate;
 use deploy_ops::{DeployOp, DeployOps, PreparedInstance, RollingInstance};
 use deploy_worker::DeployWorker;
@@ -1042,6 +1044,9 @@ pub struct BunAgent<G: Grill> {
     /// Ticks since the last attempt to provision identities for started
     /// instances that have none (see `IDENTITY_RETRY_TICKS`).
     identity_retry_ticks: u32,
+    /// When each instance whose `ca.pem` the council no longer gives may be
+    /// renewed for it (#2758).
+    bundle_renewals: identity::BundleRenewals,
     /// Sender cloned into each spawned deploy task so it can ask the loop to
     /// perform its authoritative `&mut self` steps (DEP4/codex-M3).
     deploy_ops_tx: mpsc::Sender<DeployOp>,
@@ -1299,6 +1304,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             upgrade: None,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             identity_retry_ticks: 0,
+            bundle_renewals: identity::BundleRenewals::new(identity::BUNDLE_RENEWAL_SPREAD),
             deploy_ops_tx,
             deploy_ops_rx,
             health_inflight: std::collections::HashSet::new(),
@@ -1475,6 +1481,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             upgrade: None,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             identity_retry_ticks: 0,
+            bundle_renewals: identity::BundleRenewals::new(identity::BUNDLE_RENEWAL_SPREAD),
             deploy_ops_tx,
             deploy_ops_rx,
             health_inflight: std::collections::HashSet::new(),
@@ -2141,7 +2148,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         self.reresolve_egress();
         self.sweep_kernel_networking().await;
-        self.check_identity_rotation();
+        let trust_bundle = self.workload_trust_bundle().await;
+        self.check_identity_rotation(trust_bundle.as_deref());
     }
 
     /// Receive a snapshot request from the cluster handle, or pend forever.

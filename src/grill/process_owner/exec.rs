@@ -1,6 +1,7 @@
 //! Auxiliary commands remain children of the workload's durable supervisor.
 
 use super::*;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -58,9 +59,58 @@ pub(super) struct Execution {
     directory: PathBuf,
     child: Option<Child>,
     socket: Option<UnixStream>,
-    deadline: Instant,
+    /// When a one-shot exec is retired whatever it's doing. A streaming exec
+    /// has none: it runs until it exits or its caller goes (#710).
+    deadline: Option<Instant>,
     reply: Option<(Vec<u8>, usize)>,
     retired: bool,
+    /// The command's stdio was handed in, so its answer is only its exit.
+    streamed: bool,
+}
+
+/// A streaming exec's stdio, as its caller handed it in (#710).
+pub(super) struct HandedIn {
+    /// The descriptors are one terminal.
+    pub(super) terminal: bool,
+    /// The command's stdin, stdout and stderr.
+    pub(super) descriptors: [OwnedFd; 3],
+}
+
+/// The descriptors a streaming exec's helper inherits its command's stdio
+/// at: stdin, stdout and stderr.
+const HANDED_DESCRIPTORS: [RawFd; 3] = [3, 4, 5];
+
+/// Take the stdio a streaming exec's owner left at descriptors 3, 4 and 5
+/// (#710). Stdout and stderr become close-on-exec, as the gate gets them
+/// as its own stdout and stderr; stdin stays inheritable, so the gate finds
+/// it at 3 ([`claim_gate_stdin`]).
+pub(super) fn claim_handed_descriptors() -> io::Result<[OwnedFd; 3]> {
+    let [stdin, stdout, stderr] = HANDED_DESCRIPTORS.map(claim_inherited);
+    let (stdin, stdout, stderr) = (stdin?, stdout?, stderr?);
+    crate::grill::exec_stream::set_close_on_exec(&stdout)?;
+    crate::grill::exec_stream::set_close_on_exec(&stderr)?;
+    Ok([stdin, stdout, stderr])
+}
+
+/// Take the streaming exec's stdin the helper left at descriptor 3, close
+/// on exec: the gate hands it to the command as descriptor 0.
+pub(super) fn claim_gate_stdin() -> io::Result<OwnedFd> {
+    let stdin = claim_inherited(HANDED_DESCRIPTORS[0])?;
+    crate::grill::exec_stream::set_close_on_exec(&stdin)?;
+    Ok(stdin)
+}
+
+fn claim_inherited(fd: RawFd) -> io::Result<OwnedFd> {
+    use nix::fcntl::{FcntlArg, fcntl};
+    // SAFETY: `fd` is only borrowed for the duration of the check, which
+    // fails with EBADF when nothing is open there.
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    fcntl(borrowed, FcntlArg::F_GETFD)
+        .map_err(|error| io::Error::other(format!("no handed-in descriptor {fd}: {error}")))?;
+    // SAFETY: the parent put this descriptor here for this process when it
+    // started it, and nothing in this process opened or took it since: it
+    // is claimed once, before any other code could.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 impl Execution {
@@ -71,6 +121,7 @@ impl Execution {
         command: Vec<String>,
         socket: UnixStream,
         pending: &mut Vec<Self>,
+        handed: Option<HandedIn>,
     ) -> io::Result<()> {
         use ring::rand::{SecureRandom, SystemRandom};
         use std::os::unix::fs::PermissionsExt;
@@ -80,6 +131,7 @@ impl Execution {
         if command.first().is_none_or(|value| value.is_empty()) {
             return Err(io::Error::other("no exec command specified"));
         }
+        let streamed = handed.is_some();
         socket.set_nonblocking(true)?;
         let temporary = tempfile::Builder::new()
             .prefix(HELPER_PREFIX)
@@ -93,20 +145,30 @@ impl Execution {
         launch.spec.process.args = command.clone();
         launch.spec.process.env.clear();
         launch.spec.port_mapping = None;
+        // An exec runs inside its workload, as `docker exec` does, so it
+        // gets the workload's complete recorded environment: Bun's
+        // allowlisted variables plus the workload's own. The gate clears
+        // everything else. A terminal session also says what terminal it
+        // is, as `docker exec -t` does, unless the workload already does.
+        let mut environment = parent_record.environment.clone();
+        if handed.as_ref().is_some_and(|handed| handed.terminal) {
+            environment
+                .entry("TERM".to_string())
+                .or_insert_with(|| "xterm".to_string());
+        }
         let record = OwnerRecord {
             schema: 3,
             boot_id: super::current_boot_id()?
                 .ok_or_else(|| io::Error::other("kernel boot identity unavailable"))?,
             nonce: hex::encode(nonce),
             command,
-            // An exec runs inside its workload, as `docker exec` does, so it
-            // gets the workload's complete recorded environment: Bun's
-            // allowlisted variables plus the workload's own. The gate clears
-            // everything else.
-            environment: parent_record.environment.clone(),
+            environment,
             phase: OwnerPhase::Prepared,
             launch,
             gate: None,
+            stdio: handed.as_ref().map(|handed| super::HandedStdio {
+                terminal: handed.terminal,
+            }),
         };
         persist(temporary.path(), &record)?;
         File::open(parent)?.sync_all()?;
@@ -115,7 +177,8 @@ impl Execution {
             .write(true)
             .mode(0o600)
             .open(temporary.path().join("owner.log"))?;
-        let child = Command::new(owner_executable()?)
+        let mut helper = Command::new(owner_executable()?);
+        helper
             .args(["__process-owner", "--directory"])
             .arg(temporary.path())
             .arg("--generation")
@@ -123,16 +186,65 @@ impl Execution {
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()?;
+            .stderr(log);
+        // Copies above every descriptor the helper is given, so moving them
+        // down to 3, 4 and 5 can't overwrite one that's still to move. They
+        // close in this owner when `sources` drops, and in the helper at
+        // `exec`; only the moved copies survive it.
+        let sources = match &handed {
+            Some(handed) => Some(
+                handed
+                    .descriptors
+                    .iter()
+                    .map(|fd| {
+                        nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_DUPFD_CLOEXEC(10))
+                            // SAFETY: F_DUPFD_CLOEXEC returned a new
+                            // descriptor that only this owner holds.
+                            .map(|raw| unsafe { OwnedFd::from_raw_fd(raw) })
+                            .map_err(io::Error::from)
+                    })
+                    .collect::<io::Result<Vec<OwnedFd>>>()?,
+            ),
+            None => None,
+        };
+        if let Some(sources) = &sources {
+            let raw: Vec<RawFd> = sources.iter().map(AsRawFd::as_raw_fd).collect();
+            // SAFETY: the closure runs in the forked child before `exec` and
+            // only calls `dup2`, which is async-signal-safe, on descriptors
+            // this owner holds open across the spawn; `last_os_error` only
+            // reads errno. Nothing allocates.
+            unsafe {
+                helper.pre_exec(move || {
+                    for (source, target) in raw.iter().zip(HANDED_DESCRIPTORS) {
+                        if nix::libc::dup2(*source, target) == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = helper.spawn()?;
+        // The helper has its copies now; this owner must not keep any, or
+        // the command's caller would never see its output end.
+        drop(sources);
+        drop(handed);
+        if streamed {
+            // A streaming caller hears at once that its command is on its
+            // way, and its exit later. A fresh socket's buffer takes these
+            // few bytes without blocking; one that can't, or a caller that
+            // has gone, ends the exec on the next poll, as a closed socket.
+            let _ = (&socket).write_all(b"{\"started\":true}\n");
+        }
         // No fallible operation separates spawn from retaining the only waiter.
         pending.push(Self {
             directory: temporary.keep(),
             child: Some(child),
             socket: Some(socket),
-            deadline: Instant::now() + OWNER_EXEC_DEADLINE,
+            deadline: (!streamed).then(|| Instant::now() + OWNER_EXEC_DEADLINE),
             reply: None,
             retired: false,
+            streamed,
         });
         Ok(())
     }
@@ -218,6 +330,15 @@ impl Execution {
             }
         }
         self.retired = true;
+        if self.streamed {
+            // The output went straight to the caller; only the exit is
+            // left to say. No code means a signal killed the command.
+            let response = match record.phase {
+                OwnerPhase::Retired { exit_code } => serde_json::json!({"exit_code": exit_code}),
+                _ => serde_json::json!({"error": "exec command was interrupted"}),
+            };
+            return self.queue_reply(response);
+        }
         let response = match match record.phase {
             OwnerPhase::Retired {
                 exit_code: Some(exit_code),
@@ -246,7 +367,10 @@ impl Execution {
             // cannot discharge the parent's cleanup obligation.
             self.queue_reply(serde_json::json!({"error": error.to_string()}))?;
         }
-        if parent_stopped || self.socket.is_none() || Instant::now() >= self.deadline {
+        let overdue = self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if parent_stopped || self.socket.is_none() || overdue {
             self.cancel()?;
         }
         if let (Some(socket), Some((bytes, offset))) = (&mut self.socket, &mut self.reply) {
@@ -262,7 +386,7 @@ impl Execution {
                 Err(_) => self.socket = None,
             }
         }
-        if Instant::now() >= self.deadline {
+        if overdue {
             self.socket = None;
         }
         if self.retired && (parent_stopped || self.socket.is_none()) {
@@ -395,6 +519,47 @@ pub(super) fn poll(pending: &mut Vec<Execution>, parent_stopped: bool) -> io::Re
     }
     Ok(pending.is_empty())
 }
+
+/// Kill every process under `root` that has left its process group, and
+/// that process's whole group.
+///
+/// A cancelled exec helper kills its gate's group, which holds the command
+/// and what it starts. `runc exec` is different: its command runs in a
+/// session of its own inside the container, as runc's child, so it would
+/// survive the group kill, holding its stdio open. Best effort: a process
+/// that has gone is just skipped.
+#[cfg(target_os = "linux")]
+pub(super) fn kill_descendant_groups(root: u32) {
+    use nix::unistd::getpgid;
+    let root_group = getpgid(Some(Pid::from_raw(root as i32))).ok();
+    let mut queue = std::collections::VecDeque::from(child_processes(root));
+    let mut seen = 0;
+    while let Some(pid) = queue.pop_front() {
+        seen += 1;
+        if seen > DESCENDANT_LIMIT {
+            break;
+        }
+        let process = Pid::from_raw(pid as i32);
+        queue.extend(child_processes(pid));
+        if let Ok(group) = getpgid(Some(process))
+            && Some(group) != root_group
+            && group.as_raw() > 1
+        {
+            let _ = nix::sys::signal::killpg(group, Signal::SIGKILL);
+        }
+        let _ = kill(process, Signal::SIGKILL);
+    }
+}
+
+/// On macOS a host command never leaves its gate's group on its own, and
+/// there's no procfs to walk.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn kill_descendant_groups(_root: u32) {}
+
+/// Most processes [`kill_descendant_groups`] visits, so a fork bomb can't
+/// keep the owner's loop walking.
+#[cfg(target_os = "linux")]
+const DESCENDANT_LIMIT: usize = 4096;
 
 /// Most processes one helper's report describes, so a runaway tree can't
 /// flood the log line it goes into.

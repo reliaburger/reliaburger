@@ -8653,6 +8653,25 @@ reason is the agent's own words, and nothing has checked them, so `relish
 audit` shows them on a line of their own, marked as such, the way `relish
 proposal show` does.
 
+A `clear_fault` proposal changes no app, so it has no app records. Its
+change is the clear, and the approval runs it through the same handler as
+`relish fault clear`, which writes `fault.cleared`. Until 0.3.6 that record
+carried only the fault's id and the person's token, so nothing in it tied
+the clear to the agent that asked for it. A gym scenario written for
+[#2116](https://github.com/reliaburger/reliaburger/issues/2116)'s exit test,
+`propose-clear-faults`, found the hole: it reads the whole audit log and
+checks that every record about the agent's proposals names the agent and
+the approver, and the `fault.cleared` records didn't. Now the approval
+passes the proposal's id to the handler (as `?proposal=N`, which a
+forwarded clear carries to the fault's node). The node reads the proposal
+from its own replica and adds the same facts as the app records, with
+`approved_by` naming the caller. It adds them only when that proposal is a
+pending `clear_fault` for this very fault on this node, so a person's
+hand-run clear that names some other proposal keeps a record of its own,
+with no facts borrowed. The router test
+`a_cleared_faults_record_names_the_proposal_the_agent_and_the_approver`
+checks both halves.
+
 `relish audit --proposal 17` matches `details.proposal` exactly, and the
 filter holds a `u64`, so a typo is a parse error rather than an empty
 answer. A test

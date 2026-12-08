@@ -49,6 +49,7 @@ pub(crate) mod audit;
 mod ca;
 mod deploys;
 mod discovery;
+mod exec_session;
 mod export;
 mod faults;
 mod gitops;
@@ -91,6 +92,7 @@ use deploys::{
     deploys_operations_handler, rollback_handler,
 };
 use discovery::{resolve_all_handler, resolve_handler, routes_handler};
+use exec_session::ws_exec_handler;
 use export::cluster_export_handler;
 pub use faults::ClusterFaultList;
 use faults::{
@@ -519,6 +521,9 @@ pub struct ApiState {
     /// Which refused requests the audit log records one by one, and how
     /// many it has suppressed per source (#798).
     pub refusals: Arc<tokio::sync::Mutex<crate::bun::audit::refusals::RefusalLimiter>>,
+    /// One permit per streaming exec session this node may run at once
+    /// (#710).
+    pub exec_sessions: Arc<tokio::sync::Semaphore>,
 }
 
 /// Build the API router.
@@ -659,6 +664,7 @@ pub fn router_with_upgrade(
         refusals: Arc::new(tokio::sync::Mutex::new(
             crate::bun::audit::refusals::RefusalLimiter::new(),
         )),
+        exec_sessions: Arc::new(tokio::sync::Semaphore::new(exec_session::MAX_EXEC_SESSIONS)),
     };
 
     spawn_node_fault_reaper(state.clone());
@@ -771,6 +777,7 @@ pub fn router_with_upgrade(
             get(logs_cross_node_handler),
         )
         .route("/v1/exec/{app}/{namespace}", post(exec_handler))
+        .route("/v1/ws/exec/{app}/{namespace}", get(ws_exec_handler))
         .route(
             "/v1/port-forward/{app}/{namespace}",
             get(port_forward_target_handler),
@@ -1571,6 +1578,8 @@ async fn gather_statuses(state: &ApiState) -> Vec<InstanceStatus> {
 
 #[cfg(test)]
 mod audit_tests;
+#[cfg(test)]
+mod exec_session_tests;
 
 #[cfg(test)]
 mod late_publication_tests;

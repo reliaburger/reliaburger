@@ -9596,6 +9596,93 @@
           ]
         }
       ]
+    },
+    {
+      "id": "issue-710-interactive-exec",
+      "issue": 710,
+      "promise": "relish exec streams a command's output, sends stdin, gives it a terminal of its own and passes its exit code; ending the session kills the command.",
+      "supported_paths": [
+        "runc exec under the launcher's process owner, with a terminal or with pipes",
+        "A session opened through another node's relay under the caller's own token"
+      ],
+      "refused_paths": [
+        "A command never outlives its session: a closed session stops it, terminal or not.",
+        "A caller who can't exec is refused before any session starts, through the relay too."
+      ],
+      "boundaries": [
+        "Resize reaches the container through runc's SIGWINCH handling; the busybox fixture's stty reads it."
+      ],
+      "cases": [
+        {
+          "id": "interactive-exec-runc_exec_with_tty_reports_a_terminal",
+          "binary": "reliaburger::runc_exec",
+          "test": "runc_exec_with_tty_reports_a_terminal",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs"
+          ]
+        },
+        {
+          "id": "interactive-exec-runc_exec_resize_reaches_the_container",
+          "binary": "reliaburger::runc_exec",
+          "test": "runc_exec_resize_reaches_the_container",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs"
+          ]
+        },
+        {
+          "id": "interactive-exec-runc_exec_pipes_stdin_and_passes_the_exit_code",
+          "binary": "reliaburger::runc_exec",
+          "test": "runc_exec_pipes_stdin_and_passes_the_exit_code",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs"
+          ]
+        },
+        {
+          "id": "interactive-exec-closing_a_runc_session_kills_the_command",
+          "binary": "reliaburger::runc_exec",
+          "test": "closing_a_runc_session_kills_the_command",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs"
+          ]
+        },
+        {
+          "id": "interactive-exec-exec_attach_through_the_relay_reaches_another_node",
+          "binary": "reliaburger::placement",
+          "test": "exec_attach_through_the_relay_reaches_another_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/bun/api/exec_session.rs"
+          ]
+        }
+      ]
     }
   ]
 }

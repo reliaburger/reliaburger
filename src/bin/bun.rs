@@ -1653,14 +1653,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // plain http otherwise. Shared by the API fan-out, batch/build dispatch,
     // placement reconciler and upgrade orchestrator.
     let cluster_http = match &api_identity {
-        Some(identity) => reliaburger::cluster::ClusterHttp::secure(
-            reliaburger::sesame::mtls::build_live_cluster_http_client(
-                identity,
-                crl_refresh.clone().unwrap_or_default(),
-                None,
-            )
-            .map_err(|e| anyhow::anyhow!("failed to build cluster HTTP client: {e}"))?,
-        ),
+        // A fresh connection pool after each leaf renewal (#2713).
+        Some(identity) => reliaburger::cluster::ClusterHttp::live(
+            identity.clone(),
+            crl_refresh.clone().unwrap_or_default(),
+        )
+        .map_err(|e| anyhow::anyhow!("failed to build cluster HTTP client: {e}"))?,
         None => reliaburger::cluster::ClusterHttp::plaintext(),
     };
 
@@ -3461,23 +3459,18 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
 
     let leader_directory = registry_directory.clone().map(api::LeaderDirectory);
     let registry_forwarder = if let Some(directory) = registry_directory {
-        let mut builder =
-            reliaburger::http_client::builder().redirect(reqwest::redirect::Policy::none());
-        if let Some(identity) = &api_identity {
-            builder = builder.use_preconfigured_tls(
-                (*reliaburger::sesame::mtls::build_live_mtls_client_config(
-                    identity,
-                    crl_refresh.clone().unwrap_or_default(),
-                    None,
-                )?)
-                .clone(),
-            );
-        }
-        let client = builder.build()?;
-        let http = if api_identity.is_some() {
-            reliaburger::cluster::ClusterHttp::secure(client)
-        } else {
-            reliaburger::cluster::ClusterHttp::plaintext_with_client(client)
+        // Like `cluster_http`, a fresh connection pool after each leaf
+        // renewal, so a proposal never goes out with a retired leaf (#2713).
+        let http = match &api_identity {
+            Some(identity) => reliaburger::cluster::ClusterHttp::live(
+                identity.clone(),
+                crl_refresh.clone().unwrap_or_default(),
+            )?,
+            None => reliaburger::cluster::ClusterHttp::plaintext_with_client(
+                reliaburger::http_client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?,
+            ),
         }
         .with_bearer(service_token.clone());
         Some(reliaburger::pickle::authority::RegistryForwarder::new(
