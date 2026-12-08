@@ -92,7 +92,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "node-dead",
         severities: CRITICAL,
-        meaning: "Mustard gossip marks the node dead or suspect: the cluster no longer counts it as alive",
+        meaning: "Mustard gossip marks the node dead or suspect: the cluster no longer counts it as alive. It names the apps it strands in `strands`, and their own findings name it as their `cause`",
         thresholds: &[],
     },
     FindingKind {

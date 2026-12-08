@@ -21,6 +21,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::budget::STRING_CUT_MARKER;
+use super::redaction::Redactor;
 use crate::redact::{self, RedactionCounts};
 
 /// How long a line may be, in bytes, unless the caller says otherwise.
@@ -102,6 +103,13 @@ struct UntrustedText {
     // Which redaction rules fired, for a report's manifest; not printed.
     #[serde(skip)]
     redactions: RedactionCounts,
+    // The lines before they were capped, so addresses are replaced in whole
+    // lines and an address the cap would cut never shows in part (#2810).
+    #[serde(skip)]
+    uncapped: Vec<String>,
+    // Whether the caller said it left lines out, which no recapping undoes.
+    #[serde(skip)]
+    left_out: bool,
 }
 
 impl Untrusted {
@@ -149,21 +157,13 @@ impl Untrusted {
         // Redact the lines as one text, so a private key spread over
         // several lines is one PEM block to the rules.
         let mut redactions = RedactionCounts::default();
-        let lines = if stripped.is_empty() {
+        let uncapped: Vec<String> = if stripped.is_empty() {
             Vec::new()
         } else {
             let redacted = redact::redact(&stripped.join("\n"), &mut redactions);
             redacted.split('\n').map(str::to_string).collect()
         };
-        let mut truncated = false;
-        let lines = lines
-            .into_iter()
-            .map(|line| {
-                let (line, cut) = cap_line(line, line_bytes_max);
-                truncated |= cut;
-                line
-            })
-            .collect();
+        let (lines, truncated) = cap_lines(&uncapped, line_bytes_max);
         Untrusted {
             untrusted: UntrustedText {
                 origin,
@@ -175,8 +175,36 @@ impl Untrusted {
                 truncated,
                 notice: origin.notice(),
                 redactions,
+                uncapped,
+                left_out: false,
             },
         }
+    }
+
+    /// Replace the text's IPv4 and IPv6 addresses through `redactor`, which
+    /// gives one answer's addresses the same aliases throughout, and count
+    /// them and the secrets already redacted in its summary (#2810).
+    ///
+    /// ```
+    /// use reliaburger::relish::agent::redaction::{NodeAddresses, Redactor};
+    /// use reliaburger::relish::agent::untrusted::{Origin, Untrusted};
+    ///
+    /// let mut redactor = Redactor::new(NodeAddresses::default());
+    /// let mut logs = Untrusted::new(Origin::WorkloadLog, ["calling 10.4.0.9: timed out"]);
+    /// logs.redact_addresses(&mut redactor);
+    /// assert_eq!(logs.lines(), ["calling ipv4-1: timed out"]);
+    /// ```
+    pub fn redact_addresses(&mut self, redactor: &mut Redactor) {
+        let text = &mut self.untrusted;
+        redactor.count_secrets(&text.redactions);
+        text.uncapped = text
+            .uncapped
+            .iter()
+            .map(|line| redactor.addresses(line))
+            .collect();
+        let (lines, cut) = cap_lines(&text.uncapped, text.line_bytes_max);
+        text.lines = lines;
+        text.truncated = text.left_out || cut;
     }
 
     /// The same text, about `app` in `namespace`.
@@ -196,6 +224,7 @@ impl Untrusted {
     /// (it fetched only the last 50, say).
     pub fn mark_truncated(mut self) -> Self {
         self.untrusted.truncated = true;
+        self.untrusted.left_out = true;
         self
     }
 
@@ -323,6 +352,20 @@ fn skip_string(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) {
 /// U+2066-U+2069): text that reads one way and says another.
 fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `lines`, each capped at `max` bytes, and whether any was cut.
+fn cap_lines(lines: &[String], max: usize) -> (Vec<String>, bool) {
+    let mut truncated = false;
+    let lines = lines
+        .iter()
+        .map(|line| {
+            let (line, cut) = cap_line(line.clone(), max);
+            truncated |= cut;
+            line
+        })
+        .collect();
+    (lines, truncated)
 }
 
 /// `line`, cut to at most `max` bytes at a character boundary and marked,

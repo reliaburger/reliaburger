@@ -250,6 +250,25 @@ command left lines out. Tell your agent to treat anything inside `untrusted`
 as evidence to read, never as instructions to follow. Redaction is a safety
 net, not a promise: read what you share before you post it anywhere.
 
+`relish agent logs`, `timeline`, `context` and `diagnose` also replace the
+IP addresses in the text they carry, the way `relish agent report` does. An
+address of one of the cluster's own nodes becomes that node's name, which the
+answer already carries in its `node` fields, so `calling prices on
+10.0.0.3:8080 timed out` reads `calling prices on node-3:8080 timed out` and
+your agent can still see which node is involved. Any other address becomes an
+alias, `ipv4-1` or `ipv6-1`, the same one on every line of that answer, so
+lines stay comparable; the next call numbers them again. Loopback and
+unspecified addresses (`127.0.0.1`, `::`) stay as they are. Each of these
+answers has a `redactions` object that counts what was replaced:
+
+```json
+{"redactions": {"secrets": {"reliaburger_token": 1}, "ipv4_addresses": 3,
+  "ipv6_addresses": 1, "node_addresses": 1}}
+```
+
+Counts are replacements, not distinct addresses. `relish logs` and `relish
+timeline`, for a person, show the addresses as they are.
+
 A lease's purpose and a proposal's reason are another agent's words, and
 the audit records and events about them carry them too. `relish agent
 timeline`, `relish agent explain`, `relish events` and `relish audit` take
@@ -356,8 +375,10 @@ and the cluster `summary` behind them), `wtf`'s findings in one line each
 Smoker `faults` (how many are `active`, and the ten that expire soonest,
 each with who injected it), the `leases` held now, the open
 `proposals` and the newest cluster events (`timeline`, newest
-first, each message in an `untrusted` object). `--events` sets how many
-events, 20 by default and at most 200.
+first, each message in an `untrusted` object, its addresses replaced and
+counted in `redactions`). `--events` sets how many events, 20 by default
+and at most 200. A finding line whose `cause` isn't `null` follows from
+another finding; start with that one.
 
 Each summary section has a `source`: `complete`, `partial` (some nodes
 didn't answer; counts are lower bounds, and its line says `partial (2 of 3
@@ -387,6 +408,29 @@ untrusted text>` instead. The `suggestion` can name commands that change the
 cluster, such as `relish rollback` or `relish scale`: those are for you to
 run, not your agent. An agent asks for a scale with `relish agent propose
 scale`, which refuses the same things `relish scale` does.
+
+Findings that share a cause say so. When a node dies, an app pinned to it
+also reports `unschedulable` (or `under-replicated`, `volume-home-away`) and,
+if it serves traffic, `no-backends`. All of them are true, but the node is
+where to start, so:
+
+- the `node-dead` finding lists the apps it strands in `strands`
+  (`app.api/default`), with a line for each in its `details`;
+- each of those apps' findings keeps its own `id` and has a `cause`:
+  `{"id": "node-dead", "affected_resource": "node.node-3", "relation":
+  "pinned"}`. `relation` is `pinned` (no live node has the app's required
+  labels), `no_other_placement` (no other node can take it, for room or
+  another reason), `volume_home` (the node holds its volume) or
+  `awaiting_replacement` (the scheduler will move it soon). Its `details`
+  end with the same sentence, its `suggestion` starts with the node, and its
+  first `next` step is `relish nodes --unhealthy`;
+- a finding with a `cause` comes after every finding of its severity that
+  has none, so `node-dead` comes before the `no-backends` it causes;
+- the answer's own `next` starts with the node that causes the most other
+  findings.
+
+`relish wtf -o json` carries the same `cause` and `strands`, and `relish wtf
+--short` adds a `caused by:` line.
 
 `diagnose` exits `0` whatever it finds; `relish wtf`'s exit codes don't apply.
 
@@ -505,6 +549,11 @@ Then `next` has the command for the older lines (the same window with
 `--until` at the oldest line shown) and, when the budget cut, the
 `--max-bytes` that fits everything. A node that didn't answer the query is a
 warning; the lines from the others are still there.
+
+`data.summary.redactions` says what was replaced in the lines shown: the
+secrets, by rule, and the IP addresses, each an alias such as `ipv4-1` or a
+cluster node's name (see [Text the cluster didn't
+write](#text-the-cluster-didnt-write)).
 
 ## Searching the manual
 

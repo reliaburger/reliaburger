@@ -20,13 +20,14 @@
 //! and the human reading it are the last line of defence.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 
 use crate::redact::{self, REDACTED, RedactionCounts, Rule};
+use crate::relish::agent::redaction::{replace_ipv4, replace_ipv6};
 
 /// Keys whose string value names a node.
 const NODE_KEYS: &[&str] = &[
@@ -280,49 +281,17 @@ impl Scrubber {
             .into_owned()
     }
 
+    // The agent answers find addresses the same way (#2810).
     fn ipv4(&mut self, text: &str, counts: &mut ItemCounts) -> String {
-        DOTTED_NUMBERS
-            .replace_all(text, |captures: &Captures| {
-                let candidate = &captures[0];
-                match candidate.parse::<Ipv4Addr>() {
-                    Ok(address) if !(address.is_loopback() || address.is_unspecified()) => {
-                        self.alias(candidate, AddressKind::Ipv4, counts)
-                    }
-                    _ => candidate.to_string(),
-                }
-            })
-            .into_owned()
+        replace_ipv4(text, |candidate, _| {
+            self.alias(candidate, AddressKind::Ipv4, counts)
+        })
     }
 
     fn ipv6(&mut self, text: &str, counts: &mut ItemCounts) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut last = 0;
-        for found in IPV6_CANDIDATE.find_iter(text) {
-            let candidate = found.as_str();
-            // A hex run glued to a word (`Self::dead`) is code, not an
-            // address; the regex crate has no lookbehind, so check here.
-            let glued_before = text[..found.start()]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-            let glued_after = text[found.end()..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
-            let address = candidate.parse::<Ipv6Addr>();
-            let replace = candidate.matches(':').count() >= 2
-                && !glued_before
-                && !glued_after
-                && address
-                    .is_ok_and(|address| !(address.is_loopback() || address.is_unspecified()));
-            if replace {
-                out.push_str(&text[last..found.start()]);
-                out.push_str(&self.alias(candidate, AddressKind::Ipv6, counts));
-                last = found.end();
-            }
-        }
-        out.push_str(&text[last..]);
-        out
+        replace_ipv6(text, |candidate, _| {
+            self.alias(candidate, AddressKind::Ipv6, counts)
+        })
     }
 }
 
@@ -331,15 +300,6 @@ impl Scrubber {
 static URL_HOST: LazyLock<Regex> = LazyLock::new(|| {
     pattern(r"([A-Za-z][A-Za-z0-9+.-]*://(?:[^\s/?#@]*@)?)(\[[^\]\s]*\]|[^\s/?#:@\[\]'`<>]+)")
 });
-
-/// A run of numbers joined by dots; an IPv4 address when it has exactly
-/// four parts that fit in a byte, which `Ipv4Addr::from_str` checks. Taking
-/// the whole run means `1.2.3.4.5` is left alone rather than half-aliased.
-static DOTTED_NUMBERS: LazyLock<Regex> = LazyLock::new(|| pattern(r"\b[0-9]+(?:\.[0-9]+)+\b"));
-
-/// Hex digits, colons and dots (for `::ffff:10.0.0.1`), as long as an
-/// IPv6 address can be; `Ipv6Addr::from_str` decides.
-static IPV6_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| pattern(r"[0-9A-Fa-f:.]{2,45}"));
 
 /// Compile one of this module's patterns.
 ///

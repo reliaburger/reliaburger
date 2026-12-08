@@ -224,9 +224,10 @@ pub struct ReplicaObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
     /// The scheduler placed only some replicas, and why the rest have no
-    /// node (#702).
+    /// node (#702). It's the scheduler's own value, so a dead node an app
+    /// is pinned to can be told from a lack of room (#2809).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unschedulable: Option<String>,
+    pub unschedulable: Option<crate::meat::types::Unschedulable>,
     /// The app's current spec failed to roll out on a node, so the leader
     /// holds the other nodes on the previous spec (#692).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -566,6 +567,46 @@ pub struct WtfFinding {
     pub correlated_events: Vec<CorrelatedEvent>,
     /// Resource affected by the finding.
     pub affected_resource: String,
+    /// The finding that explains this one, when another finding does: an
+    /// app pinned to a dead node names that node's `node-dead` finding
+    /// (#2809). The id stays this finding's own, so a caller matching on it
+    /// still does; the cause says where to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<WtfCause>,
+    /// On a `node-dead` finding, the apps the node strands, as
+    /// `app.<name>/<namespace>`. Each of their findings names the node as
+    /// its `cause` (#2809).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strands: Vec<String>,
+}
+
+/// The finding that causes another, and how (#2809).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WtfCause {
+    /// The causing finding's id, such as `node-dead`.
+    pub id: String,
+    /// The causing finding's resource, such as `node.node-3`.
+    pub affected_resource: String,
+    /// How it causes this one.
+    pub relation: CauseRelation,
+}
+
+/// How a dead node causes an app's finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CauseRelation {
+    /// No live node has the app's required labels, so it's pinned to the
+    /// dead one and has nowhere else to go.
+    Pinned,
+    /// The app's replicas were on the dead node, and no other node can take
+    /// them, for a reason other than its labels, such as room.
+    NoOtherPlacement,
+    /// The dead node holds the app's managed volume, so the app waits for
+    /// it.
+    VolumeHome,
+    /// The app's replicas were on the dead node, and the scheduler hasn't
+    /// placed them on another one yet.
+    AwaitingReplacement,
 }
 
 /// A diagnostic check whose evidence could not be established.
