@@ -21,15 +21,17 @@ Subcommands:
   fixture RUN_DIR OUT         turn a run's recorded calls into a fixture for the
                               portable tests' fake relish (or kubectl)
   bench [--platform reliaburger|k8s] [--set shared|all] [--solver ...] [--runs N]
-      [--effort LEVEL] [--budget-usd [MODEL=]N]... [--binary-source NAME=HOW[:TAG]]...
-      [--instance N] [--dry-run] --out DIR
+      [--effort LEVEL] [--budget-usd [MODEL=]N]... [--max-turns N]
+      [--binary-source NAME=HOW[:TAG]]... [--instance N] [--dry-run] --out DIR
                               the benchmark (#2558): `run` over the set (default:
                               the scenarios ported to both platforms, five runs
                               each), plus DIR/benchmark.json in the versioned
                               result schema; --dry-run prints the plan and checks
                               what the pass needs, starting nothing. --effort and
                               --budget-usd set GYM_CLAUDE_EFFORT and
-                              GYM_CLAUDE_BUDGET_USD for the solver; each
+                              GYM_CLAUDE_BUDGET_USD for the solver, and
+                              --max-turns both GYM_LOCAL_MAX_TURNS and
+                              GYM_CLAUDE_MAX_TURNS; each
                               --binary-source says how a binary was obtained
                               (published or built, and from which tag).
                               --instance N (run too) gives the pass platform
@@ -801,7 +803,9 @@ def solver_settings(args):
     if args.max_turns is not None:
         if args.max_turns < 1:
             raise SystemExit(f"--max-turns {args.max_turns}: give at least 1")
+        # The same cap for either wrapper; each reads its own variable.
         settings["GYM_LOCAL_MAX_TURNS"] = str(args.max_turns)
+        settings["GYM_CLAUDE_MAX_TURNS"] = str(args.max_turns)
     if args.effort is not None:
         settings["GYM_CLAUDE_EFFORT"] = claude_code.effort_from({"GYM_CLAUDE_EFFORT": args.effort})
     if args.budget_usd:
@@ -1036,7 +1040,9 @@ def main(argv=None):
     bench_.add_argument("--max-turns", type=int, default=None, metavar="N",
                         help="the most tool turns a local-model session takes before it's asked "
                              "for its answer, as GYM_LOCAL_MAX_TURNS (local_model.py default "
-                             f"{local_model.DEFAULT_MAX_TURNS}); each run records the cap it had")
+                             f"{local_model.DEFAULT_MAX_TURNS}), and Claude Code's --max-turns, as "
+                             "GYM_CLAUDE_MAX_TURNS (claude_code.py default: no cap); each run "
+                             "records the cap it had")
     bench_.add_argument("--binary-source", action="append", metavar="NAME=HOW[:TAG]",
                         help="how a Reliaburger binary was obtained: relish=published, or "
                              "bun=built:v0.3.5 for a local build of a tag; recorded in "
