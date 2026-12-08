@@ -990,6 +990,32 @@ async fn answer_council_voters<S: AsyncWrite + Unpin>(
 
 /// Write one enveloped response frame. Returns whether it was written; a
 /// failed write only loses this RPC and closes the connection.
+/// Encode an outbound RPC as JSON, the wire form [`handle_raft_frame`]
+/// reads.
+///
+/// An append that carries entries can be megabytes, and a snapshot chunk is
+/// 256 KiB before base64: those are encoded on tokio's blocking pool, so the
+/// runtime worker that polls the RPC stays free for other tasks (#2787).
+/// The rest are a few hundred bytes and are encoded in place. A caller that
+/// stops waiting leaves the encoding to finish on the pool; nothing reads it.
+async fn encode_envelope(envelope: RaftRpcEnvelope) -> Result<Vec<u8>, Unreachable> {
+    let heavy = match &envelope.rpc {
+        RaftRpc::AppendEntries(request) => !request.entries.is_empty(),
+        RaftRpc::InstallSnapshot(_) => true,
+        RaftRpc::Vote(_) | RaftRpc::CouncilVoters => false,
+    };
+    let encode = move || {
+        serde_json::to_vec(&envelope)
+            .map_err(|e| Unreachable::new(&RouterError(format!("serialize: {e}"))))
+    };
+    if !heavy {
+        return encode();
+    }
+    tokio::task::spawn_blocking(encode)
+        .await
+        .map_err(|e| Unreachable::new(&RouterError(format!("encode task: {e}"))))?
+}
+
 async fn write_response<S: AsyncWrite + Unpin>(stream: &mut S, response: RaftRpcResponse) -> bool {
     match serde_json::to_vec(&RaftResponseEnvelope {
         compatibility: crate::compatibility::CURRENT,
@@ -1346,8 +1372,14 @@ impl TcpRaftNetwork {
             sender_recovery_id: claim.id,
             rpc,
         };
-        let payload = serde_json::to_vec(&envelope)
-            .map_err(|e| Unreachable::new(&RouterError(format!("serialize: {e}"))))?;
+        // The send budget covers encoding too, which now yields while the
+        // blocking pool works, so it gets the budget's own timer (#2787).
+        let payload = match send_budget {
+            Some(budget) => tokio::time::timeout(budget, encode_envelope(envelope))
+                .await
+                .map_err(|_| SendError::SendTooSlow { budget })??,
+            None => encode_envelope(envelope).await?,
+        };
         // A peer drops a frame over MAX_RAFT_RPC_SIZE and closes the
         // connection, which looks like an unreachable peer, so openraft
         // would send the same batch again for ever. Refuse it here instead.
@@ -1356,9 +1388,7 @@ impl TcpRaftNetwork {
                 bytes: payload.len(),
             });
         }
-        // Encoding doesn't yield, so it can use up the budget, or outlast
-        // openraft's whole deadline, before anything is written. What's left
-        // of the budget bounds the write.
+        // What's left of the budget after encoding bounds the write.
         let write_budget = match send_budget {
             Some(budget) => match budget.checked_sub(encoding.elapsed()) {
                 Some(left) if !left.is_zero() => Some(left),
@@ -2013,19 +2043,47 @@ mod tests {
         assert_eq!(entries_hint(sent.await), 2);
     }
 
-    /// Encoding runs on the task without yielding, so it can outlast even
-    /// the hard deadline. The append still answers with a smaller batch:
-    /// tokio polls the RPC before its own timer, and the RPC is ready.
+    /// An encoding slower than the whole deadline still answers with a
+    /// smaller batch, not openraft's timeout. The send budget's timer runs
+    /// inside the RPC, and tokio polls the RPC before openraft's own timer,
+    /// so when both have expired the budget's answer wins. 32 MiB of JSON
+    /// takes far longer than 40 ms to encode in a test build.
     #[tokio::test]
     async fn an_encoding_slower_than_the_whole_deadline_still_asks_for_a_smaller_batch() {
         let (address, _) = deaf_peer().await;
         let mut network = client_for(address).await;
         let sent = append(
             &mut network,
-            entries_of(2, 4 * 1024 * 1024),
-            Duration::from_millis(1),
+            entries_of(2, 16 * 1024 * 1024),
+            Duration::from_millis(40),
         );
         assert_eq!(entries_hint(sent.await), 1);
+    }
+
+    /// #2787: an append of megabytes took 51 ms to encode as JSON on a fast
+    /// core, and 280-430 ms on a slow one under coverage, all of it on the
+    /// runtime worker polling the RPC; every task queued on that worker
+    /// waited. The encoding now runs on tokio's blocking pool. An append
+    /// over the send limit ends as soon as it's encoded, before any network
+    /// I/O could yield, so the first poll shows where the encoding ran.
+    #[test]
+    fn a_large_append_is_encoded_on_the_blocking_pool() {
+        let entry_bytes = RAFT_SEND_LIMIT_BYTES / 4 + 1024 * 1024;
+        let request = AppendEntriesRequest {
+            vote: openraft::Vote::new_committed(1, 1),
+            prev_log_id: None,
+            entries: entries_of(4, entry_bytes),
+            leader_commit: None,
+        };
+        let sent = crate::off_runtime::assert_runs_on_blocking_pool(async move {
+            let mut network = client_for("127.0.0.1:9".parse().unwrap()).await;
+            let option = RPCOption::new(Duration::from_secs(10));
+            network.append_entries(request, option).await
+        });
+        assert!(
+            matches!(sent, Err(RPCError::PayloadTooLarge(_))),
+            "an append over the send limit got {sent:?}"
+        );
     }
 
     /// The deadline covers sending only. A follower whose fsync and apply
