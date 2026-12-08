@@ -1387,6 +1387,196 @@ async fn after_a_restart_a_partly_halted_roll_whose_share_grows_still_rolls() {
     );
 }
 
+/// `web` at 700m a replica on v1's image: a new version that differs from
+/// [`budgeted_web`]'s only outside the image, with rollback off so a
+/// refused roll halts (#2619).
+fn halting_web_same_image(replicas: u32) -> Config {
+    Config::parse(&format!(
+        "[app.web]\nimage = 'web:v1'\nreplicas = {replicas}\ncpu = '700m'\nmemory = '64Mi'\n\
+         [app.web.deploy]\nauto_rollback = false\n"
+    ))
+    .unwrap()
+}
+
+/// The CPU, in millicores, of the spec `record` says its instance was
+/// launched from.
+fn recorded_cpu(record: &crate::grill::records::InstanceRecord) -> Option<u64> {
+    record
+        .app_spec
+        .as_ref()
+        .map(|spec| crate::meat::admission::app_requests(spec).cpu_millicores)
+}
+
+/// #2619: a roll from v1 to a v2 that differs only in its CPU halts
+/// partway, so ordinal 1 still runs v1 while v2 is recorded. That replica
+/// then crashes and restarts. It comes back from its own spec, so its
+/// record must still name v1, under its own instance id. The restart used
+/// to rewrite the record with the recorded spec, v2, so a Bun restart lost
+/// the replica's outdated mark, and with the image unchanged nothing else
+/// caught it: a grown share then kept the v1 replica in place and the node
+/// reported v2.
+#[tokio::test]
+async fn a_restart_of_a_replica_a_halted_roll_left_behind_keeps_its_own_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(1700, 1 << 30, 0));
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 2)).await);
+    let events = drain_deploy(&mut agent, halting_web_same_image(2)).await;
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. }) if message.contains("halted")),
+        "{events:?}"
+    );
+    let left_behind = InstanceId("default__web-1".to_string());
+    assert!(
+        live_web_ids(&agent).contains(&left_behind.0),
+        "{:?}",
+        live_web_ids(&agent)
+    );
+
+    grill.set_state(&left_behind, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+    assert_eq!(
+        agent.supervisor.get_instance(&left_behind).unwrap().state,
+        ContainerState::Running,
+        "the replica didn't restart"
+    );
+
+    let record = crate::grill::records::load_records(&records)
+        .unwrap()
+        .into_iter()
+        .find(|record| record.instance_id == left_behind.0)
+        .expect("the restarted replica has a record");
+    assert_eq!(
+        recorded_cpu(&record),
+        Some(500),
+        "the restart rewrote the record with the recorded spec"
+    );
+    let ids: Vec<String> = live_web_ids(&agent);
+    drop(agent);
+
+    // Bun restarts and adopts both replicas from their records.
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records);
+    for id in &ids {
+        grill.set_adopt_result(&InstanceId(id.clone()), true);
+    }
+    restarted
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(4000, 1 << 30, 0));
+    assert_eq!(restarted.adopt_recorded_instances().await.unwrap(), 2);
+
+    let events = drain_deploy(&mut restarted, halting_web_same_image(3)).await;
+
+    expect_complete(&events);
+    assert!(
+        !events.iter().any(|event| matches!(event,
+            ApplyEvent::Progress { message } if message.contains("beside the running ones"))),
+        "a grown share kept the v1 replica in place: {events:?}"
+    );
+    assert!(
+        !live_web_ids(&restarted).contains(&left_behind.0),
+        "the v1 replica still runs: {:?}",
+        live_web_ids(&restarted)
+    );
+}
+
+/// #2619 review: a v1 replica that crashes while a roll to v2 is under
+/// way restarts from its own spec, and its record says so, whatever the
+/// recorded spec is by then.
+#[tokio::test]
+async fn a_replica_restarted_while_its_app_records_a_new_spec_keeps_its_launch_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await);
+    let id = InstanceId("default__web-0".to_string());
+    // What the deploy worker's store_deployed_spec does as a rollout begins.
+    agent.deployed_specs.insert(
+        ("web".to_string(), "default".to_string()),
+        halting_web_same_image(1).app["web"].clone(),
+    );
+
+    grill.set_state(&id, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Running);
+    let record = crate::grill::records::load_records(&records)
+        .unwrap()
+        .into_iter()
+        .find(|record| record.instance_id == id.0)
+        .unwrap();
+    assert_eq!(recorded_cpu(&record), Some(500));
+}
+
+/// #2619 review: a halted roll marks the instances it didn't reach, but
+/// only those launched from another version than the recorded one. A
+/// halted revert roll leaves instances of the version it reverted to,
+/// and marking those used to cost one needless roll.
+#[tokio::test]
+async fn a_stopped_rollout_marks_only_instances_of_another_version() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 2)).await);
+    let key = ("web".to_string(), "default".to_string());
+
+    // The recorded spec is the version both replicas run.
+    agent.note_outdated_instances("web", "default", &[]);
+    assert!(
+        agent
+            .outdated_instances
+            .get(&key)
+            .is_none_or(|marks| marks.is_empty()),
+        "replicas of the recorded version were marked: {:?}",
+        agent.outdated_instances.get(&key)
+    );
+
+    // The recorded spec is a version neither runs.
+    agent
+        .deployed_specs
+        .insert(key.clone(), halting_web_same_image(2).app["web"].clone());
+    agent.note_outdated_instances("web", "default", &[]);
+    assert_eq!(
+        agent.outdated_instances.get(&key).map(|marks| marks.len()),
+        Some(2)
+    );
+}
+
+/// #2619 review: a stop that fails partway can leave a mixed-version app
+/// running, so it keeps the outdated marks. Only a stop that finished
+/// forgets them.
+#[tokio::test]
+async fn a_failed_stop_keeps_the_outdated_marks() {
+    let (mut agent, grill) = agent_with_a_partly_rolled_web().await;
+    let key = ("web".to_string(), "default".to_string());
+    let left_behind = InstanceId("default__web-1".to_string());
+    assert!(agent.outdated_instances[&key].contains(&left_behind));
+
+    grill.set_fail_stop(true);
+    assert!(agent.stop_app("web", "default").await.is_err());
+
+    assert!(
+        agent
+            .outdated_instances
+            .get(&key)
+            .is_some_and(|marks| marks.contains(&left_behind)),
+        "a failed stop forgot the marks"
+    );
+}
+
 /// #2610 review: a retired app's marks go with it. A fresh deploy reuses
 /// the ids `{ns}__{app}-{ordinal}`, and a mark left on `default__web-1`
 /// would make a later share change roll replicas that all run the
@@ -4679,6 +4869,7 @@ async fn a_restore_is_refused_while_an_instance_awaits_its_restart() {
             retry_pending: true,
             image: "myapp:v1".into(),
             oci_spec: None,
+            launch_spec: None,
             identity: None,
             identity_mount: None,
             launch_failure: None,

@@ -935,7 +935,10 @@ instances had already retired, it restarts them on the previous spec first and
 only then stops the new ones. If even the previous spec won't start, it keeps
 the healthy new instances serving and reports the rollout halted. With
 `auto_rollback = false` the deploy stops where it failed, both versions
-running.
+running. Each instance keeps the version it was started with: an old one that
+crashes or fails its health check restarts on the old version, and the next
+deploy rolls it, even when the two versions differ only in their environment,
+resources or command.
 
 In a cluster a failed rollout also marks the app `RolloutFailed`. The leader
 keeps the desired spec as you applied it but stops handing it to nodes: the
