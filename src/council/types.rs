@@ -1268,6 +1268,296 @@ pub fn json_len<T: Serialize>(value: &T) -> usize {
     counter.0
 }
 
+/// Whether `value`'s JSON is longer than `limit` bytes, by an estimate
+/// that never reads a string's contents (#2787).
+///
+/// [`json_len`] is exact, but `serde_json` scans each string for
+/// characters to escape before it writes a byte of it, so even a counter
+/// that gives up at the limit pays for the whole of a 32 MiB string. This
+/// counts each string as its length plus its quotes and stops at the
+/// first item that takes it past `limit`, so it costs at most `limit`
+/// items of work, however large the value. It leaves out commas, and
+/// escapes only lengthen JSON, so the estimate is never above
+/// [`json_len`]: it answers "is this large?", for deciding where to
+/// encode, not "will this fit?".
+pub fn json_len_exceeds<T: Serialize>(value: &T, limit: usize) -> bool {
+    let mut estimate = JsonLenEstimate { bytes: 0, limit };
+    value.serialize(&mut estimate).is_err() && estimate.bytes > limit
+}
+
+/// The running estimate behind [`json_len_exceeds`].
+struct JsonLenEstimate {
+    bytes: usize,
+    limit: usize,
+}
+
+/// The estimate passed its limit, or the value refused to serialise.
+#[derive(Debug)]
+struct OverTheLimit;
+
+impl fmt::Display for OverTheLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("over the limit")
+    }
+}
+
+impl std::error::Error for OverTheLimit {}
+
+impl serde::ser::Error for OverTheLimit {
+    fn custom<T: fmt::Display>(_message: T) -> Self {
+        Self
+    }
+}
+
+impl JsonLenEstimate {
+    fn add(&mut self, bytes: usize) -> Result<(), OverTheLimit> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.limit {
+            Err(OverTheLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn add_number(&mut self, digits: String) -> Result<(), OverTheLimit> {
+        self.add(digits.len())
+    }
+}
+
+impl serde::ser::Serializer for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
+    type SerializeMap = Self;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
+
+    fn serialize_bool(self, value: bool) -> Result<(), OverTheLimit> {
+        self.add(if value { 4 } else { 5 })
+    }
+    fn serialize_i8(self, value: i8) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_i16(self, value: i16) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_i32(self, value: i32) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_i64(self, value: i64) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_i128(self, value: i128) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_u8(self, value: u8) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_u16(self, value: u16) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_u32(self, value: u32) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_u64(self, value: u64) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_u128(self, value: u128) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_f32(self, _value: f32) -> Result<(), OverTheLimit> {
+        self.add(1)
+    }
+    fn serialize_f64(self, _value: f64) -> Result<(), OverTheLimit> {
+        self.add(1)
+    }
+    fn serialize_char(self, value: char) -> Result<(), OverTheLimit> {
+        self.add(value.len_utf8() + 2)
+    }
+    fn serialize_str(self, value: &str) -> Result<(), OverTheLimit> {
+        self.add(value.len() + 2)
+    }
+    fn serialize_bytes(self, value: &[u8]) -> Result<(), OverTheLimit> {
+        // An array of numbers: at least a digit each.
+        self.add(2 + value.len())
+    }
+    fn serialize_none(self) -> Result<(), OverTheLimit> {
+        self.add(4)
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), OverTheLimit> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), OverTheLimit> {
+        self.add(4)
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<(), OverTheLimit> {
+        self.add(4)
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+    ) -> Result<(), OverTheLimit> {
+        self.add(variant.len() + 2)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<(), OverTheLimit> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<(), OverTheLimit> {
+        self.add(variant.len() + 5)?;
+        value.serialize(self)
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self, OverTheLimit> {
+        self.add(2)?;
+        Ok(self)
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<Self, OverTheLimit> {
+        self.add(2)?;
+        Ok(self)
+    }
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self, OverTheLimit> {
+        self.add(2)?;
+        Ok(self)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self, OverTheLimit> {
+        self.add(variant.len() + 7)?;
+        Ok(self)
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self, OverTheLimit> {
+        self.add(2)?;
+        Ok(self)
+    }
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self, OverTheLimit> {
+        self.add(2)?;
+        Ok(self)
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self, OverTheLimit> {
+        self.add(variant.len() + 7)?;
+        Ok(self)
+    }
+}
+
+impl serde::ser::SerializeSeq for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), OverTheLimit> {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTuple for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), OverTheLimit> {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTupleStruct for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), OverTheLimit> {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTupleVariant for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), OverTheLimit> {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeMap for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), OverTheLimit> {
+        key.serialize(&mut **self)
+    }
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), OverTheLimit> {
+        self.add(1)?;
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStruct for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), OverTheLimit> {
+        self.add(key.len() + 3)?;
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStructVariant for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), OverTheLimit> {
+        self.add(key.len() + 3)?;
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
 impl CouncilConfig {
     /// Convert to an `openraft::Config`.
     pub fn to_openraft_config(&self) -> openraft::Config {
@@ -1295,6 +1585,41 @@ pub type CouncilLogState = LogState<TypeConfig>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The size gate for encoding off the runtime (#2787): a large string
+    /// is over, a small one isn't, and the estimate never goes above the
+    /// exact length, whatever needs escaping.
+    #[test]
+    fn json_len_exceeds_judges_size_without_overestimating() {
+        let limit = 256 * 1024;
+        let large = RaftRequest::ConfigSet {
+            key: "large".into(),
+            value: "x".repeat(limit + 1),
+        };
+        let small = RaftRequest::ConfigSet {
+            key: "small".into(),
+            value: "x".repeat(100),
+        };
+        assert!(json_len_exceeds(&large, limit));
+        assert!(!json_len_exceeds(&small, limit));
+        // Every quote needs an escape: the exact JSON is twice as long.
+        let escaped = RaftRequest::ConfigSet {
+            key: "escaped".into(),
+            value: "\"".repeat(limit / 2 + 1),
+        };
+        assert!(json_len(&escaped) > limit);
+        assert!(
+            !json_len_exceeds(&escaped, limit),
+            "the estimate counts raw lengths, never more than the JSON"
+        );
+        for value in [&large, &small, &escaped] {
+            let exact = json_len(value);
+            assert!(
+                !json_len_exceeds(value, exact),
+                "never above the exact length"
+            );
+        }
+    }
 
     #[test]
     fn raft_request_serialisation_round_trip() {

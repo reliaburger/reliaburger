@@ -1027,6 +1027,10 @@ struct EncodeSlot {
     permit: std::sync::Arc<tokio::sync::Semaphore>,
     /// How many large encodings have started, for the tests.
     started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// A test holds this to keep an encoding on the blocking pool from
+    /// finishing, so it can check what the encoding still holds.
+    #[cfg(test)]
+    latch: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl EncodeSlot {
@@ -1034,6 +1038,8 @@ impl EncodeSlot {
         Self {
             permit: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             started: std::sync::Arc::default(),
+            #[cfg(test)]
+            latch: std::sync::Arc::default(),
         }
     }
 }
@@ -1042,35 +1048,6 @@ impl EncodeSlot {
 /// size [`DETACH_ABOVE_BYTES`] already treats as large, a few milliseconds
 /// of JSON at most when encoded in place.
 const ENCODE_OFF_RUNTIME_ABOVE_BYTES: usize = DETACH_ABOVE_BYTES;
-
-/// Whether `value` encodes to more than `limit` bytes of JSON. It encodes
-/// into a counter that gives up once it passes `limit`, so the check costs
-/// at most `limit` bytes of encoding, however large the value.
-fn encodes_larger_than<T: Serialize>(value: &T, limit: usize) -> bool {
-    /// Counts bytes, and fails the encoding once they pass the limit.
-    struct LimitedCounter {
-        count: usize,
-        limit: usize,
-    }
-
-    impl std::io::Write for LimitedCounter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.count = self.count.saturating_add(bytes.len());
-            if self.count > self.limit {
-                return Err(std::io::Error::other("over the limit"));
-            }
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut counter = LimitedCounter { count: 0, limit };
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.count > limit
-}
 
 /// Encode an outbound RPC as JSON, the wire form [`handle_raft_frame`]
 /// reads.
@@ -1089,7 +1066,7 @@ async fn encode_envelope(
 ) -> Result<Vec<u8>, Unreachable> {
     let heavy = match &envelope.rpc {
         RaftRpc::AppendEntries(request) => {
-            encodes_larger_than(&request.entries, ENCODE_OFF_RUNTIME_ABOVE_BYTES)
+            super::types::json_len_exceeds(&request.entries, ENCODE_OFF_RUNTIME_ABOVE_BYTES)
         }
         RaftRpc::InstallSnapshot(_) => true,
         RaftRpc::Vote(_) | RaftRpc::CouncilVoters => false,
@@ -1107,8 +1084,12 @@ async fn encode_envelope(
         .map_err(|e| Unreachable::new(&RouterError(format!("encode slot: {e}"))))?;
     slot.started
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let latch = std::sync::Arc::clone(&slot.latch);
     tokio::task::spawn_blocking(move || {
         let _held_until_encoded = permit;
+        #[cfg(test)]
+        let _latched = latch.blocking_lock();
         encode()
     })
     .await
@@ -1180,6 +1161,8 @@ pub struct TcpRaftNetworkFactory {
     /// factory hands out (#928).
     pool: RaftConnectionPool,
     /// One encode slot per peer, shared by every client for it (#2787).
+    /// Entries are never removed: the map holds one small slot per
+    /// distinct peer this node has ever dialled, which membership bounds.
     encode_slots: EncodeSlots,
 }
 
@@ -2537,15 +2520,16 @@ mod tests {
     }
 
     /// An encoding on the blocking pool can't be stopped, so each attempt
-    /// openraft abandons leaves one running. While the peer's encode slot
-    /// is busy, here held by the test itself, attempts start no encoding of
-    /// their own; once it's free, one starts, and holds the slot until it
-    /// finishes, after its attempt has given up (review of #2787).
+    /// openraft abandons leaves one running. That encoding must keep the
+    /// peer's slot until it finishes, after its attempt has given up, so
+    /// later attempts start none beside it (review of #2787). The test
+    /// latches the encoding so it can't finish until the checks are done,
+    /// and first shows that attempts start nothing while the slot is busy.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn abandoned_encodings_to_one_peer_do_not_pile_up() {
         let (address, _) = deaf_peer().await;
         let mut network = client_for(address).await;
-        let entries = entries_of(3, 15 * 1024 * 1024);
+        let entries = entries_of(3, 1024 * 1024);
         let started = |network: &TcpRaftNetwork| {
             network
                 .encode_slot
@@ -2565,19 +2549,28 @@ mod tests {
             "no encoding starts while the slot is busy"
         );
         drop(busy);
+
+        let latch = std::sync::Arc::clone(&network.encode_slot.latch);
+        let latched = latch.lock().await;
         let _ = append(&mut network, entries.clone(), Duration::from_millis(10)).await;
         assert_eq!(started(&network), 1, "a free slot starts one encoding");
+        assert_eq!(
+            network.encode_slot.permit.available_permits(),
+            0,
+            "the abandoned encoding must still hold the slot"
+        );
+        for _ in 0..4 {
+            let _ = append(&mut network, entries.clone(), Duration::from_millis(10)).await;
+        }
+        assert_eq!(started(&network), 1, "nothing may start beside it");
+        drop(latched);
         let released = tokio::time::timeout(Duration::from_secs(30), async {
             while network.encode_slot.permit.available_permits() == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await;
-        assert!(
-            released.is_ok(),
-            "the abandoned encoding must free the slot"
-        );
-        assert_eq!(started(&network), 1, "and nothing else ran beside it");
+        assert!(released.is_ok(), "the finished encoding must free the slot");
     }
 
     /// Every client openraft builds for one peer (one for appends, one for
@@ -2697,7 +2690,9 @@ mod tests {
 
     /// Heartbeats, votes and small commits are encoded in place, so a busy
     /// blocking pool can't stall them; only a large append goes to the
-    /// pool (review of #2787).
+    /// pool (review of #2787). This tests `encode_envelope`, where the
+    /// choice is made: `append_one` still runs a single entry's encoding
+    /// on a task of its own, which a small entry passes through quickly.
     #[test]
     fn only_large_appends_are_encoded_on_the_blocking_pool() {
         let heartbeat = append_request_of(Vec::new());
@@ -2725,8 +2720,9 @@ mod tests {
         }
     }
 
-    /// A single large entry's own encoding task encodes on the blocking
-    /// pool too; a small one's doesn't (review of #2787).
+    /// A single large entry's encoding runs on the blocking pool too
+    /// (review of #2787); `encode_once_takes_the_pool_only_for_a_large_entry`
+    /// covers the small case.
     #[test]
     fn a_single_large_entry_is_encoded_on_the_blocking_pool() {
         let request = append_request_of(entries_of(1, 1024 * 1024));
