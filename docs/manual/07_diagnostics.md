@@ -552,6 +552,10 @@ and each cause has its own fix:
   `RELIABURGER_*` variables from another cluster are still exported. The
   error names them; `unset` them, or check with `relish wtf`
   ([variables and the saved context](10_security.md#variables-and-the-saved-context)).
+- A 503 "can't verify credentials while partitioned from the council" is
+  not a token problem: that node is cut off from the council and doesn't
+  know tokens created since. Look for the partition with
+  `relish council status` and `relish fault list`, or ask another node.
 - "the relish context for … can't be used: its CA certificate … is gone"
   means `context.json` still points at a cluster whose directory was
   deleted. Remove `~/.reliaburger/context.json` if that cluster is gone,
