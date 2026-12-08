@@ -158,6 +158,10 @@ pub struct AuthState {
     pub jwt_verifier: Option<Arc<WorkloadJwtVerifier>>,
     /// When each user token last authenticated a request here.
     pub last_used: TokenLastUsed,
+    /// This node's council seat, asked whether the node is out of touch
+    /// when a token isn't in its list (#2822). `None` refuses an unknown
+    /// token with a 401, as a node with no council does.
+    pub council: Option<Arc<crate::council::CouncilNode>>,
 }
 
 impl AuthState {
@@ -175,7 +179,16 @@ impl AuthState {
             sessions: super::session::SessionStore::new(),
             jwt_verifier: None,
             last_used: new_token_last_used(),
+            council: None,
         }
+    }
+
+    /// Ask `council` whether this node is out of touch before refusing a
+    /// token it doesn't hold, so a node cut off from the council says so
+    /// with a 503 instead of calling a token it can't check invalid.
+    pub fn with_council(mut self, council: Arc<crate::council::CouncilNode>) -> Self {
+        self.council = Some(council);
+        self
     }
 
     /// Share `last_used` with the API, so the token listing can read it.
@@ -258,21 +271,58 @@ pub fn authenticate(
     plaintext_token: &str,
     tokens: &[ApiToken],
 ) -> Result<AuthContext, (StatusCode, String)> {
+    check_token(plaintext_token, tokens).map_err(TokenRefusal::response)
+}
+
+/// Why [`check_token`] turned a bearer away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenRefusal {
+    /// Not shaped like one of our tokens, or a reserved name's: no token
+    /// list, however current, would hold it.
+    Invalid,
+    /// Shaped like a token, and not in this node's list. On a node cut off
+    /// from the council it may be a token created since the cut (#2822).
+    Unknown,
+    /// In the list, and past its expiry.
+    Expired,
+    /// An old secret of a rotated token, past its grace period.
+    Rotated,
+}
+
+impl TokenRefusal {
+    /// The 401 a client sees for this refusal.
+    fn response(self) -> (StatusCode, String) {
+        let message = match self {
+            Self::Invalid | Self::Unknown => "invalid token",
+            Self::Expired => "token expired",
+            Self::Rotated => "token rotated: this secret has stopped working",
+        };
+        (StatusCode::UNAUTHORIZED, message.to_string())
+    }
+}
+
+/// The message of the 503 a node out of touch with the council answers for
+/// a token it doesn't hold (#2822), `silent_for` after it last heard from
+/// the council.
+pub fn out_of_touch_message(silent_for: std::time::Duration) -> String {
+    format!(
+        "can't verify credentials while partitioned from the council: this node hasn't \
+         heard from it for {} s, so a token created since then isn't known here; \
+         retry once it rejoins, or ask another node",
+        silent_for.as_secs()
+    )
+}
+
+/// [`authenticate`], with the reason for a refusal kept typed.
+fn check_token(plaintext_token: &str, tokens: &[ApiToken]) -> Result<AuthContext, TokenRefusal> {
     if !token::looks_like_token(plaintext_token) {
-        return Err((StatusCode::UNAUTHORIZED, "invalid token".to_string()));
+        return Err(TokenRefusal::Invalid);
     }
     let (stored, matched) = match token::find_valid_token(plaintext_token, tokens) {
         Ok(found) => found,
-        Err(token::TokenError::Expired) => {
-            return Err((StatusCode::UNAUTHORIZED, "token expired".to_string()));
-        }
-        Err(token::TokenError::Rotated) => {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "token rotated: this secret has stopped working".to_string(),
-            ));
-        }
-        Err(_) => return Err((StatusCode::UNAUTHORIZED, "invalid token".to_string())),
+        Err(token::TokenError::Expired) => return Err(TokenRefusal::Expired),
+        Err(token::TokenError::Rotated) => return Err(TokenRefusal::Rotated),
+        Err(_) => return Err(TokenRefusal::Unknown),
     };
 
     // Defence in depth (AUTH4): the system principal is a side-channel
@@ -282,7 +332,7 @@ pub fn authenticate(
     // still not authenticate *as* the system principal, or it would clear
     // `require_system` and skip `authorize_scoped`/`require_unscoped`.
     if is_reserved_name(&stored.name) {
-        return Err((StatusCode::UNAUTHORIZED, "invalid token".to_string()));
+        return Err(TokenRefusal::Invalid);
     }
 
     let principal_id = match (matched, &stored.previous_secret) {
@@ -733,7 +783,7 @@ pub async fn auth_middleware(
             request.extensions_mut().insert(workload_context(&claims));
             return next.run(request).await;
         }
-        return match authenticate(bearer_token, &tokens) {
+        return match check_token(bearer_token, &tokens) {
             Ok(ctx) => {
                 record_token_use(&state.last_used, &ctx.principal_id).await;
                 request.extensions_mut().insert(CredentialWatch {
@@ -745,7 +795,7 @@ pub async fn auth_middleware(
                 request.extensions_mut().insert(ctx);
                 next.run(request).await
             }
-            Err((status, msg)) => (status, msg).into_response(),
+            Err(refusal) => refuse_token(&state, refusal).await,
         };
     }
 
@@ -795,6 +845,27 @@ pub async fn auth_middleware(
         return axum::response::Redirect::to("/ui/login").into_response();
     }
     (StatusCode::UNAUTHORIZED, "missing authorization header").into_response()
+}
+
+/// The answer to a bearer [`check_token`] refused.
+///
+/// A token this node's list doesn't hold is invalid only if the list is
+/// current. A node out of touch with the council can't know a token
+/// created since it lost touch, so it answers 503 and says why (#2822).
+/// Either way the request is refused: only the status and the reason
+/// change.
+async fn refuse_token(state: &AuthState, refusal: TokenRefusal) -> Response {
+    if refusal == TokenRefusal::Unknown
+        && let Some(council) = &state.council
+        && let Some(silent_for) = council.out_of_touch_for().await
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            out_of_touch_message(silent_for),
+        )
+            .into_response();
+    }
+    refusal.response().into_response()
 }
 
 /// The `AuthContext` for a browser session: always read-only, so a request

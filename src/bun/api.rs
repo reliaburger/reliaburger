@@ -679,6 +679,9 @@ pub fn router_with_upgrade(
     if let Some(verifier) = jwt_verifier {
         auth_state = auth_state.with_jwt_verifier(verifier);
     }
+    if let Some(council) = &state.council {
+        auth_state = auth_state.with_council(Arc::clone(council));
+    }
 
     // Public routes need no token: liveness, static assets, the JWKS
     // endpoint (public keys are meant to be readable), and the join endpoint

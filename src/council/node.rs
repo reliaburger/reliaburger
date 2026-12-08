@@ -17,7 +17,9 @@ use super::fence::{FenceSnapshot, RecoveryFence};
 use super::handover::{ElectionHold, campaign_round, leader_after_handover};
 #[cfg(test)]
 use super::log_store::MemLogStore;
-use super::return_hold::{LeaderContact, return_hold_cap, return_hold_grace};
+use super::return_hold::{
+    LeaderContact, council_contact_window, out_of_touch, return_hold_cap, return_hold_grace,
+};
 use super::state_machine::CouncilStateMachine;
 use super::types::{
     CouncilConfig, CouncilNodeInfo, CouncilResponse, DesiredState, RaftRequest, TypeConfig,
@@ -37,6 +39,12 @@ pub const LEADER_CONFIRMATION: std::time::Duration = std::time::Duration::from_s
 /// A healthy commit takes milliseconds; the margin is for fsync stalls
 /// on a loaded host (#1902), matching the task-array write timeout.
 pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How old the leader's security view may grow on a node with no Raft seat
+/// before the node stops vouching that its token list is current (#2822).
+/// Bun fetches the view every five seconds, so this is three missed
+/// fetches.
+pub const LEADER_VIEW_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How often [`CouncilNode::applied_api_token`] looks at the replica again.
 const API_TOKEN_POLL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -115,6 +123,9 @@ pub struct CouncilNode {
     /// its tokens (#2538), for a node whose own replica holds none because
     /// it has no Raft seat (#1477). `None` until it has fetched one.
     leader_security_view: tokio::sync::RwLock<Option<crate::sesame::security_view::SecurityView>>,
+    /// When this node last adopted the leader's view, or when it started if
+    /// it never has. Only a node with no Raft seat adopts one.
+    leader_view_adopted: watch::Sender<std::time::Instant>,
     /// Test hook: writes and linearizable reads never return, as they don't
     /// on a leader that has lost its quorum and not yet stepped down.
     #[cfg(test)]
@@ -226,6 +237,7 @@ impl CouncilNode {
             gossip_leader,
             leadership_proof: super::proof::SharedProof::new(),
             leader_security_view: tokio::sync::RwLock::new(None),
+            leader_view_adopted: watch::Sender::new(std::time::Instant::now()),
             state_machine,
             node_fault_membership: tokio::sync::Mutex::new(()),
             consumer_contacts: tokio::sync::Mutex::new(crate::onion::lease::ConsumerContacts::new(
@@ -850,6 +862,47 @@ impl CouncilNode {
         view: crate::sesame::security_view::SecurityView,
     ) {
         *self.leader_security_view.write().await = Some(view);
+        self.leader_view_adopted
+            .send_replace(std::time::Instant::now());
+    }
+
+    /// How long this node has been out of touch with the council, once that
+    /// is long enough that its token list may be missing tokens created
+    /// since (#2822). `None` while it's in touch.
+    ///
+    /// A node with a Raft seat is in touch while a leader's AppendEntries
+    /// keeps arriving, or, as the leader, while a quorum keeps answering it;
+    /// either within [`council_contact_window`]. A node with no Raft seat is
+    /// in touch while it keeps fetching the leader's view, within
+    /// [`LEADER_VIEW_STALE_AFTER`].
+    ///
+    /// It only ever turns a refusal into a different refusal: the auth
+    /// middleware still accepts a token its list holds, cut off or not, and
+    /// still refuses one it doesn't.
+    pub async fn out_of_touch_for(&self) -> Option<std::time::Duration> {
+        if !self.holds_security_state().await {
+            let adopted = *self.leader_view_adopted.borrow();
+            return out_of_touch(adopted.elapsed(), LEADER_VIEW_STALE_AFTER);
+        }
+        let window = council_contact_window(Duration::from_millis(
+            self.raft.config().election_timeout_max,
+        ));
+        // Copy the fields out of the borrow in one statement and drop it.
+        let (id, leader, quorum_ack) = {
+            let metrics = self.metrics();
+            let metrics = metrics.borrow();
+            (
+                metrics.id,
+                metrics.current_leader,
+                metrics.millis_since_quorum_ack,
+            )
+        };
+        let silent_for = if leader == Some(id) {
+            Duration::from_millis(quorum_ack?)
+        } else {
+            self.leader_contact.silent_for()
+        };
+        out_of_touch(silent_for, window)
     }
 
     /// The `[permission]` block for the token called `name`, copied out of
@@ -2970,6 +3023,63 @@ mod tests {
             matches!(error, CouncilError::HandoverTimedOut { .. }),
             "{error:?}"
         );
+        for node in &nodes {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// #2822: a follower cut off from both peers stops hearing the leader's
+    /// heartbeats, and after two election timeouts says it's out of touch,
+    /// so the API can say why it doesn't know a new token. The leader, still
+    /// answered by the other follower, stays in touch.
+    #[tokio::test]
+    async fn a_follower_cut_off_from_the_council_says_it_is_out_of_touch() {
+        let (nodes, router) = create_cluster(3).await;
+        init_cluster(&nodes).await;
+        let leader_id = wait_for_leader(&nodes, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let leader = &nodes[(leader_id - 1) as usize];
+        let created = crate::sesame::token::create_token(
+            "operator",
+            crate::sesame::types::ApiRole::Admin,
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        leader
+            .write(RaftRequest::CreateApiToken(created.token))
+            .await
+            .unwrap();
+        let follower_id = (1..=3).find(|id| *id != leader_id).unwrap();
+        let follower = &nodes[(follower_id - 1) as usize];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !follower.holds_security_state().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the follower never applied the token");
+        assert_eq!(follower.out_of_touch_for().await, None);
+        assert_eq!(leader.out_of_touch_for().await, None);
+
+        for peer in (1..=3).filter(|id| *id != follower_id) {
+            router.partition(follower_id, peer).await;
+        }
+        let window =
+            council_contact_window(Duration::from_millis(fast_config().election_timeout_max_ms));
+        let silence = tokio::time::timeout(window * 4, async {
+            loop {
+                if let Some(silence) = follower.out_of_touch_for().await {
+                    return silence;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the cut-off follower never said it was out of touch");
+        assert!(silence > window, "{silence:?}");
+        assert_eq!(leader.out_of_touch_for().await, None);
         for node in &nodes {
             node.shutdown().await.unwrap();
         }

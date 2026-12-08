@@ -1434,11 +1434,107 @@ async fn a_revoke_through_a_lagging_node_drops_the_token_there_and_says_it_is_be
     assert!(message.contains("token ci revoked"), "{message}");
     assert!(message.contains("behind"), "{message}");
     assert_eq!(cluster.follower_replica_named("ci").await, 1);
+    // Still refused. Two seconds cut off is past the fixture's contact
+    // window, so the node says it can't check the token, not that it's
+    // invalid (#2822).
     assert_eq!(
         cluster.read_status(&cluster.follower_url, &secret).await,
-        reqwest::StatusCode::UNAUTHORIZED
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(cluster.stored_named("ci").await, 0);
+}
+
+impl TokenCluster {
+    /// The status and body of a read with `bearer` on `url`.
+    async fn read(&self, url: &str, bearer: &str) -> (reqwest::StatusCode, String) {
+        let response = self
+            .client
+            .get(format!("{url}/v1/status"))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.text().await.unwrap())
+    }
+
+    /// Wait until the node behind `follower_url` says it's out of touch.
+    async fn wait_until_the_follower_is_out_of_touch(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.follower.out_of_touch_for().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the cut-off follower never said it was out of touch");
+    }
+}
+
+/// A well-formed secret no node has ever stored.
+fn unknown_secret() -> String {
+    format!("rbrg_{}", "ab".repeat(32))
+}
+
+/// #2822: a token created after a voter was cut off from the council isn't
+/// in that voter's list. It says it can't verify the token (503, naming
+/// the partition), not that the token is invalid, which is what sent agents
+/// hunting for an auth problem. The leader takes the token, and the
+/// cut-off node still takes the tokens it holds: its list is trusted as it
+/// stands, with no staleness bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partitioned_node_says_it_cant_verify_a_token_created_since_the_cut() {
+    let cluster = TokenCluster::start().await;
+    cluster.stop_replicating_to_the_follower().await;
+    cluster.wait_until_the_follower_is_out_of_touch().await;
+
+    let response = cluster
+        .create(
+            &cluster.leader_url,
+            serde_json::json!({"name": "solver", "role": "read-only"}),
+        )
+        .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let answer: serde_json::Value = response.json().await.unwrap();
+    let secret = answer["token"].as_str().unwrap();
+
+    let (status, body) = cluster.read(&cluster.follower_url, secret).await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.contains("can't verify credentials while partitioned from the council"),
+        "{body}"
+    );
+    assert!(!body.contains("invalid token"), "{body}");
+    assert_eq!(
+        cluster.read_status(&cluster.leader_url, secret).await,
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        cluster
+            .read_status(&cluster.follower_url, &cluster.admin)
+            .await,
+        reqwest::StatusCode::OK
+    );
+}
+
+/// The other half of #2822: the 503 is only for a token the node can't
+/// check. A malformed bearer is refused with 401 even on a cut-off node,
+/// and a well-formed unknown one gets 401 from a node in touch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_token_is_still_a_401_where_the_node_can_tell() {
+    let cluster = TokenCluster::start().await;
+    let unknown = unknown_secret();
+    for url in [&cluster.leader_url, &cluster.follower_url] {
+        let (status, body) = cluster.read(url, &unknown).await;
+        assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body, "invalid token");
+    }
+
+    cluster.stop_replicating_to_the_follower().await;
+    cluster.wait_until_the_follower_is_out_of_touch().await;
+    let (status, body) = cluster.read(&cluster.follower_url, "not-a-token").await;
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body, "invalid token");
+    let (status, body) = cluster.read(&cluster.leader_url, &unknown).await;
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
 }
 
 /// A rotation has committed by the time a lagging node gives up on its
