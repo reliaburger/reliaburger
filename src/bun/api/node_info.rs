@@ -436,6 +436,7 @@ pub(super) fn council_app_evidence(
                     .into_iter()
                     .map(|node| node.0)
                     .collect(),
+                managed_volumes: crate::bun::volume_retirement::declared_managed_volumes(spec),
                 rollout_failed: desired.rollouts.get(app_id).and_then(|rollouts| {
                     rollouts
                         .failed_for(&crate::meat::deploy_types::rollout_fingerprint(spec))

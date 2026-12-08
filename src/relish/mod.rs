@@ -78,6 +78,7 @@ pub mod tui;
 pub mod uninstall;
 pub mod unknown_command;
 pub mod upgrade;
+pub mod volumes_cmd;
 pub mod wtf;
 pub mod wtf_cmd;
 

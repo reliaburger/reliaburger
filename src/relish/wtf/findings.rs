@@ -221,6 +221,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "volume-orphaned",
+        severities: WARNING,
+        meaning: "a managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node until `relish volumes delete` removes it",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "cert-expired",
         severities: CRITICAL,
         meaning: "a node or workload certificate is past its not-after time",

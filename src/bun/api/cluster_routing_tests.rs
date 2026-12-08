@@ -1272,6 +1272,7 @@ fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
         unschedulable: None,
         rollout_failed: None,
         volume_homes: homes.iter().map(ToString::to_string).collect(),
+        managed_volumes: Vec::new(),
     }
 }
 

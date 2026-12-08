@@ -1662,6 +1662,8 @@ In a cluster the scheduler places every replica that fits. An app it can place o
 
 A managed volume stays on its node, and so does its app: restarting Bun, rebooting or losing the node from gossip never moves it to a node with an empty volume. While its node is away the app waits, `relish apps` and `relish inspect` name the node, and `relish wtf` reports it as critical. `relish decommission-node <node> --workloads-stopped --reason <why>` (or new `placement.required` labels) is the explicit way to move it, onto a new, empty volume.
 
+`relish stop` and `relish delete` keep an app's managed volumes. `relish volumes` lists every managed volume on every node with its size and whether an app still claims it, and `relish wtf` warns about each one no app owns (`volume-orphaned`). `relish volumes delete <app> <mount-path> -n <ns> --node <node>` removes one, for good: only a volume Bun made, named exactly, that no app is placed with, stopped with or declares without a recorded home, and only by a Deployer in its namespace. Each removal is audited as `volume.removed`.
+
 An app that serves Prometheus metrics declares where, and every node scrapes its own instances of it (no Prometheus install needed):
 
 ```toml

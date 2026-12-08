@@ -234,6 +234,12 @@
     "test": "grill::volume::tests::btrfs_quota_blocks_writes_beyond_limit"
   },
   {
+    "source": "src/grill/volume/retire.rs",
+    "function": "removing_a_loop_volume_unmounts_it_and_deletes_its_image",
+    "binary": "reliaburger",
+    "test": "grill::volume::retire::tests::removing_a_loop_volume_unmounts_it_and_deletes_its_image"
+  },
+  {
     "source": "src/bun/resident_code.rs",
     "function": "resident_code_is_locked_once_it_has_run",
     "binary": "reliaburger",

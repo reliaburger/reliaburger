@@ -406,6 +406,57 @@ The agent calls this through `WorkloadSupervisor::approve_host_paths` right befo
 
 That shrinks the race without closing it. The mounted path has no symlinks when it's checked, but runc mounts it by name later, after the image pull, and again on every restart, which reuses the stored spec. If someone with write access to an allowlisted directory replaces a directory on the resolved path with a symlink in between (or creates a source that didn't exist yet as one), the kernel still follows it. Closing that would mean opening the source component by component without following links (`openat2` with `RESOLVE_NO_SYMLINKS`) and handing runc the open file descriptor instead of a name, which runc's bundle format doesn't offer. We accept the remainder: it needs write access inside a directory the operator chose to trust, and the refusals that matter, another tenant's volume and the node's own secrets, hold for the path that's checked.
 
+## Letting a volume go
+
+Everything so far is about keeping a volume. `relish stop` keeps it, so the app finds its data when it comes back. `relish delete` keeps it too, because deleting the wrong app is an easy typo and its database shouldn't go with it. That leaves a gap ([#2121](https://github.com/reliaburger/reliaburger/issues/2121)): once an app really is gone, nothing removes its volume. The only way out was `rm -rf` on the node, which is exactly the kind of command that takes the wrong directory with it.
+
+So removal is its own command, and it has to be explicit in three ways. It names one volume: app, namespace, mount path and node. It only removes what Bun made. And it refuses while any app still has a claim on that copy.
+
+### Who still claims it?
+
+A managed volume lives on one node, and the council only knows that indirectly. `last_placed_nodes` (from earlier in this chapter) remembers where a stopped app ran, and `relish delete` clears it. So the question "does anything still use this volume?" is answered from the desired state, one copy at a time, by a pure function:
+
+```rust
+pub fn volume_ownership(
+    apps: &[DesiredAppEvidence],
+    node: &str,
+    namespace: &str,
+    app: &str,
+    path: &str,
+) -> VolumeOwnership
+```
+
+`VolumeOwnership` is an enum of two enums. `Claimed` holds a `VolumeClaim`: the app is placed on that node, or it's stopped and will start there again, or it declares the volume and the cluster records no node for it (a standalone node, or a daemon set), so this copy may be the one it mounts. `Unclaimed` holds why not: the app was deleted, it no longer declares that mount path, or it keeps its volume on other nodes now and this copy was left behind. Each variant carries what its message needs, such as the node or the list of homes, so the refusal can say "prod/web is placed on node-2" without a second lookup. When in doubt the answer is `Claimed`. A removal that's refused can be retried; a removal that shouldn't have happened can't be undone.
+
+Being pure is what lets one rule serve three callers. The node that holds the volume asks it before it removes anything. `relish volumes` asks it to fill its STATE column. `relish wtf` asks it to find the volumes no app owns and reports each as `volume-orphaned`, with its node and size. They can't drift apart, because there's only one of them. The desired-apps answer every node can already get from the leader grew one field for it, `managed_volumes`, the mount paths an app's spec declares. Without it a node could tell that `prod/web` exists, but not whether `prod/web` still wants `/data` or moved on to `/pgdata`.
+
+The desired state can't see everything, though. An app deleted a moment ago may still have an instance stopping on the node. So the node's agent checks its own instances too, on the agent loop, and then reserves the app's volumes with the same `VolumeMaintenance` lease a snapshot restore takes. We added a third `VolumeOperation`, `Remove`, and renamed the old `restoring` question to `blocking_start`, which answers with the operation that's blocking, `Restore` or `Remove`, as an `Option`. A deploy or a restart that arrives mid-removal is refused with "volumes of prod/web are being removed", the same way one arriving mid-restore is told the volumes are being restored.
+
+### Only what Bun made
+
+The request travels the way snapshot requests do. Whichever node receives it forwards it to the node named, under the caller's own credential, marked so that node never forwards it again. The node that holds the volume does all the checking: a node that only passes the request on knows nothing about the disk at the other end.
+
+On that node, `VolumeManager::retire_managed_volume` reuses the path walk from "Which directories are Bun's?" above, in its checking mode, and adds three refusals of its own. The mount path must be spelled exactly as the listing prints it: `/data/`, `//data` and `/./data` all name `/data` to a path parser, and a command that destroys data should name its target, not something that normalises to it. The directory above the volume must not be a volume itself, because whatever lies inside one, a planted `x.volume.json` included, is its container's to write. And the volume must have its provisioning record. A host path never has one, since it lives outside the volumes directory, and an absolute host path given as the mount path just names a directory below the app that doesn't exist. Nothing is expanded anywhere: `/*` is a volume called `*`, and there isn't one.
+
+Then comes the order of the writes, which is the part a crash tests. The record is what tells provisioning a volume exists, so deleting the data first and the record last would leave, after a crash in between, a record with no volume behind it, and the next deploy would happily hand the container a path that isn't there. Deleting the record first is worse: the data would sit there with nothing to say whose it is. So the record gains a flag, and the removal sets it before it touches anything:
+
+```rust
+#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+retiring: bool,
+```
+
+`skip_serializing_if` takes the path of a function from `&T` to `bool`. `std::ops::Not::not` is the function behind the `!` operator, so for a `bool` field it means "skip it when it's false": records written before the flag existed, and every record that isn't being removed, stay byte-for-byte what they were. While the flag is set, provisioning refuses the volume, and running the same removal again finishes the job. The removal then deletes the storage the way its backend needs (unmount and delete the image for a loop volume, `btrfs subvolume delete` for a subvolume, `remove_dir_all` for a plain directory), then the record, then any directories that held nothing else.
+
+`remove_dir_all` looks like the dangerous one, and it would be if it followed symlinks. It doesn't: it removes a symlink it finds inside the tree, not what the link points at. It used to check that and then act on it a moment later, so swapping a directory for a symlink in between could make it delete outside the tree ([CVE-2022-21658](https://blog.rust-lang.org/2022/01/20/cve-2022-21658.html)); since Rust 1.58.1 it opens each directory without following links, so there's no gap to race. A mount inside the directory is another matter, since deleting files below a mount point deletes them from the mounted filesystem. So before it removes anything, the removal reads the node's mount table and refuses a volume with anything mounted inside it, other than a loop volume's own image.
+
+### Why a Deployer
+
+Removing a volume needs a Deployer token that reaches the app's namespace, and `deploy` on the app under a `[permission]` block. We considered Admin. But `relish delete` is a Deployer's, and so is `relish snapshot restore`, which overwrites the same data. Asking for more here would push a team that owns a namespace to borrow an admin token for its own clean-up, which is worse than trusting it with its own data. The audit log records every removal as `volume.removed`: who, when, the mount path, the node and the bytes freed, which the handler adds with `audit::annotate` because the audit layer only knows the route.
+
+### What it's for next
+
+Cold moves ([#657](https://github.com/reliaburger/reliaburger/issues/657)) will copy an app's volume to another node and leave the source copy behind for a while, in case the move has to be undone. To `volume_ownership` that copy is already `LeftBehind`, and `retire_managed_volume` doesn't care why a volume is unclaimed, only that the caller has decided. So clearing a move's tombstone once its retention ends is this same call with a different rule deciding when. We haven't built that part: it depends on what a move records, and moves don't exist yet.
+
 ## Under the hood: key patterns
 
 ### Validate at construction, not at use

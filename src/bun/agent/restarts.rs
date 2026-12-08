@@ -1063,10 +1063,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         ContainerState::Stopping | ContainerState::Stopped
                     )
                     && !self.restarting(&instance.id)
-                    // Deferred, not dropped: it restarts once the restore ends.
-                    && !self
+                    // Deferred, not dropped: it restarts once the restore or
+                    // removal ends.
+                    && self
                         .volume_maintenance
-                        .restoring(&instance.namespace, &instance.app_name)
+                        .blocking_start(&instance.namespace, &instance.app_name)
+                        .is_none()
             })
             .map(|instance| (instance.id.clone(), instance.state))
             .collect();

@@ -2618,6 +2618,49 @@ impl BunClient {
         Ok(())
     }
 
+    /// This node's managed volumes (`GET /v1/volumes`, #2121). Through
+    /// [`BunClient::via_node`], another node's.
+    pub async fn volumes(&self) -> Result<crate::bun::volume_retirement::NodeVolumes, RelishError> {
+        self.get_typed_json("/v1/volumes").await
+    }
+
+    /// Remove one managed volume no app claims: `app`'s volume `path` in
+    /// `namespace`, on `node` (#2121). Whichever node this client reaches
+    /// sends the request on to `node`.
+    pub async fn volume_delete(
+        &self,
+        app: &str,
+        namespace: &str,
+        path: &str,
+        node: &str,
+    ) -> Result<crate::bun::volume_retirement::VolumeRemoval, RelishError> {
+        let url = format!(
+            "{}/v1/volumes/{}/{}",
+            self.base_url,
+            checked_name(NameKind::Namespace, namespace)?,
+            checked_name(NameKind::App, app)?
+        );
+        let response = self
+            .http()?
+            .delete(&url)
+            .query(&[("path", path), ("node", node)])
+            .send()
+            .await
+            .map_err(classify_error)?;
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(RelishError::ApiError { status, body });
+        }
+        response
+            .json()
+            .await
+            .map_err(|error| RelishError::ApiError {
+                status: 0,
+                body: format!("failed to parse response: {error}"),
+            })
+    }
+
     /// Get logs for an app.
     ///
     /// When `follow` is false, returns the (optionally tailed) log output

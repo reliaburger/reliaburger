@@ -301,6 +301,11 @@ pub struct DesiredAppEvidence {
     /// (#482). Empty for an app without a managed volume.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volume_homes: Vec<String>,
+    /// The container mount paths of the managed volumes the app's spec
+    /// declares. A volume on a node that no app declares any more is one
+    /// `relish volumes delete` may remove (#2121).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_volumes: Vec<String>,
     /// The app's current spec failed to roll out on a node (#692): the
     /// leader holds every other node on the previous spec until a different
     /// spec is applied. `None` otherwise.

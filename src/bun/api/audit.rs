@@ -184,6 +184,14 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
         "snapshot.deleted",
         Operation,
     ),
+    // Who removed which volume, from which node, and when (#2121). The
+    // handler adds the mount path, the node and the bytes freed.
+    audited(
+        Delete,
+        "/v1/volumes/{namespace}/{app}",
+        "volume.removed",
+        Operation,
+    ),
     audited(Post, "/v1/logs/export", "logs.exported", Operation),
     // A copy starts with this listing. It's the one read we record, because
     // it hands someone every tenant's logs. The files that follow would only

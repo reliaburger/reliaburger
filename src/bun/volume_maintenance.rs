@@ -27,6 +27,20 @@ pub enum VolumeOperation {
     Restore,
     /// Taking or deleting a snapshot: excludes restores, not workloads.
     Snapshot,
+    /// Removing one of the app's volumes (#2121): like a restore, nothing
+    /// may start the app meanwhile, or it would mount a volume as it went.
+    Remove,
+}
+
+impl VolumeOperation {
+    /// What the app's volumes are going through, for a refusal: "are …".
+    pub fn describe(self) -> &'static str {
+        match self {
+            VolumeOperation::Restore => "being restored from a snapshot",
+            VolumeOperation::Snapshot => "being snapshotted",
+            VolumeOperation::Remove => "being removed",
+        }
+    }
 }
 
 /// Ownership of an app's volumes, held by the task doing the work.
@@ -68,9 +82,15 @@ impl VolumeMaintenance {
             .map(|(operation, _)| *operation)
     }
 
-    /// Whether a restore owns the app's volumes, so nothing may start it.
-    pub fn restoring(&self, namespace: &str, app: &str) -> bool {
-        self.current(namespace, app) == Some(VolumeOperation::Restore)
+    /// The operation that owns the app's volumes so that nothing may start
+    /// it: a restore or a removal. `None` when the app may start.
+    pub fn blocking_start(&self, namespace: &str, app: &str) -> Option<VolumeOperation> {
+        self.current(namespace, app).filter(|operation| {
+            matches!(
+                operation,
+                VolumeOperation::Restore | VolumeOperation::Remove
+            )
+        })
     }
 }
 
@@ -84,7 +104,7 @@ mod tests {
         let lease = maintenance
             .reserve("default", "db", VolumeOperation::Restore)
             .unwrap();
-        assert!(maintenance.restoring("default", "db"));
+        assert!(maintenance.blocking_start("default", "db").is_some());
         assert!(
             maintenance
                 .reserve("default", "db", VolumeOperation::Snapshot)
@@ -112,11 +132,32 @@ mod tests {
         let _lease = maintenance
             .reserve("default", "db", VolumeOperation::Snapshot)
             .unwrap();
-        assert!(!maintenance.restoring("default", "db"));
+        assert_eq!(maintenance.blocking_start("default", "db"), None);
         assert_eq!(
             maintenance.current("default", "db"),
             Some(VolumeOperation::Snapshot)
         );
+    }
+
+    /// #2121: a removal owns the app's volumes the way a restore does, so
+    /// a deploy or restart can't mount the volume while it goes.
+    #[test]
+    fn a_removal_blocks_the_app_from_starting_until_its_lease_drops() {
+        let mut maintenance = VolumeMaintenance::default();
+        let lease = maintenance
+            .reserve("default", "db", VolumeOperation::Remove)
+            .unwrap();
+        assert_eq!(
+            maintenance.blocking_start("default", "db"),
+            Some(VolumeOperation::Remove)
+        );
+        assert!(
+            maintenance
+                .reserve("default", "db", VolumeOperation::Snapshot)
+                .is_none()
+        );
+        drop(lease);
+        assert_eq!(maintenance.blocking_start("default", "db"), None);
     }
 
     #[test]
@@ -130,9 +171,9 @@ mod tests {
             let _lease = lease;
             release_rx.recv().unwrap();
         });
-        assert!(maintenance.restoring("default", "db"));
+        assert!(maintenance.blocking_start("default", "db").is_some());
         release_tx.send(()).unwrap();
         worker.join().unwrap();
-        assert!(!maintenance.restoring("default", "db"));
+        assert!(maintenance.blocking_start("default", "db").is_none());
     }
 }

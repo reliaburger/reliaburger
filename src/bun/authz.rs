@@ -349,6 +349,16 @@ pub const ROUTE_MATRIX: &[Route] = &[
         Deployer,
         App(DEPLOY),
     ),
+    // Managed volumes (#2121). The list is scope-filtered in the handler;
+    // removing one of an app's volumes destroys its data the way a delete
+    // or a restore does, so it needs what they need.
+    route(Get, "/v1/volumes", AnyToken),
+    gated(
+        Delete,
+        "/v1/volumes/{namespace}/{app}",
+        Deployer,
+        App(DEPLOY),
+    ),
     // Fault injection. The body (or the query, or the fault an id names)
     // says which service a fault targets; a node fault names none, so it
     // needs `fault` across the whole cluster. The list is scope-filtered.
@@ -851,6 +861,7 @@ mod tests {
         include_str!("api/ui.rs"),
         include_str!("api/ui_proposals.rs"),
         include_str!("api/upgrade.rs"),
+        include_str!("api/volumes.rs"),
     ];
 
     /// A mounted handler's body, from the file that mounts it or from one

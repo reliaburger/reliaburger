@@ -429,6 +429,7 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
             rollout_failed: None,
         }
     }

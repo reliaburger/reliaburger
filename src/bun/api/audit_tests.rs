@@ -934,3 +934,121 @@ async fn a_boot_log_change_is_audited_with_its_target() {
     assert_eq!(audit.records("os.boot_logs_set").await.len(), 2);
     shutdown.cancel();
 }
+
+/// A standalone router whose agent says no app is deployed and removes any
+/// volume it's asked to, reporting 4,096 bytes freed.
+async fn volume_removing_router(
+    tokens: Vec<crate::sesame::types::ApiToken>,
+    events: Arc<RwLock<EventStore>>,
+) -> Router {
+    let (commands, mut receiver) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(command) = receiver.recv().await {
+            match command {
+                AgentCommand::DesiredApps { response } => {
+                    let _ = response.send(Vec::new());
+                }
+                AgentCommand::VolumeRemove { response, .. } => {
+                    let _ = response.send(Ok(crate::grill::volume::RetiredVolume {
+                        backend: crate::grill::btrfs::VolumeBackend::Plain,
+                        freed_bytes: 4096,
+                    }));
+                }
+                _ => {}
+            }
+        }
+    });
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = tokens;
+    router(
+        commands,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(store),
+        None,
+        None,
+        None,
+        None,
+        9117,
+        Some(events),
+    )
+}
+
+/// #2121: who removed which volume, from which node, and when.
+#[tokio::test]
+async fn removing_a_volume_records_who_removed_what_where_and_when() {
+    let (token, plaintext) = named_user_token("alice", ApiRole::Deployer);
+    let principal = principal_of(&token, &plaintext);
+    let audit = audited();
+    let app = volume_removing_router(vec![token], Arc::clone(&audit.events)).await;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/v1/volumes/prod/web?path=/data",
+        &plaintext,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let removal: crate::bun::volume_retirement::VolumeRemoval =
+        serde_json::from_str(&body).unwrap();
+    assert_eq!(removal.path, "/data");
+    assert_eq!(removal.freed_bytes, 4096);
+
+    let records = audit.records("volume.removed").await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record.principal, principal);
+    assert_eq!(record.namespace.as_deref(), Some("prod"));
+    assert_eq!(record.app.as_deref(), Some("web"));
+    assert!(record.timestamp >= before, "{record:?}");
+    for (key, value) in [
+        ("volume", "/data"),
+        ("node", removal.node.as_str()),
+        ("backend", "plain"),
+        ("freed_bytes", "4096"),
+        ("token_name", "alice"),
+    ] {
+        assert_eq!(
+            record.details.get(key).map(String::as_str),
+            Some(value),
+            "{key}: {record:?}"
+        );
+    }
+}
+
+/// #2121: a refused removal records nothing as removed, and a read-only
+/// token's attempt is recorded as a refusal.
+#[tokio::test]
+async fn a_refused_volume_removal_is_not_recorded_as_a_removal() {
+    let (reader, reader_key) = named_user_token("bob", ApiRole::ReadOnly);
+    let audit = audited();
+    let app = volume_removing_router(vec![reader], Arc::clone(&audit.events)).await;
+
+    let (status, _) = call(
+        &app,
+        "DELETE",
+        "/v1/volumes/prod/web?path=/data",
+        &reader_key,
+        "",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(audit.records("volume.removed").await.is_empty());
+    let refused = audit.records("api.refused").await;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(
+        refused[0].details.get("attempted").map(String::as_str),
+        Some("volume.removed")
+    );
+}

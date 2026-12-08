@@ -21,8 +21,8 @@ use super::{
     DeployObservation, DiskObservation, Evidence, ExportHoldObservation, FaultObservation,
     GitOpsObservation, ImageCollectionObservation, IsolationObservation, LaunchFailureObservation,
     LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
-    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
-    TokenObservation, WtfInputs,
+    OrphanVolumeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
+    ServiceObservation, TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,6 +46,8 @@ struct NodeCollection {
     version: Result<crate::relish::client::AgentVersion, String>,
     /// The node's own view of the council (#424).
     council: Result<CouncilStatus, String>,
+    /// The node's managed volumes (#2121).
+    volumes: Result<crate::bun::volume_retirement::NodeVolumes, String>,
 }
 
 struct LocalEvidenceSet {
@@ -229,6 +231,7 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
     let restarts = collect_restarts(&collected, collected_at);
     let deploys = collect_deploys(&collected, collected_at);
     let isolation = collect_isolation(&desired_result, capabilities_result.as_ref(), collected_at);
+    let orphan_volumes = collect_orphan_volumes(&desired_result, &collected, collected_at);
     let replicas = collect_replicas(&desired_result, &collected, app, collected_at);
     let services = collect_services(desired_result, services_result, app, collected_at);
     let faults = collect_faults(&collected, collected_at);
@@ -274,6 +277,7 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
             disks: local.disks,
             export_holds: local.export_holds,
             image_collection: local.image_collection,
+            orphan_volumes,
             certificates: local.certificates,
             registry,
             tokens,
@@ -310,10 +314,22 @@ async fn collect_node(endpoint: &NodeEndpoint) -> NodeCollection {
                 instances: Err(reason.clone()),
                 version: Err(reason.clone()),
                 council: Err(reason.clone()),
+                volumes: Err(reason.clone()),
             };
         }
     };
-    let (health, diagnostics, events, deploys, alerts, faults, instances, version, council) = tokio::join!(
+    let (
+        health,
+        diagnostics,
+        events,
+        deploys,
+        alerts,
+        faults,
+        instances,
+        version,
+        council,
+        volumes,
+    ) = tokio::join!(
         bounded("health", client.health()),
         bounded("diagnostics", client.diagnostics(1)),
         bounded("events", client.node_events(EVENT_LIMIT)),
@@ -323,6 +339,7 @@ async fn collect_node(endpoint: &NodeEndpoint) -> NodeCollection {
         bounded("instances", client.status()),
         bounded("version", client.version()),
         bounded("council", client.council()),
+        bounded("volumes", client.volumes()),
     );
     NodeCollection {
         node_id,
@@ -335,6 +352,7 @@ async fn collect_node(endpoint: &NodeEndpoint) -> NodeCollection {
         instances,
         version,
         council,
+        volumes,
     }
 }
 
@@ -435,6 +453,44 @@ fn collect_node_evidence(
             })
             .collect(),
     )
+}
+
+/// Every node's managed volumes that no app claims (#2121). Without the
+/// desired state, nothing says which volumes are claimed.
+fn collect_orphan_volumes(
+    desired: &Result<Vec<crate::bun::diagnostics::DesiredAppEvidence>, String>,
+    collected: &[NodeCollection],
+    observed_at: u64,
+) -> Evidence<Vec<OrphanVolumeObservation>> {
+    let desired = match desired {
+        Ok(desired) => desired,
+        Err(reason) => {
+            return Evidence::Unavailable {
+                reason: format!("desired apps: {reason}"),
+            };
+        }
+    };
+    let mut builder = EvidenceBuilder::default();
+    for node in collected {
+        match &node.volumes {
+            Ok(volumes) => builder.values.extend(
+                crate::relish::volumes_cmd::classify(vec![volumes.clone()], desired)
+                    .into_iter()
+                    .filter(|row| row.state != crate::relish::volumes_cmd::VolumeState::InUse)
+                    .map(|row| OrphanVolumeObservation {
+                        node_id: row.node,
+                        removing: row.state == crate::relish::volumes_cmd::VolumeState::Removing,
+                        namespace: row.volume.namespace,
+                        app: row.volume.app,
+                        path: row.volume.path,
+                        disk_bytes: row.volume.disk_bytes,
+                        reason: row.reason,
+                    }),
+            ),
+            Err(error) => builder.unavailable(format!("node {}: {error}", node.node_id)),
+        }
+    }
+    builder.finish(observed_at)
 }
 
 fn collect_builds(
@@ -1387,6 +1443,7 @@ mod tests {
                 volume_home_away: None,
                 unschedulable: None,
                 volume_homes: Vec::new(),
+                managed_volumes: Vec::new(),
                 rollout_failed: None,
             }]),
             Ok(Vec::new()),
@@ -1473,6 +1530,7 @@ mod tests {
             instances: Err("unused".to_string()),
             version: Err("unused".into()),
             council: Err("unused".into()),
+            volumes: Err("unused".into()),
         }];
 
         let evidence = collect_local_diagnostics(&collected, 10);
@@ -1530,6 +1588,7 @@ mod tests {
             instances: Err("unused".into()),
             version: Err("unused".into()),
             council: Err("unused".into()),
+            volumes: Err("unused".into()),
         });
         let evidence = collect_alerts(&collected, None, 10);
         let observed = evidence.value().unwrap();
@@ -1551,6 +1610,7 @@ mod tests {
             instances: Err("unused".to_string()),
             version: Err("unused".into()),
             council: Err("unused".into()),
+            volumes: Err("unused".into()),
         }];
 
         let evidence = collect_restarts(&collected, 10);
@@ -1558,6 +1618,84 @@ mod tests {
         assert!(matches!(evidence, Evidence::AvailableWithCaveat { .. }));
         assert!(evidence.unknown_reason().is_none());
         assert!(evidence.caveat().is_some());
+    }
+
+    /// #2121: each node's volumes reach wtf, and only those no app claims
+    /// become evidence. A node that didn't list its volumes degrades it.
+    #[test]
+    fn volumes_no_app_claims_reach_wtf_with_their_node_and_size() {
+        use crate::bun::volume_retirement::NodeVolumes;
+        use crate::grill::volume::ManagedVolumeRecord;
+        let record = |app: &str| ManagedVolumeRecord {
+            namespace: "prod".into(),
+            app: app.into(),
+            path: "/data".into(),
+            backend: crate::grill::btrfs::VolumeBackend::Plain,
+            size_limit_bytes: None,
+            disk_bytes: 4096,
+            retiring: false,
+        };
+        let node = |name: &str, volumes| NodeCollection {
+            node_id: name.to_string(),
+            reachable: true,
+            diagnostics: Err("unused".to_string()),
+            events: Err("unused".to_string()),
+            deploys: Err("unused".to_string()),
+            alerts: Err("unused".to_string()),
+            faults: Err("unused".to_string()),
+            instances: Err("unused".to_string()),
+            version: Err("unused".into()),
+            council: Err("unused".into()),
+            volumes,
+        };
+        let collected = vec![
+            node(
+                "node-1",
+                Ok(NodeVolumes {
+                    node: "node-1".into(),
+                    volumes: vec![record("db"), record("gone")],
+                }),
+            ),
+            node("node-2", Err("volumes: timed out".into())),
+        ];
+        let db = crate::bun::diagnostics::DesiredAppEvidence {
+            app: "db".into(),
+            namespace: "prod".into(),
+            desired_replicas: 1,
+            scheduled_replicas: 1,
+            placements: [("node-1".to_string(), 1)].into_iter().collect(),
+            service_port: None,
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            volume_homes: vec!["node-1".into()],
+            managed_volumes: vec!["/data".into()],
+            rollout_failed: None,
+            owner: None,
+        };
+
+        let evidence = collect_orphan_volumes(&Ok(vec![db]), &collected, 10);
+
+        let Evidence::Degraded { value, reason, .. } = evidence else {
+            panic!("expected degraded evidence, got {evidence:?}");
+        };
+        assert!(reason.contains("node-2"), "{reason}");
+        assert_eq!(
+            value,
+            [OrphanVolumeObservation {
+                node_id: "node-1".into(),
+                namespace: "prod".into(),
+                app: "gone".into(),
+                path: "/data".into(),
+                disk_bytes: 4096,
+                reason: "prod/gone was deleted".into(),
+                removing: false,
+            }]
+        );
+        assert!(matches!(
+            collect_orphan_volumes(&Err("no leader".into()), &collected, 10),
+            Evidence::Unavailable { .. }
+        ));
     }
 
     /// Bun records a restart's instance as the decision's `instance`
@@ -1593,6 +1731,7 @@ mod tests {
             instances: Err("unused".to_string()),
             version: Err("unused".into()),
             council: Err("unused".into()),
+            volumes: Err("unused".into()),
         }];
 
         let evidence = collect_restarts(&collected, 10);
@@ -1647,6 +1786,7 @@ mod tests {
             }]),
             version: Err("unused".into()),
             council: Err("unused".into()),
+            volumes: Err("unused".into()),
         }];
         let desired = Ok(vec![crate::bun::diagnostics::DesiredAppEvidence {
             owner: None,
@@ -1660,6 +1800,7 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
             rollout_failed: None,
         }]);
         let mut inputs = healthy_inputs();
@@ -1690,6 +1831,7 @@ mod tests {
             instances: Err("unused".to_string()),
             version: Err("unused".into()),
             council: Err("unused".into()),
+            volumes: Err("unused".into()),
         }];
 
         let evidence = collect_restarts(&collected, 10);
@@ -1856,6 +1998,7 @@ mod tests {
             instances: Err("unused".into()),
             version,
             council: Err("unused".into()),
+            volumes: Err("unused".into()),
         });
 
         let evidence = collect_builds(&collected, 10);

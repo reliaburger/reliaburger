@@ -266,6 +266,27 @@ pub enum AgentCommand {
         volume: Option<String>,
         response: oneshot::Sender<Result<(), BunError>>,
     },
+    /// This node's managed volumes (#2121).
+    VolumeInventory {
+        response: oneshot::Sender<Vec<crate::grill::volume::ManagedVolumeRecord>>,
+    },
+    /// Remove one managed volume no app claims (#2121). The API has already
+    /// asked the desired state; the agent refuses while an instance of the
+    /// app is on this node or another operation holds its volumes.
+    VolumeRemove {
+        namespace: String,
+        app_name: String,
+        /// Container mount path, exactly as listed.
+        path: String,
+        /// This node's name, for the refusal.
+        node: String,
+        response: oneshot::Sender<
+            Result<
+                crate::grill::volume::RetiredVolume,
+                crate::bun::volume_retirement::VolumeRemovalError,
+            >,
+        >,
+    },
     /// Resolve a service name to its VIP and backends.
     Resolve {
         app_name: String,
@@ -431,6 +452,8 @@ impl AgentCommand {
             AgentCommand::SnapshotList { .. } => "snapshot_list",
             AgentCommand::SnapshotRestore { .. } => "snapshot_restore",
             AgentCommand::SnapshotDelete { .. } => "snapshot_delete",
+            AgentCommand::VolumeInventory { .. } => "volume_inventory",
+            AgentCommand::VolumeRemove { .. } => "volume_remove",
             AgentCommand::Resolve { .. } => "resolve",
             AgentCommand::ResolveAll { .. } => "resolve_all",
             AgentCommand::SyncClusterCatalog { .. } => "sync_cluster_catalog",
@@ -619,6 +642,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             unschedulable: None,
                             rollout_failed: None,
                             volume_homes: Vec::new(),
+                            managed_volumes:
+                                crate::bun::volume_retirement::declared_managed_volumes(spec),
                             owner: spec.owner.clone(),
                         },
                     )
@@ -898,6 +923,20 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     Self::hold_after_answer(hold.as_deref());
                 });
             }
+            AgentCommand::VolumeInventory { response } => {
+                let volumes_dir = self.volumes_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    let manager = crate::grill::volume::VolumeManager::new(volumes_dir);
+                    let _ = response.send(manager.inventory());
+                });
+            }
+            AgentCommand::VolumeRemove {
+                namespace,
+                app_name,
+                path,
+                node,
+                response,
+            } => self.remove_volume(namespace, app_name, path, node, response),
             AgentCommand::PrepareNodeFault {
                 mut request,
                 response,

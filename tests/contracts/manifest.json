@@ -272,6 +272,44 @@
       ]
     },
     {
+      "id": "issue-2121",
+      "issue": 2121,
+      "promise": "Owned-volume removal requires explicit selection and preserves unrelated data.",
+      "supported_paths": [
+        "Removing one named managed volume Bun provisioned deletes its storage and its record, and nothing else."
+      ],
+      "refused_paths": [
+        "A pattern, a malformed or traversing mount path, a path without a provisioning record, a symlink, a host path and anything inside another volume are refused without touching the disk."
+      ],
+      "boundaries": [
+        "Unmounting a loop-backed ext4 volume and deleting its image requires the provisioned Linux root gate; the portable plain-directory checks cannot substitute for it."
+      ],
+      "cases": [
+        {
+          "id": "issue-2121-owned_volume_removal_requires_explicit_selection_and_preserves_unrelated_data",
+          "binary": "reliaburger",
+          "test": "grill::volume::retire::tests::owned_volume_removal_requires_explicit_selection_and_preserves_unrelated_data",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/grill/volume/retire.rs"
+          ]
+        },
+        {
+          "id": "issue-2121-removing_a_loop_volume_unmounts_it_and_deletes_its_image",
+          "binary": "reliaburger",
+          "test": "grill::volume::retire::tests::removing_a_loop_volume_unmounts_it_and_deletes_its_image",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume/retire.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-529",
       "issue": 529,
       "promise": "Artifact signing credentials remain useful beyond the ordinary short-lived TLS leaf window.",

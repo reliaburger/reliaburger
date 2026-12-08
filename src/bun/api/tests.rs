@@ -64,6 +64,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         unschedulable: None,
         rollout_failed: None,
         volume_homes: Vec::new(),
+        managed_volumes: Vec::new(),
     };
 
     let visible = filter_desired_apps_for_scope(
@@ -9396,6 +9397,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             unschedulable: None,
             rollout_failed: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
         },
         crate::bun::diagnostics::DesiredAppEvidence {
             owner: None,
@@ -9410,6 +9412,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             unschedulable: None,
             rollout_failed: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
         },
     ];
     let rows = statuses_to_dashboard_apps(&[running.clone(), failed.clone()], &desired);
@@ -13796,4 +13799,204 @@ async fn an_unreachable_leader_means_kill_mode_is_off() {
     for council in councils {
         council.shutdown().await.unwrap();
     }
+}
+
+/// A router in front of a real agent whose volumes live in `volumes_dir`,
+/// and a Deployer token scoped to namespace `prod`.
+async fn volume_router(volumes_dir: &std::path::Path) -> (Router, String, CancellationToken) {
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let shutdown = CancellationToken::new();
+    let mut agent = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        cmd_rx,
+        shutdown.clone(),
+    );
+    agent.set_volumes_dir(volumes_dir.to_path_buf());
+    tokio::spawn(async move {
+        agent.run().await;
+    });
+    let created = crate::sesame::token::create_token(
+        "prod-deployer",
+        crate::sesame::types::ApiRole::Deployer,
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["prod".to_string()]),
+        },
+        None,
+    )
+    .unwrap();
+    let store = crate::sesame::auth::new_token_store();
+    store.write().await.push(created.token);
+    let app = router(
+        cmd_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(store),
+        None,
+        None,
+        None,
+        None,
+        9117,
+        None,
+    );
+    (app, created.plaintext, shutdown)
+}
+
+async fn send_as(app: &Router, token: &str, method: &str, uri: &str) -> (StatusCode, String) {
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// #2121 through the real router and agent: the listing shows the
+/// caller's volumes, an orphaned owned volume goes, and a traversal, an
+/// unowned directory, another namespace and a pattern all leave the disk
+/// exactly as it was.
+#[tokio::test]
+async fn an_orphaned_volume_is_removed_and_nothing_else_is_touched() {
+    let volumes_dir = tempfile::tempdir().unwrap();
+    let volumes = crate::grill::volume::VolumeManager::new(volumes_dir.path());
+    for (namespace, app, path) in [
+        ("prod", "web", "/data"),
+        ("prod", "web", "/cache"),
+        ("prod", "db", "/data"),
+        ("team-b", "web", "/data"),
+    ] {
+        let volume = volumes
+            .create_managed_volume(namespace, app, std::path::Path::new(path), None)
+            .unwrap();
+        std::fs::write(volume.join("keep"), b"rows").unwrap();
+    }
+    std::fs::create_dir_all(volumes_dir.path().join("prod/web/unowned")).unwrap();
+    std::fs::write(volumes_dir.path().join("prod/web/unowned/keep"), b"x").unwrap();
+    let (app, token, shutdown) = volume_router(volumes_dir.path()).await;
+
+    let (status, body) = send_as(&app, &token, "GET", "/v1/volumes").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: crate::bun::volume_retirement::NodeVolumes = serde_json::from_str(&body).unwrap();
+    let names: Vec<_> = listed
+        .volumes
+        .iter()
+        .map(|volume| format!("{}/{}{}", volume.namespace, volume.app, volume.path))
+        .collect();
+    assert_eq!(names, ["prod/db/data", "prod/web/cache", "prod/web/data"]);
+
+    let before = volumes.inventory();
+    for (uri, expected) in [
+        (
+            "/v1/volumes/prod/web?path=/../db/data",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/volumes/prod/web?path=../db/data",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/v1/volumes/prod/web?path=/data/", StatusCode::BAD_REQUEST),
+        ("/v1/volumes/prod/web?path=/unowned", StatusCode::NOT_FOUND),
+        ("/v1/volumes/prod/web?path=/*", StatusCode::NOT_FOUND),
+        (
+            "/v1/volumes/prod/web?path=/srv/import",
+            StatusCode::NOT_FOUND,
+        ),
+        ("/v1/volumes/prod/web", StatusCode::BAD_REQUEST),
+        ("/v1/volumes/team-b/web?path=/data", StatusCode::FORBIDDEN),
+    ] {
+        let (status, body) = send_as(&app, &token, "DELETE", uri).await;
+        assert_eq!(status, expected, "{uri}: {body}");
+    }
+    assert_eq!(
+        volumes.inventory(),
+        before,
+        "a refused removal touched a volume"
+    );
+    assert!(volumes_dir.path().join("prod/web/unowned/keep").exists());
+
+    let (status, body) = send_as(&app, &token, "DELETE", "/v1/volumes/prod/web?path=/data").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let removal: crate::bun::volume_retirement::VolumeRemoval =
+        serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (removal.app.as_str(), removal.path.as_str()),
+        ("web", "/data")
+    );
+    assert!(removal.freed_bytes > 0, "{removal:?}");
+    let left: Vec<_> = volumes
+        .inventory()
+        .into_iter()
+        .map(|volume| format!("{}/{}{}", volume.namespace, volume.app, volume.path))
+        .collect();
+    assert_eq!(left, ["prod/db/data", "prod/web/cache", "team-b/web/data"]);
+    assert!(!volumes_dir.path().join("prod/web/data").exists());
+    shutdown.cancel();
+}
+
+/// #2121: the node refuses a volume the desired state says an app still
+/// claims, naming the app and the node, and never asks its agent to
+/// remove it.
+#[tokio::test]
+async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
+    let (commands, mut receiver) = mpsc::channel(8);
+    let (asked_tx, mut asked_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(command) = receiver.recv().await {
+            match command {
+                AgentCommand::DesiredApps { response } => {
+                    let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                        app: "web".into(),
+                        namespace: "prod".into(),
+                        desired_replicas: 1,
+                        scheduled_replicas: 1,
+                        placements: [("local".to_string(), 1)].into_iter().collect(),
+                        service_port: None,
+                        blocked: None,
+                        volume_home_away: None,
+                        unschedulable: None,
+                        volume_homes: vec!["local".into()],
+                        managed_volumes: vec!["/data".into()],
+                        rollout_failed: None,
+                        owner: None,
+                    }]);
+                }
+                AgentCommand::VolumeRemove { response, .. } => {
+                    let _ = asked_tx.send(());
+                    let _ = response.send(Err(
+                        crate::bun::volume_retirement::VolumeRemovalError::Task("unused".into()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    });
+    let app = router(
+        commands, None, None, None, None, None, None, None, None, None, None, None, 9117, None,
+    );
+
+    let request = axum::http::Request::builder()
+        .method("DELETE")
+        .uri("/v1/volumes/prod/web?path=/data")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes);
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("prod/web is placed on local"), "{body}");
+    assert!(
+        asked_rx.try_recv().is_err(),
+        "the agent was asked to remove it"
+    );
 }

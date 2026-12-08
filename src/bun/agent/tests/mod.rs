@@ -4488,6 +4488,53 @@ async fn snapshot_restore_refused_while_app_runs() {
     let _ = handle.await;
 }
 
+/// #2121: an instance of the app on this node means its volume is in use,
+/// whatever the desired state says, so the agent refuses to remove it and
+/// names the app and the node.
+#[tokio::test]
+async fn volume_removal_refused_while_an_instance_of_the_app_is_on_the_node() {
+    let volumes_dir = tempfile::tempdir().unwrap();
+    let data = crate::grill::volume::VolumeManager::new(volumes_dir.path())
+        .create_managed_volume("default", "web", std::path::Path::new("/data"), None)
+        .unwrap();
+    let (mut agent, tx, shutdown) = test_agent();
+    agent.set_volumes_dir(volumes_dir.path().to_path_buf());
+    let handle = tokio::spawn(async move {
+        agent.run().await;
+    });
+
+    let events = send_deploy(&tx, basic_config()).await;
+    expect_complete(&events);
+
+    let (resp_tx, resp_rx) = oneshot::channel();
+    tx.send(AgentCommand::VolumeRemove {
+        namespace: "default".to_string(),
+        app_name: "web".to_string(),
+        path: "/data".to_string(),
+        node: "node-7".to_string(),
+        response: resp_tx,
+    })
+    .await
+    .unwrap();
+    let error = resp_rx.await.unwrap().unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(
+            error,
+            crate::bun::volume_retirement::VolumeRemovalError::InstanceRunning { .. }
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("default/web") && message.contains("node-7"),
+        "{message}"
+    );
+    assert!(data.is_dir(), "the volume was touched");
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
 /// #340: an operation hands its volumes back before it answers. A client
 /// that sends its next snapshot request the moment it has the answer
 /// must never be refused as "busy" by the operation it just finished.

@@ -321,6 +321,26 @@ pub struct ImageCollectionObservation {
     pub unpacked_bytes: u64,
 }
 
+/// A managed volume that no app claims any more (#2121): its app was
+/// deleted, no longer declares it, or keeps its volume on another node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanVolumeObservation {
+    /// The node that holds it.
+    pub node_id: String,
+    /// The namespace of the app it was made for.
+    pub namespace: String,
+    /// The app it was made for.
+    pub app: String,
+    /// Its container mount path.
+    pub path: String,
+    /// Bytes it holds on the node's disk.
+    pub disk_bytes: u64,
+    /// Why no app claims it.
+    pub reason: String,
+    /// A removal started and didn't finish.
+    pub removing: bool,
+}
+
 /// Observed cgroup CPU throttling for one application.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CpuThrottleObservation {
@@ -413,6 +433,8 @@ pub struct ClusterEvidence {
     pub export_holds: Evidence<Vec<ExportHoldObservation>>,
     /// Nodes whose image collection keeps failing or being refused.
     pub image_collection: Evidence<Vec<ImageCollectionObservation>>,
+    /// Managed volumes no app claims any more, on every node.
+    pub orphan_volumes: Evidence<Vec<OrphanVolumeObservation>>,
     /// Safe public certificate metadata.
     pub certificates: Evidence<Vec<CertificateObservation>>,
     /// Per-node Pickle readiness and redundancy evidence.

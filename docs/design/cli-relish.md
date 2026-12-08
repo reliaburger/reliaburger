@@ -654,6 +654,10 @@ relish token rotate <name> [--grace-hours 24]          # New secret; old one wor
 relish token revoke <name>          # Revoke a token by name
 relish join-token create --node-id <id> [--ttl 15m]   # One single-use node-enrolment token
 
+# Managed volumes (#2121)
+relish volumes [-n <ns>] [--orphaned]
+relish volumes delete <app> <mount-path> [-n <ns>] [--node <node>]
+
 # Volume snapshots (Btrfs-backed)
 relish snapshot create <app> [--volume <path>] [--name <name>] [-n <ns>]
 relish snapshot list <app> [-n <ns>]

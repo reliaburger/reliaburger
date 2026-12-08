@@ -783,6 +783,8 @@ See [images and volumes](11_images-and-volumes.md).
 - `relish images`: List images in the Pickle registry, or delete a tag
   - `relish images delete <REFERENCE>`: Delete a tag (`repository:tag`). The image stays pullable by digest until it has been untagged for `[images] gc_retain_days`; then it expires, unless an app or job pins it, and GC reclaims its layers
 - `relish build <PATH>`: Build an OCI image and push to Pickle
+- `relish volumes`: List the managed volumes on every node and whether an app still claims each, or remove one that no app does *(0.3.6, not in 0.3.5)*
+  - `relish volumes delete <APP> <VOLUME>`: Remove one managed volume, and its data, for good. Refused while an app still uses it, or may: stop isn't enough, delete the app (or take the volume out of its spec) first *(0.3.6, not in 0.3.5)*
 - `relish snapshot`: Manage volume snapshots (Btrfs-backed volumes only)
   - `relish snapshot create <APP>`: Snapshot an app's managed volumes
   - `relish snapshot list <APP>`: List an app's snapshots, newest first

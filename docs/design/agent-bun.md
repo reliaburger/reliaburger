@@ -189,6 +189,26 @@ maps it into the node range and prepares every read-write volume:
   approved, not the `source` as written (#797). The remaining race: runc
   mounts that path by name after the image pull and on every restart, so a
   directory on it replaced by a symlink in between is still followed.
+- **Removing a managed volume** (#2121). Stop and delete keep volumes, so
+  `DELETE /v1/volumes/{namespace}/{app}?path=…&node=…` is the only way one
+  goes. The receiving node forwards it, with the caller's credential, to the
+  node named. That node refuses (409) while the desired state says an app
+  still claims its copy (`bun::volume_retirement::volume_ownership`: placed
+  there, stopped and returning there, or declared with no recorded home), and
+  its agent refuses while an instance of the app is on the node or another
+  operation holds the app's volumes; it reserves them with a `Remove`
+  `VolumeOperation`, which blocks starts like a restore. The removal itself
+  (`VolumeManager::retire_managed_volume`) takes the mount path exactly as
+  listed, walks to it with the provisioning walk in check mode, refuses
+  anything without a record, inside another volume, behind a symlink or with
+  a foreign mount inside it, sets `retiring` in the sidecar, deletes the
+  storage by backend, then the record and any empty parents. A sidecar with
+  `retiring` set is never provisioned over; running the removal again
+  finishes it. `GET /v1/volumes` lists a node's volumes (scope-filtered);
+  `relish volumes` and `relish wtf` (`volume-orphaned`) ask every node through
+  the relay and classify each copy with the same function. The removal path
+  doesn't know why a copy is unclaimed, so a cold move's source copy (#657)
+  can be cleared through it under the move's retention rule.
 - **Runtime knobs** (#1122) are a second host-reaching field with the same
   double gate: `host-exec` at apply, and the node's `[runtime]` allowlist at
   admission (`WorkloadSupervisor::admit_runtime_knobs`, also run before each

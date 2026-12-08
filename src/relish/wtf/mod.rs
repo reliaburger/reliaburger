@@ -19,9 +19,9 @@ pub use model::{
     CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
     FaultObservation, GitOpsObservation, ImageCollectionObservation, IsolationObservation,
     LaunchFailureObservation, LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
-    NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
-    ServiceObservation, TokenObservation, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary,
-    WtfUnknown,
+    NodeIsolation, NodeObservation, OrphanVolumeObservation, RegistryObservation,
+    ReplicaObservation, RestartObservation, ServiceObservation, TokenObservation, WtfFinding,
+    WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };
 
 /// Current serialised `wtf` report contract.

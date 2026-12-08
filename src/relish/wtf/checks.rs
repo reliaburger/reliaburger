@@ -142,6 +142,17 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "images-and-volumes",
     },
     CheckKind {
+        id: "volumes",
+        findings: &["volume-orphaned"],
+        sources: &["orphan_volumes"],
+        tests: "Lists every node's managed volumes and asks the desired state which app \
+                still claims each. A volume whose app was deleted, no longer declares it, or \
+                keeps its volume on another node now holds disk until someone removes it, so \
+                each is a warning naming its node, size and the command that removes it.",
+        docs: "11_images-and-volumes.md#removing-a-volume",
+        manual: "images-and-volumes",
+    },
+    CheckKind {
         id: "certificates",
         findings: &["cert-expired", "cert-expiring"],
         sources: &["certificates", "certificate_rotation"],

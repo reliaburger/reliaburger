@@ -6,6 +6,9 @@
 //! existing volume's size can't change (#701).
 
 mod owned;
+mod retire;
+
+pub use retire::{ManagedVolumeRecord, RetiredVolume};
 
 use std::path::{Path, PathBuf};
 
@@ -106,6 +109,21 @@ pub enum VolumeError {
          Repair the record, or remove it and the volume if they hold nothing you need"
     )]
     UnreadableRecord { path: String, reason: String },
+    /// A removal named something that isn't a managed volume Bun made and
+    /// records as its own (#2121), so it isn't Bun's to remove.
+    #[error("{path} is not a managed volume Bun owns: {reason}")]
+    NotOwned { path: String, reason: String },
+    /// An earlier removal of this volume didn't finish. Nothing may mount
+    /// what's left; running the removal again completes it.
+    #[error(
+        "volume {0} is part-way through removal; run `relish volumes delete` for it again \
+         to finish"
+    )]
+    RetirePending(String),
+    /// Removing a volume's storage failed part-way; its record still says
+    /// it's being removed.
+    #[error("failed to remove volume {path}: {reason}")]
+    RemoveFailed { path: String, reason: String },
     #[error("io error: {0}")]
     Io(std::io::Error),
 }
@@ -210,6 +228,9 @@ impl VolumeManager {
             .transpose()?;
 
         if let Some(sidecar) = read_sidecar(&host_path)? {
+            if sidecar.retiring {
+                return Err(VolumeError::RetirePending(host_path.display().to_string()));
+            }
             let existing = recorded_size(&host_path, &sidecar);
             if existing != size_bytes {
                 return Err(VolumeError::SizeChanged {
@@ -403,6 +424,7 @@ impl VolumeManager {
                 owner: None,
                 quota_bytes,
                 size_bytes,
+                retiring: false,
             },
         )
     }
@@ -648,6 +670,11 @@ struct VolumeSidecar {
     /// when unsized. A deploy asking for another size is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     size_bytes: Option<u64>,
+    /// An operator asked to remove the volume and the removal hasn't
+    /// finished (#2121). Nothing provisions over it; running the removal
+    /// again completes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retiring: bool,
 }
 
 /// The size `host_path` was created with. A sidecar written before sizes
