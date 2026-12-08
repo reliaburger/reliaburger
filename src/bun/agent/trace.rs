@@ -607,10 +607,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// Resolve the id of a running instance of `app_name` in `namespace`, or
     /// `AppNotFound`. Cheap and synchronous, so it runs on the command loop
     /// before the actual exec is spawned off it (H3).
+    /// A running instance of `namespace/app_name` on this node: the one
+    /// named `instance`, or any when it's `None` (#2682).
     pub(super) fn resolve_running_instance(
         &self,
         app_name: &str,
         namespace: &str,
+        instance: Option<&str>,
     ) -> Result<InstanceId, BunError> {
         self.supervisor
             .list_instances()
@@ -619,11 +622,17 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 i.app_name == app_name
                     && i.namespace == namespace
                     && i.state == ContainerState::Running
+                    && instance.is_none_or(|wanted| i.id.0 == wanted)
             })
             .map(|i| i.id.clone())
-            .ok_or_else(|| BunError::AppNotFound {
-                app_name: app_name.to_string(),
-                namespace: namespace.to_string(),
+            .ok_or_else(|| match instance {
+                Some(wanted) => BunError::InstanceNotFound {
+                    instance_id: InstanceId(wanted.to_string()),
+                },
+                None => BunError::AppNotFound {
+                    app_name: app_name.to_string(),
+                    namespace: namespace.to_string(),
+                },
             })
     }
 

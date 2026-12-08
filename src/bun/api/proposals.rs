@@ -455,6 +455,7 @@ pub(super) async fn proposal_approve_handler(
                 known,
                 headers.clone(),
                 fault.clone(),
+                id,
             );
             crate::bun::proposals::approve_with(council, id, approval, Some(clear)).await
         }
@@ -468,7 +469,8 @@ pub(super) async fn proposal_approve_handler(
 }
 
 /// Clear `fault` on its node as the approver, through the same handler as
-/// `relish fault clear ID --node NODE`: the approver's reversal grant,
+/// `relish fault clear ID --node NODE`, naming `proposal` so the
+/// `fault.cleared` record carries its facts: the approver's reversal grant,
 /// scope and `[permission]`, the owning node's own checks, and, for a fault
 /// that reserved node-chaos capacity, the wait for the council to release
 /// it. `None` when it's cleared; otherwise why not.
@@ -478,6 +480,7 @@ fn clear_fault_action(
     known: Option<axum::Extension<KnownMembers>>,
     headers: HeaderMap,
     fault: crate::proposal::FaultTarget,
+    proposal: crate::proposal::ProposalId,
 ) -> impl FnOnce() -> std::pin::Pin<
     Box<dyn std::future::Future<Output = crate::bun::proposals::ActionResult> + Send>,
 > {
@@ -500,6 +503,7 @@ fn clear_fault_action(
                 Query(super::faults::FaultClearQuery {
                     node: Some(fault.node.clone()),
                     acknowledged: false,
+                    proposal: Some(proposal.0),
                 }),
             )
             .await;

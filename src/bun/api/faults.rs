@@ -1321,6 +1321,11 @@ pub(super) struct FaultClearQuery {
     pub(super) node: Option<String>,
     #[serde(default)]
     pub(super) acknowledged: bool,
+    /// The `clear_fault` proposal this clear carries out, when a person's
+    /// approval of it is what's clearing the fault. Its facts go on the
+    /// `fault.cleared` record (see [`clear_fault_proposal_facts`]).
+    #[serde(default)]
+    pub(super) proposal: Option<u64>,
 }
 
 /// Clear a specific fault by ID.
@@ -1388,6 +1393,7 @@ pub(super) async fn fault_clear_handler(
                     &headers,
                     id,
                     query.acknowledged,
+                    query.proposal,
                 )
                 .await;
             }
@@ -1459,6 +1465,9 @@ pub(super) async fn fault_clear_handler(
                 )
                     .into_response();
             }
+            let mut details =
+                clear_fault_proposal_facts(&state, auth.as_deref(), query.proposal, id).await;
+            details.insert("fault_id".to_string(), id.to_string());
             record_fault_audit(
                 &state,
                 auth.as_deref(),
@@ -1468,10 +1477,7 @@ pub(super) async fn fault_clear_handler(
                     app: None,
                     namespace: None,
                     node: query.node,
-                    details: std::collections::BTreeMap::from([(
-                        "fault_id".to_string(),
-                        id.to_string(),
-                    )]),
+                    details,
                     message: format!("fault {id} cleared by principal {principal}"),
                 },
             )
@@ -1590,6 +1596,7 @@ pub(super) async fn forward_node_fault_clear(
     headers: &HeaderMap,
     fault_id: u64,
     acknowledged: bool,
+    proposal: Option<u64>,
 ) -> Response {
     let path = format!("/v1/fault/{fault_id}");
     // A node-killed target is dead to gossip but still holds its fault.
@@ -1597,16 +1604,64 @@ pub(super) async fn forward_node_fault_clear(
         Ok(url) => url,
         Err(response) => return response,
     };
-    let forwarded = state.cluster_http.client().delete(url).query(&[
+    let mut forwarded = state.cluster_http.client().delete(url).query(&[
         ("node", target_node),
         ("acknowledged", if acknowledged { "true" } else { "false" }),
     ]);
+    if let Some(proposal) = proposal {
+        forwarded = forwarded.query(&[("proposal", proposal)]);
+    }
     send_node_request(
         target_node,
         copy_forwarded_auth(forwarded, headers),
         "fault reversal",
     )
     .await
+}
+
+/// The proposal facts a `fault.cleared` record carries when the clear is
+/// a person's approval of a `clear_fault` proposal (#2116): the proposal,
+/// its kind, its agent author and the author's reason, and the person
+/// approving it, as an applied proposal's app records carry them. Empty
+/// unless `proposal` names a pending `clear_fault` for fault `fault_id` on
+/// this node, so a clear can't borrow the facts of a proposal for another
+/// fault. The approval checks the proposal again when it records it.
+async fn clear_fault_proposal_facts(
+    state: &ApiState,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    proposal: Option<u64>,
+    fault_id: u64,
+) -> std::collections::BTreeMap<String, String> {
+    let (Some(id), Some(council), Some(auth)) = (proposal, &state.council, auth) else {
+        return std::collections::BTreeMap::new();
+    };
+    let proposal = council
+        .read_desired(|desired| {
+            desired
+                .proposals
+                .get(crate::proposal::ProposalId(id))
+                .cloned()
+        })
+        .await;
+    let Some(proposal) = proposal else {
+        return std::collections::BTreeMap::new();
+    };
+    let this_fault = proposal.fault.as_ref().is_some_and(|fault| {
+        fault.id == fault_id
+            && state
+                .node_name
+                .as_deref()
+                .is_none_or(|name| name == fault.node)
+    });
+    if proposal.kind != crate::proposal::ProposalKind::ClearFault
+        || !proposal.state.is_pending()
+        || !this_fault
+    {
+        return std::collections::BTreeMap::new();
+    }
+    let mut facts = crate::bun::proposals::proposal_facts(&proposal);
+    facts.insert("approved_by".to_string(), auth.token_name.clone());
+    facts
 }
 
 /// Clear all active faults.

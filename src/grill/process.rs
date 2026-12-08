@@ -1461,6 +1461,48 @@ impl super::Grill for ProcessGrill {
         })
     }
 
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &super::exec_stream::AttachRequest,
+    ) -> Result<super::exec_stream::ExecSession, GrillError> {
+        if request.command.is_empty() {
+            return Err(GrillError::StartFailed {
+                instance: instance.clone(),
+                reason: "no command specified".to_string(),
+            });
+        }
+        // An owned workload's owner holds the command, so the command can't
+        // outlive the session or Bun (#710). Bun itself runs the command only
+        // for a runtime without owners (tests and embedded nodes).
+        if let Some(control) = &self.control {
+            return control
+                .attach(instance, &request.command, request)
+                .await
+                .map_err(|error| owner_error(instance, error));
+        }
+        let environment = {
+            let procs = self.processes.lock().await;
+            let entry = procs.get(instance).ok_or_else(|| GrillError::NotFound {
+                instance: instance.clone(),
+            })?;
+            if entry.state != ContainerState::Running {
+                return Err(GrillError::StartFailed {
+                    instance: instance.clone(),
+                    reason: format!("instance is not running (state: {})", entry.state),
+                });
+            }
+            host_environment(&entry.spec.process.env)
+        };
+        // BLOCKING-OK: opens /dev/null, a character device with no disk behind it
+        super::exec_stream::spawn_unowned(&request.command, environment, request).map_err(|error| {
+            GrillError::StartFailed {
+                instance: instance.clone(),
+                reason: format!("exec failed: {error}"),
+            }
+        })
+    }
+
     async fn follow_logs(
         &self,
         instance: &InstanceId,

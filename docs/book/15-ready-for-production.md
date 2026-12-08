@@ -12882,6 +12882,354 @@ checked chunk's grant goes into `chunk-history.jsonl` next to the campaign state
 qualification record counts the chunks checked and how many of them were re-granted. A
 re-grant isn't a failure; it's the evidence that the soak's faults exercised the fence.
 
+## A shell in the container
+
+Type `relish exec web sh` into 0.3.5 and you get your prompt straight back.
+No error, no shell. `relish exec` was one request and one answer: the CLI
+posted the command, the node ran it with stdin on `/dev/null`, waited up to
+five minutes and sent back everything it printed. A shell with nothing to read
+exits at once. So does anything you'd want to watch: `tail -f`, a database
+console, a migration that prints its progress. Everyone who has typed
+`kubectl exec -it` or `docker exec -it` expects a shell there, and debugging a
+live container is a day-one job, so 0.3.6 makes `relish exec` a session
+([#710](https://github.com/reliaburger/reliaburger/issues/710)):
+
+```sh
+relish exec -it web -- sh                     # a shell, with a terminal
+relish exec web -- tail -f /var/log/app.log   # output as it's written
+relish exec -i web -- psql < migrate.sql      # stdin piped through
+```
+
+Three things have to change for that. The API needs a connection that
+carries bytes both ways for as long as the session lasts. Something has to
+hold the command and its terminal while it runs. And the local terminal has
+to get out of the way, so that Ctrl-C reaches the remote shell instead of
+killing `relish`.
+
+### Why a WebSocket
+
+`relish logs -f` streams over a long HTTP response, and that works because
+logs only flow one way. A session needs stdin going in while output comes
+out, so we use a WebSocket: an ordinary HTTP request that the server answers
+with `101 Switching Protocols`, after which the TCP connection carries
+framed messages in both directions. It goes through the same TLS listener,
+the same bearer token and the same middleware as every other request, and
+axum already speaks it: the dashboard's live log view uses one.
+
+The route is `GET /v1/ws/exec/{app}/{namespace}`, and the handler's shape is
+the important part:
+
+```rust
+pub(super) async fn ws_exec_handler(
+    watch: Option<axum::Extension<crate::sesame::auth::CredentialWatch>>,
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    Path((app, namespace)): Path<(String, String)>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    // role, scope and `exec` permission: exactly a one-shot exec's checks
+    // ... parse the query, take a session permit, start the command ...
+    upgrade
+        .on_upgrade(move |socket| async move { /* copy until it ends */ })
+        .into_response()
+}
+```
+
+`WebSocketUpgrade` is an *extractor*, like `Path` and `State`: axum builds it
+from the request before the handler runs, and refuses a request that isn't a
+real handshake. Calling `on_upgrade` doesn't upgrade anything yet. It returns
+the `101` response, and hands axum a closure to run once the response has
+gone out and the connection has switched. Everything before that line is
+still plain HTTP, so that's where every check goes. Once the socket is live,
+there's no status code left to refuse with. The handler checks the deployer
+role, the token's scope and the `exec` permission, then starts the command,
+all before `on_upgrade`. An unknown app is a `404`, a read-only token a `403`,
+a node already running sixteen sessions a `429`, and the client sees each as
+an ordinary HTTP error.
+
+What crosses the socket is small. WebSockets have two kinds of message, text
+and binary, and we use one for each job. Stream data is binary: the first
+byte names the stream (`0` stdin, `1` stdout, `2` stderr) and the rest are the
+bytes, untouched, because a terminal speaks escape sequences and arbitrary
+bytes that don't survive being forced into a string. Control is text: one
+JSON object per message, from a serde enum:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ServerControl {
+    Started { instance: String, node: String },
+    Exit { code: Option<i32> },
+    Error { message: String },
+}
+```
+
+`#[serde(tag = "type")]` is serde's *internally tagged* representation: the
+variant's name goes in a `type` field beside the variant's own fields, so
+`Exit { code: Some(3) }` is `{"type":"exit","code":3}`. Go's `encoding/json`
+would need a hand-written `UnmarshalJSON` to switch on that field; here the
+compiler writes it. `deny_unknown_fields` makes a typo an error instead of a
+silently ignored field. The whole protocol, including the query string that
+names the command (`?command=sh&command=-c&command=ls&tty=true&rows=24`), is
+in `src/bun/exec_wire.rs`, and the design doc spells it out for anyone writing
+another client.
+
+### Who holds the command
+
+A one-shot exec doesn't run under Bun. Every workload has a durable *process
+owner*, a small helper outside Bun that survives Bun restarts, and an exec
+goes to it over a Unix socket. The owner launches a child owner for the
+command, the child owner runs it through the execution gate, and the output
+lands in two capped files that the owner reads back at the end. That's why a
+Bun self-upgrade in the middle of an exec doesn't leave an orphan behind: the
+owner holds the command, and closing the socket tells it to kill it.
+
+A session needs the same guarantee, but the output can't go to files. It has
+to come to Bun as it's written. We could have let Bun spawn the command itself
+with pipes. That's simpler, and it's wrong twice: a host app's command has to
+run as the app does (its user, its environment, its cgroup), which is the
+owner's job, and if Bun died mid-session the command would carry on with
+nobody to stop it.
+
+So Bun makes the command's stdio and hands it to the owner. A file
+descriptor can travel over a Unix socket: `sendmsg` with an `SCM_RIGHTS`
+control message installs a duplicate of each descriptor in the receiving
+process. Bun opens a pseudo-terminal (or three pipes without `-t`), sends the
+`attach` request with the command's three ends beside it, and keeps its own
+ends:
+
+```rust
+let descriptors = stdio.each_ref().map(|fd| fd.as_raw_fd());
+let sent = sendmsg::<()>(
+    socket.as_raw_fd(),
+    &[io::IoSlice::new(bytes)],
+    &[ControlMessage::ScmRights(&descriptors)],
+    MsgFlags::empty(),
+    None,
+)?;
+```
+
+`stdio` is a `[OwnedFd; 3]`. `OwnedFd` is Rust's *I/O safety* type: a value
+that owns one open descriptor and closes it when it's dropped, the way a
+`File` does, but for any kind of descriptor. A `RawFd` is just an `i32`, and
+nothing stops you closing it twice or using it after someone else closed it;
+`OwnedFd` makes "who closes this?" a question the compiler answers. Its
+borrowed form, `BorrowedFd<'a>`, carries a lifetime, so it can't outlive the
+`OwnedFd` it came from. When `send_attach_request` returns, `stdio` drops and
+Bun's copies of the command's ends close. That matters: a pipe reads as ended
+only when every copy of its write end has gone, and a pseudo-terminal's
+controller side reads as ended only when every copy of the terminal has.
+
+The owner passes the three descriptors on to its child owner, which needs them
+at known numbers. A process can't be handed arbitrary descriptors by
+`Command`, so the owner moves them there itself, in the child, between `fork`
+and `exec`:
+
+```rust
+// SAFETY: the closure runs in the forked child before `exec` and
+// only calls `dup2`, which is async-signal-safe, on descriptors
+// this owner holds open across the spawn; `last_os_error` only
+// reads errno. Nothing allocates.
+unsafe {
+    helper.pre_exec(move || {
+        for (source, target) in raw.iter().zip(HANDED_DESCRIPTORS) {
+            if nix::libc::dup2(*source, target) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    });
+}
+```
+
+`pre_exec` is `unsafe` because of where the closure runs: in a copy of a
+multi-threaded process, after `fork`, where another thread might have been
+holding the allocator's lock at the moment of the copy. Only
+*async-signal-safe* functions are allowed there, the same list you'd be held
+to in a C signal handler. `dup2` is on it; `format!` isn't. The copies above
+are made with `F_DUPFD_CLOEXEC` at 10 or higher first, so moving them down to
+3, 4 and 5 can't overwrite one that hasn't moved yet. The child owner then
+gives them to the execution gate as stdout and stderr, and the gate hands
+descriptor 3 to the command as stdin.
+
+A terminal needs one more step. For Ctrl-C to signal the job running in the
+remote shell, the terminal has to be the shell's *controlling terminal*, and
+only the leader of a session can take one. So the child owner starts the gate
+with `setsid` in its `pre_exec` instead of a new process group, and the gate
+takes the terminal with the `TIOCSCTTY` ioctl before it `exec`s the command.
+On runc, the command is `runc exec --tty`. runc sees a terminal on its own
+stdio, makes a second one inside the container, and copies between the two.
+That's why `tty` inside a container prints `/dev/pts/0` and not "not a tty":
+the container has a terminal of its own. It needs somewhere to make one,
+though. The first run of the runc test failed with `open /dev/pts/ptmx: no
+such file or directory`: our containers mounted a fresh `/dev` but no
+`/dev/pts`, which only rootless containers had. Every container now gets a
+private devpts instance, as Docker's do. Resizes arrive the same way they
+would at your desk. Bun sets the size of its terminal (`TIOCSWINSZ`), the
+kernel sends `SIGWINCH` to whatever runs in the foreground there, and runc
+passes the new size on.
+
+When the session ends, Bun closes its socket and the owner kills the
+command's process group, as for a one-shot exec. runc needed one more thing.
+The command `runc exec` starts inside the container leads a session of its
+own, so it's in no group the owner knows, and killing runc leaves it running.
+A cancelled exec helper now walks the processes under its gate in procfs and
+kills every group it finds there, which takes the container's command down
+with it. The same walk runs when a one-shot exec times out, which could leave
+its command behind in the container in the same way.
+
+### Bun's side: bytes in, events out
+
+Bun holds the other ends: a pseudo-terminal's controller, or three pipes. The
+session task reads them with `tokio::io::unix::AsyncFd`, which registers a
+descriptor with Tokio's reactor (epoll on Linux, kqueue on macOS) and wakes a
+task when it's readable or writable. Registration is `unsafe` since Tokio
+1.54: the reactor keeps the raw number, and if the descriptor were closed and
+the number reused while registered, it would be watching the wrong file. An
+`OwnedFd` moved into the `AsyncFd` can't be closed behind its back, and the
+`SAFETY` comment says so.
+
+The runtime gives the API an `ExecSession`: a stream of events (`Output`,
+then one `Exit` or `Failed`), a sender for stdin and one for resizes. Every
+queue in it is bounded. If the client reads slowly, the events queue fills,
+the task stops reading the command's output, the pipe fills, and the command
+blocks at its next write, the same backpressure `ssh` gives you. In the
+other direction, the API task mustn't wait for stdin room while output piles
+up behind it, or a `cat` whose output nobody reads would wait forever for input
+it can't take. `tokio::select!` lets one branch run only when a condition
+holds:
+
+```rust
+permit = async move {
+    match reserving {
+        Some(sender) => sender.reserve_owned().await.ok(),
+        None => None,
+    }
+}, if pending.is_some() => { /* hand the waiting chunk over */ }
+message = socket.recv(), if pending.is_none() => { /* read the client */ }
+```
+
+With a chunk of stdin waiting, the task stops reading the socket and waits for
+room, while the output branch keeps running. The client's input backs up into
+TCP, and nothing deadlocks.
+
+A review found two ways it still could. The first version wrote output to
+the socket inline, inside a `select!` arm: `socket.send(...).await`. A client
+that stops reading doesn't close anything. The kernel keeps the connection
+alive with zero-window probes, and that `send` waits for ever. While it
+waits, the loop polls nothing else, so the idle timeout and the token check
+never fire, and the session holds one of the node's sixteen places until the
+node restarts. One deployer could take all sixteen. The fix is the same
+split we'd made for stdin: a task of its own writes to the socket from a
+bounded queue, and the loop only hands it messages when there's room. A
+stuck client now stops the output, and the idle timer, which only counts
+output the client takes, ends the session. `relish` had the mirror image:
+it sent stdin inline too, so with a big input through `cat` it stopped
+reading output while the node stopped reading input, each waiting for the
+other. Its stdin now goes out from a future of its own. Both fixes have
+tests that hang on the old code: a client that never reads while the
+command floods it, and a fake node that sends 32 MiB before it reads any
+input.
+
+The same review asked what a session's stdin queue can hold. Sixteen
+messages sounds small until you remember a WebSocket message can be 64 MiB
+by default. The upgrade now sets `max_message_size` and `max_frame_size` to
+64 KiB, four times what `relish` sends, and a bigger message ends the
+session.
+
+Ending a session is a drop. `ExecSession` carries a
+`tokio_util::sync::DropGuard`, which cancels a `CancellationToken` when it's
+dropped, and the cancellation drops the future that holds the owner socket,
+which closes it, and the owner kills the command. The API task drops the
+session when the client disconnects, after 30 minutes with no input and no
+output, when the token that opened it is revoked, or when the command exits.
+Each of those is one `break` out of one loop, and whichever path it takes,
+the command can't outlive it. That's RAII, the same idea as a `File` closing
+itself, applied to a process on another machine.
+
+### The terminal at your end
+
+With `-it`, `relish` puts your terminal in *raw mode*: no line editing, no
+echo, and Ctrl-C arrives as the byte `0x03` instead of `SIGINT`. The remote
+terminal does all of that instead, so Ctrl-C interrupts the remote job and
+Ctrl-D ends the remote shell. Raw mode must be undone however `relish`
+leaves, or your shell is unusable until you type `reset` blind. A guard
+type handles it:
+
+```rust
+pub struct RawTerminal(());
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+```
+
+`Drop` runs on a normal return, on an early return through `?`, and while a
+panic unwinds, so one value covers every way out. The `(())` field is private,
+so the only way to get a `RawTerminal` is `RawTerminal::enable()`, which
+switches the mode on: you can't have the guard without the state it undoes.
+`SIGTERM` and `SIGHUP` would kill the process without running destructors, so
+`relish` catches those during a session and ends it the normal way.
+
+We tripped over one thing here. The first version read stdin with
+`tokio::io::stdin()`, and an interactive session never exited: the remote
+shell had gone, `relish` had printed everything, and the process sat there.
+Tokio reads stdin on its blocking thread pool, because there's no portable
+non-blocking read of a terminal, and when `main` returns the runtime waits for
+every blocking task to finish. A read waiting for a key press doesn't. The
+piped tests passed, because their stdin ended; only the terminal test, with
+stdin that never ends, showed it. Stdin is now read on a plain thread, which
+the process doesn't wait for.
+
+### Testing it
+
+The tests climb from the parts to the whole. `exec_stream.rs` runs a real
+shell on real pipes and a real pseudo-terminal: separate streams, stdin and
+its end, output before exit, a terminal of the asked size, and a dropped
+session killing its command. `exec_wire.rs` round-trips the query string and
+pins each control message's JSON. `exec_session_tests.rs` serves the real
+router on a socket and plays the command's part through channels: a read-only
+token gets `403` and an audited refusal, a token scoped to another namespace
+gets `403`, output arrives before the exit, stdin and resizes reach the
+command, closing the socket fires the kill, and both audit records say what
+ran and how it ended. An idle session is closed after its timeout.
+
+`tests/suite/exec_attach.rs` goes through a real process owner: the
+workload's environment, streaming, piping, an interactive shell with a
+resize, Ctrl-C and Ctrl-D, and a dropped session whose command must be gone.
+`tests/suite/relish_exec.rs` is the whole path: a real Bun, the compiled
+`relish` and, for `-it`, a pseudo-terminal the test opens itself and types
+into. It checks the remote shell has a terminal of the local one's size, that
+the local terminal is raw during the session and cooked again after, and that
+Ctrl-C interrupts the remote `sleep`, not `relish`. On Linux, `make
+test-linux` does the same in a runc container: `tty` succeeds, a resize
+reaches the container, stdin goes through, and closing a session stops a
+command that's still writing, with and without a terminal.
+
+Two of those tests lied to us before they told the truth. The first version
+of the Ctrl-C check typed `echo still-here` and waited for `still-here`. It
+passed even when Ctrl-C did nothing, because the remote terminal echoes what
+you type, and the echo contains the text. Now the command prints
+`still""-here`, which only the shell's output turns into `still-here`. The
+grill test of a dropped session failed for a better reason: the child owner
+kept the `Command` it had spawned the gate with, and that `Command` still held
+the gate's end of the activation channel. The owner then waited for that
+channel to close, which it never did, so it never noticed it had been told to
+stop. Dropping the `Command` right after `spawn` fixed it. One-shot exec only
+got away with it because a temporary `Command` drops at the end of its
+statement.
+
+### What we left out
+
+The limits are constants for now: 30 minutes idle, sixteen sessions a node.
+A command killed by a signal reports no signal number, so `relish` exits `1`
+for it rather than `128 + n`. `--debug` (a debug container beside the app)
+and `--privileged` are still planned. And the Apple Container runtime, which
+nothing runs in production, can't stream.
+
 ## Lessons learned: audit the evidence too
 
 Export a log file, replace it with new contents under the same name, then export

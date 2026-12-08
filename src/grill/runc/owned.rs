@@ -1387,6 +1387,47 @@ impl RuncGrill {
             .map_err(|error| failure(instance, error))
     }
 
+    /// Start a streaming `runc exec` under the launcher owner (#710). With a
+    /// terminal, `runc exec -t` makes a terminal inside the container and
+    /// copies between it and the one Bun handed in, so the command sees a
+    /// real terminal of the container's own, and resizes reach it.
+    pub(super) async fn owned_attach(
+        &self,
+        instance: &InstanceId,
+        request: &crate::grill::exec_stream::AttachRequest,
+    ) -> Result<crate::grill::exec_stream::ExecSession, GrillError> {
+        if request.command.is_empty() {
+            return Err(failure(instance, "no command specified"));
+        }
+        let context = self
+            .owned_operation(
+                instance,
+                |_runtime, _id, context| async move { Ok(context) },
+            )
+            .await?;
+        let mut arguments = vec![
+            self.runc_program
+                .to_str()
+                .ok_or_else(|| failure(instance, "non-UTF-8 runc executable"))?
+                .into(),
+            "--root".into(),
+            self.state_dir
+                .to_str()
+                .ok_or_else(|| failure(instance, "non-UTF-8 runc state directory"))?
+                .into(),
+            "exec".into(),
+        ];
+        if request.terminal.is_some() {
+            arguments.extend(["--tty".into(), "--env".into(), "TERM=xterm".into()]);
+        }
+        arguments.extend(["--".into(), instance.0.clone()]);
+        arguments.extend_from_slice(&request.command);
+        context
+            .attach_role(RuntimeRole::Launcher, &arguments, request)
+            .await
+            .map_err(|error| failure(instance, error))
+    }
+
     /// Follow the captured generation and drain its final output.
     pub(super) async fn owned_follow_logs(
         &self,
