@@ -2332,7 +2332,11 @@ lockfile, and the 12 November review deleted all 13 exceptions
 ([the 12 November review](../qualification/2026-11-12-dependency-exceptions.md)). The
 6 November review had looked only at DataFusion's release, so we ran with exceptions for a
 week longer than we needed. The lesson for the next review: check whether the old line got a
-fix of its own before waiting on whatever is upstream of it.
+fix of its own before waiting on whatever is upstream of it. DataFusion 56 did arrive, on 24 November, and in 0.4.0 it moved Arrow
+and Parquet to zstd 0.14.3, so the lockfile holds one zstd line and
+`tests/suite/dependency_audit.rs` now refuses anything older
+([#1366](https://github.com/reliaburger/reliaburger/issues/1366),
+[the 8 December record](../qualification/2026-12-08-dependency-exceptions.md)).
 
 Two days later, with the candidate most of the way through its 24-hour run, RustSec flagged
 `pulldown-cmark` 0.13.4, the Markdown parser behind `relish manual`. The advisory's own

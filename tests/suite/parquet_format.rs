@@ -236,6 +236,7 @@ async fn rollup_files_from_datafusion_55_still_answer_queries_and_dedupe() {
 /// What a reader of the file depends on, leaving out `created_by`, which
 /// names the writer's version.
 fn layout(path: &Path) -> Vec<String> {
+    use datafusion::parquet::basic::Encoding;
     use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
     let reader = SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap();
     let metadata = reader.metadata();
@@ -267,15 +268,33 @@ fn layout(path: &Path) -> Vec<String> {
     }
     for group in metadata.row_groups() {
         for column in group.columns() {
+            let has_levels = column.column_descr().max_def_level() > 0
+                || column.column_descr().max_rep_level() > 0;
+            // The chunk's encoding list is a summary; each page header names
+            // its own encodings, and the page statistics below compare those.
+            // Parquet 59 listed RLE, the level encoding, on every chunk;
+            // parquet 60 lists it only on a column that has levels, which a
+            // required column doesn't.
+            assert!(
+                column.page_encoding_stats().is_some()
+                    || column.page_encoding_stats_mask().is_some(),
+                "{} has no page encoding statistics",
+                path.display()
+            );
             let mut encodings: Vec<String> = column
                 .encodings()
+                .filter(|encoding| has_levels || *encoding != Encoding::RLE)
                 .map(|encoding| format!("{encoding:?}"))
                 .collect();
             encodings.sort();
             layout.push(format!(
-                "chunk {} {:?} {encodings:?} statistics {}",
+                "chunk {} {:?} {encodings:?} pages {:?} statistics {}",
                 column.column_path(),
                 column.compression(),
+                (
+                    column.page_encoding_stats(),
+                    column.page_encoding_stats_mask()
+                ),
                 column.statistics().is_some()
             ));
         }

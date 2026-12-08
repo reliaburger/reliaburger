@@ -171,63 +171,19 @@ fn lock_file_has_no_crypto_bigint_with_timing_leaks_and_audit_needs_no_exception
     );
 }
 
-/// RUSTSEC-2026-0391 and 0395 to 0406: zstd 0.13.3 and zstd-safe 7.3.0. The
-/// source bundle (#1570) and rust-embed's include-flate moved to zstd 0.14.3,
-/// so the only crates still allowed to depend on the old line are Arrow,
-/// Parquet and DataFusion 55, until DataFusion 56 moves them to arrow 60
-/// (#1366).
+/// RUSTSEC-2026-0391 and 0395 to 0406: 13 advisories against zstd 0.13.3
+/// and zstd-safe 7.3.0. Since DataFusion 56 moved Arrow and Parquet to zstd
+/// 0.14 (#1366), Cargo.lock holds one zstd line, every locked copy must be
+/// zstd 0.14.3 or zstd-safe 8.2.0 or newer, the releases that fix all 13, and
+/// the audit must not need an exception for any of them.
 #[test]
-fn only_arrow_parquet_and_datafusion_still_lock_zstd_0_13() {
+fn lock_file_has_only_zstd_0_14_3_and_audit_needs_no_exception_for_it() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
-    // zstd 0.13 itself is the one package that depends on zstd-safe 7.
-    let excused = [
-        "arrow-ipc",
-        "parquet",
-        "datafusion",
-        "datafusion-datasource",
-        "zstd",
-    ];
-    for package in lock.split("[[package]]") {
-        let Some(name) = package
-            .split("\nname = \"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-        else {
-            continue;
-        };
-        let old_zstd = package.contains("\"zstd 0.13") || package.contains("\"zstd-safe 7");
-        assert!(
-            !old_zstd || excused.contains(&name),
-            "{name} depends on zstd 0.13 or zstd-safe 7"
-        );
-        if name == "reliaburger" {
-            assert!(
-                package.contains("\"zstd 0.14"),
-                "reliaburger no longer depends on zstd 0.14"
-            );
-        }
-    }
-}
-
-/// The 13 zstd advisories again: Arrow, Parquet and DataFusion 55 still ask
-/// for zstd 0.13, but the patched 0.13.4 and zstd-safe 7.4.0 (published 1
-/// November 2026) satisfy that, so every locked copy of either line must be a
-/// patched release, and the audit must not need an exception for any of them.
-#[test]
-fn lock_file_has_only_patched_zstd_and_audit_needs_no_exception_for_it() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
-    // The first patched release of each line Cargo.lock holds.
-    let patched = [
-        ("zstd", [0, 13, 4]),
-        ("zstd", [0, 14, 3]),
-        ("zstd-safe", [7, 4, 0]),
-        ("zstd-safe", [8, 2, 0]),
-    ];
+    let first_patched = [("zstd", [0, 14, 3]), ("zstd-safe", [8, 2, 0])];
     let mut checked = 0;
     for package in lock.split("[[package]]") {
-        for (name, first_patched) in patched {
+        for (name, first_patched) in first_patched {
             if !package.contains(&format!("\nname = \"{name}\"\n")) {
                 continue;
             }
@@ -239,26 +195,36 @@ fn lock_file_has_only_patched_zstd_and_audit_needs_no_exception_for_it() {
                 .split('.')
                 .map(|part| part.parse().unwrap())
                 .collect();
-            if version[..2] != first_patched[..2] {
-                continue;
-            }
+            // Ordering compares 0.13.9 below 0.14.3, so an old line fails too.
             assert!(
                 version.as_slice() >= first_patched.as_slice(),
-                "Cargo.lock locks {name} {version:?}"
+                "Cargo.lock locks {name} {version:?}, older than {first_patched:?}"
             );
             checked += 1;
         }
     }
-    // A line that disappears should take its row out of `patched`, not let
-    // the test pass on nothing.
-    assert_eq!(checked, patched.len(), "Cargo.lock lost a zstd line");
+    // One copy of each: a second line would mean something pulls an old one
+    // back in, and none at all would let the test pass on nothing.
+    assert_eq!(
+        checked,
+        first_patched.len(),
+        "Cargo.lock holds {checked} zstd packages"
+    );
+    let ours = lock
+        .split("[[package]]")
+        .find(|package| package.contains("\nname = \"reliaburger\"\n"))
+        .unwrap();
+    assert!(
+        ours.contains("\n \"zstd\",\n"),
+        "reliaburger no longer depends on zstd"
+    );
     let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
     for id in [
         "0391", "0395", "0396", "0397", "0398", "0399", "0400", "0401", "0402", "0403", "0404",
         "0405", "0406",
     ] {
         assert!(
-            !audit.contains(&format!("\"RUSTSEC-2026-{id}\"")),
+            !audit.contains(&format!("RUSTSEC-2026-{id}\"")),
             ".cargo/audit.toml ignores RUSTSEC-2026-{id}"
         );
     }
