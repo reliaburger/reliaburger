@@ -1052,7 +1052,6 @@ async fn encode_envelope(
 
 /// Write one enveloped response frame. Returns whether it was written; a
 /// failed write only loses this RPC and closes the connection.
-
 async fn write_response<S: AsyncWrite + Unpin>(stream: &mut S, response: RaftRpcResponse) -> bool {
     match serde_json::to_vec(&RaftResponseEnvelope {
         compatibility: crate::compatibility::CURRENT,
