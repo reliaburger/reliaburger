@@ -2764,17 +2764,6 @@ mod tests {
         assert!(append_until_answered(&mut network, &request, Duration::from_secs(10)).await);
     }
 
-    fn append_request(
-        entries: Vec<openraft::Entry<TypeConfig>>,
-    ) -> AppendEntriesRequest<TypeConfig> {
-        AppendEntriesRequest {
-            vote: openraft::Vote::new_committed(1, 1),
-            prev_log_id: None,
-            entries,
-            leader_commit: None,
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Connection reuse (#928)
     // -----------------------------------------------------------------------
