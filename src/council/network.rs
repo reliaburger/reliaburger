@@ -1434,10 +1434,31 @@ impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, CouncilNodeInfo, RaftError<u64>>> {
         let sent = u64::try_from(rpc.entries.len()).unwrap_or(u64::MAX);
-        match self.rpc_sized(RaftRpc::AppendEntries(rpc)).await {
+        let send = self.rpc_sized(RaftRpc::AppendEntries(rpc));
+        // openraft drops an append at its hard TTL (the heartbeat interval)
+        // and sends the same batch again, so a batch that never fits the
+        // deadline, on a slow link or a slow CPU, was sent for ever (#2783).
+        // Missing the soft TTL asks for half the batch instead. One entry
+        // can't shrink, so it is left to openraft's own timeout.
+        let answered = if sent > 1 {
+            tokio::time::timeout(option.soft_ttl(), send).await
+        } else {
+            Ok(send.await)
+        };
+        let Ok(result) = answered else {
+            crate::diag!(
+                "raft: an append of {sent} entries missed its {:?} deadline; asking for a \
+                 smaller batch",
+                option.soft_ttl()
+            );
+            return Err(RPCError::PayloadTooLarge(
+                PayloadTooLarge::new_entries_hint(sent / 2),
+            ));
+        };
+        match result {
             Ok(RaftRpcResponse::AppendEntries(resp)) => Ok(resp),
             Ok(_) => Err(RPCError::Unreachable(Unreachable::new(&RouterError(
                 "unexpected response type".into(),
@@ -1839,6 +1860,87 @@ mod tests {
             Err(other) => panic!("an oversized batch failed with {other}"),
             Ok(_) => panic!("an oversized batch was answered"),
         }
+    }
+
+    /// `count` small entries for an AppendEntries.
+    fn small_entries(count: u64) -> Vec<openraft::Entry<TypeConfig>> {
+        use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+        (1..=count)
+            .map(|index| Entry {
+                log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
+                payload: EntryPayload::Normal(crate::council::types::RaftRequest::ConfigSet {
+                    key: format!("key-{index}"),
+                    value: "x".into(),
+                }),
+            })
+            .collect()
+    }
+
+    /// A peer that accepts connections and reads what it's sent, but never
+    /// answers: an append to it can only miss its deadline.
+    async fn silent_peer() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut sink = Vec::new();
+                    let _ = stream.read_to_end(&mut sink).await;
+                });
+            }
+        });
+        address
+    }
+
+    /// What openraft's replication task sees when it sends `count` entries
+    /// to a silent peer: the RPC runs under a timeout of its hard TTL.
+    type SilentAppend = Result<
+        Result<AppendEntriesResponse<u64>, RPCError<u64, CouncilNodeInfo, RaftError<u64>>>,
+        tokio::time::error::Elapsed,
+    >;
+
+    async fn append_to_a_silent_peer(count: u64) -> SilentAppend {
+        let address = silent_peer().await;
+        let mut network = TcpRaftNetworkFactory::new(1)
+            .new_client(2, &peer_info(address))
+            .await;
+        let request = AppendEntriesRequest {
+            vote: openraft::Vote::new_committed(1, 1),
+            prev_log_id: None,
+            entries: small_entries(count),
+            leader_commit: None,
+        };
+        // openraft's own deadline: heartbeat_interval (150 ms by default).
+        let option = RPCOption::new(Duration::from_millis(150));
+        let hard_ttl = option.hard_ttl();
+        tokio::time::timeout(hard_ttl, network.append_entries(request, option)).await
+    }
+
+    /// #2783: openraft gives an AppendEntries `heartbeat_interval` to finish
+    /// and, when it doesn't, sends the same batch again. A batch that always
+    /// took longer than that (a slow link, or a slow CPU encoding megabytes
+    /// of JSON) was sent for ever and never arrived. Missing the soft
+    /// deadline now asks for half the batch, as a frame too large does.
+    #[tokio::test]
+    async fn an_append_that_misses_its_deadline_asks_openraft_for_a_smaller_batch() {
+        match append_to_a_silent_peer(5).await {
+            Ok(Err(RPCError::PayloadTooLarge(too_large))) => {
+                assert_eq!(too_large.entries_hint(), 2);
+            }
+            Ok(Err(other)) => panic!("a slow batch failed with {other}"),
+            Ok(Ok(_)) => panic!("a silent peer answered"),
+            Err(_) => panic!("openraft's timeout fired first, so it would send the batch again"),
+        }
+    }
+
+    /// One entry can't be split, so a slow single-entry append is left to
+    /// openraft's own timeout instead of asking for a batch of none.
+    #[tokio::test]
+    async fn a_single_entry_append_that_misses_its_deadline_is_left_to_openraft() {
+        assert!(
+            append_to_a_silent_peer(1).await.is_err(),
+            "a single slow entry must reach openraft's timeout"
+        );
     }
 
     // -----------------------------------------------------------------------
