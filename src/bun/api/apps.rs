@@ -725,13 +725,29 @@ pub(super) async fn exec_handler(
         // A command that ran answers 200 whatever its exit code: the code is
         // the command's answer, not the API's (D34).
         Ok(Ok(output)) => Json(output).into_response(),
-        Ok(Err(error)) => exec_error_response(&error),
+        Ok(Err(error)) => exec_error_response(&state, &error).await,
         Err(response) => response,
     }
 }
 
 /// The answer to an exec, one-shot or streaming, that couldn't run.
-pub(super) fn exec_error_response(error: &crate::bun::BunError) -> Response {
+pub(super) async fn exec_error_response(
+    state: &ApiState,
+    error: &crate::bun::BunError,
+) -> Response {
+    if let crate::bun::BunError::NotRunningHere {
+        app_name,
+        namespace,
+        instance,
+    } = error
+    {
+        let message = not_running_here(state, app_name, namespace, instance.as_deref()).await;
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response();
+    }
     let status = match error {
         crate::bun::BunError::AppNotFound { .. }
         | crate::bun::BunError::InstanceNotFound { .. }
@@ -746,4 +762,92 @@ pub(super) fn exec_error_response(error: &crate::bun::BunError) -> Response {
         Json(serde_json::json!({ "error": error.to_string() })),
     )
         .into_response()
+}
+
+/// The 404 for an exec this node has no running instance for (#2764). An
+/// exec runs only in the answering node's own instances, so the message
+/// names this node, and then what the node's copy of the desired state
+/// says about where the app is placed: no extra round trip. When that copy
+/// places the app nowhere, it says only the first part.
+async fn not_running_here(
+    state: &ApiState,
+    app_name: &str,
+    namespace: &str,
+    instance: Option<&str>,
+) -> String {
+    let node = (state.node_name.is_some() || state.council.is_some())
+        .then(|| super::local_node_name(state));
+    let mut message =
+        crate::bun::no_running_instance(app_name, namespace, instance, node.as_deref());
+    let Some(council) = state.council.as_ref() else {
+        return message;
+    };
+    let app_id = crate::meat::AppId::new(app_name, namespace);
+    let placed: Vec<(String, u32)> = council
+        .read_desired(|desired| {
+            desired
+                .scheduling
+                .get(&app_id)
+                .map(|placements| {
+                    placements
+                        .iter()
+                        .map(|placement| (placement.node_id.0.clone(), placement.ordinal))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .await;
+    message.push_str(&placement_hint(
+        &placed,
+        app_name,
+        namespace,
+        instance,
+        node.as_deref(),
+    ));
+    message
+}
+
+/// Where the desired state places the app, as a clause for the end of the
+/// exec 404: the other nodes it's placed on, or that it's placed here but
+/// isn't running. A named instance narrows it to the node its ordinal is
+/// placed on, when one is. Empty when nothing is placed.
+fn placement_hint(
+    placed: &[(String, u32)],
+    app_name: &str,
+    namespace: &str,
+    instance: Option<&str>,
+    this_node: Option<&str>,
+) -> String {
+    let named = instance.and_then(|wanted| {
+        placed
+            .iter()
+            .find(|(_, ordinal)| wanted == format!("{namespace}__{app_name}-{ordinal}"))
+    });
+    let mut nodes: Vec<&str> = match named {
+        Some((node, _)) => vec![node.as_str()],
+        None => placed.iter().map(|(node, _)| node.as_str()).collect(),
+    };
+    nodes.sort_unstable();
+    nodes.dedup();
+    let here = this_node.is_some_and(|this| nodes.contains(&this));
+    nodes.retain(|node| Some(*node) != this_node);
+    match nodes.as_slice() {
+        [] if here => {
+            "; it's placed on this node but isn't running (relish status shows why)".to_string()
+        }
+        [] => String::new(),
+        others => format!(
+            "; it's placed on {} (relish exec finds the node for you)",
+            join_names(others)
+        ),
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn join_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }

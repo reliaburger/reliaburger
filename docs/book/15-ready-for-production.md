@@ -5406,6 +5406,26 @@ was running on node 2, and the exec went to node 1. No spec was lagging. The
 node answered truthfully about itself, in words that sound like they're about
 the cluster.
 
+So the words changed too
+([#2764](https://github.com/reliaburger/reliaburger/issues/2764)). The agent's
+lookup now returns `BunError::NotRunningHere` instead of `AppNotFound`, and the
+API, which knows the node's name and holds the council's copy of the desired
+state, finishes the sentence:
+
+```text
+no running instance of app "fw-allowed" in namespace "rbtest-…-06-peer" on node "node-1"; it's placed on node-2 (relish exec finds the node for you)
+```
+
+The placements come from the node's own replica (`read_desired`, which
+borrows the state rather than cloning it), so the 404 costs no extra round
+trip. They're the desired state, not a census of running processes, so the
+message says "placed", not "runs". The status stays `404`, which keeps the
+agent envelope's `error.code` at `not_found`. One Rust detail made the
+variant cheap to add: `thiserror`'s `#[error("{}", no_running_instance(...))]`
+takes any expression after the format string, with a leading dot
+(`.app_name`) naming the variant's own fields, so the plain message and the API's longer one share a
+function instead of two copies of a format string.
+
 The probe now asks `TestContext::node_running` for the node that runs the
 caller and execs there with `exec_on_node`, the same bounded exec
 `exec_in_workload` uses. The cross-node case, which picks its caller's node on

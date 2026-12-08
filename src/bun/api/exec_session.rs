@@ -118,7 +118,7 @@ pub(super) async fn ws_exec_handler(
     .await
     {
         Ok(Ok(attached)) => attached,
-        Ok(Err(error)) => return apps::exec_error_response(&error),
+        Ok(Err(error)) => return apps::exec_error_response(&state, &error).await,
         Err(response) => return response,
     };
     let audit = SessionAudit {

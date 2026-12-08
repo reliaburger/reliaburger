@@ -1319,8 +1319,9 @@ node runs it in exactly that instance or answers `404`.
 **One-shot (`-o json`, and agents).** `POST /v1/exec/{app}/{namespace}` with
 `{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`
 with `{"output", "exit_code"}` whatever the code, and relish exits with that
-code (D34). Only failing to run the command is an HTTP error: `404` when no
-instance is running, `504` when it outlives its limit, `500` otherwise. The
+code (D34). Only failing to run the command is an HTTP error: `404` when this
+node runs no running instance (the message names the node and the nodes the
+app is placed on, from its copy of the desired state, #2764), `504` when it outlives its limit, `500` otherwise. The
 limit is `timeout_seconds`, held between 1 s and five minutes; without one it's
 five minutes. `relish test` asks for at most 55 s (#2128). The MCP server and
 `relish agent` use this path, and `relish -o json exec` refuses `-i` and `-t`.
@@ -1588,7 +1589,8 @@ green skip. Full profiles fail on a skipped required case, any `Fail`, any
 `Unknown`, or unconfirmed cleanup.
 
 A node's `POST /v1/exec` runs only in that node's own instances, and answers
-`404` ("app … not found in namespace …") for an app that runs on another node.
+`404` ("no running instance of app … in namespace … on node …", then the nodes
+the app is placed on) for an app that runs on another node (#2764).
 So a case that execs into a workload never sends it to the entry node blindly:
 it finds the node running the instance from each node's `/v1/status`
 (`TestContext::node_running`, or `exec_in_workload`, which does both) and execs
