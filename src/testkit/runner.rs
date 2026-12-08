@@ -1658,9 +1658,51 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
+    /// A case that must pass gets seconds: its lease, body and teardown
+    /// cross HTTP, which a loaded host can slow past any sub-second budget
+    /// (#2801).
+    const PASSING_CASE_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// A case that must time out never finishes, so this is how long it
+    /// takes. It still covers the case's lease creation, which crosses
+    /// HTTP, and its sub-second part rounds the lease up.
+    const TIMING_OUT_CASE_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+    /// A leased run's configuration against the mock lease server.
+    fn leased_config(
+        address: &str,
+        namespace: &str,
+        parallel: usize,
+        timeout: Duration,
+    ) -> RunConfig {
+        let mut cfg = config(
+            BunClient::new_with_token(address, None),
+            full_capabilities(),
+            parallel,
+        );
+        cfg.fixed_namespace = Some(namespace.to_string());
+        cfg.lease_ownership = LeaseOwnership::Required;
+        cfg.timeout = timeout;
+        cfg
+    }
+
+    /// The lease TTL the runner asks for, written out: the case's budget,
+    /// the capture and the teardown, rounded up to a whole second.
+    fn expected_ttl(timeout: Duration) -> u64 {
+        let lifetime = timeout + CAPTURE_BUDGET + teardown_timeout();
+        lifetime.as_secs() + u64::from(lifetime.subsec_nanos() > 0)
+    }
+
     #[tokio::test]
     async fn production_runner_releases_leases_after_pass_fail_and_timeout() {
-        static TIMED_OUT_BODY_COMPLETED: AtomicBool = AtomicBool::new(false);
+        static TIMED_OUT_BODY_DROPPED: AtomicBool = AtomicBool::new(false);
+        /// Notes that the timed-out body was cancelled, not left running.
+        struct NoteDrop;
+        impl Drop for NoteDrop {
+            fn drop(&mut self) {
+                TIMED_OUT_BODY_DROPPED.store(true, Ordering::SeqCst);
+            }
+        }
 
         async fn passes(_ctx: TestContext) -> Result<(), String> {
             Ok(())
@@ -1669,56 +1711,66 @@ mod tests {
             Err("expected failure".to_string())
         }
         async fn times_out(_ctx: TestContext) -> Result<(), String> {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            TIMED_OUT_BODY_COMPLETED.store(true, Ordering::SeqCst);
+            let _dropped = NoteDrop;
+            std::future::pending::<()>().await;
             Ok(())
         }
-        TIMED_OUT_BODY_COMPLETED.store(false, Ordering::SeqCst);
+        TIMED_OUT_BODY_DROPPED.store(false, Ordering::SeqCst);
         let (address, records) = spawn_lease_server().await;
-        let mut cfg = config(
-            BunClient::new_with_token(&address, None),
-            full_capabilities(),
-            3,
-        );
-        cfg.fixed_namespace = Some("rbtest-fixed".to_string());
-        cfg.lease_ownership = LeaseOwnership::Required;
-        cfg.timeout = Duration::from_millis(50);
 
-        let report = run(
+        let finished = run(
             vec![
                 case("passes", &[], testkit_case!(passes)),
                 case("fails", &[], testkit_case!(fails)),
-                case("times_out", &[], testkit_case!(times_out)),
             ],
-            cfg,
+            leased_config(&address, "rbtest-fixed", 2, PASSING_CASE_TIMEOUT),
+        )
+        .await
+        .unwrap();
+        let timed_out = run(
+            vec![case("times_out", &[], testkit_case!(times_out))],
+            leased_config(&address, "rbtest-late", 1, TIMING_OUT_CASE_TIMEOUT),
         )
         .await
         .unwrap();
 
-        assert_eq!(report.passed, 1);
-        assert_eq!(report.failed, 1);
-        assert_eq!(report.unknown, 1);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(finished.passed, 1, "{:?}", finished.results);
+        assert_eq!(finished.failed, 1, "{:?}", finished.results);
+        assert_eq!(timed_out.unknown, 1);
         assert!(
-            !TIMED_OUT_BODY_COMPLETED.load(Ordering::SeqCst),
+            matches!(
+                &timed_out.results[0].outcome,
+                TestOutcome::Unknown { kind: UnknownKind::TimedOut, reason }
+                    if reason.starts_with("case exceeded")
+            ),
+            "{:?}",
+            timed_out.results[0].outcome
+        );
+        // The runner aborts and joins a timed-out body before cleanup.
+        assert!(
+            TIMED_OUT_BODY_DROPPED.load(Ordering::SeqCst),
             "timed-out case body kept running after cleanup"
         );
         assert!(
-            report
+            finished
                 .results
                 .iter()
+                .chain(&timed_out.results)
                 .all(|result| result.cleanup == CleanupOutcome::Confirmed)
         );
         let mut observed = records.lock().await.clone();
         observed.sort();
-        // The sub-second case timeout rounds the lease up by one second.
-        let ttl = (CAPTURE_BUDGET + teardown_timeout()).as_secs() + 1;
+        let ttl = expected_ttl(PASSING_CASE_TIMEOUT);
+        // The sub-second part of the timing-out case's budget rounds its
+        // lease up by one second.
+        let short_ttl = (CAPTURE_BUDGET + teardown_timeout()).as_secs() + 3;
+        assert_eq!(expected_ttl(TIMING_OUT_CASE_TIMEOUT), short_ttl);
         assert_eq!(
             observed,
             vec![
                 format!("create:rbtest-fixed-00:{ttl}"),
                 format!("create:rbtest-fixed-01:{ttl}"),
-                format!("create:rbtest-fixed-02:{ttl}"),
+                format!("create:rbtest-late-00:{short_ttl}"),
                 "release:lease-1".to_string(),
                 "release:lease-2".to_string(),
                 "release:lease-3".to_string(),
@@ -1750,14 +1802,7 @@ mod tests {
             }
         }
         let (address, records) = spawn_lease_server().await;
-        let mut cfg = config(
-            BunClient::new_with_token(&address, None),
-            full_capabilities(),
-            1,
-        );
-        cfg.fixed_namespace = Some("rbtest-pair".to_string());
-        cfg.lease_ownership = LeaseOwnership::Required;
-        cfg.timeout = Duration::from_millis(50);
+        let cfg = leased_config(&address, "rbtest-pair", 1, PASSING_CASE_TIMEOUT);
         let mut paired = case("uses_peer", &[], testkit_case!(uses_peer));
         paired.peer_namespace = true;
 
@@ -1777,7 +1822,7 @@ mod tests {
         );
         let mut observed = records.lock().await.clone();
         observed.sort();
-        let ttl = (CAPTURE_BUDGET + teardown_timeout()).as_secs() + 1;
+        let ttl = expected_ttl(PASSING_CASE_TIMEOUT);
         assert_eq!(
             observed,
             vec![
@@ -1894,33 +1939,50 @@ mod tests {
         }
 
         let (address, records) = spawn_lease_server().await;
-        let mut cfg = config(
-            BunClient::new_with_token(&address, None),
-            full_capabilities(),
-            2,
-        );
-        cfg.fixed_namespace = Some("rbtest-chaos-owner".to_string());
-        cfg.lease_ownership = LeaseOwnership::Required;
-        cfg.timeout = Duration::from_millis(100);
-
-        let report = run(
-            vec![
-                case("times_out", &[], testkit_case!(times_out)),
-                case("panics", &[], testkit_case!(panics)),
-            ],
-            cfg,
+        // The panicking case gets a passing case's budget; only the case
+        // that must time out gets a short one (#2801).
+        let timed_out = run(
+            vec![case("times_out", &[], testkit_case!(times_out))],
+            leased_config(&address, "rbtest-chaos-late", 1, TIMING_OUT_CASE_TIMEOUT),
+        )
+        .await
+        .unwrap();
+        let panicked = run(
+            vec![case("panics", &[], testkit_case!(panics))],
+            leased_config(&address, "rbtest-chaos-owner", 1, PASSING_CASE_TIMEOUT),
         )
         .await
         .unwrap();
 
-        assert_eq!(report.unknown, 2);
         assert!(
-            report
+            matches!(
+                &timed_out.results[0].outcome,
+                TestOutcome::Unknown { kind: UnknownKind::TimedOut, reason }
+                    if reason.starts_with("case exceeded")
+            ),
+            "{:?}",
+            timed_out.results[0].outcome
+        );
+        assert!(
+            matches!(
+                &panicked.results[0].outcome,
+                TestOutcome::Unknown {
+                    kind: UnknownKind::Panicked,
+                    ..
+                }
+            ),
+            "{:?}",
+            panicked.results[0].outcome
+        );
+        assert!(
+            timed_out
                 .results
                 .iter()
+                .chain(&panicked.results)
                 .all(|result| result.cleanup == CleanupOutcome::Confirmed),
-            "{:?}",
-            report.results
+            "{:?} {:?}",
+            timed_out.results,
+            panicked.results
         );
         let observed = records.lock().await;
         assert_eq!(
