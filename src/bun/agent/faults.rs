@@ -461,6 +461,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let target_service_faulted_replicas = self
             .fault_registry
             .count_out_of_service(request.namespace.as_deref(), &request.target_service);
+        // This node's own recent kills: with cluster-wide evidence the API
+        // already named every node's, and this is what a refusal here can add.
+        let settling_kills = self
+            .fault_registry
+            .settling_kills(request.namespace.as_deref(), &request.target_service);
 
         // Cluster-derived fields, or zeros when this node has no council. A
         // zero `council_size`/`total_nodes` makes the quorum, leader, and
@@ -510,6 +515,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             nodes_with_active_faults: active_node_faults,
             target_service_replicas,
             target_service_faulted_replicas,
+            settling_kills,
         }
     }
 

@@ -213,6 +213,22 @@ impl FaultRegistry {
             .fold(0, u32::saturating_add)
     }
 
+    /// The recent kills among the faults [`Self::count_out_of_service`]
+    /// counts, for a replica-minimum refusal to name (#2833).
+    pub fn settling_kills(
+        &self,
+        namespace: Option<&str>,
+        service: &str,
+    ) -> Vec<crate::smoker::types::SettlingKill> {
+        self.faults
+            .iter()
+            .filter(|f| f.target_service == service && f.namespace.as_deref() == namespace)
+            .filter_map(|f| {
+                crate::smoker::types::SettlingKill::from_summary(&FaultSummary::from(f))
+            })
+            .collect()
+    }
+
     /// Read-only library count of faults targeting a specific node.
     /// This is not the cluster-wide node-experiment admission gate; Raft's
     /// durable reservation owns that decision.
@@ -546,6 +562,29 @@ mod tests {
         assert_eq!(reg.count_out_of_service(Some("default"), "redis"), 2);
         assert_eq!(reg.count_out_of_service(Some("default"), "api"), 1);
         assert_eq!(reg.count_out_of_service(Some("default"), "web"), 0);
+    }
+
+    #[test]
+    fn settling_kills_name_the_recent_kills_of_one_service() {
+        let mut reg = FaultRegistry::new();
+        let in_default = |mut request: FaultRequest| {
+            request.namespace = Some("default".into());
+            request
+        };
+        let mut named = in_default(kill_request("redis"));
+        named.target_instance = Some("default/redis-0".into());
+        let kill = reg.insert(&named);
+        reg.insert(&pause_request("redis", "default"));
+        reg.insert(&in_default(kill_request("api")));
+        reg.insert(&pause_request("redis", "team-a"));
+
+        let settling = reg.settling_kills(Some("default"), "redis");
+        assert_eq!(settling.len(), 1, "{settling:?}");
+        assert_eq!(settling[0].fault_id, kill.id.0);
+        assert_eq!(settling[0].instance.as_deref(), Some("default/redis-0"));
+        let window = crate::smoker::types::KILL_SETTLE.as_secs();
+        assert!(settling[0].settles_in_secs <= window, "{settling:?}");
+        assert!(reg.settling_kills(Some("team-a"), "redis").is_empty());
     }
 
     #[test]

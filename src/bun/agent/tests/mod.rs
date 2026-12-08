@@ -13402,6 +13402,52 @@ async fn kill_all_is_refused_for_the_last_replica_without_a_cluster() {
     ));
 }
 
+/// #2833: with no cluster, the refusal the agent itself gives names the
+/// recent kill on its own fault list that still counts a replica as out.
+#[tokio::test]
+async fn a_local_replica_refusal_names_the_recent_kill() {
+    let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    let config =
+        Config::parse("[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 2\n").unwrap();
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    agent.deploy(config, &ev_tx).await;
+    drop(ev_tx);
+    while ev_rx.recv().await.is_some() {}
+
+    let request = crate::smoker::types::FaultRequest {
+        workload: Default::default(),
+        task_index: None,
+        fault_type: crate::smoker::types::FaultType::Kill { count: 1 },
+        target_service: "web".into(),
+        namespace: Some("default".into()),
+        target_instance: Some("default/web-0".into()),
+        target_node: None,
+        duration: std::time::Duration::from_secs(30),
+        injected_by: "test".into(),
+        reason: None,
+        include_leader: false,
+        override_safety: false,
+        acknowledged: false,
+    };
+    let first = agent.fault_registry.insert(&request);
+
+    let second = crate::smoker::types::FaultRequest {
+        target_instance: Some("default/web-1".into()),
+        ..request
+    };
+    let context = agent.build_safety_context(&second, None).await;
+    let check = crate::smoker::safety::evaluate_safety(&second, &context);
+    let refusal = check
+        .violation
+        .expect("the second kill is refused")
+        .to_string();
+    assert!(
+        refusal.contains(&format!("fault {} killed default/web-0", first.id.0)),
+        "{refusal}"
+    );
+    assert!(refusal.contains("until it settles in"), "{refusal}");
+}
+
 /// Z2.1: a routed kill of the only replica this node holds is judged
 /// against the cluster-wide count the API gathered, not the local one.
 #[tokio::test]

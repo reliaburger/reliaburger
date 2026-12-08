@@ -98,7 +98,13 @@ fn summary_of(id: u64, request: &FaultRequest) -> FaultSummary {
         namespace: request.namespace.clone(),
         target_instance: request.target_instance.clone(),
         target_node: request.target_node.clone(),
-        remaining_secs: 60,
+        // A kill is listed only while it settles (`KILL_SETTLE`, 10 s);
+        // this one was sent 4-5 s ago.
+        remaining_secs: if matches!(request.fault_type, FaultType::Kill { .. }) {
+            5
+        } else {
+            60
+        },
         injected_by: request.injected_by.clone(),
         node: None,
         routed: Vec::new(),
@@ -528,6 +534,87 @@ async fn the_replica_rail_counts_replicas_on_every_node() {
     let (status, body) = inject(&cluster, 0, &kill(1)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(injected_count(&cluster).await, 1);
+}
+
+/// #2833: two kills a few seconds apart on a two-replica app. Both
+/// replicas still read `running`, so the refusal names the first kill, how
+/// long ago it was and when it settles, as text and as fields.
+#[tokio::test]
+async fn a_replica_refusal_names_the_recent_kill_it_counted() {
+    let cluster = start_cluster(vec![
+        ("node-1", vec![instance("default/web-0", "web", "running")]),
+        ("node-2", vec![instance("default/web-0", "web", "running")]),
+    ])
+    .await;
+    let (status, body) = inject(&cluster, 0, &kill(1)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/fault", cluster.nodes[0].url))
+        .bearer_auth(&cluster.operator)
+        .json(&kill(1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .map(|value| value.to_str().unwrap().to_string());
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(retry_after.as_deref(), Some("6"), "{body}");
+
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("replica minimum: web has 2 replicas, only 0 would survive"),
+        "{error}"
+    );
+    assert!(
+        error.contains("fault 1 killed 1 replica on node-1 4s ago"),
+        "{error}"
+    );
+    assert!(error.contains("settles in 6s"), "{error}");
+
+    assert_eq!(body["code"], "replica_minimum", "{body}");
+    let detail = &body["replica_minimum"];
+    assert_eq!(detail["service"], "web");
+    assert_eq!(detail["replicas"], 2);
+    assert_eq!(detail["surviving"], 0);
+    let settling = detail["settling"].as_array().unwrap();
+    assert_eq!(settling.len(), 1, "{body}");
+    assert_eq!(settling[0]["fault_id"], 1);
+    assert_eq!(settling[0]["node"], "node-1");
+    assert_eq!(settling[0]["replicas"], 1);
+    assert_eq!(settling[0]["ago_secs"], 4);
+    assert_eq!(settling[0]["settles_in_secs"], 6);
+    assert_eq!(body["retry_after_secs"], 6);
+    assert!(body["hint"].as_str().unwrap().contains("wait 6s"), "{body}");
+    assert_eq!(injected_count(&cluster).await, 1);
+}
+
+/// A refusal no kill contributed to has nothing to wait for: no
+/// `retry_after_secs`, no hint, no `Retry-After`.
+#[tokio::test]
+async fn a_replica_refusal_without_recent_kills_has_no_wait() {
+    let cluster = start_cluster(vec![(
+        "node-1",
+        vec![instance("default/web-0", "web", "running")],
+    )])
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/fault", cluster.nodes[0].url))
+        .bearer_auth(&cluster.operator)
+        .json(&kill(0))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    assert!(response.headers().get("retry-after").is_none());
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "replica_minimum", "{body}");
+    assert_eq!(body["replica_minimum"]["settling"], serde_json::json!([]));
+    assert!(body.get("retry_after_secs").is_none(), "{body}");
+    assert!(body.get("hint").is_none(), "{body}");
 }
 
 #[tokio::test]
