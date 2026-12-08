@@ -161,6 +161,7 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
         }
         Ok(_) => {
             let status = NodeStatus {
+                unreachable_since_unix_ms: None,
                 node_id: local_node_id,
                 address: client.base_url().to_string(),
                 api_address: None,
@@ -180,6 +181,7 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
         }
         Err(_error) => {
             let status = NodeStatus {
+                unreachable_since_unix_ms: None,
                 node_id: local_node_id,
                 address: client.base_url().to_string(),
                 api_address: None,
@@ -414,6 +416,7 @@ fn collect_node_evidence(
         return Evidence::available(
             observed_at,
             vec![NodeObservation {
+                unreachable_since_unix_ms: None,
                 node_id: endpoints[0].status.node_id.clone(),
                 membership_state: "alive".to_string(),
                 agent_reachable: collected[0].reachable,
@@ -429,6 +432,7 @@ fn collect_node_evidence(
         membership
             .iter()
             .map(|node| NodeObservation {
+                unreachable_since_unix_ms: node.unreachable_since_unix_ms,
                 node_id: node.node_id.clone(),
                 membership_state: node.state.clone(),
                 agent_reachable: health.get(node.node_id.as_str()).copied().unwrap_or(false),
@@ -1317,6 +1321,7 @@ mod tests {
 
     fn node(address: &str) -> NodeStatus {
         NodeStatus {
+            unreachable_since_unix_ms: None,
             node_id: "node-1".to_string(),
             address: address.to_string(),
             api_address: None,
@@ -1791,6 +1796,7 @@ mod tests {
                     "/v1/cluster/nodes",
                     get(move || async move {
                         Json(vec![NodeStatus {
+                            unreachable_since_unix_ms: None,
                             node_id: "node-a".into(),
                             address: address.to_string(),
                             api_address: Some(address),
