@@ -6302,6 +6302,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+          "binary": "reliaburger::placement",
+          "test": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-partition_isolates_a_node_for_real",
           "binary": "reliaburger::placement",
           "test": "partition_isolates_a_node_for_real",

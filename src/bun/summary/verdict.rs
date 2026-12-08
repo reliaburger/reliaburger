@@ -504,6 +504,15 @@ pub(crate) fn apps_line(apps: &crate::bun::summary::AppsSection) -> Line {
     if apps.unschedulable > 0 {
         let _ = write!(text, " ({} unschedulable)", apps.unschedulable);
     }
+    // Where an app's replicas were last seen, when nobody can see them
+    // now: a node problem, not a scheduling one (#2826).
+    for app in apps.worst.iter().filter(|app| !app.unseen.is_empty()) {
+        let _ = write!(
+            text,
+            "; {}",
+            crate::bun::summary::describe_unseen(&app.app, &app.namespace, &app.unseen)
+        );
+    }
     let troubled = apps.degraded + apps.down + apps.unknown + apps.unschedulable;
     if troubled > 0 {
         flagged("apps", text, Mark::Problem, Some(APPS_HINT))

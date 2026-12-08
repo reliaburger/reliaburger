@@ -411,6 +411,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "replicas-unknown",
+        severities: WARNING,
+        meaning: "an app's replicas are placed on a node gossip calls suspect or dead: they may still run, but nobody can see them",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "unschedulable",
         severities: WARNING,
         meaning: "the scheduler placed only some of an app's replicas and recorded why the rest have no node",

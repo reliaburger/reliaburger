@@ -1693,6 +1693,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+    "binary": "reliaburger::placement",
+    "test": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "partition_isolates_a_node_for_real",
     "binary": "reliaburger::placement",
     "test": "partition_isolates_a_node_for_real"

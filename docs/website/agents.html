@@ -283,9 +283,8 @@ them out of an entry's <code>details</code> (or a decision's <code>evidence</cod
 <code>relish logs</code> puts each line's <code>text</code>, <code>relish events</code> each <code>message</code>, and
 <code>relish exec</code> and <code>relish batch logs</code> the <code>output</code> in an <code>untrusted</code> object,
 with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.</p>
-<p>Three commands outside <code>relish agent</code> answer in the envelope itself, and
-<code>relish agent schema</code> describes their <code>data</code> too: <code>relish status -o json</code>,
-<code>relish setup --ssh ... --remove -o json</code> and <code>relish apply --wait -o json</code>. The last applies a file and returns
+<p>Four commands outside <code>relish agent</code> answer in the envelope, and <code>relish agent schema</code> describes their <code>data</code>: <code>relish status</code>, <code>relish exec</code>,
+<code>relish setup --ssh ... --remove</code> and <code>relish apply --wait</code>, with <code>-o json</code>. The last applies a file and returns
 once its apps run and pass their health checks. <code>ok</code> is <code>true</code> whenever the
 apply went through; <code>data.ready</code> says whether every app got there before
 <code>--timeout</code> (5 minutes by default), and <code>data.apps</code> gives each one's

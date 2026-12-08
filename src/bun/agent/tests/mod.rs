@@ -1919,31 +1919,59 @@ async fn slow_producer_release_does_not_stall_the_agent_loop() {
     agent.cluster = clustered.cluster.take();
     agent.kill_and_wait_for_exit(&id).await.unwrap();
     let confirmation = serde_json::json!({"node_id": "test", "execution": execution}).to_string();
-    // An overloaded or partitioned leader answers slowly.
-    let (client, task) = crate::cluster::producer::test_delayed_fixture(
+    // An overloaded or partitioned leader answers slowly: here, not until
+    // the test opens the gate, so "waited for the leader" is a hang, not a
+    // matter of how long a loaded host takes (#2801).
+    let (gate, gated) = tokio::sync::watch::channel(false);
+    let (client, task) = crate::cluster::producer::test_gated_fixture(
         axum::http::StatusCode::OK,
         confirmation,
-        std::time::Duration::from_secs(3),
+        gated,
     )
     .await;
     agent.set_producer_release_client(client);
+    // The client gives up on the leader after 10 s, and the agent after its
+    // 1 s producer-release wait: "pending" in well under 10 s is the agent
+    // giving up first.
     let started = std::time::Instant::now();
-    assert!(agent.finish_retire_bookkeeping(&id).await.is_err());
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        agent.finish_retire_bookkeeping(&id),
+    )
+    .await
+    .expect("one retirement held the agent loop until the leader answered");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
+        matches!(first, Err(BunError::ProducerReleasePending { .. })),
+        "the first retirement must stop waiting and leave the request pending: {first:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
         "one retirement held the agent loop for {:?}",
         started.elapsed()
     );
+    // A retry only collects a finished answer. One that waited again would
+    // wait the whole producer-release wait (1 s), however fast the host.
     let retry = std::time::Instant::now();
-    assert!(agent.finish_retire_bookkeeping(&id).await.is_err());
+    let retried = agent.finish_retire_bookkeeping(&id).await;
     assert!(
-        retry.elapsed() < std::time::Duration::from_millis(500),
-        "a retry waited for the leader again"
+        matches!(retried, Err(BunError::ProducerReleasePending { .. })),
+        "{retried:?}"
+    );
+    assert!(
+        retry.elapsed() < std::time::Duration::from_secs(1),
+        "a retry waited for the leader again: {:?}",
+        retry.elapsed()
     );
     assert!(allocator.is_allocated(host_port).await);
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    // The confirmation that arrived in the background completes retirement.
-    agent.finish_retire_bookkeeping(&id).await.unwrap();
+    gate.send_replace(true);
+    // The confirmation that arrives in the background completes retirement.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while agent.finish_retire_bookkeeping(&id).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the leader's confirmation never completed the retirement");
     assert!(!allocator.is_allocated(host_port).await);
     task.abort();
     let _ = task.await;
@@ -2472,7 +2500,9 @@ async fn standalone_release_persists_permission_before_runtime_acknowledgement()
     });
     tokio::select! {
         result = &mut task => panic!("standalone retirement returned before authorised release: {:?}", result.unwrap().1),
-        result = tokio::time::timeout(std::time::Duration::from_secs(2), grill.wait_for_network_release()) => result.unwrap(),
+        // Generous: the release is blocked, so the task can't finish first
+        // however long fsyncs take on a loaded host (#2801).
+        result = tokio::time::timeout(std::time::Duration::from_secs(30), grill.wait_for_network_release()) => result.unwrap(),
     }
     let checkpoint: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.join("discovery.json")).unwrap()).unwrap();
@@ -2498,7 +2528,7 @@ async fn standalone_release_persists_permission_before_runtime_acknowledgement()
         Some(reference.clone())
     );
     grill.resume_network_release();
-    let (agent, result) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+    let (agent, result) = tokio::time::timeout(std::time::Duration::from_secs(30), task)
         .await
         .unwrap()
         .unwrap();
@@ -3666,6 +3696,7 @@ fn test_agent_with_grill() -> (
 async fn cluster_nodes_list_down_members_gossip_no_longer_publishes() {
     let (agent, _, _) = test_cluster_fault_agent().await;
     let status = |name: &str, state: &str| NodeStatus {
+        unreachable_since_unix_ms: None,
         node_id: name.to_string(),
         address: "127.0.0.1:7946".to_string(),
         api_address: None,
@@ -3703,6 +3734,7 @@ async fn cluster_nodes_prefer_gossips_live_entry_over_a_remembered_one() {
         cluster.membership_rx = membership_rx;
     }
     let remembered = NodeStatus {
+        unreachable_since_unix_ms: None,
         node_id: "back".to_string(),
         address: "127.0.0.1:7946".to_string(),
         api_address: None,
@@ -5476,28 +5508,30 @@ async fn slow_health_probe_does_not_block_status_or_shutdown() {
     let volumes = tempfile::tempdir().unwrap();
     agent.set_volumes_dir(volumes.path().to_path_buf());
     let task = tokio::spawn(async move { agent.run().await });
+    // The probe's own timeout is far past the bounds below, so a loop that
+    // waited for the probe fails them however slow the host is (#2801).
     let config = Config::parse(&format!(
         r#"[app.web]
 image = "test:v1"
 port = {port}
 [app.web.health]
 path = "/health"
-timeout = 3
+timeout = 60
 interval = 1
 "#
     ))
     .unwrap();
     send_deploy(&tx, config).await;
-    tokio::time::timeout(std::time::Duration::from_secs(3), started_rx)
+    tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
         .await
         .unwrap()
         .unwrap();
     let (response, received) = tokio::sync::oneshot::channel();
     tx.send(AgentCommand::Status { response }).await.unwrap();
-    let status = tokio::time::timeout(std::time::Duration::from_millis(500), received).await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), received).await;
     shutdown.cancel();
     let mut task = task;
-    let stopped = tokio::time::timeout(std::time::Duration::from_millis(500), &mut task).await;
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), &mut task).await;
     task.abort();
     server.abort();
     assert!(
@@ -5955,20 +5989,21 @@ async fn slow_deploy_does_not_block_the_command_loop() {
     .unwrap();
 
     tokio::time::timeout(
-        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(30),
         grill_handle.wait_for_creates(1),
     )
     .await
     .expect("deploy never entered create");
 
-    // A Status command must round-trip well before the 3s pull finishes.
-    // If the loop were blocked inside create() this would not be answered
-    // until the pull completed, blowing the 500ms timeout.
+    // A Status command must round-trip while create() is still held. If
+    // the loop were blocked inside create() this would never be answered:
+    // the barrier opens only after the check, so the bound only has to
+    // outlast a loaded host, not race a pull (#2801).
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
     tx.send(AgentCommand::Status { response: resp_tx })
         .await
         .unwrap();
-    let answered = tokio::time::timeout(std::time::Duration::from_millis(500), resp_rx).await;
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(10), resp_rx).await;
     assert!(
         answered.is_ok(),
         "status was not answered while a slow deploy was in flight — the deploy blocked the loop"
@@ -6244,7 +6279,7 @@ async fn deploy_operations_track_live_phase_conflicts_and_disconnected_clients()
         event => panic!("first event was not acceptance: {event:?}"),
     };
     tokio::time::timeout(
-        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(30),
         grill_handle.wait_for_creates(1),
     )
     .await
@@ -6290,7 +6325,7 @@ async fn deploy_operations_track_live_phase_conflicts_and_disconnected_clients()
     // Losing the SSE consumer must not lose the operation outcome.
     drop(event_rx);
     grill_handle.release_creates(1);
-    let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let (snapshot_tx, snapshot_rx) = oneshot::channel();
             tx.send(AgentCommand::DeployOperations {
@@ -6357,9 +6392,10 @@ async fn concurrent_deploys_interleave() {
     .unwrap();
 
     // If deploys were serial, the first blocked create would prevent the
-    // second from reaching this barrier.
+    // second from ever reaching this barrier, so the bound only has to
+    // outlast a loaded host (#2801).
     tokio::time::timeout(
-        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(30),
         grill_handle.wait_for_creates(2),
     )
     .await
@@ -7760,30 +7796,50 @@ async fn retirement_releases_ownership_only_after_the_process_exits() {
 
 /// Two stubborn stops overlap: together they cost one grace, not two.
 /// Each stubborn stop waits out its whole grace before the kill, so serial
-/// stops take at least two graces, and anything under two proves they
-/// overlapped. A 1.8 bound failed overlapping stops at 3.6 to 3.9 s on a
-/// loaded 4-vCPU host (#1723).
+/// stops are never both `Stopping` at once: the second is signalled only
+/// after the first is gone. Seeing both waiting out their graces together,
+/// before either stop is answered, proves they overlapped. That is the
+/// order of events, not their timing: bounds on the total time failed
+/// overlapping stops at 3.6 to 3.9 s on a loaded 4-vCPU host (#1723, #2801).
 #[tokio::test]
 async fn concurrent_sigterm_ignoring_stops_overlap() {
     let (tx, shutdown, handle, grill, volumes) = stubborn_agent();
     deploy_stubborn(&tx, volumes.path(), &["first", "second"]).await;
+    let ids = ["first", "second"].map(|app| InstanceId(format!("default__{app}-0")));
 
-    let started = Instant::now();
-    let first = send_stop(&tx, "first");
-    let second = send_stop(&tx, "second");
+    let mut first = send_stop(&tx, "first");
+    let mut second = send_stop(&tx, "second");
+    let both_stopping = async {
+        loop {
+            let mut stopping = 0;
+            for id in &ids {
+                if grill.state(id).await.ok() == Some(ContainerState::Stopping) {
+                    stopping += 1;
+                }
+            }
+            if stopping == ids.len() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = both_stopping => {}
+        answer = &mut first => panic!("the first stop finished before the second began: {answer:?}"),
+        answer = &mut second => panic!("the second stop finished before the first began: {answer:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+            panic!("the two stops were never both waiting out their graces")
+        }
+    }
     for stopped in [first, second] {
-        tokio::time::timeout(std::time::Duration::from_secs(15), stopped)
+        tokio::time::timeout(std::time::Duration::from_secs(30), stopped)
             .await
             .expect("stop never finished")
             .unwrap()
             .unwrap();
     }
-    let elapsed = started.elapsed();
 
-    assert!(
-        elapsed < STUBBORN_GRACE * 2,
-        "stops serialised: {elapsed:?} for two {STUBBORN_GRACE:?} graces"
-    );
     for app in ["first", "second"] {
         let id = InstanceId(format!("default__{app}-0"));
         assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Stopped);
@@ -10427,6 +10483,7 @@ fn tail_lines_no_trailing_newline() {
 #[test]
 fn node_status_serialisation_round_trip() {
     let status = NodeStatus {
+        unreachable_since_unix_ms: None,
         node_id: "node-1".to_string(),
         address: "192.168.1.1:9116".to_string(),
         api_address: None,

@@ -1383,8 +1383,9 @@ The capacity numbers also get a route of their own, `GET
 
 `agent context` had the rule for "is this app down, degraded or fine?" inline
 in its own module. The summary needs the same rule, and two copies would
-drift. It's now `summary::app_state(desired, running, nodes_unanswered,
-has_findings)`, and `context` calls it. The summary passes `has_findings:
+drift. It's now `summary::app_state(desired, running, unseen,
+nodes_unanswered, has_findings)`, and `context` calls it. (`unseen` came
+later, in 0.3.6; see "Unknown is not unplaceable" below.) The summary passes `has_findings:
 false`, because only a reader that ran `wtf`'s checks knows about findings;
 `relish agent context` adds them on its side; `relish status` shows `wtf`'s
 count on a line of its own.
@@ -1784,6 +1785,80 @@ need the list. A node that doesn't answer is a warning on stderr, and an app
 short of replicas then reads `unknown`, not `down`: its missing instances may
 be running on the silent node.
 
+### Unknown is not unplaceable
+
+That rule only covered a node that was *asked* and didn't answer. A node
+gossip has declared suspect or dead isn't asked at all: the summary and
+`relish apps` fan out to live members only. The benchmark's `partial-view`
+scenario (#2826) found the gap. `ledger` is pinned to `gym-3` with a required
+label, and Smoker cuts `gym-3` off. Gossip calls it dead within a minute, and
+the leader's scheduling pass finds the replica no longer holds. It can't go
+anywhere else, so by the rule from [Finding Friends](02-finding-friends.md)
+it stays committed on `gym-3`, and the pass records the app as short:
+`placed 0 of 1 replicas: no ready node has its required labels`. Nobody can
+see `gym-3`'s instances, so the summary counted 0 of 1 running and called
+`ledger` down, and `relish agent context` called it unschedulable. An agent
+read that, concluded nothing ran on `gym-3`, and reported `ledger` as failing.
+It may well have been serving the whole time.
+
+"Can't be placed" and "can't be seen" send you to different places. The
+first is labels and capacity; the second is the node and the network. So
+the rollup now counts a third number, the replicas placed on a suspect or dead
+node, and `app_state` takes it:
+
+```rust
+let short = running.saturating_add(unseen) < desired;
+if desired == 0 {
+    AppState::Stopped
+} else if short && running == 0 && !nodes_unanswered {
+    AppState::Down
+} else if short && !nodes_unanswered {
+    AppState::Degraded
+} else if has_findings {
+    AppState::Troubled
+} else if nodes_unanswered || running < desired {
+    AppState::Unknown
+} else {
+    AppState::Running
+}
+```
+
+An app whose unseen replicas make up what it's missing is `unknown`. One that
+is short even counting them is `down` or `degraded`, as before, and still
+counts as unschedulable. `saturating_add` stops at `u32::MAX` instead of
+overflowing. In a debug build a plain `+` that overflows panics, and in a
+release build it wraps, so both are worse than a ceiling no real cluster
+reaches. The summary's `AppBrief` lists the unseen replicas by node, the
+`apps` line of `relish status` (and so `agent context`) says where they were
+last seen, `relish apps` prints the same as the reason, and `wtf` raises a
+`replicas-unknown` warning in place of `unschedulable`:
+
+```text
+apps     3: 2 running, 1 unknown; ledger: 1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node unreachable)
+```
+
+All of it is worked out when someone reads, from what was already there:
+the leader's placements per node, which `DesiredAppEvidence` has carried
+since `wtf` needed them, and the member list's states. We could have given
+the council a durable "unknown" state per placement instead. That would be a
+Raft state change and a compatibility bump, and it would be a second record
+of something gossip already knows, one that can disagree with it. Nothing in
+the scheduler changed. It still moves an unpinned app off a dead node, and
+still keeps a pinned one where it was.
+
+The one new fact is the time. Gossip keeps an `Instant` for each member's
+last state change, but `Instant` is a monotonic clock with no meaning outside
+the process, as `relish apps`'s AGE column already taught us, and gossip
+forgets a dead member a minute later anyway. `KnownMembers`, the API's memory
+of every member including reaped ones, now keeps `unreachable_since`: the
+first refresh that finds a member no longer alive sets it, a later step from
+suspect to dead leaves it alone, and coming back alive clears it.
+`cluster_members` turns it into wall-clock milliseconds on the way out
+(`now_unix_ms - now.saturating_duration_since(at)`), as the optional
+`unreachable_since_unix_ms` on each listed node. The time is when *the node
+you asked* noticed, so two nodes can give slightly different answers. That's
+honest: neither of them knows when the partition really started.
+
 `relish nodes` grew `VERSION`, `CPU`, `MEM`, `DISK` and `ALLOCATED`. The
 first four come from each node's share of the summary
 (`/v1/cluster/summary/node`, which the relay now forwards), the last from
@@ -2001,6 +2076,76 @@ opens, which ships inside the same `relish`. The five-minute tour has to
 wait: its commands may only be ones the release `install.sh` installs has,
 and a test holds it to that, so the tour's first apply trades "give it half
 a minute" for `--wait` once 0.3.3 is out, when the tour is recorded again.
+
+### One-shot exec: `relish exec -o json`
+
+`relish exec -o json` is the form agents use: the command runs once, with
+no stdin and no terminal, and the answer arrives when it exits. Until 0.3.6
+it printed a bare `{app, namespace, command, exit_code, output}` when the
+command ran, and an `error:` line on stderr when it didn't. An agent parsing
+stdout got nothing at all for a typo, a read-only token or a node out of
+reach (#2815). It also refused `-o json -i` as `invalid --interactive
+value`, which reads like a parsing bug in a flag that takes no value.
+
+Now every outcome is an envelope with `command: "exec"`. The one decision
+was what a command that ran but failed looks like. `ok` is `true`: the
+command ran, and its exit code is its own answer, in `data.exit_code`, not
+relish's. That's the line `status` and `apply --wait` draw too. `ok: false`
+is kept for "the command never ran", with an `error.code` an agent can
+branch on: `not_found` for no running instance, `forbidden` for the token,
+`unreachable`, `usage` for flags that can't go together, and `api` for a
+node that couldn't start it. `data` is the old object unchanged, so the
+fields didn't move, only one level down.
+
+The exit code keeps the rule `exec` had for people: a command that ran
+exits relish with its own code, so `relish -o json exec web -- test -f
+/ready` still works in a shell `if`. A failure exits with the envelope's
+code (2, 3, 4 or 5) instead of 1. Those numbers overlap with what a command
+can exit with, which is why the manual tells agents to read `ok` first.
+
+`-i` and `-t` under `-o json` are refused rather than supported. Piped
+stdin would need the WebSocket session, buffered until the command exits,
+and a terminal can't be one JSON value at all. So the refusal is a `usage`
+error that says what `-o json` is and gives the command that does what was
+asked in `hint`: `relish exec -i web -- COMMAND` to pipe stdin, `relish
+exec -it web -- sh` for a shell. The refusal comes before any request, so it
+answers the same with the cluster down.
+
+The code is small because the envelope already had what it needed.
+`exec_answer::failure` turns a `RelishError` into an `AgentError` with the
+same `From` conversion the other commands use, after
+`lease_cmd::plain_error` swaps a node's JSON body for its sentence, and then
+adds a hint where that mapping had none:
+
+```rust
+pub fn failure(error: RelishError, app: &str, namespace: &str) -> AgentError {
+    let error = super::lease_cmd::plain_error(error);
+    let mut agent_error = AgentError::from(&error);
+    if agent_error.hint.is_none() {
+        agent_error.hint = match agent_error.code {
+            ErrorCode::NotFound => Some(format!(/* relish apps web ... */)),
+            ErrorCode::Forbidden => Some(/* a Deployer token ... */),
+            _ => None,
+        };
+    }
+    agent_error
+}
+```
+
+`error` is taken by value (`RelishError`, not `&RelishError`), because
+`plain_error` builds a new error and gives the old one back unchanged when
+there's nothing to swap; the function owns what it returns. Snapshots pin
+each failure's envelope (no running instance, a node's 404, a 403, a
+refused connection, a bad name, a node that couldn't start the command,
+and both refusals), and three tests in the `relish_cli` suite run the
+binary against a stub Bun and check stdout, `ok`, `error.code` and the exit
+code together.
+
+One case stays an answer. A node that runs the command through a process
+owner reports a missing binary as the command's exit `1`, with the error in
+`output`, because the owner's helper exits 1 when its `exec` fails. Telling
+that apart from the command's own exit 1 needs the node to report the
+failed `exec` separately, which is a change to Bun, not to `relish`.
 
 ### What else moved
 

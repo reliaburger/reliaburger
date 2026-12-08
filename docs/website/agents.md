@@ -261,9 +261,9 @@ The rest of `relish` keeps the same rule under `-o json` and `-o yaml`:
 `relish exec` and `relish batch logs` the `output` in an `untrusted` object,
 with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.
 
-Three commands outside `relish agent` answer in the envelope itself, and
-`relish agent schema` describes their `data` too: `relish status -o json`,
-`relish setup --ssh ... --remove -o json` and `relish apply --wait -o
+Four commands outside `relish agent` answer in the envelope, and `relish
+agent schema` describes their `data`: `relish status`, `relish exec`,
+`relish setup --ssh ... --remove` and `relish apply --wait`, with `-o
 json`. The last applies a file and returns
 once its apps run and pass their health checks. `ok` is `true` whenever the
 apply went through; `data.ready` says whether every app got there before

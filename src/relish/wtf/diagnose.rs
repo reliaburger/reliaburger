@@ -894,12 +894,87 @@ fn check_services(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// The members gossip calls suspect or dead, each with since when, as the
+/// cluster summary reads them (#2826).
+fn unreachable_nodes(inputs: &WtfInputs) -> BTreeMap<String, Option<u64>> {
+    inputs
+        .cluster
+        .nodes
+        .value()
+        .into_iter()
+        .flatten()
+        .filter(|node| {
+            matches!(
+                node.membership_state.to_ascii_lowercase().as_str(),
+                "suspect" | "dead"
+            )
+        })
+        .map(|node| (node.node_id.clone(), node.unreachable_since_unix_ms))
+        .collect()
+}
+
+/// `replicas-unknown`: where an app's unseen replicas were last placed and
+/// since when their node can't be reached.
+fn replicas_unknown_finding(
+    inputs: &WtfInputs,
+    app: &ReplicaObservation,
+    unseen: &[crate::bun::summary::UnseenReplicas],
+) -> WtfFinding {
+    let state_of = |node: &str| {
+        inputs
+            .cluster
+            .nodes
+            .value()
+            .and_then(|nodes| nodes.iter().find(|known| known.node_id == node))
+            .map_or_else(
+                || "unreachable".to_string(),
+                |known| known.membership_state.to_ascii_lowercase(),
+            )
+    };
+    let mut details: Vec<String> = unseen
+        .iter()
+        .map(|unseen| {
+            let replica = if unseen.replicas == 1 {
+                "its replica still runs"
+            } else {
+                "its replicas still run"
+            };
+            format!(
+                "{} is {}: whether {replica} there is unknown",
+                unseen.node,
+                state_of(&unseen.node)
+            )
+        })
+        .collect();
+    if let Some(reason) = &app.unschedulable {
+        details.push(format!("the scheduler can't move it elsewhere: {reason}"));
+    }
+    let nodes: Vec<&str> = unseen.iter().map(|u| u.node.as_str()).collect();
+    WtfFinding {
+        id: "replicas-unknown".to_string(),
+        title: format!(
+            "app {}",
+            crate::bun::summary::describe_unseen(&app.app, &app.namespace, unseen)
+        ),
+        details,
+        suggestion: format!(
+            "look at {} and the network to it, not at the app: the replica may still be \
+             running there; `relish nodes --unhealthy` shows the node, and if it's gone for \
+             good, `relish decommission-node <node> --workloads-stopped --reason <why>` retires it",
+            nodes.join(" and ")
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+    }
+}
+
 /// An app running fewer replicas than it wants is degraded even when every
 /// replica that does run is healthy, so `check_services` can't see it.
 fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(apps) = inputs.applications.replicas.value() else {
         return;
     };
+    let unreachable = unreachable_nodes(inputs);
     let mut found = false;
     for app in apps
         .iter()
@@ -997,6 +1072,19 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             report
                 .critical
                 .push(volume_home_away_finding(app, home, running));
+            continue;
+        }
+        // #2826: replicas on a node gossip calls suspect or dead may still
+        // run; nobody can see them. When they make up the shortfall, that's
+        // the finding, ahead of the scheduler's: a pinned app it can't move
+        // reads as short there, but the problem is the node, not the labels
+        // or the room.
+        let unseen = crate::bun::summary::unseen_replicas(&app.placed, &unreachable);
+        let unseen_count: u32 = unseen.iter().map(|u| u.replicas).sum();
+        if !unseen.is_empty() && running.saturating_add(unseen_count) >= app.desired_replicas {
+            report
+                .warnings
+                .push(replicas_unknown_finding(inputs, app, &unseen));
             continue;
         }
         // #702: the scheduler placed what fits and recorded why the rest
@@ -2199,6 +2287,7 @@ pub(super) mod tests {
             app: None,
             cluster: ClusterEvidence {
                 nodes: available(vec![NodeObservation {
+                    unreachable_since_unix_ms: None,
                     node_id: "node-1".to_string(),
                     membership_state: "Alive".to_string(),
                     agent_reachable: true,
@@ -2815,6 +2904,7 @@ pub(super) mod tests {
     fn unreachable_and_suspect_nodes_are_critical() {
         let mut inputs = healthy_inputs();
         inputs.cluster.nodes = available(vec![NodeObservation {
+            unreachable_since_unix_ms: None,
             node_id: "node-2".to_string(),
             membership_state: "Suspect".to_string(),
             agent_reachable: false,
@@ -3720,11 +3810,13 @@ pub(super) mod tests {
         let mut inputs = healthy_inputs();
         inputs.cluster.nodes = available(vec![
             NodeObservation {
+                unreachable_since_unix_ms: None,
                 node_id: "node-1".to_string(),
                 membership_state: "Alive".to_string(),
                 agent_reachable: true,
             },
             NodeObservation {
+                unreachable_since_unix_ms: None,
                 node_id: "node-2".to_string(),
                 membership_state: "Dead".to_string(),
                 agent_reachable: false,
@@ -4012,6 +4104,87 @@ pub(super) mod tests {
             finding.details,
             ["1 replica placed on node-3 is not running (node-3 is not a live member)"]
         );
+    }
+
+    /// #2826: `ledger` is pinned to node-3, which gossip has declared dead
+    /// and node-1 has been unable to reach since `since`. The scheduler
+    /// can't move it, so it records the app as short and keeps the
+    /// placement. The replica may still run: that's an unknown with its
+    /// last known node, not an unschedulable app.
+    fn ledger_on_a_dead_node(desired_replicas: u32) -> WtfInputs {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.nodes = available(vec![
+            NodeObservation {
+                unreachable_since_unix_ms: None,
+                node_id: "node-1".to_string(),
+                membership_state: "alive".to_string(),
+                agent_reachable: true,
+            },
+            NodeObservation {
+                unreachable_since_unix_ms: Some(1_800_000_000_000),
+                node_id: "node-3".to_string(),
+                membership_state: "dead".to_string(),
+                agent_reachable: false,
+            },
+        ]);
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "ledger".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas,
+            placed: BTreeMap::from([("node-3".to_string(), 1)]),
+            running: BTreeMap::new(),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: Some(format!(
+                "placed 0 of {desired_replicas} replicas: no ready node has its required labels"
+            )),
+            rollout_failed: None,
+            refused_sidecars: Vec::new(),
+            launch_failures: Vec::new(),
+        }]);
+        inputs
+    }
+
+    #[test]
+    fn an_app_on_a_dead_node_is_unknown_with_its_last_known_node() {
+        let report = diagnose(&ledger_on_a_dead_node(1));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "replicas-unknown")
+            .expect("the unseen replica is a finding");
+        assert_eq!(
+            finding.title,
+            "app ledger: 1 replica on node-3, state unknown since 2027-01-15T08:00:00Z \
+             (node unreachable)"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "node-3 is dead: whether its replica still runs there is unknown",
+                "the scheduler can't move it elsewhere: placed 0 of 1 replicas: no ready \
+                 node has its required labels"
+            ]
+        );
+        assert_eq!(finding.affected_resource, "app.ledger/default");
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|finding| matches!(finding.id.as_str(), "unschedulable" | "under-replicated")),
+            "it isn't a scheduling shortfall"
+        );
+    }
+
+    /// A second replica with no node at all is a real shortfall, so the app
+    /// is unschedulable, as before.
+    #[test]
+    fn an_app_short_beyond_its_unseen_replicas_stays_unschedulable() {
+        let report = diagnose(&ledger_on_a_dead_node(2));
+        let ids: Vec<&str> = report.warnings.iter().map(|f| f.id.as_str()).collect();
+        assert!(ids.contains(&"unschedulable"), "{ids:?}");
+        assert!(!ids.contains(&"replicas-unknown"), "{ids:?}");
     }
 
     /// #702: an app the scheduler placed only in part is its own finding,
@@ -4612,6 +4785,7 @@ pub(super) mod tests {
     fn inputs_with_a_dead_node(builds: Vec<BuildObservation>) -> WtfInputs {
         let mut inputs = healthy_inputs();
         let node = |id: &str, state: &str, reachable| NodeObservation {
+            unreachable_since_unix_ms: None,
             node_id: id.to_string(),
             membership_state: state.to_string(),
             agent_reachable: reachable,

@@ -162,6 +162,7 @@ pub(super) fn statuses_to_dashboard_apps(
             let state = crate::bun::summary::app_state(
                 app.desired_replicas,
                 u32::try_from(instances_running).unwrap_or(u32::MAX),
+                0,
                 false,
                 false,
             );

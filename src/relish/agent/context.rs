@@ -626,6 +626,7 @@ mod tests {
     /// node whose disks couldn't be read.
     fn inputs() -> WtfInputs {
         let node = |id: &str| NodeObservation {
+            unreachable_since_unix_ms: None,
             node_id: id.to_string(),
             membership_state: "Alive".to_string(),
             agent_reachable: true,
@@ -703,6 +704,7 @@ mod tests {
             state,
             desired,
             running,
+            unseen: Vec::new(),
         };
         let not_read = || "not in this fixture".to_string();
         ClusterSummary {

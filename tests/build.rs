@@ -165,11 +165,16 @@ impl Harness {
     }
 }
 
-fn fast_config() -> CouncilConfig {
+/// Raft timings for councils these tests only need as a stable leader.
+/// The leader is taken once, and a heartbeat starved for a few hundred
+/// milliseconds on a busy or instrumented host would end a sub-second
+/// election timeout and depose it; one to two seconds leaves room for that
+/// (#2801).
+fn stable_council_config() -> CouncilConfig {
     CouncilConfig {
         heartbeat_interval_ms: 50,
-        election_timeout_min_ms: 150,
-        election_timeout_max_ms: 400,
+        election_timeout_min_ms: 1000,
+        election_timeout_max_ms: 2000,
         snapshot_threshold: 100,
         max_in_snapshot_log_to_keep: 50,
     }
@@ -181,7 +186,7 @@ async fn single_node_leader() -> Arc<CouncilNode> {
     let network = InMemoryRaftNetworkFactory::new(1, router.clone());
     let node = CouncilNode::new(
         1,
-        fast_config(),
+        stable_council_config(),
         network,
         MemLogStore::new(),
         CouncilStateMachine::new(),
@@ -216,7 +221,7 @@ async fn single_node_leader_with_security() -> Arc<CouncilNode> {
     let network = InMemoryRaftNetworkFactory::new(1, router.clone());
     let node = CouncilNode::new(
         1,
-        fast_config(),
+        stable_council_config(),
         network,
         MemLogStore::new(),
         CouncilStateMachine::new(),
@@ -1399,7 +1404,7 @@ async fn two_node_council_with_security() -> (Arc<CouncilNode>, Arc<CouncilNode>
     for id in [1u64, 2] {
         let node = CouncilNode::new(
             id,
-            fast_config(),
+            stable_council_config(),
             InMemoryRaftNetworkFactory::new(id, router.clone()),
             MemLogStore::new(),
             CouncilStateMachine::new(),
