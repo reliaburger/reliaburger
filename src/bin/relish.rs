@@ -831,7 +831,7 @@ enum Command {
     /// for at most five minutes, and its output (up to 1 MiB) comes back
     /// when it exits. `relish manual deploy-an-app` has the rest.
     ///
-    /// A read-only token is refused. To read an app's configuration, use
+    /// To read an app's configuration without exec, use
     /// `relish apps NAME --spec` or `relish agent spec NAME`.
     Exec {
         /// Send your stdin to the command.
