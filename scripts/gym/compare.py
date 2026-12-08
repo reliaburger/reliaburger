@@ -189,6 +189,24 @@ def turn_capped_lines(found):
     return lines
 
 
+def answer_key_lines(found):
+    """One line per cell whose runs read the gym's own description of its scenarios (#2799)."""
+    lines = []
+    for (scenario, platform, solver, model), cell in sorted(found.items(), key=lambda i: str(i[0])):
+        peeked = [run for run in cell["runs"] if (run.get("score") or {}).get("answer_key_reads")]
+        if not peeked:
+            continue
+        paths = sorted({path for run in peeked for read in run["score"]["answer_key_reads"]
+                        for path in read["paths"]})
+        lines.append(
+            f"- {scenario}, {cell_label(platform, solver)}{', ' + model if model else ''}, "
+            f"{PLATFORM_LABELS[platform]}: {len(peeked)} of {len(cell['runs'])} runs "
+            f"({', '.join(run['run'] for run in peeked)}) read "
+            + ", ".join(f"`{path}`" for path in paths) + "."
+        )
+    return lines
+
+
 def render(paths, out_dir=None):
     """The comparison record as Markdown, from results.json files or their directories."""
     documents = [load(path) for path in paths]
@@ -280,6 +298,12 @@ def render(paths, out_dir=None):
 
     lines += ["## Runs cut off by a turn cap", ""]
     lines += turn_capped_lines(found) or ["- None: no run stopped at its turn cap."]
+    lines.append("")
+
+    lines += ["## Runs that read the answer key", ""]
+    lines += answer_key_lines(found) or [
+        "- None: no run read the gym's own description of its scenarios."
+    ]
     lines.append("")
 
     lines += ["## Where Kubernetes did better", ""]

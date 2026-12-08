@@ -89,6 +89,24 @@ class Record(unittest.TestCase):
             "- report-redaction, local-model, qwen-test, Reliaburger: 2 of 5 runs stopped at "
             "the turn cap (30).", text)
 
+    def test_no_run_reading_the_answer_key_is_said_outright(self):
+        self.assertIn("## Runs that read the answer key", self.text)
+        self.assertIn("- None: no run read the gym's own description of its scenarios.", self.text)
+
+    def test_runs_that_read_the_answer_key_are_counted_per_cell(self):
+        # #1679's first pass: the local model read the gym's catalogue and
+        # its book chapter through `relish agent source` (#2799).
+        peeked = [run("crash-loop", i, "correct", 30, "local-model", "qwen-test", 0)
+                  for i in range(1, 6)]
+        for entry in peeked[:2]:
+            entry["score"]["answer_key_reads"] = [
+                {"call": 4, "argv": ["agent", "source", "show", "src/relish/gym/catalogue.rs"],
+                 "paths": ["src/relish/gym"]}]
+        path = results(self.root / "local", "reliaburger", "local_model.py", peeked)
+        text = compare.render([path], self.out)
+        self.assertIn("- crash-loop, local-model, qwen-test, Reliaburger: 2 of 5 runs "
+                      "(run-1, run-2) read `src/relish/gym`.", text)
+
     def test_the_planted_bug_says_kubernetes_has_no_equivalent(self):
         planted = self.text.split("## planted-logs-since")[1].split("##")[0]
         self.assertIn("Kubernetes has no equivalent loop", planted)

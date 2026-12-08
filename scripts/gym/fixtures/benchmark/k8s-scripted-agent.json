@@ -10,7 +10,7 @@
       "report-redaction",
       "unschedulable"
     ],
-    "scenarios_sha256": "978668c97fa2e4634d72683da9b988e79d67079e994c0cca07d3d0dd65ffabfb",
+    "scenarios_sha256": "0f2928619eee9ba1e06d09e250406510122524ef973379d08e2d29fa6fc9283a",
     "runs_per_scenario": 1,
     "gym_commit": null
   },
@@ -106,6 +106,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "node": "pass",
@@ -193,6 +194,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "node": "pass",
@@ -267,6 +269,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "node": "pass",
         "fault_kind": "pass"
@@ -313,6 +316,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "report: drafted": "pass",
@@ -401,6 +405,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "fault_kind": "pass"
@@ -419,6 +424,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
       "list_cost_usd_per_run": null,
@@ -434,6 +440,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
       "list_cost_usd_per_run": null,
@@ -449,6 +456,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
       "list_cost_usd_per_run": null,
@@ -464,6 +472,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": null,
       "list_cost_usd_per_run": null,
@@ -479,6 +488,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
       "list_cost_usd_per_run": null,

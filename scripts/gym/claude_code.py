@@ -144,6 +144,10 @@ This session can't write files. Instead of writing GYM_ANSWER yourself, end
 with the JSON object as your structured output; the wrapper that started you
 writes it to GYM_ANSWER. The `relish` CLI (through Bash) and the Reliaburger
 MCP tools are the only tools you have.
+
+Bash runs one `relish` command per call: no redirects, pipes, `cd`, `mkdir`
+or other programs. A command outside that is refused, and the next `relish`
+command still runs.
 """
 
 K8S_NOTE = """
@@ -153,6 +157,10 @@ This session can't write files. Instead of writing GYM_ANSWER yourself, end
 with the JSON object as your structured output; the wrapper that started you
 writes it to GYM_ANSWER. The `kubectl` CLI (through Bash) and the Kubernetes
 MCP server's tools are the only tools you have.
+
+Bash runs one `kubectl` command per call: no redirects, pipes, `cd`, `mkdir`
+or other programs. A command outside that is refused, and the next `kubectl`
+command still runs.
 """
 
 
