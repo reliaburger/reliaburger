@@ -154,7 +154,15 @@ mod tests {
     #[test]
     fn a_command_that_ran_and_failed_is_still_an_answer() {
         let command = ["test".to_string(), "-f".to_string(), "/ready".to_string()];
-        let report = crate::relish::commands::ExecReport::new("web", "default", &command, 1, "");
+        let report = crate::relish::commands::ExecReport::new(
+            "web",
+            "default",
+            &command,
+            "default__web-0",
+            "node-1",
+            1,
+            "",
+        );
         let envelope = answered(report, fixture_build());
         insta::assert_snapshot!(json(&envelope));
     }
@@ -165,7 +173,9 @@ mod tests {
     fn no_running_instance_anywhere_is_not_found() {
         let (envelope, exit) = failure_json(RelishError::ApiError {
             status: 404,
-            body: "no running instance of default/web was found on a reachable node".to_string(),
+            body: "no running instance of default/web on any reachable node; \
+                   `relish apps web --namespace default` shows where it's placed and why"
+                .to_string(),
         });
         insta::assert_snapshot!(envelope);
         assert_eq!(exit, 5);

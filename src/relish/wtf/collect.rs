@@ -1846,6 +1846,7 @@ mod tests {
             os_update: Default::default(),
             platform: None,
             compatibility: None,
+            node: None,
         };
         let collected = [
             ("node-1", Ok(answered)),

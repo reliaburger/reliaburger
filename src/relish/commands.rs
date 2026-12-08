@@ -906,9 +906,14 @@ pub struct ExecOptions {
 /// `relish exec -it web -- sh` is a shell (#710). Relish exits with the
 /// command's own exit code (D34).
 ///
+/// Either way it runs in one instance on one node (#2682): the node relish
+/// is connected to when it runs one, and otherwise the lowest-named node
+/// that does. A person sees `exec: INSTANCE on NODE` on stderr before the
+/// command starts.
+///
 /// `-o json` stays one-shot: no stdin and no terminal, and it prints
-/// `{app, namespace, command, exit_code, output}` once the command has
-/// exited; relish still exits with the command's exit code.
+/// `{app, namespace, command, instance, node, exit_code, output}` once the
+/// command has exited; relish still exits with the command's exit code.
 ///
 /// Under `-o json` and `-o yaml` every outcome is the agent envelope
 /// (#2815): that report is `data`, and a command that couldn't run is
@@ -963,15 +968,21 @@ async fn exec_streaming(
         });
     }
     let target =
-        super::path_cmd::find_exec_client(client, app, namespace, options.instance.as_deref())
+        super::node_choice::exec_client(client, app, namespace, options.instance.as_deref())
             .await?;
+    // Before the session puts the terminal in raw mode, and on stderr, so
+    // the command's own stdout stays clean.
+    eprintln!("{}", exec_banner(&target.instance, &target.node));
     let parameters = crate::bun::exec_wire::SessionParameters {
         command: command.to_vec(),
         stdin: options.stdin,
         terminal: options.tty.then(super::exec_session::local_terminal_size),
-        instance: options.instance.clone(),
+        instance: Some(target.instance.clone()),
     };
-    let socket = target.exec_session(app, namespace, &parameters).await?;
+    let socket = target
+        .client
+        .exec_session(app, namespace, &parameters)
+        .await?;
     let outcome = super::exec_session::run(socket, options.stdin, options.tty).await?;
     if outcome == super::exec_session::SessionOutcome::Exited(None) {
         eprintln!("relish: the command was killed by a signal");
@@ -992,13 +1003,22 @@ async fn exec_with_client(
 ) -> Result<super::CommandOutcome, RelishError> {
     // The entry node only runs its own instances; exec on the node that
     // runs this app (through the entry node's relay on a laptop cluster).
-    let target = super::path_cmd::find_exec_client(client, app, namespace, instance).await?;
+    let target = super::node_choice::exec_client(client, app, namespace, instance).await?;
     let answer = target
-        .exec_in(app, namespace, command, instance, None)
+        .client
+        .exec_in(app, namespace, command, Some(&target.instance), None)
         .await?;
     super::exec_answer::print(
         &super::exec_answer::answered(
-            ExecReport::new(app, namespace, command, answer.exit_code, &answer.output),
+            ExecReport::new(
+                app,
+                namespace,
+                command,
+                &target.instance,
+                &target.node,
+                answer.exit_code,
+                &answer.output,
+            ),
             super::agent::envelope::BuildInfo::current(),
         ),
         output,
@@ -1016,6 +1036,10 @@ pub struct ExecReport<'a> {
     namespace: &'a str,
     /// The command and its arguments.
     command: &'a [String],
+    /// The instance the command ran in.
+    instance: &'a str,
+    /// The node that instance runs on.
+    node: &'a str,
     exit_code: i32,
     /// stdout and stderr, as the instance wrote them.
     #[serde(skip)]
@@ -1030,6 +1054,8 @@ impl<'a> ExecReport<'a> {
         app: &'a str,
         namespace: &'a str,
         command: &'a [String],
+        instance: &'a str,
+        node: &'a str,
         exit_code: i32,
         output: &'a str,
     ) -> Self {
@@ -1037,6 +1063,8 @@ impl<'a> ExecReport<'a> {
             app,
             namespace,
             command,
+            instance,
+            node,
             exit_code,
             output,
             wrapped: workload_output(output).for_app(app, namespace),
@@ -1048,6 +1076,12 @@ impl std::fmt::Display for ExecReport<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.output)
     }
+}
+
+/// The line `relish exec` writes to stderr, before the command starts, to
+/// say where it runs (#2682).
+fn exec_banner(instance: &str, node: &str) -> String {
+    format!("exec: {instance} on {node}")
 }
 
 /// The outcome that makes relish exit with a remote command's exit code.
@@ -7666,6 +7700,8 @@ mod json_shapes {
             "web",
             "default",
             &command,
+            "default__web-0",
+            "node-1",
             0,
             "\x1b]0;title\x07HOME=/\nAPI_TOKEN=rbrg_0123abcd\n",
         ));
@@ -7689,6 +7725,29 @@ mod json_shapes {
         );
     }
 
+    /// `-o json` names the instance and node the command ran in, as the
+    /// line on stderr does for a person (#2682).
+    #[test]
+    fn exec_names_the_instance_and_node_it_ran_on() {
+        let command = ["hostname".to_string()];
+        let exec = json(&ExecReport::new(
+            "web",
+            "default",
+            &command,
+            "default__web-1",
+            "node-2",
+            0,
+            "web-1\n",
+        ));
+        let exec: serde_json::Value = serde_json::from_str(&exec).unwrap();
+        assert_eq!(exec["instance"], "default__web-1");
+        assert_eq!(exec["node"], "node-2");
+        assert_eq!(
+            exec_banner("default__web-1", "node-2"),
+            "exec: default__web-1 on node-2"
+        );
+    }
+
     #[test]
     fn exec_as_json_carries_the_exit_code_and_output() {
         let command = ["cat".to_string(), "/ready".to_string()];
@@ -7696,6 +7755,8 @@ mod json_shapes {
             "web",
             "default",
             &command,
+            "default__web-1",
+            "node-2",
             1,
             "cat: /ready: No such file or directory\n",
         )));

@@ -20,6 +20,8 @@ expression: json(&envelope)
       "-f",
       "/ready"
     ],
+    "instance": "default__web-0",
+    "node": "node-1",
     "exit_code": 1,
     "output": {
       "untrusted": {
