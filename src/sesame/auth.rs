@@ -301,17 +301,18 @@ impl TokenRefusal {
     }
 }
 
-/// The message of the 503 a node out of touch with the council answers for
-/// a token it doesn't hold (#2822), `silent_for` after it last heard from
-/// the council.
-pub fn out_of_touch_message(silent_for: std::time::Duration) -> String {
-    format!(
-        "can't verify credentials while partitioned from the council: this node hasn't \
-         heard from it for {} s, so a token created since then isn't known here; \
-         retry once it rejoins, or ask another node",
-        silent_for.as_secs()
-    )
-}
+/// What a node out of touch with the council answers, with a 503, for a
+/// token it doesn't hold (#2822). It doesn't say how long the node has been
+/// cut off: an unauthenticated caller has no need of the partition's timing.
+/// The audit record keeps it ([`CouncilSilence`]).
+pub const OUT_OF_TOUCH_MESSAGE: &str = "can't verify credentials while partitioned from the council: \
+     this node can't tell whether the token was created since it lost touch; ask another node";
+
+/// How long the node had been out of touch when it refused a token it
+/// couldn't check. The auth middleware puts it on the 503 beside
+/// [`RefusalReason::Unverifiable`], for the audit record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CouncilSilence(pub std::time::Duration);
 
 /// [`authenticate`], with the reason for a refusal kept typed.
 fn check_token(plaintext_token: &str, tokens: &[ApiToken]) -> Result<AuthContext, TokenRefusal> {
@@ -795,7 +796,7 @@ pub async fn auth_middleware(
                 request.extensions_mut().insert(ctx);
                 next.run(request).await
             }
-            Err(refusal) => refuse_token(&state, refusal).await,
+            Err(refusal) => refuse_token(&state, refusal),
         };
     }
 
@@ -854,16 +855,18 @@ pub async fn auth_middleware(
 /// created since it lost touch, so it answers 503 and says why (#2822).
 /// Either way the request is refused: only the status and the reason
 /// change.
-async fn refuse_token(state: &AuthState, refusal: TokenRefusal) -> Response {
+fn refuse_token(state: &AuthState, refusal: TokenRefusal) -> Response {
     if refusal == TokenRefusal::Unknown
         && let Some(council) = &state.council
-        && let Some(silent_for) = council.out_of_touch_for().await
+        && let Some(silent_for) = council.out_of_touch_for()
     {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            out_of_touch_message(silent_for),
-        )
-            .into_response();
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE, OUT_OF_TOUCH_MESSAGE).into_response();
+        // The audit layer records and rate-limits it like a 401.
+        response
+            .extensions_mut()
+            .insert(RefusalReason::Unverifiable);
+        response.extensions_mut().insert(CouncilSilence(silent_for));
+        return response;
     }
     refusal.response().into_response()
 }
@@ -1006,6 +1009,23 @@ pub enum RefusalReason {
     Forbidden,
     /// A scoped token reached outside its apps or namespaces (403).
     Scope,
+    /// A token this node doesn't hold, refused while the node is out of
+    /// touch with the council and can't tell whether it's new (503, #2822).
+    Unverifiable,
+}
+
+impl RefusalReason {
+    /// Whether `response` is a refusal the audit layer records: a 401, a
+    /// 403, or the 503 of a token a node out of touch couldn't check.
+    pub fn is_refusal(response: &Response) -> bool {
+        match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
+            StatusCode::SERVICE_UNAVAILABLE => {
+                response.extensions().get::<RefusalReason>() == Some(&RefusalReason::Unverifiable)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl RefusalReason {
@@ -1015,6 +1035,7 @@ impl RefusalReason {
             Self::Unauthenticated => "unauthenticated",
             Self::Forbidden => "forbidden",
             Self::Scope => "scope",
+            Self::Unverifiable => "unverifiable",
         }
     }
 }

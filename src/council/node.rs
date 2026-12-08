@@ -879,8 +879,14 @@ impl CouncilNode {
     /// It only ever turns a refusal into a different refusal: the auth
     /// middleware still accepts a token its list holds, cut off or not, and
     /// still refuses one it doesn't.
-    pub async fn out_of_touch_for(&self) -> Option<std::time::Duration> {
-        if !self.holds_security_state().await {
+    ///
+    /// It takes no lock the state machine holds while it applies, so a
+    /// stream of unknown bearers never queues behind a long apply or a
+    /// snapshot. Whether the node's tokens come from its own replica is read
+    /// from the replica's published token list, a `watch`.
+    pub fn out_of_touch_for(&self) -> Option<std::time::Duration> {
+        let replica_holds_tokens = !self.state_machine.api_token_updates().borrow().is_empty();
+        if !replica_holds_tokens {
             let adopted = *self.leader_view_adopted.borrow();
             return out_of_touch(adopted.elapsed(), LEADER_VIEW_STALE_AFTER);
         }
@@ -903,6 +909,14 @@ impl CouncilNode {
             self.leader_contact.silent_for()
         };
         out_of_touch(silent_for, window)
+    }
+
+    /// Test hook: pretend the leader's view was last adopted `by` ago.
+    #[cfg(test)]
+    pub(crate) fn backdate_leader_view(&self, by: std::time::Duration) {
+        let now = std::time::Instant::now();
+        self.leader_view_adopted
+            .send_replace(now.checked_sub(by).unwrap_or(now));
     }
 
     /// The `[permission]` block for the token called `name`, copied out of
@@ -3060,8 +3074,8 @@ mod tests {
         })
         .await
         .expect("the follower never applied the token");
-        assert_eq!(follower.out_of_touch_for().await, None);
-        assert_eq!(leader.out_of_touch_for().await, None);
+        assert_eq!(follower.out_of_touch_for(), None);
+        assert_eq!(leader.out_of_touch_for(), None);
 
         for peer in (1..=3).filter(|id| *id != follower_id) {
             router.partition(follower_id, peer).await;
@@ -3070,7 +3084,7 @@ mod tests {
             council_contact_window(Duration::from_millis(fast_config().election_timeout_max_ms));
         let silence = tokio::time::timeout(window * 4, async {
             loop {
-                if let Some(silence) = follower.out_of_touch_for().await {
+                if let Some(silence) = follower.out_of_touch_for() {
                     return silence;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3079,7 +3093,7 @@ mod tests {
         .await
         .expect("the cut-off follower never said it was out of touch");
         assert!(silence > window, "{silence:?}");
-        assert_eq!(leader.out_of_touch_for().await, None);
+        assert_eq!(leader.out_of_touch_for(), None);
         for node in &nodes {
             node.shutdown().await.unwrap();
         }

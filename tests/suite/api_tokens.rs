@@ -1460,7 +1460,7 @@ impl TokenCluster {
     /// Wait until the node behind `follower_url` says it's out of touch.
     async fn wait_until_the_follower_is_out_of_touch(&self) {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while self.follower.out_of_touch_for().await.is_none() {
+            while self.follower.out_of_touch_for().is_none() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
