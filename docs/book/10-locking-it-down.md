@@ -866,10 +866,10 @@ enum TokenRefusal {
 Only `Unknown` depends on the list being current. A malformed bearer, an expired token and a rotated-out secret get the same 401 whatever the council does, so they keep it. For `Unknown`, the middleware asks the node's council seat:
 
 ```rust
-async fn refuse_token(state: &AuthState, refusal: TokenRefusal) -> Response {
+fn refuse_token(state: &AuthState, refusal: TokenRefusal) -> Response {
     if refusal == TokenRefusal::Unknown
         && let Some(council) = &state.council
-        && let Some(silent_for) = council.out_of_touch_for().await
+        && let Some(silent_for) = council.out_of_touch_for()
     {
         let mut response = (StatusCode::SERVICE_UNAVAILABLE, OUT_OF_TOUCH_MESSAGE).into_response();
         response.extensions_mut().insert(RefusalReason::Unverifiable);
@@ -880,7 +880,7 @@ async fn refuse_token(state: &AuthState, refusal: TokenRefusal) -> Response {
 }
 ```
 
-That's the let chain again, three conditions deep. The second binds `council` and the third uses it, and the body runs only if all three hold.
+That's the let chain again, three conditions deep. The second binds `council` and the third uses it, and the body runs only if all three hold. The function is synchronous: `out_of_touch_for` reads only `watch` channels, so an unknown bearer never waits on a lock.
 
 The message is a fixed string. An early version said how many seconds the node had been cut off, and a security review pointed out that this told an unauthenticated caller the partition's timing. The duration goes into the response's *extensions* instead: a typed map on every axum request and response, keyed by type, which middleware uses to pass values along without touching the body or the headers. The audit layer, which sits outside the auth layer, reads both values back. Before this change it recorded only 401s and 403s, so the first version's 503 left no record and slipped past the refusal limiter. Spraying guessed tokens at a cut-off node would have gone unaudited exactly when the cluster was degraded. Now `RefusalReason::is_refusal` counts the 503 when it carries `Unverifiable`, and the record says `unverifiable` with a `council_silence_seconds` detail. A 503 from a handler, such as a leader that can't prove it leads, carries no such marker and isn't counted as a refusal.
 
