@@ -2127,18 +2127,13 @@ mod tests {
         // "in flight" and planned nothing, so the third node never joined.
         use crate::council::log_store::MemLogStore;
         use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
-        let fast = CouncilConfig {
-            heartbeat_interval_ms: 50,
-            election_timeout_min_ms: 200,
-            election_timeout_max_ms: 400,
-            ..CouncilConfig::default()
-        };
+        let config = stable_council_config();
         let router = InMemoryRaftRouter::new();
         let mut nodes = Vec::new();
         for id in 1..=2 {
             let council = CouncilNode::new(
                 id,
-                fast.clone(),
+                config.clone(),
                 InMemoryRaftNetworkFactory::new(id, router.clone()),
                 MemLogStore::new(),
                 CouncilStateMachine::new(),
@@ -2166,7 +2161,7 @@ mod tests {
         .await;
         assert!(abandoned.is_err(), "the promotion should still be pending");
         router.heal().await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while nodes[0].unfinished_membership_change().is_none() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2228,12 +2223,7 @@ mod tests {
             }
             let node = CouncilNode::new(
                 id,
-                CouncilConfig {
-                    heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 200,
-                    election_timeout_max_ms: 400,
-                    ..CouncilConfig::default()
-                },
+                stable_council_config(),
                 InMemoryRaftNetworkFactory::new(id, router.clone()),
                 log_store,
                 CouncilStateMachine::new(),
@@ -2250,7 +2240,7 @@ mod tests {
             .initialize(BTreeMap::from([(self_id, self_info.clone())]))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !nodes[0].is_leader().await {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2466,6 +2456,21 @@ mod tests {
         assert_eq!(peer.info.addr, "127.0.0.1:9446".parse().unwrap());
     }
 
+    /// Raft timings for a council these tests only need as a stable
+    /// leader. A heartbeat starved for a few hundred milliseconds on a busy
+    /// or instrumented host would end a 200 ms election timeout and depose
+    /// the leader the test took once; one to two seconds leaves room for
+    /// that (#2801). Snapshots keep their defaults, so a learner catches up
+    /// from the log, as the slow-learner test needs.
+    fn stable_council_config() -> CouncilConfig {
+        CouncilConfig {
+            heartbeat_interval_ms: 50,
+            election_timeout_min_ms: 1000,
+            election_timeout_max_ms: 2000,
+            ..CouncilConfig::default()
+        }
+    }
+
     /// Reconciler config with zero hysteresis so in-memory growth tests run
     /// fast; the windows themselves are covered by the planner unit tests.
     fn fast_reconciler_config() -> CouncilReconcilerConfig {
@@ -2494,13 +2499,7 @@ mod tests {
             let network = InMemoryRaftNetworkFactory::new(id, router.clone());
             let node = CouncilNode::new(
                 id,
-                crate::council::types::CouncilConfig {
-                    heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 200,
-                    election_timeout_max_ms: 400,
-                    snapshot_threshold: 100,
-                    max_in_snapshot_log_to_keep: 50,
-                },
+                stable_council_config(),
                 network,
                 MemLogStore::new(),
                 CouncilStateMachine::new(),
@@ -2584,13 +2583,7 @@ mod tests {
             let network = InMemoryRaftNetworkFactory::new(id, router.clone());
             let node = CouncilNode::new(
                 id,
-                crate::council::types::CouncilConfig {
-                    heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 200,
-                    election_timeout_max_ms: 400,
-                    snapshot_threshold: 100,
-                    max_in_snapshot_log_to_keep: 50,
-                },
+                stable_council_config(),
                 network,
                 MemLogStore::new(),
                 CouncilStateMachine::new(),
@@ -2688,13 +2681,7 @@ mod tests {
             let network = InMemoryRaftNetworkFactory::new(id, router.clone());
             let node = CouncilNode::new(
                 id,
-                crate::council::types::CouncilConfig {
-                    heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 200,
-                    election_timeout_max_ms: 400,
-                    snapshot_threshold: 100,
-                    max_in_snapshot_log_to_keep: 50,
-                },
+                stable_council_config(),
                 network,
                 MemLogStore::new(),
                 CouncilStateMachine::new(),
@@ -2903,13 +2890,7 @@ mod tests {
             let id = raft_id_from_name(name);
             let node = CouncilNode::new(
                 id,
-                crate::council::types::CouncilConfig {
-                    heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 200,
-                    election_timeout_max_ms: 400,
-                    snapshot_threshold: 100,
-                    max_in_snapshot_log_to_keep: 50,
-                },
+                stable_council_config(),
                 InMemoryRaftNetworkFactory::new(id, router.clone()),
                 MemLogStore::new(),
                 CouncilStateMachine::new(),
@@ -2922,7 +2903,7 @@ mod tests {
             nodes.push(node);
         }
         nodes[0].initialize(members).await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(index) = nodes.iter().position(|node| {
                 let metrics = node.raft().metrics().borrow().clone();

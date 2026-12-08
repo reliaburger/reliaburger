@@ -346,10 +346,12 @@ async fn three_members(
         let node = Arc::new(
             CouncilNode::new(
                 id,
+                // The tests take the leader once, so a starved heartbeat
+                // mustn't end an election timeout and depose it (#2801).
                 CouncilConfig {
                     heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 150,
-                    election_timeout_max_ms: 300,
+                    election_timeout_min_ms: 1000,
+                    election_timeout_max_ms: 2000,
                     ..Default::default()
                 },
                 InMemoryRaftNetworkFactory::new(id, network.clone()),
@@ -371,7 +373,7 @@ async fn three_members(
         members.push(node);
     }
     members[0].initialize(infos).await.unwrap();
-    let leader = tokio::time::timeout(Duration::from_secs(5), async {
+    let leader = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             for (index, member) in members.iter().enumerate() {
                 if member.is_leader().await {
@@ -391,7 +393,7 @@ async fn three_members(
         })))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         for member in &members {
             while member
                 .security_state()
