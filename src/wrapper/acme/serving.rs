@@ -131,7 +131,7 @@ fn unseal_all(
     let mut errors = Vec::new();
     let mut served = HashMap::new();
     for (host, certificate) in &state.certificates {
-        match ready(certificate, wrapping_key) {
+        match ready(host, certificate, wrapping_key) {
             Ok(ready) => {
                 served.insert(host.clone(), ready);
             }
@@ -142,7 +142,11 @@ fn unseal_all(
 }
 
 /// Unseal and parse one stored certificate.
-fn ready(certificate: &AcmeCertificate, wrapping_key: &[u8; 32]) -> Result<Served, String> {
+fn ready(
+    host: &str,
+    certificate: &AcmeCertificate,
+    wrapping_key: &[u8; 32],
+) -> Result<Served, String> {
     if certificate.sealed_key.hkdf_info != CERTIFICATE_KEY_WRAP_INFO {
         return Err("the key was not sealed as an ACME certificate key".to_string());
     }
@@ -152,8 +156,12 @@ fn ready(certificate: &AcmeCertificate, wrapping_key: &[u8; 32]) -> Result<Serve
         .into_iter()
         .map(CertificateDer::from)
         .collect();
-    if chain.is_empty() {
+    let Some(leaf) = chain.first() else {
         return Err("the stored chain is empty".to_string());
+    };
+    // Never serve a certificate under a name it doesn't carry (review N6).
+    if !leaf_names(leaf)?.iter().any(|name| name == host) {
+        return Err(format!("the stored certificate doesn't name {host}"));
     }
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
     let key = crate::wrapper::tls::certified_key(chain, key).map_err(|error| error.to_string())?;
@@ -162,6 +170,29 @@ fn ready(certificate: &AcmeCertificate, wrapping_key: &[u8; 32]) -> Result<Serve
         not_before_unix: certificate.not_before_unix,
         not_after_unix: certificate.not_after_unix,
     })
+}
+
+/// The DNS names in a leaf's subject alternative names, lower case.
+fn leaf_names(leaf: &CertificateDer<'_>) -> Result<Vec<String>, String> {
+    use x509_parser::prelude::{FromDer, GeneralName};
+    let (_, parsed) = x509_parser::certificate::X509Certificate::from_der(leaf)
+        .map_err(|error| format!("the stored leaf doesn't parse: {error}"))?;
+    let names = parsed
+        .subject_alternative_name()
+        .map_err(|error| format!("the stored leaf's names don't parse: {error}"))?
+        .map(|extension| {
+            extension
+                .value
+                .general_names
+                .iter()
+                .filter_map(|name| match name {
+                    GeneralName::DNSName(name) => Some(name.to_ascii_lowercase()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(names)
 }
 
 /// A stored certificate for `host`, valid from `not_before` to
@@ -252,6 +283,21 @@ mod tests {
         assert!(errors[0].starts_with("bad.example.com"), "{errors:?}");
         assert!(served.get("good.example.com", 10).is_some());
         assert!(served.get("bad.example.com", 10).is_none());
+    }
+
+    /// Review N6: a certificate stored under a host it doesn't name is
+    /// never served for that host.
+    #[test]
+    fn a_certificate_for_another_name_is_left_out() {
+        let served = AcmeCertificates::default();
+        let state = state_with(&[(
+            "shop.example.com",
+            stored("other.example.com", 0, 4_000_000_000, &KEY),
+        )]);
+        let errors = served.load(&state, &KEY);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("doesn't name"), "{errors:?}");
+        assert!(served.get("shop.example.com", 10).is_none());
     }
 
     #[tokio::test]

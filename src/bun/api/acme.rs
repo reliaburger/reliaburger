@@ -8,6 +8,8 @@ use super::*;
 pub(super) async fn acme_status_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    headers: HeaderMap,
 ) -> Response {
     if let Err(resp) =
         crate::sesame::auth::authorize(auth.as_deref(), crate::sesame::types::ApiRole::ReadOnly)
@@ -17,6 +19,13 @@ pub(super) async fn acme_status_handler(
     let Some(council) = &state.council else {
         return Json(crate::wrapper::acme::status::AcmeStatus::default()).into_response();
     };
+    // A node with no Raft seat has no replica to read the routes from: the
+    // leader answers for it (review M3).
+    if !council.holds_security_state().await
+        && !headers.contains_key(super::upgrade::UPGRADE_FORWARDED_HEADER)
+    {
+        return forward_status_to_leader(&state, council, directory.as_deref(), &headers).await;
+    }
     let status = council
         .read_desired(|desired| {
             let routed = crate::wrapper::routing::acme_hosts(
@@ -79,6 +88,43 @@ pub(super) async fn acme_settings_handler(
     {
         return forwarded;
     }
+    // The audit record carries the old and new settings (review L6), and a
+    // new directory, which reissues every host, is said out loud.
+    let (previous, certificates) = council
+        .read_desired(|desired| {
+            (
+                desired.acme.settings.clone(),
+                desired.acme.certificates.len(),
+            )
+        })
+        .await;
+    let mut details = std::collections::BTreeMap::from([
+        ("directory".to_string(), request.settings.directory.clone()),
+        ("contact".to_string(), request.settings.contact.clone()),
+    ]);
+    if let Some(previous) = &previous {
+        details.insert("previous_directory".to_string(), previous.directory.clone());
+        details.insert("previous_contact".to_string(), previous.contact.clone());
+    }
+    crate::bun::audit::annotate(crate::bun::audit::AuditNote {
+        app: None,
+        namespace: None,
+        details,
+    });
+    let warning = previous
+        .as_ref()
+        .filter(|previous| previous.directory != request.settings.directory && certificates > 0)
+        .map(|previous| {
+            format!(
+                "the ACME directory changes from {} to {}: the leader makes a new account and \
+                 orders a new certificate for every one of the {certificates} host(s) from the \
+                 new CA, replacing the ones served now",
+                previous.directory, request.settings.directory
+            )
+        });
+    if let Some(warning) = &warning {
+        crate::diag!("acme: WARNING: {warning}");
+    }
     let change = crate::wrapper::acme::AcmeChange::Settings {
         settings: request.settings,
         seed: false,
@@ -90,10 +136,66 @@ pub(super) async fn acme_settings_handler(
         Ok(crate::council::types::CouncilResponse::Refused { reason }) => {
             refuse(StatusCode::CONFLICT, reason)
         }
-        Ok(_) => Json(serde_json::json!({ "status": "configured" })).into_response(),
+        Ok(_) => {
+            Json(serde_json::json!({ "status": "configured", "warning": warning })).into_response()
+        }
         Err(error) => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("could not update the cluster: {error}"),
         ),
+    }
+}
+
+/// How long a forwarded `GET /v1/acme` may take.
+const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Ask the leader for `GET /v1/acme`, with the caller's own credential.
+async fn forward_status_to_leader(
+    state: &ApiState,
+    council: &crate::council::CouncilNode,
+    directory: Option<&LeaderDirectory>,
+    headers: &HeaderMap,
+) -> Response {
+    let leader_url = match super::upgrade::leader_base_url(state, council, directory, headers).await
+    {
+        Ok(url) => url,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let request = super::apply::mark_leader_forwarded(
+        state
+            .cluster_http
+            .client()
+            .get(format!("{leader_url}/v1/acme"))
+            .header(super::upgrade::UPGRADE_FORWARDED_HEADER, "1"),
+    );
+    let request = crate::bun::api::copy_forwarded_auth(request, headers);
+    let exchange = async {
+        let response = request.send().await?;
+        let status = response.status().as_u16();
+        let body = response.bytes().await?;
+        Ok::<_, reqwest::Error>((status, body))
+    };
+    match tokio::time::timeout(FORWARD_TIMEOUT, exchange).await {
+        Ok(Ok((status, body))) => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut response = (status, body).into_response();
+            response.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+            response
+        }
+        Ok(Err(error)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "error": format!("could not ask the leader for the ACME state: {error}")
+            })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({ "error": "the leader did not answer in time" })),
+        )
+            .into_response(),
     }
 }

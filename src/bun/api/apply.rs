@@ -77,49 +77,63 @@ pub(super) const CAPACITY_PROBE_HEADER: &str = "x-reliaburger-capacity-probe";
 /// the same file again is safe, which is what the error says to do.
 pub(super) const APPLY_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Refuse a `tls = "acme"` route when the cluster has no ACME settings
-/// (#1667): no contact means no account, so the route could never get a
-/// certificate. A standalone node has no leader to order one either.
-async fn acme_refusal(state: &ApiState, config: &Config) -> Option<Response> {
-    let wants_acme = config
+/// The first app in `config` with a `tls = "acme"` route, by name.
+fn first_acme_app(config: &Config) -> Option<&String> {
+    config
         .app
         .iter()
         .filter_map(|(name, spec)| Some((name, spec.ingress.as_ref()?)))
         .find(|(_, ingress)| {
             crate::wrapper::types::TlsMode::parse(ingress.tls.as_deref())
                 == Ok(crate::wrapper::types::TlsMode::Acme)
-        });
-    let (app, _) = wants_acme?;
-    let configured = match &state.council {
-        Some(council) => {
-            council
-                .read_desired(|desired| desired.acme.settings.is_some())
-                .await
-        }
-        None => false,
-    };
+        })
+        .map(|(name, _)| name)
+}
+
+fn acme_refused(error: String) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": error })),
+    )
+        .into_response()
+}
+
+/// Refuse a `tls = "acme"` route on a standalone node (#1667): it has no
+/// leader to order a certificate. A cluster node checks on the leader
+/// instead ([`acme_refusal_on_leader`]).
+fn acme_refusal_standalone(state: &ApiState, config: &Config) -> Option<Response> {
+    if state.council.is_some() {
+        return None;
+    }
+    let app = first_acme_app(config)?;
+    Some(acme_refused(format!(
+        "app {app:?} has tls = \"acme\", which needs a cluster: a standalone node has no \
+         leader to order certificates"
+    )))
+}
+
+/// Refuse a `tls = "acme"` route when the cluster has no ACME settings
+/// (#1667): no contact means no account, so the route could never get a
+/// certificate. Asked on the leader, after a follower forwards the apply,
+/// so a node with no Raft seat (and so no replica) doesn't refuse every
+/// `acme` route (review M3).
+async fn acme_refusal_on_leader(
+    council: &crate::council::CouncilNode,
+    config: &Config,
+) -> Option<Response> {
+    let app = first_acme_app(config)?;
+    let configured = council
+        .read_desired(|desired| desired.acme.settings.is_some())
+        .await;
     if configured {
         return None;
     }
-    let error = match &state.council {
-        Some(_) => format!(
-            "app {app:?} has tls = \"acme\", but the cluster has no ACME contact. Set \
-             [ingress] acme_contact (and acme_directory for a CA other than Let's Encrypt) \
-             in node.toml on the council nodes and restart them; the leader seeds the \
-             cluster's ACME settings from its own. Use tls = \"cluster\" meanwhile"
-        ),
-        None => format!(
-            "app {app:?} has tls = \"acme\", which needs a cluster: a standalone node has no \
-             leader to order certificates"
-        ),
-    };
-    Some(
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": error })),
-        )
-            .into_response(),
-    )
+    Some(acme_refused(format!(
+        "app {app:?} has tls = \"acme\", but the cluster has no ACME contact. Set \
+         [ingress] acme_contact (and acme_directory for a CA other than Let's Encrypt) \
+         in node.toml on the council nodes and restart them, or run `relish acme --set \
+         node.toml`. Use tls = \"cluster\" meanwhile"
+    )))
 }
 
 pub(super) async fn apply_handler(
@@ -184,7 +198,7 @@ pub(super) async fn apply_handler(
             .into_response();
     }
 
-    if let Some(refusal) = acme_refusal(&state, &config).await {
+    if let Some(refusal) = acme_refusal_standalone(&state, &config) {
         return refusal;
     }
 
@@ -861,6 +875,10 @@ pub(super) async fn cluster_apply(
             )
                 .into_response(),
         };
+    }
+
+    if let Some(refusal) = acme_refusal_on_leader(&council, &config).await {
+        return refusal;
     }
 
     // Permissions and builds may target a namespace an earlier apply

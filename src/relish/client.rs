@@ -4224,18 +4224,26 @@ impl BunClient {
         self.get_typed_json("/v1/acme").await
     }
 
-    /// Replace the cluster's ACME settings (admin only).
+    /// Replace the cluster's ACME settings (admin only). Returns the
+    /// server's warning, when the change reissues every certificate.
     pub async fn acme_settings_set(
         &self,
         settings: crate::wrapper::acme::AcmeSettings,
-    ) -> Result<(), RelishError> {
+    ) -> Result<Option<String>, RelishError> {
         let body =
             serde_json::to_string(&crate::wrapper::acme::status::AcmeSettingsRequest { settings })
                 .map_err(|error| RelishError::ApiError {
                     status: 0,
                     body: error.to_string(),
                 })?;
-        self.post_json("/v1/acme/settings", body).await.map(|_| ())
+        self.post_json("/v1/acme/settings", body)
+            .await
+            .map(|answer| {
+                answer
+                    .get("warning")
+                    .and_then(|warning| warning.as_str())
+                    .map(str::to_string)
+            })
     }
 
     /// Replace the cluster's GitOps configuration, or turn GitOps off with

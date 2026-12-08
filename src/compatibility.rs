@@ -357,7 +357,10 @@ pub struct Compatibility {
 /// HTTP-01 challenges, issued certificates with sealed keys, and failure
 /// records) and the `RaftRequest::Acme` entry that changes it. The leader's
 /// `SecurityView` carries the ACME state, less the account, for nodes with
-/// no Raft seat (#2751).
+/// no Raft seat (#2751), and only when the node's generation is behind.
+/// `AcmeState` records account failures and a CA pause, `AcmeAccount` the
+/// contact on file, and `AcmeChange` gains `AccountFailed`, `PauseCa` and
+/// `Forget` (review of #2740).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

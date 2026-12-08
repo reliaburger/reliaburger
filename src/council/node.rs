@@ -858,9 +858,12 @@ impl CouncilNode {
         // The view's ACME state feeds the ingress the way an applied entry
         // does on a voter, so the node answers the leader's challenges and
         // serves its certificates (#2751).
-        if !self.holds_security_state().await {
+        // `None` means the node's copy is current.
+        if !self.holds_security_state().await
+            && let Some(acme) = &view.acme
+        {
             self.state_machine
-                .publish_leader_acme(std::sync::Arc::new(view.acme.clone()));
+                .publish_leader_acme(std::sync::Arc::new(acme.clone()));
         }
         *self.leader_security_view.write().await = Some(view);
     }

@@ -13212,6 +13212,7 @@ mod tests {
                 account_url: "https://127.0.0.1:14000/my-account/1".to_string(),
                 sealed_credentials: crate::sesame::crypto::wrap_key(&[1; 32], b"{}", "x").unwrap(),
                 created_at_unix: 0,
+                contact: "ops@example.com".to_string(),
             }),
         )));
         assert!(matches!(response, Some(CouncilResponse::Refused { .. })));

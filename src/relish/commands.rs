@@ -2903,6 +2903,25 @@ fn render_acme_status(status: &crate::wrapper::acme::status::AcmeStatus, now_uni
         "account:    {}",
         status.account_url.as_deref().unwrap_or("none yet")
     );
+    if let Some(failing) = &status.account_failing {
+        let _ = writeln!(
+            out,
+            "  the account can't be created ({} in a row): {}",
+            failing.failures, failing.last_error
+        );
+    }
+    if let Some(pause) = status
+        .ca_paused
+        .as_ref()
+        .filter(|pause| pause.until_unix > now_unix)
+    {
+        let _ = writeln!(
+            out,
+            "the CA is rate-limiting the cluster: paused for {} more day(s): {}",
+            (pause.until_unix - now_unix) / (24 * 60 * 60),
+            pause.reason
+        );
+    }
     if status.hosts.is_empty() {
         out.push_str("no app has a tls = \"acme\" route\n");
     }
@@ -2965,10 +2984,10 @@ pub async fn acme_set(path: &Path, output: OutputFormat) -> Result<(), RelishErr
     // BLOCKING-OK: the CLI reads two small local files before its one request
     let settings = read_acme_settings(path)?;
     let directory = settings.directory.clone();
-    BunClient::default_local()
+    let warning = BunClient::default_local()
         .acme_settings_set(settings)
         .await?;
-    print_output(&AcmeChangeReport { directory }, output)
+    print_output(&AcmeChangeReport { directory, warning }, output)
 }
 
 /// What `relish acme --set` changed.
@@ -2976,10 +2995,15 @@ pub async fn acme_set(path: &Path, output: OutputFormat) -> Result<(), RelishErr
 pub struct AcmeChangeReport {
     /// The directory the cluster now orders from.
     pub directory: String,
+    /// Said when the change reissues every certificate: a new directory.
+    pub warning: Option<String>,
 }
 
 impl std::fmt::Display for AcmeChangeReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(warning) = &self.warning {
+            writeln!(f, "WARNING: {warning}")?;
+        }
         writeln!(
             f,
             "the cluster's ACME settings are updated; the leader orders from {} on its next tick",
@@ -5367,6 +5391,11 @@ mod tests {
                 extra_roots: true,
             }),
             account_url: Some("https://ca.example/acct/1".to_string()),
+            account_failing: None,
+            ca_paused: Some(crate::wrapper::acme::state::CaPause {
+                until_unix: 11 * day,
+                reason: "too many new orders".to_string(),
+            }),
             hosts: vec![
                 AcmeHostReport {
                     host: "shop.example.com".to_string(),
@@ -5407,6 +5436,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("acme_ca_root"), "{text}");
+        assert!(
+            text.contains("paused for 1 more day(s): too many new orders"),
+            "{text}"
+        );
     }
     /// #1499: the summary names the node the logs came from and where they
     /// landed, so nobody looks for an archive on the wrong machine.

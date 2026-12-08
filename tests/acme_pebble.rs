@@ -833,8 +833,9 @@ async fn a_node_without_a_raft_seat_answers_the_challenge_and_serves_the_certifi
         .await
         .unwrap();
 
-    // The worker's feed: the leader's view every half second, as Bun's
-    // security refresh fetches it.
+    // The worker's feed: the leader's view every three seconds, slower than
+    // the challenge's replication to the voters, so only the probe can tell
+    // when the worker has it.
     {
         let voters = voters.clone();
         let worker = Arc::clone(&worker);
@@ -844,7 +845,7 @@ async fn a_node_without_a_raft_seat_answers_the_challenge_and_serves_the_certifi
                 if let Some(view) = fetch_leader_view(&voters, &hierarchy).await {
                     worker.adopt_leader_security_view(view).await;
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
         });
     }
@@ -885,9 +886,14 @@ async fn a_node_without_a_raft_seat_answers_the_challenge_and_serves_the_certifi
         directory_roots_pem: Some(pebble.directory_root_pem.clone()),
     };
     for (council, _) in &voters {
-        // Two refresh periods: the worker sees each challenge in time.
-        let mut leader = AcmeLeader::new(Arc::clone(council), Some(settings.clone()))
-            .with_worker_grace(Duration::from_secs(1));
+        // The leader checks the worker's ingress answers each challenge
+        // before telling the CA, however long its feed takes (review M6).
+        let probe = reliaburger::bun::acme::IngressProbe::new(move || {
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], worker_http))]
+        })
+        .unwrap();
+        let mut leader =
+            AcmeLeader::new(Arc::clone(council), Some(settings.clone())).with_ingress_probe(probe);
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
             while !shutdown.is_cancelled() {
@@ -917,4 +923,119 @@ async fn a_node_without_a_raft_seat_answers_the_challenge_and_serves_the_certifi
         council.shutdown().await.ok();
     }
     worker.shutdown().await.ok();
+}
+
+/// Review H1 and M2: a leader that dies mid-renewal leaves an order at the
+/// CA that already names the certificate, and a challenge it never
+/// withdrew. The next leader still renews: it orders again without
+/// `replaces` when the CA refuses the replacement, and sweeps the leaked
+/// challenge once it expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run with make test-acme"]
+async fn a_renewal_a_dead_leader_started_still_completes() {
+    let bin = binaries();
+    let council = leader_council().await;
+    let shutdown = CancellationToken::new();
+    let proxy = bind_proxy_with_acme(
+        WrapperConfig {
+            http_port: 0,
+            https_port: 0,
+            ..WrapperConfig::default()
+        },
+        Arc::new(RwLock::new(RoutingTable::new())),
+        None,
+        None,
+        Some(reliaburger::wrapper::acme::IngressAcme {
+            updates: council.acme_updates(),
+            wrapping_key: council.wrapping_ikm().copied(),
+        }),
+        None,
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
+    let http_port = proxy.http_addr.port();
+    tokio::spawn(proxy.serve());
+    let pebble = Pebble::start(
+        &bin,
+        PebbleOptions {
+            http_port,
+            validity: Duration::from_secs(3600),
+        },
+    )
+    .await;
+    let settings = AcmeSettings {
+        directory: pebble.directory.clone(),
+        contact: "ops@example.com".to_string(),
+        directory_roots_pem: Some(pebble.directory_root_pem.clone()),
+    };
+    apply_acme_app(&council).await;
+    let mut dead = AcmeLeader::new(Arc::clone(&council), Some(settings.clone()));
+    let now = || time::OffsetDateTime::now_utc().unix_timestamp();
+    for _ in 0..3 {
+        dead.tick(now()).await;
+    }
+    let first = wait_for_certificate(&council, None, &pebble).await;
+    // The dead leader's half-done renewal: an order naming the certificate,
+    // never finished, and a challenge it never withdrew.
+    let account = dead.account().expect("an account").clone();
+    let leaf = rustls::pki_types::CertificateDer::from(
+        pem::parse_many(&first).unwrap()[0].contents().to_vec(),
+    );
+    let replaced = instant_acme::CertificateIdentifier::try_from(&leaf)
+        .unwrap()
+        .into_owned();
+    let identifiers = [instant_acme::Identifier::Dns(HOST.to_string())];
+    let _abandoned = account
+        .new_order(&instant_acme::NewOrder::new(&identifiers).replaces(replaced))
+        .await
+        .expect("Pebble takes the first replacement order");
+    let leaked = "leakedleakedleakedleakedleakedleaked";
+    council
+        .write(RaftRequest::Acme(Box::new(
+            reliaburger::wrapper::acme::AcmeChange::AddChallenge {
+                token: leaked.to_string(),
+                challenge: reliaburger::wrapper::acme::state::AcmeChallenge {
+                    host: HOST.to_string(),
+                    key_authorization: "stale".to_string(),
+                    expires_at_unix: now() - 1,
+                },
+            },
+        )))
+        .await
+        .unwrap();
+    // Renewal due now: the CA's window opened and closed in the past.
+    council
+        .write(RaftRequest::Acme(Box::new(
+            reliaburger::wrapper::acme::AcmeChange::RenewalInfo {
+                host: HOST.to_string(),
+                window: Some(reliaburger::wrapper::acme::state::RenewalWindow {
+                    start_unix: now() - 20,
+                    end_unix: now() - 10,
+                }),
+                next_check_unix: Some(i64::MAX),
+            },
+        )))
+        .await
+        .unwrap();
+
+    let mut successor = AcmeLeader::new(Arc::clone(&council), Some(settings));
+    for _ in 0..3 {
+        successor.tick(now()).await;
+    }
+    let renewed = wait_for_certificate(&council, Some(&first), &pebble).await;
+    assert_ne!(renewed, first);
+    assert!(
+        council
+            .read_desired(|desired| desired.acme.challenges.is_empty())
+            .await,
+        "the leaked challenge was swept"
+    );
+    assert!(
+        council
+            .read_desired(|desired| desired.acme.failing.is_empty())
+            .await
+    );
+    shutdown.cancel();
+    council.shutdown().await.ok();
 }

@@ -29,6 +29,11 @@ pub const MAX_HOSTS: usize = 1024;
 /// Longest error text kept per host, in characters.
 pub const MAX_ERROR_CHARS: usize = 512;
 
+/// How long a challenge stays answerable if the leader never withdraws it,
+/// in seconds: a leader that died mid-order, say. An expired challenge is
+/// pruned when the next one is added, and by the leader's sweep.
+pub const CHALLENGE_LIFETIME_SECS: i64 = 10 * 60;
+
 /// HKDF info for the sealed account credentials.
 pub const ACCOUNT_WRAP_INFO: &str = "reliaburger-acme-account-wrap-v1";
 
@@ -65,6 +70,13 @@ impl AcmeSettings {
                 "acme_directory {:?} must be an https URL",
                 self.directory
             ));
+        }
+        // A user or password in the URL would be stored and shown in clear.
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("acme_directory must not carry a user name or password".to_string());
+        }
+        if url.host_str().is_none_or(str::is_empty) {
+            return Err(format!("acme_directory {:?} names no host", self.directory));
         }
         validate_contact(&self.contact)?;
         if let Some(pem) = &self.directory_roots_pem {
@@ -126,6 +138,21 @@ pub struct AcmeAccount {
     pub sealed_credentials: WrappedKey,
     /// When the leader created the account, in Unix seconds.
     pub created_at_unix: i64,
+    /// The contact the CA has on file for the account. When the cluster's
+    /// settings name another, the leader updates the account at the CA.
+    pub contact: String,
+}
+
+/// The whole CA paused after it said it's rate-limiting the account
+/// (`Retry-After` on a 429 or 503). Let's Encrypt's limits are per account
+/// and per registered domain, so one host's limit is everyone's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaPause {
+    /// No order, account request or ARI check before this, in Unix seconds.
+    pub until_unix: i64,
+    /// What the CA said. At most [`MAX_ERROR_CHARS`] characters.
+    pub reason: String,
 }
 
 /// One HTTP-01 challenge every node answers on port 80 until it's removed.
@@ -212,6 +239,11 @@ pub struct AcmeState {
     pub certificates: BTreeMap<String, AcmeCertificate>,
     /// Hosts whose last order failed, keyed by host.
     pub failing: BTreeMap<String, AcmeHostStatus>,
+    /// Why the leader couldn't create or open the account, while it can't.
+    /// Every host waits on it, so `relish wtf` reports it on its own.
+    pub account_failing: Option<AcmeHostStatus>,
+    /// The CA is rate-limiting the cluster until then.
+    pub ca_paused: Option<CaPause>,
     /// Moves on every change, so a node can tell cheaply whether anything
     /// it serves from changed.
     pub generation: u64,
@@ -250,6 +282,13 @@ pub enum AcmeChange {
         window: Option<RenewalWindow>,
         next_check_unix: Option<i64>,
     },
+    /// Record that the account couldn't be created or opened.
+    AccountFailed { status: AcmeHostStatus },
+    /// Pause every request to the CA until a time, or lift the pause.
+    PauseCa { pause: Option<CaPause> },
+    /// Forget a host no route asks for any more: its failure record, and
+    /// its certificate.
+    Forget { host: String },
 }
 
 /// Why [`AcmeState::apply`] refused a change.
@@ -275,6 +314,10 @@ pub enum AcmeRefusal {
     NoCertificate(String),
     #[error("renewal window ends before it starts: {start_unix}..{end_unix}")]
     InvalidWindow { start_unix: i64, end_unix: i64 },
+    #[error(
+        "the stored certificate for {host:?} from this directory lasts longer than the one offered"
+    )]
+    OlderCertificate { host: String },
 }
 
 impl AcmeState {
@@ -306,6 +349,7 @@ impl AcmeState {
                     });
                 }
                 self.account = Some(account.clone());
+                self.account_failing = None;
             }
             AcmeChange::AddChallenge { token, challenge } => {
                 if !is_valid_token(token) {
@@ -314,8 +358,24 @@ impl AcmeState {
                 if !is_valid_host(&challenge.host) {
                     return Err(AcmeRefusal::InvalidHost(challenge.host.clone()));
                 }
-                if !self.challenges.contains_key(token) && self.challenges.len() >= MAX_CHALLENGES {
+                // Challenges a leader never withdrew (it died mid-order) go
+                // as of the new one's creation time, which every replica
+                // reads from the entry, so all of them prune the same ones.
+                let created_at = challenge
+                    .expires_at_unix
+                    .saturating_sub(CHALLENGE_LIFETIME_SECS);
+                let expired: Vec<String> = self
+                    .challenges
+                    .iter()
+                    .filter(|(_, held)| held.expires_at_unix <= created_at)
+                    .map(|(token, _)| token.clone())
+                    .collect();
+                let room = self.challenges.len() - expired.len();
+                if !self.challenges.contains_key(token) && room >= MAX_CHALLENGES {
                     return Err(AcmeRefusal::TooManyChallenges);
+                }
+                for token in expired {
+                    self.challenges.remove(&token);
                 }
                 self.challenges.insert(token.clone(), challenge.clone());
             }
@@ -324,6 +384,14 @@ impl AcmeState {
             }
             AcmeChange::Certificate { host, certificate } => {
                 self.check_host(host, &self.certificates)?;
+                // A late write from a deposed leader never replaces a newer
+                // certificate from the same CA.
+                if self.certificates.get(host).is_some_and(|held| {
+                    held.directory == certificate.directory
+                        && held.not_after_unix > certificate.not_after_unix
+                }) {
+                    return Err(AcmeRefusal::OlderCertificate { host: host.clone() });
+                }
                 self.certificates.insert(host.clone(), certificate.clone());
                 self.failing.remove(host);
             }
@@ -352,6 +420,21 @@ impl AcmeState {
                 certificate.renewal_window = *window;
                 certificate.ari_next_check_unix = *next_check_unix;
             }
+            AcmeChange::AccountFailed { status } => {
+                let mut status = status.clone();
+                status.last_error = status.last_error.chars().take(MAX_ERROR_CHARS).collect();
+                self.account_failing = Some(status);
+            }
+            AcmeChange::PauseCa { pause } => {
+                self.ca_paused = pause.clone().map(|mut pause| {
+                    pause.reason = pause.reason.chars().take(MAX_ERROR_CHARS).collect();
+                    pause
+                });
+            }
+            AcmeChange::Forget { host } => {
+                self.certificates.remove(host);
+                self.failing.remove(host);
+            }
         }
         self.generation += 1;
         Ok(())
@@ -374,6 +457,23 @@ impl AcmeState {
             account: None,
             ..self.clone()
         }
+    }
+
+    /// The tokens of challenges expired at `now_unix`, for the leader's
+    /// sweep.
+    pub fn expired_challenges(&self, now_unix: i64) -> Vec<String> {
+        self.challenges
+            .iter()
+            .filter(|(_, challenge)| challenge.expires_at_unix <= now_unix)
+            .map(|(token, _)| token.clone())
+            .collect()
+    }
+
+    /// Whether the CA is paused at `now_unix`.
+    pub fn ca_paused_at(&self, now_unix: i64) -> bool {
+        self.ca_paused
+            .as_ref()
+            .is_some_and(|pause| now_unix < pause.until_unix)
     }
 
     /// The key authorisation to answer a plain-HTTP request for `path` on
@@ -443,6 +543,7 @@ mod tests {
             account_url: "https://127.0.0.1:14000/my-account/1".to_string(),
             sealed_credentials: sealed(),
             created_at_unix: 1,
+            contact: "ops@example.com".to_string(),
         }
     }
 
@@ -761,6 +862,131 @@ mod tests {
             })
         );
         assert_eq!(stored.ari_next_check_unix, Some(50));
+    }
+
+    /// Review M2: a leader that died mid-order never withdrew its
+    /// challenge. Adding the next one prunes every challenge expired as of
+    /// the new one's creation, the same on every replica, so leaked tokens
+    /// can't fill council state and refuse every later order.
+    #[test]
+    fn adding_a_challenge_prunes_the_expired_ones() {
+        let mut state = configured();
+        for index in 0..MAX_CHALLENGES {
+            state
+                .apply(&AcmeChange::AddChallenge {
+                    token: format!("{TOKEN}{index:03}"),
+                    challenge: AcmeChallenge {
+                        expires_at_unix: 1_000,
+                        ..challenge("shop.example.com")
+                    },
+                })
+                .unwrap();
+        }
+        assert_eq!(state.expired_challenges(999).len(), 0);
+        assert_eq!(state.expired_challenges(1_000).len(), MAX_CHALLENGES);
+        // Created at 1_000, so every earlier one has expired.
+        state
+            .apply(&AcmeChange::AddChallenge {
+                token: TOKEN.to_string(),
+                challenge: AcmeChallenge {
+                    expires_at_unix: 1_000 + CHALLENGE_LIFETIME_SECS,
+                    ..challenge("shop.example.com")
+                },
+            })
+            .unwrap();
+        assert_eq!(state.challenges.len(), 1);
+        assert!(state.challenges.contains_key(TOKEN));
+    }
+
+    #[test]
+    fn an_older_certificate_never_replaces_a_newer_one_from_the_same_ca() {
+        let mut state = configured();
+        let certificate = |not_after_unix, directory: &str| AcmeCertificate {
+            chain_pem: String::new(),
+            sealed_key: sealed(),
+            not_before_unix: 0,
+            not_after_unix,
+            issued_at_unix: 0,
+            directory: directory.to_string(),
+            renewal_window: None,
+            ari_next_check_unix: None,
+        };
+        let store = |state: &mut AcmeState, certificate| {
+            state.apply(&AcmeChange::Certificate {
+                host: "shop.example.com".to_string(),
+                certificate,
+            })
+        };
+        store(&mut state, certificate(200, "https://a/dir")).unwrap();
+        assert_eq!(
+            store(&mut state, certificate(100, "https://a/dir")),
+            Err(AcmeRefusal::OlderCertificate {
+                host: "shop.example.com".to_string()
+            })
+        );
+        // Another CA's, after a directory change, always replaces it.
+        store(&mut state, certificate(100, "https://b/dir")).unwrap();
+        store(&mut state, certificate(300, "https://b/dir")).unwrap();
+    }
+
+    #[test]
+    fn account_failures_pauses_and_forgotten_hosts_are_recorded() {
+        let mut state = configured();
+        let failing = AcmeHostStatus {
+            failures: 1,
+            last_error: "x".repeat(MAX_ERROR_CHARS + 1),
+            last_failure_unix: 5,
+            next_attempt_unix: 35,
+        };
+        state
+            .apply(&AcmeChange::AccountFailed {
+                status: failing.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            state.account_failing.as_ref().unwrap().last_error.len(),
+            MAX_ERROR_CHARS
+        );
+        state
+            .apply(&AcmeChange::Account(account(&settings().directory)))
+            .unwrap();
+        assert!(state.account_failing.is_none(), "an account clears it");
+
+        state
+            .apply(&AcmeChange::PauseCa {
+                pause: Some(CaPause {
+                    until_unix: 100,
+                    reason: "rateLimited".to_string(),
+                }),
+            })
+            .unwrap();
+        assert!(state.ca_paused_at(99));
+        assert!(!state.ca_paused_at(100));
+        state.apply(&AcmeChange::PauseCa { pause: None }).unwrap();
+        assert!(!state.ca_paused_at(0));
+
+        state
+            .apply(&AcmeChange::Failed {
+                host: "gone.example.com".to_string(),
+                status: failing,
+            })
+            .unwrap();
+        state
+            .apply(&AcmeChange::Forget {
+                host: "gone.example.com".to_string(),
+            })
+            .unwrap();
+        assert!(state.failing.is_empty());
+    }
+
+    #[test]
+    fn a_directory_with_credentials_in_it_is_refused() {
+        let candidate = AcmeSettings {
+            directory: "https://user:secret@acme.example/dir".to_string(),
+            ..settings()
+        };
+        let error = candidate.validate().unwrap_err();
+        assert!(!error.contains("secret"), "{error}");
     }
 
     #[test]

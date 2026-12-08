@@ -36,14 +36,40 @@ pub trait ChallengePublisher {
     /// Stop answering `token`. Called for every published token, whether
     /// the order worked or not.
     fn withdraw(&mut self, token: &str) -> impl std::future::Future<Output = ()> + Send;
+
+    /// Whether this node still leads. Asked before the CA is told to
+    /// validate and before the CSR goes in, so a deposed leader stops
+    /// mid-order instead of buying a certificate it can't store.
+    fn still_leads(&mut self) -> impl std::future::Future<Output = bool> + Send;
+}
+
+/// Whether a refused `newOrder` that named the certificate it replaces is
+/// worth placing again without `replaces` (RFC 9773 §5). The CA answers
+/// `alreadyReplaced` when an earlier order, from a leader that died
+/// mid-renewal say, already named it, and a malformed-request problem when
+/// it doesn't like the identifier. Without the retry, every renewal would
+/// fail until that order expired, or for good.
+pub fn retry_without_replaces(error: &instant_acme::Error) -> bool {
+    match error {
+        instant_acme::Error::Unsupported(_) => true,
+        instant_acme::Error::Api(problem) => {
+            let kind = problem.r#type.as_deref().unwrap_or_default();
+            let detail = problem.detail.as_deref().unwrap_or_default();
+            kind.ends_with(":alreadyReplaced")
+                || detail.to_ascii_lowercase().contains("replace")
+                || kind.ends_with(":malformed")
+        }
+        _ => false,
+    }
 }
 
 /// A certificate the CA issued, with the key it certifies.
 pub struct IssuedCertificate {
     /// The chain, leaf first, as PEM.
     pub chain_pem: String,
-    /// The leaf's private key, PKCS#8 DER. Seal it before it goes anywhere.
-    pub key_pkcs8_der: Vec<u8>,
+    /// The leaf's private key, PKCS#8 DER. Seal it before it goes anywhere;
+    /// it's wiped from memory when dropped.
+    pub key_pkcs8_der: zeroize::Zeroizing<Vec<u8>>,
     /// The leaf's validity, in Unix seconds.
     pub not_before_unix: i64,
     /// The leaf's expiry, in Unix seconds.
@@ -96,13 +122,15 @@ async fn run_order(
             .ok()
             .map(|identifier| identifier.into_owned())
     });
+    let named = replaced.is_some();
     let new_order = match replaced {
         Some(identifier) => NewOrder::new(&identifiers).replaces(identifier),
         None => NewOrder::new(&identifiers),
     };
     let mut order = match account.new_order(&new_order).await {
-        // A CA without ARI refuses `replaces`; order plainly instead.
-        Err(instant_acme::Error::Unsupported(_)) => {
+        // A CA without ARI, or one that already has an order replacing this
+        // certificate: order plainly instead.
+        Err(error) if named && retry_without_replaces(&error) => {
             account.new_order(&NewOrder::new(&identifiers)).await?
         }
         result => result?,
@@ -129,11 +157,18 @@ async fn run_order(
             })?;
         let token = challenge.token.clone();
         let key_authorization = challenge.key_authorization();
+        // Recorded before publishing, so a publish that half-worked is
+        // withdrawn too.
+        published.push(token.clone());
         publisher
             .publish(host, &token, key_authorization.as_str())
             .await
             .map_err(AcmeClientError::Http)?;
-        published.push(token);
+        if !publisher.still_leads().await {
+            return Err(AcmeClientError::Http(
+                "this node stopped leading mid-order".to_string(),
+            ));
+        }
         challenge.set_ready().await?;
     }
 
@@ -160,6 +195,11 @@ async fn run_order(
     let csr = params
         .serialize_request(&key)
         .map_err(|error| AcmeClientError::Http(error.to_string()))?;
+    if !publisher.still_leads().await {
+        return Err(AcmeClientError::Http(
+            "this node stopped leading mid-order".to_string(),
+        ));
+    }
     order.finalize_csr(csr.der()).await?;
     let chain_pem = order
         .poll_certificate(&RetryPolicy::new().timeout(ISSUANCE_TIMEOUT))
@@ -168,7 +208,7 @@ async fn run_order(
     let (not_before_unix, not_after_unix) = leaf_validity(&chain_pem)?;
     Ok(IssuedCertificate {
         chain_pem,
-        key_pkcs8_der: key.serialize_der(),
+        key_pkcs8_der: zeroize::Zeroizing::new(key.serialize_der()),
         not_before_unix,
         not_after_unix,
     })
@@ -240,11 +280,39 @@ mod tests {
         assert!(leaf_validity("").is_err());
     }
 
+    fn problem(kind: &str, detail: &str) -> instant_acme::Error {
+        instant_acme::Error::Api(
+            serde_json::from_value(serde_json::json!({ "type": kind, "detail": detail })).unwrap(),
+        )
+    }
+
+    /// Review H1: a renewal the CA refuses because an earlier order already
+    /// replaces the certificate is retried without `replaces`.
+    #[test]
+    fn a_refused_replacement_is_ordered_again_plainly() {
+        assert!(retry_without_replaces(&problem(
+            "urn:ietf:params:acme:error:alreadyReplaced",
+            "certificate already replaced"
+        )));
+        assert!(retry_without_replaces(&problem(
+            "urn:ietf:params:acme:error:malformed",
+            "replaces field mismatch"
+        )));
+        assert!(retry_without_replaces(&instant_acme::Error::Unsupported(
+            "ACME renewal information (ARI)"
+        )));
+        assert!(!retry_without_replaces(&problem(
+            "urn:ietf:params:acme:error:rateLimited",
+            "too many new orders"
+        )));
+        assert!(!retry_without_replaces(&instant_acme::Error::Timeout(None)));
+    }
+
     #[test]
     fn an_issued_certificate_never_prints_its_key() {
         let issued = IssuedCertificate {
             chain_pem: String::new(),
-            key_pkcs8_der: b"secret key bytes".to_vec(),
+            key_pkcs8_der: zeroize::Zeroizing::new(b"secret key bytes".to_vec()),
             not_before_unix: 1,
             not_after_unix: 2,
         };

@@ -133,7 +133,15 @@ fn router(council: Arc<CouncilNode>, peer: Option<TlsPeerCertificate>) -> Router
 }
 
 async fn get_view(router: Router, token: Option<&str>) -> (StatusCode, Option<SecurityView>) {
-    let mut request = Request::get("/v1/cluster/security-view");
+    get_view_at(router, token, "").await
+}
+
+async fn get_view_at(
+    router: Router,
+    token: Option<&str>,
+    query: &str,
+) -> (StatusCode, Option<SecurityView>) {
+    let mut request = Request::get(format!("/v1/cluster/security-view{query}"));
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
@@ -276,7 +284,7 @@ async fn a_node_without_a_seat_reads_the_leaders_view_and_follows_revocations() 
             compatibility: reliaburger::compatibility::CURRENT,
             security: SecurityState::default(),
             permissions: BTreeMap::new(),
-            acme: Default::default(),
+            acme: None,
         })
         .await;
     assert!(leader.holds_security_state().await);
@@ -458,6 +466,7 @@ async fn a_node_without_a_seat_follows_the_leaders_acme_state() {
             )
             .unwrap(),
             created_at_unix: 0,
+            contact: "ops@example.com".to_string(),
         }),
         AcmeChange::AddChallenge {
             token: TOKEN.to_string(),
@@ -483,11 +492,10 @@ async fn a_node_without_a_seat_follows_the_leaders_acme_state() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let view = view.unwrap();
-    assert!(
-        view.acme.account.is_none(),
-        "the account stays with the council"
-    );
-    assert_eq!(view.acme.settings, Some(settings));
+    let acme = view.acme.as_ref().unwrap();
+    assert!(acme.account.is_none(), "the account stays with the council");
+    assert_eq!(acme.settings, Some(settings));
+    let generation = acme.generation;
     outsider.adopt_leader_security_view(view).await;
 
     assert!(updates.has_changed().unwrap());
@@ -499,6 +507,20 @@ async fn a_node_without_a_seat_follows_the_leaders_acme_state() {
         Some(format!("{TOKEN}.thumbprint").as_str())
     );
 
+    // Review M7: a node that holds this generation gets no ACME state again,
+    // and keeps what it has.
+    let (_, unchanged) = get_view_at(
+        router(Arc::clone(&leader), Some(peer(&hierarchy, 10))),
+        Some("internal-token"),
+        &format!("?acme_generation={generation}"),
+    )
+    .await;
+    let unchanged = unchanged.unwrap();
+    assert!(unchanged.acme.is_none());
+    outsider.adopt_leader_security_view(unchanged).await;
+    assert!(!updates.has_changed().unwrap());
+    assert!(!updates.borrow().challenges.is_empty());
+
     // A node whose replica holds the state ignores a view's ACME state, as
     // it does the rest of the view.
     let mut own = leader.acme_updates();
@@ -508,7 +530,7 @@ async fn a_node_without_a_seat_follows_the_leaders_acme_state() {
             compatibility: reliaburger::compatibility::CURRENT,
             security: SecurityState::default(),
             permissions: BTreeMap::new(),
-            acme: Default::default(),
+            acme: None,
         })
         .await;
     assert!(!own.has_changed().unwrap());

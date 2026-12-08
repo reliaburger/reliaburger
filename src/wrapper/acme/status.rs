@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::schedule::renewal_due_at;
-use super::state::{AcmeHostStatus, AcmeSettings, AcmeState, RenewalWindow};
+use super::state::{AcmeHostStatus, AcmeSettings, AcmeState, CaPause, RenewalWindow};
 
 /// The cluster's ACME state, for people and agents.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +14,12 @@ pub struct AcmeStatus {
     pub settings: Option<AcmeSettingsView>,
     /// The account's URL at the CA, once the leader has made it.
     pub account_url: Option<String>,
+    /// Why the leader can't create or open the account, while it can't.
+    #[serde(default)]
+    pub account_failing: Option<AcmeHostStatus>,
+    /// The CA is rate-limiting the cluster until then.
+    #[serde(default)]
+    pub ca_paused: Option<CaPause>,
     /// Every host with a `tls = "acme"` route, a certificate or a failure.
     pub hosts: Vec<AcmeHostReport>,
 }
@@ -69,6 +75,8 @@ impl AcmeStatus {
                 .account
                 .as_ref()
                 .map(|account| account.account_url.clone()),
+            account_failing: state.account_failing.clone(),
+            ca_paused: state.ca_paused.clone(),
             hosts: hosts
                 .into_iter()
                 .map(|host| AcmeHostReport {

@@ -83,6 +83,22 @@ pub fn parse_retry_after(value: &str, now_unix: i64) -> Option<i64> {
 struct ReqwestTransport {
     client: reqwest::Client,
     retry_after: RetryAfterHint,
+    /// The directory's scheme, host and port. The directory names every
+    /// other URL the client fetches; a request anywhere else is refused, so
+    /// a CA's answer can't point the leader at an internal address.
+    origin: url::Origin,
+}
+
+/// The origin every request must share with the directory.
+fn directory_origin(settings: &AcmeSettings) -> Result<url::Origin, AcmeClientError> {
+    let url = url::Url::parse(&settings.directory)
+        .map_err(|error| AcmeClientError::Settings(error.to_string()))?;
+    if url.scheme() != "https" {
+        return Err(AcmeClientError::Settings(
+            "the ACME directory must be https".to_string(),
+        ));
+    }
+    Ok(url.origin())
 }
 
 impl ReqwestTransport {
@@ -109,16 +125,26 @@ impl ReqwestTransport {
         Ok(Self {
             client,
             retry_after,
+            origin: directory_origin(settings)?,
         })
     }
 
     async fn send(
         client: reqwest::Client,
         retry_after: RetryAfterHint,
+        origin: url::Origin,
         request: axum::http::Request<BodyWrapper<axum::body::Bytes>>,
     ) -> Result<BytesResponse, instant_acme::Error> {
         let other = |error: String| instant_acme::Error::Other(error.into());
         let (parts, body) = request.into_parts();
+        let target = url::Url::parse(&parts.uri.to_string())
+            .map_err(|error| other(format!("the CA named a bad URL: {error}")))?;
+        if target.origin() != origin {
+            return Err(other(format!(
+                "the CA named {}, which isn't on the directory's https origin; not fetching it",
+                target.origin().ascii_serialization()
+            )));
+        }
         // The body is in memory already; its error type is `Infallible`.
         let body = match body.collect().await {
             Ok(collected) => collected.to_bytes(),
@@ -173,6 +199,7 @@ impl instant_acme::HttpClient for ReqwestTransport {
         Box::pin(Self::send(
             self.client.clone(),
             self.retry_after.clone(),
+            self.origin.clone(),
             request,
         ))
     }
@@ -212,8 +239,10 @@ pub async fn create_account(
             None,
         )
         .await?;
-    let plaintext = serde_json::to_vec(&credentials)
-        .map_err(|error| AcmeClientError::Seal(error.to_string()))?;
+    let plaintext = zeroize::Zeroizing::new(
+        serde_json::to_vec(&credentials)
+            .map_err(|error| AcmeClientError::Seal(error.to_string()))?,
+    );
     drop(credentials);
     let sealed = crate::sesame::crypto::wrap_key(wrapping_key, &plaintext, ACCOUNT_WRAP_INFO)
         .map_err(|error| AcmeClientError::Seal(error.to_string()))?;
@@ -222,6 +251,7 @@ pub async fn create_account(
         account_url: account.id().to_string(),
         sealed_credentials: sealed,
         created_at_unix: now_unix,
+        contact: settings.contact.clone(),
     };
     Ok((account, record))
 }
@@ -239,8 +269,10 @@ pub async fn open_account(
             "the stored account was not sealed as ACME account credentials".to_string(),
         ));
     }
-    let plaintext = crate::sesame::crypto::unwrap_key(wrapping_key, &stored.sealed_credentials)
-        .map_err(|error| AcmeClientError::Seal(error.to_string()))?;
+    let plaintext = zeroize::Zeroizing::new(
+        crate::sesame::crypto::unwrap_key(wrapping_key, &stored.sealed_credentials)
+            .map_err(|error| AcmeClientError::Seal(error.to_string()))?,
+    );
     let credentials: instant_acme::AccountCredentials = serde_json::from_slice(&plaintext)
         .map_err(|error| AcmeClientError::Seal(error.to_string()))?;
     Ok(builder(settings, retry_after)?
@@ -275,28 +307,49 @@ mod tests {
         assert_eq!(hint.take(), None, "taking clears it");
     }
 
-    /// A CA that answers 429 with Retry-After leaves the hint behind.
+    /// A CA that answers 429 with Retry-After leaves the hint behind, and
+    /// one creating an account through it fails without a key leaving.
     #[tokio::test]
     async fn the_transport_records_a_rate_limit_retry_after() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let app = axum::Router::new().fallback(|| async {
-            (
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                [(axum::http::header::RETRY_AFTER, "3600")],
-                "slow down",
-            )
-        });
-        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        use super::super::fake_ca::{Answer, FakeCa};
+        let ca = FakeCa::start(
+            Answer::RateLimited {
+                retry_after_secs: 3600,
+            },
+            Answer::Fail,
+        )
+        .await;
         let hint = RetryAfterHint::default();
-        let transport = ReqwestTransport::new(&settings(None), hint.clone()).unwrap();
-        let request = axum::http::Request::get(format!("http://127.0.0.1:{port}/dir"))
-            .body(BodyWrapper::default())
-            .unwrap();
         let before = time::OffsetDateTime::now_utc().unix_timestamp();
-        let _ = instant_acme::HttpClient::request(&transport, request).await;
+        let error = create_account(&ca.settings(), &[1; 32], before, &hint)
+            .await
+            .err()
+            .expect("the fake refuses accounts");
+        assert!(error.to_string().contains("rateLimited"), "{error}");
         let until = hint.take().expect("a hint");
         assert!(until >= before + 3600 && until <= before + 3610, "{until}");
+        assert_eq!(ca.account_requests(), 1);
+    }
+
+    /// Review L7: the directory names every other URL, and the transport
+    /// won't follow one off the directory's https origin.
+    #[tokio::test]
+    async fn the_transport_refuses_urls_off_the_directorys_origin() {
+        let transport = ReqwestTransport::new(&settings(None), RetryAfterHint::default()).unwrap();
+        for target in [
+            "http://127.0.0.1:1/dir",
+            "https://169.254.169.254/latest",
+            "https://127.0.0.1:2/dir",
+        ] {
+            let request = axum::http::Request::get(target)
+                .body(BodyWrapper::default())
+                .unwrap();
+            let error = instant_acme::HttpClient::request(&transport, request)
+                .await
+                .err()
+                .expect(target);
+            assert!(error.to_string().contains("origin"), "{target}: {error}");
+        }
     }
 
     #[test]
@@ -324,6 +377,7 @@ mod tests {
             sealed_credentials: crate::sesame::crypto::wrap_key(&[1; 32], b"{}", "something-else")
                 .unwrap(),
             created_at_unix: 0,
+            contact: "ops@example.com".to_string(),
         };
         let error = open_account(
             &settings(None),
@@ -345,6 +399,7 @@ mod tests {
             sealed_credentials: crate::sesame::crypto::wrap_key(&[1; 32], b"{}", ACCOUNT_WRAP_INFO)
                 .unwrap(),
             created_at_unix: 0,
+            contact: "ops@example.com".to_string(),
         };
         let error = open_account(
             &settings(None),

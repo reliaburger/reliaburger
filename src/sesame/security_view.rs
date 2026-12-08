@@ -45,7 +45,18 @@ pub struct SecurityView {
     /// the settings, and the certificates with their sealed keys, which the
     /// node unseals with the cluster wrapping key as a voter does. Only the
     /// leader talks to the CA, so the account stays in council state.
-    pub acme: crate::wrapper::acme::AcmeState,
+    /// `None` when the node said it already holds this generation of it, so
+    /// a hundred workers don't download every certificate every five
+    /// seconds (review M7).
+    pub acme: Option<crate::wrapper::acme::AcmeState>,
+}
+
+/// The query a node sends with its view request: the ACME generation it
+/// already holds.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SecurityViewQuery {
+    /// [`crate::wrapper::acme::AcmeState::generation`] of the node's copy.
+    pub acme_generation: Option<u64>,
 }
 
 /// The leader's side: read the state linearizably, so a deposed leader can't
@@ -54,6 +65,7 @@ pub struct SecurityView {
 pub async fn issue_view(
     council: &CouncilNode,
     peer: &TlsPeerCertificate,
+    query: &SecurityViewQuery,
 ) -> Result<SecurityView, RenewalError> {
     let state = council
         .security_state_confirmed(crate::council::LEADER_CONFIRMATION)
@@ -63,7 +75,11 @@ pub async fn issue_view(
     // Read after the leadership proof, so the blocks are at least as fresh
     // as the security state they go with.
     let (permissions, acme) = council
-        .read_desired(|desired| (desired.permissions.clone(), desired.acme.node_view()))
+        .read_desired(|desired| {
+            let acme = (query.acme_generation != Some(desired.acme.generation))
+                .then(|| desired.acme.node_view());
+            (desired.permissions.clone(), acme)
+        })
         .await;
     Ok(SecurityView {
         compatibility: crate::compatibility::CURRENT,
@@ -141,8 +157,13 @@ impl SecurityViewClient {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|error| format!("security view HTTP client: {error}"))?;
+        // The ACME generation this node holds, so an unchanged ACME state
+        // isn't sent again.
+        let acme_generation = council.acme_updates().borrow().generation;
         let response = http
-            .get(format!("https://{address}/v1/cluster/security-view"))
+            .get(format!(
+                "https://{address}/v1/cluster/security-view?acme_generation={acme_generation}"
+            ))
             .send()
             .await
             .map_err(|error| error.to_string())?;

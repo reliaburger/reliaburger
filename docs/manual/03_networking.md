@@ -269,7 +269,10 @@ node answers on port 80, and stores the certificate in council state, so
 every node serves it. Until it's issued, and while orders fail, the host is
 served the cluster CA's certificate, so clients see a warning, not an outage.
 The host must be a DNS name whose address is one of your nodes, with
-port 80 reachable from the internet.
+port 80 reachable from the internet. The ingress listens on IPv4 only, so
+give the host no AAAA record, or one that points at your nodes, or a CA
+validating over IPv6 fails. CAs that need external account binding
+(ZeroSSL, Google) aren't supported yet.
 
 Set it up in the `[ingress]` section of the council nodes' `node.toml`,
 before the cluster starts; the leader copies it into the cluster once, and

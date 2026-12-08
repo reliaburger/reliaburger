@@ -318,6 +318,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "acme-no-account",
+        severities: CRITICAL,
+        meaning: "the cluster's leader can't create or open its ACME account, so no tls = \"acme\" host gets a certificate",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "acme-no-certificate",
         severities: CRITICAL,
         meaning: "a tls = \"acme\" host has no certificate from the CA and its last order failed, so clients are served the cluster CA's certificate and warn",

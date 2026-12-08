@@ -701,14 +701,23 @@ pub fn acme_host(ingress: &IngressSpec) -> Result<String, String> {
 
 /// The hosts of every `tls = "acme"` route in `ingresses`, as the leader
 /// orders certificates for them. Routes that don't validate are skipped:
-/// apply refused them, so none should be here.
+/// apply refused them, so none should be here. A host that also has a
+/// `tls = "explicit"` route is served the operator's pair, which outranks
+/// ACME, so no certificate is ordered for it (review L10).
 pub fn acme_hosts<'a>(
     ingresses: impl IntoIterator<Item = &'a IngressSpec>,
 ) -> std::collections::BTreeSet<String> {
+    let ingresses: Vec<&IngressSpec> = ingresses.into_iter().collect();
+    let explicit: std::collections::BTreeSet<String> = ingresses
+        .iter()
+        .filter(|ingress| TlsMode::parse(ingress.tls.as_deref()) == Ok(TlsMode::Explicit))
+        .map(|ingress| normalise_host(&ingress.host))
+        .collect();
     ingresses
         .into_iter()
         .filter(|ingress| TlsMode::parse(ingress.tls.as_deref()) == Ok(TlsMode::Acme))
         .filter_map(|ingress| acme_host(ingress).ok())
+        .filter(|host| !explicit.contains(host))
         .collect()
 }
 
@@ -1703,6 +1712,28 @@ mod tests {
         assert_eq!(table.certificate_mode("public.com"), Some(TlsMode::Acme));
         assert_eq!(table.certificate_mode("both.com"), Some(TlsMode::Explicit));
         assert_eq!(table.certificate_mode("unknown.com"), None);
+    }
+
+    /// Review L10: a host whose `explicit` route outranks its `acme` one is
+    /// never ordered for.
+    #[test]
+    fn acme_hosts_leave_out_hosts_an_explicit_route_outranks() {
+        let specs: Vec<IngressSpec> = [
+            ("public.com", "/", "acme"),
+            ("both.com", "/api", "acme"),
+            ("Both.com", "/", "explicit"),
+            ("cluster.com", "/", "cluster"),
+        ]
+        .into_iter()
+        .map(|(host, path, tls)| IngressSpec {
+            tls: Some(tls.to_string()),
+            ..spec_with_path(host, path)
+        })
+        .collect();
+        assert_eq!(
+            acme_hosts(specs.iter()).into_iter().collect::<Vec<_>>(),
+            ["public.com"]
+        );
     }
 
     /// The TLS resolver keeps the handle it took at bind time, so a rebuild

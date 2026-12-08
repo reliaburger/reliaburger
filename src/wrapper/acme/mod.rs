@@ -16,6 +16,8 @@
 //!   listener on every node.
 
 pub mod client;
+#[cfg(test)]
+pub(crate) mod fake_ca;
 pub mod order;
 pub mod schedule;
 pub mod serving;

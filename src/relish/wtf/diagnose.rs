@@ -1791,6 +1791,26 @@ fn check_acme(inputs: &WtfInputs, report: &mut WtfReport) {
     };
     let mut found = false;
     let mut routed = 0;
+    if let Some(failing) = &acme.account_failing
+        && acme.hosts.iter().any(|host| host.routed)
+    {
+        found = true;
+        report.critical.push(WtfFinding {
+            id: "acme-no-account".to_string(),
+            title: "the cluster has no account with its ACME CA".to_string(),
+            details: vec![format!(
+                "creating or opening it failed {} time(s) in a row: {}",
+                failing.failures, failing.last_error
+            )],
+            suggestion: "check acme_directory and acme_contact with `relish acme`: the CA \
+                         refuses some contacts (example.com addresses, say), and the leader \
+                         needs the cluster master key to seal the account; fix them with \
+                         `relish acme --set node.toml`"
+                .to_string(),
+            correlated_events: Vec::new(),
+            affected_resource: "acme.account".to_string(),
+        });
+    }
     for host in acme.hosts.iter().filter(|host| host.routed) {
         routed += 1;
         let Some(certificate) = &host.certificate else {
@@ -3417,6 +3437,8 @@ pub(super) mod tests {
         inputs.cluster.acme = available(AcmeStatus {
             settings: None,
             account_url: None,
+            account_failing: None,
+            ca_paused: None,
             hosts: vec![
                 host("ordering.example.com", None, None),
                 host("broken.example.com", None, Some(failing())),
@@ -3487,9 +3509,27 @@ pub(super) mod tests {
         inputs.cluster.acme = available(AcmeStatus {
             settings: None,
             account_url: None,
+            account_failing: None,
+            ca_paused: None,
             hosts: vec![host("fresh.example.com", Some(certificate(10)), None)],
         });
         assert!(diagnose(&inputs).ok.iter().any(|ok| ok.id == "acme"));
+
+        // Review M4: an account that can't be made is its own critical
+        // finding, not a host whose "first order is still running".
+        inputs.cluster.acme = available(AcmeStatus {
+            settings: None,
+            account_url: None,
+            account_failing: Some(failing()),
+            ca_paused: None,
+            hosts: vec![host("ordering.example.com", None, None)],
+        });
+        let report = diagnose(&inputs);
+        assert_eq!(
+            ids(&report.critical),
+            [("acme-no-account".to_string(), "acme.account".to_string())]
+        );
+        assert!(!report.ok.iter().any(|ok| ok.id == "acme"));
     }
 
     #[test]
