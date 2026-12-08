@@ -6324,6 +6324,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings",
+          "binary": "reliaburger::placement",
+          "test": "wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-losing_the_leader_node_places_only_its_replica_on_the_survivors",
           "binary": "reliaburger::placement",
           "test": "losing_the_leader_node_places_only_its_replica_on_the_survivors",
