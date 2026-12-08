@@ -80,6 +80,8 @@ SOLVER_META = {
     "completion_tokens": "output tokens over the whole session",
     "num_turns": "how many turns the model took: Claude Code's num_turns, or one per request "
                  "a local model answered",
+    "max_turns": "the most turns the session was allowed, if it had a cap",
+    "stop": "why the session ended; max_turns when the cap ended it",
     "cost_usd": "what the session cost in US dollars, as the client or provider reported it",
     "cost_source": "whose figure cost_usd is, such as Claude Code's total_cost_usd",
     "list_cost_usd": "the session's cost worked out from its token counts at the provider's "
@@ -346,6 +348,23 @@ def _int_or_none(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def turn_cap(meta):
+    """The turn cap a session ran with, and whether it stopped there.
+
+    The local-model wrapper reports its cap as `max_turns` and stops with
+    `stop` "max_turns"; Claude Code has no cap unless one is passed, and
+    reports reaching one as the result subtype "error_max_turns". Whether
+    a session stopped at its cap is unknown (None) when it names no cap and
+    didn't report reaching one.
+    """
+    cap = _int_or_none(meta.get("max_turns"))
+    if cap == 0:
+        cap = None
+    if meta.get("stop") == "max_turns" or meta.get("result_subtype") == "error_max_turns":
+        return cap, True
+    return cap, (False if cap is not None else None)
+
+
 def _number_or_none(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
         return None
@@ -418,6 +437,8 @@ def build_run(run, pass_dir):
             "cache_write": _int_or_none(meta.get("cache_write_tokens")),
         },
         "num_turns": _int_or_none(meta.get("num_turns")),
+        "max_turns": turn_cap(meta)[0],
+        "turn_capped": turn_cap(meta)[1],
         "effort": _string_or_none(meta.get("effort")),
         "budget_usd": _number_or_none(meta.get("budget_usd")),
         "cost_usd": _number_or_none(meta.get("cost_usd")),
@@ -441,9 +462,11 @@ def summarise(runs):
     summary = {}
     for run in runs:
         row = summary.setdefault(run["scenario"], {"runs": 0, **{o: 0 for o in OUTCOMES},
+                                                   "turn_capped": 0,
                                                    "_seconds": [], "_runs": []})
         row["runs"] += 1
         row[run["outcome"]] += 1
+        row["turn_capped"] += 1 if run["turn_capped"] else 0
         row["_runs"].append(run)
         if run["outcome"] != "error" and run["seconds"] is not None:
             row["_seconds"].append(run["seconds"])

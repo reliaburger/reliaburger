@@ -7224,6 +7224,15 @@ name. Thinking is left to the server's `--reasoning` unless
 `GYM_LOCAL_THINK` says otherwise, in which case it goes to the chat template
 as `enable_thinking`.
 
+The turn limit is the wrapper's, not the model's, so it's a setting of the
+benchmark and has to be reported like one. It was 30 until the benchmark's
+first full pass (#1679), where the local model's median Reliaburger session
+took 31 turns and two report runs stopped before they drafted the report
+(#2800). The default is 60 now, `gym.py bench --max-turns` sets it, and
+every run in `benchmark.json` carries `max_turns` and `turn_capped`, so a
+result says what it was allowed as well as what it did. The comparison
+record counts the runs a cap cut off, cell by cell.
+
 On Kubernetes the question is fairness, so the solver gets exactly what
 Claude Code gets there. Its MCP server is `kubernetes-mcp-server`, started
 through the recording shim with the config `claude_code.k8s_mcp_config`

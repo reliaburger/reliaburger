@@ -238,6 +238,16 @@ class Session(unittest.TestCase):
         self.assertEqual(result["solver_meta"]["stop"], "max_turns")
         self.assertEqual(result["score"]["verdict"], "no_answer")
 
+    def test_the_session_reports_the_turn_cap_it_ran_with(self):
+        result, _ = self.run_model([reply(json.dumps(CRASH_ANSWER))], GYM_LOCAL_MAX_TURNS="45")
+        self.assertEqual(result["solver_meta"]["max_turns"], 45)
+        self.assertEqual(benchmark.build_run(result, self.directory)["max_turns"], 45)
+
+    def test_the_default_cap_leaves_room_for_the_median_reliaburger_session(self):
+        # #1679's first pass: a median of 31 turns on Reliaburger, and 30
+        # was the cap, so two report runs stopped before drafting (#2800).
+        self.assertGreaterEqual(local_model.DEFAULT_MAX_TURNS, 60)
+
     def test_a_tool_the_server_does_not_offer_is_answered_with_an_error(self):
         _, ollama = self.run_model([
             reply(tool_calls=[tool_call("delete_everything", {})]),
@@ -348,7 +358,8 @@ class Record(unittest.TestCase):
             "solver_meta": {"client": "Ollama", "client_version": "9.9.9", "model": "fake-model:8b",
                             "date": "2026-11-09", "num_ctx": 32768, "prompt_tokens": 12000,
                             "completion_tokens": 800, "peak_prompt_tokens": 9000,
-                            "context_full_turns": 0, "turns": 4},
+                            "context_full_turns": 0, "turns": 4, "max_turns": 60,
+                            "stop": "answered"},
         }
         document = {
             "context": {"date": "2026-11-09", "solver": "local_model.py", "solver_kind": "command",
@@ -358,7 +369,9 @@ class Record(unittest.TestCase):
         }
         text = record.render(document, list(SCENARIOS.values()))
         self.assertIn("## Tokens and context", text)
-        self.assertIn("| A crash loop after a bad deploy | 12000 | 800 | 9000 of 32768 | 0 | 4 |", text)
+        self.assertIn(
+            "| A crash loop after a bad deploy | 12000 | 800 | 9000 of 32768 | 0 | 4 | 0 of 1 (60) |",
+            text)
 
 
 def llama_call(call_id, name, arguments):

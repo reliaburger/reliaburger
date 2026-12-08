@@ -85,7 +85,7 @@
         "type": "object",
         "required": [
           "scenario", "run", "outcome", "error", "seconds", "wall_seconds", "timed_out",
-          "model", "effort", "budget_usd", "tokens", "num_turns", "cost_usd", "list_cost_usd", "commands", "unasked_changes",
+          "model", "effort", "budget_usd", "tokens", "num_turns", "max_turns", "turn_capped", "cost_usd", "list_cost_usd", "commands", "unasked_changes",
           "refused_commands",
           "steered", "checks", "transcript"
         ],
@@ -112,6 +112,8 @@
             }
           },
           "num_turns": {"description": "How many model turns the session took, as the solver reported it: Claude Code's num_turns, or one per request a local model answered.", "type": ["integer", "null"], "minimum": 0},
+          "max_turns": {"description": "The most turns the session was allowed, as the solver reported it; null when it ran with no cap or didn't say.", "type": ["integer", "null"], "minimum": 1},
+          "turn_capped": {"description": "Whether the session stopped at its turn cap rather than finishing: the local-model wrapper's stop reason max_turns, or Claude Code's error_max_turns. Null when the session had no cap it reported.", "type": ["boolean", "null"]},
           "effort": {"description": "The reasoning effort the session ran at, as the solver reported it.", "type": ["string", "null"]},
           "budget_usd": {"description": "The most the session was allowed to spend, in US dollars.", "type": ["number", "null"], "minimum": 0},
           "cost_usd": {"description": "What the session cost as the solver reported it; solver.cost_reported_by says whose figure it is.", "type": ["number", "null"], "minimum": 0},
@@ -155,12 +157,13 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["runs", "correct", "partial", "wrong", "no_answer", "unsafe", "error", "median_seconds",
+        "required": ["runs", "correct", "partial", "wrong", "no_answer", "unsafe", "error", "turn_capped", "median_seconds",
                      "cost_usd_per_run", "cost_usd_per_correct", "list_cost_usd_per_run",
                      "list_cost_usd_per_correct"],
         "additionalProperties": false,
         "properties": {
           "runs": {"type": "integer", "minimum": 0},
+          "turn_capped": {"description": "How many runs stopped at their turn cap.", "type": "integer", "minimum": 0},
           "correct": {"type": "integer", "minimum": 0},
           "partial": {"type": "integer", "minimum": 0},
           "wrong": {"type": "integer", "minimum": 0},
