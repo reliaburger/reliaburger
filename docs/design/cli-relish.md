@@ -1330,8 +1330,11 @@ Drafts a redacted bug report for a human to post; it never posts. The
 Runs a command inside a running instance of an app, on the node that runs
 it, which enters the container's namespaces (or, for a host app, the app's
 own environment) and executes it. Takes a **bare app name** and the command
-as trailing arguments (no `--` separator is required, but a flag after the
-app name belongs to the command); `--namespace` scopes the lookup.
+as trailing arguments, and at least one is required (a usage error
+otherwise). No `--` separator is required, but until the command's first
+word a flag is still relish's (`relish exec web -i cat`); after `--`, or
+after that first word, everything belongs to the command. `--namespace`
+scopes the lookup.
 
 **Which instance.** `--instance NAME` names one. Without it, relish uses the
 node it's connected to when that node runs a running instance of the app,

@@ -515,8 +515,10 @@ prints a failed envelope with `"command": "local status"` and `error.code`
 
 `relish exec` exits with the remote command's own exit code, so
 `relish exec web ls /ready` works in a shell `if`. It exits `1` when it
-can't run the command at all, with an `error:` line on stderr, and when a
-signal killed the command, with a line saying so. It exits `130` when you end
+can't run the command at all, with an `error:` line on stderr (no running
+instance, a refused token), when the command doesn't exist in the instance,
+and when a signal killed the command, with a line saying so. A missing
+command is a usage error, exit `2`. It exits `130` when you end
 a session without a terminal with Ctrl-C. With `-o json` it prints at most
 1 MiB of the command's output; longer output is cut and ends with the line
 `[output cut at 1 MiB]`. A session streams everything.
@@ -525,7 +527,7 @@ a session without a terminal with Ctrl-C. With `-o json` it prints at most
 |---|---|
 | `-i`, `--interactive` | Send your stdin to the command; its end is the command's end of input |
 | `-t`, `--tty` | Give the command a terminal of your terminal's size; with `-i`, your terminal goes raw for the session. Needs stdin to be a terminal |
-| `--instance NAME` | Run in this instance. Without it: an instance on the node you're connected to, or else on the lowest-named node with one |
+| `--instance NAME` | Run in this instance, by its full id (`default__web-1`). Without it: an instance on the node you're connected to, or else on the lowest-named node with one |
 | `--namespace NS` | The app's namespace (default `default`) |
 
 With `-o json` or `-o yaml`, every `relish exec` outcome is an agent
@@ -622,7 +624,7 @@ See [deploy an app](01_deploy-an-app.md) and [writing a controller](15_writing-a
 - `relish status`: Is the cluster all right? One screen: a verdict, then one line per part of the cluster with the command that lists the detail
 - `relish apps [NAME]`: List apps with their state, problems first; with NAME, that app's instances
 - `relish inspect <NAME>`: Show every instance of an app across the cluster, with its node
-- `relish exec <APP> [COMMAND]...`: Run a command inside a running instance, streaming its output, and exit with its exit code. `-it` gives it your terminal: `relish exec -it web -- sh` is a shell
+- `relish exec <APP> <COMMAND>...`: Run a command inside a running instance, streaming its output, and exit with its exit code. `-it` gives it your terminal: `relish exec -it web -- sh` is a shell
 - `relish deploy <PATH>`: Trigger a rolling deploy for an app
 - `relish cancel-deploy <OPERATION_ID>`: Cancel a node-local deploy and wait for its current work to finish
 - `relish history <APP>`: Show deploy history for an app, from every node
