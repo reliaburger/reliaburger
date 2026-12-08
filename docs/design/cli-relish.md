@@ -1138,8 +1138,11 @@ time-filtered record.
 
 **`relish path <app> --to <app|host> [--count N]`**
 
-End-to-end connectivity diagnosis. Relish finds a running source instance and
-calls `POST /v1/path` on that node. Bun runs only fixed probe scripts; request
+End-to-end connectivity diagnosis. Relish finds a node with a running source
+instance, by the rule `relish exec` and `relish port-forward` share (the node
+it's connected to when that node runs one, and otherwise the lowest-named node
+that does; `relish::node_choice`, #2682), and calls `POST /v1/path` on that
+node. Bun runs only fixed probe scripts; request
 values become positional arguments and never shell syntax. The source image
 must provide a POSIX `sh`, `nslookup` and `nc` for every observation to run.
 The response (schema version 2) contains five steps:

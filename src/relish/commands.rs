@@ -955,7 +955,7 @@ async fn exec_streaming(
         });
     }
     let target =
-        super::path_cmd::find_exec_client(client, app, namespace, options.instance.as_deref())
+        super::node_choice::exec_client(client, app, namespace, options.instance.as_deref())
             .await?;
     let parameters = crate::bun::exec_wire::SessionParameters {
         command: command.to_vec(),
@@ -984,7 +984,7 @@ async fn exec_with_client(
 ) -> Result<super::CommandOutcome, RelishError> {
     // The entry node only runs its own instances; exec on the node that
     // runs this app (through the entry node's relay on a laptop cluster).
-    let target = super::path_cmd::find_exec_client(client, app, namespace, instance).await?;
+    let target = super::node_choice::exec_client(client, app, namespace, instance).await?;
     let answer = target
         .exec_in(app, namespace, command, instance, None)
         .await?;

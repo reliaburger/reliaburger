@@ -55,6 +55,7 @@ pub mod manual;
 pub mod mcp;
 pub mod metrics_cmd;
 pub mod netboot;
+pub(crate) mod node_choice;
 pub mod nodes_cmd;
 pub mod os;
 pub mod output;
