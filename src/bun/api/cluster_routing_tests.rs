@@ -151,6 +151,7 @@ fn spawn_fake_agent(
                     let nodes = members
                         .iter()
                         .map(|member| crate::bun::agent::NodeStatus {
+                            unreachable_since_unix_ms: None,
                             node_id: member.clone(),
                             address: String::new(),
                             api_address: None,

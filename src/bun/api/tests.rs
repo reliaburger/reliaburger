@@ -7687,6 +7687,56 @@ async fn a_member_back_from_down_counts_as_newly_joined() {
     );
 }
 
+/// #2826: a member is unreachable from the first refresh that finds it
+/// suspect; going on to dead doesn't restart the clock, being reaped keeps
+/// it, and coming back alive clears it.
+#[tokio::test]
+async fn a_member_is_unreachable_since_it_was_first_seen_not_alive() {
+    use crate::mustard::state::NodeState::{Alive, Dead, Suspect};
+    let known = KnownMembers::default();
+    let start = std::time::Instant::now();
+    let at = |seconds| start + std::time::Duration::from_secs(seconds);
+    let none = Default::default();
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Alive)],
+            &none,
+            at(0),
+        )
+        .await;
+    assert!(known.unreachable_since().await.is_empty());
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Suspect)],
+            &none,
+            at(10),
+        )
+        .await;
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Dead)],
+            &none,
+            at(20),
+        )
+        .await;
+    // Gossip reaps it: it's remembered as dead, still since the suspicion.
+    known
+        .refresh(vec![roster_member("w1", Alive)], &none, at(80))
+        .await;
+    assert_eq!(
+        known.unreachable_since().await,
+        [(crate::meat::NodeId::new("w2"), at(10))]
+    );
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Alive)],
+            &none,
+            at(90),
+        )
+        .await;
+    assert!(known.unreachable_since().await.is_empty());
+}
+
 /// #1499: `relish logs-export` copies a node's archive to the operator's
 /// machine through these two routes. The listing names each Parquet file
 /// with its size and SHA-256, the file route serves those exact bytes, and
@@ -9833,6 +9883,7 @@ async fn nodes_endpoint_advertises_only_resolved_peer_api_addresses() {
                 ["one", "guessed", "unknown"]
                     .into_iter()
                     .map(|id| super::super::agent::NodeStatus {
+                        unreachable_since_unix_ms: None,
                         node_id: id.to_string(),
                         address: "127.0.0.1:7946".to_string(),
                         api_address: None,

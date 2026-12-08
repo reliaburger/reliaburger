@@ -402,6 +402,7 @@ mod tests {
 
     fn member(node_id: &str, state: &str, is_leader: bool) -> NodeStatus {
         NodeStatus {
+            unreachable_since_unix_ms: None,
             node_id: node_id.to_string(),
             address: "127.0.0.1:7946".to_string(),
             api_address: None,
