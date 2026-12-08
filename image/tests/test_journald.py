@@ -17,9 +17,11 @@ settings, the unit and the script, with a stub `systemctl`.
 
 import os
 import re
+import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -143,19 +145,49 @@ esac
 }
 
 
+# How long a run may take before the test calls it hung: a guard against a
+# wedged script, not a bound on how fast it runs, which on a shared CI
+# runner under load can be seconds (#2804).
+HANG_GUARD_SECONDS = 30
+# How long a killed script's group may take to empty before the stub
+# directory is removed anyway (see kill_group).
+ZOMBIE_GRACE_SECONDS = 5
+
+
 class JournalSyncScript(unittest.TestCase):
-    def run_script(self, states, timeout=20):
-        with tempfile.TemporaryDirectory() as stub_dir:
-            for name, body in STUBS.items():
-                path = Path(stub_dir) / name
-                path.write_text("#!/bin/sh\n" + body)
-                path.chmod(0o755)
-            (Path(stub_dir) / "states.txt").write_text("\n".join(states) + "\n")
-            env = dict(os.environ, STUB_DIR=stub_dir, PATH=f"{stub_dir}:{os.environ['PATH']}")
-            result = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True,
-                                    text=True, timeout=timeout)
-            calls = (Path(stub_dir) / "calls.log").read_text().splitlines()
-        return result, calls
+    def start_script(self, states):
+        """Start the script against fresh stubs; return the process and its stub directory.
+
+        The script runs in its own process group, and a cleanup kills that
+        whole group before the stub directory is removed, so a script still
+        running, or a stub it started, can neither write into the directory
+        while it's deleted nor outlive the test (#2804). Cleanups run last in,
+        first out: the kill is registered after the directory's removal, so
+        it runs first.
+        """
+        stub_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(stub_dir.cleanup)
+        stubs = Path(stub_dir.name)
+        for name, body in STUBS.items():
+            path = stubs / name
+            path.write_text("#!/bin/sh\n" + body)
+            path.chmod(0o755)
+        (stubs / "states.txt").write_text("\n".join(states) + "\n")
+        (stubs / "calls.log").touch()
+        env = dict(os.environ, STUB_DIR=str(stubs), PATH=f"{stubs}:{os.environ['PATH']}")
+        process = subprocess.Popen(["sh", str(SCRIPT)], env=env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(kill_group, process)
+        return process, stubs
+
+    def run_script(self, states):
+        process, stubs = self.start_script(states)
+        try:
+            stdout, stderr = process.communicate(timeout=HANG_GUARD_SECONDS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"journal-sync hadn't finished after {HANG_GUARD_SECONDS} s")
+        result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+        return result, (stubs / "calls.log").read_text().splitlines()
 
     def test_it_syncs_every_second_until_the_check_passes(self):
         result, calls = self.run_script(["inactive", "activating", "activating", "active"])
@@ -185,9 +217,57 @@ class JournalSyncScript(unittest.TestCase):
         self.assertEqual(result.stderr, "")
 
     def test_a_check_that_never_finishes_keeps_it_syncing(self):
-        # That's the boot whose journal matters.
-        with self.assertRaises(subprocess.TimeoutExpired):
-            self.run_script(["activating"], timeout=2)
+        # That's the boot whose journal matters. The stub sleep returns at
+        # once, so the rounds come as fast as the runner allows: wait for a
+        # few whole ones, however long they take, rather than for a time.
+        process, stubs = self.start_script(["activating"])
+        sync = "kill --kill-whom=main --signal=SIGRTMIN+1 systemd-journald.service"
+        rounds = ["show activating", sync, "sleep 1"]
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
+        calls = []
+        while calls[:3 * len(rounds)] != 3 * rounds:
+            self.assertIsNone(process.poll(), "journal-sync stopped while the check still ran")
+            if time.monotonic() > deadline:
+                self.fail(f"journal-sync made {len(calls)} calls in {HANG_GUARD_SECONDS} s: {calls[:9]}")
+            time.sleep(0.05)
+            calls = (stubs / "calls.log").read_text().splitlines()
+        self.assertIsNone(process.poll(), "journal-sync stopped while the check still ran")
+
+    def test_a_script_still_running_when_its_test_ends_leaves_nothing_behind(self):
+        # The cleanup that #2804 found racing a running script: its stubs
+        # wrote into the directory while it was removed.
+        process, stubs = self.start_script(["activating"])
+        deadline = time.monotonic() + HANG_GUARD_SECONDS
+        while not (stubs / "calls.log").read_text():
+            self.assertIsNone(process.poll())
+            self.assertLess(time.monotonic(), deadline, "journal-sync never called systemctl")
+            time.sleep(0.01)
+        self.doCleanups()
+        self.assertFalse(stubs.exists())
+        self.assertIsNotNone(process.returncode)
+
+
+def kill_group(process):
+    """Kill the process group `process` leads, and wait until it's gone."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        # Already gone (EPERM: macOS, for a group of zombies).
+        pass
+    process.communicate()
+    # The script's own stubs are in its group too, and may outlive it by a
+    # moment; once the group is empty nothing can write into the stub
+    # directory. A killed process is gone in milliseconds, but Linux still
+    # counts a zombie stub until init reaps it, which in a container without
+    # a reaping init is never, hence the bound; macOS answers EPERM for a
+    # group left with only zombies. A zombie writes nothing.
+    deadline = time.monotonic() + ZOMBIE_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(process.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.01)
 
 
 if __name__ == "__main__":
