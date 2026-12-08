@@ -1086,7 +1086,9 @@ impl<G: Grill> WorkloadSupervisor<G> {
             instance.state = instance.state.transition_to(new_state)?;
             // Only a startup that never passed a probe goes to Stopping.
             // The agent's cleanup kills it, and `maybe_restart` then marks
-            // it Failed instead of restarting it.
+            // it Failed instead of restarting it, unless the agent finds it
+            // still had no workload identity and names that cause instead
+            // (#2756).
             if new_state == ContainerState::Stopping {
                 instance.retry_pending = true;
                 instance.restart_cause = Some(crate::bun::restart::RestartCause::NeverHealthy);

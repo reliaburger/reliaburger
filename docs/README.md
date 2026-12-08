@@ -17,7 +17,10 @@ attestation that anyone can check with `gh attestation verify`, and the macOS `r
 notarised ([checks a stranger can run](releasing.md#checks-a-stranger-can-run)).
 The limits below are the ones 0.3.5 ships with; the [changelog](../CHANGELOG.md)
 says what changed in each release, and the [roadmap](roadmap.md) tracks
-what comes after it. The [feature status page](https://reliaburger.com/features)
+what comes after it: next is 0.3.6, with the fixes its freeze found, a
+release gate that exercises more features, interactive `relish exec`,
+port-forwarding to an instance, Compose import and a configuration export that
+crosses a format bump. The [feature status page](https://reliaburger.com/features)
 rates every feature Ready, Beta, Alpha or Planned, with its restrictions and open
 issues; its source is [features.toml](features.toml).
 
@@ -64,8 +67,8 @@ workload reads with `envFrom` is copied into its `env`; any other ConfigMap,
 and every Secret, only gets a warning, so those values move into `env` or
 `config_file` by hand.
 `relish import` writes the equivalent TOML if you'd rather keep that, and
-`--strict` fails a CI run on anything it couldn't convert exactly. It reads a
-Docker Compose file too, naming every key it approximated or dropped
+`--strict` fails a CI run on anything it couldn't convert exactly. From
+0.3.6 it reads a Docker Compose file too, naming every key it approximated or dropped
 ([coming from Compose](manual/09_kubernetes.md#coming-from-compose)).
 
 **Clustering without etcd.** Nodes find each other and detect failure with SWIM
@@ -109,6 +112,12 @@ the release gate doesn't exercise it).
 **Tenants kept apart.** Namespaces can't reach each other, at a virtual IP or
 at a real address, unless an app or job's `allow_from` lets a named caller
 in, and egress allowlists hold apps and jobs to the hosts they list.
+
+**A way in for operators.** `relish exec` runs a command inside an instance,
+and `relish port-forward shop/api 8080:80` tunnels a local port to one
+instance's port over the API connection, with your token and exec's
+authorisation, audited, and with nothing published or left behind on the node
+([networking](manual/03_networking.md#reaching-one-instance-from-your-machine)).
 
 **An audit log.** Each node keeps a durable, bounded log of who applied,
 deleted, exec'd, upgraded or broke what, and from where. `relish audit` reads

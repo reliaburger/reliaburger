@@ -93,7 +93,7 @@ Raft for leadership, capped at seven voters. SWIM gossip to spread the news. eBP
 
 - ### Small enough to hold in a context window.
 
-  Reliaburger has 8 resource kinds and 216 commands and subcommands, counted from the CLI’s own definitions, hidden ones included. A test fails when either number moves, so a new concept is a line in a pull request that someone has to agree with.
+  Reliaburger has 8 resource kinds and 217 commands and subcommands, counted from the CLI’s own definitions, hidden ones included. A test fails when either number moves, so a new concept is a line in a pull request that someone has to agree with.
 
 - ### Rules it can’t talk its way past.
 
@@ -571,9 +571,15 @@ What that line installs, released on 4 December 2026. An agent can set a cluster
 
 [Release notes](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5) 
 
+**0.3.6: Reliability and the everyday tools**
+
+In progress. The fixes its freeze found, a release gate that exercises about 30 more features, an interactive `relish exec`, port-forwarding to an instance, Compose import, and a configuration export that carries a cluster across a format bump.
+
+[Milestone](https://github.com/reliaburger/reliaburger/milestone/40) 
+
 **0.4.0: The front door**
 
-Next, after a pause to work on how the site and docs present the project. ACME certificates for the ingress, an ingress address that fails over between bare-metal nodes, TCP and exec health checks, interactive exec, port-forward and Compose import.
+Next, after 0.3.6. ACME certificates for the ingress, an ingress address that fails over between bare-metal nodes, and TCP and exec health checks with startup, readiness and restart told apart.
 
 [Milestone](https://github.com/reliaburger/reliaburger/milestone/13) 
 

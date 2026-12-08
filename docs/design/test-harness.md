@@ -178,7 +178,7 @@ vulnerabilities, unsoundness, yanked packages and unmaintained-package notices.
 The repository-local exception list names only reviewed findings whose affected
 API is unreachable or whose upstream has no compatible fix. Those exceptions
 aren't permanent configuration: `make audit` rejects all of them after the
-date in its recipe, 10 December 2026 today, forcing a new reachability and
+date in `AUDIT_REVIEW_DUE`, 10 February 2027 today, forcing a new reachability and
 upgrade review. GitHub Dependabot
 continues to track ecosystem advisories that RustSec doesn't carry.
 

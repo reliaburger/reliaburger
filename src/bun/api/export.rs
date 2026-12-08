@@ -47,7 +47,9 @@ pub(super) async fn cluster_export_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "a cluster's configuration lives in its council; this node is standalone"
+                "error": "a cluster's configuration lives in its council, and this node is \
+                          standalone, so there's nothing to export: apply the files you applied \
+                          to it to the new cluster instead"
             })),
         )
             .into_response();

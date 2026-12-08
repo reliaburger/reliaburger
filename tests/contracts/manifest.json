@@ -3616,6 +3616,33 @@
       ]
     },
     {
+      "id": "issue-2111-legacy-oci-owned_runc-a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+      "issue": 2111,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+          "binary": "reliaburger::owned_runc",
+          "test": "a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2689-legacy-oci-owned_runc-a_workload_that_exits_on_its_own_still_started",
       "issue": 2689,
       "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
@@ -7311,6 +7338,33 @@
       ]
     },
     {
+      "id": "issue-2754-a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
+      "issue": 2754,
+      "promise": "A drained, unready, retired or cordoned node is granted no new job chunks, so a cron run due during a drain runs on another ready node.",
+      "supported_paths": [
+        "Cron occurrence on a real three-node council while one node's readiness is degraded, as relish fault node-drain degrades it."
+      ],
+      "refused_paths": [
+        "Chunks the drained node already holds are not taken back; it is only granted nothing new."
+      ],
+      "boundaries": [
+        "Real multi-node consensus and readiness reporting in the declared gate are required."
+      ],
+      "cases": [
+        {
+          "id": "common-a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
+          "binary": "reliaburger::cluster_task_arrays",
+          "test": "a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_task_arrays.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-680-hung_worker_api_does_not_stall_other_nodes_arrays",
       "issue": 680,
       "promise": "One leader tick commits one Raft entry for every running array, and a worker whose API hangs delays only its own grants.",
@@ -9050,6 +9104,71 @@
       ],
       "boundaries": [
         "A caller on another node may still reach the stopped old instance (ECONNREFUSED) until its view drops it; holding the stop until remote withdrawal receipts arrive is not claimed."
+      ]
+    },
+    {
+      "id": "issue-2714-blue-green-switch-keeps-a-healthy-backend",
+      "issue": 2714,
+      "promise": "A blue-green switch, and the rollback after it, keeps a healthy backend for the service in every node's service view and ingress route throughout, with both replicas pinned to one node.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with each new spec written straight to the council"
+      ],
+      "cases": [
+        {
+          "id": "issue-2714-blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node",
+          "binary": "reliaburger::cluster_failover",
+          "test": "blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "Blue does not begin retiring until the committed catalogue names every green backend healthy, or the 30 s patience runs out."
+      ],
+      "boundaries": [
+        "The in-process cluster runs without durable discovery, so it never fences an execution; the order against the leader's fence is pinned by the agent tests in src/bun/agent/tests/cutover.rs, not by this case."
+      ]
+    },
+    {
+      "id": "issue-2748-rolling-retires-the-last-old-instance-once-routed",
+      "issue": 2748,
+      "promise": "A rolling update retires the last old instance on its node only once the committed catalogue names every healthy replacement it started, on this node and healthy, or the 30 s patience runs out, so the leader's fence never leaves the catalogue with no healthy backend.",
+      "supported_paths": [
+        "One agent rolling a real redeploy, with the catalogue modelled: the fence drops an old instance at its first release ask, and a replacement enters only through a report"
+      ],
+      "cases": [
+        {
+          "id": "issue-2748-a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed",
+          "binary": "reliaburger",
+          "test": "bun::agent::tests::cutover::a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/bun/agent/tests/cutover.rs"
+          ]
+        },
+        {
+          "id": "issue-2748-a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires",
+          "binary": "reliaburger",
+          "test": "bun::agent::tests::cutover::a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/bun/agent/tests/cutover.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The last old instance does not begin its release before the catalogue routes to the replacements, unless the patience runs out."
+      ],
+      "boundaries": [
+        "The in-process cluster runs without durable discovery and never fences, so no cluster case covers the fence; earlier old instances retire without the wait, and the restoration of an aborted rollout does not wait."
       ]
     },
     {

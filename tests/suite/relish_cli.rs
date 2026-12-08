@@ -744,6 +744,50 @@ fn import_refuses_a_compose_file_beside_another_file() {
     assert!(stderr.contains("one Compose file at a time"), "{stderr}");
 }
 
+/// #2110: someone arriving from Compose tries `relish lint compose.yaml`
+/// (or `apply`) first, and hears about `relish import`, not a TOML error.
+#[cfg(feature = "kubernetes")]
+#[test]
+fn lint_of_a_compose_file_says_to_import_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let compose = dir.path().join("compose.yaml");
+    std::fs::write(
+        &compose,
+        "name: shop\nservices:\n  web:\n    image: nginx:1.27\n",
+    )
+    .unwrap();
+
+    let output = run(&["lint", compose.to_str().unwrap()]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Docker Compose file"), "{stderr}");
+    assert!(stderr.contains("relish import -f FILE"), "{stderr}");
+}
+
+/// A file `relish import` can't read is named in the error.
+#[cfg(feature = "kubernetes")]
+#[test]
+fn import_names_a_file_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("compose.yaml");
+    let output = run(&["import", "-f", missing.to_str().unwrap()]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(missing.to_str().unwrap()), "{stderr}");
+}
+
+/// `secret encrypt` with something that isn't an age public key says which
+/// flag is wrong and where the key comes from.
+#[test]
+fn secret_encrypt_with_a_bad_public_key_names_the_flag() {
+    let output = run(&["secret", "encrypt", "--pubkey", "", "value"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid --pubkey value"), "{stderr}");
+    assert!(stderr.contains("relish secret pubkey"), "{stderr}");
+    assert!(!stderr.contains("cluster initialisation"), "{stderr}");
+}
+
 /// #1132: `export --strict` is the same CI gate as `import --strict`: a job
 /// whose egress rules Kubernetes can't carry must fail it, and the error says
 /// how many lines of each kind the report has.

@@ -59,6 +59,7 @@ class FakeMonitor:
         self.refused = set(refused)
         self.mute = mute
         self.extra = {}
+        self.stopping = False
         self.draw()
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(self.path)
@@ -74,6 +75,9 @@ class FakeMonitor:
             try:
                 connection, _ = self.server.accept()
             except OSError:
+                return
+            if self.stopping:
+                connection.close()
                 return
             with connection:
                 connection.sendall(BANNER)
@@ -102,6 +106,18 @@ class FakeMonitor:
                 connection.sendall(reply + PROMPT)
 
     def close(self):
+        """Stop serving, then close the socket. Closing it under a thread
+        blocked in `accept` doesn't wake the thread on Linux, and the
+        descriptor goes back to the pool: the next test's socket can take
+        its number, and a thread still about to call `accept` then serves
+        that test from this one's deleted directory (#2778). So wake the
+        thread with a connection of its own, wait for it to return, and
+        only then free the descriptor."""
+        if self.thread.is_alive():
+            self.stopping = True
+            with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX) as wake:
+                wake.connect(self.path)
+            self.thread.join(timeout=5)
         self.server.close()
 
 
@@ -150,6 +166,16 @@ class ConsoleTabsTest(unittest.TestCase):
         self.addCleanup(monitor.close)
         with self.assertRaises(socket.timeout):
             console_tabs.sendkey(monitor.path, "2", timeout_s=0.5)
+
+    def test_a_closed_monitor_serves_no_one(self):
+        # A serving thread that outlived its test once accepted on the next
+        # test's socket, which had taken the closed one's descriptor, and
+        # died drawing into a deleted directory (#2778).
+        monitor = FakeMonitor(self.directory)
+        self.addCleanup(monitor.close)
+        console_tabs.sendkey(monitor.path, "2")
+        monitor.close()
+        self.assertFalse(monitor.thread.is_alive())
 
     def test_sendkey_returns_once_qemu_prompts_after_the_command(self):
         monitor = FakeMonitor(self.directory)

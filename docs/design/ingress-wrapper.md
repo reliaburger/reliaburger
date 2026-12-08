@@ -253,6 +253,20 @@ Drain coordination is event-driven: Bun publishes a `DrainBackend { app, instanc
 > Close frame with 1001 Going Away, bounded by one second, then closes both
 > sockets (F08, #369). The splice copies bytes, not frames, so a deadline that
 > lands mid-frame leaves the client a protocol error instead of a clean close.
+>
+> **A backend on another node.** The node that runs a backend stops it after
+> its own drain (the app's `drain_timeout`) and after every other node's
+> withdrawal receipt, which it waits for five seconds at most
+> (`PRODUCER_RELEASE_PATIENCE`). An ingress node drains a remote backend for
+> `CONSUMER_DRAIN_TIMEOUT` (30 s), and sends its receipt only once that drain
+> finishes, so a WebSocket held the receipt back and the backend's node
+> stopped the instance under it: a bare EOF, not a Close (#2712). Each drain
+> entry therefore has a second token, `websockets`, a child of `terminate`
+> that the WebSocket splice watches. When the consumer view drops a backend
+> another node runs, the ingress node cancels it (`close_websockets`): its
+> WebSockets get Close 1001 at once, its HTTP requests keep the 30 s drain,
+> and the receipt follows when they finish. A backend this node runs keeps
+> the local rule: 1001 at its `drain_timeout` deadline.
 
 ---
 
@@ -646,7 +660,7 @@ When Wrapper receives a request with `Connection: Upgrade` and `Upgrade: websock
 3. Wrapper forwards the upgrade request to the backend.
 4. If the backend responds with `101 Switching Protocols`, Wrapper enters bidirectional byte-level proxying (no HTTP framing). Any other final status (a `401`, `403`, `429`, a redirect) is relayed to the client with its end-to-end headers and up to 64 KiB of its body, read within what is left of the 30 s handshake deadline (#2470). A connect failure, a handshake timeout, an unparsable head or another `1xx` status gets `502`.
 5. The connection is tracked as `is_websocket: true` in the connection tracker.
-6. WebSocket connections are long-lived. At a drain deadline the splice sends the client a Close 1001 (Going Away) frame, then closes both sockets (§5.5).
+6. WebSocket connections are long-lived. At a drain deadline the splice sends the client a Close 1001 (Going Away) frame, then closes both sockets (§5.5). A WebSocket to a backend on another node gets that Close as soon as this node withdraws the backend, since the other node stops it on its own clock (#2712).
 
 Wrapper doesn't inspect or modify WebSocket frames. It operates as a transparent TCP proxy after the upgrade handshake.
 
@@ -984,7 +998,7 @@ Routing table rebuilds (triggered by service map changes) are O(n) where n is th
 | Graceful drain completes | Start a slow request (5-second response time). Initiate drain. Verify the slow request completes. Verify DrainComplete is signaled after the response finishes. |
 | Drain timeout forces RST | Start a request that never completes (blocked server). Initiate drain with 2-second timeout. Verify the connection is RST after 2 seconds. Verify DrainComplete is signaled. |
 | No new requests to draining backend | Initiate drain on a backend. Send 100 new requests. Verify zero requests reach the draining backend. |
-| WebSocket drain sends Close frame *(planned, F08)* | Forced termination ships (§5.5) and `drain_deadline_closes_a_websocket_before_releasing_ownership` checks that the deadline closes a live WebSocket; sending Close 1001 before the close is the part still to build. |
+| WebSocket drain sends Close frame | `drain_deadline_closes_a_websocket_before_releasing_ownership` checks that the deadline sends a live WebSocket Close 1001, then closes it (F08). `closing_a_draining_backends_websockets_sends_close_1001_at_once` checks that `close_websockets` does the same inside a 30 s drain, and `durable_consumer_waits_for_http_and_websocket_release_then_recovers_receipt_retry` that withdrawing a remote backend closes its WebSockets but not its HTTP requests (#2712). |
 | Rolling deploy end-to-end | Deploy a new version of an app with 3 replicas. Send continuous traffic during the deploy. Verify zero failed requests (5xx responses). Verify all instances are eventually replaced. |
 
 ### 10.4 Rate Limiting

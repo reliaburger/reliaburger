@@ -179,6 +179,20 @@ pub enum AgentCommand {
         timeout: std::time::Duration,
         response: oneshot::Sender<Result<crate::grill::ExecOutput, BunError>>,
     },
+    /// Find the address a `relish port-forward` tunnel connects to: an
+    /// instance of the app on this node, and its port (#2111).
+    PortForwardTarget {
+        app_name: String,
+        namespace: String,
+        /// The instance asked for; the lowest-named running one if `None`.
+        instance: Option<String>,
+        /// The start the instance must still have, from an earlier answer.
+        generation: Option<u64>,
+        port: u16,
+        response: oneshot::Sender<
+            Result<crate::bun::port_forward::Resolved, crate::bun::port_forward::Refusal>,
+        >,
+    },
     /// Run the fixed Phase 15 connectivity probe from a local workload.
     Trace {
         request: crate::onion::trace::TraceRequest,
@@ -408,6 +422,7 @@ impl AgentCommand {
             AgentCommand::Logs { .. } => "logs",
             AgentCommand::FollowLogs { .. } => "follow_logs",
             AgentCommand::Exec { .. } => "exec",
+            AgentCommand::PortForwardTarget { .. } => "port_forward_target",
             AgentCommand::Trace { .. } => "trace",
             AgentCommand::Nodes { .. } => "nodes",
             AgentCommand::Council { .. } => "council",
@@ -702,6 +717,22 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         let _ = response.send(Err(error));
                     }
                 }
+            }
+            AgentCommand::PortForwardTarget {
+                app_name,
+                namespace,
+                instance,
+                generation,
+                port,
+                response,
+            } => {
+                let _ = response.send(self.resolve_forward_target(
+                    &app_name,
+                    &namespace,
+                    instance.as_deref(),
+                    generation,
+                    port,
+                ));
             }
             AgentCommand::Trace {
                 request,

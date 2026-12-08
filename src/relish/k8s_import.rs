@@ -135,7 +135,7 @@ pub fn import_kubernetes(files: &[PathBuf]) -> Result<ImportResult, RelishError>
     let mut all_resources = Vec::new();
 
     for file in files {
-        let content = std::fs::read_to_string(file)?;
+        let content = super::manifest::read_file(file)?;
         let resources = parse_multi_document_yaml(&content)?;
         all_resources.extend(resources);
     }

@@ -9364,7 +9364,7 @@ ones, command by command, each with the reason it lost.
 - **Answering through an MCP tool.** The research note pictured a
   `submit_diagnosis` tool. A file works for any solver, and the contract is
   the same JSON either way.
-- **A held-out set, mitigation scoring, more scenarios.** All in 0.4.2's part
+- **A held-out set, mitigation scoring, more scenarios.** All in 0.4.3's part
   two. Publishing every scenario means a model could be tuned to them; for a
   first cut, being able to read exactly what's tested matters more.
 - **Statistics.** Five runs per scenario gives a distribution you can read,

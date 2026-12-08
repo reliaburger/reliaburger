@@ -61,6 +61,7 @@ pub mod overrides;
 pub mod path_cmd;
 pub mod plan;
 pub mod policy_cmd;
+pub mod port_forward;
 pub mod proposal_cmd;
 pub mod quickstart;
 pub mod reader;
@@ -278,6 +279,11 @@ pub enum RelishError {
     #[error("invalid --{flag} value: {reason}")]
     InvalidFlag { flag: String, reason: String },
 
+    /// A positional argument (`TARGET`, `PORTS`) could not be parsed, or
+    /// couldn't be used as given.
+    #[error("invalid {argument}: {reason}")]
+    InvalidArgument { argument: String, reason: String },
+
     /// An app or namespace name the cluster couldn't hold, refused before it
     /// goes into a request's path.
     #[error(
@@ -339,6 +345,11 @@ pub enum RelishError {
     /// The API returned an error.
     #[error("API error (status {status}): {body}")]
     ApiError { status: u16, body: String },
+
+    /// A `relish port-forward` ended because its instance stopped or was
+    /// replaced.
+    #[error("the forward has closed: {reason}")]
+    PortForwardClosed { reason: String },
 
     /// `relish test --chaos` refused to touch the cluster: a policy that
     /// doesn't allow it, a cluster that can't take it, or a run nobody
@@ -443,6 +454,15 @@ pub enum RelishError {
         .directory.display()
     )]
     BackupNotConfirmed { directory: std::path::PathBuf },
+
+    /// A command that reads Reliaburger TOML or Kubernetes YAML was given a
+    /// Docker Compose file, which only `relish import` converts (#2110).
+    #[error(
+        "this is a Docker Compose file, and this command reads Reliaburger TOML or Kubernetes \
+         YAML: convert it with `relish import -f FILE > stack.toml`, review the report, then \
+         use stack.toml"
+    )]
+    ComposeFile,
 
     /// TOML formatting failed.
     #[error("format failed: {0}")]

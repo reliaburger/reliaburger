@@ -104,9 +104,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Check identity rotation for all instances, and (rate-limited)
-    /// provision identities for running instances that don't have one —
+    /// provision identities for started instances that don't have one —
     /// a failed CSR at deploy time, or an adopted instance whose
     /// directory predates the per-instance layout, heals here (D9).
+    ///
+    /// "Started" includes an instance still waiting for its first healthy
+    /// probe: an app that reads its certificate before it serves its health
+    /// check can't pass one until its identity arrives, so retrying only
+    /// Running instances left it waiting until its startup grace ran out
+    /// (#2756).
     pub(super) fn check_identity_rotation(&mut self) {
         let now = std::time::SystemTime::now();
         let mut needs_rotation = Vec::new();
@@ -119,7 +125,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
         for inst in self.supervisor.list_instances() {
             let Some(ref identity) = inst.identity else {
-                if retry_missing && inst.state == crate::grill::state::ContainerState::Running {
+                if retry_missing
+                    && matches!(
+                        inst.state,
+                        crate::grill::state::ContainerState::HealthWait
+                            | crate::grill::state::ContainerState::Running
+                            | crate::grill::state::ContainerState::Unhealthy
+                    )
+                {
                     needs_rotation.push((
                         inst.id.clone(),
                         inst.app_name.clone(),

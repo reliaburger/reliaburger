@@ -289,8 +289,25 @@ file you ever applied:
 relish secret keygen --out export.key      # once: prints the public key, age1…
 relish cluster export prod-export --seal-to age10vfftdwus47pahduz3u0yhv3c7x5ns9aaxu5e2yu8dlact0jheqq5shdwq
 # set up the new cluster and point relish at it, then:
+relish status                              # check it names the new cluster
 relish cluster import prod-export --key export.key
 ```
+
+Pass `--seal-to` the public key `keygen` printed (yours, not the one above),
+not the file: the file holds the private half. Lost the printout? The file's
+first line, `# public key: age1…`, has it. Keep `export.key` somewhere safe and
+apart from the export: anyone with both can read every secret.
+
+"Point relish at it" depends on the cluster. A laptop cluster is
+`relish local destroy --yes` and `relish setup --quickstart` again, and relish
+follows the new one. On servers, it's the steps in `cluster-basics`, then the
+new cluster's endpoint, CA and first admin token. The import applies to
+whichever cluster relish talks to, which is why `relish status` comes first.
+
+The export needs an Admin token for the whole cluster; the import needs one
+that may apply everything in the export, so on a new cluster use its first
+admin token. Export from a cluster, not a standalone node: a standalone node
+keeps no cluster configuration, so keep and re-apply the files you gave it.
 
 The export holds apps, scheduled jobs, namespaces with their quotas,
 permissions and policies, in one directory per namespace:
@@ -311,8 +328,9 @@ Secrets travel sealed to the key you pass with `--seal-to`: never to the old
 cluster's keys and never in plaintext, so the directory is safe to keep in
 git. The import opens them with the private key and seals each one to the new
 cluster's key before it applies it, and it refuses the wrong key before
-applying anything. Without `--seal-to` the export drops every secret and names
-it. `age-keygen` makes a key just as well. A sealed export isn't for `relish
+applying anything. Without `--seal-to` the export drops every secret, names
+each one, and says how to export again with a key. `age-keygen` makes a key
+just as well. A sealed export isn't for `relish
 apply` on its own: its secrets open with your key, not a cluster's.
 
 It's a copy of configuration, not of the cluster. The command prints what it
@@ -323,7 +341,9 @@ the state no export carries: tokens, deploy history, volumes' data and
 snapshots, images in the built-in registry, job runs, logs and metrics,
 proposals and leases, and the cluster's own CAs and keys. Move volume data
 with [snapshots](11_images-and-volumes.md#snapshots) and images with your
-build pipeline.
+build pipeline. Running the import again is safe: it applies the same
+configuration again. Apps with secrets roll once more, though, because each
+import seals their values afresh and the new ciphertext counts as a change.
 
 `manifest.toml` carries `format = 1`, the export's own version, not the
 cluster's protocol or state format. A cluster format change doesn't touch it,

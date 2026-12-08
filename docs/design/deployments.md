@@ -225,6 +225,14 @@ A rolling replacement stays `Starting` in the supervisor until `finalise_rolling
 
 Before this (#1353), a one-replica app rolled with `max_surge = 1`, `max_unavailable = 0` had no healthy backend in the catalogue from the first report after the old instance began retiring until the first report after finalisation, three to six seconds on a laptop cluster, and every other node's connect hook refused the service with `EPERM`. `one_replica_rollout_keeps_a_healthy_backend_on_every_node` in `tests/cluster_failover.rs` covers it.
 
+The producer release below changed that. Its fence takes the old execution out of the committed catalogue in the same Raft entry that records it, without waiting for a report, so the catalogue can drop the old instance before any report has shown the replacement. A blue-green cut-over therefore waits for the catalogue to hold green before it retires blue (section 5.6, #2714).
+
+A rolling rollout has the same window when it retires the last old instance on its node (#2748). With one replica that's the only one: the replacement is published and `Starting`, so the next report would name it healthy, but the fence drops the old instance before that report lands, and every node's view holds no healthy backend for up to a report interval. The same goes for replicas pinned to one node, whose last old instance retires after its last replacement starts. So `rolling_redeploy` waits as the cut-over does before it retires the last old instance on this node, whether that's a planner step or the batch of surplus old instances after the loop: `await_rolled_replacements_routed` asks the `ReplacementsRouted` deploy op every 250 ms until the newest committed catalogue names every replacement started so far as a healthy backend on this node at its host port, or until `REPLACEMENT_ROUTING_PATIENCE` (30 s). Earlier old instances retire without the wait, since one of their siblings still serves beside them. A replica that another node runs may also still serve, but this node can't see that, and the wait costs at most a report interval or so when the cluster is healthy. A rollout whose `max_unavailable` retires before it starts anything has no replacements yet and nothing to wait for: it chose the outage.
+
+`one_replica_rollout_keeps_a_healthy_backend_on_every_node` can't see this window: the in-process cluster runs without durable discovery and never fences. The agent tests in `src/bun/agent/tests/cutover.rs` model the catalogue instead (`FencingCatalogue`): the fence drops an old instance at its first release ask, and a replacement gets in only through a report, which lands only while the rollout waits for one. `a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed` and `a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires` run a real rolling redeploy against that model, and the catalogue must never be left with no healthy backend. Both failed before the wait.
+
+The restoration of an aborted rollout (`restore_previous_capacity`) retires healthy replacements in the same way and doesn't wait yet. It retires a replacement only once a previous-spec instance has started in its place, and reaches its last one only after a rollout that had already retired every old instance failed, which needs a `max_unavailable` above zero.
+
 A retiring old instance also has to keep running until no node routes to it (#1355). Its drain waits only for this node's ingress connections; service-to-service callers on other nodes connect to the backend directly and drop it only when their next view arrives. So `retire_old_instance` in `src/bun/agent/deploy_worker.rs` runs two waits together before the stop signal: the ingress drain, and `await_remote_withdrawal`, which asks the leader the producer-release question (`confirm_producer_release`) every 500 ms through the `AwaitRemoteWithdrawal` deploy op. The order is:
 
 1. Publish the replacement, then begin the old instance's retirement (local withdrawal, `Stopping`, restarts fenced).
@@ -823,6 +831,16 @@ Phase 2: All green instances healthy — switch traffic
 Phase 3: Drain complete — stop blue set
   green: web-4 (v2, :3004), web-5 (v2, :3005), web-6 (v2, :3006)   <-- serving traffic
 ```
+
+"Switch traffic" in phase 2 has an order, and it has to hold on every node, not only the one running the app (#2714):
+
+1. Publish every green backend in this node's routing table. Blue still serves.
+2. Wait until the committed endpoint catalogue this node last received names every green backend, on this node at its host port, as healthy (`cut_over` in `src/bun/agent/deploy_worker.rs`, asking the `ReplacementsRouted` deploy op every 250 ms). Other nodes route by that catalogue, and green reaches it only through this node's next state report and the leader's next reconcile tick. Once it's committed, every later catalogue that drops blue still holds green, so no node's view goes empty. The wait gives up after `REPLACEMENT_ROUTING_PATIENCE` (30 s), with a line in the log, so a leader that can't commit can't hold the deploy for ever. A standalone node, or one without durable discovery, has no catalogue to wait for.
+3. Retire all of blue at once (section 3.5): local withdrawal, the leader's fence, which takes blue out of the catalogue in the same Raft entry, the drain and the remote-withdrawal wait together, then the stop.
+
+Step 2 needs green's reports to say `Running`. A published instance reports `Running` only while its supervisor state is `Starting` or `HealthWait` (section 3.5), so `blue_green_redeploy` moves each green instance to `Starting` before its start, as the rolling path does. It used to leave green `Preparing`, so the catalogue never counted green healthy until finalisation, after blue had retired.
+
+Before this, step 3 followed step 1 straight away. The fence removed blue from the catalogue while green was still only in the pinned node's own routing table, so every node's view, that node's included, had no backend until the next report landed: 2 to 9 s of 502s through the ingress at every switch in the 0.3.5 soaks. A rollback is a redeploy of the earlier spec and takes the same path.
 
 Blue-green requires `2 * replicas` worth of resources during the transition. The advantage is that the switch is quick (green is published as a whole, then blue drains) and nothing of blue is touched until green is healthy. The disadvantage is the resource overhead.
 
@@ -1517,6 +1535,8 @@ The shipped tests: `auto_rollback_after_a_retirement_restores_old_capacity`, `au
 3. Deploy a new version that returns a version header in its HTTP response.
 4. Verify that the probe responses switch from v1 to v2 atomically (no mixed-version responses during the cutover).
 5. Verify zero dropped requests during the transition.
+
+`blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node` in `tests/cluster_failover.rs` (`make test-cluster`) covers the routing half on three in-process nodes: two replicas pinned to one node, a switch from v1 to v2 and a rollback to v1, with every node's service view and ingress route sampled every 50 ms. Every sample must have a healthy backend. The in-process cluster runs without durable discovery, so it never fences; the agent tests in `src/bun/agent/tests/cutover.rs` cover the fence's order.
 
 ### 10.5 Autoscale Testing
 

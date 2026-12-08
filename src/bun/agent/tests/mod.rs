@@ -9,6 +9,7 @@ use crate::grill::mock::MockGrill;
 
 #[cfg(target_os = "linux")]
 mod cgroup_faults;
+mod cutover;
 mod fault_coverage;
 mod finalise_inventory;
 mod job_faults;
@@ -13509,22 +13510,27 @@ async fn rollout_generations_have_independent_cgroup_paths() {
         );
     }
 }
-/// Z6.7: the leader may stop waiting for a node that has been silent past
-/// its view lease. That's only safe if the node has stopped routing to
-/// other nodes by then. Its own backends are different: only this agent
-/// can release their addresses, so they keep serving through a lapse, and
-/// the agent refuses to release one while any view it published names it.
-#[tokio::test]
-async fn a_lapsed_view_lease_keeps_local_backends_until_the_leader_answers() {
-    use crate::bun::consumer_owners::{ConsumerIdentity, ConsumerPhase};
+/// A consumer that runs `default__web-0` itself (`web`, local) and sees
+/// another node's `remote`, before the leader's first answer.
+struct LocalConsumer {
+    agent: BunAgent<MockGrill>,
+    local: InstanceId,
+    own: crate::onion::types::BackendInstance,
+    web: crate::onion::service_id::ServiceId,
+    catalog: crate::onion::catalog::EndpointCatalog,
+    ingress: Vec<crate::cluster::orchestrate::IngressAssignment>,
+    lease: std::sync::Arc<crate::onion::lease::ViewLease>,
+}
+
+async fn local_consumer_fixture(root: &std::path::Path) -> LocalConsumer {
+    use crate::bun::consumer_owners::ConsumerIdentity;
     use crate::onion::service_id::ServiceId;
-    let root = tempfile::tempdir().unwrap();
     let identity = ConsumerIdentity {
         node_id: crate::meat::NodeId::new("test"),
         cluster_identity: [42; 32],
     };
     let (mut agent, _, _) = test_cluster_fault_agent().await;
-    agent.set_records_dir(root.path().to_owned());
+    agent.set_records_dir(root.to_owned());
     let local = InstanceId("default__web-0".into());
     let execution = crate::grill::RuntimeExecution {
         instance_id: local.clone(),
@@ -13577,7 +13583,7 @@ async fn a_lapsed_view_lease_keeps_local_backends_until_the_leader_answers() {
     let lease = agent.view_lease_handle();
     assert!(lease.is_valid(), "a standalone view never lapses");
     agent
-        .recover_consumer_ownership(&root.path().join("discovery"), identity)
+        .recover_consumer_ownership(&root.join("discovery"), identity)
         .await
         .unwrap();
     assert!(!lease.is_valid(), "nothing routes before the first answer");
@@ -13596,6 +13602,36 @@ async fn a_lapsed_view_lease_keeps_local_backends_until_the_leader_answers() {
         },
     ])
     .unwrap();
+    LocalConsumer {
+        agent,
+        local,
+        own,
+        web,
+        catalog,
+        ingress,
+        lease,
+    }
+}
+
+/// Z6.7: the leader may stop waiting for a node that has been silent past
+/// its view lease. That's only safe if the node has stopped routing to
+/// other nodes by then. Its own backends are different: only this agent
+/// can release their addresses, so they keep serving through a lapse, and
+/// the agent refuses to release one while any view it published names it.
+#[tokio::test]
+async fn a_lapsed_view_lease_keeps_local_backends_until_the_leader_answers() {
+    use crate::bun::consumer_owners::ConsumerPhase;
+    use crate::onion::service_id::ServiceId;
+    let root = tempfile::tempdir().unwrap();
+    let LocalConsumer {
+        mut agent,
+        local,
+        own,
+        web,
+        catalog,
+        ingress,
+        lease,
+    } = local_consumer_fixture(root.path()).await;
 
     let answer = |generation, response| AgentCommand::SyncClusterConsumer {
         generation,
@@ -13662,6 +13698,58 @@ async fn a_lapsed_view_lease_keeps_local_backends_until_the_leader_answers() {
     assert_eq!(backends(&agent, "web"), Some(vec![]));
 }
 
+/// #2712: a WebSocket to a backend this node runs itself keeps its drain
+/// when the consumer view drops the backend. This node's deploy drains it
+/// for the app's `drain_timeout` and closes it with 1001 before the stop;
+/// only a backend another node stops is closed at once.
+#[tokio::test]
+async fn withdrawing_a_local_backend_leaves_its_websockets_to_the_local_drain() {
+    use crate::onion::service_id::ServiceId;
+    let root = tempfile::tempdir().unwrap();
+    let LocalConsumer {
+        mut agent,
+        local,
+        web,
+        catalog,
+        ingress,
+        ..
+    } = local_consumer_fixture(root.path()).await;
+    let (response, reply) = oneshot::channel();
+    agent
+        .handle_command(AgentCommand::SyncClusterConsumer {
+            generation: 1,
+            catalog: Box::new(catalog),
+            ingress,
+            withdrawals: vec![],
+            requested_at_ns: crate::onion::lease::boot_clock_ns(),
+            response,
+        })
+        .await;
+    agent.finish_consumer_syncs().await;
+    assert!(reply.await.unwrap().unwrap().published);
+    let ids = vec![local.0.clone()];
+    let websocket = agent.drains.capture_requests(&ids, true).await.unwrap();
+
+    agent.service_map.remove_backend(&web, &local.0).unwrap();
+    agent.consumer_view_stale = true;
+    agent.refresh_consumer_view().await.unwrap();
+
+    let routed = agent
+        .service_map_tx
+        .borrow()
+        .resolve(&ServiceId::new("default", "web"))
+        .map(|entry| entry.backends.clone());
+    assert_eq!(routed, Some(vec![]), "the local backend is still routed");
+    assert!(
+        agent.drains.is_draining(&local.0).await,
+        "the dropped local backend is not draining"
+    );
+    assert!(
+        !websocket[0].is_cancelled(),
+        "a WebSocket to this node's own backend lost its drain"
+    );
+}
+
 #[tokio::test]
 async fn durable_consumer_waits_for_http_and_websocket_release_then_recovers_receipt_retry() {
     use crate::bun::consumer_owners::ConsumerIdentity;
@@ -13720,10 +13808,15 @@ async fn durable_consumer_waits_for_http_and_websocket_release_then_recovers_rec
     // The new view publishes at once; the withdrawn backend drains gracefully.
     assert!(result.published && result.receipts.is_empty());
     assert!(
-        http.iter()
-            .chain(&websocket)
-            .all(|token| !token.is_cancelled()),
+        http.iter().all(|token| !token.is_cancelled()),
         "withdrawal cancelled requests before their drain deadline"
+    );
+    // #2712: the backend runs on another node, which stops it on its own
+    // clock, so its WebSockets close with 1001 now rather than at this
+    // node's deadline, after the backend has gone.
+    assert!(
+        websocket.iter().all(|token| token.is_cancelled()),
+        "a WebSocket to a withdrawn remote backend was left open"
     );
     assert!(agent.service_map_tx.borrow().resolve_all().is_empty());
     agent.drains.decrement_connections(&backend).await;
@@ -15282,6 +15375,38 @@ async fn expired_identity_is_renewed_once_the_signer_answers_again() {
         crate::sesame::identity::rotation_state(&renewed, SystemTime::now()),
         crate::sesame::identity::RotationState::Valid
     );
+}
+
+/// #2756: a replica whose CSR failed while the leader was briefly
+/// unreachable is still waiting for its first healthy probe, and an app
+/// that reads its certificate before it serves its health check never
+/// passes one without it. The rotation tick retried a missing identity
+/// only for Running instances, so this one was never retried: it sat in
+/// HealthWait until its startup grace ran out. It is retried while it
+/// waits for its first healthy probe, too.
+#[tokio::test]
+async fn missing_identity_is_retried_before_the_first_healthy_probe() {
+    // The leader hangs up on every CSR: the deploy's own signing fails.
+    let mut agent = follower_agent(false).await;
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, config_with_health()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = agent.supervisor.list_instances()[0].id.clone();
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::HealthWait);
+    assert!(instance.identity.is_none());
+
+    agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
+    agent.check_identity_rotation();
+    assert_eq!(
+        agent.identity_signings.len(),
+        1,
+        "the rotation tick didn't retry the identity of a replica awaiting its first healthy probe"
+    );
+    agent.abandon_identity_signings();
 }
 
 /// A deploy and the rotation tick asking for the same instance share one

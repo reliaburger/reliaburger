@@ -1192,6 +1192,38 @@ if terminated {
 
 When `select!` returns, it has dropped the losing future, and with it the borrow, so the writes after it compile. One limit remains, and the code says so: the splice copies bytes, not frames, so a deadline that lands in the middle of a backend frame leaves the client half a frame and then a Close. It sees a protocol error, which is what it saw before.
 
+That covered every WebSocket whose backend ran on the ingress's own node. The soak found the other half ([#2712](https://github.com/reliaburger/reliaburger/issues/2712)). Its probe holds one WebSocket open through node 1's ingress to a podinfo app with `drain_timeout = "5s"`, and rolls the app every cycle. Every close from an instance on node 1 was a Close 1001. Every close from an instance on node 2 was a bare EOF. Node 2's own log said why: `stopping default__soak-ws-1 before every node confirmed it is withdrawn`, three seconds before the probe saw its EOF.
+
+Two clocks were running. Node 2, which runs the backend, retires it by waiting for two things at once: its own drain, which lasts the app's `drain_timeout`, and every other node's receipt that it has dropped the backend, which it waits five seconds for at most. Node 1 drops the backend from its routing table as soon as the leader's new catalogue reaches it, and drains it for `CONSUMER_DRAIN_TIMEOUT`, 30 seconds. Node 1's receipt only goes out once that drain has finished, and an open WebSocket keeps the drain going. So node 2 gave up waiting after five seconds, stopped the container, and the WebSocket died 25 seconds before node 1 would have sent its 1001.
+
+There were two ways out. Node 2 could keep the instance until every remote drain had finished. But node 1 doesn't know node 2's `drain_timeout`: it isn't in the catalogue, and putting it there means a new field on the wire, on disk and on every node, just so node 1 can guess at node 2's deadline. Or node 1 could stop holding WebSockets to a backend another node is about to stop. We picked the second. When the consumer drops a backend that another node runs, it closes that backend's WebSockets at once, with 1001, and leaves its ordinary HTTP requests to the 30-second drain:
+
+```rust
+let remote: Vec<String> = remote.difference(&local).cloned().collect();
+self.drains.close_websockets(&remote).await;
+```
+
+`difference` is `BTreeSet`'s set difference. It borrows both sets, so it yields `&String`s, and `.cloned()` turns them into owned `String`s for the `Vec`. The `local` set is there for safety: if any view marks an instance as one this node runs, it's left out. That instance belongs to this node's own deploy, which drains it for the app's `drain_timeout` and sends 1001 at that deadline, as it always has.
+
+Is that the same treatment the local backend gets? Not quite, and it can't be: the local WebSocket gets the full `drain_timeout` before its 1001, the remote one gets none. But both now end with a Close frame sent before the backend goes, and that's the promise a client cares about. The order isn't left to timing either. Node 2 waits for node 1's receipt, and node 1 can only send it once the WebSocket has closed, so unless node 2's patience runs out first, the 1001 is out before the stop. Closing early also gets the receipt to node 2 sooner, so a roll of a WebSocket app stops tripping that patience at all.
+
+How do you close the WebSockets and leave HTTP alone, when both watch the same drain? The drain tracker's entry now holds two cancellation tokens. `terminate` is the one the deadline fires, and HTTP requests watch it. `websockets` is made with `terminate.child_token()`, and the WebSocket splice watches that one instead:
+
+```rust
+fn active() -> Self {
+    let terminate = CancellationToken::new();
+    Self {
+        // ...
+        websockets: terminate.child_token(),
+        terminate,
+    }
+}
+```
+
+A child token is cancelled when its parent is, so the deadline still ends a WebSocket. It can also be cancelled on its own, which leaves the parent alone. Notice the field order: `websockets` comes before `terminate` in the struct literal, because `terminate` *moves* into the struct, and after that line we can't call `child_token()` on it any more. Swap the two lines and the compiler refuses with "borrow of moved value". In Go you'd copy the pointer and never notice; in Rust the move is explicit, so the order of the fields matters.
+
+The test that pinned it was a small change to an existing one. `durable_consumer_waits_for_http_and_websocket_release_then_recovers_receipt_retry` used to assert that withdrawing a remote backend cancelled nothing; now it asserts that the WebSocket's token is cancelled and the HTTP request's isn't, and it failed until the fix went in. `withdrawing_a_local_backend_leaves_its_websockets_to_the_local_drain` checks the other side. `closing_a_draining_backends_websockets_sends_close_1001_at_once` drives a real WebSocket through the proxy: a 30-second drain, then `close_websockets`, and the client must read exactly the 1001 frame within two seconds.
+
 ### Rate limiting
 
 Each client gets a token bucket. Tokens refill at a configured rate (requests per second). When the bucket is empty, the request gets a 429 Too Many Requests response with a `Retry-After` header telling the client exactly when to retry.
@@ -2107,3 +2139,87 @@ if cli.cluster {
 ```
 
 `#[cfg(target_os = "linux")]` compiles the block only on Linux, where Runc exists. The `&&` chain short-circuits, as in C, so only a rootless `auto` cluster pays for the `which runc` probe. In the `matches!` pattern from Chapter 1, `{ .. }` ignores the variant's fields. The decision itself is a plain function of three inputs, so unit tests cover every selection without a rootless host. The integration test also checks that the refused node left nothing but its `node.toml` behind.
+
+## A tunnel through the API: `relish port-forward`
+
+Everything in this chapter so far is about workloads finding each other. People need a way in too. Host ports answer cluster members only, the perimeter sees to that, and putting a debug page behind ingress for five minutes is a lot of ceremony. Anyone coming from Kubernetes reaches for `kubectl port-forward` in their first hour, so 0.3.6 adds the same thing ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)):
+
+```sh
+relish port-forward shop/api 8080:80
+```
+
+`localhost:8080` now reaches port 80 of one `api` instance, over the HTTPS connection `relish` already has to the API, with the caller's own token.
+
+### One WebSocket per connection
+
+The first decision was how to carry a byte stream over the API. Kubernetes multiplexes: one SPDY (now WebSocket) connection per `port-forward`, with a stream pair per TCP connection and its own framing to tell them apart. That's a small protocol of its own, with flow control per stream, because otherwise one slow connection holds up every other connection on the same pipe.
+
+We went the other way: every TCP connection to the local port opens its own WebSocket to `/v1/ws/port-forward/{app}/{namespace}`. The API already speaks WebSockets (the live log and event streams in Chapter 6, through axum's `WebSocketUpgrade`), and `relish` already has `ws_connect`, which opens one with the right TLS roots and token. A WebSocket per connection inherits TCP's flow control for free, so there's no per-stream window to get wrong, and every connection is authenticated, authorised and audited on its own. The cost is one handshake per connection, a few milliseconds on a LAN. A browser opening six connections pays it six times, and nobody will notice.
+
+The framing is almost nothing. Bytes travel in binary frames, exactly as read. A WebSocket has no half-close, though, and TCP does: a client may send its request, shut down its writing side and then read the answer. Closing the WebSocket at that point would throw the answer away. So there's one control message, a text frame `{"type":"eof"}`, meaning "this side has nothing more to send". The other end shuts down its socket's write half and keeps reading. When both sides have said EOF, the tunnel closes normally. A close frame with code `4410` means the instance went, and `relish` ends the whole forward with the node's reason rather than just that connection.
+
+### One loop, two WebSocket libraries
+
+The node uses axum's WebSocket; `relish` uses `tokio-tungstenite`'s. They speak the same wire format but have different Rust types, so the copy loop would have to be written twice. A trait fixes that:
+
+```rust
+pub trait TunnelMessage: Sized + Send {
+    fn binary(bytes: Bytes) -> Self;
+    fn text(text: String) -> Self;
+    fn close(code: u16, reason: &str) -> Self;
+    fn classify(self) -> Incoming;
+}
+```
+
+A trait in Rust is close to a Go interface, with one difference that matters here: these functions take no `self` (apart from `classify`), so they're constructors, called on the type rather than on a value (`M::binary(bytes)`). Go interfaces can't express that. `Sized + Send` are supertraits: anything that implements `TunnelMessage` must also have a size known at compile time and be safe to move between threads. Both libraries' `Message` types get a ten-line `impl`, and the project's rule about traits (don't write one until there are two implementations) is satisfied on day one.
+
+`bridge` in `src/bun/port_forward.rs` is then generic over the socket:
+
+```rust
+pub async fn bridge<S, M, E>(
+    tcp: tokio::net::TcpStream,
+    socket: S,
+    stop: impl Future<Output = Stop>,
+) -> BridgeEnd
+where
+    S: futures_util::Stream<Item = Result<M, E>> + futures_util::Sink<M, Error = E> + Unpin,
+    M: TunnelMessage,
+    E: std::fmt::Display,
+```
+
+The `where` clause reads: `S` is something you can read `Result<M, E>` items from (a `Stream`) and write `M` into (a `Sink`), and `M` is one of our messages. `impl Future<Output = Stop>` in argument position means "any future that eventually yields a `Stop`": the node passes one that fires when the instance is replaced or the credential is revoked, `relish` one that fires when the forward ends, and tests pass `std::future::pending()`, which never fires.
+
+Inside, the two directions run as two `async` blocks joined with `tokio::try_join!`, which polls both concurrently on one task and returns early if either fails. It has to be two concurrent halves, not one loop that alternates: if both sides send a lot at once, a loop blocked on writing one way never gets round to reading the other way, both buffers fill, and the transfer deadlocks. `both_directions_flow_at_once_without_deadlock` sends 8 MiB each way at the same time to prove it doesn't. Each half waits for its write before it reads again, which is the backpressure: a slow reader slows the writer down through TCP's own window, and at most one 64 KiB frame per direction sits in memory.
+
+The two halves borrow different parts of the split socket mutably at the same time (the sink in one, the stream in the other), which the borrow checker allows because they're different values. Once `select!` picks a winner, the losing future is dropped, its borrows end, and the function can use the sink again to send its close frame. In C you'd track that by hand; here, a use of the sink while a borrow was still live wouldn't compile.
+
+### The tunnel goes where the instance is
+
+`relish exec` used to pick the lowest-named node with any instance of the app ([#2682](https://github.com/reliaburger/reliaburger/issues/2682)). A forward is pinned to one instance from the start. `relish` lists every node's instances, picks the one you named (`shop/api:1`) or, failing that, the lowest instance id across the cluster, and asks *that* node, through `GET /v1/port-forward/{app}/{namespace}?port=80&instance=...`, where its tunnel would go. The answer carries the instance's start time (`generation`), and every tunnel asks for that instance and that start. A replacement that reuses the id (`shop__api-0` again) has a later start, and the node refuses it with `410 Gone`.
+
+The node resolves the address with one pure function, `choose_target`, so the rules are unit-tested without a container in sight:
+
+- a runc container has its own address in its own network namespace, so any port is fair game: that namespace is the instance's, and `relish exec` already lets the same caller run anything in it;
+- a host app shares the node's network, so only its own declared `port` is allowed. Port 22 on the node's loopback isn't the app's to hand out.
+
+On a laptop cluster only the first node's API is reachable from the Mac, and `relish` gets to the others through `/v1/nodes/{node}/relay/...` (Chapter 15). That relay reads a whole answer and passes it back, which can't carry a stream. So the relay grew a streaming half, `src/bun/api/stream_relay.rs`. When a relayed `GET` is a WebSocket handshake for an allowlisted path, the entry node repeats the handshake to the target with the caller's credential, through `reqwest`, and, if the target answers `101 Switching Protocols`, takes both upgraded connections and joins them with `tokio::io::copy_bidirectional`. The relay never parses a frame; the node that serves the tunnel does every check. Interactive `relish exec` ([#710](https://github.com/reliaburger/reliaburger/issues/710)) needs the same thing, and adds its path to the same allowlist.
+
+### Who may, and what it bypasses
+
+A forward is authorised exactly like exec: a Deployer token whose scope covers the app, and the `exec` action in any `[permission]` block. The checks are inline in both handlers, not in a helper, because the route matrix's test (Chapter 10) reads each handler's source and looks for them. Each tunnelled connection is audited as `app.port_forward` with its instance and port. The audit layer records a route when it succeeds, and a WebSocket succeeds with `101`, which `is_success()` calls informational, so the layer now counts `101` too.
+
+The connection into the instance comes from Bun, outside every workload cgroup, so the eBPF isolation and `allow_from` don't see it, and the instance's egress allowlist doesn't apply to a connection it accepts. That's the same footing as a health check, and the same as exec: anyone who can exec into an app can reach its ports from inside it already. The `exec` permission is the gate.
+
+### Tests
+
+The unit tests in `src/bun/port_forward.rs` cover the framing in both libraries, the target rules, and real bridges back to back over loopback: a half-close whose answer still arrives, simultaneous 8 MiB transfers, a stop that reaches the other side with its code, and a reset that ends both bridges. `tests/suite/port_forward.rs` runs a real agent on the process runtime behind the authenticated API: a page fetched through the tunnel from an app published nowhere, two connections at once, a 48 MiB echo, three idle connections that all close on the instance's side when the forward stops, a read-only token refused with no audit record, two audit records for two connections, and a replaced instance that ends the forward with its id in the reason. `cluster_routing_tests` forwards through node-1's relay to an instance only node-2 runs, and `tests/owned_runc.rs` (under `make test-linux`) reaches a port inside a real runc container's network namespace that the node's loopback doesn't have.
+
+### Reading the errors cold
+
+We then used it the way the manual tells a newcomer to, on a one-node process-runtime cluster, and the tunnel itself just worked: `curl` through it got the app's health page, and three requests at once came back `200` together. The errors were rougher. A port the host app doesn't listen on came back as `API error (status 400): {"error":"..."}`, the node's JSON printed as it arrived, because the first request went through `?` without the `refusal_reason` the tunnels already used. A taken local port said `invalid --ports value`, for a command that has no `--ports` flag: `PORTS` is a positional argument, and the shared `InvalidFlag` error only knew how to say `--`. So there's now an `InvalidArgument` variant that names the argument as `--help` spells it, and a taken port suggests another one, or `:<remote>` for any free one.
+
+None of these needed new machinery, with one trap. Rust usually makes adding an enum variant safe: a `match` that lists every variant stops compiling until it handles the new one. But the `match` that turns a `RelishError` into an agent's `error.code` ends in a catch-all `_ =>`, so the compiler stayed quiet, and `InvalidArgument` would have reached agents as `internal` rather than `usage`. A wildcard arm buys brevity with exactly that check, so it took a line by hand.
+
+### What we left out
+
+UDP, several port pairs in one command, and reconnecting to the replacement after a rollout (`kubectl` doesn't either; run the command again). A forward doesn't follow its instance's restarts: a restart ends the open connections, as it would any connection, and the next one connects again. Each connection opens with a few milliseconds of handshake, which a multiplexed design wouldn't pay; if anyone ever forwards thousands of short connections a second through it, that's the place to look.
