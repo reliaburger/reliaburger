@@ -13177,6 +13177,52 @@ stop. Dropping the `Command` right after `spawn` fixed it. One-shot exec only
 got away with it because a temporary `Command` drops at the end of its
 statement.
 
+### Doing it cold
+
+Once it merged, we read the manual and `relish exec --help` as someone who'd
+never seen them, and then used the command on a two-node cluster of
+`--runtime process` nodes on a Mac, one app pinned to each node. The streaming,
+`-i`, `-it` and Ctrl-C all did what the manual said. The rough edges were
+around the outside.
+
+`relish exec web`, with no command, reached the node and came back as the
+node's own JSON: ``API error (status 400): {"error":"no command to run: add
+one or more `command` parameters"}``. The `command` parameters are the WebSocket's
+query string, which nobody typing at a shell has seen. One attribute fixes
+it: `#[arg(trailing_var_arg = true, required = true)]`, and clap refuses the
+line before anything is sent.
+
+Two more stayed as they were, because another change was already rewriting
+the code that picks the node: `--instance` takes only the full id
+(`default__web-1`), while `relish port-forward` also takes `web-1` and `1`;
+and when nothing matches, a typo, the wrong `--namespace`, a stopped app and
+a crashed one all get the same `no running instance of default/nope was found
+on a reachable node`. The manual says so, and points at `relish apps`.
+
+The last rough edge only showed up because we drove `-it` from a
+pseudo-terminal we opened ourselves, as a CI job or `script` would. Nobody had
+told that terminal its size, so it reported 0 by 0, and the remote shell got
+a 1-by-1 terminal (`stty size` printed `1 1`). A zero dimension now counts as
+"unknown", which is 24 by 80:
+
+```rust
+match size {
+    Ok((cols, rows)) if cols > 0 && rows > 0 => TerminalSize { rows, cols },
+    Ok(_) | Err(_) => TerminalSize::DEFAULT,
+}
+```
+
+The `if` after the pattern is a match guard: the arm matches only when the
+pattern does *and* the condition holds, and anything else falls through to
+the next arm.
+
+What we didn't fix: a command that isn't in the instance (`relish exec web
+nosuch`) prints `Error: No such file or directory (os error 2)` and exits
+`1`, where a shell would say `nosuch: command not found` and exit `127`. The
+message comes from the gate that replaces itself with the command, which
+every host workload's start shares, so it's a change for that code's own
+issue, not a read-through.
+
 ### What we left out
 
 The limits are constants for now: 30 minutes idle, sixteen sessions a node.

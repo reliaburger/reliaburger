@@ -72,6 +72,19 @@ fn full_screen_commands_fail_fast_without_a_terminal() {
     }
 }
 
+/// `relish exec web` with no command used to reach the node, which
+/// answered with its wire-level JSON: `API error (status 400):
+/// {"error":"no command to run: add one or more `command` parameters"}`.
+/// It's a usage error, caught before anything is sent.
+#[test]
+fn exec_without_a_command_is_a_usage_error() {
+    let output = run(&["--endpoint", "http://127.0.0.1:1", "exec", "web"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("<COMMAND>"), "{stderr}");
+    assert!(!stderr.contains("API error"), "{stderr}");
+}
+
 #[test]
 fn invalid_output_format_exits_with_clap_error() {
     let output = run(&["--output", "xml", "status"]);

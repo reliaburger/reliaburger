@@ -563,9 +563,21 @@ The flags are `docker exec`'s and `kubectl exec`'s:
   interrupts what runs in the shell, not `relish`, and `exit` or Ctrl-D at an
   empty prompt ends the session. `relish` puts your terminal back however
   the session ends. `-t` needs your stdin to be a terminal.
-- `--instance` picks one instance by name (see [instance names](#instance-names)).
-  Without it, `relish exec` runs in an instance on the node you're connected
-  to when that node runs one, and otherwise on the lowest-named node that does.
+- `--instance` picks one instance by its full id, such as `default__web-1`
+  (see [instance names](#instance-names)). Unlike `relish port-forward`, it
+  doesn't take `web-1` or `1`. Without it, `relish exec` runs in an instance on the node you're connected
+  to when that node runs one, and otherwise on the lowest-named node that does,
+  so you don't need to know where the app runs.
+
+`relish`'s own flags go before the app name. After it, `--` starts the
+command, and everything from there on is the command's. You can leave `--`
+out, and the command then starts at its first word, but a flag between the
+app name and that word is still `relish`'s: `relish exec web -i cat` sends
+your stdin to `cat`. With `--` you never have to think about it.
+
+`relish exec` takes a Deployer token (an Admin one works too). A read-only
+token gets `403 … requires deployer role`. If the token has a permission
+block, the block needs `exec` for the app (see `security`).
 
 Without `-t`, Ctrl-C ends the session: the command is killed, and `relish`
 exits `130`. Closing the session any other way kills it too: losing the
@@ -582,6 +594,14 @@ minutes, and `relish` prints `{app, namespace, command, exit_code, output}`
 once it has exited. The output is at most 1 MiB, stdout first and then stderr;
 past that it's cut, and its last line reads `[output cut at 1 MiB]`. That's
 what an agent wants, so `-o json` with `-i` or `-t` is refused.
+
+When `relish exec` can't find a running instance on any node it reached, it
+says `no running instance of default/web was found on a reachable node`,
+whatever the reason: a typo, the wrong `--namespace`, a stopped app or a
+crashed one. `relish apps` (or `relish inspect web`) tells them apart. A
+command that doesn't exist in the instance (`relish exec web
+nosuch`) prints `Error: No such file or directory (os error 2)` and exits
+`1`, which you can't tell from the command's own exit `1` by the code alone.
 
 `apply` and `deploy` check the file's syntax and field values locally. In a cluster, the leader checks permission/build namespace references against both the file and namespaces already created. You don't need to repeat a namespace declaration, which could replace its existing budget. `relish lint` works offline, so it requires those references to be declared in the file. Applying a build declaration validates its namespace; use `relish build` to execute the build.
 
