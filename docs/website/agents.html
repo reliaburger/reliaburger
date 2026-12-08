@@ -689,9 +689,8 @@ relish agent patch destroy --all
 <section class="agents-section" id="drafting-a-bug-report">
 <h2>Drafting a bug report <a class="permalink" href="#drafting-a-bug-report" aria-label="Link to this section">#</a></h2>
 <p>When an agent decides it has found a Reliaburger bug, <code>relish agent report</code>
-turns what it found into an issue draft for you to read and post. It writes
-files and prints commands, and never posts anything or makes a network call,
-to GitHub or the cluster.</p>
+turns what it found into an issue draft for you to read and post. It never
+posts, and never contacts GitHub.</p>
 <pre><code class="language-sh">relish agent report \
   --title "relish logs --since prints the whole capture for a quiet app" \
   --what-happened @what.md \
@@ -700,23 +699,26 @@ to GitHub or the cluster.</p>
   --caught-by test --caught-how "a unit test of the window filter with no lines in it" \
   --reproducer @repro.sh \
   --finding logs-since-ignored --site src/relish/commands.rs::logs \
-  --evidence diagnose.json --patch fix.diff \
+  --collect logs=payments --patch fix.diff \
   --out ./report
 </code></pre>
 <p>Any text flag that starts with <code>@</code> is read from that file. <code>--title</code>,
 <code>--what-happened</code>, <code>--expected</code>, <code>--not-tested</code>, <code>--caught-by</code> and <code>--out</code> are
 required; each text field can be up to 8 KiB.</p>
+<p>Don't paste log lines into a text field: <code>--collect logs=APP</code> (keeping the
+lines), <code>diagnose[=APP]</code> or <code>timeline=APP</code> fetches that read-only answer and
+redacts it like an <code>--evidence</code> file; <code>--namespace</code> names the apps'
+namespace. <code>--evidence -</code> reads stdin. <code>--out -</code> writes nothing and returns
+<code>data.draft</code>.</p>
 <p>It writes three files into <code>--out</code>, which must not exist or be empty:</p>
 <ul>
 <li><code>issue.md</code>, the issue body, one <code>###</code> section per field of the
 repository's agent-drafted issue form (<code>.github/ISSUE_TEMPLATE/agent-bug.yml</code>),
 in its order. The version comes from the binary, the suspected source from
-<code>--site</code> (with a permalink when the build is clean), and the evidence is
+<code>--site</code>, and the evidence is
 <code>bundle.json</code>, quoted whole under 32 KiB. Human review is three boxes only
-you can tick: you read it all, checked the redaction, and searched for the
-fingerprint.</li>
-<li><code>bundle.json</code>, the redacted evidence: every <code>--evidence</code> file and the
-patch.</li>
+you can tick.</li>
+<li><code>bundle.json</code>, the redacted evidence and the patch.</li>
 <li><code>MANIFEST.json</code>, every item that went in or was left out, its size, and how
 many times each redaction rule fired. Read this before you post.</li>
 </ul>
@@ -724,9 +726,8 @@ many times each redaction rule fired. Read this before you post.</li>
 <code>agent-drafted</code>, and <code>has-reproducer</code> or <code>unverified</code>.</p>
 <p><code>data.post</code> is the command that posts it, and the last <code>next</code> step is the same
 command with <code>read_only: false</code>. Your agent should hand it to you, not run it.
-When the report is short enough, <code>data.new_issue_url</code> is the form itself with
-every text field filled in, for posting from the browser instead; a report with
-long evidence gets <code>null</code>, because GitHub refuses very long URLs.</p>
+A short report also gets <code>data.new_issue_url</code>, the form pre-filled for posting
+from the browser; a long one gets <code>null</code>.</p>
 <h3>Search before you post</h3>
 <p>Pass at least one of <code>--error-code</code>, <code>--finding</code> (a finding id such as
 <code>node-dead</code>) or <code>--site</code> (<code>path::function</code>, where the bug lives) and the
@@ -859,7 +860,6 @@ To see the list without a client:</p>
 <p>Some commands aren't tools, on purpose:</p>
 <table><thead><tr><th>Command</th><th>Why not</th></tr></thead><tbody>
 <tr><td><code>source extract</code></td><td>Writes the source tree into a local directory</td></tr>
-<tr><td><code>report</code></td><td>Writes a report bundle into local files, for a human to post</td></tr>
 <tr><td><code>patch</code></td><td>Builds binaries and starts a throwaway cluster</td></tr>
 <tr><td><code>upgrade-check</code></td><td>Fetches release metadata from the internet, beyond the cluster API</td></tr>
 <tr><td><code>verify</code></td><td>Downloads release files from the internet</td></tr>
@@ -869,6 +869,8 @@ To see the list without a client:</p>
 <p>Run those yourself, or let the agent run them in a shell where you approve
 each one. <code>relish mcp</code> reads private cluster state and text workloads wrote,
 so it must never also change anything or send anything out.</p>
+<p><code>report</code> is a tool only as a draft: <code>out</code> is <code>-</code>, and it takes no
+<code>evidence</code>, <code>patch</code> or <code>@file</code> text.</p>
 <p><code>relish mcp --propose</code> adds the proposing tools: <code>propose</code>, <code>proposals</code>,
 <code>withdraw</code>, <code>undo</code> and <code>lease_take</code>, <code>_renew</code>, <code>_release</code>. They change no
 workload; a person or an admin's policy approves each proposal. There's no

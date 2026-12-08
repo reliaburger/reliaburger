@@ -1093,12 +1093,64 @@ async fn status_answers_while_a_consumer_sync_journals_to_a_slow_disk() {
 /// the ext4 journal on a busy disk (#2565).
 struct StalledClose;
 
-/// How long a [`StalledClose`] holds its thread: well past the turn budget.
-const CLOSE_STALL: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How long a [`StalledClose`] holds its thread: well past the turn budget,
+/// and short of [`STALL`], the journal write the turn gives up on.
+///
+/// It is also the bound on the worst turn, plus how starved the host was
+/// ([`HostLateness`]), which makes the bound sound whatever the host's
+/// speed (#2801). The sibling starts the close while a turn waits for its
+/// deadline, so a close that held the timers holds that turn for longer
+/// than the whole close, and a turn that waited out the stalled write
+/// takes [`STALL`]. A turn that gave up at its deadline ends 1.5 s inside
+/// it, room for a coverage build on a loaded host.
+const CLOSE_STALL: std::time::Duration = std::time::Duration::from_millis(2000);
 
 impl Drop for StalledClose {
     fn drop(&mut self) {
         std::thread::sleep(CLOSE_STALL);
+    }
+}
+
+/// How late a plain OS thread's sleeps wake while a scenario runs: how
+/// starved of CPU the whole process is, as on a host at a load average of
+/// 28 with the test at background priority, where one of these scenarios
+/// saw an 11 s turn (#2801).
+///
+/// It runs outside tokio, so a worker stuck in a system call, which is what
+/// [`StalledClose`] and [`StalledStream`] provoke, doesn't make it late: on
+/// a host with CPU to spare it stays near zero and the bound stays tight.
+struct HostLateness {
+    worst_nanos: Arc<std::sync::atomic::AtomicU64>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HostLateness {
+    const STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+    fn start() -> Self {
+        let worst_nanos = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (worst, stopping) = (Arc::clone(&worst_nanos), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
+                let asked = std::time::Instant::now();
+                std::thread::sleep(Self::STEP);
+                let late = asked.elapsed().saturating_sub(Self::STEP);
+                let nanos = u64::try_from(late.as_nanos()).unwrap_or(u64::MAX);
+                worst.fetch_max(nanos, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        Self { worst_nanos, stop }
+    }
+
+    fn worst(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.worst_nanos.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for HostLateness {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1111,17 +1163,19 @@ impl Drop for StalledClose {
 ///
 /// Here a sibling task wakes on a timer while a consumer step's journal
 /// write is stalled, on a two-worker runtime like Bun's, and drops a handle
-/// whose close takes 1.5 s. It drops it the way Bun's async code now must,
+/// whose close takes 2 s. It drops it the way Bun's async code now must,
 /// through [`DropOffRuntime`](crate::off_runtime_drop::DropOffRuntime), so
 /// the close runs on the blocking pool and every turn still ends at its
-/// deadline. With a plain `drop(StalledClose)` in its place, the worst
-/// turn took 1.70 s in every one of six runs, the 0.3.4 shape exactly. That
+/// deadline, well before the close does. With a plain `drop(StalledClose)`
+/// in its place, the worst turn took 1.70 s (with a 1.5 s close) in every
+/// one of six runs, the 0.3.4 shape exactly. That
 /// variant isn't kept as a test: it pins tokio's scheduling (which worker
 /// holds the timer driver), not ours.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_close_stalled_on_another_task_does_not_hold_a_consumer_turn_past_its_deadline() {
     let (agent, _root, catalog, ingress) = recovered_consumer().await;
     let running = run_restarted(agent);
+    let host = HostLateness::start();
     running.stalls.set(LoopStall::Persist, STALL);
     running.measure_from_here();
     let reply = sync_consumer(&running.tx, 1, catalog, ingress).await;
@@ -1138,11 +1192,12 @@ async fn a_close_stalled_on_another_task_does_not_hold_a_consumer_turn_past_its_
     stop(running).await;
 
     let worst = worst.expect("no turn ran");
-    let bound = TURN_RUNTIME_BUDGET + DEADLINE_MARGIN;
+    let late = host.worst();
     assert!(
-        worst.took < bound,
-        "the worst loop turn took {worst} while another task's close stalled; a turn \
-         that gives up at its deadline ends within {bound:?}"
+        worst.took < CLOSE_STALL + late,
+        "the worst loop turn took {worst} while another task's close stalled for \
+         {CLOSE_STALL:?}; a turn that gives up at its {TURN_RUNTIME_BUDGET:?} deadline \
+         ends before the close does (the host woke threads up to {late:?} late)"
     );
 }
 
@@ -1171,21 +1226,23 @@ impl std::io::Write for StalledStream {
 ///
 /// Here a sibling task wakes on a timer while a consumer step's journal
 /// write is stalled, on a two-worker runtime like Bun's, and prints two
-/// diagnostics to a stream whose writes take 1.5 s each. It prints them
+/// diagnostics to a stream whose writes take 2 s each. It prints them
 /// the way Bun's code now does, through a [`Diagnostics`] writer, whose
-/// thread does the waiting, so every turn still ends at its deadline. With
-/// `writeln!(StalledStream, ..)` on the worker in its place (what
-/// `eprintln!` does), the worst turn took 9.2 s in each of five runs:
-/// stderr is unbuffered, so a line's pieces are separate writes, and each
-/// waited. As with #2565's, that variant isn't kept: it pins which worker
-/// holds tokio's timer driver. `src/diag.rs` keeps a deterministic one, with a
-/// real pipe nobody reads and a one-worker runtime.
+/// thread does the waiting, so every turn still ends at its deadline,
+/// before the first write does. With `writeln!(StalledStream, ..)` on the
+/// worker in its place (what `eprintln!` does), the worst turn took 9.2 s
+/// with 1.5 s writes in each of five runs: stderr is unbuffered, so a
+/// line's pieces are separate writes, and each waited. As with #2565's,
+/// that variant isn't kept: it pins which worker holds tokio's timer driver.
+/// `src/diag.rs` keeps a deterministic one, with a real pipe nobody reads
+/// and a one-worker runtime.
 ///
 /// [`Diagnostics`]: crate::diag::Diagnostics
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diagnostics_to_a_stalled_stream_do_not_hold_a_consumer_turn_past_its_deadline() {
     let (agent, _root, catalog, ingress) = recovered_consumer().await;
     let running = run_restarted(agent);
+    let host = HostLateness::start();
     running.stalls.set(LoopStall::Persist, STALL);
     running.measure_from_here();
     let reply = sync_consumer(&running.tx, 1, catalog, ingress).await;
@@ -1210,11 +1267,13 @@ async fn diagnostics_to_a_stalled_stream_do_not_hold_a_consumer_turn_past_its_de
     stop(running).await;
 
     let worst = worst.expect("no turn ran");
-    let bound = TURN_RUNTIME_BUDGET + DEADLINE_MARGIN;
+    let late = host.worst();
     assert!(
-        worst.took < bound,
-        "the worst loop turn took {worst} while another task printed to a stalled \
-         stream; a turn that gives up at its deadline ends within {bound:?}"
+        worst.took < CLOSE_STALL + late,
+        "the worst loop turn took {worst} while another task printed to a stream \
+         whose writes stall for {CLOSE_STALL:?}; a turn that gives up at its \
+         {TURN_RUNTIME_BUDGET:?} deadline ends before the first write does (the host \
+         woke threads up to {late:?} late)"
     );
 }
 
@@ -2514,6 +2573,11 @@ fn run_restarted(mut agent: BunAgent<MockGrill>) -> RunningAgent {
     RunningAgent::start(boxed(agent), tx, shutdown)
 }
 
+/// How long a scenario waits for a startup retirement to finish once its
+/// slow work is over. It only catches a retirement that never finishes, so
+/// it outlasts any loaded host (#2801).
+const RELEASE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Wait until the startup retirement has released its host port.
 async fn wait_for_release(allocator: &PortAllocator, host_port: u16, within: std::time::Duration) {
     tokio::time::timeout(within, async {
@@ -2556,17 +2620,67 @@ async fn wait_for_startup_cleanup(
 }
 
 /// How far past the turn's runtime budget a turn that gave up at that
-/// deadline may end: the bookkeeping after the wait, with room for a loaded
-/// coverage runner. Well inside the 1 s [`TURN_BUDGET`], so a turn that
+/// deadline may end, besides how late the runtime's timers fired
+/// ([`TimerLateness`]): the bookkeeping after the wait. Well inside the 1 s
+/// [`TURN_BUDGET`], so on a host whose timers fire on time a turn that
 /// waited out the slow work, or a fixed one-second timeout, still fails.
 const DEADLINE_MARGIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How late the runtime's own timers fire while a scenario runs (#2801).
+///
+/// A turn that gives up at its deadline ends as late as the deadline's
+/// timer fires. Under a coverage build, on a loaded host or on an
+/// efficiency core, that can be hundreds of milliseconds: the thread is
+/// busy with other tasks, or waiting for a core (#2565 saw 570 ms). A
+/// probe on the same current-thread runtime sleeps in short steps and
+/// keeps the worst lateness it sees, so a bound can allow for the host's
+/// lateness. It still catches a turn that waits past its deadline on
+/// purpose: that wait is idle, and an idle runtime fires the probe's
+/// timers on time.
+struct TimerLateness {
+    worst_nanos: Arc<std::sync::atomic::AtomicU64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TimerLateness {
+    /// How long each of the probe's sleeps asks for.
+    const STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+    /// Start probing the runtime the caller runs on.
+    fn start() -> Self {
+        let worst_nanos = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let worst = Arc::clone(&worst_nanos);
+        let task = tokio::spawn(async move {
+            loop {
+                let asked = std::time::Instant::now();
+                tokio::time::sleep(Self::STEP).await;
+                let late = asked.elapsed().saturating_sub(Self::STEP);
+                let nanos = u64::try_from(late.as_nanos()).unwrap_or(u64::MAX);
+                worst.fetch_max(nanos, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        Self { worst_nanos, task }
+    }
+
+    /// The latest any of the probe's timers has fired so far.
+    fn worst(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.worst_nanos.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for TimerLateness {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 /// Long enough for two health ticks to meet the slow work.
 const TWO_TICKS: std::time::Duration = std::time::Duration::from_millis(1600);
 
 /// While a startup retirement waits on something slow, every turn ends at
-/// the turn's deadline (within [`DEADLINE_MARGIN`]), a queued status is
-/// answered within the budget, and the retirement still holds its port.
+/// the turn's deadline (within [`DEADLINE_MARGIN`] plus how late the
+/// runtime's timers fired), a queued status is answered within the budget
+/// (plus the same lateness), and the retirement still holds its port.
 ///
 /// The turn that later completes the retirement isn't judged here. It
 /// journals the release with four fsync'd persists, which on a real disk
@@ -2574,21 +2688,23 @@ const TWO_TICKS: std::time::Duration = std::time::Duration::from_millis(1600);
 /// candidate 2). The slow-disk scenario below bounds that turn instead.
 async fn assert_turns_end_at_the_deadline(
     running: &RunningAgent,
+    lateness: &TimerLateness,
     allocator: &PortAllocator,
     host_port: u16,
     slow_work: &str,
 ) {
     let worst = running.meter.worst_turn().expect("no turn ran");
-    let bound = TURN_RUNTIME_BUDGET + DEADLINE_MARGIN;
+    let latency = running.status_latency().await;
+    let late = lateness.worst();
+    let bound = TURN_RUNTIME_BUDGET + DEADLINE_MARGIN + late;
     assert!(
         worst.took < bound,
         "the worst loop turn took {worst} while {slow_work}; a turn that gives up at \
-         the turn's deadline ends within {bound:?}"
+         the turn's deadline ends within {bound:?} (timers fired up to {late:?} late)"
     );
-    let latency = running.status_latency().await;
     assert!(
-        latency.is_some_and(|latency| latency < TURN_BUDGET),
-        "status took {latency:?} while {slow_work}"
+        latency.is_some_and(|latency| latency < TURN_BUDGET + late),
+        "status took {latency:?} while {slow_work} (timers fired up to {late:?} late)"
     );
     assert!(
         allocator.is_allocated(host_port).await,
@@ -2627,17 +2743,19 @@ async fn the_tick_waits_out_a_startup_retirement_whose_leader_answers_late() {
     .await;
     agent.set_producer_release_client(client);
     let running = run_restarted(agent);
+    let lateness = TimerLateness::start();
     running.measure_from_here();
     tokio::time::sleep(TWO_TICKS).await;
     assert_turns_end_at_the_deadline(
         &running,
+        &lateness,
         &allocator,
         host_port,
         "a startup retirement waited for a leader that answers late",
     )
     .await;
     // Retirement isn't abandoned: once the leader answers, a tick finishes it.
-    wait_for_release(&allocator, host_port, STALL * 3).await;
+    wait_for_release(&allocator, host_port, RELEASE_PATIENCE).await;
     stop(running).await;
     server.abort();
 }
@@ -2656,17 +2774,19 @@ async fn the_tick_waits_out_a_startup_retirement_whose_inventory_is_slow() {
     // Far past any budget: only a turn that gives up at its deadline passes.
     grill.set_inventory_delay(Some(std::time::Duration::from_secs(30)));
     let running = run_restarted(agent);
+    let lateness = TimerLateness::start();
     running.measure_from_here();
     tokio::time::sleep(TWO_TICKS).await;
     assert_turns_end_at_the_deadline(
         &running,
+        &lateness,
         &allocator,
         host_port,
         "a startup retirement read a slow runtime inventory",
     )
     .await;
     grill.set_inventory_delay(None);
-    wait_for_release(&allocator, host_port, STALL * 2).await;
+    wait_for_release(&allocator, host_port, RELEASE_PATIENCE).await;
     stop(running).await;
     server.abort();
 }
@@ -5544,7 +5664,16 @@ async fn retirement_waits_for_a_record_write_in_flight() {
         matches!(early, Err(BunError::StillRunning { .. })),
         "retirement went ahead of a record write in flight: {early:?}"
     );
-    tokio::time::sleep(SLOW_RECORD_WRITE + std::time::Duration::from_millis(300)).await;
+    // A loaded host can take longer than the stall to land the write, so
+    // wait for it to land rather than a fixed time (#2801), as #1723 did for
+    // `a_later_launch_writes_its_own_record`.
+    let landed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while agent.record_write_in_flight(&id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(landed.is_ok(), "the record write never landed");
     agent.turn_deadline = None;
     agent.retire_instance_artifacts(&id).await.unwrap();
     assert!(

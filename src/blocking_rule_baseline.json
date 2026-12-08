@@ -1,14 +1,8 @@
 [
   {
     "path": "src/relish/agent/diagnose.rs",
-    "function": "run_diagnose",
+    "function": "run_diagnose_with",
     "call": "load_bundle",
-    "count": 1
-  },
-  {
-    "path": "src/relish/agent/mod.rs",
-    "function": "run",
-    "call": "report::run",
     "count": 1
   },
   {
