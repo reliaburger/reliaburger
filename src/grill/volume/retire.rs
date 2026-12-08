@@ -730,6 +730,45 @@ mod tests {
             .unwrap();
     }
 
+    /// The record is marked before any data goes, so a removal that fails
+    /// part-way leaves a volume nothing provisions over or mounts, and
+    /// running the removal again finishes it.
+    #[test]
+    fn a_removal_that_fails_part_way_leaves_the_record_marked() {
+        // Root deletes through a read-only directory, so nothing fails.
+        if super::super::is_root() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = fixture();
+        let data = fixture.root.join("prod/web/data");
+        let locked = data.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("rows"), b"held").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let failed = fixture
+            .manager
+            .retire_managed_volume("prod", "web", "/data");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(failed.is_err(), "{failed:?}");
+        let listed = fixture.manager.inventory();
+        assert!(listed[0].retiring, "{listed:?}");
+        let error = fixture
+            .manager
+            .create_managed_volume("prod", "web", Path::new("/data"), None)
+            .unwrap_err();
+        assert!(matches!(error, VolumeError::RetirePending(_)), "{error}");
+
+        fixture
+            .manager
+            .retire_managed_volume("prod", "web", "/data")
+            .unwrap();
+        assert!(!data.exists());
+        assert!(fixture.manager.inventory().is_empty());
+    }
+
     #[test]
     fn removing_a_nested_mount_path_keeps_directories_others_still_use() {
         let fixture = fixture();
