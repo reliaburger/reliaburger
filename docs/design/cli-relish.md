@@ -1320,8 +1320,9 @@ node runs it in exactly that instance or answers `404`.
 `{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`
 with `{"output", "exit_code"}` whatever the code, and relish exits with that
 code (D34). Only failing to run the command is an HTTP error: `404` when this
-node runs no running instance (the message names the node and the nodes the
-app is placed on, from its copy of the desired state, #2764), `504` when it outlives its limit, `500` otherwise. The
+node runs no running instance (the message names the node, then the nodes the
+app is placed on or that it's stopped, from its copy of the desired state,
+#2764), `504` when it outlives its limit, `500` otherwise. The
 limit is `timeout_seconds`, held between 1 s and five minutes; without one it's
 five minutes. `relish test` asks for at most 55 s (#2128). The MCP server and
 `relish agent` use this path, and `relish -o json exec` refuses `-i` and `-t`.

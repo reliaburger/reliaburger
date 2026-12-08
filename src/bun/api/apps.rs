@@ -783,9 +783,9 @@ async fn not_running_here(
         return message;
     };
     let app_id = crate::meat::AppId::new(app_name, namespace);
-    let placed: Vec<(String, u32)> = council
+    let (placed, stopped): (Vec<(String, u32)>, bool) = council
         .read_desired(|desired| {
-            desired
+            let placed = desired
                 .scheduling
                 .get(&app_id)
                 .map(|placements| {
@@ -794,11 +794,13 @@ async fn not_running_here(
                         .map(|placement| (placement.node_id.0.clone(), placement.ordinal))
                         .collect()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (placed, desired.stopped_apps.contains(&app_id))
         })
         .await;
     message.push_str(&placement_hint(
         &placed,
+        stopped,
         app_name,
         namespace,
         instance,
@@ -810,9 +812,11 @@ async fn not_running_here(
 /// Where the desired state places the app, as a clause for the end of the
 /// exec 404: the other nodes it's placed on, or that it's placed here but
 /// isn't running. A named instance narrows it to the node its ordinal is
-/// placed on, when one is. Empty when nothing is placed.
+/// placed on, when one is. A stopped app is placed nowhere on purpose, and
+/// says so. Empty when nothing is placed.
 fn placement_hint(
     placed: &[(String, u32)],
+    stopped: bool,
     app_name: &str,
     namespace: &str,
     instance: Option<&str>,
@@ -835,6 +839,7 @@ fn placement_hint(
         [] if here => {
             "; it's placed on this node but isn't running (relish status shows why)".to_string()
         }
+        [] if stopped => "; it's stopped (relish apply starts it again)".to_string(),
         [] => String::new(),
         others => format!(
             "; it's placed on {} (relish exec finds the node for you)",

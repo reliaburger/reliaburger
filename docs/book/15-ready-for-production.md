@@ -5416,7 +5416,8 @@ state, finishes the sentence:
 no running instance of app "fw-allowed" in namespace "rbtest-…-06-peer" on node "node-1"; it's placed on node-2 (relish exec finds the node for you)
 ```
 
-The placements come from the node's own replica (`read_desired`, which
+An app placed on this node that isn't running says so, and so does one
+`relish stop` stopped. The placements come from the node's own replica (`read_desired`, which
 borrows the state rather than cloning it), so the 404 costs no extra round
 trip. They're the desired state, not a census of running processes, so the
 message says "placed", not "runs". The status stays `404`, which keeps the

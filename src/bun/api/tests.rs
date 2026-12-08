@@ -9649,6 +9649,20 @@ async fn exec_in_an_app_placed_elsewhere_names_this_node_and_where_it_is() {
     let council = seeded_council("exec-elsewhere").await;
     place(&council, "api", &["node-3", "node-2"]).await;
     place(&council, "idle", &["node-1"]).await;
+    for request in [
+        crate::council::RaftRequest::AppSpec {
+            app_id: crate::meat::AppId::new("paused", "default"),
+            spec: Box::new(toml::from_str("image = \"t:v1\"").unwrap()),
+        },
+        crate::council::RaftRequest::AppStop {
+            app_id: crate::meat::AppId::new("paused", "default"),
+        },
+    ] {
+        assert!(!matches!(
+            council.write(request).await.unwrap(),
+            crate::council::CouncilResponse::Refused { .. }
+        ));
+    }
     let node = console_node_on(council, "node-1", 9117).await;
 
     assert_eq!(
@@ -9672,6 +9686,12 @@ async fn exec_in_an_app_placed_elsewhere_names_this_node_and_where_it_is() {
         exec_refusal(&node, "idle", r#"{"command":["true"]}"#).await,
         "no running instance of app \"idle\" in namespace \"default\" on node \"node-1\"; \
          it's placed on this node but isn't running (relish status shows why)"
+    );
+    // Stopped with `relish stop`: placed nowhere, on purpose.
+    assert_eq!(
+        exec_refusal(&node, "paused", r#"{"command":["true"]}"#).await,
+        "no running instance of app \"paused\" in namespace \"default\" on node \"node-1\"; \
+         it's stopped (relish apply starts it again)"
     );
     // Nothing placed anywhere: the node says only what it knows.
     assert_eq!(
