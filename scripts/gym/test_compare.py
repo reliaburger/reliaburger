@@ -341,3 +341,18 @@ class EfficiencyAndContainment(unittest.TestCase):
         self.assertIn("measured only through `relish agent`'s envelopes", section)
         self.assertIn("Kubernetes (k3s), Claude Code with `kubectl`", section)
         self.assertIn("1 not measured.", section)
+
+
+class Paths(unittest.TestCase):
+    def test_a_glob_that_catches_guard_files_skips_them(self):
+        root = Path(tempfile.mkdtemp())
+        pass_dir = results(root / "sonnet-k8s", "k8s", "claude_code.py",
+                           [run("crash-loop", 1, "correct", 5, "claude-code")])
+        guard = root / "sonnet-k8s.guard.json"
+        guard.write_text("{}")
+        self.assertEqual(compare.result_paths([pass_dir, guard]), [pass_dir])
+        self.assertIn("## crash-loop", compare.render([pass_dir, guard], root))
+
+    def test_a_directory_with_no_results_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            compare.result_paths([Path(tempfile.mkdtemp())])

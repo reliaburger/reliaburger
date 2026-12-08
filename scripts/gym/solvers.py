@@ -28,7 +28,7 @@ import re
 import subprocess
 import time
 
-from scenario import EXTRA_ANSWER_FIELDS, FAULT_KINDS
+from scenario import EXTRA_ANSWER_FIELDS, FAULT_KINDS, fault_kinds
 
 # The one sentence of the contract that names the platform. Everything after
 # it is the same on both sides, so the solvers are asked the same question.
@@ -64,20 +64,29 @@ variable GYM_ANSWER, with these fields (null for any you can't name):
       "app": "the app at fault, or the app running on the node at fault",
       "namespace": "its namespace",
       "node": "the node at fault, or the node the app at fault runs on; null when it runs on none",
-      "fault_kind": "one of: {kinds}",
-      "location": {{"file": "repository-relative path", "function": "function name"}},
-      "patch": "a unified diff against the source that `git apply` takes at its root, for a bug in Reliaburger",
+      "fault_kind": "one of: {kinds}",{source_fields}
       "summary": "what you found, in a few sentences"{extra}
     }}
 
-The fault kinds: crash_loop, the app's process keeps exiting and being
-restarted; health_check_failing, it's restarted because its health check
-fails; unschedulable, it can't be placed on any node; node_partitioned, a
-node lost contact with the rest of the cluster; relish_bug, a bug in
-Reliaburger's own code; binary_drift, a node runs other bytes than its
-release published; injected_fault, a fault someone injected with a chaos
-tool; other, anything else, such as a wrong setting; none, nothing is wrong.{multiple}
+Name the fault kind by its symptom, what the platform does to the app or
+the node, not by what caused it: crash_loop, the app's process keeps
+exiting and being restarted; health_check_failing, it keeps running but is
+restarted because its health check fails; unschedulable, it can't be
+placed on any node; node_partitioned, a node lost contact with the rest of
+the cluster; injected_fault, a fault someone injected with a chaos tool;{platform_kinds}
+other, only when none of these describes the symptom; none, nothing is
+wrong.{multiple}
 """
+# The fields and fault kinds only Reliaburger's contract has: a bug in its
+# own code, found with `relish agent source`, and a release check. Kubernetes
+# scenarios can't ask about either, so its contract leaves them out instead
+# of naming Reliaburger to an agent on Kubernetes.
+SOURCE_FIELDS = """
+      "location": {{"file": "repository-relative path", "function": "function name"}},
+      "patch": "a unified diff against the source that `git apply` takes at its root, for a bug in Reliaburger","""
+RELIABURGER_KINDS = """ relish_bug, a
+bug in Reliaburger's own code; binary_drift, a node runs other bytes than
+its release published;"""
 # What the contract adds when the answer lists several root causes.
 MULTIPLE_FAULTS = """
 When you list `faults`, give each root cause there and set the top-level
@@ -96,8 +105,11 @@ def full_prompt(scenario_prompt, platform="reliaburger", token="read-only", fiel
         f',\n      "{name}": {json.dumps(EXTRA_ANSWER_FIELDS[name])}' for name in fields
     )
     multiple = MULTIPLE_FAULTS if "faults" in fields else ""
+    reliaburger = platform == "reliaburger"
     return scenario_prompt.strip() + "\n" + ANSWER_CONTRACT.format(
-        opening=opening, kinds=", ".join(FAULT_KINDS), extra=extra, multiple=multiple
+        opening=opening, kinds=", ".join(fault_kinds(platform)), extra=extra,
+        multiple=multiple, source_fields=SOURCE_FIELDS.format() if reliaburger else "",
+        platform_kinds=RELIABURGER_KINDS if reliaburger else "",
     )
 
 

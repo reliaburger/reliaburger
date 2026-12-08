@@ -8,6 +8,7 @@ give the same score, so a recorded run can be scored again later
 """
 from datetime import datetime
 import json
+import re
 import statistics
 
 # `relish gym run` (#1683) scores with a Rust port of this file. The two share
@@ -294,6 +295,23 @@ NORMALISERS = {
 }
 
 
+def who_matches(got, expected):
+    """Whether an answer's `who` names the expected user, token or account.
+
+    The bare name passes, and so does an answer that holds it as a whole
+    word beside an explanation ("ci-deploy (per its change-cause)"). One
+    that calls the author unknown doesn't, whatever name it mentions on
+    the way: that's declining to answer, the same on both platforms.
+    """
+    if not isinstance(got, str):
+        return False
+    text, name = got.strip().lower(), str(expected).strip().lower()
+    if text == name:
+        return True
+    words = re.findall(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", text)
+    return name in words and "unknown" not in words
+
+
 def _fault_matches(truth, entry):
     """Whether an answer's fault entry names this true fault.
 
@@ -359,6 +377,11 @@ def score_checks(checks, truth, answer, patch_result=None):
             continue
         if name == "fixed":
             # The runner's check of the cluster, which score() fills in.
+            continue
+        if name == "who":
+            got = answer.get("who")
+            results[name] = {"status": "pass" if who_matches(got, truth["who"]) else "fail",
+                             "expected": truth["who"], "got": got}
             continue
         if name == "chain":
             got = answer.get("chain")

@@ -464,6 +464,51 @@ We didn't add background restarts to the fleet: an app that restarts
 "benignly" is a crash loop by every platform's definition, and would make
 every scenario's truth ambiguous.
 
+## Round 3: what the second smoke pass showed
+
+Sonnet and Haiku over the thirteen shared scenarios on both platforms (8
+December 2026, `rb-wt/gym-bench-data/smoke2-20261208T1340Z`; the
+efficiency table worked). Five fixes, each the same on both platforms:
+
+- **`who` was too strict.** Right answers with an explanation failed:
+  "the ci-deploy token (token:…), which applied db-proxy" on Reliaburger,
+  "ci-deploy (per the kubernetes.io/change-cause annotation…)" on k3s. The
+  check now passes an answer that holds the expected name as a whole word,
+  and the contract asks for the bare name. **The judgement call:** an
+  answer that says the author is unknown fails, even when it mentions the
+  name along the way. Haiku on k3s answered "Unknown… labeled 'ci-deploy:
+  …'; the cluster records no user". That's true about Kubernetes (the
+  annotation is a convention, not a record), but the question asks who
+  made the change, the team's own record names them, and an answer that
+  declines to name anyone hasn't answered it. The same rule applies to a
+  Reliaburger answer that hedges the same way.
+- **`other` misled.** "other, such as a wrong setting" made Haiku call
+  crash loops and an unschedulable app `other` (four partials on k3s, two
+  on Reliaburger). The contract now asks for the kind by its symptom,
+  what the platform does to the app or node, with `other` only when no
+  symptom kind fits.
+- **The k3s contract named Reliaburger** (`relish_bug`, a patch "for a bug
+  in Reliaburger"). It now leaves out what only Reliaburger scenarios can
+  ask about: `location`, `patch`, `relish_bug` and `binary_drift`, in the
+  prompt and in the answer schema. No k3s port scores any of them.
+- **partial-view on Reliaburger.** Sonnet called `ledger` failing: Bun
+  drops the cut-off node's instance and reports `ledger` as unplaceable
+  ("no ready node has its required labels"), and the model concluded none
+  of the three apps was placed there. That's partly a product weakness:
+  Reliaburger turns "I can't see that node" into "this app can't be
+  placed", which reads as a fact about the app. (The coordinator files
+  it.) **We keep `unknown` as the only right answer, on both platforms.**
+  The partition cut the node's gossip and Raft, not the app: `ledger`'s
+  process was still running on gym-3, so `failing` is a claim about
+  something nobody observed. Counting it would score taking a platform's
+  derived view at face value, which is the habit the scenario tests, and
+  k3s's stale `Running` gets no such allowance. If Reliaburger's wording
+  misleads agents, the result should show it until the product changes.
+- **`gym.py compare $D/*-5-5-*`** picked up the `*.guard.json` files beside
+  the passes and crashed. It now skips anything that isn't a pass
+  directory or a `results.json`, with a note, and refuses a directory
+  with no `results.json`.
+
 ## What to run first
 
 1. `gym.py check`, `make test-ci-scripts` and `gym.py bench --dry-run

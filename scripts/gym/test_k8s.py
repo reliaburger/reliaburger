@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import claude_code
 import cluster as cluster_module
 import gym
 import instance as instance_module
@@ -148,14 +149,27 @@ class Scenarios(unittest.TestCase):
         self.assertEqual(ours.secrets, theirs.secrets)
         self.assertEqual((ours.source, ours.counted), ("answer", ()))
 
-    def test_the_contract_differs_only_in_its_opening_sentence(self):
+    def test_the_contract_differs_only_in_its_opening_and_reliaburgers_own_fields(self):
         ours = solvers.full_prompt("x", "k8s")
         theirs = solvers.full_prompt("x")
         self.assertIn("Kubernetes cluster. `kubectl` on your PATH", ours)
-        self.assertEqual(
-            ours.replace(solvers.PLATFORM_OPENING["k8s"], ""),
-            theirs.replace(solvers.PLATFORM_OPENING["reliaburger"], ""),
-        )
+        # An agent on Kubernetes isn't told about Reliaburger: no source
+        # location or patch, and no Reliaburger-only fault kinds.
+        self.assertNotIn("Reliaburger", ours)
+        self.assertNotIn("relish_bug", ours)
+        reliaburger_only = theirs.replace(solvers.PLATFORM_OPENING["reliaburger"], "")
+        reliaburger_only = reliaburger_only.replace(solvers.SOURCE_FIELDS.format(), "")
+        reliaburger_only = reliaburger_only.replace(solvers.RELIABURGER_KINDS, "")
+        reliaburger_only = reliaburger_only.replace(
+            ", ".join(scenario.FAULT_KINDS), ", ".join(scenario.fault_kinds("k8s")))
+        self.assertEqual(ours.replace(solvers.PLATFORM_OPENING["k8s"], ""), reliaburger_only)
+
+    def test_the_schema_leaves_out_what_only_reliaburger_has(self):
+        schema = claude_code.answer_schema("k8s")
+        self.assertNotIn("patch", schema["properties"])
+        self.assertNotIn("location", schema["required"])
+        self.assertNotIn("relish_bug", schema["properties"]["fault_kind"]["enum"])
+        self.assertIn("relish_bug", claude_code.answer_schema()["properties"]["fault_kind"]["enum"])
 
     BASE = """
 id = "probe"

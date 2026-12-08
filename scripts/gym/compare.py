@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import statistics
+import sys
 
 import benchmark
 import record
@@ -54,6 +55,30 @@ RELIABURGER_ONLY = {
         "Kubernetes solver, and the Kubernetes side doesn't run it."
     ),
 }
+
+
+def result_paths(paths):
+    """The paths that hold a pass: directories with a results.json, or such a file.
+
+    A shell glob over a benchmark directory (`$D/*-5-5-*`) also matches the
+    files beside the passes, such as `*.guard.json`; those are skipped with a
+    note rather than read as a pass. A directory with no results.json is an
+    error, since it was meant to be one.
+    """
+    kept = []
+    for path in map(Path, paths):
+        if path.is_dir():
+            if not (path / "results.json").is_file():
+                raise SystemExit(f"{path} holds no results.json: is it a gym pass?")
+            kept.append(path)
+        elif path.name == "results.json":
+            kept.append(path)
+        else:
+            print(f"compare: skipping {path}: not a pass directory or a results.json",
+                  file=sys.stderr)
+    if not kept:
+        raise SystemExit("compare: no pass to compare")
+    return kept
 
 
 def load(path):
@@ -234,7 +259,7 @@ def summary(paths):
     figure is the same one the Markdown shows; a figure no run reported is
     null, never zero.
     """
-    documents = [load(path) for path in paths]
+    documents = [load(path) for path in result_paths(paths)]
     rows = []
     for (scenario, platform, solver, model), cell in sorted(
             cells(documents).items(), key=lambda item: tuple(str(part) for part in item[0])):
@@ -318,7 +343,7 @@ def turn_capped_lines(found):
 
 def render(paths, out_dir=None):
     """The comparison record as Markdown, from results.json files or their directories."""
-    documents = [load(path) for path in paths]
+    documents = [load(path) for path in result_paths(paths)]
     out_dir = Path(out_dir) if out_dir is not None else Path.cwd()
     found = cells(documents)
     scenarios = sorted({key[0] for key in found})

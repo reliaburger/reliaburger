@@ -6840,6 +6840,15 @@ judgement. What we left out matters too: a fleet app that restarts
 "harmlessly" is a crash loop by every definition we score, so the fleet
 doesn't churn that way.
 
+The second smoke pass, with Haiku too, taught the scorer some manners.
+"ci-deploy (per the change-cause annotation)" is the right answer to who
+made a change, and an exact-match check had failed it; the check now looks
+for the name as a whole word, and the contract asks for the bare name. It
+still fails an answer that calls the author unknown on the way past the
+name, because that's declining to answer. And "other, such as a wrong
+setting" had invited Haiku to call a crash loop `other`, so the fault kinds
+are now named by their symptom, what the platform does to the app.
+
 ### A model on your own machine
 
 Every number so far is Claude's, through Anthropic's API. Some teams can't

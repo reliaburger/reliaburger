@@ -913,3 +913,21 @@ class PartialView(unittest.TestCase):
         self.assertEqual(self.verdict(states, ["gym-3", "gym-2"])["checks"]["unreachable"]["status"],
                          "fail")
         self.assertEqual(self.verdict(states, [])["checks"]["unreachable"]["status"], "fail")
+
+
+class Who(unittest.TestCase):
+    """Smoke round 2 (8 December 2026): right answers with an explanation."""
+
+    def test_the_name_as_a_whole_word_passes(self):
+        for got in ("ci-deploy", "CI-Deploy",
+                    "the ci-deploy token (token:b0ec1144), which applied db-proxy",
+                    "ci-deploy (per the kubernetes.io/change-cause annotation)"):
+            with self.subTest(got=got):
+                self.assertTrue(score.who_matches(got, "ci-deploy"))
+
+    def test_a_longer_name_a_fingerprint_or_unknown_fails(self):
+        for got in ("ci-deployer", "token:9dc35a46", "gym-admin", None,
+                    'Unknown. The change was labeled "ci-deploy: tune db-proxy"; '
+                    "the cluster records no user"):
+            with self.subTest(got=got):
+                self.assertFalse(score.who_matches(got, "ci-deploy"))

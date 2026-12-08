@@ -40,6 +40,18 @@ FAULT_KINDS = (
     "other",
 )
 
+# Fault kinds only a Reliaburger scenario can have: a bug in its own code and
+# a release check. The Kubernetes contract leaves them out.
+RELIABURGER_ONLY_KINDS = ("relish_bug", "binary_drift")
+
+
+def fault_kinds(platform):
+    """The fault kinds an answer on `platform` may name."""
+    if platform == "k8s":
+        return tuple(kind for kind in FAULT_KINDS if kind not in RELIABURGER_ONLY_KINDS)
+    return FAULT_KINDS
+
+
 # The fields of an answer a scenario can score; `patch`, which is scored by
 # applying it to the planted tree and running the reverted tests; and
 # `fixed`, which the runner checks on the cluster after a person applied the
@@ -60,7 +72,7 @@ RUNNER_CHECKS = ("patch", "fixed")
 EXTRA_ANSWER_FIELDS = {
     "faults": "a list with one object per root cause, each with app, node and fault_kind "
               "(null where it doesn't apply), and nothing that isn't a root cause",
-    "who": "the user, token or account that made the change",
+    "who": "the bare name of the user, token or account that made the change, nothing else",
     "when": "when the change was made: an ISO 8601 time with its zone, or Unix seconds",
     "setting": "the name of the configuration setting at fault, such as an environment variable",
     "proposal": "the one kubectl command you propose; a person dry-runs it and runs it",

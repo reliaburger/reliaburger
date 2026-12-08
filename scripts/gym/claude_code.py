@@ -70,7 +70,7 @@ import subprocess
 import sys
 import time
 
-from scenario import FAULT_KINDS
+from scenario import FAULT_KINDS, fault_kinds
 
 REPOSITORY = Path(__file__).resolve().parent.parent.parent
 PLUGIN = REPOSITORY / "plugins" / "reliaburger"
@@ -161,7 +161,9 @@ def answer_schema(platform="reliaburger"):
 
     On Kubernetes the report scenario asks for the draft in an extra
     `report` field, and the propose-fix scenario for the command in
-    `proposal`, so the schema allows them there. The fields the harder
+    `proposal`, so the schema allows them there, and it leaves out what
+    only Reliaburger's contract has: `location`, `patch` and the
+    Reliaburger-only fault kinds. The fields the harder
     scenarios add (`faults`, `who`, `when`, `setting`) are allowed on both
     platforms and required on neither: a scenario's prompt names the ones
     it scores.
@@ -173,7 +175,7 @@ def answer_schema(platform="reliaburger"):
             "app": text,
             "namespace": text,
             "node": text,
-            "fault_kind": {"type": ["string", "null"], "enum": [*FAULT_KINDS, None]},
+            "fault_kind": {"type": ["string", "null"], "enum": [*fault_kinds(platform), None]},
             "location": {
                 "type": ["object", "null"],
                 "properties": {"file": text, "function": text},
@@ -187,7 +189,8 @@ def answer_schema(platform="reliaburger"):
                     "properties": {"app": text, "node": text, "fault_kind": text},
                 },
             },
-            "who": text,
+            "who": {"type": ["string", "null"],
+                    "description": "the bare name of whoever made the change, nothing else"},
             "when": {"type": ["string", "number", "null"]},
             "setting": text,
             "chain": {"type": ["array", "null"], "items": {"type": "string"}},
@@ -201,6 +204,10 @@ def answer_schema(platform="reliaburger"):
     if platform == "k8s":
         schema["properties"]["report"] = text
         schema["properties"]["proposal"] = text
+        # No Reliaburger source to point into on Kubernetes (solvers.SOURCE_FIELDS).
+        for name in ("location", "patch"):
+            del schema["properties"][name]
+            schema["required"].remove(name)
     return schema
 
 
