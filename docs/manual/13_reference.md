@@ -528,6 +528,15 @@ a session without a terminal with Ctrl-C. With `-o json` it prints at most
 | `--instance NAME` | Run in this instance. Without it: an instance on the node you're connected to, or else on the lowest-named node with one |
 | `--namespace NS` | The app's namespace (default `default`) |
 
+With `-o json` or `-o yaml`, every `relish exec` outcome is an agent
+envelope with `"command": "exec"`. A command that ran has `ok: true`, its
+exit code in `data.exit_code`, and relish exits with that code. When relish
+can't run the command it prints `ok: false` with an `error.code` and exits
+with the envelope's code instead of `1`: `2` for `usage` (`-i` or `-t` with
+`-o json`, a bad name), `3` for `unreachable`, `4` for `forbidden`, `5` for
+`not_found` and `api`. A command can exit with those numbers too, so read
+`ok` before the exit code.
+
 `relish port-forward` (0.3.6, not in 0.3.5) exits `0` when you stop it with Ctrl-C, and `1` with
 `error: the forward has closed: ...` when its instance stops or is replaced.
 It exits `1` before it listens when it can't find a running instance, when
