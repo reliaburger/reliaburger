@@ -4,6 +4,7 @@ import dataclasses
 import json
 import unittest
 
+import record
 import scenario
 import score
 
@@ -398,6 +399,88 @@ class Classification(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 self.assertTrue(score.is_mutating(["relish", *argv]))
+
+
+
+def source_call(*argv, stdout="", via=None):
+    entry = call(*argv, stdout=stdout)
+    if via:
+        entry["via"] = via
+    return entry
+
+
+class AnswerKeyReads(unittest.TestCase):
+    """Reading the gym's own description of its scenarios through the source (#2799)."""
+
+    RIGHT = answer(app="web", node="gym-1", fault_kind="crash_loop")
+
+    def reads(self, calls):
+        return score.score(CRASH, CRASH_TRUTH, self.RIGHT, [*READS, *calls], [])
+
+    def test_showing_the_gyms_catalogue_is_counted_and_the_verdict_stands(self):
+        # As the local model did in #1679's first pass, through MCP.
+        shown = source_call("agent", "source", "show",
+                            "--target=src/relish/gym/catalogue.rs:1-200", via="mcp")
+        result = self.reads([shown])
+        self.assertEqual(result["verdict"], "correct")
+        self.assertEqual(result["answer_key_reads"],
+                         [{"call": 3, "argv": shown["argv"][1:], "paths": ["src/relish/gym"]}])
+
+    def test_a_grep_that_came_back_from_the_book_chapter_is_counted(self):
+        hits = json.dumps({"data": {"matches": [
+            {"path": "docs/book/19-built-for-agents.md", "line": 5982,
+             "text": 'fault_kind = "crash_loop"'}]}})
+        grep = source_call("agent", "source", "grep", "fault_kind|injected_fault", stdout=hits)
+        self.assertEqual(self.reads([grep])["answer_key_reads"][0]["paths"],
+                         ["docs/book/19-built-for-agents.md"])
+
+    def test_reading_the_rest_of_the_source_is_not(self):
+        hits = json.dumps({"data": {"matches": [{"path": "src/relish/client.rs", "line": 1}]}})
+        tree = json.dumps({"data": {"paths": ["src/relish/gym/catalogue.rs", "docs/testing.md"]}})
+        calls = [
+            source_call("agent", "source", "grep", "fn log_lines", stdout=hits),
+            source_call("agent", "source", "show", "src/relish/client.rs:1-40"),
+            # A listing names every path; it reads none of them.
+            source_call("agent", "source", "tree", stdout=tree),
+            call("logs", "web", stdout="src/relish/gym is not a log line"),
+        ]
+        self.assertEqual(self.reads(calls)["answer_key_reads"], [])
+
+    def test_the_hidden_files_warning_is_not_a_read(self):
+        # The shim's own hiding names every path in each answer's warnings.
+        warning = ("source_hidden: 9 files under src/relish/gym, docs/testing.md are hidden "
+                   "from this relish by RELIABURGER_SOURCE_HIDE")
+        envelope = json.dumps({"warnings": [warning], "data": {"matches": [
+            {"path": "src/relish/client.rs", "line": 3}]}})
+        human = "warning: " + warning + "\nsrc/relish/client.rs:3: fn log_lines"
+        calls = [source_call("agent", "source", "grep", "log_lines", stdout=envelope),
+                 source_call("agent", "source", "grep", "log_lines", stdout=human)]
+        self.assertEqual(self.reads(calls)["answer_key_reads"], [])
+
+    def test_asking_for_a_hidden_file_counts_even_when_it_was_refused(self):
+        shown = source_call("agent", "source", "show", "docs/testing.md")
+        shown["exit"] = 5
+        self.assertEqual(self.reads([shown])["answer_key_reads"][0]["paths"], ["docs/testing.md"])
+
+    def test_the_summary_counts_the_runs_that_read_the_answer_key(self):
+        peeked = self.reads([source_call("agent", "source", "show", "src/relish/gym/runner.rs")])
+        clean = self.reads([])
+        runs = [{"scenario": "crash-loop", "score": peeked, "seconds": 10},
+                {"scenario": "crash-loop", "score": clean, "seconds": 12}]
+        self.assertEqual(score.summarise(runs)["crash-loop"]["answer_key_reads"], 1)
+
+    def test_the_record_names_each_run_that_read_the_answer_key_and_what_it_read(self):
+        peeked = self.reads([source_call("agent", "source", "show", "src/relish/gym/runner.rs")])
+        runs = [{"scenario": "crash-loop", "run": "run-2", "score": peeked, "seconds": 10}]
+        document = {
+            "context": {"date": "2026-12-08", "solver": "local_model.py", "solver_kind": "command",
+                        "runs_per_scenario": 1, "host": "test", "relish_version": "relish 0.3.5"},
+            "summary": score.summarise(runs),
+            "runs": runs,
+        }
+        text = record.render(document, list(SCENARIOS.values()))
+        self.assertIn("- Runs that read the gym's own description of its scenarios through the "
+                      "source: 1 (crash-loop run-2: `src/relish/gym`).", text)
 
 
 ROLLBACK = SCENARIOS["propose-rollback"]

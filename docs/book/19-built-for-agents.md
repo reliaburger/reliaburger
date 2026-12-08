@@ -6427,6 +6427,67 @@ The fakes' fixture is regenerated. The two live fixtures from 30 November
 were recorded before any of this, so they say `null` for every new field
 rather than a number we'd have had to make up.
 
+The first full pass found two ways the benchmark wasn't fair, and neither
+was about the platforms. The first was the report. On Kubernetes the draft
+goes in the answer, so nothing has to get through a permission check. On
+Reliaburger the deliverable is a `relish agent report --out report` call,
+and Claude Code's `Bash(relish *)` rule refused every attempt to save
+evidence files first: a redirect, `mkdir`, `cd`, `tee`. Haiku and Sonnet
+read "Permission to use Bash has been denied" as the shell being off for
+the session, and stopped without a draft (#2798). We kept the deliverable,
+because drafting through `relish agent report` is part of what's compared,
+and told the agent what's true instead. Both prompts now say no file has to
+be written by hand, the Reliaburger one adds that `--what-happened` takes
+the evidence as text, and the Claude Code wrapper's note says, in the same
+words on both sides, that Bash runs one command per call and that a refused
+one doesn't switch the shell off.
+
+The second was the answer key (#2799). The scenario files were already out
+of the source bundle (#1687), but this chapter isn't: the crash-loop
+scenario above, truth and all, is in it, and so is the testing guide's tour
+of the scenarios. A local model found them through `relish agent source`
+in about ten of its twenty-five Reliaburger runs. Taking the chapter out of
+the bundle would take it from every agent that reads the source for real
+reasons, and `src/relish/gym/` can't leave, since the bundle has to build.
+So `relish` learned to hide paths from its source reads, and only the gym
+asks it to. `RELIABURGER_SOURCE_HIDE` names them, comma-separated, and
+`Bundle::load` drops what's under them:
+
+```rust
+fn is_under(path: &str, hidden: &str) -> bool {
+    path.strip_prefix(hidden)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+pub fn hiding(mut self, hidden: &[String]) -> Self {
+    let before = self.files.len();
+    self.files
+        .retain(|file| !hidden.iter().any(|path| is_under(&file.path, path)));
+    ...
+}
+```
+
+`strip_prefix` gives back what follows the prefix, as an `Option<&str>`:
+`None` when the path doesn't start with it. `is_some_and` runs its closure
+on the `Some` value and is `false` for `None`. What's left must be nothing
+or start with a slash, so hiding a directory hides every file under it, but
+not a file whose name merely starts with the directory's. `Vec::retain` keeps the elements its closure says yes to,
+in place, which is Go's filter-into-the-same-slice idiom as one call.
+`hiding` takes `self` by value, `mut` so it can change it, and hands it
+back, so `Bundle::load` reads as a chain: load, then hide. Every answer
+then says how many files were hidden (`source_hidden:`), a `show` of one
+fails with `not_found` naming the variable, the tarball and
+its digest stay whole, since they name the build, and extraction still
+writes every file, so a patch still builds.
+
+The variable is set by the recording shim, not the runner, so a solver
+can't clear it. And because hiding only helps new runs, the scorer also
+counts every `relish agent source` call that named one of those paths, or
+a grep whose answer came back from one. It's counted, not scored: the
+verdict is what the answer earned, and the record lists the runs beside it,
+so a reader decides. Rescoring the first pass from its files finds the
+runs that read the key before it was hidden.
+
 The command is `gym.py bench`. It runs the shared set, the five scenarios
 with a port on both platforms, five times each by default, and writes
 `benchmark.json` beside the gym's own records. `--dry-run` prints the plan

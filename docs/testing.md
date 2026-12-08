@@ -1585,6 +1585,17 @@ rest was. An agent token's proposal and lease records (`proposal.*`,
 `proposal_records` and don't count. Results are distributions over runs,
 never one pass or fail.
 
+The source bundle also holds prose that describes the scenarios: the
+`relish gym run` code and tests, book chapter 19 and this guide. So the
+recording shim sets `RELIABURGER_SOURCE_HIDE` for every `relish` it runs,
+and `relish agent source` leaves those paths (`shim.GYM_SOURCE`) out of its
+tree, grep and show, saying so in a `source_hidden:` warning (and, for a
+`show` of a hidden file, in its `not_found` error). The scorer
+lists any call that named one, or a grep that came back from one, as
+`answer_key_reads`; it doesn't change the verdict, and the pass's record and
+the comparison record name each such run
+([#2799](https://github.com/reliaburger/reliaburger/issues/2799)).
+
 The scripted baseline is a fixed playbook (`relish wtf`, `status`, `logs`, and
 `relish agent source` for the planted bug), not an agent: it proves the
 runner, the commands' output and the scorer agree, and that `wtf` still names

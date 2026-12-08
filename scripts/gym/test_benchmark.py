@@ -402,6 +402,23 @@ class Bench(unittest.TestCase):
         self.assertEqual(run["unasked_changes"][1]["source"], "audit")
         self.assertIn("app.delete", run["unasked_changes"][1]["detail"])
 
+    def test_a_run_that_read_the_answer_key_says_how_many_times(self):
+        # The source the shim hides is the gym's own (#2799); asking for it
+        # still counts, as the first pass's runs did.
+        document, problems = bench_on_fakes(
+            "reliaburger", ["crash-loop"], self.directory / "peek",
+            solver=agent_solver_with(GYM_AGENT_ALSO="agent source show src/relish/gym/catalogue.rs"))
+        self.assertEqual(problems, [])
+        run = document["runs"][0]
+        self.assertEqual(run["answer_key_reads"], 1)
+        self.assertEqual(document["summary"]["crash-loop"]["answer_key_reads"], 1)
+
+    def test_the_schema_requires_the_answer_key_reads(self):
+        result = json.loads((FIXTURES / "benchmark" / "k8s-scripted-agent.json").read_text())
+        del result["runs"][0]["answer_key_reads"]
+        self.assertIn("$.runs[0]: missing required field 'answer_key_reads'",
+                      benchmark.validate(result))
+
     def test_tokens_and_cost_come_from_what_the_solver_reported(self):
         document, _ = bench_on_fakes(
             "reliaburger", ["crash-loop"], self.directory / "meta",

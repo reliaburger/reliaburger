@@ -143,6 +143,16 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
         self.assertTrue((Path(argv[argv.index("--plugin-dir") + 1]) / ".mcp.json").is_file())
 
+    def test_both_platforms_are_told_what_bash_runs_in_the_same_words(self):
+        # #2798: Haiku and Sonnet read a refused redirect as the shell being
+        # off for the session, and stopped before drafting the report.
+        rule = ("Bash runs one `{tool}` command per call: no redirects, pipes, `cd`, `mkdir` "
+                "or other programs. A command outside that is refused, and the next `{tool}` "
+                "command still runs.")
+        for note, tool in ((claude_code.NOTE, "relish"), (claude_code.K8S_NOTE, "kubectl")):
+            with self.subTest(tool=tool):
+                self.assertIn(rule.format(tool=tool), " ".join(note.split()))
+
     def test_the_schema_offers_the_gyms_fault_kinds(self):
         schema = claude_code.answer_schema()
         self.assertIn("relish_bug", schema["properties"]["fault_kind"]["enum"])

@@ -47,6 +47,21 @@ def _kept(text):
 # The MCP servers the shim knows how to record, by the program it stands in for.
 KUBERNETES_MCP = "kubernetes-mcp-server"
 
+# What describes the gym's own scenarios in the source bundle `relish agent
+# source` reads: the `relish gym run` code and its tests, the book chapter
+# that walks through the scenarios, and the testing guide's gym section.
+# Together they're the answer key (#2799), so the shim hides them from every
+# `relish` it runs (RELIABURGER_SOURCE_HIDE), and the scorer counts a run
+# that read one anyway. `scripts/gym/` isn't in the bundle; it's listed so a
+# build that carried it would hide it too.
+GYM_SOURCE = (
+    "src/relish/gym",
+    "tests/suite/relish_gym.rs",
+    "docs/book/19-built-for-agents.md",
+    "docs/testing.md",
+    "scripts/gym",
+)
+
 
 def record(log_path, argv, exit_code, stdout, stderr, started, seconds, via=None, program="relish"):
     """Append one call to the log as a JSON line."""
@@ -226,6 +241,9 @@ def main(argv):
     log_path = os.environ["GYM_CALL_LOG"]
     # The real program doesn't need to know it was shimmed.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GYM_SHIM_")}
+    if program == "relish":
+        # Set here, not by the runner, so a solver can't clear it.
+        env["RELIABURGER_SOURCE_HIDE"] = ",".join(GYM_SOURCE)
     if program == "relish" and argv[:1] == ["mcp"] and not {"--help", "-h", "--list"} & set(argv):
         return serve_mcp(real, argv, log_path, env=env)
     if program == KUBERNETES_MCP and not {"--help", "-h", "--version"} & set(argv):
