@@ -736,6 +736,17 @@ pub(crate) fn now() -> u64 {
 
 /// Run `relish agent timeline`.
 pub async fn run(args: &TimelineArgs, max_bytes: usize, rerun: &str) -> Rendered {
+    run_with(args, &BunClient::local().await, max_bytes, rerun).await
+}
+
+/// [`run`] against `client`: `relish agent report --collect` and the tests
+/// pass their own.
+pub async fn run_with(
+    args: &TimelineArgs,
+    client: &BunClient,
+    max_bytes: usize,
+    rerun: &str,
+) -> Rendered {
     let window = match Window::from_args(args, now()) {
         Ok(window) => window,
         Err(error) => {
@@ -755,8 +766,7 @@ pub async fn run(args: &TimelineArgs, max_bytes: usize, rerun: &str) -> Rendered
         namespace: args.namespace.as_deref(),
         limit: args.limit,
     };
-    let client = BunClient::local().await;
-    let inputs = collect(&client, &scope).await;
+    let inputs = collect(client, &scope).await;
     // Nothing answered: that's a failure to reach the cluster, not an
     // empty timeline.
     if let (Err(error), Err(_)) = (&inputs.events, &inputs.audit) {
