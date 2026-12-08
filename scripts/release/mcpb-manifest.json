@@ -99,6 +99,10 @@
     {
       "description": "What changed in a window: events, audit and deploys, newest first",
       "name": "timeline"
+    },
+    {
+      "description": "Draft a redacted bug report for a human to post. Never posts",
+      "name": "report"
     }
   ],
   "user_config": {

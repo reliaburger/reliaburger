@@ -791,9 +791,8 @@ relish agent patch destroy --all
 ## Drafting a bug report
 
 When an agent decides it has found a Reliaburger bug, `relish agent report`
-turns what it found into an issue draft for you to read and post. It writes
-files and prints commands, and never posts anything or makes a network call,
-to GitHub or the cluster.
+turns what it found into an issue draft for you to read and post. It never
+posts, and never contacts GitHub.
 
 ```sh
 relish agent report \
@@ -804,7 +803,7 @@ relish agent report \
   --caught-by test --caught-how "a unit test of the window filter with no lines in it" \
   --reproducer @repro.sh \
   --finding logs-since-ignored --site src/relish/commands.rs::logs \
-  --evidence diagnose.json --patch fix.diff \
+  --collect logs=payments --patch fix.diff \
   --out ./report
 ```
 
@@ -812,17 +811,21 @@ Any text flag that starts with `@` is read from that file. `--title`,
 `--what-happened`, `--expected`, `--not-tested`, `--caught-by` and `--out` are
 required; each text field can be up to 8 KiB.
 
+Don't paste log lines into a text field: `--collect logs=APP` (keeping the
+lines), `diagnose[=APP]` or `timeline=APP` fetches that read-only answer and
+redacts it like an `--evidence` file; `--namespace` names the apps'
+namespace. `--evidence -` reads stdin. `--out -` writes nothing and returns
+`data.draft`.
+
 It writes three files into `--out`, which must not exist or be empty:
 
 - `issue.md`, the issue body, one `###` section per field of the
   repository's agent-drafted issue form (`.github/ISSUE_TEMPLATE/agent-bug.yml`),
   in its order. The version comes from the binary, the suspected source from
-  `--site` (with a permalink when the build is clean), and the evidence is
+  `--site`, and the evidence is
   `bundle.json`, quoted whole under 32 KiB. Human review is three boxes only
-  you can tick: you read it all, checked the redaction, and searched for the
-  fingerprint.
-- `bundle.json`, the redacted evidence: every `--evidence` file and the
-  patch.
+  you can tick.
+- `bundle.json`, the redacted evidence and the patch.
 - `MANIFEST.json`, every item that went in or was left out, its size, and how
   many times each redaction rule fired. Read this before you post.
 
@@ -831,9 +834,8 @@ The title starts with `agent: `; suggested labels are `bug`,
 
 `data.post` is the command that posts it, and the last `next` step is the same
 command with `read_only: false`. Your agent should hand it to you, not run it.
-When the report is short enough, `data.new_issue_url` is the form itself with
-every text field filled in, for posting from the browser instead; a report with
-long evidence gets `null`, because GitHub refuses very long URLs.
+A short report also gets `data.new_issue_url`, the form pre-filled for posting
+from the browser; a long one gets `null`.
 
 ### Search before you post
 
@@ -1002,7 +1004,6 @@ Some commands aren't tools, on purpose:
 | Command | Why not |
 |---------|---------|
 | `source extract` | Writes the source tree into a local directory |
-| `report` | Writes a report bundle into local files, for a human to post |
 | `patch` | Builds binaries and starts a throwaway cluster |
 | `upgrade-check` | Fetches release metadata from the internet, beyond the cluster API |
 | `verify` | Downloads release files from the internet |
@@ -1012,6 +1013,9 @@ Some commands aren't tools, on purpose:
 Run those yourself, or let the agent run them in a shell where you approve
 each one. `relish mcp` reads private cluster state and text workloads wrote,
 so it must never also change anything or send anything out.
+
+`report` is a tool only as a draft: `out` is `-`, and it takes no
+`evidence`, `patch` or `@file` text.
 
 `relish mcp --propose` adds the proposing tools: `propose`, `proposals`,
 `withdraw`, `undo` and `lease_take`, `_renew`, `_release`. They change no

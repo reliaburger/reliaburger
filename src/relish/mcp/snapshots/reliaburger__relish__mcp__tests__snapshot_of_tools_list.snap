@@ -1190,5 +1190,155 @@ expression: listed_for_snapshot(server.tools())
       "type": "object"
     },
     "title": "relish agent timeline"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "relish agent report"
+    },
+    "description": "Draft a redacted bug report for a human to post. Never posts",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "caught_by": {
+          "description": "What should have caught this before a release",
+          "enum": [
+            "test",
+            "gate",
+            "smoker-fault",
+            "review",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "caught_how": {
+          "description": "How: the test, the gate or the fault, in a sentence",
+          "type": "string"
+        },
+        "collect": {
+          "description": "Evidence read from the cluster and redacted: logs=APP (keeping its lines), diagnose[=APP] or timeline=APP. Repeatable",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "duplicate_of": {
+          "description": "An existing issue this is the same bug as: draft a comment for it",
+          "type": "integer"
+        },
+        "error_code": {
+          "description": "For the fingerprint: the error code or variant the failure raised",
+          "type": "string"
+        },
+        "expected": {
+          "description": "What should have happened instead",
+          "type": "string"
+        },
+        "finding": {
+          "description": "For the fingerprint: the finding id, such as `node-dead`",
+          "type": "string"
+        },
+        "fixed_in": {
+          "description": "The release that fixed it, when the agent found one",
+          "type": "string"
+        },
+        "include_logs": {
+          "description": "Keep log lines in the evidence (still redacted). Left out by default",
+          "type": "boolean"
+        },
+        "keep_addresses": {
+          "description": "Keep host names and IP addresses. They're aliased by default",
+          "type": "boolean"
+        },
+        "max_bytes": {
+          "default": 8192,
+          "description": "Largest answer in bytes; a bigger one is trimmed and marked `truncated`",
+          "maximum": 131072,
+          "minimum": 1024,
+          "type": "integer"
+        },
+        "namespace": {
+          "description": "The namespace of the apps --collect names",
+          "type": "string"
+        },
+        "not_tested": {
+          "description": "What wasn't tried or checked",
+          "type": "string"
+        },
+        "reproducer": {
+          "description": "Steps or a script that make it happen; without one the title says unverified",
+          "type": "string"
+        },
+        "site": {
+          "description": "For the fingerprint: where the bug lives, `path::function`",
+          "type": "string"
+        },
+        "title": {
+          "description": "The issue title, one line",
+          "type": "string"
+        },
+        "what_happened": {
+          "description": "What happened",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "what_happened",
+        "expected",
+        "not_tested",
+        "caught_by"
+      ],
+      "type": "object"
+    },
+    "name": "report",
+    "outputSchema": {
+      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "data": "<relish agent report data schema>",
+        "error": {
+          "description": "Why the command couldn't answer: code, message, endpoint, status, hint.",
+          "type": "object"
+        },
+        "next": {
+          "description": "Commands worth running next, each with run, why and read_only.",
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "relish": {
+          "description": "The build of relish that answered.",
+          "type": "object"
+        },
+        "schema": {
+          "const": "relish.agent/v1"
+        },
+        "truncated": {
+          "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
+          "type": "boolean"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema",
+        "command",
+        "ok",
+        "relish"
+      ],
+      "type": "object"
+    },
+    "title": "relish agent report"
   }
 ]
