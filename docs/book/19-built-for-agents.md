@@ -7591,6 +7591,42 @@ first error line and the new `next` added), it's about 7,700. The unit
 test's crash-loop fixture went from 6,502 bytes to 5,500, with the first
 error line it didn't carry before.
 
+The third smoke round ran Haiku on this branch. Its median tool uses on
+Reliaburger went from 10 to 7, and its input tokens from 233k to 97k, with
+correctness held at 11 of 13. The four crash scenarios now take three
+calls: `context`, `logs`, `spec`. Haiku never ran the "only if" steps, and
+every command it invented got the right suggestion. Two runs still went the
+wrong way, both because of which finding `next` started from. In the
+causal chain, nothing about an app was wrong in `wtf`'s eyes, so `next`
+offered the fleet-wide namespace-isolation warning: true, and no help. In
+the unschedulable scenario, `no-backends` was critical and `unschedulable`
+only a warning, so `next` sent Haiku to the logs of an app that had never
+started.
+
+So the findings are ranked before `next` reads them, with an enum whose
+order is the ranking:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    AppCause,
+    AppSymptom,
+    Node,
+    Other,
+    Advisory,
+}
+```
+
+Deriving `PartialOrd` and `Ord` on a fieldless enum orders its variants as
+they're written, so `findings.sort_by_key(|finding| rank(&finding.id))`
+puts the reasons an app fails first, what that looks like from outside
+next, then nodes, then the rest, and advice last. `sort_by_key` is stable,
+so critical stays before warning within a rank. A symptom whose app also
+has a cause gets no step of its own: the spec answers both. Advice gets no
+step at all, and with nothing else, `next` offers what changed in the last
+half hour. A dead node points at `relish nodes`, and an active fault at
+`relish fault list`, where before both fell through to `explain`.
+
 What we didn't do yet is the bigger cut. The `untrusted` wrappers are 34% of
 the agent JSON Haiku read, and 83% of each wrapper is boilerplate repeated
 per line: the notice, the origin, the byte limit and null fields. One notice

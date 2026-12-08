@@ -294,11 +294,6 @@ expression: value
     ],
     "warnings": [
       {
-        "id": "active-faults",
-        "resource": "cluster",
-        "title": "1 Smoker fault(s) are active"
-      },
-      {
         "id": "alerts-firing",
         "nodes": [
           "node-1"
@@ -321,6 +316,11 @@ expression: value
         ],
         "resource": "app.worker/default",
         "title": "app worker/default runs 0 of 1 replicas"
+      },
+      {
+        "id": "active-faults",
+        "resource": "cluster",
+        "title": "1 Smoker fault(s) are active"
       }
     ]
   },
@@ -337,8 +337,8 @@ expression: value
     },
     {
       "read_only": true,
-      "run": "relish agent diagnose --app worker",
-      "why": "why worker is down"
+      "run": "relish agent logs worker --tail 20",
+      "why": "the app's last lines, which usually say why it fails"
     },
     {
       "read_only": true,

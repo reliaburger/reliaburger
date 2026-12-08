@@ -350,18 +350,19 @@ pub fn context(
     proposals: Result<ProposalListing, RelishError>,
     limit: usize,
 ) -> Answer<ContextData> {
-    let lines = |findings: &[WtfFinding]| -> Vec<FindingLine> {
+    let lines = |findings: &[&WtfFinding]| -> Vec<FindingLine> {
         findings
             .iter()
             .map(|finding| finding_line(inputs, finding))
             .collect()
     };
+
     let data = ContextData {
         cluster: ClusterHeader::of(report, None),
         status: status_view(report, summary),
         summary: Summary::from(&report.summary),
-        critical: lines(&report.critical),
-        warnings: lines(&report.warnings),
+        critical: lines(&by_rank(&report.critical)),
+        warnings: lines(&by_rank(&report.warnings)),
         unknown: unknown_lines(report),
         faults: FaultList::from_evidence(&inputs.cluster.faults),
         leases: lease_section(leases),
@@ -436,10 +437,26 @@ fn finding_nodes(inputs: &WtfInputs, resource: &str) -> Vec<String> {
         .collect()
 }
 
-/// What a finding's answer usually needs next, for the findings about an
-/// app: its log lines, its spec or what changed it. `None` for the rest,
-/// whose evidence `relish agent diagnose` has.
+/// What a finding's answer usually needs next: for an app, its log lines,
+/// its spec or what changed it; for a dead or unreachable node, the node
+/// list. `None` for the rest, whose evidence `relish agent diagnose` has.
 pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
+    if id == "active-faults" {
+        return Some(NextStep {
+            run: "relish fault list".to_string(),
+            why: "every active fault and who injected it: what you see may be a drill"
+                .to_string(),
+            read_only: true,
+        });
+    }
+    if matches!(id, "node-dead" | "unreachable-nodes") {
+        return Some(NextStep {
+            run: "relish nodes".to_string(),
+            why: "every node's state and address: whether it's dead, suspect or cut off"
+                .to_string(),
+            read_only: true,
+        });
+    }
     let (app, namespace) = app_of(resource)?;
     let namespace_flag = if namespace == "default" {
         String::new()
@@ -503,14 +520,19 @@ fn restart_step(inputs: &WtfInputs, resource: &str) -> Option<NextStep> {
 /// faults. `explain` comes last, for when the agent suspects Reliaburger
 /// itself got it wrong (#2828).
 fn next_steps(inputs: &WtfInputs, report: &WtfReport, data: &ContextData) -> Vec<NextStep> {
-    let findings: Vec<&WtfFinding> = if report.critical.is_empty() {
-        report.warnings.iter().collect()
-    } else {
-        report.critical.iter().collect()
-    };
+    let ranked = ranked_findings(report);
+    // Advisory findings get no step: following one leads away from the
+    // app the agent was asked about (#2828).
+    let findings: Vec<&WtfFinding> = ranked
+        .into_iter()
+        .filter(|finding| rank(&finding.id) != Rank::Advisory)
+        .collect();
     let mut next: Vec<NextStep> = Vec::new();
     let mut without_step = Vec::new();
     for finding in &findings {
+        if caused_by_another(finding, &findings) {
+            continue;
+        }
         match finding_step(&finding.id, &finding.affected_resource) {
             Some(step) => {
                 let restart = (finding.id == "crashloop")
@@ -548,26 +570,34 @@ fn next_steps(inputs: &WtfInputs, report: &WtfReport, data: &ContextData) -> Vec
             read_only: true,
         });
     }
-    if findings.is_empty() || !without_step.is_empty() {
-        let why = if without_step.is_empty() {
-            "every check and its evidence".to_string()
-        } else {
-            format!("the evidence behind {}", without_step.join(", "))
-        };
+    if !without_step.is_empty() {
         next.push(NextStep {
             run: "relish agent diagnose".to_string(),
-            why,
+            why: format!("the evidence behind {}", without_step.join(", ")),
             read_only: true,
         });
     }
-    if data.faults.active.is_some_and(|active| active > 0) {
+    if next.is_empty() {
+        next.push(NextStep {
+            run: "relish agent timeline --since 30m".to_string(),
+            why: "no finding names a failing app: what changed recently; then read the logs \
+                  of the app you were asked about"
+                .to_string(),
+            read_only: true,
+        });
+    }
+    let listed = next.iter().any(|step| step.run == "relish fault list");
+    if !listed && data.faults.active.is_some_and(|active| active > 0) {
         next.push(NextStep {
             run: "relish fault list".to_string(),
             why: "every active fault, beyond the ones that expire soonest".to_string(),
             read_only: true,
         });
     }
-    if let Some(first) = findings.first() {
+    let first_app = findings
+        .iter()
+        .find(|finding| app_of(&finding.affected_resource).is_some());
+    if let Some(first) = first_app {
         next.push(NextStep {
             run: format!("relish agent explain {}", super::shell_quote(&first.id)),
             why: format!(
@@ -578,6 +608,80 @@ fn next_steps(inputs: &WtfInputs, report: &WtfReport, data: &ContextData) -> Vec
         });
     }
     next
+}
+
+/// How much a finding says about what the agent was asked, most first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    /// Why an app fails: it crashes, can't be placed or launched, or its
+    /// rollout failed.
+    AppCause,
+    /// What an app's failure looks like from outside: no backends, too
+    /// few replicas, an alert.
+    AppSymptom,
+    /// A node that's gone or doesn't answer.
+    Node,
+    /// Everything else that's broken.
+    Other,
+    /// Hygiene and advice, true of the cluster whatever went wrong:
+    /// namespace isolation, the registry's TLS, backups, old tokens.
+    Advisory,
+}
+
+/// The rank of the finding `id`.
+fn rank(id: &str) -> Rank {
+    match id {
+        "crashloop" | "unschedulable" | "launch-failed" | "sidecar-refused" | "quota-blocked"
+        | "volume-home-away" | "rollout-failed" | "deploy-stuck" => Rank::AppCause,
+        "no-backends" | "under-replicated" | "alerts-firing" | "cpu-throttling" => Rank::AppSymptom,
+        "node-dead" | "unreachable-nodes" => Rank::Node,
+        "namespace-isolation"
+        | "registry-needs-mtls"
+        | "registry-redundancy"
+        | "backup-disabled"
+        | "backup-not-configured"
+        | "policy-audit"
+        | "policy-would-deny"
+        | "admin-token-old"
+        | "token-expiring"
+        | "cert-expiring"
+        | "environment-overrides-context"
+        | "gitops-local-config"
+        | "gitops-plaintext-secret" => Rank::Advisory,
+        _ => Rank::Other,
+    }
+}
+
+/// Every finding, the ones about why an app fails first and advice last;
+/// critical before warning within a rank.
+fn ranked_findings(report: &WtfReport) -> Vec<&WtfFinding> {
+    let mut findings: Vec<&WtfFinding> = report
+        .critical
+        .iter()
+        .chain(report.warnings.iter())
+        .collect();
+    // A stable sort keeps critical before warning within a rank.
+    findings.sort_by_key(|finding| rank(&finding.id));
+    findings
+}
+
+/// `findings` in rank order, keeping wtf's order within a rank.
+fn by_rank(findings: &[WtfFinding]) -> Vec<&WtfFinding> {
+    let mut findings: Vec<&WtfFinding> = findings.iter().collect();
+    findings.sort_by_key(|finding| rank(&finding.id));
+    findings
+}
+
+/// Whether `finding` is a symptom of another finding about the same app,
+/// such as no backends because the app can't be placed: the cause's step
+/// answers both.
+fn caused_by_another(finding: &WtfFinding, findings: &[&WtfFinding]) -> bool {
+    if rank(&finding.id) != Rank::AppSymptom {
+        return false;
+    }
+    findings.iter().any(|other| {
+        rank(&other.id) == Rank::AppCause && other.affected_resource == finding.affected_resource
+    })
 }
 
 /// `relish status`'s screen for `summary`, with `wtf`'s counts from
@@ -1088,6 +1192,120 @@ mod tests {
         assert_eq!(unknown.state, SectionState::Unknown);
     }
 
+    /// A finding about `resource`, as `wtf` would report it.
+    fn finding(id: &str, resource: &str) -> WtfFinding {
+        WtfFinding {
+            id: id.to_string(),
+            title: format!("{id} on {resource}"),
+            details: Vec::new(),
+            suggestion: String::new(),
+            correlated_events: Vec::new(),
+            affected_resource: resource.to_string(),
+        }
+    }
+
+    /// `next` for a context over `report`, with the fixture's inputs.
+    fn next_for(report: &WtfReport) -> Vec<String> {
+        let mut inputs = inputs();
+        inputs.cluster.faults = available(Vec::new());
+        let mut quiet = summary();
+        quiet.apps = SummarySection::complete(AppsSection::default());
+        let answer = context(
+            &inputs,
+            report,
+            Ok(quiet),
+            Ok(events(0)),
+            Ok(leases()),
+            Ok(ProposalListing::default()),
+            DEFAULT_EVENTS,
+        );
+        answer.next.into_iter().map(|step| step.run).collect()
+    }
+
+    /// An app that can't be placed has no backends either. The cause leads,
+    /// and `next` points at the spec, not at the logs of an app that never
+    /// started, whichever list `wtf` put each finding in (#2828, smoke
+    /// round 3).
+    #[test]
+    fn an_unschedulable_app_leads_its_no_backends_symptom() {
+        let mut report = wtf::diagnose(&inputs());
+        report.critical = vec![finding("no-backends", "app.reports/default")];
+        report.warnings = vec![
+            finding("registry-needs-mtls", "registry"),
+            finding("unschedulable", "app.reports/default"),
+        ];
+        let runs = next_for(&report);
+        assert_eq!(runs[0], "relish agent spec reports", "{runs:?}");
+        assert!(
+            !runs
+                .iter()
+                .any(|run| run.starts_with("relish agent logs reports")),
+            "{runs:?}"
+        );
+        assert_eq!(
+            runs.last().unwrap(),
+            "relish agent explain unschedulable",
+            "{runs:?}"
+        );
+    }
+
+    /// Advice true of the whole cluster, such as namespace isolation, never
+    /// leads `next`: an app's failure does, and with none, what changed
+    /// recently (#2828, smoke round 3's causal chain).
+    #[test]
+    fn advisory_findings_never_lead_next() {
+        let mut report = wtf::diagnose(&inputs());
+        report.critical = Vec::new();
+        report.warnings = vec![
+            finding("namespace-isolation", "node.gym-1"),
+            finding("under-replicated", "app.orders/default"),
+        ];
+        let runs = next_for(&report);
+        assert_eq!(runs[0], "relish agent logs orders --tail 20", "{runs:?}");
+        assert!(
+            !runs.iter().any(|run| run.contains("namespace-isolation")),
+            "{runs:?}"
+        );
+
+        report.warnings = vec![
+            finding("namespace-isolation", "node.gym-1"),
+            finding("registry-needs-mtls", "registry"),
+        ];
+        let runs = next_for(&report);
+        assert_eq!(runs, vec!["relish agent timeline --since 30m"]);
+    }
+
+    /// The lines keep `wtf`'s severities, but within each, an app's
+    /// failure comes before advice.
+    #[test]
+    fn findings_are_listed_causes_first() {
+        let mut report = wtf::diagnose(&inputs());
+        report.warnings = vec![
+            finding("namespace-isolation", "node.gym-1"),
+            finding("under-replicated", "app.web/default"),
+            finding("unschedulable", "app.web/default"),
+        ];
+        let answer = context(
+            &inputs(),
+            &report,
+            Ok(summary()),
+            Ok(events(0)),
+            Ok(leases()),
+            Ok(ProposalListing::default()),
+            DEFAULT_EVENTS,
+        );
+        let ids: Vec<&str> = answer
+            .data
+            .warnings
+            .iter()
+            .map(|line| line.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["unschedulable", "under-replicated", "namespace-isolation"]
+        );
+    }
+
     fn rendered(
         inputs: &WtfInputs,
         summary: Result<ClusterSummary, RelishError>,
@@ -1236,10 +1454,17 @@ mod tests {
         let runs = runs(&value);
         assert_eq!(runs[0], "relish agent logs web --tail 20", "{runs:?}");
         assert_eq!(runs[1], "relish agent explain --restart web-0", "{runs:?}");
-        assert!(
-            !runs.contains(&"relish agent diagnose".to_string()),
-            "every critical finding has its own step: {runs:?}"
-        );
+        let diagnose = value["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["run"] == "relish agent diagnose");
+        if let Some(diagnose) = diagnose {
+            assert!(
+                !diagnose["why"].as_str().unwrap().contains("crashloop"),
+                "the crash loop has its own step: {diagnose}"
+            );
+        }
         let last = value["next"].as_array().unwrap().last().unwrap();
         assert_eq!(last["run"], "relish agent explain crashloop");
         assert!(
@@ -1266,14 +1491,17 @@ mod tests {
             step("rollout-failed", "app.web/default").as_deref(),
             Some("relish agent timeline --app web")
         );
-        assert_eq!(step("node-dead", "node.node-3"), None);
+        assert_eq!(
+            step("node-dead", "node.node-3").as_deref(),
+            Some("relish nodes")
+        );
         assert_eq!(step("registry-needs-mtls", "registry"), None);
     }
 
-    /// A finding without its own step sends the agent to `diagnose` for its
-    /// evidence, and a node's finding names the node.
+    /// A dead node's finding names the node and sends the agent to the
+    /// node list, not to `explain node-dead` (#2828, smoke round 3).
     #[test]
-    fn a_node_finding_names_the_node_and_points_at_diagnose() {
+    fn a_node_finding_names_the_node_and_points_at_relish_nodes() {
         let mut inputs = inputs();
         inputs.applications.restarts = available(Vec::new());
         inputs.cluster.nodes = available(vec![
@@ -1303,16 +1531,11 @@ mod tests {
             .unwrap_or_else(|| panic!("{}", value["data"]["critical"]))
             .clone();
         assert_eq!(dead["nodes"], serde_json::json!(["node-3"]));
-        let diagnose = value["next"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|step| step["run"] == "relish agent diagnose")
-            .unwrap_or_else(|| panic!("{}", value["next"]))
-            .clone();
+        let runs = runs(&value);
+        assert!(runs.contains(&"relish nodes".to_string()), "{runs:?}");
         assert!(
-            diagnose["why"].as_str().unwrap().contains("node-dead"),
-            "{diagnose}"
+            !runs.iter().any(|run| run.contains("explain node-dead")),
+            "{runs:?}"
         );
     }
 
