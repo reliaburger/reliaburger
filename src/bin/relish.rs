@@ -812,11 +812,26 @@ enum Command {
     /// exit with its exit code. `-it` gives it your terminal:
     /// `relish exec -it web -- sh` is a shell.
     ///
-    /// With `-o json` the command runs once, without stdin or a terminal,
-    /// and its output comes back when it exits.
+    /// For example, `relish exec web -- ls -l /data` lists a directory in
+    /// an instance of web. relish's own flags go before the app name;
+    /// after it, `--` starts the command, and everything from there on is
+    /// the command's. Leave `--` out and the command still starts at its
+    /// first word, but relish reads a flag before that word as its own.
     ///
-    /// It takes a Deployer token with `exec` permission on the app; a
-    /// read-only token is refused. To read an app's configuration, use
+    /// Without --instance, relish picks a running instance on the node
+    /// you're connected to, or else on the lowest-named node that runs
+    /// one, so the app can be on any node. It takes a Deployer token, with
+    /// `exec` permission on the app if the token has a permission block.
+    ///
+    /// relish exits with the command's own exit code, 130 when Ctrl-C ends
+    /// a session without -t, and 1 when it can't run the command at all,
+    /// with an `error:` line. A command that isn't there also exits 1.
+    ///
+    /// With `-o json` the command runs once, without stdin or a terminal,
+    /// for at most five minutes, and its output (up to 1 MiB) comes back
+    /// when it exits. `relish manual deploy-an-app` has the rest.
+    ///
+    /// To read an app's configuration without exec, use
     /// `relish apps NAME --spec` or `relish agent spec NAME`.
     Exec {
         /// Send your stdin to the command.
@@ -826,8 +841,8 @@ enum Command {
         /// Ctrl-C and Ctrl-D reach the command. Needs stdin to be a terminal.
         #[arg(short = 't', long)]
         tty: bool,
-        /// Run in this instance (see `relish inspect APP`) instead of any
-        /// running one.
+        /// Run in this instance, by its full id (`default__web-1`, as
+        /// `relish inspect APP` lists them), instead of any running one.
         #[arg(long)]
         instance: Option<String>,
         /// App name.
@@ -836,8 +851,8 @@ enum Command {
         /// directory). Defaults to "default".
         #[arg(long, default_value = "default")]
         namespace: String,
-        /// Command to run.
-        #[arg(trailing_var_arg = true)]
+        /// The command to run and its arguments, after `--`.
+        #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
     },
     /// Forward a local port to a port of one running instance, tunnelled

@@ -9587,7 +9587,117 @@ async fn exec_nonexistent_app_returns_404() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // A standalone node is the whole cluster, but it still says where it
+    // looked rather than that the app doesn't exist (#2764).
+    assert_eq!(
+        body["error"],
+        "no running instance of app \"nope\" in namespace \"default\" on this node"
+    );
     shutdown.cancel();
+}
+
+/// Places `app` in the default namespace on `nodes`, ordinal by ordinal.
+async fn place(council: &crate::council::CouncilNode, app: &str, nodes: &[&str]) {
+    use crate::meat::{AppId, NodeId, Placement, Resources, SchedulingDecision};
+    let decision = SchedulingDecision {
+        app_id: AppId::new(app, "default"),
+        placements: nodes
+            .iter()
+            .zip(0u32..)
+            .map(|(node, ordinal)| Placement {
+                node_id: NodeId::new(*node),
+                resources: Resources::new(100, 64, 0),
+                ordinal,
+            })
+            .collect(),
+    };
+    assert!(!matches!(
+        write_admission_fixture(
+            council,
+            crate::council::RaftRequest::SchedulingDecision(decision)
+        )
+        .await
+        .unwrap(),
+        crate::council::CouncilResponse::Refused { .. }
+    ));
+}
+
+/// The `error` a node's exec of `app` answers, which must be a 404.
+async fn exec_refusal(node: &ConsoleNode, app: &str, body: &str) -> String {
+    let (status, answer) = post_authenticated(
+        node.app.clone(),
+        &format!("/v1/exec/{app}/default"),
+        &node.admin,
+        body,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer:?}");
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    answer["error"].as_str().unwrap().to_string()
+}
+
+/// #2764: a node runs an exec only in its own instances. Asked about an
+/// app that runs elsewhere, it used to answer `app "api" not found in
+/// namespace "default"`, which reads as if the cluster doesn't know the
+/// app. It now names itself, and the nodes the cluster placed the app on,
+/// from the desired state it already holds.
+#[tokio::test]
+async fn exec_in_an_app_placed_elsewhere_names_this_node_and_where_it_is() {
+    let council = seeded_council("exec-elsewhere").await;
+    place(&council, "api", &["node-3", "node-2"]).await;
+    place(&council, "idle", &["node-1"]).await;
+    for request in [
+        crate::council::RaftRequest::AppSpec {
+            app_id: crate::meat::AppId::new("paused", "default"),
+            spec: Box::new(toml::from_str("image = \"t:v1\"").unwrap()),
+        },
+        crate::council::RaftRequest::AppStop {
+            app_id: crate::meat::AppId::new("paused", "default"),
+        },
+    ] {
+        assert!(!matches!(
+            council.write(request).await.unwrap(),
+            crate::council::CouncilResponse::Refused { .. }
+        ));
+    }
+    let node = console_node_on(council, "node-1", 9117).await;
+
+    assert_eq!(
+        exec_refusal(&node, "api", r#"{"command":["true"]}"#).await,
+        "no running instance of app \"api\" in namespace \"default\" on node \"node-1\"; \
+         it's placed on node-2 and node-3 (relish exec finds the node for you)"
+    );
+    // A named instance narrows it to the node its ordinal is placed on.
+    assert_eq!(
+        exec_refusal(
+            &node,
+            "api",
+            r#"{"command":["true"],"instance":"default__api-1"}"#
+        )
+        .await,
+        "no running instance \"default__api-1\" of app \"api\" in namespace \"default\" \
+         on node \"node-1\"; it's placed on node-2 (relish exec finds the node for you)"
+    );
+    // Placed here, but not running: the answer is the app's state.
+    assert_eq!(
+        exec_refusal(&node, "idle", r#"{"command":["true"]}"#).await,
+        "no running instance of app \"idle\" in namespace \"default\" on node \"node-1\"; \
+         it's placed on this node but isn't running (relish status shows why)"
+    );
+    // Stopped with `relish stop`: placed nowhere, on purpose.
+    assert_eq!(
+        exec_refusal(&node, "paused", r#"{"command":["true"]}"#).await,
+        "no running instance of app \"paused\" in namespace \"default\" on node \"node-1\"; \
+         it's stopped (relish apply starts it again)"
+    );
+    // Nothing placed anywhere: the node says only what it knows.
+    assert_eq!(
+        exec_refusal(&node, "ghost", r#"{"command":["true"]}"#).await,
+        "no running instance of app \"ghost\" in namespace \"default\" on node \"node-1\""
+    );
 }
 
 /// An exec router whose agent answers each exec with the next of `answers`.
