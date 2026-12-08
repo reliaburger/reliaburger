@@ -320,6 +320,8 @@ tls = "cluster"           # or "explicit"; omit for plain HTTP
 websocket = true          # allow WebSocket upgrades (default false)
 rate_limit_rps = 100      # optional, per node, per client IP
 rate_limit_burst = 200
+idle_timeout = "30s"      # how long your app may send nothing (default 30s)
+max_request_body = "10Mi" # largest request body (default: the node's)
 ```
 
 ```sh
@@ -378,15 +380,23 @@ If the council has had no leader for 60 seconds, a node routes only to
 instances it runs itself and answers 503 for a route with none ([When the
 council has no leader](#when-the-council-has-no-leader)).
 
-A request body is read whole before the ingress contacts your app, so it can
-retry another instance if the first one can't be reached. Three limits guard
-that buffer. A body over `[ingress] max_request_body_bytes` (10 MiB) gets 413.
-A body that sends nothing for 30 seconds gets 408. And all the bodies a node is
-buffering share `[ingress] request_body_budget_bytes` (256 MiB): a request
-whose declared body won't fit in what's left gets 503 before any of it is
-read, so a crowd of slow uploads can't pin the node's memory. The node picks a
-backend only once the body has arrived, so a slow upload doesn't hold up a
-rollout.
+The ingress reads up to the first MiB of a request body before it contacts
+your app. A body that ends within that MiB is held whole, so the ingress can
+retry another instance if the first one can't be reached, and it picks that
+instance only once the body has arrived, so a slow small upload doesn't hold up
+a rollout. A longer body streams: the ingress sends the first MiB and passes
+the rest on as it arrives, so a 50 MiB prompt or image upload costs the node
+one MiB, not fifty. A streamed body can't be retried on another instance once
+it has started to leave.
+
+Three limits guard request bodies. A body over the route's `max_request_body`
+gets 413, whether its `Content-Length` says so up front or it grows past the
+limit while streaming. A route without one gets `[ingress]
+max_request_body_bytes` (10 MiB). A body that sends nothing for 30 seconds
+gets 408. And the first MiBs all the requests on a node are holding share
+`[ingress] request_body_budget_bytes` (256 MiB): a request whose body won't
+fit in what's left gets 503 before any of it is read, so a crowd of slow
+uploads can't pin the node's memory.
 
 ```toml
 [ingress]
@@ -403,11 +413,31 @@ client address may have 16 TLS handshakes in progress
 client's address through, every client shares the balancer's address, so raise
 it there.
 
-Streaming responses pass through, and so do WebSockets on routes that allow
-them. A response is cut when your app sends nothing for 30 seconds, before
-its headers (the client gets 502) or in the middle of its body, so give a
-long-lived stream such as server-sent events a heartbeat. A quiet WebSocket
-is never cut for being idle. If your app refuses a WebSocket upgrade (a 401 for a missing token, say),
+Streaming responses pass through chunk by chunk, server-sent events included,
+and so do WebSockets on routes that allow them. A response is cut when your app
+sends nothing for the route's `idle_timeout` (30 seconds unless you set it),
+before its headers (the client gets 504) or in the middle of its body. The
+clock restarts at every byte, so a stream that keeps sending has no total
+lifetime, and the wait for the headers counts a long upload's chunks as
+activity too. A model that thinks for a minute before its first token, or
+pauses between tokens, needs a longer one:
+
+```toml
+[app.llm]
+image = "vllm/vllm-openai:v0.6.4"
+port = 8000
+
+[app.llm.ingress]
+host = "llm.example.com"
+idle_timeout = "10m"       # at most 1h
+max_request_body = "256Mi" # long contexts and images
+```
+
+Keep ordinary apps at the default: a backend that hangs then frees its
+request in 30 seconds rather than ten minutes. A client that hangs up stops
+its request: the ingress closes its connection to your app at once, before
+the first byte or mid-stream, so an abandoned generation stops using the GPU.
+A quiet WebSocket is never cut for being idle. If your app refuses a WebSocket upgrade (a 401 for a missing token, say),
 the client gets your status, headers and up to 64 KiB of the body, not a 502. A stopping instance drains its connections before it goes. A WebSocket
 still open when the drain timeout ends gets a Close frame with code 1001
 (Going Away), so a well-behaved client reconnects to another instance rather

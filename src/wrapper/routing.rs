@@ -85,7 +85,22 @@ pub struct PathRoute {
     /// TLS mode for this route. Anything other than [`TlsMode::Disabled`]
     /// means plain-HTTP requests get redirected to HTTPS (ING1).
     pub tls_mode: TlsMode,
+    /// How long the backend may send nothing, before its response head or
+    /// between two body chunks, before the proxy gives up on it (#1215).
+    pub idle_timeout: Duration,
+    /// Largest request body the route accepts, in bytes. `None` leaves it to
+    /// the node's `max_request_body_bytes`.
+    pub max_request_body: Option<u64>,
 }
+
+/// The idle timeout of a route that sets none: the 30 seconds Wrapper has
+/// always allowed. Long enough for an ordinary app's slow query, short
+/// enough that a hung backend frees its connection quickly.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The longest idle timeout a route may set. An hour is also the most an
+/// ingress TLS connection lives, so a longer wait could never finish.
+pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// A stable key identifying a route for per-route rate limiting.
 ///
@@ -638,6 +653,8 @@ fn build_path_route(
     let tls_mode = TlsMode::parse(ingress.tls.as_deref()).map_err(|e| e.to_string())?;
 
     let rate_limit = build_rate_limit(ingress.rate_limit_rps, ingress.rate_limit_burst)?;
+    let idle_timeout = parse_idle_timeout(ingress.idle_timeout.as_deref())?;
+    let max_request_body = parse_body_limit(ingress.max_request_body.as_deref())?;
 
     Ok(PathRoute {
         host: host.to_string(),
@@ -649,6 +666,8 @@ fn build_path_route(
         websocket: ingress.websocket.unwrap_or(false),
         rate_limit,
         tls_mode,
+        idle_timeout,
+        max_request_body,
     })
 }
 
@@ -673,7 +692,44 @@ fn mode_for(routes: &[PathRoute]) -> TlsMode {
 pub fn validate_ingress(ingress: &IngressSpec) -> Result<(), String> {
     TlsMode::parse(ingress.tls.as_deref()).map_err(|e| e.to_string())?;
     build_rate_limit(ingress.rate_limit_rps, ingress.rate_limit_burst)?;
+    parse_idle_timeout(ingress.idle_timeout.as_deref())?;
+    parse_body_limit(ingress.max_request_body.as_deref())?;
     Ok(())
+}
+
+/// Parse a route's `idle_timeout`: a whole number of seconds, minutes or
+/// hours (`"90s"`, `"10m"`, `"1h"`), above zero and at most
+/// [`MAX_IDLE_TIMEOUT`]. Unset is [`DEFAULT_IDLE_TIMEOUT`].
+fn parse_idle_timeout(value: Option<&str>) -> Result<Duration, String> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_IDLE_TIMEOUT);
+    };
+    let timeout = crate::meat::deploy_types::parse_duration(value).ok_or_else(|| {
+        format!("idle_timeout {value:?} is not a duration such as \"90s\", \"10m\" or \"1h\"")
+    })?;
+    if timeout.is_zero() {
+        return Err("idle_timeout must be greater than zero".to_string());
+    }
+    if timeout > MAX_IDLE_TIMEOUT {
+        return Err(format!(
+            "idle_timeout {value:?} is longer than the 1h maximum"
+        ));
+    }
+    Ok(timeout)
+}
+
+/// Parse a route's `max_request_body`: a byte count with an optional
+/// binary suffix (`"512Mi"`, `"2Gi"`), above zero.
+fn parse_body_limit(value: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let bytes = crate::config::types::parse_byte_size(value)
+        .map_err(|e| format!("max_request_body {value:?}: {e}"))?;
+    if bytes == 0 {
+        return Err("max_request_body must be greater than zero".to_string());
+    }
+    Ok(Some(bytes))
 }
 
 /// Validate and build a rate-limit config.
@@ -1032,6 +1088,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1118,6 +1176,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         configs.insert(
@@ -1129,6 +1189,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1237,6 +1299,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1278,6 +1342,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1343,6 +1409,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         configs.insert(
@@ -1354,6 +1422,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1383,6 +1453,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1407,6 +1479,8 @@ mod tests {
                 websocket: Some(true),
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1432,6 +1506,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: Some(100),
                 rate_limit_burst: Some(200),
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1444,6 +1520,36 @@ mod tests {
         assert_eq!(rl.burst, 200);
     }
 
+    /// #1215: a route carries its own idle timeout and body limit, and one
+    /// that sets neither gets the default timeout and no limit of its own
+    /// (the proxy then uses the node's).
+    #[test]
+    fn idle_timeout_and_body_limit_from_ingress_spec() {
+        let mut map = ServiceMap::new();
+        map.register_app("model", "default", 8000, None).unwrap();
+        map.register_app("web", "default", 8080, None).unwrap();
+
+        let mut model = spec_with_path("model.example.com", "/");
+        model.idle_timeout = Some("10m".to_string());
+        model.max_request_body = Some("512Mi".to_string());
+        let configs = HashMap::from([
+            (ns_key("default", "model"), model),
+            (
+                ns_key("default", "web"),
+                spec_with_path("web.example.com", "/"),
+            ),
+        ]);
+        let mut table = RoutingTable::new();
+        table.rebuild(&map, &configs).unwrap();
+
+        let model = table.lookup("model.example.com", "/").unwrap();
+        assert_eq!(model.idle_timeout, Duration::from_secs(600));
+        assert_eq!(model.max_request_body, Some(512 * 1024 * 1024));
+        let web = table.lookup("web.example.com", "/").unwrap();
+        assert_eq!(web.idle_timeout, DEFAULT_IDLE_TIMEOUT);
+        assert_eq!(web.max_request_body, None);
+    }
+
     fn spec_with_path(host: &str, path: &str) -> IngressSpec {
         IngressSpec {
             host: host.to_string(),
@@ -1452,6 +1558,8 @@ mod tests {
             websocket: None,
             rate_limit_rps: None,
             rate_limit_burst: None,
+            idle_timeout: None,
+            max_request_body: None,
         }
     }
 
@@ -1542,6 +1650,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: Some(0),
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1567,6 +1677,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: Some(u32::MAX),
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1589,6 +1701,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1614,6 +1728,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 

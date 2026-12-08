@@ -3195,6 +3195,22 @@ exec = "/usr/bin/python3""#,
         assert_ingress_refused(&format!("rate_limit_rps = {}", u32::MAX), "burst");
     }
 
+    /// #1215: an idle timeout that is zero, unreadable or longer than an
+    /// hour, and a body limit that is zero or unreadable, would be skipped by
+    /// every node's routing rebuild, so apply refuses them.
+    #[test]
+    fn ingress_with_an_unusable_idle_timeout_or_body_limit_is_rejected() {
+        for value in ["0s", "soon", "1m30s", "61m", "2h"] {
+            assert_ingress_refused(&format!("idle_timeout = \"{value}\""), "idle_timeout");
+        }
+        for value in ["0", "lots", "-1Mi"] {
+            assert_ingress_refused(
+                &format!("max_request_body = \"{value}\""),
+                "max_request_body",
+            );
+        }
+    }
+
     #[test]
     fn ingress_with_supported_settings_is_valid() {
         for ingress in [
@@ -3202,6 +3218,9 @@ exec = "/usr/bin/python3""#,
             "tls = \"cluster\"",
             "tls = \"explicit\"\nrate_limit_rps = 50",
             "tls = \"none\"\nrate_limit_rps = 5\nrate_limit_burst = 20",
+            "idle_timeout = \"10m\"\nmax_request_body = \"512Mi\"",
+            "idle_timeout = \"1h\"\nmax_request_body = \"20Gi\"",
+            "idle_timeout = \"5s\"\nmax_request_body = \"4096\"",
         ] {
             validate_ingress(ingress).unwrap();
         }

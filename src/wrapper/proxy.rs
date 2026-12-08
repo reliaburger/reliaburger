@@ -276,10 +276,13 @@ pub async fn bind_proxy_with_tls(
     view_lease: Option<Arc<crate::onion::lease::ViewLease>>,
     shutdown: CancellationToken,
 ) -> Result<BoundProxy, WrapperError> {
+    // No read timeout on either client: each route's idle timeout bounds
+    // the wait for a response head and the gap between body chunks, so a
+    // model route can wait minutes where an ordinary app gives up after 30
+    // seconds (#1215).
     let client = crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(30))
-        .read_timeout(std::time::Duration::from_secs(30))
         .pool_max_idle_per_host(32)
         .pool_idle_timeout(UPSTREAM_POOL_IDLE_TIMEOUT)
         .build()
@@ -287,7 +290,6 @@ pub async fn bind_proxy_with_tls(
     let fresh_client = crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(30))
-        .read_timeout(std::time::Duration::from_secs(30))
         .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| WrapperError::ProxyFailed(format!("failed to build http client: {e}")))?;
@@ -795,14 +797,96 @@ async fn no_backend(
     StatusCode::BAD_GATEWAY.into_response()
 }
 
-/// A request body held in memory, with the share of the body budget it uses.
-struct BufferedBody {
-    bytes: axum::body::Bytes,
-    /// Returned to [`ProxyState::request_body_budget`] when dropped.
+/// The most of a request body the proxy holds before it starts streaming
+/// the rest (#1215). A body that ends within it is forwarded whole, so a
+/// failover or a retry can send it again, and a slow upload captures no
+/// backend while it arrives (#2381). A longer one streams.
+const REQUEST_BODY_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// A request body as the proxy forwards it.
+enum RequestBody {
+    /// The whole body, held in memory, with the share of the body budget it
+    /// uses.
+    Whole {
+        bytes: axum::body::Bytes,
+        /// Returned to [`ProxyState::request_body_budget`] when dropped.
+        _budget: OwnedSemaphorePermit,
+    },
+    /// The first part of a body too long to hold, followed by the rest as
+    /// it arrives.
+    Streaming(StreamingBody),
+}
+
+/// What went wrong with a request body, as the client should hear it.
+///
+/// The proxy notices a streamed body's problem inside the upstream request,
+/// where all it can do is fail that request. It records the reason here, so
+/// the client gets 413 or 408 instead of a 502.
+#[derive(Default)]
+struct BodyProgress {
+    /// Set once, by the first problem.
+    refusal: std::sync::OnceLock<StatusCode>,
+    /// Woken on every chunk sent upstream, so the wait for the response
+    /// head counts a long upload as activity, not idleness.
+    activity: tokio::sync::Notify,
+}
+
+/// A request body too long to hold, on its way upstream.
+struct StreamingBody {
+    /// What arrived before the proxy gave up buffering. Sent first.
+    prefix: Option<axum::body::Bytes>,
+    rest: axum::body::BodyDataStream,
+    /// Bytes read from the client so far, the prefix included.
+    received: u64,
+    /// The route's body limit.
+    limit: u64,
+    /// How long the client may send nothing.
+    idle: std::time::Duration,
+    progress: Arc<BodyProgress>,
+    /// Set once the stream has failed, so it ends instead of reading on.
+    failed: bool,
+    /// The prefix's share of the body budget, returned when the body ends.
     _budget: OwnedSemaphorePermit,
 }
 
-/// Read a whole request body into memory, within three limits (#2381).
+impl StreamingBody {
+    /// The body as a stream of chunks. A chunk past the limit, a client
+    /// that goes quiet for the body deadline, or a broken client body fails
+    /// the stream, which fails the upstream request, and records why.
+    fn into_stream(
+        self,
+    ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send {
+        use futures_util::StreamExt;
+        futures_util::stream::unfold(self, |mut body| async move {
+            if body.failed {
+                return None;
+            }
+            if let Some(prefix) = body.prefix.take() {
+                body.progress.activity.notify_one();
+                return Some((Ok(prefix), body));
+            }
+            let refusal = match tokio::time::timeout(body.idle, body.rest.next()).await {
+                Ok(None) => return None,
+                Ok(Some(Ok(chunk))) => {
+                    body.received = body.received.saturating_add(chunk.len() as u64);
+                    if body.received <= body.limit {
+                        body.progress.activity.notify_one();
+                        return Some((Ok(chunk), body));
+                    }
+                    StatusCode::PAYLOAD_TOO_LARGE
+                }
+                Ok(Some(Err(_))) => StatusCode::BAD_REQUEST,
+                Err(_) => StatusCode::REQUEST_TIMEOUT,
+            };
+            let _ = body.progress.refusal.set(refusal);
+            body.failed = true;
+            let error = std::io::Error::other(format!("request body refused: {refusal}"));
+            Some((Err(error), body))
+        })
+    }
+}
+
+/// Read a request body, within three limits (#2381, #1215).
 ///
 /// A body over `max_bytes` is answered 413, whether its `Content-Length`
 /// says so up front or it grows past the cap. A body that sends nothing for
@@ -811,13 +895,17 @@ struct BufferedBody {
 /// `budget`: a request whose body won't fit in what's left is answered 503
 /// before any of it is read, so many clients together can't pin unbounded
 /// memory either.
+///
+/// Only the first [`REQUEST_BODY_BUFFER_BYTES`] are held. A body that ends
+/// within them comes back whole; a longer one comes back as a
+/// [`StreamingBody`], which applies the same limits to the rest as it flows.
 async fn read_request_body(
     body: Body,
-    declared_length: Option<usize>,
-    max_bytes: usize,
+    declared_length: Option<u64>,
+    max_bytes: u64,
     idle: std::time::Duration,
     budget: &Arc<Semaphore>,
-) -> Result<BufferedBody, StatusCode> {
+) -> Result<RequestBody, StatusCode> {
     use futures_util::StreamExt;
 
     if declared_length.is_some_and(|length| length > max_bytes) {
@@ -829,20 +917,30 @@ async fn read_request_body(
             .try_acquire_many_owned(units)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     };
-    // Reserve what the client declared before reading a byte of it. A body
-    // with no length (chunked) reserves as it grows.
-    let mut held_units = budget_units(declared_length.unwrap_or(0));
+    // Reserve what the client declared, up to what will be buffered, before
+    // reading a byte of it. A body with no length (chunked) reserves as it
+    // grows.
+    let reserved = declared_length
+        .map(|length| usize::try_from(length).unwrap_or(usize::MAX))
+        .unwrap_or(0)
+        .min(REQUEST_BODY_BUFFER_BYTES);
+    let mut held_units = budget_units(reserved);
     let mut permit = take(held_units)?;
     let mut buffer = Vec::new();
     let mut stream = body.into_data_stream();
-    loop {
+    while buffer.len() <= REQUEST_BODY_BUFFER_BYTES {
         let chunk = match tokio::time::timeout(idle, stream.next()).await {
             Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
-            Ok(None) => break,
+            Ok(None) => {
+                return Ok(RequestBody::Whole {
+                    bytes: axum::body::Bytes::from(buffer),
+                    _budget: permit,
+                });
+            }
             Ok(Some(Err(_))) => return Err(StatusCode::BAD_REQUEST),
             Ok(Some(Ok(chunk))) => chunk,
         };
-        if buffer.len() + chunk.len() > max_bytes {
+        if (buffer.len() + chunk.len()) as u64 > max_bytes {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         buffer.extend_from_slice(&chunk);
@@ -852,10 +950,44 @@ async fn read_request_body(
             held_units = needed_units;
         }
     }
-    Ok(BufferedBody {
-        bytes: axum::body::Bytes::from(buffer),
+    Ok(RequestBody::Streaming(StreamingBody {
+        received: buffer.len() as u64,
+        prefix: Some(axum::body::Bytes::from(buffer)),
+        rest: stream,
+        limit: max_bytes,
+        idle,
+        progress: Arc::default(),
+        failed: false,
         _budget: permit,
-    })
+    }))
+}
+
+/// The upstream sent nothing for the route's idle timeout.
+struct UpstreamIdle;
+
+/// Send `request` and wait for the response head, for as long as there is
+/// activity: the clock restarts at every request-body chunk `activity`
+/// announces, and runs out after `idle` without one (#1215).
+async fn send_within_idle(
+    request: reqwest::RequestBuilder,
+    idle: std::time::Duration,
+    activity: Option<&tokio::sync::Notify>,
+) -> Result<reqwest::Result<reqwest::Response>, UpstreamIdle> {
+    let send = request.send();
+    tokio::pin!(send);
+    loop {
+        let progressed = async {
+            match activity {
+                Some(activity) => activity.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            result = &mut send => return Ok(result),
+            _ = progressed => continue,
+            _ = tokio::time::sleep(idle) => return Err(UpstreamIdle),
+        }
+    }
 }
 
 /// Route and proxy a single request.
@@ -900,7 +1032,15 @@ async fn do_proxy(
     // no body, so it picks and captures its one backend here, under the
     // read lock. A plain request captures its backend only once its body
     // has arrived, so a slow upload holds no drain open (#2381).
-    let (route_allows_ws, tls_required, route_key, rate_limit, ws_capture) = {
+    let (
+        route_allows_ws,
+        tls_required,
+        route_key,
+        rate_limit,
+        ws_capture,
+        idle_timeout,
+        body_limit,
+    ) = {
         let table = state.routing_table.read().await;
         let route = match table.lookup(&host, &path) {
             Some(r) => r,
@@ -920,6 +1060,10 @@ async fn do_proxy(
             route.route_key(),
             route.rate_limit.clone(),
             ws_capture,
+            route.idle_timeout,
+            route
+                .max_request_body
+                .unwrap_or(state.max_request_body_bytes as u64),
         )
     };
 
@@ -974,28 +1118,47 @@ async fn do_proxy(
         .await;
     }
 
-    // Buffer the body once so it can be replayed against a failover backend
-    // on a pure connection failure. The cap answers 413 (ING3), the idle
-    // deadline 408, and the shared budget 503 (#2381).
+    // Buffer the first MiB of the body. A body that ends within it can be
+    // replayed against a failover backend on a pure connection failure; a
+    // longer one streams (#1215). The route's limit answers 413 (ING3), the
+    // idle deadline 408, and the shared budget 503 (#2381).
     let (parts, body) = req.into_parts();
     let declared_length = parts
         .headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    let buffered = match read_request_body(
+        .and_then(|value| value.parse::<u64>().ok());
+    let request_body = match read_request_body(
         body,
         declared_length,
-        state.max_request_body_bytes,
+        body_limit,
         listener.request_body_idle,
         &state.request_body_budget,
     )
     .await
     {
-        Ok(buffered) => buffered,
+        Ok(request_body) => request_body,
         Err(status) => return status.into_response(),
     };
-    let body_bytes = &buffered.bytes;
+    // Held until the proxy answers: it carries the whole body's budget share.
+    let (upstream_body, progress, _whole_body) = match request_body {
+        RequestBody::Whole { bytes, _budget } => (UpstreamBody::Whole(bytes), None, Some(_budget)),
+        RequestBody::Streaming(streaming) => {
+            let progress = Arc::clone(&streaming.progress);
+            (
+                UpstreamBody::Streaming(Arc::new(tokio::sync::Mutex::new(Some(streaming)))),
+                Some(progress),
+                None,
+            )
+        }
+    };
+    let activity = progress.as_ref().map(|progress| &progress.activity);
+    // The status a refused streamed body earns, in place of a 502.
+    let refusal = || {
+        progress
+            .as_ref()
+            .and_then(|progress| progress.refusal.get().copied())
+    };
 
     // Now pick and capture the backends, under the read lock again: the
     // table may have changed while the body arrived.
@@ -1056,19 +1219,25 @@ async fn do_proxy(
         }
         forward_headers.push((name.clone(), value.clone()));
     }
+    let content_length = match &upstream_body {
+        // The buffered body is the truth about its length, whatever framing
+        // the client used.
+        UpstreamBody::Whole(bytes) => (!bytes.is_empty()
+            || parts
+                .headers
+                .contains_key(axum::http::header::CONTENT_LENGTH))
+        .then_some(bytes.len() as u64),
+        // A streamed body keeps the client's framing: its length if it sent
+        // one (hyper has held the client to it), chunked if not.
+        UpstreamBody::Streaming(_) => declared_length,
+    };
     let upstream = UpstreamRequest {
         method: &parts.method,
         forward_headers: &forward_headers,
         view: &view,
         request_id: &request_id,
-        body: body_bytes,
-        // The buffered body is the truth about its length, whatever framing
-        // the client used.
-        content_length: (!body_bytes.is_empty()
-            || parts
-                .headers
-                .contains_key(axum::http::header::CONTENT_LENGTH))
-        .then_some(body_bytes.len()),
+        body: &upstream_body,
+        content_length,
     };
 
     // Try the primary, then failover candidates — but only re-send on a *pure
@@ -1094,26 +1263,33 @@ async fn do_proxy(
         };
 
         let (upstream_req, body_sent) = upstream.build(&state.client, &upstream_uri);
-        let mut sent = tokio::select! {
+        let sent = tokio::select! {
             biased;
             _ = super::draining::wait_for_termination(&terminate) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            result = upstream_req.send() => result,
+            result = send_within_idle(upstream_req, idle_timeout, activity) => result,
+        };
+        let Ok(mut sent) = sent else {
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
         };
         // A pooled keep-alive connection the backend had already closed fails
         // before any response arrives. Send it once more on a fresh
         // connection, but only when the backend can't have acted on it: the
-        // method is idempotent, or the body never left the proxy (#322).
+        // method is idempotent, or the body never left the proxy (#322). A
+        // streamed body can go again only if it never left (#1215).
         if let Err(e) = &sent
             && is_closed_connection(e)
-            && (parts.method.is_idempotent()
-                || (!body_bytes.is_empty() && !body_sent.load(Ordering::SeqCst)))
+            && upstream.body.can_resend(&parts.method, &body_sent)
         {
             let (retry_req, _) = upstream.build(&state.fresh_client, &upstream_uri);
-            sent = tokio::select! {
+            let retried = tokio::select! {
                 biased;
                 _ = super::draining::wait_for_termination(&terminate) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                result = retry_req.send() => result,
+                result = send_within_idle(retry_req, idle_timeout, activity) => result,
             };
+            let Ok(retried) = retried else {
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            };
+            sent = retried;
         }
         match sent {
             Ok(resp) => {
@@ -1146,16 +1322,30 @@ async fn do_proxy(
                 // client stops polling its body (ING2/DEP5/§5.5). Only this
                 // backend's drain holds or cancels the stream (T1.7): it is
                 // the only one captured.
-                let stream =
-                    guarded_body_stream(resp.bytes_stream(), permit, drain_guard, terminate);
+                let stream = guarded_body_stream(
+                    resp.bytes_stream(),
+                    idle_timeout,
+                    permit,
+                    drain_guard,
+                    terminate,
+                );
                 return response
                     .body(Body::from_stream(stream))
                     .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
             }
             Err(e) => {
-                // Retry only on a pure connection failure with a candidate left.
-                // Anything else (timeout, mid-body error) returns 502 unretried.
-                if e.is_connect() && idx + 1 < candidates.len() {
+                // A streamed body the proxy refused part-way fails the
+                // request; the client hears why, not a 502.
+                if let Some(status) = refusal() {
+                    return status.into_response();
+                }
+                // Retry only on a pure connection failure with a candidate
+                // left, and a body still in hand. Anything else (timeout,
+                // mid-body error) returns 502 unretried.
+                if e.is_connect()
+                    && idx + 1 < candidates.len()
+                    && upstream.body.can_fail_over(&body_sent)
+                {
                     continue;
                 }
                 break;
@@ -1177,9 +1367,41 @@ struct UpstreamRequest<'a> {
     forward_headers: &'a [(axum::http::HeaderName, axum::http::HeaderValue)],
     view: &'a ClientView,
     request_id: &'a str,
-    body: &'a axum::body::Bytes,
-    /// `Content-Length` to send, if any. Set from the buffered body.
-    content_length: Option<usize>,
+    body: &'a UpstreamBody,
+    /// `Content-Length` to send, if any.
+    content_length: Option<u64>,
+}
+
+/// A request body, as each upstream attempt sends it.
+enum UpstreamBody {
+    /// Held whole: every attempt sends its own copy.
+    Whole(axum::body::Bytes),
+    /// Streaming: the first attempt that starts reading it takes it, and no
+    /// later attempt can send it again.
+    Streaming(Arc<tokio::sync::Mutex<Option<StreamingBody>>>),
+}
+
+impl UpstreamBody {
+    /// Whether a request that may have reached a closed pooled connection
+    /// can go again: the backend can't have acted on it, and the proxy
+    /// still has the body.
+    fn can_resend(&self, method: &axum::http::Method, body_sent: &AtomicBool) -> bool {
+        let sent = body_sent.load(Ordering::SeqCst);
+        match self {
+            UpstreamBody::Whole(bytes) => method.is_idempotent() || (!bytes.is_empty() && !sent),
+            UpstreamBody::Streaming(_) => !sent,
+        }
+    }
+
+    /// Whether a request whose connection never opened can go to another
+    /// backend: always for a whole body, and for a streamed one only if it
+    /// was never read.
+    fn can_fail_over(&self, body_sent: &AtomicBool) -> bool {
+        match self {
+            UpstreamBody::Whole(_) => true,
+            UpstreamBody::Streaming(_) => !body_sent.load(Ordering::SeqCst),
+        }
+    }
 }
 
 impl UpstreamRequest<'_> {
@@ -1213,16 +1435,32 @@ impl UpstreamRequest<'_> {
             request = request.header(axum::http::header::CONTENT_LENGTH, length);
         }
         let body_sent = Arc::new(AtomicBool::new(false));
-        if !self.body.is_empty() {
-            let body = self.body.clone();
-            let flag = Arc::clone(&body_sent);
-            // `stream::once` runs the async block on the first poll, so the
-            // flag records the moment the client begins writing the body.
-            let stream = futures_util::stream::once(async move {
-                flag.store(true, Ordering::SeqCst);
-                Ok::<_, std::io::Error>(body)
-            });
-            request = request.body(reqwest::Body::wrap_stream(stream));
+        let flag = Arc::clone(&body_sent);
+        match self.body {
+            UpstreamBody::Whole(bytes) if !bytes.is_empty() => {
+                let body = bytes.clone();
+                // `stream::once` runs the async block on the first poll, so the
+                // flag records the moment the client begins writing the body.
+                let stream = futures_util::stream::once(async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok::<_, std::io::Error>(body)
+                });
+                request = request.body(reqwest::Body::wrap_stream(stream));
+            }
+            UpstreamBody::Whole(_) => {}
+            UpstreamBody::Streaming(slot) => {
+                use futures_util::StreamExt;
+                let slot = Arc::clone(slot);
+                // The first poll takes the body out of the shared slot, so
+                // only one attempt ever reads it; the flag says it's gone.
+                let stream = futures_util::stream::once(async move {
+                    flag.store(true, Ordering::SeqCst);
+                    slot.lock().await.take()
+                })
+                .filter_map(std::future::ready)
+                .flat_map(StreamingBody::into_stream);
+                request = request.body(reqwest::Body::wrap_stream(stream));
+            }
         }
         (request, body_sent)
     }
@@ -1264,6 +1502,7 @@ fn is_closed_connection(error: &reqwest::Error) -> bool {
 /// the backend guard until completion, cancellation or response-body drop.
 fn guarded_body_stream<S>(
     mut inner: S,
+    idle: std::time::Duration,
     permit: OwnedSemaphorePermit,
     drain_guard: Option<DrainGuard>,
     terminate: Vec<CancellationToken>,
@@ -1287,7 +1526,15 @@ where
                     return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "ingress drain cancelled the upstream response"));
                 },
                 _ = tx.closed() => break,
-                chunk = inner.next() => chunk,
+                chunk = tokio::time::timeout(idle, inner.next()) => chunk,
+            };
+            // A backend that sends nothing for the route's idle timeout is
+            // cut off, and the client sees the stream fail (#1215).
+            let Ok(chunk) = chunk else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the upstream response went idle",
+                ));
             };
             let Some(chunk) = chunk else {
                 break;
@@ -1768,6 +2015,8 @@ mod tests {
                     websocket: None,
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 },
             );
         }
@@ -1877,6 +2126,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2053,6 +2304,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2170,6 +2423,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2292,6 +2547,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2373,6 +2630,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2480,6 +2739,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2551,6 +2812,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2796,6 +3059,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         )]);
         let mut table = RoutingTable::new();
@@ -2905,6 +3170,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -3204,6 +3471,8 @@ mod tests {
                 websocket: Some(true),
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -3336,7 +3605,13 @@ mod tests {
             notify.notify_one();
             Ok::<_, reqwest::Error>(axum::body::Bytes::from_static(b"chunk"))
         });
-        let body = guarded_body_stream(inner, permit, Some(guard), tokens);
+        let body = guarded_body_stream(
+            inner,
+            crate::wrapper::routing::DEFAULT_IDLE_TIMEOUT,
+            permit,
+            Some(guard),
+            tokens,
+        );
         tokio::time::timeout(Duration::from_secs(2), polled.notified())
             .await
             .unwrap();
@@ -3414,6 +3689,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -3686,6 +3963,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -3860,6 +4139,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -4005,6 +4286,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         )]);
         let mut table = RoutingTable::new();
@@ -4145,7 +4428,7 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         };
         let body = async {
             let mut response = client

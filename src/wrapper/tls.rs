@@ -1133,6 +1133,8 @@ mod tests {
                     websocket: None,
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 },
             );
         }
@@ -1242,6 +1244,8 @@ mod tests {
                     websocket: None,
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 },
             );
         }
@@ -1352,6 +1356,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = super::super::routing::RoutingTable::new();

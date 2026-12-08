@@ -59,6 +59,8 @@ async fn upgraded_ingress_connection_retires_and_a_new_connection_still_works() 
                     websocket: Some(true),
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 },
             )]),
         )

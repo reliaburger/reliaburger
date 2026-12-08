@@ -89,7 +89,9 @@ who may connect at all.
 
 **Ingress with TLS.** Host-based HTTP and HTTPS routing, with certificates signed
 by the cluster's own ingress CA or files you provide. WebSockets and streaming
-pass through, and connections drain before an instance stops. Each app can
+pass through in both directions, with a per-route idle timeout and body limit
+for model endpoints that think for minutes and take large prompts, and
+connections drain before an instance stops. Each app can
 pick its stop signal, its grace and a pre-stop command, and run sidecars
 that share its network and start before it and stop after it. A Bun restart
 or self-upgrade adopts running sidecars with their app instead of restarting

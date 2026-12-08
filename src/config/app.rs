@@ -460,6 +460,18 @@ pub struct IngressSpec {
     pub rate_limit_rps: Option<u32>,
     /// Rate limit: burst size.
     pub rate_limit_burst: Option<u32>,
+    /// How long the backend may send nothing, before its first byte or
+    /// between two chunks, before Wrapper gives up on it, e.g. `"10m"`.
+    /// [`crate::wrapper::routing::DEFAULT_IDLE_TIMEOUT`] when unset, at most
+    /// [`crate::wrapper::routing::MAX_IDLE_TIMEOUT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout: Option<String>,
+    /// Largest request body this route accepts, e.g. `"512Mi"`; a larger one
+    /// gets 413. The node's `[ingress] max_request_body_bytes` when unset.
+    /// A body past the first MiB streams to the backend instead of being
+    /// held whole, so a route can raise this well past what the node buffers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_body: Option<String>,
 }
 
 /// Placement constraints for scheduling.
