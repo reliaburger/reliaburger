@@ -18,7 +18,7 @@ use super::client::BunClient;
 use super::{OutputFormat, RelishError};
 use crate::bun::agent::{ClusterInstanceStatus, NodeStatus};
 use crate::bun::diagnostics::DesiredAppEvidence;
-use crate::bun::summary::{AppState, app_state};
+use crate::bun::summary::{AppState, UnseenReplicas, app_state, unseen_replicas};
 
 /// How long each node gets to answer before it's reported as not answering.
 pub const NODE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -72,6 +72,9 @@ pub struct Instances {
     pub rows: Vec<ClusterInstanceStatus>,
     /// `(node, why)` for each node that didn't.
     pub unanswered: Vec<(String, String)>,
+    /// The members gossip calls suspect or dead, each with since when; what
+    /// is placed there is unknown, not down (#2826).
+    pub unreachable: std::collections::BTreeMap<String, Option<u64>>,
 }
 
 /// Run `relish apps` against the configured endpoint.
@@ -180,6 +183,7 @@ pub async fn collect_instances(client: &BunClient) -> Result<Instances, RelishEr
         return Ok(Instances {
             rows: client.cluster_status().await?,
             unanswered: Vec::new(),
+            unreachable: Default::default(),
         });
     }
     let (answered, unanswered) =
@@ -202,7 +206,11 @@ pub async fn collect_instances(client: &BunClient) -> Result<Instances, RelishEr
             &b.instance.id,
         ))
     });
-    Ok(Instances { rows, unanswered })
+    Ok(Instances {
+        rows,
+        unanswered,
+        unreachable: crate::bun::summary::unreachable_nodes(&nodes),
+    })
 }
 
 /// One row per app the council wants, worst first, then by namespace and
@@ -225,16 +233,41 @@ pub fn rollup(desired: &[DesiredAppEvidence], instances: &Instances) -> Vec<AppR
                 .count();
             let running = u32::try_from(running).unwrap_or(u32::MAX);
             let nodes: BTreeSet<&str> = own.iter().map(|row| row.node.as_str()).collect();
+            let unseen = unseen_replicas(&app.placements, &instances.unreachable);
+            let unseen_count = unseen.iter().map(|u| u.replicas).sum();
+            let state = app_state(
+                app.desired_replicas,
+                running,
+                unseen_count,
+                nodes_unanswered,
+                false,
+            );
+            // Replicas on an unreachable node that make up the shortfall
+            // are the reason, ahead of the scheduler's: it can't move them,
+            // but they may still run (#2826).
+            let reason = if !unseen.is_empty()
+                && running.saturating_add(unseen_count) >= app.desired_replicas
+            {
+                Some(
+                    unseen
+                        .iter()
+                        .map(UnseenReplicas::describe)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                )
+            } else {
+                reason(app, &own)
+            };
             AppRow {
                 namespace: app.namespace.clone(),
                 app: app.app.clone(),
-                state: app_state(app.desired_replicas, running, nodes_unanswered, false),
+                state,
                 desired: app.desired_replicas,
                 running,
                 restarts: own.iter().map(|row| row.instance.restart_count).sum(),
                 nodes: nodes.into_iter().map(str::to_string).collect(),
                 age_seconds: own.iter().filter_map(|row| row.instance.age_seconds).max(),
-                reason: reason(app, &own),
+                reason,
             }
         })
         .collect();
@@ -556,6 +589,7 @@ mod tests {
                 instance("node-2", "api", 1, "failed"),
             ],
             unanswered: Vec::new(),
+            unreachable: Default::default(),
         };
         (desired, instances)
     }
@@ -588,6 +622,31 @@ mod tests {
         let rows = rollup(&desired, &instances);
         let api = rows.iter().find(|r| r.app == "api").unwrap();
         assert_eq!(api.state, AppState::Unknown);
+    }
+
+    /// #2826: `db` is placed on node-3, which gossip has declared dead, and
+    /// the scheduler can't move it. Its replica may still run there.
+    #[test]
+    fn an_app_on_a_dead_node_is_unknown_and_says_where_it_was() {
+        let (mut desired, mut instances) = cluster();
+        let db = desired.iter_mut().find(|app| app.app == "db").unwrap();
+        db.placements = std::collections::BTreeMap::from([("node-3".to_string(), 1)]);
+        db.unschedulable = Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        });
+        instances.unreachable =
+            std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
+        let rows = rollup(&desired, &instances);
+        let db = rows.iter().find(|r| r.app == "db").unwrap();
+        assert_eq!(db.state, AppState::Unknown);
+        assert_eq!(
+            db.reason.as_deref(),
+            Some(
+                "1 replica on node-3, state unknown since 2027-01-15T08:00:00Z (node unreachable)"
+            )
+        );
     }
 
     #[test]
@@ -884,6 +943,7 @@ mod tests {
             &Instances {
                 rows: vec![row],
                 unanswered: Vec::new(),
+                unreachable: Default::default(),
             },
         );
         assert_eq!(

@@ -286,6 +286,10 @@ struct KnownMember {
     /// When this node first heard of it, or heard of it again after it was
     /// down: when it joined, as far as this node knows (#2536).
     joined: std::time::Instant,
+    /// When this node first saw it stop being alive (suspect, dead or
+    /// left); `None` while it's alive. What ran on it is unknown since
+    /// then (#2826).
+    unreachable_since: Option<std::time::Instant>,
 }
 
 impl KnownMembers {
@@ -331,10 +335,22 @@ impl KnownMembers {
             let joined = before
                 .filter(|known| !known.member.state.is_down())
                 .map_or(now, |known| known.joined);
+            // The first refresh that finds it no longer alive starts the
+            // clock; a later suspect-to-dead step doesn't restart it.
+            let unreachable_since = if member.state == NodeState::Alive {
+                None
+            } else {
+                Some(
+                    before
+                        .and_then(|known| known.unreachable_since)
+                        .unwrap_or(now),
+                )
+            };
             next.push(KnownMember {
                 member: member.clone(),
                 last_heard,
                 joined,
+                unreachable_since,
             });
         }
         for known in &previous {
@@ -350,6 +366,7 @@ impl KnownMembers {
             if known.member.state != NodeState::Left {
                 known.member.state = NodeState::Dead;
             }
+            known.unreachable_since.get_or_insert(now);
             next.push(known);
         }
         next.retain(|known| {
@@ -379,6 +396,17 @@ impl KnownMembers {
             .iter()
             .filter(|known| !known.member.state.is_down())
             .map(|known| (known.member.info.node_id.clone(), known.joined))
+            .collect()
+    }
+
+    /// Members that aren't alive (suspect, dead or left), each with when
+    /// this node first saw it stop being alive (#2826).
+    pub async fn unreachable_since(&self) -> Vec<(crate::meat::NodeId, std::time::Instant)> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .filter_map(|known| Some((known.member.info.node_id.clone(), known.unreachable_since?)))
             .collect()
     }
 

@@ -117,6 +117,7 @@ impl TestScenario {
         if !matches!(self, Self::Empty) {
             let members: Vec<NodeStatus> = (0..3)
                 .map(|index| NodeStatus {
+                    unreachable_since_unix_ms: None,
                     node_id: format!("node-{}", index + 1),
                     address: format!("10.0.0.{}:9118", index + 1),
                     api_address: None,
@@ -256,6 +257,7 @@ impl TestScenario {
                 state: AppState::Degraded,
                 desired: 2,
                 running: 1,
+                unseen: Vec::new(),
             }]
         } else {
             Vec::new()
