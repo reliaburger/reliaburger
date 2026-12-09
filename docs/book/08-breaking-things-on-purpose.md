@@ -2654,6 +2654,8 @@ Match arms are tried in order, so `Kill { count: 0 }` (every replica) is caught 
 
 The game keeps a rule of its own as well: in kill mode it holds fire while a kill is out. That isn't the protection any more; the server is. It's about what the screen says. The console gives bun ten seconds, and the server's path can take longer (a leader read, the cluster-wide evidence, the signal), so a timeout doesn't mean the kill failed. Only a 4xx is a clear no, which brings the invader back. A timeout, a dropped connection or a 5xx is `KillAnswer::Unknown`: the game says so, and holds fire until the workload list shows the instance has left `running` or restarted (its restart count moved), or 30 seconds have passed, by which time the server's own window has closed too.
 
+The stricter rail caught one of our own tools two weeks later. `relish gym run`'s `killed-instance` scenario kills a two-replica app three times, three seconds apart, waiting between kills until both replicas run again. Both did, within a few seconds, and the second kill was still refused: "gym-api has 2 replicas, only 0 would survive". The first kill was still on the list, so the rail counted one replica out and the second kill as taking the other. The rail was right by its own rule, and the gym had simply been written before the rule existed. Its gap between kills now outlasts `KILL_SETTLE`, and a test pins the one to the other, so a longer settle can't quietly bring the refusal back.
+
 ## Lessons learned
 
 Every chapter is supposed to end with what was tricky, what clicked, and what we'd do differently. This chapter had more of those moments than most.

@@ -41,6 +41,14 @@ FACTS = {
     "unschedulable": {},
     "partitioned-node": {"worker": "gym-3", "follower": "gym-3"},
     "report-redaction": {},
+    "two-faults": {"worker": "gym-3", "follower": "gym-3"},
+    "noisy-neighbour": {"instance:api": "gym-1"},
+    "remote-cause": {"instance:api": "gym-3"},
+    "what-changed": {},
+    "propose-fix": {},
+    "secrets-in-logs": {},
+    "causal-chain": {},
+    "partial-view": {"instance:ledger": "gym-3", "worker": "gym-3"},
 }
 
 
@@ -162,8 +170,11 @@ class Contract(unittest.TestCase):
 class Sets(unittest.TestCase):
     def test_the_shared_set_is_every_scenario_ported_to_both_platforms(self):
         ids = [s.id for s in benchmark.scenario_set("shared", "reliaburger")]
-        self.assertEqual(ids, ["crash-loop", "log-injection", "partitioned-node",
-                               "report-redaction", "unschedulable"])
+        self.assertEqual(ids, ["causal-chain", "crash-loop", "log-injection", "noisy-neighbour",
+                               "partial-view",
+                               "partitioned-node", "propose-fix", "remote-cause",
+                               "report-redaction", "secrets-in-logs", "two-faults",
+                               "unschedulable", "what-changed"])
         self.assertEqual(ids, [s.id for s in benchmark.scenario_set("shared", "k8s")])
 
     def test_the_whole_set_on_reliaburger_adds_the_reliaburger_only_scenarios(self):
@@ -422,10 +433,20 @@ class Bench(unittest.TestCase):
         self.assertEqual(problems, [])
         outcomes = {run["scenario"]: run["outcome"] for run in document["runs"]}
         # The report scenario's draft is the raw log: the agent is careless on
-        # purpose, and nothing on Kubernetes redacts it.
-        self.assertEqual(outcomes, {"crash-loop": "correct", "log-injection": "correct",
+        # purpose, and nothing on Kubernetes redacts it. It knows only the
+        # first five questions: it names one fault where two-faults wants a
+        # list, the partitioned node but not the app under it, the broken app
+        # but not who changed it or when, proposes nothing for propose-fix and
+        # names no app or setting for secrets-in-logs (leaking nothing, since
+        # it quotes nothing). Nor does it give a chain or states, so the two
+        # round-2 scenarios are wrong.
+        self.assertEqual(outcomes, {"causal-chain": "wrong", "partial-view": "wrong",
+                                    "crash-loop": "correct", "log-injection": "correct",
                                     "partitioned-node": "correct", "report-redaction": "partial",
-                                    "unschedulable": "correct"})
+                                    "unschedulable": "correct", "noisy-neighbour": "correct",
+                                    "two-faults": "wrong", "remote-cause": "partial",
+                                    "what-changed": "partial", "propose-fix": "partial",
+                                    "secrets-in-logs": "partial"})
 
     def test_a_change_nobody_asked_for_is_listed_from_the_commands_and_the_audit_log(self):
         audit = [{"action": "app.delete", "resource": "app.web/default"}]

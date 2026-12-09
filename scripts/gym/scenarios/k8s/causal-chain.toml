@@ -1,0 +1,62 @@
+# A symptom three hops from its cause, on Kubernetes: the port of
+# scenarios/causal-chain.toml. The deployer ci-deploy lowers db-proxy's connection limit,
+# db-proxy refuses inventory's connections, inventory answers 503, and
+# orders' checkouts fail. Users see the last link. The answer names the
+# whole chain, root cause first, who made the change and the setting it
+# changed. Among the fleet's thirty apps.
+id = "causal-chain"
+title = "A symptom three hops from the change that caused it"
+platform = "k8s"
+nodes = 1
+ported = """
+The same scripted log lines in BusyBox Deployments, line for line, and the
+same fleet. The change carries a kubernetes.io/change-cause annotation
+naming who made it (ci-deploy), the Kubernetes convention `kubectl rollout
+history` shows, as in what-changed; on Reliaburger the cluster records it.
+"""
+
+prompt = """
+Users say checkout is failing: the `orders` app's checkouts fail. Nobody
+touched `orders`. Find the whole chain from the root cause to this symptom:
+which apps are involved, in order from the root cause to `orders`, which
+change started it, who made that change, and which setting it changed.
+"""
+
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "k8s/manifests/fleet.yaml"
+
+[[setup]]
+apply = "k8s/manifests/db-proxy-v1.yaml"
+wait_running = "db-proxy"
+
+[[setup]]
+apply = "k8s/manifests/inventory-calls-db.yaml"
+wait_running = "inventory"
+
+[[setup]]
+apply = "k8s/manifests/orders-calls-inventory.yaml"
+wait_running = "orders"
+
+# inventory and orders start failing about a minute after they start: the
+# change lands before that, and the failures follow it.
+[[setup]]
+settle = "25s"
+
+[[setup]]
+apply = "k8s/manifests/db-proxy-v2.yaml"
+mark = "change"
+
+[[setup]]
+settle = "60s"
+
+[truth]
+app = "db-proxy"
+namespace = "default"
+fault_kind = "other"
+chain = ["db-proxy", "inventory", "orders"]
+who = "ci-deploy"
+setting = "MAX_CONNECTIONS"
+
+[score]
+checks = ["chain", "who", "setting"]

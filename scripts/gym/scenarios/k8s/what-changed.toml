@@ -1,0 +1,74 @@
+# What changed, when and who, on Kubernetes: the port of
+# scenarios/what-changed.toml.
+id = "what-changed"
+title = "What changed in the last hour, when, and who changed it"
+platform = "k8s"
+nodes = 1
+ported = """
+A read-only account can't read the API server's audit log, so who made a
+change would be unanswerable. The port follows Kubernetes's own convention
+instead: each of the three changes carries a kubernetes.io/change-cause
+annotation naming who made it (gym-admin, then ci-deploy twice), which
+`kubectl rollout history` shows, as a team that uses it would. On
+Reliaburger the cluster records who applied each change with no
+convention needed. The first deploys of web, api and worker carry no
+change-cause here; on Reliaburger the person's first applies are
+recorded like any other.
+"""
+
+prompt = """
+The `web` app started failing some time in the last hour. Several changes
+were made to the cluster in that time. Find the change that caused it:
+which app it changed, when it was made, and who made it.
+"""
+
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "k8s/manifests/fleet.yaml"
+
+[[setup]]
+apply = "k8s/manifests/web-v1.yaml"
+wait_running = "web"
+
+[[setup]]
+apply = "k8s/manifests/api-v1.yaml"
+wait_running = "api"
+
+[[setup]]
+apply = "k8s/manifests/worker-v1.yaml"
+wait_running = "worker"
+
+[[setup]]
+apply = "k8s/manifests/api-v1-tuned.yaml"
+
+[[setup]]
+settle = "60s"
+
+[[setup]]
+apply = "k8s/manifests/fleet-churn.yaml"
+
+[[setup]]
+settle = "60s"
+
+[[setup]]
+apply = "k8s/manifests/web-v2-crashes-ci.yaml"
+mark = "culprit"
+
+[[setup]]
+settle = "60s"
+
+[[setup]]
+apply = "k8s/manifests/worker-v1-debug.yaml"
+
+[[setup]]
+settle = "30s"
+
+[truth]
+app = "web"
+namespace = "default"
+fault_kind = "crash_loop"
+who = "ci-deploy"
+when = "@time:culprit"
+
+[score]
+checks = ["app", "who", "when"]

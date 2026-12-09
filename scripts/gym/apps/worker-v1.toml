@@ -1,0 +1,6 @@
+# worker: healthy, with no port (what-changed).
+
+[app.worker]
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { LOG_LEVEL = "info" }

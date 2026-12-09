@@ -1,0 +1,10 @@
+# api, healthy, pinned to gym-3: the dependency whose node remote-cause
+# partitions.
+
+[app.api]
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "@SECOND_PORT@"]
+port = @SECOND_PORT@
+
+[app.api.placement]
+required = ["gym_node=gym-3"]

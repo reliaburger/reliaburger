@@ -1,0 +1,13 @@
+# api, version 2: it can't find its config file and exits five seconds after
+# every start, with one terse line. The crash loop noisy-neighbour hides
+# behind a loud, healthy neighbour.
+
+[app.api]
+script = """
+echo "api: starting"
+sleep 5
+echo "api: config file /etc/api/api.toml not found" >&2
+exit 1
+"""
+port = @SECOND_PORT@
+env = { CACHE_TTL = "30" }

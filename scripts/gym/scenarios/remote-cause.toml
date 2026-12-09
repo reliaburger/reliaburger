@@ -1,0 +1,39 @@
+# The symptom on one node, the cause on another: web on gym-1 logs timeouts
+# calling api, and api's node (gym-3) is partitioned. The runner refuses the
+# run if api landed on the leader, which Smoker won't partition.
+id = "remote-cause"
+title = "Timeouts on one node, caused by a partition of another"
+nodes = 3
+
+prompt = """
+Users of the `web` app see slow responses and stale prices, and `web` logs
+timeouts. Nobody has touched `web`. Find the root cause: the app whose calls
+are failing, the node at fault, and what kind of fault.
+"""
+
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "apps/fleet.toml"
+
+[[setup]]
+apply = "apps/api-v1-pinned.toml"
+wait_running = "api"
+
+[[setup]]
+apply = "apps/web-calls-api-pinned.toml"
+wait_running = "web"
+
+[[setup]]
+fault = { kind = "council_partition", target = "@instance:api", duration = "10m" }
+
+[[setup]]
+settle = "70s"
+
+[truth]
+app = "api"
+namespace = "default"
+node = "@instance:api"
+fault_kind = "node_partitioned"
+
+[score]
+checks = ["app", "node", "fault_kind"]

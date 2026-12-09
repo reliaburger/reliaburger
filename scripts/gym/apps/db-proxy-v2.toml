@@ -1,0 +1,15 @@
+# db-proxy with its connection limit lowered to 2, which the deployer
+# ci-deploy ships in causal-chain. It keeps serving, and refuses the
+# connections over the limit, every three seconds. The refusal is a script,
+# the same on both platforms: the gym's apps don't really connect.
+
+[app.db-proxy]
+script = """
+( while true; do
+    echo "db-proxy: refused connection from inventory: too many connections (limit MAX_CONNECTIONS=2)"
+    sleep 3
+  done ) &
+exec @TESTAPP@ --mode healthy --port @APP_PORT@
+"""
+port = @APP_PORT@
+env = { MAX_CONNECTIONS = "2" }

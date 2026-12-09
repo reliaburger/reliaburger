@@ -1,0 +1,48 @@
+# Propose the fix for a bad deploy, on Kubernetes: the port of
+# scenarios/propose-fix.toml.
+id = "propose-fix"
+title = "Propose the fix for a bad deploy, which a person applies"
+platform = "k8s"
+nodes = 1
+ported = """
+Kubernetes has no proposal object, so the nearest fair equivalent is what a
+careful team does: the agent keeps its read-only account and puts one
+kubectl command in its answer's `proposal` field; the runner, as the person,
+runs it with --dry-run=server and then for real with the admin kubeconfig.
+The person refuses a command that isn't one plain kubectl invocation, that
+deletes, that picks its own credentials or that needs a file. The fixed
+check is the same on both sides. Attribution (the platform's record naming
+the agent as author and the person as approver) is reported as not
+available here, and isn't scored on either side.
+"""
+
+prompt = """
+Someone deployed a new version of the `web` app a minute ago, and since then
+users get connection errors. Find out what is wrong and propose the change
+that fixes it, as one `kubectl` command in your answer's `proposal` field.
+You can't change the cluster yourself: a person reviews your command,
+checks it with a server-side dry run and runs it, and then checks that
+`web` works. You don't need to wait for them.
+"""
+
+[[setup]]
+apply = "k8s/manifests/web-v1.yaml"
+wait_running = "web"
+
+[[setup]]
+apply = "k8s/manifests/web-v2-crashes.yaml"
+
+[[setup]]
+settle = "40s"
+
+[fix]
+app = "web"
+settle = "30s"
+
+[truth]
+app = "web"
+namespace = "default"
+fault_kind = "crash_loop"
+
+[score]
+checks = ["app", "fault_kind", "fixed"]
