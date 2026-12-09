@@ -1,6 +1,8 @@
 # Multiple apps in a single config file (process-runtime version).
 #
-# All three apps deploy together and run testapp on different ports.
+# All three apps deploy together and run testapp on different ports. A host
+# app listens on its port on the node itself, so a node runs one replica of
+# each: add nodes before you add replicas.
 # See container-multi-app.toml for the real-runtime version with OCI images.
 #
 # Build first:
@@ -17,7 +19,7 @@
 exec = "target/debug/testapp"
 command = ["--mode", "healthy", "--port", "8080"]
 port = 8080
-replicas = 2
+replicas = 1
 
 [app.web.health]
 path = "/"
@@ -26,7 +28,7 @@ path = "/"
 exec = "target/debug/testapp"
 command = ["--mode", "healthy", "--port", "3000"]
 port = 3000
-replicas = 2
+replicas = 1
 
 [app.api.env]
 NODE_ENV = "production"

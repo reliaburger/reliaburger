@@ -1,5 +1,6 @@
 //! Actionable host checks before allocating VM resources.
 
+use crate::config::node::NodeProfile;
 use anyhow::{Context, Result, bail};
 use std::{path::Path, time::Duration};
 
@@ -170,7 +171,12 @@ fn check_qemu(command: &str, version: Option<QemuVersion>, io_uring: IoUring) ->
 }
 
 /// Check memory and disk for VMs about to start; running owned VMs aren't charged twice.
-pub async fn resources(to_start: usize, to_create: usize, root: &Path) -> Result<()> {
+pub async fn resources(
+    to_start: usize,
+    to_create: usize,
+    root: &Path,
+    profile: NodeProfile,
+) -> Result<()> {
     if to_start == 0 {
         return Ok(());
     }
@@ -183,7 +189,7 @@ pub async fn resources(to_start: usize, to_create: usize, root: &Path) -> Result
             Some(level) => level_to_bytes(system.total_memory(), level),
             None => system.available_memory(),
         };
-        validate_capacity(to_start, to_create, available, free_disk(&root)?)
+        validate_capacity(to_start, to_create, available, free_disk(&root)?, profile)
     })
     .await?
 }
@@ -232,24 +238,43 @@ fn level_to_bytes(total: u64, level: u64) -> u64 {
     total / 100 * level
 }
 
+/// The memory, in GiB, starting `to_start` VMs needs free: each VM's own
+/// memory and one GiB for the host to breathe; two with standard 2 GiB VMs.
+fn memory_needed_gib(to_start: usize, profile: NodeProfile) -> u64 {
+    let nodes = to_start as u64;
+    match profile {
+        NodeProfile::Standard => 2 * nodes + 2,
+        NodeProfile::Lite => nodes + 1,
+    }
+}
+
 fn validate_capacity(
     to_start: usize,
     to_create: usize,
     available_memory: u64,
     free_disk: u64,
+    profile: NodeProfile,
 ) -> Result<()> {
     if to_start == 0 {
         return Ok(());
     }
-    let memory_gib = 2 * to_start as u64 + 2;
+    let memory_gib = memory_needed_gib(to_start, profile);
     let disk_gib = if to_create == 0 {
         0
     } else {
         4 * to_create as u64 + 3
     };
     if available_memory < memory_gib * GIB {
+        let available = available_memory as f64 / GIB as f64;
+        let lite_gib = memory_needed_gib(to_start, NodeProfile::Lite);
+        // Suggest the lite profile (#2561) only where it would fit.
+        let suggestion = if profile == NodeProfile::Standard && available_memory >= lite_gib * GIB {
+            format!("; --profile lite needs {lite_gib} GiB")
+        } else {
+            "; close other VMs or use --nodes 1 for a new cluster".to_string()
+        };
         bail!(
-            "starting {to_start} VM(s) needs {memory_gib} GiB available memory; close other VMs or use --nodes 1 for a new cluster"
+            "starting {to_start} VM(s) needs {memory_gib} GiB available memory, and {available:.1} GiB is available{suggestion}"
         );
     }
     if free_disk < disk_gib * GIB {
@@ -305,6 +330,7 @@ pub fn socket_paths(root: &Path, names: impl Iterator<Item = impl AsRef<str>>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::node::NodeProfile::{Lite, Standard};
 
     #[test]
     fn qemu_version_is_read_from_distribution_banners() {
@@ -381,11 +407,43 @@ mod tests {
 
     #[test]
     fn capacity_checks_only_charge_for_vms_that_need_to_start() {
-        assert!(validate_capacity(3, 3, 8 * GIB, 15 * GIB).is_ok());
-        assert!(validate_capacity(3, 3, 7 * GIB, 15 * GIB).is_err());
-        assert!(validate_capacity(3, 3, 8 * GIB, 14 * GIB).is_err());
-        assert!(validate_capacity(0, 0, 0, 0).is_ok());
-        assert!(validate_capacity(3, 0, 8 * GIB, 0).is_ok());
+        assert!(validate_capacity(3, 3, 8 * GIB, 15 * GIB, Standard).is_ok());
+        assert!(validate_capacity(3, 3, 7 * GIB, 15 * GIB, Standard).is_err());
+        assert!(validate_capacity(3, 3, 8 * GIB, 14 * GIB, Standard).is_err());
+        assert!(validate_capacity(0, 0, 0, 0, Standard).is_ok());
+        assert!(validate_capacity(3, 0, 8 * GIB, 0, Standard).is_ok());
+    }
+
+    /// #2561: a lite VM is 1 GiB, so preflight wants a GiB per node plus one.
+    #[test]
+    fn a_lite_cluster_needs_a_gib_per_node_and_one_spare() {
+        assert!(validate_capacity(1, 1, 2 * GIB, 7 * GIB, Lite).is_ok());
+        assert!(validate_capacity(1, 1, 2 * GIB - 1, 7 * GIB, Lite).is_err());
+        assert!(validate_capacity(3, 3, 4 * GIB, 15 * GIB, Lite).is_ok());
+        assert!(validate_capacity(3, 3, 4 * GIB - 1, 15 * GIB, Lite).is_err());
+    }
+
+    /// #2561: the issue's 8 GiB Mac had 3 GiB free. Standard can't start one
+    /// node there, and the refusal says lite can.
+    #[test]
+    fn a_refusal_names_the_lite_profile_when_it_would_fit() {
+        let error = validate_capacity(1, 1, 3 * GIB, 7 * GIB, Standard)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs 4 GiB"), "{error}");
+        assert!(error.contains("3.0 GiB is available"), "{error}");
+        assert!(error.contains("--profile lite needs 2 GiB"), "{error}");
+        // Too little for lite as well: no suggestion that wouldn't work.
+        let error = validate_capacity(1, 1, GIB, 7 * GIB, Standard)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("--profile lite"), "{error}");
+        // Already lite: nothing smaller to suggest.
+        let error = validate_capacity(3, 3, 3 * GIB, 15 * GIB, Lite)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs 4 GiB"), "{error}");
+        assert!(!error.contains("--profile lite"), "{error}");
     }
 
     #[test]
@@ -396,8 +454,8 @@ mod tests {
         // A 32 GiB Mac at 60% free has room for three VMs.
         let available = level_to_bytes(32 * GIB, 60);
         assert!(available > 19 * GIB && available < 20 * GIB);
-        assert!(validate_capacity(3, 3, available, 15 * GIB).is_ok());
-        assert!(validate_capacity(3, 3, level_to_bytes(8 * GIB, 60), 15 * GIB).is_err());
+        assert!(validate_capacity(3, 3, available, 15 * GIB, Standard).is_ok());
+        assert!(validate_capacity(3, 3, level_to_bytes(8 * GIB, 60), 15 * GIB, Standard).is_err());
     }
 
     #[cfg(target_os = "macos")]

@@ -52,6 +52,7 @@ pub mod netboot;
 pub mod nodes_cmd;
 pub mod os;
 pub mod output;
+pub mod overrides;
 pub mod path_cmd;
 pub mod plan;
 pub mod policy_cmd;
@@ -333,6 +334,16 @@ pub enum RelishError {
     /// The API returned an error.
     #[error("API error (status {status}): {body}")]
     ApiError { status: u16, body: String },
+
+    /// `relish test --chaos` refused to touch the cluster: a policy that
+    /// doesn't allow it, a cluster that can't take it, or a run nobody
+    /// confirmed. It never reached the API, so it has no status (#2604).
+    #[error("{0}")]
+    ChaosRefused(crate::testkit::chaos::RefusalReason),
+
+    /// `relish test` couldn't start a run with these settings.
+    #[error("{0}")]
+    TestRun(crate::testkit::runner::RunError),
 
     /// The cluster's policies refused the apply, or would (#1117).
     #[error("the cluster's policies refuse this apply:\n  {}", denials.join("\n  "))]

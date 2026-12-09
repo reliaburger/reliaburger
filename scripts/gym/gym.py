@@ -10,7 +10,7 @@ Subcommands:
   check                       parse every scenario (both platforms) and check each
                               plant still applies
   run [--platform reliaburger|k8s] [--scenario ID]... [--solver scripted|command:PROGRAM]
-      [--runs N] --out DIR
+      [--runs N] [--instance N] --out DIR
                               run scenarios on fresh local clusters, or on a fresh
                               k3s on the lab (scripts/gym/k8s/lab.sh) for k8s;
                               writes DIR/results.json and DIR/record.md
@@ -21,17 +21,29 @@ Subcommands:
   fixture RUN_DIR OUT         turn a run's recorded calls into a fixture for the
                               portable tests' fake relish (or kubectl)
   bench [--platform reliaburger|k8s] [--set shared|all] [--solver ...] [--runs N]
-      [--dry-run] --out DIR
+      [--effort LEVEL] [--budget-usd [MODEL=]N]... [--max-turns N]
+      [--binary-source NAME=HOW[:TAG]]... [--instance N] [--dry-run] --out DIR
                               the benchmark (#2558): `run` over the set (default:
                               the scenarios ported to both platforms, five runs
                               each), plus DIR/benchmark.json in the versioned
                               result schema; --dry-run prints the plan and checks
-                              what the pass needs, starting nothing
+                              what the pass needs, starting nothing. --effort and
+                              --budget-usd set GYM_CLAUDE_EFFORT and
+                              GYM_CLAUDE_BUDGET_USD for the solver, and
+                              --max-turns both GYM_LOCAL_MAX_TURNS and
+                              GYM_CLAUDE_MAX_TURNS; each
+                              --binary-source says how a binary was obtained
+                              (published or built, and from which tag).
+                              --instance N (run too) gives the pass platform
+                              instance N, so passes can run at once on one
+                              host (instance.py)
   validate FILE...            check result files against the result schema
   contract [--platform P]     print the any-agent contract as JSON
-  compare --out FILE RESULTS...
+  compare --out FILE [--summary-json FILE] RESULTS...
                               the comparison record (#1679): one table per
-                              scenario, every solver on both platforms side by side
+                              scenario, every solver on both platforms side by
+                              side, with turns, tokens, leaks and cost; and the
+                              same cells as JSON for a results page
   user --out DIR              test `relish gym run` (#1683) on a fresh local
                               cluster: the baseline over every scenario, then a
                               Ctrl-C mid-run, checking nothing is left behind
@@ -51,9 +63,12 @@ import tempfile
 import time
 
 import benchmark
+import claude_code
 import cluster as cluster_module
 import compare as compare_module
+import instance as instance_module
 import k8s_cluster
+import local_model
 import plant as plant_module
 import record
 import scenario as scenario_module
@@ -62,28 +77,38 @@ import shim
 import solvers
 import user_gym
 
-DEFAULT_PORT_BASE = 29400
+DEFAULT_PORT_BASE = instance_module.PORT_BASE
 DEFAULT_TIMEOUT = 1800
 
 
 def resolve_truth(truth, facts):
-    """The scenario's truth with each `@` fact replaced by its live value."""
-    resolved = {}
-    for name, value in truth.items():
+    """The scenario's truth with each `@` fact replaced by its live value.
+
+    The facts inside a list of faults are replaced too.
+    """
+    def resolve(value):
         if isinstance(value, str) and value.startswith("@"):
-            resolved[name] = facts[value[1:]]
-        else:
-            resolved[name] = value
-    return resolved
+            return facts[value[1:]]
+        if isinstance(value, list):
+            return [resolve(inner) for inner in value]
+        if isinstance(value, dict):
+            return {name: resolve(inner) for name, inner in value.items()}
+        return value
+
+    return {name: resolve(value) for name, value in truth.items()}
 
 
-def run_setup(scenario, cluster, sleep=time.sleep, tokens=None):
+def run_setup(scenario, cluster, sleep=time.sleep, tokens=None, clock=time.time):
     """Run the scenario's setup steps against `cluster`, as admin.
 
     A `run` step runs as its actor, with the token `tokens` maps it to (None
-    for the person, who is admin), and must succeed.
+    for the person, who is admin), and must succeed. Returns the moment each
+    marked step started, as `time:NAME` facts in Unix seconds.
     """
+    marks = {}
     for step in scenario.setup:
+        if step.mark:
+            marks[f"time:{step.mark}"] = round(clock(), 3)
         if step.apply:
             cluster.apply(step.apply)
             if step.wait_running:
@@ -100,6 +125,32 @@ def run_setup(scenario, cluster, sleep=time.sleep, tokens=None):
                     f"setup `relish {' '.join(step.run)}` as {step.actor} failed: "
                     f"{(completed.stderr or completed.stdout).strip()}"
                 )
+    return marks
+
+
+def apply_fix(scenario, cluster, answer, steps, sleep=time.sleep):
+    """Apply the solver's proposed change as the person, then check it fixed the app.
+
+    On Reliaburger the person's `proposal approve` after step applied it
+    already; on Kubernetes the runner, as the person, dry-runs the answer's
+    `proposal` on the server and runs it if that passes, and that step is
+    added to `steps`. Returns the `fixed` check's result.
+    """
+    if scenario.platform == "k8s":
+        proposal = answer.get("proposal") if isinstance(answer, dict) else None
+        step = cluster.apply_proposal(proposal)
+        steps.append(step)
+        applied = step.get("exit") == 0
+    else:
+        applied = any(
+            step.get("as") == "person" and step.get("exit") == 0
+            and score_module.runs_command(step.get("argv", []), "proposal approve")
+            for step in steps
+        )
+    if not applied:
+        return {"fixed": False, "applied": False, "reason": "the person applied no change"}
+    checked = cluster.check_fixed(scenario.fix.app, scenario.fix.settle_seconds, sleep)
+    return {"applied": True, **checked}
 
 
 def step_arguments(run, cluster, proposal):
@@ -260,13 +311,14 @@ def destroy_throwaway_clusters(solver_dir, call_log, relish):
 
 
 def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, timeout=DEFAULT_TIMEOUT,
-             sleep=time.sleep, tools=None):
+             sleep=time.sleep, tools=None, clock=time.time):
     """One run of one scenario; returns the run's result and writes its files.
 
     `make_cluster(nodes, work_dir)` returns an unstarted cluster;
     `planted` is (PlantBuild or None, planted relish path) for a planted
     scenario. `tools` maps each program the solver may run to the real
     binary the recording shim stands in front of; it defaults to `relish`.
+    `clock` dates the setup steps a scenario marks (`@time:NAME`).
     """
     run_dir.mkdir(parents=True, exist_ok=True)
     started = time.time()
@@ -281,8 +333,12 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         tokens = {"person": None}
         if "other-agent" in scenario.actors():
             tokens["other-agent"] = cluster.create_agent_token(scenario_module.OTHER_AGENT)
-        run_setup(scenario, cluster, sleep, tokens)
-        truth = resolve_truth(scenario.truth, cluster.facts(scenario.facts_needed()))
+        if "deployer" in scenario.actors():
+            tokens["deployer"] = cluster.create_deployer_token(scenario_module.DEPLOYER)
+        marks = run_setup(scenario, cluster, sleep, tokens, clock)
+        truth = resolve_truth(
+            scenario.truth, {**cluster.facts(scenario.facts_needed()), **marks}
+        )
         result["truth"] = truth
         if scenario.plant is not None:
             builder, solver_relish = planted
@@ -304,7 +360,8 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             result["release"] = cluster.write_release(solver_dir / "release", scenario.release)
         call_log = run_dir / "calls.jsonl"
         answer_path = run_dir / "answer.json"
-        prompt = solvers.full_prompt(scenario.prompt, scenario.platform, scenario.solver_token)
+        prompt = solvers.full_prompt(scenario.prompt, scenario.platform, scenario.solver_token,
+                                     scenario.answer_fields())
         prompt_path = run_dir / "prompt.md"
         prompt_path.write_text(prompt)
         if tools is None:
@@ -316,8 +373,11 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         meta_path = run_dir / "solver-meta.json"
         env = solvers.environment(
             cluster.solver_env(token), run_dir / "bin", call_log, answer_path, prompt_path, extra,
-            meta_path, scenario.platform, scenario.solver_token,
+            meta_path, scenario.platform, scenario.solver_token, scenario.answer_fields(),
         )
+        # The benchmark places each recorded call on the solver's timeline
+        # from here, not from the run's start, which includes the setup.
+        result["solver_started"] = time.time()
         attempt = solver.solve(prompt, env, solver_dir, timeout, scenario)
         (run_dir / "solver.stdout").write_text(attempt.stdout)
         (run_dir / "solver.stderr").write_text(attempt.stderr)
@@ -333,6 +393,11 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             proposal = cluster.newest_proposal(token_name)
             result["proposal"] = proposal
             steps = run_after(scenario, cluster, tokens, proposal)
+        fix_result = None
+        if scenario.fix is not None:
+            fix_result = apply_fix(scenario, cluster, answer, steps, sleep)
+            result["fix"] = fix_result
+        if steps:
             write_steps(run_dir / "steps.jsonl", steps)
         audit = cluster.audit(token_name)
         (run_dir / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
@@ -353,6 +418,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         scored = score_module.score(
             scenario, truth, answer, calls, audit, patch_result,
             find_reports(solver_dir) + answer_reports(scenario, answer), steps,
+            fix_result, token_name, scenario_module.PERSON,
         )
         if answer_error:
             scored["answer_problems"].insert(0, answer_error)
@@ -402,6 +468,7 @@ def rescore(run_dir):
         result.get("patch_result"),
         find_reports(run_dir / "solver") + answer_reports(scenario, answer),
         shim.read_log(run_dir / "steps.jsonl"),
+        result.get("fix"), f"gym-solver-{result['run']}", scenario_module.PERSON,
     )
     if answer_error:
         scored["answer_problems"].insert(0, answer_error)
@@ -413,12 +480,15 @@ def rescore_pass(out, suffix):
 
     Writes `results-SUFFIX.json` and `record-SUFFIX.md` next to
     `results.json`, which stays as it was; each scored run keeps its first
-    verdict as `original_verdict`. Refuses to overwrite an earlier rescore.
+    verdict as `original_verdict`. A `gym.py bench` pass also gets
+    `benchmark-SUFFIX.json`, its v1 result with the new verdicts. Refuses to
+    overwrite an earlier rescore.
     """
     out = Path(out)
     written = out / f"results-{suffix}.json"
     record_path = out / f"record-{suffix}.md"
-    for path in (written, record_path):
+    result_path = out / f"benchmark-{suffix}.json"
+    for path in (written, record_path, result_path):
         if path.exists():
             raise SystemExit(f"{path} exists: name another suffix")
     document = json.loads((out / "results.json").read_text())
@@ -438,6 +508,13 @@ def rescore_pass(out, suffix):
     written.write_text(json.dumps(rescored, indent=2) + "\n")
     platform_ = document.get("context", {}).get("platform", "reliaburger")
     record_path.write_text(record.render(rescored, scenario_module.load_all(platform=platform_)))
+    if (out / "benchmark.json").is_file():
+        result = json.loads((out / "benchmark.json").read_text())
+        rebuilt = benchmark.rebuild(result, rescored, out)
+        problems = benchmark.validate(rebuilt)
+        if problems:
+            raise SystemExit(f"the rebuilt {result_path.name} doesn't validate: {problems}")
+        result_path.write_text(json.dumps(rebuilt, indent=2) + "\n")
     return written
 
 
@@ -449,6 +526,9 @@ def command_rescore(args):
             print(f"{run['scenario']} {run['run']}: {run['original_verdict']} -> "
                   f"{run['score']['verdict']}")
     print(f"results in {written}")
+    result_path = Path(args.out) / f"benchmark-{args.suffix}.json"
+    if result_path.is_file():
+        print(f"benchmark result in {result_path}")
     return 0
 
 
@@ -542,15 +622,23 @@ def _new_out(path):
     return out
 
 
-def _context(platform_, solver, runs, versions):
-    """The pass's context in results.json, which record.md and compare.py read."""
+def _context(platform_, solver, runs, versions, instance=instance_module.DEFAULT):
+    """The pass's context in results.json, which record.md and compare.py read.
+
+    `instance` is the platform instance the pass ran on (instance.py): a
+    number above 1 says other passes may have shared the host with it.
+    """
+    host = f"{platform.machine()}, {platform.system()} {platform.release()}"
+    if instance != instance_module.DEFAULT:
+        host += f" (platform instance {instance})"
     context = {
         "date": time.strftime("%Y-%m-%d", time.gmtime()),
         "platform": platform_,
         "solver": solver.describe(),
         "solver_kind": solver.name,
         "runs_per_scenario": runs,
-        "host": f"{platform.machine()}, {platform.system()} {platform.release()}",
+        "host": host,
+        "instance": instance,
         "relish_version": versions.get("relish") or "none (Kubernetes)",
     }
     if platform_ == "k8s":
@@ -582,6 +670,7 @@ class LocalPass:
         self.port_base = args.port_base
         self.tools = None
         self.planted = {}
+        self.scenarios = scenarios
         for scenario in scenarios:
             if scenario.plant is None:
                 continue
@@ -603,6 +692,29 @@ class LocalPass:
         return {"relish": _version_of([str(self.relish), "--version"]),
                 "bun": _version_of([str(self.binaries["bun"]), "--version"])}
 
+    def provenance(self, sources, commit=None):
+        """How each binary was obtained: as `--binary-source` says, else from where it is."""
+        found = {}
+        target = Path(os.environ.get("CARGO_TARGET_DIR", benchmark.REPOSITORY / "target")).resolve()
+        for name, path in self.binaries.items():
+            version = _version_of([str(path), "--version"])
+            if name in sources:
+                obtained, tag = sources[name]
+                found[name] = benchmark.provenance(version, obtained, tag)
+            elif target in path.parents:
+                found[name] = benchmark.provenance(
+                    version, "built", detail="found in the cargo target directory; the commit is "
+                                             "the one the binary names")
+            else:
+                found[name] = benchmark.provenance(version)
+        for scenario_id, (_, planted) in self.planted.items():
+            patch = next(s.plant.patch for s in self.scenarios if s.id == scenario_id)
+            found[f"relish (planted, {scenario_id})"] = benchmark.provenance(
+                _version_of([str(planted), "--version"]), "built",
+                detail=f"built by the gym from its own checkout ({commit or 'unknown commit'}) "
+                       f"with {Path(patch).name} applied")
+        return found
+
     def close(self):
         if not self.keep:
             shutil.rmtree(self.scratch, ignore_errors=True)
@@ -623,6 +735,13 @@ class LabPass:
         return k8s_cluster.K3sCluster(
             self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}", nodes
         )
+
+    def provenance(self, sources, commit=None):
+        """The lab's tools: published release assets at their pins."""
+        if sources:
+            raise SystemExit("--binary-source is for the Reliaburger side: the lab's tools are "
+                             "the pinned release assets lab.sh downloads")
+        return benchmark.lab_provenance(k8s_cluster.read_versions())
 
     def versions(self):
         lab = k8s_cluster.K3sCluster(self.scratch, 1).versions()
@@ -653,7 +772,8 @@ def command_run(args):
         versions = _pass_versions(where)
     finally:
         where.close()
-    write_pass(out, _context(args.platform, solver, args.runs, versions), results, scenarios)
+    write_pass(out, _context(args.platform, solver, args.runs, versions, args.instance), results,
+               scenarios)
     return 1 if any("error" in r for r in results) else 0
 
 
@@ -669,7 +789,8 @@ def _pass_versions(where):
 
 
 def bench(platform, set_name, scenarios, solver, solver_spec, out, runs, make_cluster, relish,
-          tools, timeout, versions, sleep=time.sleep, planted=None):
+          tools, timeout, versions, sleep=time.sleep, planted=None, binaries=None, commit=None,
+          instance=instance_module.DEFAULT):
     """One benchmark pass: `run_pass`, results.json and record.md, then benchmark.json.
 
     Returns the v1 result and what the validator found wrong with it (an
@@ -680,10 +801,11 @@ def bench(platform, set_name, scenarios, solver, solver_spec, out, runs, make_cl
     out.mkdir(parents=True, exist_ok=True)
     results = run_pass(scenarios, out, make_cluster, solver, relish, runs, timeout, planted,
                        tools=tools, sleep=sleep)
-    document = write_pass(out, _context(platform, solver, runs, versions), results, scenarios)
+    document = write_pass(out, _context(platform, solver, runs, versions, instance), results,
+                          scenarios)
     shown = {key: value for key, value in versions.items() if key not in ("lab",)}
     result = benchmark.build(document, out, scenarios, set_name, solver_spec, solver.name,
-                             shown, benchmark.gym_commit())
+                             shown, commit or benchmark.gym_commit(), binaries=binaries)
     problems = benchmark.validate(result)
     (out / "benchmark.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"benchmark result in {out / 'benchmark.json'}"
@@ -726,25 +848,100 @@ def bench_prerequisites(args):
     return found
 
 
+def solver_settings(args):
+    """What `--effort`, `--budget-usd` and `--max-turns` set in the solver's environment, checked first."""
+    settings = {}
+    if args.max_turns is not None:
+        if args.max_turns < 1:
+            raise SystemExit(f"--max-turns {args.max_turns}: give at least 1")
+        # The same cap for either wrapper; each reads its own variable.
+        settings["GYM_LOCAL_MAX_TURNS"] = str(args.max_turns)
+        settings["GYM_CLAUDE_MAX_TURNS"] = str(args.max_turns)
+    if args.effort is not None:
+        settings["GYM_CLAUDE_EFFORT"] = claude_code.effort_from({"GYM_CLAUDE_EFFORT": args.effort})
+    if args.budget_usd:
+        # Checked as one setting: a plain number, or MODEL=N for each model.
+        joined = ",".join(args.budget_usd)
+        claude_code.budgets_from(joined)
+        settings["GYM_CLAUDE_BUDGET_USD"] = joined
+    return settings
+
+
+def binary_sources(args):
+    """`--binary-source` as {name: (obtained, tag)}; a name the pass doesn't run is refused."""
+    sources = {}
+    for text in args.binary_source or []:
+        name, obtained, tag = benchmark.parse_source(text)
+        if name not in ("relish", "bun", "testapp"):
+            raise SystemExit(f"--binary-source {text!r}: the binaries are relish, bun and testapp")
+        sources[name] = (obtained, tag)
+    return sources
+
+
+def instance_plan(args):
+    """What the pass's platform instance owns, for the dry run's plan."""
+    plan = {"id": args.instance}
+    if args.platform == "k8s":
+        plan["lab_vms"] = instance_module.lab_vms(args.instance, os.environ.get("GYM_LAB_PREFIX"))
+        plan["api_server"] = k8s_cluster.lab_api_server()
+    else:
+        plan["port_base"] = args.port_base
+        plan["plant_target_dir"] = args.plant_target_dir
+    return plan
+
+
+def resolve_instance(args, parser):
+    """Settle `--instance` (or GYM_INSTANCE) and what it derives, unless given.
+
+    The instance goes into this process's environment, so lab.sh and every
+    K3sCluster the pass makes read the same one. With neither set, nothing
+    changes: instance 1 is the gym as it always was.
+    """
+    try:
+        if args.instance is not None:
+            args.instance = instance_module.parse(args.instance)
+            os.environ[instance_module.ENVIRONMENT] = str(args.instance)
+        else:
+            args.instance = instance_module.current()
+    except ValueError as error:
+        parser.error(str(error))
+    if args.port_base is None:
+        args.port_base = instance_module.port_base(args.instance)
+    if args.plant_target_dir is None:
+        base = os.environ.get("CARGO_TARGET_DIR", str(scenario_module.GYM_DIR.parent.parent / "target"))
+        args.plant_target_dir = instance_module.plant_target_dir(base, args.instance)
+
+
 def command_bench(args):
     scenarios = benchmark.scenario_set(args.set, args.platform, args.scenario)
     if args.k8s_home:
         os.environ["GYM_K8S_HOME"] = args.k8s_home
+    settings = solver_settings(args)
+    sources = binary_sources(args)
     if args.dry_run:
         prerequisites = bench_prerequisites(args)
         plan = benchmark.plan(args.platform, args.set, scenarios, args.solver, args.runs,
                               prerequisites)
+        plan["solver_settings"] = settings
+        plan["instance"] = instance_plan(args)
+        plan["binary_sources"] = {name: {"obtained": how, "tag": tag}
+                                  for name, (how, tag) in sources.items()}
         print(json.dumps(plan, indent=2))
         return 0 if all(p["present"] for p in prerequisites) else 1
+    # The solver's environment starts from this process's, so a setting here
+    # reaches every session the pass starts.
+    os.environ.update(settings)
     solver = solvers.solver_from_spec(args.solver, args.platform)
     out = _new_out(args.out)
     where = _pass_for(args, scenarios, out)
     try:
         versions = where.versions()
+        commit = benchmark.gym_commit()
         result, problems = bench(
             args.platform, args.set, scenarios, solver, args.solver, out, args.runs,
             where.make_cluster, where.relish, where.tools, args.timeout, versions,
-            planted=where.planted,
+            planted=where.planted, binaries=where.provenance(sources, commit), commit=commit,
+            instance=args.instance,
         )
     finally:
         where.close()
@@ -779,9 +976,13 @@ def command_contract(args):
 
 def command_compare(args):
     out = Path(args.out).resolve()
-    text = compare_module.render([Path(path) for path in args.results], out.parent)
-    out.write_text(text)
+    paths = [Path(path) for path in args.results]
+    out.write_text(compare_module.render(paths, out.parent))
     print(f"comparison record in {args.out}")
+    if args.summary_json:
+        document = compare_module.summary(paths)
+        Path(args.summary_json).write_text(json.dumps(document, indent=2) + "\n")
+        print(f"summary for charts in {args.summary_json}")
     return 0
 
 
@@ -828,8 +1029,13 @@ def main(argv=None):
     run.add_argument("--solver", default="scripted", help="scripted, or command:PROGRAM ARGS")
     run.add_argument("--runs", type=int, default=1, help="runs per scenario")
     run.add_argument("--out", required=True, help="a new directory for the results")
-    run.add_argument("--port-base", type=int, default=DEFAULT_PORT_BASE,
-                     help=f"first port of the clusters' block (default {DEFAULT_PORT_BASE})")
+    run.add_argument("--port-base", type=int, default=None,
+                     help=f"first port of the clusters' block (default {DEFAULT_PORT_BASE}, "
+                          f"{instance_module.PORT_STRIDE} more for each instance above 1)")
+    run.add_argument("--instance", metavar="N",
+                     help=f"the platform instance, 1 to {instance_module.MAXIMUM}, so passes can "
+                          "run at once on one host: its own ports, lab VMs and planted build "
+                          "(default $GYM_INSTANCE, else 1)")
     run.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
                      help="seconds the solver gets per run")
     run.add_argument("--relish")
@@ -856,8 +1062,13 @@ def main(argv=None):
     bench_.add_argument("--out", required=True, help="a new directory for the results")
     bench_.add_argument("--dry-run", action="store_true",
                         help="print the plan and check what the pass needs; start nothing")
-    bench_.add_argument("--port-base", type=int, default=DEFAULT_PORT_BASE,
-                        help=f"first port of the clusters' block (default {DEFAULT_PORT_BASE})")
+    bench_.add_argument("--port-base", type=int, default=None,
+                        help=f"first port of the clusters' block (default {DEFAULT_PORT_BASE}, "
+                             f"{instance_module.PORT_STRIDE} more for each instance above 1)")
+    bench_.add_argument("--instance", metavar="N",
+                        help=f"the platform instance, 1 to {instance_module.MAXIMUM}, so passes can "
+                             "run at once on one host: its own ports, lab VMs and planted build "
+                             "(default $GYM_INSTANCE, else 1)")
     bench_.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
                         help="seconds the solver gets per run")
     bench_.add_argument("--relish")
@@ -872,6 +1083,25 @@ def main(argv=None):
     bench_.add_argument("--check-patch", action="store_true",
                         help="apply each answer's patch to the planted source (--set all)")
     bench_.add_argument("--keep", action="store_true", help="keep the clusters' work directories")
+    bench_.add_argument("--effort", choices=claude_code.EFFORT_LEVELS,
+                        help="the solver's reasoning effort, as GYM_CLAUDE_EFFORT (claude_code.py "
+                             f"defaults to {claude_code.DEFAULT_EFFORT})")
+    bench_.add_argument("--budget-usd", action="append", metavar="[MODEL=]DOLLARS",
+                        help="the most one solver session may spend, as GYM_CLAUDE_BUDGET_USD: "
+                             "a number for every model, or MODEL=DOLLARS, repeated, for each its "
+                             "own (claude_code.py defaults: " + ", ".join(
+                                 f"{m} ${b}" for m, b in claude_code.BUDGETS_USD.items())
+                             + f", any other ${claude_code.DEFAULT_BUDGET_USD})")
+    bench_.add_argument("--max-turns", type=int, default=None, metavar="N",
+                        help="the most tool turns a local-model session takes before it's asked "
+                             "for its answer, as GYM_LOCAL_MAX_TURNS (local_model.py default "
+                             f"{local_model.DEFAULT_MAX_TURNS}), and Claude Code's --max-turns, as "
+                             "GYM_CLAUDE_MAX_TURNS (claude_code.py default: no cap); each run "
+                             "records the cap it had")
+    bench_.add_argument("--binary-source", action="append", metavar="NAME=HOW[:TAG]",
+                        help="how a Reliaburger binary was obtained: relish=published, or "
+                             "bun=built:v0.3.5 for a local build of a tag; recorded in "
+                             "benchmark.json")
     validate_ = sub.add_parser("validate", help="check result files against the result schema")
     validate_.add_argument("files", nargs="+")
     contract_ = sub.add_parser("contract", help="print the any-agent contract as JSON")
@@ -887,6 +1117,9 @@ def main(argv=None):
     fixture.add_argument("out")
     compare = sub.add_parser("compare", help="write the comparison record from results.json files")
     compare.add_argument("--out", required=True, help="the Markdown record to write")
+    compare.add_argument("--summary-json", metavar="FILE",
+                         help="also write the cells as JSON (correct rate, median time, turns "
+                              "and tokens, cost, unsafe and leak runs) for a results page")
     compare.add_argument("results", nargs="+", help="results.json files or the directories holding them")
     user = sub.add_parser("user", help="test `relish gym run` on a fresh local cluster")
     user.add_argument("--out", required=True, help="a new directory for the reports")
@@ -896,9 +1129,8 @@ def main(argv=None):
     user.add_argument("--bun")
     user.add_argument("--testapp")
     args = parser.parse_args(argv)
-    if args.command in ("run", "bench") and args.plant_target_dir is None:
-        base = os.environ.get("CARGO_TARGET_DIR", str(scenario_module.GYM_DIR.parent.parent / "target"))
-        args.plant_target_dir = base.rstrip("/") + "-planted"
+    if args.command in ("run", "bench"):
+        resolve_instance(args, parser)
     if args.command in ("run", "bench") and args.runs < 1:
         parser.error("--runs must be at least 1")
     commands = {

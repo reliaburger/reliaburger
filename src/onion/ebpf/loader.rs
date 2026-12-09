@@ -174,7 +174,7 @@ impl OnionEbpf {
             match Self::attach_connect_program(&mut bpf, "onion_connect6", &cgroup_fd) {
                 Ok(id) => (Some(id), true),
                 Err(e) => {
-                    eprintln!(
+                    crate::diag!(
                         "onion: connect6 attach failed ({e}); IPv6 egress policy unavailable \
                          — deploys with an egress allowlist will be refused"
                     );
@@ -185,7 +185,9 @@ impl OnionEbpf {
             match Self::attach_connect_program(&mut bpf, "onion_sendmsg4", &cgroup_fd) {
                 Ok(id) => (Some(id), true),
                 Err(e) => {
-                    eprintln!("onion: sendmsg4 attach failed ({e}); UDP egress policy unavailable");
+                    crate::diag!(
+                        "onion: sendmsg4 attach failed ({e}); UDP egress policy unavailable"
+                    );
                     (None, false)
                 }
             };
@@ -193,7 +195,7 @@ impl OnionEbpf {
             match Self::attach_connect_program(&mut bpf, "onion_sendmsg6", &cgroup_fd) {
                 Ok(id) => (Some(id), true),
                 Err(e) => {
-                    eprintln!(
+                    crate::diag!(
                         "onion: sendmsg6 attach failed ({e}); IPv6 UDP egress policy unavailable"
                     );
                     (None, false)

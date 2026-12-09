@@ -115,10 +115,7 @@ async fn run_with_client(
         },
     )
     .await
-    .map_err(|error| RelishError::ApiError {
-        status: 0,
-        body: error.to_string(),
-    })?;
+    .map_err(RelishError::TestRun)?;
 
     render(&report, args.output)?;
 
@@ -157,16 +154,12 @@ fn confirm_chaos(
             if answer.trim() == "yes" {
                 Ok(())
             } else {
-                Err(RelishError::ApiError {
-                    status: 0,
-                    body: "chaos cancelled; confirmation was not exactly 'yes'".to_string(),
-                })
+                Err(RelishError::ChaosRefused(
+                    testkit::chaos::RefusalReason::Cancelled,
+                ))
             }
         }
-        Err(reason) => Err(RelishError::ApiError {
-            status: 0,
-            body: reason.to_string(),
-        }),
+        Err(reason) => Err(RelishError::ChaosRefused(reason)),
     }
 }
 
@@ -530,6 +523,14 @@ mod tests {
                 .to_string()
                 .contains("chaos suite requires at least 3 nodes (found 1)"),
             "{error}"
+        );
+        // A refusal isn't an API answer: no "API error (status 0)" (#2604).
+        assert!(
+            matches!(
+                error,
+                RelishError::ChaosRefused(testkit::chaos::RefusalReason::TooFewNodes { found: 1 })
+            ),
+            "{error:?}"
         );
     }
 }

@@ -62,7 +62,7 @@ impl Drop for MountedRootfs {
         if self.armed
             && let Err(error) = unmount_strict(&self.mountpoint)
         {
-            eprintln!("warning: rootfs rollback failed: {error}");
+            crate::diag!("warning: rootfs rollback failed: {error}");
         }
     }
 }

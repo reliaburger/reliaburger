@@ -185,7 +185,7 @@ impl CaptureTasks {
                 .is_err()
             {
                 capture.truncated.store(true, Ordering::Release);
-                eprintln!(
+                crate::diag!(
                     "process {} log capture: pipe drain exceeded 2s after child exit; truncating inherited pipes and preserving captured bytes",
                     capture.instance
                 );
@@ -1577,7 +1577,7 @@ impl super::Grill for ProcessGrill {
                 Err(GrillError::NotFound { .. }) => return,
                 Err(error) => {
                     if watch.check_failed(tokio::time::Instant::now()) {
-                        eprintln!("ketchup: no longer following {instance}: {error}");
+                        crate::diag!("ketchup: no longer following {instance}: {error}");
                         return;
                     }
                     false

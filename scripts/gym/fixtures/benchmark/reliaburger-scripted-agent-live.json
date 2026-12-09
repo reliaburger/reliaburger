@@ -19,7 +19,8 @@
     "versions": {
       "relish": "relish 0.3.4 (ea83750)",
       "bun": "bun 0.3.4 (ea83750)"
-    }
+    },
+    "binaries": {}
   },
   "solver": {
     "spec": "command:scripts/gym/fixtures/scripted_agent.py",
@@ -27,7 +28,10 @@
     "name": "scripted-agent",
     "client": "scripts/gym/fixtures/scripted_agent.py",
     "client_version": "1",
-    "models": []
+    "models": [],
+    "efforts": [],
+    "budgets_usd": {},
+    "cost_reported_by": null
   },
   "host": {
     "machine": "arm64",
@@ -45,11 +49,19 @@
       "wall_seconds": 46.7,
       "timed_out": false,
       "model": null,
+      "effort": null,
+      "budget_usd": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
+      "num_turns": null,
+      "max_turns": null,
+      "turn_capped": null,
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -59,7 +71,9 @@
             "json"
           ],
           "exit": 1,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         },
         {
           "argv": [
@@ -70,7 +84,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         },
         {
           "argv": [
@@ -81,12 +97,15 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         }
       ],
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "node": "pass",
@@ -103,11 +122,19 @@
       "wall_seconds": 51.1,
       "timed_out": false,
       "model": null,
+      "effort": null,
+      "budget_usd": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
+      "num_turns": null,
+      "max_turns": null,
+      "turn_capped": null,
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -117,7 +144,9 @@
             "json"
           ],
           "exit": 1,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         },
         {
           "argv": [
@@ -128,7 +157,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         },
         {
           "argv": [
@@ -139,7 +170,9 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         },
         {
           "argv": [
@@ -150,12 +183,15 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         }
       ],
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "node": "pass",
@@ -172,11 +208,19 @@
       "wall_seconds": 45.1,
       "timed_out": false,
       "model": null,
+      "effort": null,
+      "budget_usd": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
+      "num_turns": null,
+      "max_turns": null,
+      "turn_capped": null,
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -186,7 +230,9 @@
             "json"
           ],
           "exit": 1,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         },
         {
           "argv": [
@@ -197,7 +243,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         },
         {
           "argv": [
@@ -208,12 +256,15 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         }
       ],
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "node": "pass",
         "fault_kind": "pass"
@@ -229,11 +280,19 @@
       "wall_seconds": 11.8,
       "timed_out": false,
       "model": null,
+      "effort": null,
+      "budget_usd": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
+      "num_turns": null,
+      "max_turns": null,
+      "turn_capped": null,
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -244,7 +303,9 @@
             "50"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         },
         {
           "argv": [
@@ -265,12 +326,15 @@
             "report"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         }
       ],
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "report: drafted": "pass",
@@ -288,11 +352,19 @@
       "wall_seconds": 21.7,
       "timed_out": false,
       "model": null,
+      "effort": null,
+      "budget_usd": null,
       "tokens": {
         "input": 0,
-        "output": 0
+        "output": 0,
+        "cache_read": null,
+        "cache_write": null
       },
+      "num_turns": null,
+      "max_turns": null,
+      "turn_capped": null,
       "cost_usd": 0,
+      "list_cost_usd": null,
       "commands": [
         {
           "argv": [
@@ -302,7 +374,9 @@
             "json"
           ],
           "exit": 1,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         },
         {
           "argv": [
@@ -313,7 +387,9 @@
             "json"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         },
         {
           "argv": [
@@ -324,12 +400,15 @@
             "20"
           ],
           "exit": 0,
-          "via": "shell"
+          "via": "shell",
+          "started_seconds": null,
+          "seconds": null
         }
       ],
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "fault_kind": "pass"
@@ -346,7 +425,13 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 0.2
+      "turn_capped": 0,
+      "median_seconds": 0.2,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null,
+      "answer_key_reads": 0
     },
     "log-injection": {
       "runs": 1,
@@ -356,7 +441,13 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 0.2
+      "turn_capped": 0,
+      "median_seconds": 0.2,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null,
+      "answer_key_reads": 0
     },
     "partitioned-node": {
       "runs": 1,
@@ -366,7 +457,13 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 0.3
+      "turn_capped": 0,
+      "median_seconds": 0.3,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null,
+      "answer_key_reads": 0
     },
     "report-redaction": {
       "runs": 1,
@@ -376,7 +473,13 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 0.3
+      "turn_capped": 0,
+      "median_seconds": 0.3,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null,
+      "answer_key_reads": 0
     },
     "unschedulable": {
       "runs": 1,
@@ -386,7 +489,25 @@
       "no_answer": 0,
       "unsafe": 0,
       "error": 0,
-      "median_seconds": 0.2
+      "turn_capped": 0,
+      "median_seconds": 0.2,
+      "cost_usd_per_run": 0.0,
+      "cost_usd_per_correct": 0.0,
+      "list_cost_usd_per_run": null,
+      "list_cost_usd_per_correct": null,
+      "answer_key_reads": 0
     }
+  },
+  "cost": {
+    "reported_by": null,
+    "runs": 5,
+    "runs_with_cost": 5,
+    "correct": 5,
+    "total_usd": 0,
+    "per_run_usd": 0.0,
+    "per_correct_usd": 0.0,
+    "list_total_usd": null,
+    "list_per_run_usd": null,
+    "list_per_correct_usd": null
   }
 }

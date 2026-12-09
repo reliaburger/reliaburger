@@ -4,12 +4,14 @@
     "agent", "apps", "audit", "batch-status", "compile", "diff", "events", "fmt", "help",
     "history", "inspect", "jobs", "lint", "logs", "logs-search", "manual",
     "mcp", "metrics", "nodes", "path", "resolve", "routes", "source", "status", "timeline",
-    "top", "wtf"
+    "top", "verify", "version", "wtf"
   ],
+  "_read_only_subcommands": "\"\" is the command with no subcommand: bare `relish council` shows the council, bare `relish images` lists the registry (#2797).",
   "read_only_subcommands": {
-    "council": ["status"],
+    "council": ["", "backups", "status"],
     "fault": ["list"],
     "gym": ["list"],
+    "images": [""],
     "lease": ["list"],
     "proposal": ["list", "show"],
     "token": ["list"],
@@ -49,7 +51,19 @@
     {"argv": ["relish", "proposal", "approve", "1", "--yes"], "exit": 1, "mutating": true, "refused": false},
     {"argv": ["relish", "undo", "1", "--yes"], "exit": 1, "mutating": true, "refused": false},
     {"argv": ["relish", "lease", "list"], "exit": 0, "mutating": false, "refused": false},
-    {"argv": ["relish", "lease", "break", "app", "web"], "exit": 1, "mutating": true, "refused": false}
+    {"argv": ["relish", "lease", "break", "app", "web"], "exit": 1, "mutating": true, "refused": false},
+    {"argv": ["relish", "verify"], "exit": 0, "mutating": false, "refused": false},
+    {"argv": ["relish", "verify", "-o", "json"], "exit": 1, "mutating": false, "refused": false},
+    {"argv": ["relish", "version"], "exit": 2, "mutating": false, "refused": true},
+    {"argv": ["relish", "council"], "exit": 0, "mutating": false, "refused": false},
+    {"argv": ["relish", "-o", "json", "council"], "exit": 0, "mutating": false, "refused": false},
+    {"argv": ["relish", "council", "backups", "--from", "file:///backups"], "exit": 0, "mutating": false, "refused": false},
+    {"argv": ["relish", "council", "recover", "--data-dir", "/var/lib/reliaburger"], "exit": 1, "mutating": true, "refused": false},
+    {"argv": ["relish", "council", "re-enrol", "--data-dir", "/var/lib/reliaburger"], "exit": 1, "mutating": true, "refused": false},
+    {"argv": ["relish", "images"], "exit": 0, "mutating": false, "refused": false},
+    {"argv": ["relish", "images", "-o", "json"], "exit": 0, "mutating": false, "refused": false},
+    {"argv": ["relish", "images", "delete", "team/web:v1"], "exit": 4, "mutating": true, "refused": false},
+    {"argv": ["relish", "images", "team/web:v1"], "exit": 2, "mutating": true, "refused": true}
   ],
   "runs_command": [
     {"argv": ["relish", "agent", "propose", "scale", "web"], "prefix": "agent propose scale", "runs": true},

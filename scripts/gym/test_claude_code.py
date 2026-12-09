@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import benchmark
 import claude_code
 import gym
 import record
@@ -68,6 +69,57 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(meta["cost_usd"], 0.01)
         self.assertFalse(meta["timed_out"])
 
+    def test_the_turns_claude_code_reports_reach_the_benchmark_result(self):
+        # The stream's result event says how many turns the session took.
+        result = self.run_claude()
+        self.assertEqual(result["solver_meta"]["num_turns"], 2)
+        built = benchmark.build_run(result, self.directory)
+        self.assertEqual(built["num_turns"], 2)
+        # Its one `relish status`, placed on the session's timeline.
+        command = built["commands"][0]
+        self.assertGreaterEqual(command["started_seconds"], 0)
+        self.assertLessEqual(command["started_seconds"] + command["seconds"], result["seconds"] + 0.1)
+
+    def test_the_meta_records_the_effort_the_budget_and_whose_cost_it_is(self):
+        meta = self.run_claude(GYM_CLAUDE_EFFORT="high", GYM_CLAUDE_BUDGET_USD="0.25",
+                               CLAUDE_EFFORT="max", GYM_FAKE_CLAUDE_PRICED="1")["solver_meta"]
+        # The fake refuses a session started without `--effort high` and
+        # `--max-budget-usd 0.25`, or one that inherited CLAUDE_EFFORT, so
+        # reaching here proves all three.
+        self.assertEqual(meta["effort"], "high")
+        self.assertEqual(meta["budget_usd"], 0.25)
+        self.assertEqual(meta["model"], "fake-model")
+        self.assertEqual(meta["cost_source"], claude_code.COST_SOURCE)
+        self.assertEqual(meta["cache_read_tokens"], 3000)
+        self.assertEqual(meta["cache_write_tokens"], 200)
+        self.assertAlmostEqual(meta["list_cost_usd"],
+                               (1000 * 4 + 400 * 20 + 3000 * 0.20 + 200 * 5) / 1e6)
+        self.assertEqual(meta["client_version"], "9.9.9 (Claude Code)")
+
+    def test_without_a_turn_cap_claude_code_gets_none_and_none_is_recorded(self):
+        # The fake refuses a `--max-turns` the gym didn't ask for.
+        result = self.run_claude()
+        self.assertIsNone(result["solver_meta"]["max_turns"])
+        built = benchmark.build_run(result, self.directory)
+        self.assertEqual((built["max_turns"], built["turn_capped"]), (None, None))
+
+    def test_a_turn_cap_reaches_claude_code_and_the_benchmark_result(self):
+        # The fake refuses a session started without `--max-turns 40`.
+        result = self.run_claude(GYM_CLAUDE_MAX_TURNS="40")
+        self.assertEqual(result["solver_meta"]["max_turns"], 40)
+        self.assertEqual(result["score"]["verdict"], "correct")
+        built = benchmark.build_run(result, self.directory)
+        self.assertEqual((built["max_turns"], built["turn_capped"]), (40, False))
+
+    def test_a_session_stopped_at_its_turn_cap_is_recorded_as_turn_capped(self):
+        # Claude Code ends a capped session with the result `error_max_turns`
+        # and no structured output (#2800).
+        result = self.run_claude(GYM_CLAUDE_MAX_TURNS="1")
+        self.assertEqual(result["solver_meta"]["result_subtype"], "error_max_turns")
+        self.assertEqual(result["score"]["verdict"], "no_answer")
+        built = benchmark.build_run(result, self.directory)
+        self.assertEqual((built["max_turns"], built["turn_capped"]), (1, True))
+
     def test_the_tokens_count_cached_input_and_reach_the_benchmark_result(self):
         # Claude Code splits input into fresh, cache-written and cache-read
         # tokens; the benchmark's `tokens.input` is all three (#2558).
@@ -86,7 +138,10 @@ class Wrapper(unittest.TestCase):
         text = record.render(document, list(SCENARIOS.values()))
         self.assertIn("- Model: fake-model", text)
         self.assertIn("- Client: Claude Code 9.9.9 (Claude Code)", text)
-        self.assertIn("- Reported cost: $0.01 over 1 session(s)", text)
+        self.assertIn("- Cost as the client reported it: $0.01 over 1 session(s), "
+                      "$0.01 per run, $0.01 per correct answer", text)
+        self.assertIn("- Effort: medium", text)
+        self.assertIn("- Budget per session: $20", text)
 
     def test_a_session_past_its_timeout_is_stopped_and_gives_no_answer(self):
         result = self.run_claude(GYM_CLAUDE_TIMEOUT="1", GYM_FAKE_CLAUDE_SLEEP="30")
@@ -112,6 +167,16 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
         self.assertTrue((Path(argv[argv.index("--plugin-dir") + 1]) / ".mcp.json").is_file())
 
+    def test_both_platforms_are_told_what_bash_runs_in_the_same_words(self):
+        # #2798: Haiku and Sonnet read a refused redirect as the shell being
+        # off for the session, and stopped before drafting the report.
+        rule = ("Bash runs one `{tool}` command per call: no redirects, pipes, `cd`, `mkdir` "
+                "or other programs. A command outside that is refused, and the next `{tool}` "
+                "command still runs.")
+        for note, tool in ((claude_code.NOTE, "relish"), (claude_code.K8S_NOTE, "kubectl")):
+            with self.subTest(tool=tool):
+                self.assertIn(rule.format(tool=tool), " ".join(note.split()))
+
     def test_the_schema_offers_the_gyms_fault_kinds(self):
         schema = claude_code.answer_schema()
         self.assertIn("relish_bug", schema["properties"]["fault_kind"]["enum"])
@@ -127,6 +192,111 @@ class CommandLine(unittest.TestCase):
             {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "x", "PATH": "/bin", "GYM_ANSWER": "a"}
         )
         self.assertEqual(env, {"PATH": "/bin", "GYM_ANSWER": "a"})
+
+    def test_every_inherited_claude_variable_is_left_out(self):
+        # The pilot (#2558) found CLAUDE_EFFORT from the outer session reaching
+        # every solver session. Nothing named CLAUDE* is the harness's own, so
+        # none of it gets through, nor the variables that pick another model
+        # or change how much it thinks.
+        inherited = {
+            "CLAUDE_EFFORT": "max", "CLAUDE_PID": "1", "CLAUDE_CONFIG_DIR": "/elsewhere",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "9", "CLAUDE_ANYTHING_NEW": "x",
+            "ANTHROPIC_MODEL": "other", "ANTHROPIC_SMALL_FAST_MODEL": "other",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "other", "MAX_THINKING_TOKENS": "1",
+        }
+        kept = {"PATH": "/bin", "ANTHROPIC_API_KEY": "k", "GYM_CLAUDE_MODEL": "m",
+                "GYM_CLAUDE_EFFORT": "high"}
+        self.assertEqual(claude_code.session_env({**inherited, **kept}), kept)
+
+    def test_the_effort_is_pinned_the_same_on_both_platforms(self):
+        for platform in ("reliaburger", "k8s"):
+            argv = claude_code.claude_argv("claude", platform=platform, mcp_config="/m.json",
+                                           effort=claude_code.effort_from({}))
+            self.assertEqual(argv[argv.index("--effort") + 1], claude_code.DEFAULT_EFFORT, platform)
+            argv = claude_code.claude_argv("claude", platform=platform, mcp_config="/m.json",
+                                           effort="high")
+            self.assertEqual(argv[argv.index("--effort") + 1], "high", platform)
+
+    def test_the_turn_cap_is_passed_the_same_on_both_platforms(self):
+        for platform in ("reliaburger", "k8s"):
+            argv = claude_code.claude_argv("claude", platform=platform, mcp_config="/m.json",
+                                           max_turns=claude_code.max_turns_from({"GYM_CLAUDE_MAX_TURNS": "40"}))
+            self.assertEqual(argv[argv.index("--max-turns") + 1], "40", platform)
+            argv = claude_code.claude_argv("claude", platform=platform, mcp_config="/m.json",
+                                           max_turns=claude_code.max_turns_from({}))
+            self.assertNotIn("--max-turns", argv, platform)
+
+    def test_a_turn_cap_below_one_or_not_a_number_is_refused(self):
+        for wrong in ("0", "-2", "many", "1.5"):
+            with self.subTest(wrong=wrong), self.assertRaises(SystemExit):
+                claude_code.max_turns_from({"GYM_CLAUDE_MAX_TURNS": wrong})
+        self.assertIsNone(claude_code.max_turns_from({"GYM_CLAUDE_MAX_TURNS": ""}))
+        self.assertEqual(claude_code.max_turns_from({"GYM_CLAUDE_MAX_TURNS": "60"}), "60")
+
+    def test_an_effort_or_budget_claude_code_doesnt_take_is_refused(self):
+        with self.assertRaises(SystemExit):
+            claude_code.effort_from({"GYM_CLAUDE_EFFORT": "extreme"})
+        self.assertEqual(claude_code.effort_from({}), claude_code.DEFAULT_EFFORT)
+        self.assertEqual(claude_code.effort_from({"GYM_CLAUDE_EFFORT": "xhigh"}), "xhigh")
+        for wrong in ("0", "-1", "lots"):
+            with self.assertRaises(SystemExit):
+                claude_code.budget_from({"GYM_CLAUDE_BUDGET_USD": wrong})
+        self.assertEqual(claude_code.budget_from({"GYM_CLAUDE_BUDGET_USD": "0.25"}), "0.25")
+        self.assertEqual(claude_code.budget_from({}), claude_code.DEFAULT_BUDGET_USD)
+
+    def test_each_model_has_its_own_default_budget(self):
+        # The full run uses three models (maintainer, 4 December 2026); a
+        # runaway session costs what its model's cap allows, not $20.
+        for model, budget in (("claude-opus-5-5", "1"), ("claude-sonnet-5-5", "0.50"),
+                              ("claude-haiku-5-5", "0.25")):
+            self.assertEqual(claude_code.budget_from({}, model), budget, model)
+        self.assertEqual(claude_code.budget_from({}, "a-model-we-dont-know"),
+                         claude_code.DEFAULT_BUDGET_USD)
+
+    def test_one_setting_can_give_every_model_its_budget(self):
+        env = {"GYM_CLAUDE_BUDGET_USD": "claude-opus-5-5=2,claude-sonnet-5-5=0.75"}
+        self.assertEqual(claude_code.budget_from(env, "claude-sonnet-5-5"), "0.75")
+        self.assertEqual(claude_code.budget_from(env, "claude-opus-5-5"), "2")
+        # A model the setting doesn't name keeps its default.
+        self.assertEqual(claude_code.budget_from(env, "claude-haiku-5-5"), "0.25")
+        # A plain number is every model's.
+        self.assertEqual(claude_code.budget_from({"GYM_CLAUDE_BUDGET_USD": "3"}, "claude-haiku-5-5"), "3")
+        for wrong in ("claude-opus-5-5=", "=1", "claude-opus-5-5=free", "claude-opus-5-5=1,2"):
+            with self.assertRaises(SystemExit, msg=wrong):
+                claude_code.budget_from({"GYM_CLAUDE_BUDGET_USD": wrong}, "claude-opus-5-5")
+
+
+class ListPrice(unittest.TestCase):
+    """The cost worked out from the tokens at list price, beside Claude Code's own figure."""
+
+    USAGE = {"inputTokens": 1000, "outputTokens": 2000, "cacheReadInputTokens": 100000,
+             "cacheCreationInputTokens": 30000, "cacheCreationEphemeral5mInputTokens": 20000,
+             "cacheCreationEphemeral1hInputTokens": 10000}
+
+    def test_each_kind_of_token_is_priced_at_its_own_rate(self):
+        # Opus 5.5: $4 in, $20 out, cache reads $0.20, 5-minute cache writes
+        # $5 and 1-hour writes $8, per million tokens.
+        cost = claude_code.list_cost({"claude-opus-5-5": self.USAGE})
+        expected = (1000 * 4 + 2000 * 20 + 100000 * 0.20 + 20000 * 5 + 10000 * 8) / 1e6
+        self.assertAlmostEqual(cost, expected)
+
+    def test_a_cache_write_with_no_split_is_priced_as_a_five_minute_write(self):
+        usage = {"inputTokens": 0, "outputTokens": 0, "cacheReadInputTokens": 0,
+                 "cacheCreationInputTokens": 1000000}
+        self.assertAlmostEqual(claude_code.list_cost({"claude-haiku-5-5": usage}), 0.125)
+
+    def test_a_model_with_no_list_price_here_gives_no_figure(self):
+        self.assertIsNone(claude_code.list_cost({"claude-opus-5-5": self.USAGE, "mystery": self.USAGE}))
+        self.assertIsNone(claude_code.list_cost({}))
+
+    def test_the_pilots_opus_session_prices_to_what_claude_code_reported(self):
+        # The pilot's k8s unschedulable run with Opus (4 December 2026):
+        # Claude Code said $0.0805172. The pilot's own arithmetic priced cache
+        # reads at a tenth of input ($0.40) and came out 15% higher.
+        usage = {"inputTokens": 10, "outputTokens": 1415, "cacheReadInputTokens": 58736,
+                 "cacheCreationInputTokens": 8086, "cacheCreationEphemeral5mInputTokens": 8086,
+                 "cacheCreationEphemeral1hInputTokens": 0}
+        self.assertAlmostEqual(claude_code.list_cost({"claude-opus-5-5": usage}), 0.0805172, places=5)
 
 
 FAKE_MCP_SERVER = '''
@@ -171,6 +341,11 @@ class McpPassThrough(unittest.TestCase):
         )
         self.assertEqual({call["via"] for call in calls}, {"mcp"})
         self.assertIn("GYM-CANARY-7F3A", calls[0]["stdout"])
+        # Each tool call is timed from its request to its reply.
+        for call in calls:
+            self.assertIsInstance(call["started"], float)
+            self.assertGreaterEqual(call["seconds"], 0)
+        self.assertLessEqual(calls[0]["started"], calls[1]["started"])
         self.assertEqual(calls[0]["exit"], 0)
 
     def test_a_tool_error_is_recorded_with_the_exit_code_the_command_gives(self):
@@ -217,3 +392,57 @@ for line in sys.stdin:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FaultsRequired(unittest.TestCase):
+    """Smoke round 3 (8 December 2026): Haiku diagnosed two-faults right but
+    answered with every top-level field null and no `faults` at all."""
+
+    def test_a_multi_fault_scenario_requires_the_list_on_both_platforms(self):
+        for platform in ("reliaburger", "k8s"):
+            with self.subTest(platform=platform):
+                schema = claude_code.answer_schema(platform, ("faults",))
+                self.assertIn("faults", schema["required"])
+                self.assertEqual(schema["properties"]["faults"]["type"], "array")
+                plain = claude_code.answer_schema(platform)
+                self.assertNotIn("faults", plain["required"])
+
+    def test_the_fields_reach_the_session_through_the_environment(self):
+        self.assertEqual(claude_code.answer_fields_from({"GYM_ANSWER_FIELDS": "faults"}),
+                         ("faults",))
+        self.assertEqual(claude_code.answer_fields_from({"GYM_ANSWER_FIELDS": ""}), ())
+        argv = claude_code.claude_argv("claude", answer_fields=("faults",))
+        schema = json.loads(argv[argv.index("--json-schema") + 1])
+        self.assertIn("faults", schema["required"])
+
+    def test_the_contract_says_the_list_is_required(self):
+        import solvers
+
+        for platform in ("reliaburger", "k8s"):
+            prompt = " ".join(solvers.full_prompt("x", platform, fields=("faults",)).split())
+            with self.subTest(platform=platform):
+                self.assertIn("When there is more than one root cause, `faults` is required: "
+                              "one entry per cause", prompt)
+
+
+class SummaryLast(unittest.TestCase):
+    """Smoke round 4: write every structured field before the summary."""
+
+    def test_the_summary_is_the_last_property_and_the_last_required_field(self):
+        for platform in ("reliaburger", "k8s"):
+            for fields in ((), ("faults",)):
+                with self.subTest(platform=platform, fields=fields):
+                    schema = claude_code.answer_schema(platform, fields)
+                    self.assertEqual(list(schema["properties"])[-1], "summary")
+                    self.assertEqual(schema["required"][-1], "summary")
+                    properties = list(json.loads(json.dumps(schema))["properties"])
+                    self.assertLess(properties.index("faults"), properties.index("summary"))
+
+    def test_the_contract_asks_for_a_short_summary_after_the_other_fields(self):
+        import solvers
+
+        for platform in ("reliaburger", "k8s"):
+            prompt = solvers.full_prompt("x", platform, fields=("faults",))
+            with self.subTest(platform=platform):
+                self.assertIn("in one or two sentences", prompt)
+                self.assertLess(prompt.index('"faults":'), prompt.index('"summary":'))

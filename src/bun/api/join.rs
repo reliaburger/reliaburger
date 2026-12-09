@@ -118,7 +118,7 @@ pub(super) async fn master_key_handler(
         )
             .into_response();
     };
-    eprintln!("bun: handed the master key to {node_id}");
+    crate::diag!("bun: handed the master key to {node_id}");
     Json(serde_json::json!({ "master_key": hex::encode(key) })).into_response()
 }
 

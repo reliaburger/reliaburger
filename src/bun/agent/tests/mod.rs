@@ -1025,6 +1025,264 @@ async fn the_share_left_after_a_refused_replica_moves_is_not_rolled() {
     assert!(reported_refusals(&mut agent).await.is_empty());
 }
 
+/// #2609 review: a halted rollout that started nothing and retired
+/// nothing leaves exactly the old instances, so the spec this node runs is
+/// still the previous one. It used to record the new spec anyway, and the
+/// retry of that spec then found it "already running" with a capacity
+/// refusal pending, took the empty in-place change and completed while
+/// every instance still ran the old version.
+#[tokio::test]
+async fn a_halt_that_started_nothing_keeps_the_previous_spec_recorded() {
+    let (mut agent, _grill, job) = agent_with_web_beside_another_apps_lease().await;
+    let before = live_web_ids(&agent);
+    let halting = |image: &str| {
+        Config::parse(&format!(
+            "[app.web]\nimage = '{image}'\nreplicas = 1\ncpu = '500m'\nmemory = '64Mi'\n\
+             [app.web.deploy]\nauto_rollback = false\n"
+        ))
+        .unwrap()
+    };
+
+    let events = drain_deploy(&mut agent, halting("web:v2")).await;
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. }) if message.contains("halted")),
+        "{events:?}"
+    );
+    assert_eq!(live_web_ids(&agent), before, "a halt changes nothing here");
+    let key = ("web".to_string(), "default".to_string());
+    assert_eq!(
+        agent
+            .deployed_specs
+            .get(&key)
+            .and_then(|spec| spec.image.clone()),
+        Some("web:v1".to_string()),
+        "the node records the spec it runs"
+    );
+
+    // With room, the retry of the new version really rolls it out.
+    drop(job);
+    expect_complete(&drain_deploy(&mut agent, halting("web:v2")).await);
+    assert_eq!(web_instances(&agent).len(), 1);
+    assert!(
+        web_instances(&agent)
+            .iter()
+            .all(|(_, image)| image == "web:v2"),
+        "{:?}",
+        web_instances(&agent)
+    );
+}
+
+/// An agent whose 1700m budget runs `web:v1` as replicas {0, 1}, and has
+/// just rolled `web:v2` (700m a replica) partway: the replacement for
+/// ordinal 0 came up healthy and the old 0 retired, then ordinal 1's
+/// replacement didn't fit and the roll halted (`auto_rollback = false`).
+/// So ordinal 0 runs v2 and ordinal 1 still runs v1 (#2610).
+async fn agent_with_a_partly_rolled_web() -> (TestAgent, MockGrill) {
+    let (agent, _, _, grill) = test_agent_with_grill();
+    partly_roll_web(agent, grill).await
+}
+
+/// [`agent_with_a_partly_rolled_web`], with `agent` and `grill` set up by
+/// the caller (adoption records, say).
+async fn partly_roll_web(mut agent: TestAgent, grill: MockGrill) -> (TestAgent, MockGrill) {
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    let budget = agent.execution_budget();
+    budget.set_capacity(crate::meat::Resources::new(1700, 1 << 30, 0));
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 2)).await);
+
+    let events = drain_deploy(&mut agent, halting_web_v2(2)).await;
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. }) if message.contains("halted")),
+        "{events:?}"
+    );
+    let images: Vec<String> = web_instances(&agent)
+        .into_iter()
+        .map(|(_, image)| image)
+        .collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+    assert!(images.contains(&"web:v1".to_string()), "{images:?}");
+    assert!(images.contains(&"web:v2".to_string()), "{images:?}");
+    // A refusal is pending, so an unchanged share would take the empty
+    // in-place change.
+    assert!(!reported_refusals(&mut agent).await.is_empty());
+    (agent, grill)
+}
+
+/// `web:v2` at 700m a replica, with rollback off so a refused roll halts.
+fn halting_web_v2(replicas: u32) -> Config {
+    Config::parse(&format!(
+        "[app.web]\nimage = 'web:v2'\nreplicas = {replicas}\ncpu = '700m'\nmemory = '64Mi'\n\
+         [app.web.deploy]\nauto_rollback = false\n"
+    ))
+    .unwrap()
+}
+
+/// #2610: a halt that kept a healthy replacement leaves the node running
+/// two versions while it records the new one. The retry of the new
+/// version, with room now, must roll ordinal 1 onto it. It used to find
+/// two running instances at the recorded share with a refusal pending,
+/// take the empty in-place change and complete while ordinal 1 ran v1.
+#[tokio::test]
+async fn the_retry_of_a_partly_halted_roll_rolls_the_replica_it_left_behind() {
+    let (mut agent, _grill) = agent_with_a_partly_rolled_web().await;
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(4000, 1 << 30, 0));
+
+    let events = drain_deploy(&mut agent, halting_web_v2(2)).await;
+
+    expect_complete(&events);
+    let instances = web_instances(&agent);
+    assert_eq!(instances.len(), 2, "{instances:?}");
+    assert!(
+        instances.iter().all(|(_, image)| image == "web:v2"),
+        "the retry completed with a replica on the old version: {instances:?}"
+    );
+}
+
+/// #2610: the same halt, and the leader then moves the refused ordinal
+/// off this node (#971). Only the v2 replica stays, so the share change
+/// retires ordinal 1 in place and leaves the healthy replacement alone.
+#[tokio::test]
+async fn a_partly_halted_roll_whose_refused_replica_moves_retires_it_in_place() {
+    let (mut agent, _grill) = agent_with_a_partly_rolled_web().await;
+    let kept: Vec<(String, String)> = web_instances(&agent)
+        .into_iter()
+        .filter(|(_, image)| image == "web:v2")
+        .collect();
+
+    let events = drain_deploy(&mut agent, halting_web_v2(1)).await;
+
+    expect_complete(&events);
+    assert_eq!(web_instances(&agent), kept, "the v2 replica was rolled");
+}
+
+/// #2610: the same halt, and the leader then grows this node's share. The
+/// added replica can't just start beside ordinal 1, which still runs v1:
+/// the deploy rolls, and every replica ends on v2.
+#[tokio::test]
+async fn a_partly_halted_roll_whose_share_grows_rolls_every_replica() {
+    let (mut agent, _grill) = agent_with_a_partly_rolled_web().await;
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(4000, 1 << 30, 0));
+
+    let events = drain_deploy(&mut agent, halting_web_v2(3)).await;
+
+    expect_complete(&events);
+    let instances = web_instances(&agent);
+    assert_eq!(instances.len(), 3, "{instances:?}");
+    assert!(
+        instances.iter().all(|(_, image)| image == "web:v2"),
+        "{instances:?}"
+    );
+}
+
+/// #2610 review: the outdated marks live in memory, so a restarted Bun
+/// rebuilds them from its adoption records. Each instance's record holds
+/// the spec it was launched from, so after the partial halt and a
+/// restart, ordinal 1's record still says v1. A grown share must then
+/// roll it, not add ordinal 2 beside it in place.
+#[tokio::test]
+async fn after_a_restart_a_partly_halted_roll_whose_share_grows_still_rolls() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    let (agent, _grill) = partly_roll_web(agent, grill).await;
+    let ids: Vec<String> = web_instances(&agent)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    drop(agent);
+
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records);
+    for id in &ids {
+        grill.set_adopt_result(&InstanceId(id.clone()), true);
+    }
+    restarted
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(4000, 1 << 30, 0));
+    assert_eq!(restarted.adopt_recorded_instances().await.unwrap(), 2);
+
+    let events = drain_deploy(&mut restarted, halting_web_v2(3)).await;
+
+    expect_complete(&events);
+    let instances = web_instances(&restarted);
+    assert_eq!(instances.len(), 3, "{instances:?}");
+    assert!(
+        instances.iter().all(|(_, image)| image == "web:v2"),
+        "a replica the halt left on v1 was kept in place: {instances:?}"
+    );
+}
+
+/// #2610 review: a retired app's marks go with it. A fresh deploy reuses
+/// the ids `{ns}__{app}-{ordinal}`, and a mark left on `default__web-1`
+/// would make a later share change roll replicas that all run the
+/// recorded spec.
+#[tokio::test]
+async fn a_fresh_deploy_after_a_retirement_does_not_inherit_outdated_marks() {
+    let (mut agent, _grill) = agent_with_a_partly_rolled_web().await;
+    agent.retire_workload("web", "default").await.unwrap();
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(4000, 1 << 30, 0));
+    expect_complete(&drain_deploy(&mut agent, halting_web_v2(2)).await);
+    let before = live_web_ids(&agent);
+    assert!(
+        before.contains(&"default__web-1".to_string()),
+        "the fresh deploy reuses the id: {before:?}"
+    );
+
+    let events = drain_deploy(&mut agent, halting_web_v2(3)).await;
+
+    expect_complete(&events);
+    assert!(
+        events.iter().any(|event| matches!(event,
+            ApplyEvent::Progress { message } if message.contains("beside the running ones"))),
+        "the grown share must add in place: {events:?}"
+    );
+    let after = live_web_ids(&agent);
+    assert!(
+        before.iter().all(|id| after.contains(id)),
+        "a replica running the recorded spec was rolled: {before:?} -> {after:?}"
+    );
+}
+
+/// #2610 review: a rollout that stored its new spec and then stopped before
+/// starting or retiring anything (here its generation counter is spent)
+/// leaves only the old instances, so the node records the previous spec
+/// again.
+#[tokio::test]
+async fn a_rollout_that_stops_before_starting_keeps_the_previous_spec_recorded() {
+    let (mut agent, _, _, _grill) = test_agent_with_grill();
+    let web = |image: &str| {
+        Config::parse(&format!("[app.web]\nimage = '{image}'\nreplicas = 2\n")).unwrap()
+    };
+    expect_complete(&drain_deploy(&mut agent, web("web:v1")).await);
+    agent.next_deploy_gen = u64::MAX;
+
+    let events = drain_deploy(&mut agent, web("web:v2")).await;
+
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. }) if message.contains("generation")),
+        "{events:?}"
+    );
+    let key = ("web".to_string(), "default".to_string());
+    assert_eq!(
+        agent
+            .deployed_specs
+            .get(&key)
+            .and_then(|spec| spec.image.clone()),
+        Some("web:v1".to_string()),
+        "the node records the spec it runs"
+    );
+}
+
 /// #967: a rolling replacement reserves its new instance from the budget
 /// before the old one leaves, so a full budget can refuse it too.
 #[tokio::test]
@@ -11128,6 +11386,143 @@ async fn adopted_instance_port_is_reserved() {
     assert!(agent.supervisor.port_allocator.is_allocated(30123).await);
 }
 
+/// A recorded host app instance, published on its own port 8080 (#2601).
+fn host_adoption_record(instance: &str, app: &str) -> crate::grill::records::InstanceRecord {
+    let mut record = adoption_record(instance, app, false);
+    record.oci_spec.host_process = true;
+    record.host_port = Some(8080);
+    record
+}
+
+/// #2601: two surviving replicas of one host app share its port after a
+/// restart, as they did before it, until the last one retires.
+#[tokio::test]
+async fn adopted_host_app_replicas_share_their_port() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let dir = tempfile::tempdir().unwrap();
+    agent.set_records_dir(dir.path().to_path_buf());
+    for instance in ["default__web-0", "default__web-1"] {
+        let mut record = host_adoption_record(instance, "web");
+        record.replica_index = u32::from(instance.ends_with('1'));
+        crate::grill::records::write_record(dir.path(), &record).unwrap();
+        grill.set_adopt_result(&InstanceId(instance.into()), true);
+    }
+    assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 2);
+    let allocator = agent.supervisor.port_allocator.clone();
+    agent
+        .supervisor
+        .retire_instance(&InstanceId("default__web-0".into()))
+        .await;
+    assert!(allocator.is_allocated(8080).await);
+    agent
+        .supervisor
+        .retire_instance(&InstanceId("default__web-1".into()))
+        .await;
+    assert!(!allocator.is_allocated(8080).await);
+}
+
+/// The launch spec of an instance awaiting startup retirement: a host
+/// app's or a container's.
+fn retiring_launch_spec(
+    instance: &str,
+    app: &str,
+    host_process: bool,
+) -> crate::grill::oci::OciSpec {
+    let mut spec = adoption_record(instance, app, false).oci_spec;
+    spec.host_process = host_process;
+    spec
+}
+
+/// A container waiting for its startup retirement keeps its published port
+/// until the retirement releases it. A host app's port is its declared one,
+/// which its app, another host app or Bun itself may hold by now, so a
+/// retiring host app holds nothing and disturbs no one's claim (#2601).
+#[tokio::test]
+async fn only_a_retiring_container_holds_its_port() {
+    let (agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    let allocator = agent.supervisor.port_allocator.clone();
+    allocator
+        .share(8080, &crate::meat::AppId::new("api", "default"))
+        .await
+        .unwrap();
+    // `default__api-g2-0` reads as generation 2 of `api`, but is replica 0
+    // of `api-g2`: whichever it is, it takes no claim and is refused none.
+    let spec = retiring_launch_spec("default__api-g2-0", "api-g2", true);
+    agent.hold_retiring_port(8080, &spec).await.unwrap();
+    allocator.release(8080).await.unwrap();
+    assert!(
+        !allocator.is_allocated(8080).await,
+        "a second claim was taken"
+    );
+
+    let db = retiring_launch_spec("default__db-0", "db", false);
+    agent.hold_retiring_port(30123, &db).await.unwrap();
+    assert!(allocator.is_allocated(30123).await);
+}
+
+/// Two different host apps recorded on one port can't both run: the one
+/// adopted second is stopped and retired, and Bun starts.
+#[tokio::test]
+async fn adoption_retires_a_second_host_app_on_the_same_port() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let dir = tempfile::tempdir().unwrap();
+    agent.set_records_dir(dir.path().to_path_buf());
+    for app in ["web", "api"] {
+        let record = host_adoption_record(&format!("default__{app}-0"), app);
+        crate::grill::records::write_record(dir.path(), &record).unwrap();
+        grill.set_adopt_result(&InstanceId(record.instance_id), true);
+    }
+    assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 1);
+    assert_eq!(agent.supervisor.list_instances().len(), 1);
+    assert_eq!(
+        crate::grill::records::load_records(dir.path())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A host app that survived a restart on a port Bun now serves on itself
+/// (ingress turned on at 80, say) can't keep it. It's stopped and retired
+/// with a reason, and Bun starts, instead of refusing to start at all.
+#[tokio::test]
+async fn adoption_retires_a_host_app_on_a_port_bun_now_serves() {
+    let (tx, rx) = mpsc::channel(8);
+    let grill = MockGrill::new();
+    let mut agent = BunAgent::new(
+        grill.clone(),
+        PortAllocator::new(30000, 31000).excluding([8080]),
+        rx,
+        CancellationToken::new(),
+    );
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    let dir = tempfile::tempdir().unwrap();
+    agent.set_records_dir(dir.path().to_path_buf());
+    let record = host_adoption_record("default__web-0", "web");
+    crate::grill::records::write_record(dir.path(), &record).unwrap();
+    grill.set_adopt_result(&InstanceId(record.instance_id), true);
+    assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 0);
+    assert!(agent.supervisor.list_instances().is_empty());
+    assert!(
+        crate::grill::records::load_records(dir.path())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        events
+            .read()
+            .await
+            .recent(10, None, None)
+            .iter()
+            .any(|event| event.message.contains("8080")),
+        "no event says why web-0 was stopped"
+    );
+    drop(tx);
+}
+
 #[tokio::test]
 async fn adoption_never_clobbers_a_tracked_instance() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
@@ -14812,4 +15207,25 @@ async fn deploy_history_spans_the_time_the_deploy_took() {
 
     shutdown.cancel();
     task.await.unwrap();
+}
+
+/// #2601: a host app's local backend is where the instance itself listens,
+/// 127.0.0.1 on the port it holds, decided from the instance and not from
+/// the app's spec. A rollout stores the new spec before its replacement
+/// starts, so a redeploy from a host app to an image app (or back) must not
+/// move the old instance's backend to the new version's port.
+#[tokio::test]
+async fn a_host_apps_local_backend_follows_the_instance_not_the_new_spec() {
+    let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    // The new version, an image app on another port, already deployed.
+    let next: AppSpec = toml::from_str("image = \"myapp:v2\"\nport = 9090\n").unwrap();
+    agent
+        .deployed_specs
+        .insert(("web".into(), "default".into()), next);
+    let web = crate::onion::service_id::ServiceId::new("default", "web");
+    let backend = agent.local_backend(&InstanceId("default__web-0".into()), &web, None, 8080, true);
+    assert_eq!(
+        (backend.node_ip, backend.host_port),
+        (std::net::Ipv4Addr::LOCALHOST, 8080)
+    );
 }

@@ -188,6 +188,58 @@ async fn deploy_app_with_port_has_backend() {
     assert_eq!(info.backends[0].instance_id, "default__redis-0");
 }
 
+/// #2601: the backend a service name resolves to for a host app is the
+/// address the app itself listens on. A host app runs on the node with no
+/// port mapping, so a backend on a port drawn from Bun's allocator
+/// (42000-43000 here) would point at a port nobody listens on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_app_backend_is_the_port_the_app_listens_on() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let harness = TestHarness::start().await;
+    let config = Config::parse(&format!(
+        r#"
+        [app.web]
+        script = "exec {testapp} --mode healthy --port {port}"
+        port = {port}
+        env = {{ GREETING = "served-by-the-host-app" }}
+    "#,
+        testapp = env!("CARGO_BIN_EXE_testapp"),
+    ))
+    .unwrap();
+    harness.client.apply(&config).await.unwrap();
+
+    let info = harness.client.resolve("web").await.unwrap();
+    assert_eq!(info.port, port);
+    assert_eq!(info.total_backends, 1);
+    let backend = &info.backends[0];
+    assert_eq!(
+        (backend.node_ip.as_str(), backend.host_port),
+        ("127.0.0.1", port),
+        "the backend isn't where the host app listens"
+    );
+
+    // And the app answers there, through the resolved address.
+    let url = format!(
+        "http://{}:{}/env/GREETING",
+        backend.node_ip, backend.host_port
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(reply) = reqwest::get(&url).await {
+            assert_eq!(reply.text().await.unwrap(), "served-by-the-host-app");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing answered at the resolved backend {url}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resolve_all_lists_deployed_services() {
     let harness = TestHarness::start().await;

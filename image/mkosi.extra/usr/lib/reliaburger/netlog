@@ -1,7 +1,7 @@
 #!/bin/bash
 # Send this machine's kernel log, and the lines of the units that matter
 # during a boot, to an operator's machine over UDP (#2149,
-# docs/plans/2026-11-20-plan-appliance-console-and-boot-logs.md §1).
+# docs/plans/archive/2026-11-20-plan-appliance-console-and-boot-logs.md §1).
 #
 # Off unless something names a target:
 #   - reliaburger.netlog=<address>[:<port>] on the kernel command line, which

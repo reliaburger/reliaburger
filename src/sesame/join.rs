@@ -667,7 +667,7 @@ pub async fn enrol(
         Some(_) => {}
         // Said before the token is sent, so an operator who opted out of
         // the pin can still see what they are trusting (#2410).
-        None => eprintln!(
+        None => crate::diag!(
             "warning: trusting root CA {offered}, offered by {base}, without verifying it; \
              the join token goes to whoever holds that CA. Compare it with the root CA \
              fingerprint `relish init` printed, and pass --ca-fingerprint next time"

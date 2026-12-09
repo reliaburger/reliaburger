@@ -22,6 +22,10 @@ The hardware it's built for is the Dell Wyse 3040, netbooted from a Mac.
 The exit test took three of them from power-on to a working three-node
 cluster in about 25 minutes
 ([the Wyse lab record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md)).
+On the same three units, eight hours of the job benchmark ran 31 million
+jobs with no failures, with Bun at 176–261 MiB and more than half of each
+node's memory free
+([the record, with charts](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-01-wyse-3040-jobs-throughput/README.md)).
 Other firmware may still have surprises; "What's missing" lists the ones
 we know of.
 
@@ -89,6 +93,8 @@ It saves what an install needs. `--all` also fetches the pieces only OS
 updates use, the kernel image and the `/usr` images, for serving updates
 yourself. `--channel URL` reads another release channel than the published
 one, such as a CI lab build's, and `--key` names the public key that signs it.
+An empty `--channel` (an unset shell variable) is refused before relish
+fetches anything, here and in `relish os list` and `relish os upgrade`.
 
 ### A CI lab build
 
@@ -324,7 +330,9 @@ installer puts the disk first again by itself.
 
 If you leave the network first, it still works, only slower. With the netboot
 server running, an installed machine is told to boot its disk, which costs a
-few seconds. With the server off, the firmware tries every kind of network
+few seconds: its console says `this machine installed already, booting the
+next option`, and the firmware boots the disk straight after. (Before 0.3.5
+iPXE retried that answer every 5 seconds for about a minute and a half.) With the server off, the firmware tries every kind of network
 boot it has before it gives up and boots the disk, which can take minutes.
 
 ## Install
@@ -579,6 +587,8 @@ relish machines claim ~/home-cluster --create --name home \
   cluster ports before they've joined (those ports all need the cluster's
   certificates). Without it, only the machines listed here get through.
 - The machines become `home-1`, `home-2` and `home-3`, in the order given.
+  That's also each machine's host name, in its SSH prompt, its logs and
+  the DHCP leases your router shows.
 - The council, the machines that hold the cluster's state and vote on every
   change, grows to five voters. Five ride out two failures at once. Seven
   would ride out three, but every voter keeps the council's log and votes on
@@ -667,6 +677,11 @@ It replaced the context for bare-metal/lab, which no longer worked: /Users/you/l
 ```
 
 `relish cluster create --bare-metal` and `relish setup` do the same.
+Variables beat the context, so if `RELIABURGER_ENDPOINT`,
+`RELIABURGER_TOKEN` or `RELIABURGER_CA_CERT` is still exported from
+another cluster, the claim warns and names them: `unset` them to use the
+new cluster ([variables and the saved
+context](10_security.md#variables-and-the-saved-context)).
 
 The context lists every machine's API, node 1 first, so relish keeps
 working when a node is down. Pull node 1's power and the next command
@@ -1052,9 +1067,15 @@ the node forces a reboot, which uses the try up all the same; the console
 says `counted boot not complete 180 s after the kernel started`. A failed
 try reboots at once, without stopping its services one by one: the version
 has already failed. It waits at most 10 seconds for its disks to sync, so a
-disk that has stopped answering can't hold it up either. On a Wyse 3040, two tries should fall back in about 8
-and a half minutes, and two stuck ones in about 9 minutes 20. The lab
-timed the older three-try check at 10 min 28 s and 11 min 38 s; the
+disk that has stopped answering can't hold it up either. If the kernel
+itself or systemd hangs, so that nothing can reboot, the machine's hardware
+watchdog resets it within 20 seconds, which uses the try up too. The image
+arms the watchdog on every boot, on a machine that has one: the Wyse 3040's
+Intel chipset timer, and most Intel mini PCs'. A machine without one runs
+as before, and only the deadline covers it. On a Wyse 3040, two tries
+should fall back in about 8 and a half minutes, two stuck ones in about 9
+minutes 20, and two that hang just before the deadline in just under 10.
+The lab timed the older three-try check at 10 min 28 s and 11 min 38 s; the
 two-try check's run on the Wyses is still to come.
 
 If there's no other version to go back to, because both are bad, the node
@@ -1074,8 +1095,16 @@ os status` shows the update as failed. When the node later reboots into the
 new version and that boot passes its checks, the failure clears, and
 `relish os resume` counts the node as done.
 
-A try that hangs and is reset, by the deadline or by the power button,
-still leaves its journal on the disk, short of its last 10 seconds or so.
+A version whose tries ran out on a node, after a failed update, can be
+tried again on that node: `relish os resume`, or a new `relish os
+upgrade` to the same version. Staging removes the version's spent entry
+(`+0-2`) from the ESP first, so the retry gets two fresh tries. If the
+version still has no entry with tries left once it's staged, the node
+doesn't reboot, and `relish os status` says the version's entry `has no
+tries left, so systemd-boot wouldn't boot it`.
+
+A try that hangs and is reset, by the deadline, the watchdog or the power
+button, still leaves its journal on the disk, short of its last 10 seconds or so.
 On a lab image, read it over SSH on the next boot with `journalctl -b -1`.
 
 bun does this across the cluster, one node at a time. See what each node runs
@@ -1117,7 +1146,8 @@ or two later. While a node drains and updates it takes no new work, and
 If a node comes back on its old version, because the new one failed its boot
 check on both tries, or doesn't come back within 45 minutes, the rollout
 pauses and `relish os status` says which node and why. A download that
-stops delivering bytes for a minute (`download stalled for 60 s`), or a
+stops delivering bytes for a minute (`download stalled for 60 s, after N
+bytes in T s`, T counted from the request), or a
 `systemd-sysupdate` that runs past 20 minutes, fails the node's update with
 that reason, so the rollout pauses on it at once rather than after 45 minutes. `relish os resume`
 tries that node again; `relish os abort` stops, leaving each node on the
@@ -1278,6 +1308,6 @@ across a cluster you care about.
   the council, and taking one down would leave the other without a majority,
   so `relish upgrade start` and `relish os upgrade` refuse. Use three or more.
 
-The design is in `docs/plans/2026-09-28-plan-appliance-lab.md`, and the
+The design is in `docs/plans/archive/2026-09-28-plan-appliance-lab.md`, and the
 hardware results in `docs/qualification/2026-11-20-wyse-3040.md`.
 The QEMU lab that exercises all of this without hardware is in `image/lab/`.

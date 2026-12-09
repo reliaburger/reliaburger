@@ -225,8 +225,139 @@ fn bench_publish_after_datagram(c: &mut Criterion) {
     group.finish();
 }
 
+/// A membership watch's receiving end.
+type Subscriber = tokio::sync::watch::Receiver<Vec<reliaburger::mustard::MembershipSnapshot>>;
+
+/// A node of `size` members, both membership watches wired as in
+/// production, with everything published.
+async fn published_node(
+    net: &InMemoryNetwork,
+    size: usize,
+) -> (MustardNode<InMemoryTransport>, [Subscriber; 2]) {
+    let transport = net.register(addr(1)).await;
+    let mut node: MustardNode<InMemoryTransport> =
+        MustardNode::new(NodeId::new("n0"), addr(1), fast_config(), transport);
+    let now = std::time::Instant::now();
+    let labels: std::collections::BTreeMap<String, String> = (0..5)
+        .map(|i| (format!("label-{i}"), format!("value-{i}")))
+        .collect();
+    for i in 0..size {
+        let id = NodeId::new(format!("m{i:05}"));
+        node.membership
+            .add_node(id, addr(2), 1, labels.clone(), now);
+    }
+    let (members, members_rx) = tokio::sync::watch::channel(Vec::new());
+    node.set_membership_watch(members);
+    let (roster, roster_rx) = tokio::sync::watch::channel(Vec::new());
+    node.set_roster_watch(roster);
+    node.publish_membership();
+    (node, [members_rx, roster_rx])
+}
+
+/// One join sync's page arriving at a node of `size` members: 64 `Sync`
+/// datagrams of 8 new members each, as a joining node pulls them (#2442),
+/// published after every datagram (as `run` did) or once for the burst (as
+/// `run` paces it now, #1413). Per datagram, the burst costs 64 publishes
+/// of an N-member table; paced, one.
+fn bench_join_page_publish(c: &mut Criterion) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut group = c.benchmark_group("gossip_join_page_publish");
+    group.sample_size(10);
+    for &size in &[100usize, 1_000, 10_000] {
+        for (label, per_datagram) in [("per_datagram", true), ("paced", false)] {
+            group.bench_with_input(BenchmarkId::new(label, size), &size, |b, &size| {
+                b.iter_custom(|iters| {
+                    rt.block_on(async {
+                        let mut elapsed = std::time::Duration::ZERO;
+                        for iter in 0..iters {
+                            let net = InMemoryNetwork::new();
+                            let (mut node, _rx) = published_node(&net, size).await;
+                            let pages: Vec<GossipMessage> = (0..64u64)
+                                .map(|datagram| {
+                                    let entries = (0..8u64)
+                                        .map(|slot| MembershipUpdate {
+                                            node_id: NodeId::new(format!(
+                                                "j{iter}-{datagram:02}-{slot}"
+                                            )),
+                                            address: addr(3),
+                                            state: NodeState::Alive,
+                                            incarnation: 1,
+                                        })
+                                        .collect();
+                                    let mut message = GossipMessage::new(
+                                        NodeId::new("m00000"),
+                                        1,
+                                        GossipPayload::Sync {
+                                            entries,
+                                            floors: vec![],
+                                            wants_reply: false,
+                                            known_members: size as u32,
+                                        },
+                                    );
+                                    message.sequence = datagram + 1;
+                                    message
+                                })
+                                .collect();
+                            let start = Instant::now();
+                            for page in pages {
+                                node.handle_message(addr(2), page).await;
+                                if per_datagram {
+                                    node.publish_membership();
+                                }
+                            }
+                            node.publish_membership();
+                            elapsed += start.elapsed();
+                        }
+                        elapsed
+                    })
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
+/// One council reconciler tick's candidate ranking against N members,
+/// with nothing changed since the last tick: ranked afresh (as every tick
+/// did) or from the cache (#1413). The fresh ranking sorts the whole
+/// membership, O(N log N) a tick; the cached one compares its inputs.
+fn bench_council_candidates_per_tick(c: &mut Criterion) {
+    use reliaburger::council::CouncilSelectionConfig;
+    use reliaburger::council::selection::{CandidateCache, select_council_candidates};
+    let mut group = c.benchmark_group("council_candidates_per_tick");
+    for &size in &[100usize, 1_000, 10_000] {
+        let now = std::time::Instant::now();
+        let old = now - std::time::Duration::from_secs(3_600);
+        let members: Vec<reliaburger::mustard::MembershipSnapshot> = (0..size)
+            .map(|i| reliaburger::mustard::MembershipSnapshot {
+                node_id: NodeId::new(format!("m{i:05}")),
+                address: addr(2),
+                state: NodeState::Alive,
+                incarnation: 1,
+                is_council: false,
+                is_leader: false,
+                labels: [("zone".to_string(), format!("z{}", i % 3))].into(),
+                first_seen: old,
+                resources: None,
+            })
+            .collect();
+        let council: Vec<NodeId> = (0..3).map(|i| NodeId::new(format!("m{i:05}"))).collect();
+        let config = CouncilSelectionConfig::default();
+        group.bench_with_input(BenchmarkId::new("fresh", size), &size, |b, _| {
+            b.iter(|| select_council_candidates(&members, &council, 7, &config, now));
+        });
+        let mut cache = CandidateCache::default();
+        group.bench_with_input(BenchmarkId::new("cached", size), &size, |b, _| {
+            b.iter(|| cache.select(1, &members, &council, 7, &config, now));
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_join_page_publish,
+    bench_council_candidates_per_tick,
     bench_publish_after_datagram,
     bench_transport_throughput,
     bench_single_gossip_round,

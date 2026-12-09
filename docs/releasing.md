@@ -45,15 +45,14 @@ reaches `candidate.json`, staging or promotion.
 The appliance OS images are built separately, by
 `.github/workflows/appliance.yml`. A publishing run releases them as
 `os-<version>-<arch>` with a signed `os-channel.json`, which is what `relish
-image download` and `relish os` read. Today only a manual dispatch with
-`publish` set publishes. The weekly scheduled build (Monday 04:00 UTC,
-`cron: "0 4 * * 1"`) is switched off until v0.3.0 is promoted (maintainer,
-7 October 2026), so the 0.3.0 train reaching main publishes nothing by
-itself. **After v0.3.0 is promoted, dispatch a publish and restore the
-`schedule` trigger** in `appliance.yml`, as [step 8 of
-staging](#staging-a-candidate) says. Its plan job already treats a scheduled
-run on main as a publishing one, and a build whose packages match the last
-release publishes nothing.
+image download` and `relish os` read. Two kinds of run publish: a manual
+dispatch on `main` with `publish` set, and the weekly scheduled run (Monday
+04:00 UTC, `cron: "0 4 * * 1"`), which GitHub starts only on `main`. The
+plan job treats both as publishing runs, both take `bun` and `relish` from
+the newest published `v*` release, and a build whose packages match the last
+release publishes nothing, so a quiet week costs a build and releases
+nothing. The schedule was off from 7 October 2026 until v0.3.0 was promoted,
+and came back in 0.3.5.
 
 There's no Intel macOS build. 0.2.1 was the last release with
 `relish-macos-x86_64` (maintainer decision, 17 October 2026,
@@ -114,6 +113,15 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   ready for review the evidence gate refuses it until it carries the
   label, so it can't merge on the light set
   ([#2483](https://github.com/reliaburger/reliaburger/issues/2483)).
+  Once it's ready, and when it changes a file `appliance.yml`'s path list
+  names (any of `src/`, `ebpf/`, `build.rs`, `image/`, `Cargo.toml` or
+  `Cargo.lock` among them, so in practice every gate PR), it also waits
+  for the appliance's QEMU tests: `ci.yml`'s
+  `appliance` job polls `appliance.yml`'s run on the PR's head commit for up
+  to 160 minutes and fails unless it passed, and the evidence gate needs
+  that job ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)).
+  If the appliance run goes red and a re-run turns it green, re-run the gate
+  PR's failed CI jobs too.
 
 So nothing reaches a train without every Linux job having passed on that
 exact commit, and nothing reaches `main` without the full set. What enforces
@@ -969,6 +977,43 @@ Seven things to check before you start the fresh cluster:
   the 0.3.4 cluster runs
   ([#2452](https://github.com/reliaburger/reliaburger/issues/2452)).
 
+### Upgrading from 0.3.4
+
+0.3.5 can't roll onto a 0.3.4 cluster, which speaks protocol 62 and state
+format 77. Council state and the Raft request that records why an app can't
+be placed carry a new reason, `host_port_taken`
+([#2611](https://github.com/reliaburger/reliaburger/issues/2611)), which a
+0.3.4 node can't read; the full list is in `src/compatibility.rs`. The
+release makes one bump for all its changes, at its first wire or state
+change: the protocol moved from 62 to 63 and the state format from 77 to 78.
+Nodes refuse 62/77 peers and data directories, and a 0.3.4 leader refuses
+`relish upgrade start v0.3.5` before it records a run.
+
+The move is a fresh cluster, as [from 0.2.0](#upgrading-from-020), with the
+same steps and the same losses.
+
+Three things to check before you start the fresh cluster:
+
+- **One-node clusters.** They're reinstalled too. From 0.3.5 a one-node
+  cluster can upgrade itself
+  ([#2607](https://github.com/reliaburger/reliaburger/issues/2607)), but
+  only onto a later release with the same formats; a 0.3.4 one couldn't
+  have anyway, because 0.3.4's upgrade marker doesn't note that the node is
+  the only member.
+- **Appliance clusters.** Reinstall the machines on the 0.3.5 OS image with
+  `relish netboot` and `relish machines claim`. Don't run `relish os
+  upgrade` from a 0.3.4 image: 0.3.5's `relish` refuses the rollout because
+  the image's Bun speaks other formats, but 0.3.4's `relish` and Bun don't
+  check
+  ([#2566](https://github.com/reliaburger/reliaburger/issues/2566)).
+- **Host apps on a fixed port.** Placement now puts at most one instance of
+  a host app (`exec` or `script`) with a `port` on each node, and never two
+  host apps on one port there
+  ([#2611](https://github.com/reliaburger/reliaburger/issues/2611)). A host
+  app that asked for more replicas than it has nodes places one per node;
+  the rest wait with `host_port_taken`. Lower `replicas`, or give each app
+  its own port, before you apply it to the new cluster.
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub
@@ -1230,8 +1275,8 @@ publication. It reads the tag's `server.json` and the published
 `candidate.json` (refused unless its SHA-256 is the qualified digest), adds one
 `mcpb` package per platform with
 [`mcp_registry.py`](../scripts/release/mcp_registry.py), prints the entry in
-the run summary and keeps it as the `mcp-registry-server-json` artefact. It
-publishes nothing. A dry run needs no secrets:
+the run summary and keeps it as the `mcp-registry-server-json` artefact.
+That job publishes nothing and needs no secrets, so a dry run is the same:
 
 ```sh
 gh release download v0.2.8 --repo reliaburger/reliaburger --pattern candidate.json
@@ -1239,38 +1284,47 @@ git show v0.2.8:server.json > tagged-server.json
 python3 scripts/release/mcp_registry.py --record candidate.json --server tagged-server.json
 ```
 
-Publishing it is the maintainer's one release-time step, after each
-promotion:
+Publishing is automatic: `promote.yml`'s `mcp-registry-publish` job runs
+after it, and there's no release-time step for the maintainer
+([#1695](https://github.com/reliaburger/reliaburger/issues/1695)). The
+registry gives the `io.github.reliaburger/` namespace only to an owner of
+the organisation, and `mcp-publisher login github`'s device sign-in can't
+read organisation roles, so it gets 403. A GitHub Actions OIDC token, which
+names the repository's owner, can
+([authentication](https://modelcontextprotocol.io/registry/authentication),
+[publishing from GitHub Actions](https://modelcontextprotocol.io/registry/github-actions)).
+The job has `id-token: write` and no other write permission or secret. It
+downloads the entry, installs a pinned `mcp-publisher` release whose
+SHA-256 it checks, and runs
+[`mcp_registry_publish.py`](../scripts/release/mcp_registry_publish.py)
+`--entry registry/server.json --login github-oidc`. The script checks the
+entry before anything is sent: its name is `io.github.reliaburger/relish`,
+its version is the tag's, and it has exactly one `mcpb` package per relish
+platform, each pointing at the tag's `relish-<platform>.mcpb` with the
+SHA-256 GitHub stores for that published asset. The release must be public,
+not a draft or pre-release. Then it runs `mcp-publisher login github-oidc`
+and `mcp-publisher publish`. Any failed check publishes nothing. Its tests
+fake `gh` and `mcp-publisher` on `PATH`. To move to a newer
+`mcp-publisher`, change `MCP_PUBLISHER_VERSION` and `MCP_PUBLISHER_SHA256`
+together, taking the digest from that release's
+`registry_<version>_checksums.txt`.
+
+If the job fails, re-run it. To publish a promoted tag by hand instead (as
+the maintainer did for v0.3.4), an owner of the organisation logs in with a
+token that can read organisation roles (a classic token with `read:org`, or
+a fine-grained one with Members read-only), then runs the same checks
+against the tag's Promote run:
 
 ```sh
-make mcp-registry-publish TAG=v0.2.8
+mcp-publisher login github --token "$TOKEN"
+make mcp-registry-publish TAG=v0.3.4
 ```
 
-[`mcp_registry_publish.py`](../scripts/release/mcp_registry_publish.py) finds
-the successful `promote.yml` run for the tag (runs are named
-`Promote <tag>`; pass `--run <id>` to the script for one that isn't),
-downloads its `mcp-registry-server-json` artefact into a temporary directory
-and checks the entry before anything is sent: its name is
-`io.github.reliaburger/relish`, its version is the tag's, and it has exactly
-one `mcpb` package per relish platform, each pointing at the tag's
-`relish-<platform>.mcpb` with the SHA-256 GitHub stores for that published
-asset. The release must be public, not a draft or pre-release. Then it runs
-`mcp-publisher login github`, only when there's no unexpired registry token in
-`~/.config/mcp-publisher/token.json`, and `mcp-publisher publish` in that
-directory. Any failed check publishes nothing. Its tests fake `gh` and
-`mcp-publisher` on `PATH`.
-
-Once, before the first publish:
-
-1. `brew install mcp-publisher`.
-2. Use a GitHub account that belongs to the `reliaburger` organisation:
-   the registry's `io.github.reliaburger/` namespace is proved by a GitHub
-   login. `mcp-publisher login github` opens GitHub's device sign-in. If
-   the publish is refused for the namespace, check that the registry can
-   see your membership of the organisation (a public membership, or the
-   registry's GitHub app allowed in the organisation).
-3. `gh auth login`, if `gh` isn't signed in already; the command uses it to
-   find the run and the release.
+The command finds the successful `promote.yml` run for the tag (runs are
+named `Promote <tag>`; pass `--run <id>` to the script for one that isn't),
+downloads its artefact into a temporary directory, checks it as above and
+publishes it with the saved login. It needs `gh` signed in and
+`mcp-publisher` on `PATH` (`brew install mcp-publisher`).
 
 After publishing, check it:
 `curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.reliaburger/relish"`.
@@ -1397,7 +1451,7 @@ and the [release asset digest fields](https://docs.github.com/en/rest/releases/r
 The website and installer are separate static assets under `docs/website`,
 published by `static.yml`. GitHub Pages cannot select a different response for
 curl and a browser at `/`; the shell endpoint is `/install.sh`. The bootstrap
-installs the version in its `RELIABURGER_VERSION` default (`v0.3.4` today), so
+installs the version in its `RELIABURGER_VERSION` default (`v0.3.5` today), so
 bump that default in the same change that announces a newer release. Both
 scripts need a mode, `--laptop` or `--install-only`; with none they explain the
 choices and exit 2. For a release from before 0.2.2 the bootstrap drops
@@ -2095,7 +2149,7 @@ the real `curl … | sh` install against it on every host we advertise.
    (`command`, `deploy_op`, `health_tick`, …) and how long the worst one
    took. A turn that long holds every caller on the node, the way the stalls
    behind 0.1.0's soak failures did; the budget comes from the [agent-loop
-   review](plans/2026-09-30-agent-loop-review.md#decision) (#351). The
+   review](plans/archive/2026-09-30-agent-loop-review.md#decision) (#351). The
    record's Data section lists the turns over budget per node. A failure
    here is a product bug: Bun's log names the turn's command or deploy op
    (`agent loop turn took … ms in …`), and the fix moves that work off the
@@ -2203,20 +2257,9 @@ the real `curl … | sh` install against it on every host we advertise.
    `os-channel` release. A build whose packages match the last release
    publishes nothing, so a patch release that changes no package is a no-op.
 
-   After v0.3.0's promotion, and only once, restore the weekly scheduled
-   publish the maintainer paused until then ([why](#what-the-workflow-builds)):
-   add back to `appliance.yml`'s `on:` block
-
-   ```yaml
-     schedule:
-       - cron: "0 4 * * 1"
-   ```
-
-   drop the paragraph saying it's off from the workflow's header and from
-   [What the workflow builds](#what-the-workflow-builds), and turn
-   `test_nothing_publishes_on_a_schedule_until_v0_3_0_is_promoted` in
-   `scripts/ci/test_ci_workflow.py` into a test that the schedule is there.
-   The plan job already treats a scheduled run on `main` as a publishing one.
+   Between releases the weekly scheduled run publishes on its own, every
+   Monday at 04:00 UTC ([what the workflow builds](#what-the-workflow-builds)),
+   so dispatching after a promotion only saves waiting for Monday.
 
 9. **Publish the performance records**, after the tag
    ([why](#performance-records-after-the-tag)). They don't block the release;
@@ -2381,17 +2424,48 @@ the real `curl … | sh` install against it on every host we advertise.
     default, the release log's newest entry isn't this release, or a chart
     isn't a byte-for-byte copy of this release's record.
 
-    Update [`features.toml`](features.toml) to the release: its `release`,
-    `released` and `reviewed` lines, the status of every row the release
-    moved, the `since` version of each new feature, and the known issues it
-    ships with (from the release closure record). Planned rows that shipped
-    get a status and a `since`. Then run `make features-page` and
+    Update [`features.toml`](features.toml) to the release: its `release`
+    and `released` lines, the status of every row the release moved, the
+    `since` version of each new feature, and the known issues it ships with
+    (from the release closure record). Planned rows that shipped get a
+    status and a `since`. Then run `make features-page` and
     `make agent-docs` for the page and its Markdown copy, and
     `python3 scripts/ci/features_page.py check-issues` to find rows that
     still link a closed issue; the nightly
     [`features.yml`](../.github/workflows/features.yml) fails until they're
-    fixed. `scripts/ci/test_features_page.py` fails while the TOML names a
-    release other than the bootstrap's default.
+    fixed.
+
+    `reviewed` and `review` change only with a real review: someone re-reads
+    every row against the release, fixes what's wrong, and writes the
+    review's record in `docs/qualification/`, named for its date
+    (`2026-12-04-features-review.md`). `reviewed` is that date and `review`
+    the record's path. Never move them along with `released`: that's how
+    the page came to promise a review nobody did
+    ([#2552](https://github.com/reliaburger/reliaburger/issues/2552)).
+    `python3 scripts/ci/features_page.py check` (run by
+    `make test-ci-scripts`) fails when `release` isn't the bootstrap's
+    default, when `reviewed` is earlier than `released`, when `review` is
+    missing or names no file, and when the record's date isn't `reviewed`.
+    So once `release` moves, this PR fails until the review is done: do it
+    here, in the post-release docs PR, not later. The rows are mostly read
+    already, from the code-freeze pass below; the review confirms them
+    against the release and records it.
+
+    Check the [comparison pages](website/compare/) and the
+    [whitepaper](whitepaper.md). Each comparison page says at the top
+    which release it was last checked against ("Checked against Reliaburger
+    0.2.2"), and its links to our tags and its `RELIABURGER_VERSION` pins
+    name that release. A page may fall one minor version behind the
+    installer's default, no more (maintainer decision, 28 November 2026:
+    re-checking every page at every release costs too much): when this
+    release is a minor one, re-check each page that would otherwise fall
+    two behind, against this release, and move its line and its links
+    together. Only a page whose Reliaburger claims were actually re-read
+    gets the new release. The whitepaper's `**Version X.Y.Z, Month YYYY**`
+    line names this release. `tests/suite/website.rs` fails on a page more
+    than one minor behind, on a tag link or pin that isn't the page's
+    release, and on a whitepaper version that isn't the installer's
+    default.
 
     Don't leave those rows for after the release. At code freeze, run
     `python3 scripts/ci/features_page.py check-issues` and

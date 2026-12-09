@@ -1,0 +1,29 @@
+# orders: the port of apps/orders-calls-inventory.toml, line for line.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: default
+  labels: {app: orders}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: orders}
+  template:
+    metadata:
+      labels: {app: orders}
+    spec:
+      containers:
+        - name: orders
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              ( sleep 63
+                while true; do
+                  echo "orders: POST /checkout failed: inventory answered 503"
+                  sleep 3
+                done ) &
+              exec httpd -f -p 8080 -h /tmp

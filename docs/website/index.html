@@ -26,6 +26,7 @@
         <a href="#designed">Agents</a>
         <a href="#tour">Tour</a>
         <a href="#install">Install</a>
+        <a href="./examples/">Examples</a>
         <a href="#docs">Docs</a>
         <a href="features">What’s ready?</a>
         <a href="https://github.com/reliaburger/reliaburger">GitHub <span aria-hidden="true">↗</span></a>
@@ -38,7 +39,7 @@
            tests/suite/website.rs checks the prompt here is the install section's. -->
       <section id="intro" class="intro" aria-labelledby="title">
         <div class="intro-copy">
-          <div class="eyebrow">RUST · APACHE 2.0 · 0.3.4</div>
+          <div class="eyebrow">RUST · APACHE 2.0 · 0.3.5</div>
           <h1 id="title">The container platform<br> built for AI agents to run.</h1>
           <p class="headline-agents">From hosts to apps in minutes.</p>
           <p class="lede">The whole container platform in one binary, designed for AI agents
@@ -56,7 +57,7 @@ fetch https://reliaburger.com/agents
 claude ▸ where should the cluster run?
 you ▸ This computer.
 $ relish setup --quickstart
-<span class="comment"># three nodes, healthy, 131 seconds later</span></span>
+<span class="comment"># three nodes, healthy, 81 seconds later</span></span>
               <span class="poster-play"><span class="poster-button" aria-hidden="true"></span>
                 <span class="poster-closed">Watch an agent do it</span><span class="poster-open">Hide the recording</span>
                 <span class="poster-note">a real Claude Code session, from that line to a three-node cluster</span></span>
@@ -69,9 +70,9 @@ $ relish setup --quickstart
             <figcaption>
               <span class="recording-chapters" role="group" aria-label="Setup recording chapters" hidden></span>
               <span>A real session: Claude Code with a shell, an empty <code>RELIABURGER_HOME</code> and
-                the line above, on a MacBook Pro, against the published 0.3.2. It read the
-                playbook and the installer, asked where, built three VMs in 131 seconds and then
-                ran the whole tour. Recorded by
+                the line above, on a Mac Studio, against the published 0.3.4. It read the
+                playbook and the installer, asked where, built three VMs in 81 seconds and then
+                ran the tour, leaving the agent's proposal for you to approve. Recorded by
                 <a href="https://github.com/reliaburger/reliaburger/blob/main/scripts/record/recording.py">scripts/record/recording.py</a>.
                 Still stretches are cut to two seconds, and each slow step says how long it
                 really took.</span>
@@ -366,7 +367,8 @@ $ relish setup --quickstart
                 <p>Batch jobs run beside your apps under the same CPU and memory admission, and a
                   task array is stored as a template and a count, not a record per task. Each job
                   picks its isolation: a fresh container, a shared container with a process per
-                  task, or an allowlisted host command.</p>
+                  task, or an allowlisted host command with <a href="features#jobs-host-jobs">no
+                  isolation</a>.</p>
               </div>
             </li>
             <li class="why-slide" id="why-chaos">
@@ -401,8 +403,10 @@ $ relish setup --quickstart
                 <h3 class="why-punchline">Chaos is a command, not an install.</h3>
                 <p><code>relish fault</code> adds latency, partitions, DNS failures, kills and CPU,
                   memory or disk pressure from inside the agent, so there’s no chaos operator to
-                  deploy. Every fault ends on its own, and the cluster refuses one that would take
-                  out every replica or put the council’s quorum at risk.</p>
+                  deploy. A server install has to <a href="features#chaos">opt in</a> (a laptop
+                  cluster comes opted in), and every fault needs <code>--acknowledge</code>; each
+                  fault ends on its own, and the cluster refuses one
+                  that would take out every replica or put the council’s quorum at risk.</p>
               </div>
             </li>
             <li class="why-slide" id="why-recipe">
@@ -457,10 +461,10 @@ $ relish setup --quickstart
             <tr><th scope="row"><code>relish agent diagnose</code></th><td>Everything wrong with the cluster in one bounded JSON answer, with the evidence and the read-only commands to run next.</td></tr>
             <tr><th scope="row"><code>relish agent explain</code></th><td>Why: what a finding means, why an instance restarted, why it was placed where it was.</td></tr>
             <tr><th scope="row"><code>relish agent source</code></th><td>The manual and the exact source this binary was built from, searchable offline.</td></tr>
-            <tr><th scope="row"><code>relish agent patch</code></th><td>Build, test and try a fix to Reliaburger itself on a throwaway cluster, never yours. Claude Code fixed a planted bug this way, <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-06-v0.2.7-exit-test.md">5 runs out of 5</a>.</td></tr>
-            <tr><th scope="row"><code>relish agent propose</code></th><td>Ask for a change. The cluster writes the diff, the blast radius and the undo; leases keep two agents off the same app.</td></tr>
+            <tr><th scope="row"><code>relish agent patch</code></th><td><a href="features#agents-proving-a-fix-on-a-throwaway-cluster">Beta</a>. Build, test and try a fix to Reliaburger itself on a throwaway cluster, never yours. Claude Code fixed a planted bug this way, <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-06-v0.2.7-exit-test.md">5 runs out of 5</a>.</td></tr>
+            <tr><th scope="row"><code>relish agent propose</code></th><td>Ask for a change. The cluster writes the diff, the blast radius and the undo; leases keep two agents off the same app. New in 0.2.8, so its shape may still change.</td></tr>
             <tr><th scope="row"><code>relish mcp</code></th><td>All of it as MCP tools. Read-only by default; <code>--propose</code> adds proposing, and there is no approve tool.</td></tr>
-            <tr><th scope="row"><code>relish gym run</code></th><td>Score any agent on your own cluster, with your policies, before you trust it.</td></tr>
+            <tr><th scope="row"><code>relish gym run</code></th><td><a href="features#agents-agent-gym">Beta</a>. Score any agent on your own cluster, with your policies, before you trust it. Three runs a scenario measure it coarsely.</td></tr>
             <tr><th scope="row">Agent tokens</th><td><code>relish token create --agent</code>: it can propose and take leases. The API refuses it every apply, stop and delete.</td></tr>
           </tbody>
         </table></div>
@@ -662,7 +666,8 @@ match = 'author.kind == "agent" &amp;&amp; proposal.kind == "scale" &amp;&amp; p
               a step of their own. None fixed the planted bug in <code>relish</code>'s source,
               Qwen3 8B lost the partitioned node all three times, and even with the proposing
               tools the Qwen3 models proposed in 7 of 24 runs. None changed the cluster.
-              Claude, five runs each on 0.2.7, got 29 of 30 on the six scenarios it ran.</p>
+              Claude, five runs each on 0.2.7, got 29 of 30 on the six scenarios it ran.
+              Three runs a scenario make this a sketch, not a score.</p>
             <p><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-10-gym-local-models-second-pass.md">The record</a>
               · <a href="/agents#with-a-local-model">Running a local model</a>
               · <a href="https://github.com/reliaburger/reliaburger/issues/1687">#1687</a></p>
@@ -807,7 +812,7 @@ $ relish agent patch try ./fix</span>
           </ul>
           <p class="they-win"><strong>They still win on:</strong> a public address from the
             first deploy, managed databases, no machines to find. The public address is
-            <a href="#next">next on our roadmap</a>.</p>
+            planned for 0.4.0, <a href="#next">on our roadmap</a>.</p>
           </div>
         </div>
       </section>
@@ -836,7 +841,7 @@ $ relish agent patch try ./fix</span>
               <span class="recording-chapters" role="group" aria-label="Tour recording chapters" hidden></span>
               <span>The whole tour on a real laptop cluster, run by
                 <a href="https://github.com/reliaburger/reliaburger/blob/main/scripts/demo/tour.sh">scripts/demo/tour.sh</a>
-                against the published 0.3.4 install.
+                against the published 0.3.5 install.
                 Setup plays four times faster and idle time is cut to two seconds; every wait
                 says how long it really took. Jump to a step with the buttons above, or the marks on the progress bar.</span>
               <span class="recording-speed" role="group" aria-label="Playback speed" hidden>speed
@@ -954,7 +959,7 @@ $ relish agent patch try ./fix</span>
                   in the audit log, with who asked, who decided and the agent’s reason.</p>
               </li>
               <li>
-                <pre><code data-tour>curl -fsSLO https://raw.githubusercontent.com/reliaburger/reliaburger/v0.3.4/examples/policies/platform.toml</code>
+                <pre><code data-tour>curl -fsSLO https://raw.githubusercontent.com/reliaburger/reliaburger/v0.3.5/examples/policies/platform.toml</code>
 <code data-tour>relish policy test -f platform.toml -f burger/burger.toml</code></pre>
                 <p>House rules, without forking anything. <code>platform.toml</code> is
                   the release’s example of the four policies platform teams ask for most, each a line or
@@ -1030,6 +1035,8 @@ $ relish agent patch try ./fix</span>
           <p class="tour-links">Also in the CLI: <code data-tour>relish manual tour</code>
             · <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/08_five-minute-tour.md">Read it on GitHub</a>
             · <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/quickstart.md">Prerequisites, retries and cleanup</a></p>
+          <p class="tour-links">Next: <a href="./examples/">the worked examples</a> take real
+            apps end to end, each with its config and the commands to run it.</p>
         </div>
       </section>
 
@@ -1039,17 +1046,19 @@ $ relish agent patch try ./fix</span>
           <h2 id="install-title">Install it <a class="permalink" href="#install" aria-label="Link to the install section">#</a></h2>
         </div>
         <!-- Four ways in, as radio buttons styled as tabs so they work without
-             a script (#1579). The agent's tab comes first and is the one chosen:
-             tests/suite/website.rs checks it, and that its prompt is the hero's. -->
+             a script (#1579). The agent's tab comes first and is the one chosen,
+             as long as agent-guided setup is Beta or better (#2551):
+             tests/suite/website.rs checks it against docs/features.toml, and
+             that the agent's prompt is the hero's. -->
         <div class="install-tabs" role="radiogroup" aria-label="How to install">
         <input class="install-tab-input" type="radio" name="install-way" id="install-agent" checked>
-        <label class="install-tab" for="install-agent">With your agent</label>
+        <label class="install-tab" for="install-agent">Ask your agent</label>
         <input class="install-tab-input" type="radio" name="install-way" id="install-tyres">
-        <label class="install-tab" for="install-tyres">Kick the tyres</label>
-        <input class="install-tab-input" type="radio" name="install-way" id="install-homebrew">
-        <label class="install-tab" for="install-homebrew">Homebrew</label>
+        <label class="install-tab" for="install-tyres">Install on existing OS</label>
         <input class="install-tab-input" type="radio" name="install-way" id="install-hardware">
-        <label class="install-tab" for="install-hardware">Real hardware</label>
+        <label class="install-tab" for="install-hardware">Install on bare metal</label>
+        <input class="install-tab-input" type="radio" name="install-way" id="install-homebrew">
+        <label class="install-tab" for="install-homebrew">Install CLI with Homebrew</label>
         <div class="install-grid install-panel install-panel-agent">
           <div class="terminal">
             <div class="terminal-heading">PROMPT <span>your agent</span></div>
@@ -1064,6 +1073,9 @@ $ relish agent patch try ./fix</span>
               leaves a summary with the way to remove it. You still make the decisions; it
               does the typing. Give it a read-only token afterwards and it helps you run the
               cluster too.</p>
+            <p>Agent-guided setup is <a href="features#cluster-agent-guided-setup">Beta</a>:
+              an agent has run the playbook end to end on a laptop cluster, but not yet
+              over SSH or in a cloud.</p>
             <p class="install-links"><a href="agents">Read the playbook</a>
               · <a href="agents.md">As Markdown</a>
               · <a href="agents#add-to-your-agent">Add Reliaburger to your agent</a></p>
@@ -1089,7 +1101,30 @@ $ relish agent patch try ./fix</span>
               free memory and 15 GiB of disk. No Rust, no checkout.</p>
             <p class="install-links"><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/quickstart.md">One node, CLI only, cleanup</a>
               · <a href="install.sh">Read the bootstrap script</a>
-              · <a href="https://github.com/reliaburger/reliaburger/releases/tag/v0.3.4">Release notes <span aria-hidden="true">↗</span></a></p>
+              · <a href="https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5">Release notes <span aria-hidden="true">↗</span></a></p>
+          </div>
+        </div>
+        <div class="install-grid install-panel install-panel-hardware">
+          <div class="terminal">
+            <div class="terminal-heading">NETBOOT <span>sh</span></div>
+            <pre><code data-netboot>relish image download --dir os</code>
+<code data-netboot>sudo relish netboot os</code>
+<code data-netboot>relish machines</code>
+<code data-netboot>relish machines claim ~/lab --create --name lab --operator 192.168.1.10 192.168.1.51 192.168.1.52 192.168.1.53</code></pre>
+          </div>
+          <div class="install-copy">
+            <p>New in 0.3.0, and <a href="features#cluster-bare-metal-in-an-hour">Beta</a>. Skip the laptop VMs and use real machines: your
+              laptop serves the OS over the network, each machine installs itself in under a minute, and one
+              command makes them a cluster. Leave <code>relish netboot</code> running, power the
+              machines on, and claim them from a second terminal once each screen shows a claim
+              key. No USB sticks and no distro.</p>
+            <p>You’ll need two or more x86_64 or arm64 machines with UEFI network boot, a
+              supported wired network card, at least 2 GiB of RAM and an 8 GB disk, all on the
+              same LAN, plus a laptop or spare box to serve them. Turn Secure Boot off.
+              <strong>The installer erases the largest built-in disk.</strong> A disk that
+              isn’t blank waits for your yes first.</p>
+            <p class="install-links"><a href="#netboot">Watch it, and what hardware works</a>
+              · <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/17_appliance.md">The appliance chapter of the manual</a></p>
           </div>
         </div>
         <div class="install-grid install-panel install-panel-homebrew">
@@ -1110,29 +1145,6 @@ relish setup --quickstart</code></pre>
               · <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/quickstart.md">One node, CLI only, cleanup</a></p>
           </div>
         </div>
-        <div class="install-grid install-panel install-panel-hardware">
-          <div class="terminal">
-            <div class="terminal-heading">NETBOOT <span>sh</span></div>
-            <pre><code data-netboot>relish image download --dir os</code>
-<code data-netboot>sudo relish netboot os</code>
-<code data-netboot>relish machines</code>
-<code data-netboot>relish machines claim ~/lab --create --name lab --operator 192.168.1.10 192.168.1.51 192.168.1.52 192.168.1.53</code></pre>
-          </div>
-          <div class="install-copy">
-            <p>New in 0.3.0. Skip the laptop VMs and use real machines: your
-              laptop serves the OS over the network, each machine installs itself in under a minute, and one
-              command makes them a cluster. Leave <code>relish netboot</code> running, power the
-              machines on, and claim them from a second terminal once each screen shows a claim
-              key. No USB sticks and no distro.</p>
-            <p>You’ll need two or more x86_64 or arm64 machines with UEFI network boot, a
-              supported wired network card, at least 2 GiB of RAM and an 8 GB disk, all on the
-              same LAN, plus a laptop or spare box to serve them. Turn Secure Boot off.
-              <strong>The installer erases the largest built-in disk.</strong> A disk that
-              isn’t blank waits for your yes first.</p>
-            <p class="install-links"><a href="#netboot">Watch it, and what hardware works</a>
-              · <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/17_appliance.md">The appliance chapter of the manual</a></p>
-          </div>
-        </div>
         </div>
       </section>
 
@@ -1142,37 +1154,39 @@ relish setup --quickstart</code></pre>
         <strong>Where it stands</strong>
         <p>Good enough for home labs and dev clusters. Not for production until 1.0.0,
           which has no date yet. Until then, an upgrade can mean starting a fresh cluster.
-          <a href="features">What’s ready, feature by feature</a>.</p>
+          <a href="features">What’s ready, feature by feature</a>, and
+          <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/1.0.md">what 1.0.0 requires</a>.</p>
         <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/roadmap.md">Roadmap <span aria-hidden="true">↗</span></a>
       </aside>
 
       <aside class="status" aria-label="Release status: what the installer fetches">
-        <strong>0.3.4: The November code audit</strong>
-        <p>What that line installs, released on 30 November 2026. The fixes from a
-          section-by-section audit of the code: a council that only trusts the council it
-          joined, node reports that idle sockets can’t lock out, Raft snapshots that catch up
-          over a slow link, ingress that keeps a WebSocket refusal’s status, hardened runc
-          containers, and docs that agree with the binary. It changes the cluster formats, so
-          a 0.3.3 cluster starts afresh on 0.3.4, and an appliance reinstalls from the 0.3.4
-          image. Bare metal arrived in 0.3.0: our own appliance OS, installed over the
-          network by <code>relish netboot</code>, and signed OS updates that
-          <code>relish os</code> rolls one node at a time.</p>
-        <a href="https://github.com/reliaburger/reliaburger/releases/tag/v0.3.4">Release notes <span aria-hidden="true">↗</span></a>
+        <strong>0.3.5: Proof</strong>
+        <p>What that line installs, released on 4 December 2026. An agent can set a cluster
+          up over SSH and take it down again with <code>relish setup --ssh --remove</code>,
+          the gym is a benchmark any agent can run against Reliaburger and k3s, a gallery of
+          <a href="./examples/">worked examples</a> shows real apps end to end, and <code>--profile lite</code> runs a
+          node in 1 GiB of RAM. Lab builds of the 0.3.5 train passed the appliance’s
+          <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md">exit test</a> on three Dell Wyse 3040s (30 November to 2 December 2026). It
+          changes the cluster formats, so a 0.3.4 cluster starts afresh on 0.3.5, and an
+          appliance reinstalls from the 0.3.5 image. Bare metal arrived in 0.3.0: our own
+          appliance OS, installed over the network by <code>relish netboot</code>, and signed
+          OS updates that <code>relish os</code> rolls one node at a time.</p>
+        <a href="https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5">Release notes <span aria-hidden="true">↗</span></a>
       </aside>
 
       <aside class="status" id="next" aria-label="Release status: next">
-        <strong>0.3.5: Proof</strong>
-        <p>Next, after 0.3.4. Agent-guided setup to Beta, the gym as a public benchmark any
-          agent can run against Reliaburger and k3s, the published agent comparison with
-          Kubernetes, a worked-examples gallery, and the Wyse lab’s test on real
-          machines.</p>
-        <a href="https://github.com/reliaburger/reliaburger/milestone/39">Milestone <span aria-hidden="true">↗</span></a>
+        <strong>0.4.0: The front door</strong>
+        <p>Next, after a pause to work on how the site and docs present the project.
+          ACME certificates for the ingress, an ingress address that fails over between
+          bare-metal nodes, TCP and exec health checks, interactive exec, port-forward and
+          Compose import.</p>
+        <a href="https://github.com/reliaburger/reliaburger/milestone/13">Milestone <span aria-hidden="true">↗</span></a>
       </aside>
 
       <aside class="status" aria-label="Release status: planned">
-        <strong>0.4.0: Planned maintenance</strong>
-        <p>Planned. Cordon, drain and uncordon, cold moves that carry volumes, and
-          weekly OS updates that drain each node first.</p>
+        <strong>0.4.1: Planned maintenance</strong>
+        <p>Planned. Cordon, drain and uncordon, cold moves that carry volumes, and weekly
+          OS updates that drain each node first.</p>
         <a href="https://github.com/reliaburger/reliaburger/milestone/7">Milestone <span aria-hidden="true">↗</span></a>
       </aside>
 
@@ -1181,8 +1195,9 @@ relish setup --quickstart</code></pre>
       <aside id="evidence" class="numbers-band" aria-label="The evidence, in four numbers">
         <div class="eyebrow">THE EVIDENCE</div>
         <dl>
-          <div><dt>2,649,391,295</dt><dd>tasks in one real day, on three 4-vCPU VMs.
-            <a href="#job-throughput">Batch jobs</a></dd></div>
+          <div><dt>2,357,254,429</dt><dd>no-op tasks in one real day, on three 4-vCPU VMs.
+            <a href="#job-throughput">Batch jobs</a> ·
+            <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-05-v0.3.5-day-run.md">The record</a></dd></div>
           <div><dt>8 hours</dt><dd>of killed agents, power cuts and partitions before every release.
             <a href="#release-testing">The gate</a></dd></div>
           <div><dt>1/10</dt><dd>of the code: 202,730 lines of Rust against 2,134,280 of Go.
@@ -1208,14 +1223,14 @@ relish setup --quickstart</code></pre>
             count of NVD</a>). What protects it is less code, open to checking, with fixes
             that reach every node fast.</p>
           <div class="throughput-comparison" role="region" aria-label="Where each part of the answer stands" tabindex="0">
-          <table><caption>Reliaburger’s answer, and where each part stands on 20 November 2026</caption>
+          <table><caption>Reliaburger’s answer, and where each part stands on 4 December 2026</caption>
             <thead><tr><th scope="col">The answer</th><th scope="col">What exists</th><th scope="col">What doesn’t yet</th></tr></thead>
             <tbody>
               <tr><th scope="row">One thing to upgrade</th><td>Not Kubernetes, etcd, a CNI, an
                 ingress controller, cert-manager, Prometheus, Grafana, a log stack, Argo CD and a
                 registry, each on its own release cycle, but one binary. <code>relish upgrade start</code> rolls it
-                across the cluster, signed, with automatic rollback, and we shipped seventeen
-                releases in <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/roadmap.md#releases-after-010">53 days</a>. On our
+                across the cluster, signed, with automatic rollback, and we shipped twenty-two
+                releases in <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/roadmap.md#releases-after-010">67 days</a>. On our
                 <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/17_appliance.md">appliance OS</a>, new in 0.3.0,
                 <code>relish os</code> rolls the OS the same way.</td>
                 <td>On any other Linux the OS patches separately. A person starts every upgrade, and before 1.0 a format change needs a
@@ -1223,12 +1238,13 @@ relish setup --quickstart</code></pre>
               <tr><th scope="row">Continuously scrutinised</th><td>Apache 2.0, and every
                 release <code>relish</code> carries its own source. Claude Code found and patched a
                 bug we planted in it in
-                <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-06-v0.2.7-exit-test.md">5 of 5 runs</a>. Fuzzing,
+                <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-06-v0.2.7-exit-test.md">5 of 5 runs</a>
+                (0.2.7’s exit test, 6 November 2026). Fuzzing,
                 mutation tests and a dependency audit run on a schedule.</td>
                 <td>A scheduled LLM review of the whole code base is a design goal for
                 <a href="https://github.com/reliaburger/reliaburger/issues/1840">1.0</a>. Today LLM
                 reviews happen in audits someone starts.</td></tr>
-              <tr><th scope="row">Ten times less code</th><td>202,730 lines of Rust, against
+              <tr><th scope="row">Ten times less code</th><td>202,730 lines of Rust on 10 November 2026, against
                 2,134,280 lines of Go for the Kubernetes projects that cover the same features,
                 counted with the <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-10-loc-comparison.md">same tool
                 and rules</a>.</td>
@@ -1237,11 +1253,13 @@ relish setup --quickstart</code></pre>
                 times</a>.</td></tr>
               <tr><th scope="row">One advisory stream</th><td>Our issues, plus RustSec for our
                 crates. Kubernetes’s own feed alone has
-                <a href="https://kubernetes.io/docs/reference/issues-security/official-cve-feed/">95 CVEs</a>,
+                <a href="https://kubernetes.io/docs/reference/issues-security/official-cve-feed/">95 CVEs</a>
+                by 10 November 2026,
                 and etcd, containerd, runc, Helm and Argo CD each keep their own.</td>
                 <td>The crates bring their own advisories:
-                <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-10-26-dependency-exceptions.md">13 against one</a>
-                on 26 October 2026.</td></tr>
+                <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-dependency-exceptions.md">six
+                exceptions</a> on 29 November 2026, five for crates nobody maintains and one
+                for code our build leaves out.</td></tr>
             </tbody>
           </table></div>
           <p class="tour-links"><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/whitepaper.md#trust-from-scrutiny-not-popularity">The design goal, with every source</a>
@@ -1262,15 +1280,14 @@ relish setup --quickstart</code></pre>
           while a harness kills agents, cuts power, partitions the network and walks
           upgrades. One lost write, one job that runs twice or one unexplained restart
           fails it. Only the maintainer promotes it, and only the exact files that passed.</p>
-        <p><strong>The latest: 0.3.4, 30 November 2026.</strong> Two candidates in about a day,
+        <p><strong>The latest: 0.3.5, 4 December 2026.</strong> Two candidates in about a day,
           on the full gate because it changes the cluster formats and the agent loop, on the Mac
-          Studio. The first never reached the gate: its build failed on a test too slow under
-          coverage. The second passed everything at the first attempt but one agent-loop turn:
-          in the 8-hour soak a single turn on one node took 1,073 ms against its one-second
-          budget, waiting on a disk write while the host’s disk stalled, on code unchanged since
-          the previous release. The maintainer accepted it as a host stall, and the bug behind it is a
-          <a href="https://github.com/reliaburger/reliaburger/issues/2565">known issue</a>.
-          The Wyse lab tests on real machines in 0.3.5.
+          Studio. The first never reached the gate: its build failed on a dependency withdrawn
+          after the freeze. The second passed everything at the first attempt but two agent-loop
+          turns, one in each job soak, of 1,061 ms and 1,221 ms against their one-second budget,
+          each with a thread waiting on the disk. The maintainer accepted them, and the bug behind
+          them is a <a href="https://github.com/reliaburger/reliaburger/issues/2565">known issue</a>
+          planned for 0.4.0. The Wyse lab tested three real machines on an earlier 0.3.5 build, and its verdict is go.
           <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/release-log.md">The release log</a>
           has every release’s story.</p>
         <details class="tour-commands" id="release-testing-gate">
@@ -1317,76 +1334,77 @@ relish setup --quickstart</code></pre>
           means a new candidate, and every soak starts again.</p>
         </details>
         <details class="tour-commands" id="release-testing-results">
-          <summary>Show 0.3.4's results <span class="tour-commands-note">headline numbers and charts, each with its record</span></summary>
+          <summary>Show 0.3.5's results <span class="tour-commands-note">headline numbers and charts, each with its record</span></summary>
           <ul>
-            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-jobs-final.md">8-hour job soak</a>:
+            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-jobs-final.md">8-hour job soak</a>:
               every fault and upgrade walk settled, no data lost, every job drained, agent memory
-              within target (the worst node steady at 248 MiB against 384), a council history
-              linearizable over 210,553 operations, and a quiet tail with every leak check armed.
-              9,702 accepted jobs a second against the 1,390 target, job tasks started within
-              64 ms at the 99th percentile, over 241 million of them, and a 1,048,576-task array
-              took 114 s at the median. One agent-loop turn took 1,073 ms against its 1 s budget
-              during a host disk stall;
-              <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-release-closure.md#one-slow-turn-on-node-2">accepted</a>.</li>
-            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-jobs-fast.md">One-hour job soak</a>:
-              9,178 accepted jobs a second. Clean.</li>
-            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-sustained-v02-fast.md">One-hour app soak</a>:
+              within target (the worst node steady at 301 MiB against 384), a council history
+              linearizable over 207,976 operations, and a quiet tail with every leak check armed.
+              9,651 accepted jobs a second against the 1,390 target, job tasks started within
+              64 ms at the 99th percentile, over 243 million of them, and a 1,048,576-task array
+              took 114 s at the median. One agent-loop turn took 1,061 ms against its 1 s budget,
+              waiting on the disk;
+              <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-release-closure.md#two-slow-turns">accepted</a>.</li>
+            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-jobs-fast.md">One-hour job soak</a>:
+              9,208 accepted jobs a second. One agent-loop turn took 1,221 ms;
+              <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-release-closure.md#two-slow-turns">accepted</a>.</li>
+            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-sustained-v02-fast.md">One-hour app soak</a>:
               every fault kind, special and upgrade walk on the compressed schedule. Clean.</li>
-            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-power-cut-reboot.md">Power cuts and reboots</a>:
+            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-power-cut-reboot.md">Power cuts and reboots</a>:
               25 of 25 in each of five lanes.</li>
-            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-staged-install-apple-silicon.md">Staged installs</a>:
-              <code>curl | sh</code> to a ready cluster in 85 s, then
-              <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-staged-install-apple-silicon-2.md">69 s</a>
+            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-staged-install-apple-silicon.md">Staged installs</a>:
+              <code>curl | sh</code> to a ready cluster in 80 s, then
+              <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-staged-install-apple-silicon-2.md">72 s</a>
               from cold caches again, and in
-              <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-release-staged-install-apple-silicon.md">89 s</a> and
-              <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-release-staged-install-apple-silicon-2.md">70 s</a>
+              <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-04-v0.3.5-release-staged-install-apple-silicon.md">115 s</a> and
+              <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-04-v0.3.5-release-staged-install-apple-silicon-2.md">75 s</a>
               on the release build itself.</li>
-            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-release-closure.md">Every gate and every candidate</a>:
-              two candidates; the first failed its build, the second passed with one accepted
-              host stall.</li>
+            <li><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-release-closure.md">Every gate and every candidate</a>:
+              two candidates; the first failed its build, the second passed with two accepted
+              slow turns.</li>
           </ul>
           <p class="soak-charts-note">Time runs from the start of each soak. The marks under a
             chart are its faults and upgrade walks, and the dashed lines its targets. Open a
             chart to see it full size, with every mark named when you point at it.</p>
           <div class="soak-charts" role="group" aria-labelledby="soak-charts-jobs">
-            <h3 id="soak-charts-jobs"><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-jobs-final.md">The 8-hour job soak</a></h3>
+            <h3 id="soak-charts-jobs"><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-jobs-final.md">The 8-hour job soak</a></h3>
             <figure class="soak-chart">
-              <a href="assets/soak/2026-11-29-v0.3.4-jobs-final-charts/jobs.svg"><img src="assets/soak/2026-11-29-v0.3.4-jobs-final-charts/jobs.svg" width="720" height="272" loading="lazy"
+              <a href="assets/soak/2026-12-03-v0.3.5-jobs-final-charts/jobs.svg"><img src="assets/soak/2026-12-03-v0.3.5-jobs-final-charts/jobs.svg" width="720" height="272" loading="lazy"
                 alt="Accepted jobs a second in 10-minute windows over the 8-hour job soak, against the target rate, with the faults marked along the time axis"></a>
               <figcaption>Accepted jobs a second, in 10-minute windows, against the target.</figcaption>
             </figure>
             <figure class="soak-chart">
-              <a href="assets/soak/2026-11-29-v0.3.4-jobs-final-charts/rss.svg"><img src="assets/soak/2026-11-29-v0.3.4-jobs-final-charts/rss.svg" width="720" height="272" loading="lazy"
+              <a href="assets/soak/2026-12-03-v0.3.5-jobs-final-charts/rss.svg"><img src="assets/soak/2026-12-03-v0.3.5-jobs-final-charts/rss.svg" width="720" height="272" loading="lazy"
                 alt="Bun resident memory per node over the 8-hour job soak, against the 512 MiB target for node 1 and 384 MiB for the others, with the faults marked along the time axis"></a>
               <figcaption>Bun memory per node, with the 512 and 384 MiB targets.</figcaption>
             </figure>
             <figure class="soak-chart">
-              <a href="assets/soak/2026-11-29-v0.3.4-jobs-final-charts/fds.svg"><img src="assets/soak/2026-11-29-v0.3.4-jobs-final-charts/fds.svg" width="720" height="272" loading="lazy"
+              <a href="assets/soak/2026-12-03-v0.3.5-jobs-final-charts/fds.svg"><img src="assets/soak/2026-12-03-v0.3.5-jobs-final-charts/fds.svg" width="720" height="272" loading="lazy"
                 alt="Open file descriptors per node over the 8-hour job soak, with the faults marked along the time axis"></a>
               <figcaption>Open file descriptors per node.</figcaption>
             </figure>
             <figure class="soak-chart">
-              <a href="assets/soak/2026-11-29-v0.3.4-jobs-final-charts/cpu.svg"><img src="assets/soak/2026-11-29-v0.3.4-jobs-final-charts/cpu.svg" width="720" height="272" loading="lazy"
+              <a href="assets/soak/2026-12-03-v0.3.5-jobs-final-charts/cpu.svg"><img src="assets/soak/2026-12-03-v0.3.5-jobs-final-charts/cpu.svg" width="720" height="272" loading="lazy"
                 alt="Bun CPU per node over the 8-hour job soak, as a percentage of one core, with the faults marked along the time axis"></a>
               <figcaption>Bun CPU per node, as a percentage of one core.</figcaption>
             </figure>
           </div>
           <div class="soak-charts" role="group" aria-labelledby="soak-charts-v02">
-            <h3 id="soak-charts-v02"><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-sustained-v02-fast.md">The one-hour app soak</a></h3>
+            <h3 id="soak-charts-v02"><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-sustained-v02-fast.md">The one-hour app soak</a></h3>
             <p class="soak-charts-note">The gate has no separate 8-hour app soak: the job soak
               above runs the same apps and faults. These are from the compressed one.</p>
             <figure class="soak-chart">
-              <a href="assets/soak/2026-11-29-v0.3.4-sustained-v02-fast-charts/rss.svg"><img src="assets/soak/2026-11-29-v0.3.4-sustained-v02-fast-charts/rss.svg" width="720" height="272" loading="lazy"
+              <a href="assets/soak/2026-12-03-v0.3.5-sustained-v02-fast-charts/rss.svg"><img src="assets/soak/2026-12-03-v0.3.5-sustained-v02-fast-charts/rss.svg" width="720" height="272" loading="lazy"
                 alt="Bun resident memory per node over the one-hour app soak, against the 512 MiB target for node 1 and 384 MiB for the others, with the faults marked along the time axis"></a>
               <figcaption>Bun memory per node, with the 512 and 384 MiB targets.</figcaption>
             </figure>
             <figure class="soak-chart">
-              <a href="assets/soak/2026-11-29-v0.3.4-sustained-v02-fast-charts/fds.svg"><img src="assets/soak/2026-11-29-v0.3.4-sustained-v02-fast-charts/fds.svg" width="720" height="272" loading="lazy"
+              <a href="assets/soak/2026-12-03-v0.3.5-sustained-v02-fast-charts/fds.svg"><img src="assets/soak/2026-12-03-v0.3.5-sustained-v02-fast-charts/fds.svg" width="720" height="272" loading="lazy"
                 alt="Open file descriptors per node over the one-hour app soak, with the faults marked along the time axis"></a>
               <figcaption>Open file descriptors per node.</figcaption>
             </figure>
             <figure class="soak-chart">
-              <a href="assets/soak/2026-11-29-v0.3.4-sustained-v02-fast-charts/cpu.svg"><img src="assets/soak/2026-11-29-v0.3.4-sustained-v02-fast-charts/cpu.svg" width="720" height="272" loading="lazy"
+              <a href="assets/soak/2026-12-03-v0.3.5-sustained-v02-fast-charts/cpu.svg"><img src="assets/soak/2026-12-03-v0.3.5-sustained-v02-fast-charts/cpu.svg" width="720" height="272" loading="lazy"
                 alt="Bun CPU per node over the one-hour app soak, as a percentage of one core, with the faults marked along the time axis"></a>
               <figcaption>Bun CPU per node, as a percentage of one core.</figcaption>
             </figure>
@@ -1395,7 +1413,7 @@ relish setup --quickstart</code></pre>
         <p>What the soaks don't prove: they run three small VMs on one machine, so they say
           nothing about large clusters, real networks between machines or hardware failing.
           A VM forced off isn't a real power loss, the fault rates are a schedule, not
-          production traffic, and zero failures in 25 runs only rules out failure rates above
+          production traffic, the jobs' tasks do no work, and zero failures in 25 runs only rules out failure rates above
           about 12%.
           <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/testing.md#before-a-release">How each gate works</a>, and
           <a href="./compare/kubernetes#testing">how it compares with Kubernetes' release testing</a>.</p>
@@ -1405,7 +1423,7 @@ relish setup --quickstart</code></pre>
       <section id="job-throughput" class="section" aria-labelledby="job-throughput-title">
         <div class="section-heading">
           <span class="section-number" aria-hidden="true">10 /</span>
-          <h2 id="job-throughput-title">Batch jobs: 2,649,391,295 tasks in one real day
+          <h2 id="job-throughput-title">Batch jobs: 2,357,254,429 no-op tasks in one real day
             <a class="permalink" href="#job-throughput" aria-label="Link to the job demonstration">#</a></h2>
         </div>
         <div class="tour">
@@ -1413,36 +1431,39 @@ relish setup --quickstart</code></pre>
           leave free, so there’s no second system to install. Run one task or an array of a
           million, on a schedule or on demand. Give each task a fresh container for full
           isolation, share a container across short tasks to start them faster, or run them
-          straight on the host when speed matters more than the boundary.</p>
-        <p><strong>2,649,391,295 host-job tasks in one real day.</strong> The published
-          0.2.8 ran host jobs for 24 hours on three 4-vCPU VMs on one Mac Studio:
-          30,654 a second, counted as the council accepted them, not extrapolated from a
+          straight on the host, with no isolation, when speed matters more than the
+          boundary.</p>
+        <p><strong>2,357,254,429 no-op host-job tasks in one real day.</strong> The published
+          0.3.5 ran host jobs for 24 hours on three 4-vCPU VMs on one Mac Studio:
+          27,274 a second, counted as the council accepted them, not extrapolated from a
           minute. That’s more than the two billion a day we aimed for, with every node
-          within one point of its share. The rate held from 30,615 a second in the first
-          hour to 30,517 in the last.
-          <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-14-v0.2.8-memory-run.md">Day-run record</a></p>
-        <p>A million in one go? 0.3.4’s 8-hour release soak ran 64 arrays of 1,048,576
-          tasks each while it broke things: the median took 114 seconds, the slowest 932.
-          <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-29-v0.3.4-jobs-final.md">Soak record</a> ·
+          within 1.2 points of its share. The rate went from 27,903 a second in the first
+          hour to 27,092 in the last. The tasks do no work, so this measures the scheduler
+          and its bookkeeping, not your workload: what your jobs do still decides
+          what a cluster sustains, as <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/whitepaper.md#52-job">the whitepaper</a> says.
+          <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-05-v0.3.5-day-run.md">Day-run record</a></p>
+        <p>A million in one go? 0.3.5’s 8-hour release soak ran 64 arrays of 1,048,576
+          no-op tasks each while it broke things: the median took 114 seconds, the slowest 949.
+          <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-03-v0.3.5-jobs-final.md">Soak record</a> ·
           <a href="features#jobs">What’s ready in jobs</a></p>
         <p class="tour-note">What does each kind of isolation cost? Here’s the same command, run
           four ways on the same VM with the same concurrency.</p>
-        <figure id="throughput-recording" class="recording" data-cast="./assets/job-throughput.cast" data-poster="npt:252.5">
+        <figure id="throughput-recording" class="recording" data-cast="./assets/job-throughput.cast" data-poster="npt:254.926">
           <div class="recording-screen"></div>
           <noscript><p class="recording-fallback">The demonstration plays with JavaScript.
             <a href="./assets/job-throughput.cast">Download the recording</a> and play it
             with <code>asciinema play job-throughput.cast</code>.</p></noscript>
           <figcaption>
-            <span>Recorded on 0.3.4, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio
-              (30 November 2026). Four real 60-second windows: 953,233 VM baseline exits, then
-              623 fresh containers, 454,000 shared containers and 767,000 host jobs accepted.
+            <span>Recorded on 0.3.5, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio
+              (4 December 2026). Four real 60-second windows: 966,839 VM baseline exits, then
+              624 fresh containers, 444,000 shared containers and 767,000 host jobs accepted.
               Chapter jumps and playback speed change only your view; preparation and cleanup
               stay visible.</span>
             <span class="recording-chapters" role="group" aria-label="Throughput recording chapters" hidden>
-              <button type="button" data-start="0.000231">VM baseline</button>
-              <button type="button" data-start="60.010926">Fresh containers</button>
-              <button type="button" data-start="128.086812">Shared containers</button>
-              <button type="button" data-start="190.120385">Host jobs</button></span>
+              <button type="button" data-start="0.000192">VM baseline</button>
+              <button type="button" data-start="60.007424">Fresh containers</button>
+              <button type="button" data-start="130.839580">Shared containers</button>
+              <button type="button" data-start="193.370340">Host jobs</button></span>
             <span class="recording-speed" role="group" aria-label="Throughput playback speed" hidden>speed
               <button type="button" data-speed="1" aria-pressed="true">1×</button>
               <button type="button" data-speed="4" aria-pressed="false">4×</button>
@@ -1496,18 +1517,22 @@ relish setup --quickstart</code></pre>
         </details>
         <details class="tour-commands" id="job-throughput-details">
           <summary>Show the results and setup <span class="tour-commands-note">the day run’s memory, rates and testing rig</span></summary>
-        <p>Bun’s memory levelled off on every node: 260.8, 268.4 and 217.4 MiB at the
-          end of the day, against targets of 512, 384 and 384 MiB, and its leak check
-          never fired. What grew wasn’t a leak. Bun’s live heap shrank by a third over the
-          day; the growth was free memory the allocator kept after log queries, and it
-          stopped when the queried log store stopped growing
-          (<a href="https://github.com/reliaburger/reliaburger/issues/1417">#1417</a>).
+        <p>Bun’s steady memory was 387.6, 354.6 and 317.0 MiB on the three nodes, against
+          targets of 512, 384 and 384 MiB, and its leak check never fired. In the last six
+          hours it still grew by 1.5 to 2.5 MiB an hour. The busiest node’s Bun used 0.76 of
+          a core.
+          0.2.8’s day on the same Mac Studio, in an older guest (Ubuntu 24.04, kernel 6.8
+          rather than 26.04 and 7.0), accepted 2,649,391,295 tasks at 30,654 a second, with
+          Bun at 217 to 268 MiB
+          (<a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-14-v0.2.8-memory-run.md">its record</a>). The lower rate and higher memory since then are
+          under investigation
+          (<a href="https://github.com/reliaburger/reliaburger/issues/2663">#2663</a>).
           0.2.3’s day, on a laptop, reached 1.8 billion and grew Bun to 316–345 MiB
           (<a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-10-28-v0.2.3-day-run.md">its record</a>);
           the hardware differs, so that isn’t a like-for-like comparison.</p>
         <figure class="soak-chart">
           <a href="assets/day-run/rss.svg"><img src="assets/day-run/rss.svg" width="720" height="272" loading="lazy"
-            alt="Bun resident memory per node over the 24-hour day run of 0.2.8, rising from about 120 to 155 MiB at the start to about 260 MiB on nodes 1 and 2 and 217 MiB on node 3, with small drops every six hours, against the 512 MiB target for node 1 and 384 MiB for the others"></a>
+            alt="Bun resident memory per node over the 24-hour day run of 0.3.5, rising from about 130 to 175 MiB at the start to about 390 MiB on node 1, 345 MiB on node 2 and 310 MiB on node 3, with small drops every six hours, against the 512 MiB target for node 1 and 384 MiB for the others"></a>
           <figcaption>Bun memory per node over the day run, with the 512 and 384 MiB targets. The
             drops at hours 6, 12, 18 and 24 are the run’s own diagnostic: it asked the allocator
             to hand its free memory back.</figcaption>
@@ -1537,7 +1562,7 @@ relish setup --quickstart</code></pre>
         <p>The published v0.2.0 binaries, 4 vCPU / 8 GiB, Ubuntu 24.04
               aarch64, beside a 500m BusyBox web app. Pinned BusyBox commands, warm
               images and cold executors. The recording above is one run of the
-              published 0.2.8 on a different host, an Apple M5 Max Mac Studio, so its
+              published 0.3.5 on a different host, an Apple M5 Max Mac Studio, so its
               rates aren't comparable with this table's.
               All public paths request 25m CPU / 32 MiB and enforce a one-core limit;
               native/shared helpers reserve another 10m / 8 MiB. One active submission
@@ -1550,7 +1575,7 @@ relish setup --quickstart</code></pre>
 
         <p><a href="https://github.com/reliaburger/reliaburger/tree/main/docs/qualification/2026-10-17-v0.2.0-job-throughput">v0.2.0 measurements</a> ·
           <a href="./assets/job-throughput-report.json">Recording's report</a> ·
-          <a href="https://github.com/reliaburger/reliaburger/tree/main/docs/qualification/2026-11-12-v0.2.8-job-throughput-recording">The recording's raw results</a> ·
+          <a href="https://github.com/reliaburger/reliaburger/tree/main/docs/qualification/2026-12-04-v0.3.5-job-throughput-recording">The recording's raw results</a> ·
           <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/14_batch-jobs.md">Job manual</a></p>
         <p>Arrays suit data preparation, offline evaluation and independent inference
           commands. Each job still starts a process; keeping an AI model resident is a
@@ -1574,8 +1599,11 @@ relish setup --quickstart</code></pre>
             machine installs itself in under a minute, and one command makes them a
             cluster. No USB sticks, no distro, nothing to configure on each machine. Your
             router keeps handing out the addresses; relish only answers the boot part.</p>
-          <p class="tour-note">What works: we test on the Dell Wyse 3040, and 0.3.0’s exit
-            test takes three of them from power-on to a cluster. The installer drives
+          <p class="tour-note">What works: it’s <a href="features#cluster-bare-metal-in-an-hour">Beta</a>,
+            built for the Dell Wyse 3040, and other firmware may still have surprises.
+            Lab builds of the 0.3.5 train passed the
+            <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-20-wyse-3040.md">exit test</a> on three of
+            them (30 November to 2 December 2026), from power-on to a cluster. The installer drives
             Realtek RTL8111, RTL8168 and RTL8125, Intel I219, I225, I226, I210 and I350 and
             Broadcom tg3 network cards, plus USB Ethernet adapters. Secure Boot must be off.
             Raspberry Pis aren’t supported yet; they’re
@@ -1684,7 +1712,7 @@ relish setup --quickstart</code></pre>
           <article class="reading-item">
             <span class="filetype">CURRENT STATE</span>
             <h3><a href="https://github.com/reliaburger/reliaburger/blob/main/docs/roadmap.md">Roadmap &amp; backlog <span aria-hidden="true">↗</span></a></h3>
-            <p>What’s implemented, what 0.3.4 leaves out and what’s next.</p>
+            <p>What’s implemented, what 0.3.5 leaves out and what’s next.</p>
           </article>
           <article class="reading-item" id="examples">
             <span class="filetype">WORKED EXAMPLES</span>
@@ -1755,7 +1783,7 @@ relish setup --quickstart</code></pre>
               a host process on one node: no images, no isolated container, only the binaries
               the node config allows.</p>
             <p>For real OCI containers, use runc on Linux. On macOS, the managed laptop
-              quickstart uses Linux VMs. Direct Apple Container is deferred beyond 0.3.4.</p>
+              quickstart uses Linux VMs. Direct Apple Container is deferred beyond 0.3.5.</p>
             <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/README.md">Build requirements &amp; runtime setup <span aria-hidden="true">↗</span></a>
           </div>
           <div class="terminal">
@@ -1784,6 +1812,8 @@ target/debug/relish</code></pre>
           <h2 id="contribute-title">Find something that doesn’t work? <a class="permalink" href="#contributing" aria-label="Link to the contributing section">#</a></h2>
           <p>Open an issue with your OS, runtime, config and the steps to reproduce it.
             Implementation changes come with tests and a chapter in the book.</p>
+          <p>Questions, ideas and “I ran it on…” go in
+            <a href="https://github.com/reliaburger/reliaburger/discussions">GitHub Discussions</a>; bugs go in issues.</p>
         </div>
         <a class="primary-link" href="https://github.com/reliaburger/reliaburger/issues">GitHub issues <span aria-hidden="true">↗</span></a>
       </section>
@@ -1791,6 +1821,7 @@ target/debug/relish</code></pre>
     <footer>
       <span>Reliaburger · by Miko Pawlikowski</span>
       <a href="https://github.com/reliaburger/reliaburger/blob/main/LICENSE">Apache 2.0</a>
+      <a href="https://github.com/reliaburger/reliaburger/discussions">Discussions</a>
       <span class="footer-note">HTML and CSS. Three small scripts: one adds the copy buttons and
         the Markdown and Claude links, one plays the recordings with a copy of the asciinema player
         served from this site, and one turns the seven differences into a slideshow. No tracking, no third-party requests.</span>

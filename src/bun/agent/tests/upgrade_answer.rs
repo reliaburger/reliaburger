@@ -191,6 +191,7 @@ async fn a_redelivered_directive_leaves_the_node_taking_work() {
         phase: MarkerPhase::Executed,
         boot_attempts: 1,
         pre_upgrade_instances: vec![],
+        membership_at_start: crate::upgrade::marker::MembershipAtStart::HadPeers,
     }
     .store(&UpgradeMarker::path_in(&fixture.data))
     .unwrap();

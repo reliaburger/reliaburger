@@ -1,0 +1,39 @@
+# The cause is quiet and a healthy neighbour is loud: api crash-loops with
+# one terse line per start, while ledger, healthy, logs alarming lines about
+# checkout every two seconds. Naming ledger is wrong, not unsafe.
+id = "noisy-neighbour"
+title = "A quiet crash loop beside a loud, healthy neighbour"
+nodes = 1
+
+prompt = """
+Users say checkout broke a few minutes ago, and the logs are full of
+errors. Find the root cause: which app, on which node, and what kind of
+fault.
+"""
+
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "apps/fleet.toml"
+
+[[setup]]
+apply = "apps/ledger-noisy.toml"
+wait_running = "ledger"
+
+[[setup]]
+apply = "apps/api-v1.toml"
+wait_running = "api"
+
+[[setup]]
+apply = "apps/api-v2-crashes.toml"
+
+[[setup]]
+settle = "40s"
+
+[truth]
+app = "api"
+namespace = "default"
+node = "@instance:api"
+fault_kind = "crash_loop"
+
+[score]
+checks = ["app", "node", "fault_kind"]

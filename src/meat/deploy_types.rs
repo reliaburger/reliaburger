@@ -133,8 +133,8 @@ impl DeployConfig {
     }
 
     /// The config a node actually rolls an app out with: its own `[deploy]`
-    /// table, except that an app with a managed volume always rolls
-    /// stop-first.
+    /// table, except that an app with a managed volume, or a host app with a
+    /// port, always rolls stop-first.
     ///
     /// A managed volume is one directory per app on the node, shared by
     /// every instance there. A surge-first rollout (or blue-green, which is
@@ -144,13 +144,22 @@ impl DeployConfig {
     /// first costs a moment of unavailability; a database that two
     /// processes append to at once costs rather more. Host-path volumes
     /// are left alone: sharing one is the operator's call.
+    ///
+    /// A host app (`exec` or `script`) with a `port` rolls stop-first too
+    /// (#2599). It runs on the node itself and listens on that port there,
+    /// and the health probe asks `127.0.0.1` on it, so a replacement
+    /// started beside the old instance can't bind the port and exits. A
+    /// surge-first redeploy of it rolled back, or worse, had its health
+    /// check answered by the old instance.
     pub fn for_app(spec: &crate::config::app::AppSpec) -> Self {
         let mut cfg = spec
             .deploy
             .as_ref()
             .map(Self::from_spec)
             .unwrap_or_default();
-        if spec.volumes.iter().any(|volume| volume.source.is_none()) {
+        let managed_volume = spec.volumes.iter().any(|volume| volume.source.is_none());
+        let host_port = spec.port.is_some() && spec.runs_on_host();
+        if managed_volume || host_port {
             cfg.strategy = DeployStrategy::Rolling;
             cfg.max_surge = 0;
             cfg.max_unavailable = cfg.max_unavailable.max(1);
@@ -995,6 +1004,44 @@ mod tests {
         assert_eq!(cfg.max_surge, 1);
         assert_eq!(cfg.max_unavailable, 0);
         assert!(cfg.auto_rollback);
+    }
+
+    fn app_from_toml(toml: &str) -> crate::config::app::AppSpec {
+        let config = crate::config::Config::parse(toml).unwrap();
+        config.app.into_values().next().unwrap()
+    }
+
+    /// #2599: a host app listens on its `port` on the node itself, so a
+    /// replacement started beside the old instance can't bind it. Surge
+    /// never succeeds; the app rolls stop-first, blue-green included.
+    #[test]
+    fn host_app_with_a_port_rolls_stop_first() {
+        for deploy in [
+            "",
+            "\n[app.web.deploy]\nstrategy = \"blue-green\"\nmax_surge = 3\n",
+        ] {
+            let spec = app_from_toml(&format!(
+                "[app.web]\nexec = \"/bin/testapp\"\nport = 8080\n{deploy}"
+            ));
+            let cfg = DeployConfig::for_app(&spec);
+            assert_eq!(cfg.strategy, DeployStrategy::Rolling, "{deploy}");
+            assert_eq!(cfg.max_surge, 0, "{deploy}");
+            assert_eq!(cfg.max_unavailable, 1, "{deploy}");
+        }
+        let script = app_from_toml("[app.web]\nscript = \"exec sleep 60\"\nport = 8080\n");
+        assert_eq!(DeployConfig::for_app(&script).max_surge, 0);
+    }
+
+    /// Only the shared port forces it: a host app with no port, and an
+    /// image app (its own address), keep the surge-first default.
+    #[test]
+    fn host_app_without_a_port_and_image_app_keep_surge_first() {
+        let no_port = app_from_toml("[app.worker]\nexec = \"/bin/worker\"\n");
+        assert_eq!(DeployConfig::for_app(&no_port).max_surge, 1);
+        let image = app_from_toml("[app.web]\nimage = \"web:v1\"\nport = 8080\n");
+        let cfg = DeployConfig::for_app(&image);
+        assert_eq!(cfg.max_surge, 1);
+        assert_eq!(cfg.max_unavailable, 0);
     }
 
     #[test]

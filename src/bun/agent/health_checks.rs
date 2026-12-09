@@ -212,7 +212,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let status = match status {
             Ok(status) => status,
             Err(error) => {
-                eprintln!("bun: {}: {error}", instance_id.0);
+                crate::diag!("bun: {}: {error}", instance_id.0);
                 self.supervisor
                     .health_checker_mut()
                     .schedule_next(instance_id, now);
@@ -248,7 +248,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 return;
             }
             Err(error) => {
-                eprintln!("bun: {error}");
+                crate::diag!("bun: {error}");
                 self.supervisor
                     .health_checker_mut()
                     .schedule_next(instance_id, now);
@@ -453,7 +453,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             Err(error) => Err(error),
         };
         if let Err(error) = installed {
-            eprintln!("bun: {error}");
+            crate::diag!("bun: {error}");
             return;
         }
         if !write.healthy {

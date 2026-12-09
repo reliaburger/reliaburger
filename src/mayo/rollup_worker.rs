@@ -91,7 +91,7 @@ impl<T: ReportingTransport> RollupWorker<T> {
                         Err(_) => {
                             watch_open = false;
                             if !self.shutdown.is_cancelled() {
-                                eprintln!(
+                                crate::diag!(
                                     "rollup worker: leader-target channel closed; \
                                      pushing to the last known parent"
                                 );
@@ -135,7 +135,7 @@ impl<T: ReportingTransport> RollupWorker<T> {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 self.send_extended = true;
-                eprintln!(
+                crate::diag!(
                     "mayo: rollup generation failed; requesting the last five minutes next tick: {e}"
                 );
                 return;
@@ -162,7 +162,7 @@ impl<T: ReportingTransport> RollupWorker<T> {
                 // generator only rolls up the previous minute, so a swallowed
                 // error is a permanent gap. Log it and retry next tick (M9).
                 self.send_extended = true;
-                eprintln!(
+                crate::diag!(
                     "mayo: rollup generation failed; requesting the last five minutes next tick: {e}"
                 );
                 return;
@@ -188,10 +188,12 @@ impl<T: ReportingTransport> RollupWorker<T> {
                             .write()
                             .await
                             .insert_now(&MetricKey::simple(ROLLUPS_REFUSED_METRIC), refused);
-                        eprintln!("mayo: a rollup part is too large to send and was dropped: {e}");
+                        crate::diag!(
+                            "mayo: a rollup part is too large to send and was dropped: {e}"
+                        );
                     }
                     Err(e) => {
-                        eprintln!(
+                        crate::diag!(
                             "mayo: rollup admission failed; requesting the last five minutes next tick (older gaps remain in local metrics only): {e}"
                         );
                         all_sent = false;

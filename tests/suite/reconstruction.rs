@@ -117,7 +117,7 @@ fn build_aggregated(entries: Vec<(NodeId, Vec<(&str, &str)>)>) -> AggregatedStat
         leadership_epoch: None,
         receive_deadlines: Default::default(),
         reports,
-        stale_nodes: vec![],
+        stale_nodes: Default::default(),
         stale_since: Default::default(),
         capabilities: HashMap::new(),
         readiness: HashMap::new(),

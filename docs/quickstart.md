@@ -1,14 +1,14 @@
 # A laptop cluster
 
-The command below installs the published, signed 0.3.4 release
-(30 November 2026) and builds a laptop cluster from it. A laptop cluster is a
+The command below installs the published, signed 0.3.5 release
+(4 December 2026) and builds a laptop cluster from it. A laptop cluster is a
 development cluster: until 1.0.0, Reliaburger is for developers and
 enthusiasts trying it out, not for production. From the first `curl` to a
-ready three-node cluster, with empty caches, 0.3.4's two staged installs on
-Apple silicon took 89 s
-([record](qualification/2026-11-29-v0.3.4-release-staged-install-apple-silicon.md))
-and 70 s
-([record](qualification/2026-11-29-v0.3.4-release-staged-install-apple-silicon-2.md)).
+ready three-node cluster, with empty caches, 0.3.5's two staged installs on
+Apple silicon took 115 s, with one VM restarted when its console went silent
+([record](qualification/2026-12-04-v0.3.5-release-staged-install-apple-silicon.md)),
+and 75 s
+([record](qualification/2026-12-04-v0.3.5-release-staged-install-apple-silicon-2.md)).
 On clean Linux hosts the published 0.2.8 took a median of 84.8 s on x86_64
 and 83.2 s on arm64, over three installs each
 ([record](qualification/2026-11-12-v04-cold-installs-linux.md)). Your
@@ -80,7 +80,9 @@ and later abort under Lima's `user-v2` network while io_uring is open to
 ordinary users ([#1495](https://github.com/reliaburger/reliaburger/issues/1495)),
 so setup refuses that combination; `sudo sysctl -w kernel.io_uring_disabled=1`,
 or QEMU 10.1 or older, gets you past it. Allow at
-least 8 GiB of available memory and 15 GiB of free disk for the default cluster;
+least 8 GiB of available memory and 15 GiB of free disk for the default cluster
+(with `--profile lite`, 1 GiB VMs and a GiB free per node plus one;
+[getting started](manual/00_getting-started.md#small-machines-the-lite-profile));
 image download time also depends on your connection. The VMs don't install
 anything at first boot, so setup doesn't depend on Ubuntu's package mirrors. No host directories are mounted into the VMs. Managed Lima state lives under
 `~/.reliaburger/lima`, isolated from your normal Lima configuration.

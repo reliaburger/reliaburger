@@ -301,6 +301,7 @@ expression: value
               "suspect": 0
             }
           },
+          "profiles": [],
           "scoped": false,
           "usage": {
             "reason": "not in this fixture",

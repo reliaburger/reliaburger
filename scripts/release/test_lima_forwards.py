@@ -18,9 +18,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import lima_forwards  # noqa: E402
 
-RECOMMENDED = [
-    {"guestIP": "127.0.0.1", "guestPortRange": [10000, 29999], "proto": "any", "ignore": True},
-]
+LOOPBACK_RULE = {
+    "guestIP": "127.0.0.1",
+    "guestPortRange": [10000, 29999],
+    "proto": "any",
+    "ignore": True,
+}
+WILDCARD_RULE = dict(LOOPBACK_RULE, guestIP="0.0.0.0")
+RECOMMENDED = [LOOPBACK_RULE, WILDCARD_RULE]
+# What reliaburger-test had from 28 to 30 November: loopback binds only.
+LOOPBACK_ONLY = [LOOPBACK_RULE]
 
 
 def instance(rules):
@@ -35,10 +42,29 @@ class LeakTests(unittest.TestCase):
         self.assertEqual(
             lima_forwards.leaks(None),
             [
-                ("tcp", 10000, 14999),
-                ("tcp", 27000, 29999),
-                ("udp", 10000, 14999),
-                ("udp", 27000, 29999),
+                ("tcp", "127.0.0.1", 10000, 14999),
+                ("tcp", "127.0.0.1", 27000, 29999),
+                ("tcp", "0.0.0.0", 10000, 14999),
+                ("tcp", "0.0.0.0", 27000, 29999),
+                ("udp", "127.0.0.1", 10000, 14999),
+                ("udp", "127.0.0.1", 27000, 29999),
+                ("udp", "0.0.0.0", 10000, 14999),
+                ("udp", "0.0.0.0", 27000, 29999),
+            ],
+        )
+
+    def test_a_loopback_rule_still_forwards_a_guest_wildcard_bind(self):
+        # #2597: reliaburger-test had only the loopback rule, and on 30 Nov
+        # its host agent forwarded eight guest TCP binds on 0.0.0.0 in
+        # 27000-29999 (28161, 28175, 28205, 28702, 29117, 29180, 29565,
+        # 27172) onto the Mac's 127.0.0.1, with no lease behind them.
+        self.assertEqual(
+            lima_forwards.leaks(LOOPBACK_ONLY),
+            [
+                ("tcp", "0.0.0.0", 10000, 14999),
+                ("tcp", "0.0.0.0", 27000, 29999),
+                ("udp", "0.0.0.0", 10000, 14999),
+                ("udp", "0.0.0.0", 27000, 29999),
             ],
         )
 
@@ -48,44 +74,56 @@ class LeakTests(unittest.TestCase):
     def test_the_recommended_rule_is_what_the_refusal_prints(self):
         text = lima_forwards.RULE_YAML
         self.assertIn('guestIP: "127.0.0.1"', text)
+        self.assertIn('guestIP: "0.0.0.0"', text)
         self.assertIn("guestPortRange: [10000, 29999]", text)
         self.assertIn("proto: any", text)
         self.assertIn("ignore: true", text)
 
     def test_an_ignore_rule_without_a_protocol_covers_tcp_only(self):
-        rules = [{"guestPortRange": [10000, 29999], "ignore": True}]
+        rules = [dict(rule) for rule in RECOMMENDED]
+        for rule in rules:
+            del rule["proto"]
         self.assertEqual(
             lima_forwards.leaks(rules),
-            [("udp", 10000, 14999), ("udp", 27000, 29999)],
+            [
+                ("udp", "127.0.0.1", 10000, 14999),
+                ("udp", "127.0.0.1", 27000, 29999),
+                ("udp", "0.0.0.0", 10000, 14999),
+                ("udp", "0.0.0.0", 27000, 29999),
+            ],
         )
 
     def test_the_first_matching_rule_wins(self):
         rules = [{"guestPort": 28000, "proto": "any"}] + RECOMMENDED
         self.assertEqual(
             lima_forwards.leaks(rules),
-            [("tcp", 28000, 28000), ("udp", 28000, 28000)],
+            [("tcp", "127.0.0.1", 28000, 28000), ("udp", "127.0.0.1", 28000, 28000)],
         )
 
     def test_a_rule_for_wildcard_binds_only_does_not_match_loopback_binds(self):
-        rules = [dict(RECOMMENDED[0], guestIP="0.0.0.0", guestIPMustBeZero=True)]
-        self.assertEqual(len(lima_forwards.leaks(rules)), 4)
+        rules = [dict(WILDCARD_RULE, guestIPMustBeZero=True)]
+        self.assertEqual(
+            [leak[:2] for leak in lima_forwards.leaks(rules)],
+            [("tcp", "127.0.0.1")] * 2 + [("udp", "127.0.0.1")] * 2,
+        )
 
     def test_a_wildcard_rule_matches_loopback_binds_only_when_told_to(self):
-        rules = [dict(RECOMMENDED[0], guestIP="0.0.0.0", guestIPMustBeZero=False)]
+        rules = [dict(WILDCARD_RULE, guestIPMustBeZero=False)]
         self.assertEqual(lima_forwards.leaks(rules), [])
 
-    def test_a_rule_for_another_guest_address_does_not_match_loopback_binds(self):
-        rules = [dict(RECOMMENDED[0], guestIP="127.0.0.2")]
-        self.assertEqual(len(lima_forwards.leaks(rules)), 4)
+    def test_a_rule_for_another_guest_address_matches_neither_bind(self):
+        rules = [dict(LOOPBACK_RULE, guestIP="127.0.0.2")]
+        self.assertEqual(len(lima_forwards.leaks(rules)), 8)
 
     def test_a_socket_rule_matches_no_port(self):
         rules = [{"guestSocket": "/run/x.sock", "hostSocket": "x", "ignore": True}]
-        self.assertEqual(len(lima_forwards.leaks(rules)), 4)
+        self.assertEqual(len(lima_forwards.leaks(rules)), 8)
 
-    def test_two_narrower_rules_cover_the_ranges_too(self):
+    def test_narrower_rules_cover_the_ranges_too(self):
         rules = [
             {"guestPortRange": [10000, 15000], "proto": "any", "ignore": True},
             {"guestIP": "127.0.0.1", "guestPortRange": [27000, 29999], "proto": "any", "ignore": True},
+            {"guestIP": "0.0.0.0", "guestPortRange": [10000, 29999], "proto": "any", "ignore": True},
         ]
         self.assertEqual(lima_forwards.leaks(rules), [])
 
@@ -105,7 +143,7 @@ class CommandTests(unittest.TestCase):
         code, message = self.run_check(json.dumps(instance(None)) + "\n")
         self.assertEqual(code, 1)
         self.assertIn("reliaburger-test forwards", message)
-        self.assertIn("tcp 27000-29999", message)
+        self.assertIn("tcp 127.0.0.1:27000-29999", message)
         self.assertIn(lima_forwards.RULE_YAML, message)
         self.assertIn("limactl edit", message)
 
@@ -125,7 +163,16 @@ class CommandTests(unittest.TestCase):
         }
         code, message = self.run_check(json.dumps(instance([rule])) + "\n")
         self.assertEqual(code, 1)
-        self.assertIn("tcp 27000-29999", message)
+        self.assertIn("tcp 127.0.0.1:27000-29999", message)
+
+    def test_check_refuses_a_vm_with_the_loopback_rule_alone(self):
+        # As limactl lists reliaburger-test with the rule testing.md gave
+        # until #2597.
+        rule = dict(LOOPBACK_RULE, guestIPMustBeZero=False, hostIP="127.0.0.1")
+        code, message = self.run_check(json.dumps(instance([rule])) + "\n")
+        self.assertEqual(code, 1)
+        self.assertIn("tcp 0.0.0.0:27000-29999", message)
+        self.assertNotIn("tcp 127.0.0.1:", message)
 
     def test_check_refuses_a_listing_it_cannot_read(self):
         code, message = self.run_check("not json\n")

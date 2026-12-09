@@ -288,7 +288,7 @@ impl LoopWatchdog {
         heartbeat: Arc<LoopHeartbeat>,
         settings: WatchdogSettings,
     ) -> std::io::Result<Self> {
-        Self::spawn(heartbeat, settings, |block| eprintln!("{block}"))
+        Self::spawn(heartbeat, settings, |block| crate::diag!("{block}"))
     }
 
     /// Start watching `heartbeat`, handing each snapshot block to `sink`.

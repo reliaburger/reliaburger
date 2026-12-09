@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 import ci_reuse
-from ci_reuse import FULL_EVENTS, REQUIRED_JOBS, SKIPPED_JOB, decide, main, wait_for_evidence
+from ci_reuse import FULL_EVENTS, PULL_REQUEST_JOBS, REQUIRED_JOBS, SKIPPED_JOB, decide, main, wait_for_evidence
 
 REPO = Path(__file__).resolve().parents[2]
 CI = REPO / ".github" / "workflows" / "ci.yml"
@@ -32,7 +32,8 @@ def run(run_id=1, commit=COMMIT, event="push", conclusion="success", repository=
 
 def green_jobs():
     return [dict(name=name, conclusion="success") for name in REQUIRED_JOBS] + [
-        dict(name=SKIPPED_JOB, conclusion="skipped")]
+        dict(name=SKIPPED_JOB, conclusion="skipped")] + [
+        dict(name=name, conclusion="skipped") for name in PULL_REQUEST_JOBS]
 
 
 def with_job(name, conclusion):
@@ -61,7 +62,10 @@ class RequiredJobsTests(unittest.TestCase):
         # A new CI job must be added here, or the candidate could skip it.
         names = ci_job_names()
         self.assertIn(SKIPPED_JOB, names)
-        self.assertEqual(sorted(name for name in names if name != SKIPPED_JOB), sorted(REQUIRED_JOBS))
+        self.assertEqual(sorted(name for name in names if name != SKIPPED_JOB and name not in PULL_REQUEST_JOBS),
+                         sorted(REQUIRED_JOBS))
+        for name in PULL_REQUEST_JOBS:
+            self.assertIn(name, names)
 
     def test_ignored_test_evidence_is_required(self):
         self.assertIn("ignored-test evidence", REQUIRED_JOBS)
@@ -112,6 +116,17 @@ class DecideTests(unittest.TestCase):
     def test_an_unknown_job_that_did_not_pass_runs_the_suite(self):
         # A job ci.yml gained after this list was written still has to pass.
         run_id, _ = self.decide([run()], green_jobs() + [dict(name="new suite", conclusion="skipped")])
+        self.assertIsNone(run_id)
+
+    def test_a_push_skips_the_gate_pr_appliance_wait(self):
+        # ci.yml's `appliance` job runs only on a train's gate PR (#2484); a
+        # push or nightly run skips it and still stands in.
+        self.assertEqual(PULL_REQUEST_JOBS, ("appliance image on the gate PR",))
+        run_id, reasons = self.decide([run()])
+        self.assertEqual(run_id, 1, reasons)
+
+    def test_a_pull_request_only_job_that_failed_runs_the_suite(self):
+        run_id, _ = self.decide([run()], with_job(PULL_REQUEST_JOBS[0], "failure"))
         self.assertIsNone(run_id)
 
     def test_a_closed_pr_job_that_ran_is_suspicious(self):

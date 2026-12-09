@@ -246,7 +246,7 @@ impl FileCertResolver {
                 Err(error) => {
                     let error = error.to_string();
                     if last_error.as_ref() != Some(&error) {
-                        eprintln!(
+                        crate::diag!(
                             "wrapper: TLS file reload refused; keeping the last pair subject to its expiry: {error}"
                         );
                         last_error = Some(error);
@@ -708,7 +708,7 @@ impl RouteCertResolver {
             .map(|mut warned| warned.len() < MAX_SNI_CACHE && warned.insert(host.clone()))
             .unwrap_or(false);
         if first {
-            eprintln!(
+            crate::diag!(
                 "wrapper: WARNING: {host} has a tls = \"{mode}\" route but this node has {missing}; \
                  serving the self-signed development certificate"
             );

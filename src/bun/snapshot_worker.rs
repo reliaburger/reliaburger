@@ -402,8 +402,26 @@ async fn export_snapshot(
     .map_err(|e| format!("archive task: {e}"))?
     .map(crate::off_runtime_drop::DropOffRuntime::new)?;
 
+    let published = publish_spooled(volumes_dir, uploader, meta, &spooled, cancel).await;
+    // Waited for, not left to a detached drop: the next export reads the
+    // spool's free space for its quota, and a caller sees an empty spool
+    // once this returns (#2600). A cancelled export still drops the spool
+    // off the runtime, through the wrapper's own `Drop`.
+    spooled.drop_and_wait().await;
+    published
+}
+
+/// Upload a spooled archive, publish its manifest and record the receipt:
+/// the part of [`export_snapshot`] that runs while the spool exists.
+async fn publish_spooled(
+    volumes_dir: &Path,
+    uploader: &SnapshotUploader,
+    meta: &SnapshotMeta,
+    spooled: &SpooledArchive,
+    cancel: &CancellationToken,
+) -> Result<UploadStats, String> {
     let archive = uploader.archive_key(meta, &spooled.sha256);
-    let stats = upload_archive(uploader, &archive, &spooled, cancel).await?;
+    let stats = upload_archive(uploader, &archive, spooled, cancel).await?;
 
     let manifest_key = uploader.manifest_key(meta, &spooled.sha256);
     let manifest = ArchiveManifest {
@@ -594,7 +612,7 @@ async fn upload_archive(
             });
         }
         ExistingArchive::Damaged(why) => {
-            eprintln!("bun: snapshot sweep: replacing {key}: {why}");
+            crate::diag!("bun: snapshot sweep: replacing {key}: {why}");
         }
         ExistingArchive::Absent => {}
     }
@@ -748,7 +766,7 @@ pub async fn run_snapshot_loop(
         ) {
             Ok(uploader) => Some(uploader),
             Err(e) => {
-                eprintln!("bun: snapshot upload disabled: {e}");
+                crate::diag!("bun: snapshot upload disabled: {e}");
                 None
             }
         },
@@ -772,31 +790,33 @@ pub async fn run_snapshot_loop(
         )
         .await;
         for error in &report.errors {
-            eprintln!("bun: snapshot sweep: {error}");
+            crate::diag!("bun: snapshot sweep: {error}");
         }
         if report.interrupted_removed > 0 {
-            eprintln!(
+            crate::diag!(
                 "bun: snapshot sweep: deleted {} half-made snapshot(s) of interrupted creates",
                 report.interrupted_removed
             );
         }
         for path in &report.unexplained {
-            eprintln!(
+            crate::diag!(
                 "bun: snapshot sweep: {path} is a snapshot subvolume with no metadata and no \
                  intent; it is never listed, uploaded or pruned. Inspect it and delete it with \
                  `btrfs subvolume delete` if nothing needs it"
             );
         }
         if report.held > 0 {
-            eprintln!(
+            crate::diag!(
                 "bun: snapshot sweep: keeping {} snapshot(s) past retention until they upload",
                 report.held
             );
         }
         if report.created + report.pruned + report.uploaded > 0 {
-            println!(
+            crate::diag_stdout!(
                 "bun: snapshot sweep: {} created, {} pruned, {} uploaded",
-                report.created, report.pruned, report.uploaded
+                report.created,
+                report.pruned,
+                report.uploaded
             );
         }
     }

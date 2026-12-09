@@ -328,7 +328,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             if !launch.launched(&record.oci_spec) {
                 // The launch is what the runtime runs: fence and retire it
                 // below like a launch with no record at all.
-                eprintln!(
+                crate::diag!(
                     "bun: {}: adoption record conflicts with its runtime launch; retiring the launch",
                     record.instance_id
                 );
@@ -354,7 +354,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .map(|record| record.instance_id.clone())
             .collect();
         for id in &lost_launches {
-            eprintln!(
+            crate::diag!(
                 "bun: {id}: adoption record from an earlier boot has no runtime launch; retiring it"
             );
             self.retire_instance_artifacts_fully(id).await?;
@@ -431,7 +431,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // The runtime refused it and has cleaned up what it owned.
                 Ok(Ok(false)) => {}
                 Ok(Err(error)) => {
-                    eprintln!("bun: {id}: sidecar adoption failed, starting it again: {error}");
+                    crate::diag!("bun: {id}: sidecar adoption failed, starting it again: {error}");
                     sidecars::kill_unless_forgotten(
                         self.supervisor.grill(),
                         &id,
@@ -440,7 +440,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     .await?;
                 }
                 Err(_) => {
-                    eprintln!("bun: {id}: sidecar adoption timed out, starting it again");
+                    crate::diag!("bun: {id}: sidecar adoption timed out, starting it again");
                     sidecars::kill_unless_forgotten(
                         self.supervisor.grill(),
                         &id,
@@ -515,7 +515,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .map_err(|error| BunError::AdoptionState(error.to_string()))?;
         if let Err(error) = swept {
             // Only an optimisation is lost: a stale record is never adopted.
-            eprintln!("bun: stale sidecar adoption records kept: {error}");
+            crate::diag!("bun: stale sidecar adoption records kept: {error}");
         }
         Ok(())
     }
@@ -538,7 +538,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// it gets the adoption's budget on top of its own. Nothing the
     /// adoption started is left behind.
     async fn fence_unanswered_adoption(&self, id: &InstanceId) -> Result<(), BunError> {
-        eprintln!(
+        crate::diag!(
             "bun: {id}: runtime adoption didn't answer in {} s; stopping it to start it again",
             ADOPTION_TIMEOUT.as_secs()
         );
@@ -563,6 +563,44 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     ///
     /// App backoff starts fresh; normal reconciliation rebuilds cluster
     /// routing.
+    /// Hold the port a surviving instance was published on, or retire it.
+    ///
+    /// A container's port came from the allocator, and a clash means the
+    /// records disagree, so adoption stops. A host app's port is the one it
+    /// declared, and since it last ran another host app may hold it here,
+    /// or Bun may serve on it itself (ingress turned on at 80, say). That
+    /// instance can't keep running beside them: it's stopped and retired
+    /// with an event saying why, and Bun starts without it (#2601).
+    /// Answers whether the instance holds its port and adoption goes on.
+    async fn hold_adopted_port(
+        &mut self,
+        id: &InstanceId,
+        record: &crate::grill::records::InstanceRecord,
+        port: u16,
+    ) -> Result<bool, BunError> {
+        if !record.oci_spec.host_process {
+            self.supervisor.hold_surviving_port(port, None).await?;
+            return Ok(true);
+        }
+        let app = crate::meat::AppId::new(&record.app_name, &record.namespace);
+        let Err(refused) = self.supervisor.hold_surviving_port(port, Some(&app)).await else {
+            return Ok(true);
+        };
+        let reason = format!("instance {id} cannot keep port {port}: {refused}; stopping it");
+        crate::diag!("bun: {reason}");
+        kill_runtime_instance(self.supervisor.grill(), id, self.stop_confirmation_timeout).await?;
+        self.retire_instance_artifacts_fully(id).await?;
+        self.record_event(
+            crate::bun::events::EventKind::Deploy,
+            crate::bun::events::EventSeverity::Warning,
+            Some(record.app_name.clone()),
+            Some(record.namespace.clone()),
+            reason,
+        )
+        .await;
+        Ok(false)
+    }
+
     pub async fn adopt_recorded_instances(&mut self) -> Result<usize, BunError> {
         let Some(dir) = self.records_dir.clone() else {
             return Ok(0);
@@ -668,6 +706,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .map(|record| (record.instance_id.clone(), record))
             .collect();
         let mut sidecar_adoption = SidecarAdoption::default();
+        // What each adopted instance was launched from, checked against its
+        // app's recorded spec once every record is in (#2610).
+        let mut adopted_launches = Vec::new();
         for record in records {
             if stale.contains(&record.instance_id) {
                 continue;
@@ -700,6 +741,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 continue;
             }
 
+            // The surviving instance still holds its port.
+            if let Some(port) = record.host_port
+                && !self.hold_adopted_port(&runtime_id, &record, port).await?
+            {
+                continue;
+            }
+
             if let Err(error) = self.restore_live_egress(&runtime_id, &record).await {
                 // Adoption has proved this is our surviving runtime. Do not
                 // publish it as Running without confirmed policy ownership.
@@ -716,11 +764,6 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             // process left on this instance before publishing it (#699).
             self.release_leftover_faults(&runtime_id, &record.oci_spec)
                 .await;
-
-            // The surviving instance still holds its port.
-            if let Some(port) = record.host_port {
-                self.supervisor.port_allocator.reserve(port).await?;
-            }
 
             // Rebuild the health check from the recorded app spec.
             let health_config = record
@@ -744,7 +787,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             let identity = match crate::sesame::identity::load_identity(&identity_dir) {
                 Ok(identity) => identity,
                 Err(e) => {
-                    eprintln!("bun: warning: could not restore identity for {runtime_id}: {e}");
+                    crate::diag!("bun: warning: could not restore identity for {runtime_id}: {e}");
                     None
                 }
             };
@@ -816,6 +859,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 sidecar_adoption.adopted.extend(outcome.adopted);
                 sidecar_adoption.retired.extend(outcome.retired);
             }
+            adopted_launches.push((
+                instance_id.clone(),
+                record.app_spec.clone(),
+                record.image.clone(),
+            ));
             if let Some(spec) = record.app_spec {
                 self.deployed_specs.insert(key, spec);
             }
@@ -825,13 +873,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             adopted_count += 1;
         }
 
+        self.mark_outdated_adoptions(&adopted_launches);
         self.finish_sidecar_adoption(sidecar_directory, &kept_sidecars, &sidecar_adoption)
             .await?;
         if adopted_count > 0 {
-            println!("bun: adopted {adopted_count} running instance(s) from a previous process");
+            crate::diag_stdout!(
+                "bun: adopted {adopted_count} running instance(s) from a previous process"
+            );
         }
         if !sidecar_adoption.adopted.is_empty() {
-            println!(
+            crate::diag_stdout!(
                 "bun: adopted {} running sidecar(s) with them",
                 sidecar_adoption.adopted.len()
             );
@@ -873,11 +924,11 @@ async fn load_sidecar_records(directory: PathBuf) -> Vec<crate::grill::records::
     match loaded {
         Ok(Ok(records)) => records,
         Ok(Err(error)) => {
-            eprintln!("bun: sidecar adoption records unreadable, so sidecars restart: {error}");
+            crate::diag!("bun: sidecar adoption records unreadable, so sidecars restart: {error}");
             Vec::new()
         }
         Err(error) => {
-            eprintln!("bun: sidecar adoption records unread, so sidecars restart: {error}");
+            crate::diag!("bun: sidecar adoption records unread, so sidecars restart: {error}");
             Vec::new()
         }
     }

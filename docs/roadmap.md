@@ -23,6 +23,8 @@ and verified. Until 1.0.0 every release is a development release: an incompatibl
 change bumps the compatibility generation and needs a fresh cluster, with no
 migration and no feature gate
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)).
+[What 1.0.0 requires](1.0.md) lists the criteria for the first release that
+promises more, each with its issue.
 
 - [x] **0.1.0: the first release.** Released on 29 September 2026: signed
   binaries, a managed three-node laptop cluster from one `curl | sh`, and the
@@ -624,22 +626,53 @@ migration and no feature gate
   ([#2150](https://github.com/reliaburger/reliaburger/issues/2150)) stays
   open. 0.3.4 moves the wire protocol from 61 to 62 and the state format
   from 76 to 77, so a 0.3.3 cluster starts afresh ([upgrading from 0.3.3](releasing.md#upgrading-from-033)).
-- [ ] **0.3.5: "Proof"**
+- [x] **0.3.5: "Proof".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5)
+  on 4 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/39)).
-  Agent-guided setup to Beta, the gym as a public benchmark any agent can run
-  against Reliaburger and k3s, the published agent comparison with
-  Kubernetes, and a worked-examples gallery. The features review in the
-  Positioning milestone settles its scope, and the Wyse lab's exit test
-  ([#407](https://github.com/reliaburger/reliaburger/issues/407)) runs in
-  it. Next.
+  Agent-guided setup and teardown over SSH, the gym as a public benchmark any
+  agent can run against Reliaburger and k3s, a worked-examples gallery and a
+  lite profile for 1 GiB machines. The benchmark's results, and with them the
+  published agent comparison with Kubernetes, are still to come
+  ([#1679](https://github.com/reliaburger/reliaburger/issues/1679)). Candidate 2 passed the full gate
+  with two accepted agent-loop turns, one in each jobs soak, of 1,061 ms and
+  1,221 ms against the 1 s budget
+  ([#2565](https://github.com/reliaburger/reliaburger/issues/2565), closed
+  by the blocking-call rule that shipped in 0.3.5); candidate 1's build failed on a dependency yanked after
+  the freeze
+  ([closure](qualification/2026-12-03-v0.3.5-release-closure.md)). The Wyse
+  lab's exit test
+  ([#407](https://github.com/reliaburger/reliaburger/issues/407)) passed on
+  0.3.5's wave 8a build, and S6's verdict is go
+  ([record](qualification/2026-11-20-wyse-3040.md)). 0.3.5 moves the wire
+  protocol from 62 to 63 and the state format from 77 to 78, so a 0.3.4
+  cluster starts afresh
+  ([upgrading from 0.3.4](releasing.md#upgrading-from-034)).
 - [ ] **Positioning**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/38)).
   Docs only, with no versioned release: everything ships by merging to
   `main`. Who the site speaks to, claims that carry their caveats, a features
   page reviewed against the release, pages that can't go stale, a cloud
-  walkthrough, 1.0 criteria and a place to talk. Starts after 0.3.4, as
-  0.3.5 does.
-- [ ] **0.4.0: "Planned maintenance"**
+  walkthrough, 1.0 criteria and a place to talk. Next, as a pause before
+  0.4.0 starts.
+- [ ] **0.4.0: "The front door"**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
+  [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
+  over between nodes on bare metal ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), TCP and exec health checks
+  with startup, readiness and restart told apart ([#634](https://github.com/reliaburger/reliaburger/issues/634)), interactive exec
+  ([#710](https://github.com/reliaburger/reliaburger/issues/710)), port-forward ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)) and Compose import ([#2110](https://github.com/reliaburger/reliaburger/issues/2110)). Exit
+  test: on three bare-metal nodes with no load balancer, a public hostname
+  serves a trusted certificate and keeps answering when the node that held
+  the address is switched off. Alongside: an export and import of a
+  cluster's configuration to cross a format bump ([#2108](https://github.com/reliaburger/reliaburger/issues/2108)), agent-guided setup
+  to Beta ([#2557](https://github.com/reliaburger/reliaburger/issues/2557)) and the lite profile in 1 GiB of RAM ([#2561](https://github.com/reliaburger/reliaburger/issues/2561)). The
+  [0.4.x review](plans/2026-11-19-review-0.4.x.md) of 19 November 2026 put
+  planned maintenance first; on 4 December 2026 the maintainer swapped 0.4.0
+  and 0.4.1. The [positioning review](plans/2026-11-30-plan-positioning.md)
+  named the main reader: a small team with a coding agent and no platform
+  engineer, on a few machines or VPSs. Missing ACME certificates and an
+  address that fails over hold that team back more than missing drain does.
+  Next after the Positioning pause.
+- [ ] **0.4.1: "Planned maintenance"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
   [review](plans/2026-11-19-review-0.4.x.md),
   [move plan](plans/2026-10-09-plan-container-migration.md)). Take a node down
@@ -648,21 +681,10 @@ migration and no feature gate
   ([#657](https://github.com/reliaburger/reliaburger/issues/657)) and explicit volume retirement ([#2121](https://github.com/reliaburger/reliaburger/issues/2121)), a retirement deadline that follows a long stop ([#1309](https://github.com/reliaburger/reliaburger/issues/1309)), drains and
   moves as proposals ([#2107](https://github.com/reliaburger/reliaburger/issues/2107)), and 0.3.0's rolling OS update waiting on a
   real drain ([#661](https://github.com/reliaburger/reliaburger/issues/661)). Alongside: one cluster-wide rollout budget
-  ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)), apps first on node memory ([#1967](https://github.com/reliaburger/reliaburger/issues/1967)), and an export and import
-  of a cluster's configuration to cross a format bump ([#2108](https://github.com/reliaburger/reliaburger/issues/2108)). Exit test: a
+  ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)) and the leader's tail at 1,000 nodes
+  ([#2633](https://github.com/reliaburger/reliaburger/issues/2633)). Exit test: a
   rolling OS update of three appliance nodes, where a volume app keeps every
-  acknowledged write and no instance dies without its stop hook. The
-  [0.4.x review](plans/2026-11-19-review-0.4.x.md) of 19 November 2026 set
-  this order for 0.4.0 to 0.4.5. Next after 0.3.5.
-- [ ] **0.4.1: "The front door"**
-  ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
-  [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
-  over between nodes on bare metal ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), TCP and exec health checks
-  with startup, readiness and restart told apart ([#634](https://github.com/reliaburger/reliaburger/issues/634)), interactive exec
-  ([#710](https://github.com/reliaburger/reliaburger/issues/710)), port-forward ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)) and Compose import ([#2110](https://github.com/reliaburger/reliaburger/issues/2110)). Exit
-  test: on three bare-metal nodes with no load balancer, a public hostname
-  serves a trusted certificate and keeps answering when the node that held
-  the address is switched off.
+  acknowledged write and no instance dies without its stop hook.
 - [ ] **0.4.2: "Plug into what you have"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/18),
   [research](plans/2026-10-18-research-ai-sre.md)). What 0.2.7 and 0.2.8 left
@@ -689,7 +711,7 @@ migration and no feature gate
   an app to `runtime = "vm"` and it runs as a Linux VM on Cloud Hypervisor,
   from the same OCI image, scheduled on the same hosts as containers. 0.4.4
   ships VM apps, with service discovery, logs, exec, secrets and volumes
-  working as they do for runc. 0.4.5 moves VMs through the 0.4.0 move plan,
+  working as they do for runc. 0.4.5 moves VMs through the 0.4.1 move plan,
   cold and by snapshot, which is how an app keeps its memory across a move,
   and enforces egress policy for them. Five spikes come first. Exit test for
   0.4.4: one Redis config switches from runc to vm on the quickstart and
@@ -786,6 +808,12 @@ What's still missing, with its issue where one exists. The
 [whitepaper](whitepaper.md) describes the full vision; this page tracks only
 what's shipped and what's scheduled.
 
+- **Sidecars and Bun restarts (0.3.5).** On an eBPF node running an app with
+  a sidecar, Bun can't restart after a crash, a restart or `relish upgrade`:
+  the sidecar's isolation entries in the kernel have no ownership record
+  ([#2693](https://github.com/reliaburger/reliaburger/issues/2693)). The fix
+  is on the 0.4.0 train; until then, keep sidecars off eBPF nodes you need.
+
 - **Acceptance gates 0.1.0 didn't close.** V01, the live catalogue on three
   independent runc nodes
   ([#286](https://github.com/reliaburger/reliaburger/issues/286)), missed
@@ -819,10 +847,10 @@ what's shipped and what's scheduled.
   F04 R1–R4, F05 I3–I4, landed),
   [0.3.0](https://github.com/reliaburger/reliaburger/milestone/6) (F08's
   WebSocket drain and proxy headers, landed),
-  [0.4.0](https://github.com/reliaburger/reliaburger/milestone/7) (F10's
-  volume retirement, [#2121](https://github.com/reliaburger/reliaburger/issues/2121)),
-  [0.4.1](https://github.com/reliaburger/reliaburger/milestone/13) (F08's
-  ACME certificates, [#1667](https://github.com/reliaburger/reliaburger/issues/1667)) and
+  [0.4.0](https://github.com/reliaburger/reliaburger/milestone/13) (F08's
+  ACME certificates, [#1667](https://github.com/reliaburger/reliaburger/issues/1667)),
+  [0.4.1](https://github.com/reliaburger/reliaburger/milestone/7) (F10's
+  volume retirement, [#2121](https://github.com/reliaburger/reliaburger/issues/2121)) and
   [Later](https://github.com/reliaburger/reliaburger/milestone/9) (F02,
   F06, F09, F11, the rest of F03–F05, and F10's Apple runtime). F01
   ([#359](https://github.com/reliaburger/reliaburger/issues/359)) moves to
@@ -843,7 +871,10 @@ what's shipped and what's scheduled.
   at 500 and 1,000 nodes
   ([#1411](https://github.com/reliaburger/reliaburger/issues/1411),
   [#1412](https://github.com/reliaburger/reliaburger/issues/1412),
-  [#1413](https://github.com/reliaburger/reliaburger/issues/1413)).
+  [#1413](https://github.com/reliaburger/reliaburger/issues/1413)); after
+  0.3.5's fixes, what's left at 1,000 is the leader's tail
+  ([#2633](https://github.com/reliaburger/reliaburger/issues/2633), planned
+  for 0.4.1).
 - **Known bugs and flakes.** The bugs the 10 October audit
   ([#674](https://github.com/reliaburger/reliaburger/issues/674)) found outside
   jobs were fixed in [0.2.1](https://github.com/reliaburger/reliaburger/milestone/16)

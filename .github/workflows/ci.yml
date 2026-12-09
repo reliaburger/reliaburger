@@ -102,6 +102,7 @@ jobs:
       portable: ${{ steps.select.outputs.portable }}
       tested_by: ${{ steps.select.outputs.tested_by }}
       lint: ${{ steps.select.outputs.lint }}
+      appliance: ${{ steps.select.outputs.appliance }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -141,6 +142,34 @@ jobs:
           # A draft runs only lint until it's marked ready for review.
           DRAFT: ${{ github.event.pull_request.draft == true }}
         run: scripts/ci/select-jobs.sh
+
+  appliance:
+    # The appliance's QEMU tests (appliance.yml: boot, netboot install,
+    # seeded and claimed pairs, OS update and fallback) take 60 to 90
+    # minutes, so they stay out of the merge queue and no ruleset requires
+    # them. A train's gate PR into main carries the requirement instead
+    # (#2484): select jobs picks this job when the ready gate PR changes a
+    # file appliance.yml's own paths name, and it waits for that workflow's
+    # run on the PR's head commit and fails unless it passed. The final gate
+    # needs it. After re-running a red appliance run green, re-run this
+    # run's failed jobs.
+    name: appliance image on the gate PR
+    needs: changes
+    if: needs.changes.outputs.appliance == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for the appliance's QEMU tests on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          python3 scripts/ci/appliance_gate.py wait --repository "$GITHUB_REPOSITORY"
+          --sha "$HEAD_SHA" --timeout-minutes 160
 
   ci-policy:
     # The CI scripts' own tests (job selection, ignored-test owners, JUnit
@@ -265,11 +294,24 @@ jobs:
         with:
           shared-key: linux-debug
           save-if: false
+      - name: Give the build swap
+        # The lib tests below peak at about 15.6 GB, as in every job that
+        # builds them (#2622). Without swap this job's runner froze in that
+        # build three times on 5 December 2026 and again on 6 December: it
+        # outlived even the step's own limit and kept no log (#2664).
+        # give-swap uses zram on a device-mapper root.
+        run: |
+          scripts/ci/give-swap 8388608 /
+          swapon --show
       # Debug builds read the checkout instead of embedding the bundle, so
       # a book or test edit doesn't rebuild the crate; the feature embeds it.
       - name: Build relish with the source embedded
         run: cargo build --locked --bin relish --features embed-source
       - name: Test the source bundle as relish embeds it
+        # About 5 minutes on a good run. Its own limit fails the step and
+        # keeps its log; the job's 45-minute limit cancelled it with no log
+        # three times on 5 December 2026 (#2664).
+        timeout-minutes: 15
         run: cargo test --locked --lib --features embed-source relish::source
       - name: Extract the embedded source into an empty directory
         run: target/debug/relish agent source extract "$RUNNER_TEMP/source-bundle" --offline | tee "$RUNNER_TEMP/first-extract.json"
@@ -353,18 +395,22 @@ jobs:
         # run takes back the default with `choom`.
         run: scripts/ci/protect-runner "$RUNNER_TEMP/runner-pids"
       - name: Give the build swap
-        # Tops up to 8 GiB on a separate /mnt scratch disk, so the lib
-        # tests' peak pages out instead of filling memory. Never on /: the
-        # coverage run needs that disk, and a 5 GB swap file there helped
-        # fill it. The 24.04 image's /mnt is on /, so there the image's own
-        # 3 GiB swap file is all there is. Never on device-mapper either
-        # (give-swap). Swap is a cushion, not a budget: a host paging hard
-        # stalls the runner (docs/flakes.md).
+        # Tops up to 8 GiB, so the lib tests' peak pages out instead of
+        # filling memory: on a separate /mnt scratch disk when there is one,
+        # otherwise on /. The 24.04 image's /mnt is on /, and with only its
+        # own 3 GiB swap file this job lost its runner four times on 3 Dec
+        # 2026 at the instrumented build's peak; the passing run on the same
+        # commit got down to 1.1 GB of available memory with 1.5 GB paged
+        # out (#2622). / had 34 GB free at that run's lowest point, so 5 GiB
+        # more swap there still leaves the coverage run plenty (a 5 GB swap
+        # file filled / once, when the disk was smaller). give-swap uses
+        # zram on a device-mapper root. Swap is a cushion, not a budget: a
+        # host paging hard stalls the runner (docs/flakes.md).
         run: |
-          if ! mountpoint -q /mnt; then
-            echo "no separate /mnt: keeping the image's swap, sparing /"
-          else
+          if mountpoint -q /mnt; then
             scripts/ci/give-swap 8388608 /mnt
+          else
+            scripts/ci/give-swap 8388608 /
           fi
           free -h
           swapon --show
@@ -457,6 +503,13 @@ jobs:
         with:
           shared-key: linux-debug
           save-if: false
+      - name: Give the build swap
+        # The nightly-signing step below builds the lib tests, which peak at
+        # about 15.6 GB, and a runner with no swap lost this job to it on
+        # 1 Dec (#2622). give-swap uses zram on a device-mapper root.
+        run: |
+          scripts/ci/give-swap 8388608 /
+          swapon --show
       - name: Doctests
         run: make test-doc
       # A train's nightly build trusts the nightly key instead of every
@@ -522,9 +575,9 @@ jobs:
         # heavy step below takes back the default with `choom -n 0`.
         run: scripts/ci/protect-runner "$RUNNER_TEMP/runner-pids"
       - name: Give the build swap
-        # Tops up to 8 GiB on /, which is /dev/root on these runners;
-        # give-swap refuses a device-mapper snapshot, where paging froze a
-        # 26.04 host.
+        # Tops up to 8 GiB on /, which is /dev/root on most of these
+        # runners. give-swap puts no swap file on a device-mapper snapshot,
+        # where paging froze a 26.04 host, and uses zram there instead.
         run: |
           scripts/ci/give-swap 8388608 /
           free -h
@@ -706,7 +759,11 @@ jobs:
         # /dev/mapper/cow-root, a dm-snapshot, and no swap: a swap file
         # there froze the host for 34 minutes on 20 Nov (run 44648854969),
         # so give-swap adds none on device-mapper, and the Makefile's
-        # test-linux target keeps the build's peak to one big rustc.
+        # test-linux target keeps the build's peak to one big rustc. That
+        # one rustc grew to 15 GB, and on 1 Dec the kernel killed it three
+        # times on cow-root runners, while runners with swap paged 1 to
+        # 2.5 GB out and passed (#2622). So on device-mapper give-swap adds
+        # zram, swap kept compressed in memory, which never touches the disk.
         run: |
           scripts/ci/give-swap 8388608 /
           free -h
@@ -1078,6 +1135,13 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang libbpf-dev llvm
+      - name: Give the build swap
+        # make test-s3 builds the lib tests, which peak at about 15.6 GB; this
+        # job's runner was terminated mid-compile in wave 9's and wave 10's
+        # merge-queue runs on 1 and 2 Dec (#2622).
+        run: |
+          scripts/ci/give-swap 8388608 /
+          swapon --show
       - name: Export logs and round-trip a council backup through SeaweedFS
         run: make test-s3
 
@@ -1088,7 +1152,7 @@ jobs:
     # always reports, so a skipped owner can never stand in for a pass. A
     # closed PR's run has nothing to report.
     name: ignored-test evidence
-    needs: [changes, ci-policy, lint, minimum-rust, source-bundle, portable, doctests, linux, linux-next, build-tests, cluster, acceptance, contract-boundaries, macos, benchmarks, task-array-benchmarks, s3]
+    needs: [changes, appliance, ci-policy, lint, minimum-rust, source-bundle, portable, doctests, linux, linux-next, build-tests, cluster, acceptance, contract-boundaries, macos, benchmarks, task-array-benchmarks, s3]
     if: ${{ always() && github.event.action != 'closed' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

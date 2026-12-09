@@ -1,6 +1,6 @@
 # Research: a fleet control plane for Reliaburger appliances
 
-*Research note, 28 September 2026. Docs only, no product code. It builds on the appliance OS research ([`2026-09-26-research-appliance-os.md`](2026-09-26-research-appliance-os.md), draft PR #218) and the S1 image work (`feat/appliance-image`, draft PR #259). Repo facts come from `main` at `087d882f`. External facts come from primary sources fetched today; the URLs are in the Sources section. **[unverified]** marks a claim nobody has confirmed from a primary source. **[inference]** marks my own reading of code or docs.*
+*Research note, 28 September 2026. Docs only, no product code. It builds on the appliance OS research ([`2026-09-26-research-appliance-os.md`](archive/2026-09-26-research-appliance-os.md), draft PR #218) and the S1 image work (`feat/appliance-image`, draft PR #259). Repo facts come from `main` at `087d882f`. External facts come from primary sources fetched today; the URLs are in the Sources section. **[unverified]** marks a claim nobody has confirmed from a primary source. **[inference]** marks my own reading of code or docs.*
 
 > **Status: complete; maintainer decisions recorded (28 September 2026, [§15a](#15a-decisions-28-september-2026)).** Branch `research/fleet-control-plane`, based on `research/appliance-os`. The fleet control plane is **not** part of 0.3.0 ("Bare metal in an hour"); it's a later release. 0.3.0 ships the appliance claim flow, designed so the fleet can extend it later.
 

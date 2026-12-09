@@ -418,7 +418,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return Ok(());
         }
         if self.lapsed_view.is_none() {
-            eprintln!(
+            crate::diag!(
                 "bun: the leader hasn't answered for {}s; routing only to this node's own \
                  backends until it does",
                 crate::onion::lease::CONSUMER_VIEW_LEASE.as_secs()
@@ -490,7 +490,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.view_lease.renew(requested_at_ns);
         if let Err(error) = self.sync_view_lease_kernel().await {
             // The kernel keeps its older expiry, so it fences early: safe.
-            eprintln!("bun: cannot extend the kernel's view lease: {error}");
+            crate::diag!("bun: cannot extend the kernel's view lease: {error}");
         }
     }
 
@@ -924,7 +924,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let Some(answer) = answer else {
             // A local republication; a later turn tries again.
             if let Err(error) = result {
-                eprintln!("bun: consumer view refresh awaits retry: {error}");
+                crate::diag!("bun: consumer view refresh awaits retry: {error}");
                 self.consumer_view_stale = true;
             }
             return;
@@ -940,7 +940,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 } else {
                     // Capacity or candidate refusal must not starve
                     // already-proven receipts needed to free capacity.
-                    eprintln!("bun: consumer publication awaits retry: {error}");
+                    crate::diag!("bun: consumer publication awaits retry: {error}");
                     Ok(retry)
                 }
             }
@@ -1013,7 +1013,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // Skip, never refuse: one app's invalid route must not hold back the
         // view every other app's discovery and ingress depend on (#700).
         if let Err(error) = table.rebuild(&map, &routes) {
-            eprintln!("wrapper: consumer view skipped invalid routes: {error}");
+            crate::diag!("wrapper: consumer view skipped invalid routes: {error}");
         }
         // One hold of the kernel lock for the whole view (#1622).
         let ids: Vec<_> = services
@@ -1154,7 +1154,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             // Installing the local part journals nothing.
             match self.fence_lapsed_view().await {
                 Ok(()) => self.consumer_view_stale = false,
-                Err(error) => eprintln!("bun: consumer view refresh awaits retry: {error}"),
+                Err(error) => crate::diag!("bun: consumer view refresh awaits retry: {error}"),
             }
             return;
         }

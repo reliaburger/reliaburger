@@ -213,7 +213,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             && pending.fence_on_failure
         {
             if first_attempt {
-                eprintln!("bun: stop of {namespace}/{app_name} failed, fencing execution: {error}");
+                crate::diag!(
+                    "bun: stop of {namespace}/{app_name} failed, fencing execution: {error}"
+                );
             }
             // The fence's runtime work runs off the loop (#393). Nobody hears
             // about the stop until the fence holds, so a caller that sees
@@ -425,6 +427,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         for id in &instances {
             self.sidecars.cancel_relaunches(id);
         }
+        // A later deploy starts or rolls these replicas afresh, and a fresh
+        // deploy reuses their ids (#2610).
+        self.forget_outdated_instances(app_name, namespace);
 
         Ok(AppStop {
             instances,

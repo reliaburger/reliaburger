@@ -12,7 +12,7 @@
 /// pre-failover reports can't satisfy reconstruction coverage or feed the
 /// scheduler. Entries are evicted when gossip declares their node gone or
 /// when they age past `EVICTION_MULTIPLIER` stale windows.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,8 +75,9 @@ pub struct AggregatedState {
     /// Latest report from each worker node.
     pub reports: HashMap<NodeId, StateReport>,
     /// Nodes whose last report was *received* longer ago than
-    /// `stale_report_timeout` (receive time, not sender wall clock).
-    pub stale_nodes: Vec<NodeId>,
+    /// `stale_report_timeout` (receive time, not sender wall clock). A set,
+    /// because every placement poll asks it about one node (#1412).
+    pub stale_nodes: HashSet<NodeId>,
     /// When each node in `stale_nodes` went stale: the last time this
     /// leadership epoch heard from it, or for a node it never heard from,
     /// when it started listening, plus `stale_report_timeout`. The leader
@@ -93,12 +94,18 @@ pub struct AggregatedState {
 impl AggregatedState {
     /// Whether this exact published report still has receive-time provenance.
     pub fn report_is_fresh(&self, node: &NodeId) -> bool {
+        self.report_is_fresh_at(node, Instant::now())
+    }
+
+    /// [`Self::report_is_fresh`] as of `now`, so a caller that asks about
+    /// many nodes reads the clock once.
+    pub fn report_is_fresh_at(&self, node: &NodeId, now: Instant) -> bool {
         self.reports.contains_key(node)
             && !self.stale_nodes.contains(node)
             && self
                 .receive_deadlines
                 .get(node)
-                .is_some_and(|deadline| *deadline > Instant::now())
+                .is_some_and(|deadline| *deadline > now)
     }
 }
 
@@ -265,7 +272,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
                         // else is a bug worth a loud log, not a silent
                         // stop (CP10).
                         if !self.shutdown.is_cancelled() {
-                            eprintln!("report aggregator: transport closed unexpectedly");
+                            crate::diag!("report aggregator: transport closed unexpectedly");
                         }
                         break;
                     };
@@ -318,7 +325,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
                 {
                     self.rollups_dropped += 1;
                     if self.rollups_dropped.is_power_of_two() {
-                        eprintln!(
+                        crate::diag!(
                             "report aggregator: rollup ingest queue full; {} rollup(s) dropped so far",
                             self.rollups_dropped
                         );
@@ -372,7 +379,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
                 if authenticated == claimed {
                     true
                 } else {
-                    eprintln!(
+                    crate::diag!(
                         "report aggregator: dropping report for {claimed:?} from a peer \
                          authenticated as {authenticated:?} (identity mismatch)"
                     );
@@ -517,7 +524,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
         let epoch = self.current_epoch();
 
         let mut reports = HashMap::new();
-        let mut stale_nodes: Vec<_> = self
+        let mut stale_nodes: HashSet<NodeId> = self
             .report_freshness
             .iter()
             .filter(|(_, received)| {
@@ -525,17 +532,13 @@ impl<T: ReportingTransport> ReportAggregator<T> {
             })
             .map(|(node, _)| node.clone())
             .collect();
-        let mut stale_set: std::collections::HashSet<NodeId> =
-            stale_nodes.iter().cloned().collect();
         for (node_id, entry) in &self.entries {
             if entry.epoch != epoch {
                 continue; // a previous leadership epoch — not current truth
             }
             reports.insert(node_id.clone(), entry.report.clone());
-            if now.duration_since(entry.received_at) > stale_timeout
-                && stale_set.insert(node_id.clone())
-            {
-                stale_nodes.push(node_id.clone());
+            if now.duration_since(entry.received_at) > stale_timeout {
+                stale_nodes.insert(node_id.clone());
             }
         }
 

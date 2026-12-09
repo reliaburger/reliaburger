@@ -36,6 +36,8 @@ pub struct Paths {
     /// (`super::claim`). `None` runs no claim server: no seed then means
     /// bun runs standalone.
     pub claim_dir: Option<PathBuf>,
+    /// `/etc/hostname`: a prepared node is named after its node (#2604).
+    pub hostname_file: PathBuf,
 }
 
 impl Paths {
@@ -48,6 +50,7 @@ impl Paths {
             stick_wait: Duration::from_secs(10),
             net_dir: PathBuf::from("/sys/class/net"),
             claim_dir: Some(PathBuf::from("/var/lib/reliaburger/claim")),
+            hostname_file: PathBuf::from("/etc/hostname"),
         }
     }
 
@@ -164,6 +167,8 @@ impl std::fmt::Display for Source {
 pub async fn run(paths: &Paths) -> Result<Step, PrepareError> {
     if Disk::read(paths).node_toml {
         say("node.toml is in place");
+        // BLOCKING-OK: appliance prepare: its own process, one step at a time before bun starts, with nothing else on its runtime
+        name_host(paths);
         // A power cut can land between writing node.toml and clearing the
         // claimed seed below, so clear it here too.
         clear_claimed_seed(paths).await;
@@ -190,6 +195,8 @@ pub async fn run(paths: &Paths) -> Result<Step, PrepareError> {
         match (step, &seed) {
             (Step::Done, _) => {
                 say("node.toml is in place");
+                // BLOCKING-OK: appliance prepare: its own process, one step at a time before bun starts, with nothing else on its runtime
+                name_host(paths);
                 clear_claimed_seed(paths).await;
                 if let (Some(Source::Stick { file }), Some(Seed::V1 { config, .. })) =
                     (&source, &seed)
@@ -734,6 +741,60 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Resu
     std::fs::rename(&temporary, path)
 }
 
+/// `node` as a host name: a DNS label of 1–63 letters, digits and
+/// hyphens, with no hyphen at either end, in lower case. `None` if it
+/// isn't one.
+fn host_name(node: &str) -> Option<String> {
+    let valid = (1..=63).contains(&node.len())
+        && node.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !node.starts_with('-')
+        && !node.ends_with('-');
+    valid.then(|| node.to_ascii_lowercase())
+}
+
+/// Name the machine after its node, from `node.toml`, instead of the
+/// image's `reliaburger`, so SSH prompts, logs and DHCP leases say which
+/// node it is (#2604). `/etc/hostname` keeps it for the boots after;
+/// on the machine itself the running kernel takes it now too. Best effort:
+/// a node that can't be renamed still starts. Prepare runs it when it
+/// writes `node.toml`, and bun on every start on an appliance, so nodes
+/// claimed before this get their names too. Blocking.
+pub fn name_host(paths: &Paths) {
+    let node = std::fs::read_to_string(paths.node_toml())
+        .ok()
+        .and_then(|text| crate::config::node::NodeConfig::parse(&text).ok())
+        .and_then(|config| config.node.name);
+    let Some(node) = node else {
+        return;
+    };
+    let Some(name) = host_name(&node) else {
+        say(&format!(
+            "node name {node:?} isn't a valid host name; keeping this one"
+        ));
+        return;
+    };
+    let line = format!("{name}\n");
+    if std::fs::read_to_string(&paths.hostname_file)
+        .ok()
+        .as_deref()
+        != Some(line.as_str())
+    {
+        if let Err(error) = write_atomic(&paths.hostname_file, line.as_bytes(), 0o644) {
+            say(&format!(
+                "can't write {}: {error}",
+                paths.hostname_file.display()
+            ));
+            return;
+        }
+        say(&format!("host name is now {name}"));
+    }
+    if paths.config_dir == Path::new(super::seed::CONFIG_DIR)
+        && let Err(error) = nix::unistd::sethostname(&name)
+    {
+        say(&format!("can't set the host name to {name}: {error}"));
+    }
+}
+
 /// A seed's `authorized_keys` (the lab image only: it has sshd) becomes
 /// root's, and starts sshd.
 fn install_ssh_key(paths: &Paths) {
@@ -758,7 +819,7 @@ fn run_command(program: &str, args: &[&str]) -> bool {
 
 /// Console lines carry the prefix the boot test and the lab grep for.
 fn say(message: &str) {
-    println!("reliaburger: {message}");
+    crate::diag_stdout!("reliaburger: {message}");
 }
 
 #[cfg(test)]
@@ -853,6 +914,38 @@ mod tests {
             stick_wait: Duration::ZERO,
             net_dir: dir.join("net"),
             claim_dir: None,
+            hostname_file: dir.join("hostname"),
+        }
+    }
+
+    /// Every appliance image is named `reliaburger`, which made SSH
+    /// prompts, logs and DHCP leases useless for telling nodes apart
+    /// (#2604). A node takes its name from its config, on the boot that
+    /// writes it and on every boot after.
+    #[tokio::test]
+    async fn a_prepared_node_is_named_after_its_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(&paths.hostname_file, "reliaburger\n").unwrap();
+        std::fs::write(
+            paths.config_dir.join("node.toml"),
+            "[node]\nname = \"wyse-2\"\n",
+        )
+        .unwrap();
+        assert_eq!(run(&paths).await.unwrap(), Step::Done);
+        assert_eq!(
+            std::fs::read_to_string(&paths.hostname_file).unwrap(),
+            "wyse-2\n"
+        );
+    }
+
+    #[test]
+    fn only_a_valid_host_name_is_taken() {
+        assert_eq!(host_name("wyse-2").as_deref(), Some("wyse-2"));
+        assert_eq!(host_name("Wyse-2").as_deref(), Some("wyse-2"));
+        for bad in ["", "-wyse", "wyse-", "wyse_2", "wyse.lab", &"a".repeat(64)] {
+            assert_eq!(host_name(bad), None, "{bad:?}");
         }
     }
 
@@ -893,6 +986,10 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&paths.hostname_file).unwrap(),
+            "home-1\n"
+        );
         // A second boot changes nothing.
         assert_eq!(run(&paths).await.unwrap(), Step::Done);
     }

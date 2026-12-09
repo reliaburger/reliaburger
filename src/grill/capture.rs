@@ -147,7 +147,7 @@ pub async fn follow_capture<Checked>(
                 let lost = capture_gone(&readers).await || watch.check_failed(Instant::now());
                 if lost {
                     let file = readers[0].file().map(Path::display);
-                    eprintln!(
+                    crate::diag!(
                         "ketchup: no longer following {}: {error}",
                         file.map_or_else(|| "a capture".to_string(), |file| file.to_string())
                     );

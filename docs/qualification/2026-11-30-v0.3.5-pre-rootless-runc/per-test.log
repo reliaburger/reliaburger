@@ -1,0 +1,22 @@
+start 2026-11-30T14:15:48Z as miko uid=501 commit=51bbd2162c82f60fc433aa85c2e564684949f638
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+────────────
+ Nextest run ID 4946a458-c4d6-4493-b1d6-73a15555e3d3 with nextest profile: default
+    Starting 12 tests across 44 binaries (11178 tests skipped)
+        PASS [  11.624s] ( 1/12) reliaburger::owned_rootless caller_death_during_rootless_helper_startup_cannot_release_the_payload_later
+        PASS [   1.031s] ( 2/12) reliaburger::owned_rootless helper_refuses_a_container_belonging_to_a_different_live_owner
+        PASS [   0.002s] ( 3/12) reliaburger::owned_rootless owned_rootless_fixture
+        PASS [  12.814s] ( 4/12) reliaburger::oci_crash normal_rootless_bun_cleanup_leaves_no_network_helper_behind
+        PASS [   0.602s] ( 5/12) reliaburger::owned_rootless rootless_caller_death_recovers_without_an_adoption_record
+        PASS [   0.012s] ( 6/12) reliaburger::owned_rootless rootless_cluster_refuses_before_ownership_recovery_for_every_selection
+        PASS [   0.737s] ( 7/12) reliaburger::owned_rootless rootless_helper_dying_while_its_readiness_is_probed_is_replaced
+        PASS [   0.791s] ( 8/12) reliaburger::owned_rootless rootless_helper_that_keeps_dying_is_reported_then_recovers
+        PASS [   2.185s] ( 9/12) reliaburger::owned_rootless rootless_pid_answers_while_state_reads_hold_the_instance
+        PASS [   0.477s] (10/12) reliaburger::owned_rootless rootless_port_and_launcher_survive_recovery_and_helper_replacement
+        PASS [   0.151s] (11/12) reliaburger::owned_rootless rootless_short_job_has_network_before_its_first_instruction
+        PASS [  23.411s] (12/12) reliaburger::oci_crash normal_rootless_bun_recovers_owned_forward_and_discovery
+────────────
+     Summary [  36.253s] 12 tests run: 12 passed, 11178 skipped
+exit=0 end 2026-11-30T14:16:25Z

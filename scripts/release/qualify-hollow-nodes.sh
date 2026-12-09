@@ -9,7 +9,7 @@
 #
 # Usage:
 #   scripts/release/qualify-hollow-nodes.sh [--sizes 100,500,1000] [--out DIR]
-#       [--steady SECS] [--churn FRACTION] [--max-load L]
+#       [--steady SECS] [--churn FRACTION] [--max-load L] [--ports LOW-HIGH]
 #
 #   --sizes     hollow nodes per run, comma-separated (default 100,500,1000)
 #   --out       where the JSON reports go (default target/hollow-nodes)
@@ -19,6 +19,13 @@
 #   --max-load  don't start a size while the one-minute load average is over
 #               this, and stop a run that goes over it (default 40). The
 #               host is usually shared; a busy host measures itself
+#   --ports     the port range hollow nodes take their ports from (default
+#               31000-47000), to keep clear of another process on a shared
+#               host that binds ports in it
+#
+# Applies are sent and timed by a client in a process of its own, and each
+# report records how late the fleet process's runtime woke a 50 ms sleep
+# (#1412): a saturated fleet shows up there, not as a slow council.
 #
 # The harness builds with the `hollow` Cargo profile: optimised, like a
 # release, but with more codegen units, and never shipped.
@@ -32,6 +39,7 @@ out=target/hollow-nodes
 steady=60
 churn=0.1
 max_load=40
+ports=
 while [ "$#" -gt 0 ]; do
     case $1 in
         --sizes) sizes=${2:?}; shift 2 ;;
@@ -39,6 +47,7 @@ while [ "$#" -gt 0 ]; do
         --steady) steady=${2:?}; shift 2 ;;
         --churn) churn=${2:?}; shift 2 ;;
         --max-load) max_load=${2:?}; shift 2 ;;
+        --ports) ports=${2:?}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; fail "unknown option $1" ;;
     esac
@@ -63,6 +72,9 @@ wait_for_quiet_host() {
     done
 }
 
+if [ -n "$ports" ]; then
+    export RELIABURGER_HOLLOW_PORTS=$ports
+fi
 mkdir -p "$out"
 cargo test --profile hollow --test hollow_nodes --no-run
 

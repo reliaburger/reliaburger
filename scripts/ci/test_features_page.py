@@ -16,6 +16,7 @@ MINIMAL = """\
 release = "0.2.7"
 released = "7 November 2026"
 reviewed = "7 November 2026"
+review = "docs/qualification/2026-11-07-features-review.md"
 
 [milestones]
 "0.3.0" = 6
@@ -99,6 +100,13 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(features_page.SchemaError, "at least one path"):
             catalogue(broken('docs = ["guide.md#install-it"]', "docs = []"))
 
+    def test_the_review_record_key_is_accepted(self):
+        # `review` names the review's record in docs/qualification/ (#2548).
+        # MINIMAL carries one (#2552); check_review says whether it's right.
+        self.assertEqual(catalogue().review, "docs/qualification/2026-11-07-features-review.md")
+        with self.assertRaisesRegex(features_page.SchemaError, "unknown top-level keys"):
+            catalogue(broken('reviewed = "7 November 2026"\n', 'reviewed = "7 November 2026"\nreviewer = "me"\n'))
+
     def test_unknown_keys_are_refused(self):
         with self.assertRaisesRegex(features_page.SchemaError, "unknown keys"):
             catalogue(broken('since = "0.1.0"\n', 'since = "0.1.0"\nowner = "me"\n'))
@@ -152,6 +160,118 @@ class DocsLinkTests(unittest.TestCase):
         self.assertIn("gone.md doesn't exist", problems[1])
 
 
+class InstallerTests(unittest.TestCase):
+    """`release` must be the release the public installer installs (#2552)."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.repo = Path(self.directory.name)
+        (self.repo / "docs/website").mkdir(parents=True)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def installer(self, default):
+        (self.repo / "docs/website/install.sh").write_text(
+            f"  version=${{RELIABURGER_VERSION:-{default}}}\n", encoding="utf-8"
+        )
+
+    def test_the_installer_default_is_read_from_install_sh(self):
+        self.installer("v0.2.7")
+        self.assertEqual(features_page.installer_release(self.repo), "0.2.7")
+
+    def test_a_release_the_installer_does_not_install_is_a_problem(self):
+        self.installer("v0.2.8")
+        problems = features_page.check_installer(catalogue(), self.repo)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("0.2.8", problems[0])
+        self.assertIn("0.2.7", problems[0])
+
+    def test_the_installed_release_passes(self):
+        self.installer("v0.2.7")
+        self.assertEqual(features_page.check_installer(catalogue(), self.repo), [])
+
+    def test_an_installer_without_a_default_is_a_problem(self):
+        (self.repo / "docs/website/install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        problems = features_page.check_installer(catalogue(), self.repo)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("RELIABURGER_VERSION", problems[0])
+
+    def test_check_reports_a_release_the_installer_does_not_install(self):
+        self.installer("v0.2.8")
+        (self.repo / "guide.md").write_text(GUIDE, encoding="utf-8")
+        (self.repo / "docs/features.toml").write_text(MINIMAL, encoding="utf-8")
+        problems = features_page.check(self.repo)
+        self.assertTrue(any("0.2.8" in problem for problem in problems), problems)
+
+
+class ReviewRecordTests(unittest.TestCase):
+    """`reviewed` moves only with a review, and the review leaves a record
+    under docs/qualification/ named for its date. Releases had moved
+    `reviewed` with `released` and nobody re-read the rows (#2552)."""
+
+    RECORD = "docs/qualification/2026-11-07-features-review.md"
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.repo = Path(self.directory.name)
+        (self.repo / "docs/qualification").mkdir(parents=True)
+        (self.repo / self.RECORD).write_text("# Features review\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def problems(self, text=MINIMAL):
+        return features_page.check_review(catalogue(text), self.repo)
+
+    def test_a_review_with_its_record_passes(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_a_catalogue_without_a_review_record_is_a_problem(self):
+        problems = self.problems(broken(f'review = "{self.RECORD}"\n', ""))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("`review`", problems[0])
+
+    def test_a_review_record_that_does_not_exist_is_a_problem(self):
+        gone = "docs/qualification/2026-11-07-gone.md"
+        problems = self.problems(broken(self.RECORD, gone))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"{gone} doesn't exist", problems[0])
+
+    def test_a_review_record_outside_qualification_is_a_problem(self):
+        (self.repo / "2026-11-07-features-review.md").write_text("x", encoding="utf-8")
+        problems = self.problems(broken(self.RECORD, "2026-11-07-features-review.md"))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("docs/qualification/", problems[0])
+
+    def test_a_review_record_whose_name_has_no_date_is_a_problem(self):
+        undated = "docs/qualification/features-review.md"
+        (self.repo / undated).write_text("x", encoding="utf-8")
+        problems = self.problems(broken(self.RECORD, undated))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("YYYY-MM-DD", problems[0])
+
+    def test_a_review_record_dated_other_than_reviewed_is_a_problem(self):
+        problems = self.problems(broken('reviewed = "7 November 2026"', 'reviewed = "8 November 2026"'))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertEqual(
+            problems[0],
+            f"reviewed says 8 November 2026 but the review record {self.RECORD} "
+            "is dated 7 November 2026; a review moves both",
+        )
+
+    def test_check_reports_a_missing_review_record(self):
+        (self.repo / "docs/website").mkdir(parents=True)
+        (self.repo / "docs/website/install.sh").write_text(
+            "  version=${RELIABURGER_VERSION:-v0.2.7}\n", encoding="utf-8"
+        )
+        (self.repo / "guide.md").write_text(GUIDE, encoding="utf-8")
+        (self.repo / "docs/features.toml").write_text(MINIMAL, encoding="utf-8")
+        (self.repo / self.RECORD).unlink()
+        problems = features_page.check(self.repo)
+        self.assertTrue(any("doesn't exist" in problem for problem in problems), problems)
+
+
 class PageTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -177,6 +297,38 @@ class PageTests(unittest.TestCase):
         self.assertIn("Needs <code>lima</code>.", row)
         self.assertIn('href="https://github.com/reliaburger/reliaburger/issues/10">#10<', row)
         self.assertIn("/blob/v0.2.7/guide.md#install-it", row)
+
+    def test_a_row_shows_its_evidence_under_the_restrictions(self):
+        row = self.page[self.page.index('<tr id="cluster-laptop-cluster">') :]
+        row = row[: row.index("</tr>")]
+        self.assertIn(
+            '<td>Needs <code>lima</code>.<p class="evidence"><strong>Evidence:</strong> The staged install.</p></td>',
+            row,
+        )
+
+    def test_a_row_with_no_restrictions_still_shows_its_evidence(self):
+        row = self.page[self.page.index('<tr id="cluster-bare-metal">') :]
+        row = row[: row.index("</tr>")]
+        self.assertIn('<td>None listed<p class="evidence"><strong>Evidence:</strong> Roadmap.</p></td>', row)
+
+    def test_evidence_is_escaped_with_code_spans(self):
+        loaded = catalogue(broken('evidence = "The staged install."', 'evidence = "Ran `make <x>` & passed."'))
+        page = features_page.render(loaded, self.repo)
+        self.assertIn("<strong>Evidence:</strong> Ran <code>make &lt;x&gt;</code> &amp; passed.</p>", page)
+
+    def test_the_page_links_its_review_record_near_the_top(self):
+        link = (
+            'Reviewed on 7 November 2026: <a href="https://github.com/reliaburger/reliaburger/blob/main/'
+            'docs/qualification/2026-11-07-features-review.md">review record</a>'
+        )
+        self.assertIn(link, self.page)
+        self.assertLess(self.page.index(link), self.page.index('<section id="statuses">'))
+
+    def test_a_page_without_a_review_record_names_only_the_date(self):
+        loaded = catalogue(broken('review = "docs/qualification/2026-11-07-features-review.md"\n', ""))
+        page = features_page.render(loaded, self.repo)
+        self.assertIn("Reviewed on 7 November 2026.", page)
+        self.assertNotIn("review record</a>", page)
 
     def test_a_planned_row_links_its_milestone(self):
         self.assertIn(

@@ -1382,7 +1382,7 @@ pub fn spawn_local_lease_reaper(
                 if let Err(error) =
                     cleanup_local_lease(&store, &cmd_tx, jobs.as_deref(), &lease_id, None).await
                 {
-                    eprintln!("bun: test lease {lease_id} cleanup deferred: {error}");
+                    crate::diag!("bun: test lease {lease_id} cleanup deferred: {error}");
                 }
             }
         }
@@ -1421,7 +1421,7 @@ pub fn spawn_cluster_lease_reaper(
             for lease in leases.values().filter(|lease| {
                 lease.expires_at_unix_ms <= now && matches!(lease.state, TestLeaseState::Active)
             }) {
-                eprintln!(
+                crate::diag!(
                     "bun: test lease {} expired {} ms ago; reclaiming it and everything it holds",
                     lease.lease_id,
                     now - lease.expires_at_unix_ms
@@ -1431,7 +1431,7 @@ pub fn spawn_cluster_lease_reaper(
                 if let Err(error) = cleanup_cluster_lease(&council, &lease_id, None).await
                     && !matches!(error, LeaseError::CleanupPending)
                 {
-                    eprintln!("bun: cluster test lease {lease_id} cleanup deferred: {error}");
+                    crate::diag!("bun: cluster test lease {lease_id} cleanup deferred: {error}");
                 }
             }
         }

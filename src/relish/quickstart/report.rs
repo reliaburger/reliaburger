@@ -240,6 +240,23 @@ impl SetupReport {
     }
 }
 
+impl SetupReport {
+    /// Add `warning`, about `RELIABURGER_*` variables that override the
+    /// context setup saved (#2595), for JSON and YAML. The caller prints it
+    /// on stderr in every format, so the human summary leaves it out rather
+    /// than say it twice.
+    pub fn with_override_warning(
+        mut self,
+        warning: Option<String>,
+        output: crate::relish::output::OutputFormat,
+    ) -> Self {
+        if output != crate::relish::output::OutputFormat::Human {
+            self.warnings.extend(warning);
+        }
+        self
+    }
+}
+
 impl fmt::Display for SetupReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "cluster {} ready in {:.1}s", self.cluster, self.seconds)?;
@@ -329,6 +346,7 @@ mod tests {
             ingress_port: 18080,
             registry_port: 15050,
             ssh: ssh.iter().map(|target| target.parse().unwrap()).collect(),
+            profile: crate::config::node::NodeProfile::Standard,
         };
         let mut operation = Operation::open(root, &spec).unwrap();
         // Real names carry the operation's random identifier.
@@ -388,6 +406,17 @@ mod tests {
                 ),
             }),
         })
+    }
+
+    #[test]
+    fn variables_overriding_the_new_context_are_a_json_warning() {
+        let warning = Some("RELIABURGER_TOKEN is set".to_string());
+        let json = laptop_report().with_override_warning(warning.clone(), OutputFormat::Json);
+        assert_eq!(json.warnings, vec!["RELIABURGER_TOKEN is set".to_string()]);
+        // People read it on stderr, so the summary doesn't repeat it.
+        let human = laptop_report().with_override_warning(warning, OutputFormat::Human);
+        assert!(human.warnings.is_empty());
+        assert!(!human.to_string().contains("RELIABURGER_TOKEN"));
     }
 
     #[test]

@@ -162,6 +162,24 @@ struct RunOptions {
     args: Vec<String>,
 }
 
+/// `relish setup --profile`: what each node is sized for (#2561).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SetupProfile {
+    /// 2 GiB of memory or more.
+    Standard,
+    /// 1 GiB of memory.
+    Lite,
+}
+
+impl From<SetupProfile> for reliaburger::config::node::NodeProfile {
+    fn from(profile: SetupProfile) -> Self {
+        match profile {
+            SetupProfile::Standard => Self::Standard,
+            SetupProfile::Lite => Self::Lite,
+        }
+    }
+}
+
 // `relish setup`, boxed to keep the generated `Command` parser
 // small (see `AuditOptions`).
 #[derive(clap::Args)]
@@ -204,6 +222,10 @@ struct SetupOptions {
     /// Also print every setup step's timing (always saved as timings.json).
     #[arg(long, requires = "quickstart")]
     timings: bool,
+    /// What each node is sized for: `standard` (2 GiB), or `lite` for 1 GiB
+    /// VMs or machines, with coarser metrics.
+    #[arg(long, requires = "managed", value_enum, default_value_t = SetupProfile::Standard)]
+    profile: SetupProfile,
     /// Remove the cluster from the --ssh machines instead, and this
     /// machine's state for it. Asks first, unless --yes.
     #[arg(
@@ -1615,7 +1637,7 @@ enum ImageAction {
         #[arg(long)]
         all: bool,
         /// Channel to read instead of the published one.
-        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL)]
+        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL, value_parser = reliaburger::relish::image::parse_channel_url)]
         channel: String,
         /// Check the channel against this Ed25519 public key (PEM) instead
         /// of the release keys, such as a CI lab build's
@@ -1657,7 +1679,7 @@ enum OsAction {
     /// Each node's OS version, and the newest release.
     List {
         /// Channel to read instead of the published one.
-        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL)]
+        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL, value_parser = reliaburger::relish::image::parse_channel_url)]
         channel: String,
         /// Check the channel against this Ed25519 public key (PEM) instead
         /// of the release keys, such as a CI lab build's
@@ -1672,7 +1694,7 @@ enum OsAction {
         /// The version (default: the newest release).
         version: Option<String>,
         /// Channel the nodes read the release from.
-        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL)]
+        #[arg(long, default_value = reliaburger::relish::image::CHANNEL_URL, value_parser = reliaburger::relish::image::parse_channel_url)]
         channel: String,
         /// Check the channel and the release's SHA256SUMS against this
         /// Ed25519 public key (PEM) instead of the release keys, such as a
@@ -2620,6 +2642,7 @@ async fn main() -> ExitCode {
     reliaburger::relish::client::set_cli_token(cli.token.clone());
     reliaburger::relish::client::set_cli_ca_cert(cli.ca_cert.clone());
     let endpoint = reliaburger::relish::client::set_cli_endpoint(cli.endpoint.clone());
+    reliaburger::relish::client::record_environment();
     if let Some(Command::Agent(options)) = &cli.command {
         return run_agent(options, endpoint.err()).await;
     }
@@ -4007,6 +4030,7 @@ async fn main() -> ExitCode {
                 development_binaries,
                 release_mirror,
                 timings,
+                profile,
                 remove,
                 yes,
                 ref dir,
@@ -4050,6 +4074,7 @@ async fn main() -> ExitCode {
                             ingress_port: ingress_port.unwrap_or(18080),
                             development_binaries,
                             release_mirror,
+                            profile: profile.into(),
                             output: cli.output,
                         },
                     )
@@ -4069,6 +4094,7 @@ async fn main() -> ExitCode {
                         development_binaries,
                         release_mirror,
                         timings,
+                        profile: profile.into(),
                         output: cli.output,
                     },
                 )
@@ -4491,6 +4517,13 @@ fn finish(result: Result<(), reliaburger::relish::RelishError>) -> ExitCode {
 fn report(error: &reliaburger::relish::RelishError) {
     use reliaburger::relish::{RelishError, UnreachableCause};
     eprintln!("error: {error}");
+    // A 401 while RELIABURGER_* variables override the saved context is
+    // most often a shell still set up for another cluster (#2595).
+    if matches!(error, RelishError::ApiError { status: 401, .. })
+        && let Some(hint) = reliaburger::relish::client::auth_failure_hint()
+    {
+        eprintln!("{hint}");
+    }
     if matches!(
         error,
         RelishError::AgentUnreachable {
@@ -4684,6 +4717,37 @@ mod tests {
             output: cli.output,
             token: cli.token,
         })
+    }
+
+    #[test]
+    fn an_empty_channel_is_refused_at_parse_time() {
+        // `--channel "$channel"` with the variable unset (#2604) printed
+        // "error: : builder error" once the request was built.
+        for args in [
+            &["relish", "os", "upgrade", "--channel", ""][..],
+            &["relish", "os", "list", "--channel", " "],
+            &["relish", "image", "download", "--channel", ""],
+        ] {
+            let error = match Cli::try_parse_from(args) {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("{args:?} parsed"),
+            };
+            assert!(error.contains("--channel"), "{error}");
+        }
+        assert!(Cli::try_parse_from(["relish", "os", "upgrade"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "relish",
+                "os",
+                "upgrade",
+                "--channel",
+                "http://192.168.105.2:8000/os-channel/os-channel.json"
+            ])
+            .is_ok()
+        );
+        // URL syntax is the HTTP client's to judge: the manual's snippets
+        // pass `--channel "$channel"`, which the doc-snippet test parses as is.
+        assert!(Cli::try_parse_from(["relish", "os", "list", "--channel", "$channel"]).is_ok());
     }
 
     #[test]
@@ -6268,6 +6332,36 @@ mod tests {
             args.extend(flag);
             assert!(parse(&args).is_err(), "{flag:?}");
         }
+    }
+
+    /// #2561: `--profile` goes with either setup path and nothing else.
+    #[test]
+    fn parse_setup_profile() {
+        for managed in [["--quickstart", "--nodes"], ["--ssh", "u@a"]] {
+            let mut args = vec!["relish", "setup", managed[0]];
+            if managed[0] == "--quickstart" {
+                args.extend(["--nodes", "1"]);
+            } else {
+                args.push(managed[1]);
+            }
+            args.extend(["--profile", "lite"]);
+            let cli = parse(&args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::Setup(ref options) if options.profile == SetupProfile::Lite
+            ));
+        }
+        let cli = parse(&["relish", "setup", "--quickstart"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Setup(ref options) if options.profile == SetupProfile::Standard
+        ));
+        assert!(parse(&["relish", "setup", "--profile", "lite"]).is_err());
+        assert!(parse(&["relish", "setup", "--quickstart", "--profile", "tiny"]).is_err());
+        assert_eq!(
+            reliaburger::config::node::NodeProfile::from(SetupProfile::Lite),
+            reliaburger::config::node::NodeProfile::Lite
+        );
     }
 
     /// Every `relish ...` command quoted in backticks in `source`'s

@@ -11,7 +11,7 @@ The whole container platform in one binary, designed for AI agents to install,
 operate, debug and improve. The platform team you need, in a box.
 <!-- hero:end -->
 
-**Status:** 0.3.4 was released on 30 November 2026. Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production.
+**Status:** 0.3.5 was released on 4 December 2026. Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
 
 ## Five minutes, zero to cluster
 
@@ -23,7 +23,9 @@ a development cluster on this computer. Without a flag the installer only
 explains the choices, including clusters on Linux machines you already have
 (`--install-only`, then the [Linux servers guide](docs/linux-servers.md)).
 With Homebrew, from 0.2.7: `brew install reliaburger/tap/relish`, then
-`relish setup --quickstart` (or `relish setup --ssh user@host,...`).
+`relish setup --quickstart` (or `relish setup --ssh user@host,...`). Short
+of memory? From 0.3.5 `--profile lite` builds nodes that fit in 1 GiB
+([getting started](docs/manual/00_getting-started.md#small-machines-the-lite-profile)).
 
 ```sh
 # Install relish and build a three-node cluster in Linux VMs on this laptop
@@ -111,19 +113,19 @@ a read-only token of its own, so an agent never holds admin credentials.
 - **An audit log:** who applied, deleted, exec'd, upgraded or broke what, and from where.
 - **A registry on every node:** Pickle stores, caches and builds OCI images inside the cluster.
 - **Metrics, logs and alerts:** scraped, captured and exported by the agent, with nothing else to install. Alerts are four built-in node rules for now ([#1773](https://github.com/reliaburger/reliaburger/issues/1773)).
-- **Batch jobs:** one-off jobs, cron, deploy hooks and task arrays of millions, beside your apps.
-- **Deploys and GitOps:** health-gated rolling deploys with rollback, blue-green, autoscaling and Git sync.
+- **Batch jobs:** one-off jobs, cron, deploy hooks and task arrays of millions, beside your apps, in fresh or shared containers or as host commands with no isolation.
+- **Deploys and GitOps:** health-gated rolling deploys with rollback; blue-green, autoscaling and Git sync are [Beta](https://reliaburger.com/features#apps-blue-green-deploys), outside the release gate.
 - **Policies and templates:** CEL rules that refuse, warn or fill in defaults, and typed templates instead of CRDs.
 - **Your own controllers:** an ordinary app with a scoped token, no operator SDK.
-- **Chaos as a command:** `relish fault` injects latency, partitions, kills and pressure, and cleans up after itself.
-- **Bare metal in an hour:** `relish netboot` installs our appliance OS on blank machines over the network, `relish machines claim` brings them into a cluster, and `relish os` rolls an OS update across it one node at a time, with automatic fallback. Each machine's monitor shows a read-only dashboard of the node and its cluster, with a hidden invaders game whose hits kill real instances through Smoker once a cluster admin turns kill mode on (`relish os settings --set`).
+- **Chaos as a command:** `relish fault` injects latency, partitions, kills and pressure, and cleans up after itself. A server install opts in first (a laptop cluster from `relish setup --quickstart` comes opted in), and every fault needs `--acknowledge`.
+- **Bare metal in an hour ([Beta](https://reliaburger.com/features#cluster-bare-metal-in-an-hour), built for the Dell Wyse 3040):** `relish netboot` installs our appliance OS on blank machines over the network, `relish machines claim` brings them into a cluster, and `relish os` rolls an OS update across it one node at a time, with automatic fallback. Each machine's monitor shows a read-only dashboard of the node and its cluster, with a hidden invaders game whose hits kill real instances through Smoker once a cluster admin turns kill mode on (`relish os settings --set`).
 - **Self-upgrade:** `relish upgrade` rolls a signed `bun` across the cluster without restarting workloads, and `relish verify` checks every node runs the published release, byte for byte.
 - **Diagnostics for incidents:** `relish wtf` and `relish path` say what's wrong and where. `relish status` sums up the whole cluster on one screen, `relish apps` lists the apps, and `relish timeline` shows what changed before a failure, with the rule and evidence behind each decision.
-- **Built for agents:** `relish agent` answers in bounded JSON, and `relish mcp` serves it over MCP. An agent proposes a change, a person or a policy approves it with `relish proposal approve` or the buttons on the dashboard's Proposals page, signed in on the leader, `relish undo` puts it back, `relish lease` keeps two of them off the same app, and `relish gym run` tests your own agent on your own cluster.
+- **Built for agents:** `relish agent` answers in bounded JSON, and `relish mcp` serves it over MCP. An agent proposes a change, a person or a policy approves it with `relish proposal approve` or the buttons on the dashboard's Proposals page, signed in on the leader, `relish undo` puts it back, `relish lease` keeps two of them off the same app, and `relish gym run` tests your own agent on your own cluster. Proposals are new in 0.2.8, so their shape may still change, and the gym is [Beta](https://reliaburger.com/features#agents-agent-gym).
 - **A terminal UI and a web dashboard:** run `relish` with no arguments, or `relish dashboard`. Scale an app with `+` and `-` on its Instances tab, or `relish scale web --replicas 3`; the next apply of its file puts back the file's count.
 - **The manual and the source in the binary:** `relish manual` and `relish source` work offline.
 
-[Everything 0.3.4 does](docs/README.md#whats-in-the-binary), what you
+[Everything 0.3.5 does](docs/README.md#whats-in-the-binary), what you
 don't have to install, and its [limits](docs/README.md#scope-and-limits) are
 in the documentation. The
 [feature status page](https://reliaburger.com/features) rates every
@@ -147,7 +149,9 @@ Bug reports and pull requests are welcome. Read the
 [contributing guide](CONTRIBUTING.md) first: it covers
 [building from source](CONTRIBUTING.md#development-setup), and changes come
 with tests and a matching update to the book. Report a bug through an
-[issue form](https://github.com/reliaburger/reliaburger/issues/new/choose). You're
+[issue form](https://github.com/reliaburger/reliaburger/issues/new/choose).
+Questions, ideas and "I ran it on…" go in
+[GitHub Discussions](https://github.com/reliaburger/reliaburger/discussions), and bugs in issues. You're
 welcome to use AI tools if you say so and a human answers for every line;
 agents start with [AGENTS.md](AGENTS.md). Vulnerabilities go privately, as
 [SECURITY.md](SECURITY.md) describes, and there's no bounty.

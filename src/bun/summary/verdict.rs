@@ -179,6 +179,9 @@ pub fn section_lines(summary: &ClusterSummary) -> Vec<Line> {
         summary.scoped,
         versions_line,
     ));
+    if let Some(line) = profile_line(&summary.profiles) {
+        lines.push(line);
+    }
     if standalone && summary.capacity.source == Source::Missing {
         lines.push(quiet("capacity", "not tracked on a standalone node"));
     } else {
@@ -393,6 +396,31 @@ fn versions_line(versions: &crate::bun::summary::VersionsSection) -> Line {
     } else {
         quiet("versions", text)
     }
+}
+
+/// `lite on 1 node: <what it changes>`, or nothing when every node is
+/// standard (#2561).
+fn profile_line(profiles: &[crate::bun::summary::ProfileCount]) -> Option<Line> {
+    use crate::config::node::NodeProfile;
+    if profiles
+        .iter()
+        .all(|count| count.profile == NodeProfile::Standard)
+    {
+        return None;
+    }
+    let mut text = profiles
+        .iter()
+        .map(|count| format!("{} on {}", count.profile, nodes_word(count.nodes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let changes: Vec<&str> = profiles
+        .iter()
+        .flat_map(|count| count.changes.iter().map(String::as_str))
+        .collect();
+    if !changes.is_empty() {
+        let _ = write!(text, ": {}", changes.join("; "));
+    }
+    Some(quiet("profile", text))
 }
 
 fn nodes_word(count: u32) -> String {

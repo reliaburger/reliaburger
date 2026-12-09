@@ -70,6 +70,19 @@ pub fn asset_url(channel_url: &str, tag: &str, file: &str) -> Result<String, Rel
     Ok(format!("{base}/{tag}/{file}"))
 }
 
+/// A `--channel` URL. An empty one, from an unset shell variable, is
+/// refused here rather than by the HTTP client, which said only "builder
+/// error" (#2604).
+pub fn parse_channel_url(url: &str) -> Result<String, String> {
+    if url.trim().is_empty() {
+        return Err(
+            "the channel URL is empty (an unset shell variable?); leave --channel out for the published channel"
+                .to_string(),
+        );
+    }
+    Ok(url.to_string())
+}
+
 /// An architecture `--arch` names, by its directory name (`x86_64` or
 /// `aarch64`).
 pub fn parse_arch(name: &str) -> Result<Arch, String> {

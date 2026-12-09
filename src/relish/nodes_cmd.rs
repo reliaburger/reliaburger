@@ -333,6 +333,7 @@ mod tests {
         NodeSummary {
             node: name.to_string(),
             version: "0.2.8".to_string(),
+            profile: crate::config::node::NodeProfile::Standard,
             council: NodeCouncilView::default(),
             apps: Vec::new(),
             newest_log_unix_ms: None,

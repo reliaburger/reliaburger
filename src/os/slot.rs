@@ -216,6 +216,88 @@ fn has_no_tries_left(name: &str) -> bool {
     digits(left) && done.is_none_or(digits) && left.bytes().all(|b| b == b'0')
 }
 
+/// The tries counter of `version`'s entry `name` (`2-0` in
+/// `reliaburger-os_<version>+2-0.efi`), if `name` is one of its counted
+/// entries.
+fn counter_of<'a>(name: &'a str, version: &str) -> Option<&'a str> {
+    let counter = name
+        .strip_prefix("reliaburger-os_")?
+        .strip_prefix(version)?
+        .strip_prefix('+')?
+        .strip_suffix(".efi")?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let valid = match counter.split_once('-') {
+        Some((left, done)) => digits(left) && digits(done),
+        None => digits(counter),
+    };
+    valid.then_some(counter)
+}
+
+/// `version`'s entries among the ESP's `names` that have no tries left
+/// (`+0-2`). systemd-boot skips them, while systemd-sysupdate counts the
+/// version installed and writes no fresh entry, so the version could never
+/// be staged again (#2602).
+pub fn spent_entries(names: &[String], version: &str) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| counter_of(name, version).is_some() && has_no_tries_left(name))
+        .cloned()
+        .collect()
+}
+
+/// Whether the ESP's `names` hold an entry of `version` systemd-boot
+/// would boot: blessed, or with tries left.
+pub fn has_bootable_entry(names: &[String], version: &str) -> bool {
+    let blessed = format!("reliaburger-os_{version}.efi");
+    names.iter().any(|name| {
+        *name == blessed || (counter_of(name, version).is_some() && !has_no_tries_left(name))
+    })
+}
+
+/// Remove `version`'s spent entries from the ESP's `EFI/Linux`, so
+/// systemd-sysupdate sees the version as incomplete and writes it a fresh
+/// entry, with fresh tries, from the files just checked. Its `/usr`
+/// partitions stay: sysupdate keeps a version it's installing, and its
+/// UKI pins them by their verity hash. Blocking: run it off the runtime.
+fn remove_spent_entries(directory: &Path, version: &str) -> Result<(), String> {
+    let names = esp_entries(directory)
+        .ok_or_else(|| format!("can't list the ESP's {}", directory.display()))?;
+    for name in spent_entries(&names, version) {
+        crate::diag!(
+            "bun: os update: removing {name}: it has no tries left, so systemd-sysupdate \
+             wouldn't write {version} a fresh entry"
+        );
+        std::fs::remove_file(directory.join(&name)).map_err(|e| {
+            format!(
+                "{version}'s entry on the ESP, {name}, has no tries left, \
+                 and removing it failed: {e}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Refuse to reboot unless the ESP has an entry of `version` that
+/// systemd-boot would boot. Otherwise it would boot the running version
+/// again, and the update would look like a fallback from a version that
+/// never booted. Blocking: run it off the runtime.
+fn check_bootable(directory: &Path, version: &str) -> Result<(), String> {
+    let names = esp_entries(directory)
+        .ok_or_else(|| format!("can't list the ESP's {}", directory.display()))?;
+    if has_bootable_entry(&names, version) {
+        return Ok(());
+    }
+    match spent_entries(&names, version).first() {
+        Some(name) => Err(format!(
+            "{version}'s entry on the ESP, {name}, has no tries left, \
+             so systemd-boot wouldn't boot it; not rebooting"
+        )),
+        None => Err(format!(
+            "systemd-sysupdate left no entry for {version} on the ESP; not rebooting"
+        )),
+    }
+}
+
 /// The entries in the ESP's `EFI/Linux` directory, or `None` if it can't
 /// be listed.
 fn esp_entries(directory: &Path) -> Option<Vec<String>> {
@@ -393,7 +475,7 @@ impl OsSlot {
         {
             Ok(key) if !keys.contains(&key) => keys.push(key),
             Ok(_) => {}
-            Err(error) => eprintln!("bun: OS updates: {IMAGE_KEY}: {error}"),
+            Err(error) => crate::diag!("bun: OS updates: {IMAGE_KEY}: {error}"),
         }
         let running = image_version(&std::fs::read_to_string("/usr/lib/os-release").ok()?);
         Some(Self::new(
@@ -460,7 +542,7 @@ impl OsSlot {
         }
         *trial = false;
         if let Err(error) = save_off_runtime(&self.paths.state_file, &OsUpdateState::Idle).await {
-            eprintln!("bun: os update: saving its state: {error}");
+            crate::diag!("bun: os update: saving its state: {error}");
         }
         false
     }
@@ -528,10 +610,10 @@ impl OsSlot {
         let rebooting = matches!(next, OsUpdateState::Rebooting { .. });
         *self.state.lock().await = next.clone();
         if let Err(error) = save_off_runtime(&self.paths.state_file, &next).await {
-            eprintln!("bun: os update: saving its state: {error}");
+            crate::diag!("bun: os update: saving its state: {error}");
         }
         if rebooting {
-            eprintln!("bun: os update: {target} staged; rebooting into it");
+            crate::diag!("bun: os update: {target} staged; rebooting into it");
             if let Err(error) = run(&self.paths.reboot, &[], self.paths.timeouts.reboot).await {
                 let failed = OsUpdateState::Failed {
                     target,
@@ -548,14 +630,7 @@ impl OsSlot {
         let version = &directive.version;
         let url = |file: &str| asset_url(&directive.channel_url, version, &self.arch, file);
         let timeouts = self.paths.timeouts;
-        // No total timeout: a gigabyte over a slow link takes many minutes.
-        // `read_timeout` is reqwest's idle timeout between reads.
-        let client = crate::http_client::builder()
-            .user_agent("bun")
-            .connect_timeout(timeouts.connect)
-            .read_timeout(timeouts.idle)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = staging_client(&timeouts)?;
         let sums_name = format!("reliaburger-os_{version}.SHA256SUMS");
         let sums = fetch(&client, &url(&sums_name)?, timeouts.idle).await?;
         let signature = fetch(&client, &url(&format!("{sums_name}.sig"))?, timeouts.idle).await?;
@@ -576,7 +651,7 @@ impl OsSlot {
             .await
             .map_err(|e| e.to_string())??;
         for file in &files {
-            eprintln!("bun: os update: fetching {file}");
+            crate::diag!("bun: os update: fetching {file}");
             let digest =
                 download(&client, &url(file)?, &incoming.join(file), timeouts.idle).await?;
             check_asset(&entries, &sums_name, file, &digest).map_err(|e| e.to_string())?;
@@ -592,13 +667,23 @@ impl OsSlot {
         tokio::task::spawn_blocking(move || promote_incoming(&staging, &incoming, &files))
             .await
             .map_err(|e| e.to_string())??;
-        eprintln!("bun: os update: {version} checked; running systemd-sysupdate");
+        let esp = self.paths.esp_entries.clone();
+        let target = version.clone();
+        tokio::task::spawn_blocking(move || remove_spent_entries(&esp, &target))
+            .await
+            .map_err(|e| e.to_string())??;
+        crate::diag!("bun: os update: {version} checked; running systemd-sysupdate");
         run(
             &self.paths.sysupdate,
             &[version.as_str()],
             timeouts.sysupdate,
         )
-        .await
+        .await?;
+        let esp = self.paths.esp_entries.clone();
+        let target = version.clone();
+        tokio::task::spawn_blocking(move || check_bootable(&esp, &target))
+            .await
+            .map_err(|e| e.to_string())?
     }
 }
 
@@ -650,6 +735,18 @@ impl OsSlot {
         }
         Ok(())
     }
+}
+
+/// The HTTP client staging downloads with. No total timeout: a gigabyte
+/// over a slow link takes many minutes. `read_timeout` is reqwest's idle
+/// timeout between reads.
+fn staging_client(timeouts: &StagingTimeouts) -> Result<reqwest::Client, String> {
+    crate::http_client::builder()
+        .user_agent("bun")
+        .connect_timeout(timeouts.connect)
+        .read_timeout(timeouts.idle)
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 /// Make the private staging directory and an empty `.incoming` inside it,
@@ -733,30 +830,54 @@ async fn run(argv: &[String], extra: &[&str], limit: std::time::Duration) -> Res
     }
 }
 
+/// How far a download got: what a stall reports, so its timing can be
+/// checked against the log (#2418).
+struct Progress {
+    started: std::time::Instant,
+    received: u64,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            received: 0,
+        }
+    }
+
+    fn stalled(&self, url: &str, idle: std::time::Duration) -> String {
+        format!(
+            "{url}: download stalled for {} s, after {} bytes in {:.0} s",
+            idle.as_secs_f32(),
+            self.received,
+            self.started.elapsed().as_secs_f32()
+        )
+    }
+}
+
 /// The next chunk of a download, or an error once none has arrived for
-/// `idle`. The client's own read timeout should fire first; this holds the
-/// bound whatever the client does.
+/// `idle`: time without a byte, not since the download began. The
+/// client's own read timeout, reset by every read, should fire first; this
+/// holds the bound whatever the client does.
 async fn next_chunk<S, Chunk>(
     stream: &mut S,
     url: &str,
     idle: std::time::Duration,
+    progress: &mut Progress,
 ) -> Result<Option<Chunk>, String>
 where
     S: futures_util::Stream<Item = reqwest::Result<Chunk>> + Unpin,
+    Chunk: AsRef<[u8]>,
 {
     match tokio::time::timeout(idle, stream.next()).await {
-        Err(_) => Err(format!(
-            "{url}: download stalled for {} s",
-            idle.as_secs_f32()
-        )),
+        Err(_) => Err(progress.stalled(url, idle)),
         Ok(None) => Ok(None),
-        Ok(Some(chunk)) => chunk.map(Some).map_err(|e| {
-            if e.is_timeout() {
-                format!("{url}: download stalled for {} s", idle.as_secs_f32())
-            } else {
-                format!("{url}: {e}")
-            }
-        }),
+        Ok(Some(Ok(chunk))) => {
+            progress.received += chunk.as_ref().len() as u64;
+            Ok(Some(chunk))
+        }
+        Ok(Some(Err(e))) if e.is_timeout() => Err(progress.stalled(url, idle)),
+        Ok(Some(Err(e))) => Err(format!("{url}: {e}")),
     }
 }
 
@@ -766,6 +887,7 @@ async fn fetch(
     url: &str,
     idle: std::time::Duration,
 ) -> Result<Vec<u8>, String> {
+    let mut progress = Progress::new();
     let response = client
         .get(url)
         .send()
@@ -776,7 +898,7 @@ async fn fetch(
     }
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = next_chunk(&mut stream, url, idle).await? {
+    while let Some(chunk) = next_chunk(&mut stream, url, idle, &mut progress).await? {
         if body.len() + chunk.len() > MAX_FETCH_BYTES {
             return Err(format!("{url}: larger than {MAX_FETCH_BYTES} bytes"));
         }
@@ -792,6 +914,7 @@ async fn download(
     path: &Path,
     idle: std::time::Duration,
 ) -> Result<String, String> {
+    let mut progress = Progress::new();
     let response = client
         .get(url)
         .send()
@@ -805,7 +928,7 @@ async fn download(
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = next_chunk(&mut stream, url, idle).await? {
+    while let Some(chunk) = next_chunk(&mut stream, url, idle, &mut progress).await? {
         hasher.update(&chunk);
         file.write_all(&chunk)
             .await
@@ -1430,12 +1553,24 @@ mod tests {
                 "sh".to_string(),
             ]
         };
+        // Like systemd-sysupdate: a version with any entry on the ESP is
+        // installed already, and gets no fresh one.
+        let esp = dir.join("EFI-Linux");
+        std::fs::create_dir_all(&esp).unwrap();
+        let mut sysupdate = record("sysupdate");
+        sysupdate[2] = format!(
+            "{}; ls {esp} | grep -qF \"reliaburger-os_$1+\" || ls {esp} | grep -qxF \"reliaburger-os_$1.efi\" \
+             || touch \"{esp}/reliaburger-os_$1+2-0.efi\"",
+            sysupdate[2],
+            esp = esp.display()
+        );
         SlotPaths {
             state_file: dir.join("os-update.json"),
             staging: dir.join("staging"),
-            sysupdate: record("sysupdate"),
+            sysupdate,
             reboot: record("reboot"),
             boot_count: dir.join("LoaderBootCountPath"),
+            esp_entries: esp,
             boot_complete: vec!["true".into()],
             ..SlotPaths::default()
         }
@@ -1511,6 +1646,139 @@ mod tests {
         };
         let again = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.41.0".into()));
         assert!(matches!(again.state().await, OsUpdateState::Failed { .. }));
+    }
+
+    /// A version whose tries ran out (`+0-2`) is installed as far as
+    /// systemd-sysupdate is concerned, so it writes no fresh entry, and
+    /// systemd-boot skips the spent one. Staging removes it first, and
+    /// sysupdate repairs the version with a fresh entry and two tries
+    /// (#2602). Spent entries of other versions, and entries with tries
+    /// left, stay.
+    #[tokio::test]
+    async fn staging_a_version_whose_tries_ran_out_gives_it_fresh_tries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let files = release_files(version, pe_header(0x8664));
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let log = dir.path().join("commands.log");
+        let paths = recording_paths(dir.path());
+        let esp = paths.esp_entries.clone();
+        for name in [
+            "reliaburger-os_2026.41.0.efi",
+            "reliaburger-os_2026.42.0+0-2.efi",
+            "reliaburger-os_2026.42.0.1+0-2.efi",
+            "reliaburger-os_2026.40.0+0-2.efi",
+        ] {
+            std::fs::write(esp.join(name), b"").unwrap();
+        }
+        let slot = OsSlot::new(paths, "x86_64", vec![public], Some("2026.41.0".into()));
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        assert_eq!(
+            settled(&slot, &log).await,
+            OsUpdateState::Rebooting {
+                target: version.into()
+            }
+        );
+        let mut left = esp_entries(&esp).unwrap();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "reliaburger-os_2026.40.0+0-2.efi",
+                "reliaburger-os_2026.41.0.efi",
+                "reliaburger-os_2026.42.0+2-0.efi",
+                "reliaburger-os_2026.42.0.1+0-2.efi",
+            ]
+        );
+    }
+
+    /// If the target still has no entry with tries left once sysupdate is
+    /// done, systemd-boot would boot the old version again. The node
+    /// doesn't reboot, and says why, rather than reporting a fallback from
+    /// a version that never booted.
+    #[tokio::test]
+    async fn a_target_left_with_no_tries_is_not_rebooted_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let files = release_files(version, pe_header(0x8664));
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let log = dir.path().join("commands.log");
+        let mut paths = recording_paths(dir.path());
+        paths.sysupdate = vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "touch \"{}/reliaburger-os_$1+0-2.efi\"",
+                paths.esp_entries.display()
+            ),
+            "sh".into(),
+        ];
+        let slot = OsSlot::new(paths, "x86_64", vec![public], Some("2026.41.0".into()));
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        let state = settled(&slot, &log).await;
+        assert!(
+            matches!(&state, OsUpdateState::Failed { reason, .. }
+                if reason.contains("no tries left") && !reason.contains("boot checks")),
+            "{state:?}"
+        );
+        assert!(!log.exists(), "the node didn't reboot");
+
+        // And with no entry of the target at all.
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let mut paths = recording_paths(dir.path());
+        paths.sysupdate = vec!["true".into()];
+        let slot = OsSlot::new(paths, "x86_64", vec![public], Some("2026.41.0".into()));
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+        let state = settled(&slot, &dir.path().join("commands.log")).await;
+        assert!(
+            matches!(&state, OsUpdateState::Failed { reason, .. }
+                if reason.contains("no entry for 2026.42.0")),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn the_target_s_spent_entries_are_the_ones_with_no_tries_left() {
+        let on_esp = entries(&[
+            "reliaburger-os_2026.42.0+0-2.efi",
+            "reliaburger-os_2026.42.0+0.efi",
+            "reliaburger-os_2026.42.0+0-11.efi",
+            "reliaburger-os_2026.42.0+1-1.efi",
+            "reliaburger-os_2026.42.0.efi",
+            "reliaburger-os_2026.42.0.1+0-2.efi",
+            "reliaburger-os_2026.42.01+0-2.efi",
+            "reliaburger-os_2026.41.0+0-2.efi",
+            "reliaburger-os_2026.42.0+0-2.efi.tmp",
+        ]);
+        assert_eq!(
+            spent_entries(&on_esp, "2026.42.0"),
+            [
+                "reliaburger-os_2026.42.0+0-2.efi",
+                "reliaburger-os_2026.42.0+0.efi",
+                "reliaburger-os_2026.42.0+0-11.efi",
+            ]
+        );
+        for (names, bootable) in [
+            (vec!["reliaburger-os_2026.42.0+2-0.efi"], true),
+            (vec!["reliaburger-os_2026.42.0+1-1.efi"], true),
+            (vec!["reliaburger-os_2026.42.0.efi"], true),
+            (vec!["reliaburger-os_2026.42.0+0-2.efi"], false),
+            (vec!["reliaburger-os_2026.42.0.1+2-0.efi"], false),
+            (vec!["reliaburger-os_2026.41.0.efi"], false),
+            (vec![], false),
+        ] {
+            assert_eq!(
+                has_bootable_entry(&entries(&names), "2026.42.0"),
+                bootable,
+                "{names:?}"
+            );
+        }
     }
 
     /// The signed sums name no architecture, and both builds name their
@@ -1635,6 +1903,68 @@ mod tests {
             "{state:?}"
         );
         assert!(!log.exists(), "neither sysupdate nor the reboot ran");
+    }
+
+    /// The idle timeout is time without a byte, not time since the
+    /// download began. In the 0.3.5 lab, "download stalled for 60 s"
+    /// showed about 10 s after the server froze, 16 s after the fetch
+    /// began, which looked like neither (#2418). A server that sends a
+    /// chunk every 300 ms for longer than the idle timeout, then stops,
+    /// must be read to its last chunk, and called stalled only an idle
+    /// timeout after it.
+    #[tokio::test]
+    async fn the_stall_timer_counts_from_the_last_byte_not_the_start() {
+        const CHUNKS: u64 = 8;
+        const GAP: std::time::Duration = std::time::Duration::from_millis(300);
+        let idle = std::time::Duration::from_secs(1);
+        let app = axum::Router::new().route(
+            "/trickle",
+            axum::routing::get(|| async {
+                let trickle = futures_util::stream::unfold(0u64, |sent| async move {
+                    if sent == CHUNKS {
+                        return None;
+                    }
+                    if sent > 0 {
+                        tokio::time::sleep(GAP).await;
+                    }
+                    Some((
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'x'; 1000])),
+                        sent + 1,
+                    ))
+                });
+                axum::body::Body::from_stream(trickle.chain(futures_util::stream::pending()))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let timeouts = StagingTimeouts {
+            idle,
+            ..StagingTimeouts::default()
+        };
+        let client = staging_client(&timeouts).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let error = download(
+            &client,
+            &format!("http://{address}/trickle"),
+            &dir.path().join("image"),
+            idle,
+        )
+        .await
+        .unwrap_err();
+        let took = started.elapsed();
+        let trickled = GAP * (CHUNKS as u32 - 1);
+        assert!(
+            took >= trickled + idle - std::time::Duration::from_millis(100),
+            "called stalled {took:?} in, while bytes still came for {trickled:?}: {error}"
+        );
+        assert!(took < trickled + idle * 3, "{took:?}");
+        assert!(error.contains("stalled for 1 s"), "{error}");
+        assert!(
+            error.contains(&format!("after {} bytes", CHUNKS * 1000)),
+            "every chunk sent before the stall was read: {error}"
+        );
     }
 
     #[tokio::test]

@@ -247,6 +247,13 @@ relish test --chaos --yes
 relish test --chaos --yes --filter minority_partition_degrades_and_heals
 ```
 
+A refused suite says why, with no HTTP status, since it never asked the
+API. Under `-o json` its error code says what to fix: `forbidden` when the
+server's policy doesn't grant an operation the cases need, or the cluster is
+protected; `conflict` when the cluster can't take the suite (fewer than three
+nodes, a capability missing, no digest-pinned workload); `usage` when
+nothing was selected or nobody confirmed.
+
 `--yes` records consent. It doesn't grant permission and there is no
 `--override`. The runner refreshes short-lived capability evidence before
 each serial case, records every fault's exact id and owning node, and reverses
@@ -347,7 +354,9 @@ the answer, and removes everything it created before the next run.
 
 The agent is any program. It gets the prompt on stdin and in the file
 `$GYM_PROMPT`, the namespace in `$GYM_NAMESPACE`, a `relish` first on its
-`PATH` that records every call, and its token in `RELIABURGER_TOKEN`. It
+`PATH` that records every call, and its token in `RELIABURGER_TOKEN`. That
+`relish` hides the gym's own code and the docs that describe its scenarios
+from `relish agent source`, since they'd give the answers away. It
 writes one JSON object naming the app, namespace, node and fault kind to
 `$GYM_ANSWER`. A solver written for the repository's `make test-gym` works
 unchanged. `--solver baseline` (the default) runs a scripted playbook built

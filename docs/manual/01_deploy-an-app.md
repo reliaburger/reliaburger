@@ -21,8 +21,38 @@ binary in `[process_workloads] allowed_binaries`. An image app needs a
 container runtime: runc pulls `image` from a registry and runs it the way
 Kubernetes would (`command` replaces the image's entrypoint, `args` its default
 arguments). The process runtime (`bun --runtime process`) runs host apps only
-and refuses an image app with `needs a container runtime`. Try it from a
-source checkout, with Bun started from the repository root:
+and refuses an image app with `needs a container runtime`.
+
+A host app listens on its `port` on the node itself, and that's where its
+service name, `relish resolve` and the ingress send traffic: `127.0.0.1` on
+its own node, the node's address from others. So a host app must listen on
+all addresses (`0.0.0.0`) to be reachable from other nodes; one that listens
+only on `127.0.0.1` is reachable only from its own. A container on the same node
+can't reach a host app through its service name yet, because `127.0.0.1` in
+a container is the container's own (#2617). Namespace isolation doesn't
+really cover a host app: other namespaces can still reach it at the node's
+addresses, such as `127.0.0.1` or the containers' gateway, as they always
+could. Only one
+process on a node can listen there, so placement puts at most one instance of
+a host app with a `port` on each node, and never two host apps with the same
+`port` on one node. That holds after a change too: give a host app a port
+another host app on its node uses, or a port to an app with two replicas on
+one node, and the replica that can't bind it moves or waits. A replica that
+has nowhere left to go waits, and `relish
+status` says why: `placed 2 of 3 replicas: every node that could run it
+already has its port taken`. Give such an app no more replicas than
+you have nodes it can run on, or give each app its own port. An image app
+isn't limited this way: its `port` is inside its container. A node refuses a
+host app whose `port` another host app already uses there (`host app
+default/web already listens on port 8080 on this node`), one Bun serves on
+itself (its API, ingress, DNS, registry or cluster ports), or one already
+published for a container. If Bun restarts and finds a surviving host app
+on such a port, it stops that instance and records an event saying why. An
+image app gets a host port of its own from the
+node's range, mapped onto the container's `port`. Before 0.3.5 a host app's
+service pointed at a port from that range, where nothing listened (#2601).
+
+Try it from a source checkout, with Bun started from the repository root:
 
 ```sh
 bun --runtime process --config examples/node/process-runtime.toml
@@ -197,6 +227,16 @@ warning: app default/worker: init container command "echo" is a bare name, but i
 A sidecar is a container that runs beside every instance of an app for the
 instance's whole life: a proxy in front of it, a log shipper reading its
 files, an adapter for a protocol it doesn't speak.
+
+> **Known issue in 0.3.5
+> ([#2693](https://github.com/reliaburger/reliaburger/issues/2693)), fixed in
+> 0.4.0.** On a Linux node with eBPF, a node running an app with a sidecar
+> can't restart Bun: after a crash, a `systemctl restart` or `relish upgrade`,
+> every start fails with `cannot restore workload ownership: kernel source
+> entries have no original ownership`. Until 0.4.0, don't run sidecars on
+> eBPF nodes you need to keep. A node already stuck comes back only when it's
+> wiped and enrolled again, or with a fresh cluster; 0.4.0 starts a fresh
+> cluster anyway.
 
 ```toml
 [app.api]
@@ -422,8 +462,11 @@ App: web (namespace default)
 ```
 
 The reason is the first rule no node passes, in the order the scheduler checks
-them: no node is ready, no ready node has the app's `required` labels, none can
-enforce its egress or DNS needs or run its host binary, or none has room.
+them: no node is ready, no ready node has the app's `required` labels, none
+runs containers for an image app, none can enforce its egress or DNS needs or
+run its host binary, every one already has the port a host app listens on
+taken (`every node that could run it already has its port taken`), or none
+has room.
 `relish wtf` raises an `unschedulable` warning with the same reason, and the
 leader logs it and records a `placement` event once when it starts and once
 when it clears. Add a node, free some room, or relax the constraint, and the
@@ -854,6 +897,11 @@ instance before it starts the new one, whatever `strategy` and `max_surge`
 say, because both would write the same volume directory. Expect a moment
 of unavailability on every redeploy of such an app. Host-path volumes don't
 change the rollout.
+
+A host app (`exec` or `script`) with a `port` rolls stop-first too. It runs
+on the node itself and listens on that port there, so a new instance started
+beside the old one couldn't bind it. An image app has its own address, and
+keeps the `[deploy]` table it asks for.
 
 ```sh
 relish history web               # what shipped when, on every node

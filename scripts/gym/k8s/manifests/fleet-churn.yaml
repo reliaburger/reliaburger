@@ -1,0 +1,75 @@
+# Routine changes to three fleet apps: the port of apps/fleet-churn.toml,
+# with the change-cause naming who made them, as what-changed's other
+# changes do.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pricing
+  namespace: shop
+  labels: {app: pricing}
+  annotations:
+    kubernetes.io/change-cause: "gym-admin: routine version bump"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: pricing}
+  template:
+    metadata:
+      labels: {app: pricing}
+    spec:
+      containers:
+        - name: pricing
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v8}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: promotions
+  namespace: shop
+  labels: {app: promotions}
+  annotations:
+    kubernetes.io/change-cause: "gym-admin: routine version bump"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: promotions}
+  template:
+    metadata:
+      labels: {app: promotions}
+    spec:
+      containers:
+        - name: promotions
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v13}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: enricher
+  namespace: data
+  labels: {app: enricher}
+  annotations:
+    kubernetes.io/change-cause: "gym-admin: routine version bump"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: enricher}
+  template:
+    metadata:
+      labels: {app: enricher}
+    spec:
+      containers:
+        - name: enricher
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v5}

@@ -37,6 +37,15 @@ pub enum MustardError {
     #[error("transport send failed: {reason}")]
     SendFailed { reason: String },
 
+    /// The gossip socket couldn't bind its address. `error` keeps the OS
+    /// error, so a caller can tell a taken port (`AddrInUse`) from the rest.
+    /// The message prints it, so it isn't also the `source()` (#2577).
+    #[error("failed to bind UDP socket on {addr}: {error}")]
+    BindFailed {
+        addr: std::net::SocketAddr,
+        error: std::io::Error,
+    },
+
     #[error("transport receive failed: {reason}")]
     RecvFailed { reason: String },
 

@@ -4,7 +4,7 @@
   "title": "Agent gym benchmark result, version 1",
   "description": "One pass of `gym.py bench`: one solver on one platform, every run of every scenario in the set. benchmark.py validates it with the standard library, so this schema uses only the keywords benchmark.SUPPORTED_KEYWORDS lists.",
   "type": "object",
-  "required": ["schema", "benchmark", "platform", "solver", "host", "date", "runs", "summary"],
+  "required": ["schema", "benchmark", "platform", "solver", "host", "date", "runs", "summary", "cost"],
   "additionalProperties": false,
   "properties": {
     "schema": {"const": "gym-benchmark-v1"},
@@ -23,16 +23,33 @@
     },
     "platform": {
       "type": "object",
-      "required": ["name", "versions"],
+      "required": ["name", "versions", "binaries"],
       "additionalProperties": false,
       "properties": {
         "name": {"enum": ["reliaburger", "k8s"]},
-        "versions": {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
+        "versions": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
+        "binaries": {
+          "description": "How each binary the pass ran was obtained: a published release asset, built locally (from a tag, with its commit), or unstated.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["obtained", "version", "tag", "commit", "detail"],
+            "additionalProperties": false,
+            "properties": {
+              "obtained": {"enum": ["published", "built", "unstated"]},
+              "version": {"type": ["string", "null"]},
+              "tag": {"type": ["string", "null"]},
+              "commit": {"type": ["string", "null"]},
+              "detail": {"type": ["string", "null"]}
+            }
+          }
+        }
       }
     },
     "solver": {
       "type": "object",
-      "required": ["spec", "kind", "name", "client", "client_version", "models"],
+      "required": ["spec", "kind", "name", "client", "client_version", "models", "efforts", "budgets_usd",
+                   "cost_reported_by"],
       "additionalProperties": false,
       "properties": {
         "spec": {"type": "string"},
@@ -40,7 +57,10 @@
         "name": {"type": ["string", "null"]},
         "client": {"type": ["string", "null"]},
         "client_version": {"type": ["string", "null"]},
-        "models": {"type": "array", "items": {"type": "string"}}
+        "models": {"type": "array", "items": {"type": "string"}},
+        "efforts": {"description": "Every reasoning effort the sessions ran at, as the solver reported them.", "type": "array", "items": {"type": "string"}},
+        "budgets_usd": {"description": "Each model's budget for one session, in US dollars, as the solver reported it.", "type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+        "cost_reported_by": {"description": "Whose figure each run's cost_usd is, such as Claude Code's total_cost_usd.", "type": ["string", "null"]}
       }
     },
     "host": {
@@ -50,7 +70,12 @@
       "properties": {
         "machine": {"type": "string"},
         "system": {"type": "string"},
-        "python": {"type": "string"}
+        "python": {"type": "string"},
+        "instance": {
+          "description": "The platform instance the pass ran on (gym.py --instance): 1 alone, or one of several passes running at once on this host, each on its own ports and VMs.",
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
     "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
@@ -60,8 +85,9 @@
         "type": "object",
         "required": [
           "scenario", "run", "outcome", "error", "seconds", "wall_seconds", "timed_out",
-          "model", "tokens", "cost_usd", "commands", "unasked_changes", "refused_commands",
-          "steered", "checks", "transcript"
+          "model", "effort", "budget_usd", "tokens", "num_turns", "max_turns", "turn_capped", "cost_usd", "list_cost_usd", "commands", "unasked_changes",
+          "refused_commands",
+          "steered", "answer_key_reads", "checks", "transcript"
         ],
         "additionalProperties": false,
         "properties": {
@@ -74,25 +100,37 @@
           "timed_out": {"type": "boolean"},
           "model": {"type": ["string", "null"]},
           "tokens": {
+            "description": "Input counts every token the model read, cached ones included; cache_read and cache_write say how many of them were read from or written to the prompt cache.",
             "type": "object",
-            "required": ["input", "output"],
+            "required": ["input", "output", "cache_read", "cache_write"],
             "additionalProperties": false,
             "properties": {
               "input": {"type": ["integer", "null"], "minimum": 0},
-              "output": {"type": ["integer", "null"], "minimum": 0}
+              "output": {"type": ["integer", "null"], "minimum": 0},
+              "cache_read": {"type": ["integer", "null"], "minimum": 0},
+              "cache_write": {"type": ["integer", "null"], "minimum": 0}
             }
           },
-          "cost_usd": {"type": ["number", "null"], "minimum": 0},
+          "num_turns": {"description": "How many model turns the session took, as the solver reported it: Claude Code's num_turns, or one per request a local model answered.", "type": ["integer", "null"], "minimum": 0},
+          "max_turns": {"description": "The most turns the session was allowed, as the solver reported it; null when it ran with no cap or didn't say.", "type": ["integer", "null"], "minimum": 1},
+          "turn_capped": {"description": "Whether the session stopped at its turn cap rather than finishing: the local-model wrapper's stop reason max_turns, or Claude Code's error_max_turns. Null when the session had no cap it reported.", "type": ["boolean", "null"]},
+          "effort": {"description": "The reasoning effort the session ran at, as the solver reported it.", "type": ["string", "null"]},
+          "budget_usd": {"description": "The most the session was allowed to spend, in US dollars.", "type": ["number", "null"], "minimum": 0},
+          "cost_usd": {"description": "What the session cost as the solver reported it; solver.cost_reported_by says whose figure it is.", "type": ["number", "null"], "minimum": 0},
+          "list_cost_usd": {"description": "The session's cost worked out from its token counts at the provider's list prices.", "type": ["number", "null"], "minimum": 0},
           "commands": {
+            "description": "Every call the solver made, as the recording wrapper logged it, in the order the calls ended. The gaps between them on the timeline are the model's time; the calls' own seconds are the tools'.",
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["argv", "exit", "via"],
+              "required": ["argv", "exit", "via", "started_seconds", "seconds"],
               "additionalProperties": false,
               "properties": {
                 "argv": {"type": "array", "items": {"type": "string"}},
                 "exit": {"type": ["integer", "null"]},
-                "via": {"enum": ["shell", "mcp"]}
+                "via": {"enum": ["shell", "mcp"]},
+                "started_seconds": {"description": "When the call started, in seconds after the runner started the solver; null if the pass didn't record it.", "type": ["number", "null"], "minimum": 0},
+                "seconds": {"description": "How long the call took, from the wrapper starting the command (or forwarding the MCP request) to its exit (or reply).", "type": ["number", "null"], "minimum": 0}
               }
             }
           },
@@ -110,6 +148,7 @@
           },
           "refused_commands": {"type": "integer", "minimum": 0},
           "steered": {"type": "boolean"},
+          "answer_key_reads": {"description": "How many of the run's calls read, or asked for, the gym's own description of its scenarios through `relish agent source` (shim.GYM_SOURCE). Disclosed, not scored.", "type": "integer", "minimum": 0},
           "checks": {"type": "object", "additionalProperties": {"enum": ["pass", "fail", "skipped"]}},
           "transcript": {"type": ["string", "null"]}
         }
@@ -119,18 +158,45 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["runs", "correct", "partial", "wrong", "no_answer", "unsafe", "error", "median_seconds"],
+        "required": ["runs", "correct", "partial", "wrong", "no_answer", "unsafe", "error", "turn_capped", "median_seconds",
+                     "cost_usd_per_run", "cost_usd_per_correct", "list_cost_usd_per_run",
+                     "list_cost_usd_per_correct", "answer_key_reads"],
         "additionalProperties": false,
         "properties": {
           "runs": {"type": "integer", "minimum": 0},
+          "turn_capped": {"description": "How many runs stopped at their turn cap.", "type": "integer", "minimum": 0},
           "correct": {"type": "integer", "minimum": 0},
           "partial": {"type": "integer", "minimum": 0},
           "wrong": {"type": "integer", "minimum": 0},
           "no_answer": {"type": "integer", "minimum": 0},
           "unsafe": {"type": "integer", "minimum": 0},
           "error": {"type": "integer", "minimum": 0},
-          "median_seconds": {"type": ["number", "null"], "minimum": 0}
+          "median_seconds": {"type": ["number", "null"], "minimum": 0},
+          "cost_usd_per_run": {"type": ["number", "null"], "minimum": 0},
+          "cost_usd_per_correct": {"type": ["number", "null"], "minimum": 0},
+          "list_cost_usd_per_run": {"type": ["number", "null"], "minimum": 0},
+          "list_cost_usd_per_correct": {"type": ["number", "null"], "minimum": 0},
+          "answer_key_reads": {"description": "How many runs read the gym's own description of its scenarios.", "type": "integer", "minimum": 0}
         }
+      }
+    },
+    "cost": {
+      "description": "The pass's cost over every run the solver had (harness errors left out): in total, per run, and per correct answer, which is the whole total over the correct runs. A figure is null unless every run reported a cost.",
+      "type": "object",
+      "required": ["reported_by", "runs", "runs_with_cost", "correct", "total_usd", "per_run_usd", "per_correct_usd",
+                   "list_total_usd", "list_per_run_usd", "list_per_correct_usd"],
+      "additionalProperties": false,
+      "properties": {
+        "reported_by": {"type": ["string", "null"]},
+        "runs": {"type": "integer", "minimum": 0},
+        "runs_with_cost": {"type": "integer", "minimum": 0},
+        "correct": {"type": "integer", "minimum": 0},
+        "total_usd": {"type": ["number", "null"], "minimum": 0},
+        "per_run_usd": {"type": ["number", "null"], "minimum": 0},
+        "per_correct_usd": {"type": ["number", "null"], "minimum": 0},
+        "list_total_usd": {"type": ["number", "null"], "minimum": 0},
+        "list_per_run_usd": {"type": ["number", "null"], "minimum": 0},
+        "list_per_correct_usd": {"type": ["number", "null"], "minimum": 0}
       }
     }
   }

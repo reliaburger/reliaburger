@@ -22,7 +22,8 @@ use super::candidate::Candidate;
 use super::compatibility::Probe;
 use super::error::UpgradeError;
 use super::marker::{
-    InstanceInventory, MarkerPhase, StartupDecision, UpgradeMarker, decide_startup,
+    InstanceInventory, MarkerPhase, MembershipAtStart, StartupDecision, UpgradeMarker,
+    decide_startup,
 };
 use super::signing::{self, PublicKey, SignatureEnvelope};
 use super::store::BinaryStore;
@@ -160,7 +161,7 @@ fn remove_pending_pointer(symlink: &Path) {
     match std::fs::remove_file(pending_pointer_path(symlink)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!("bun: warning: cannot remove the upgrade boot pointer: {error}"),
+        Err(error) => crate::diag!("bun: warning: cannot remove the upgrade boot pointer: {error}"),
     }
 }
 
@@ -193,7 +194,7 @@ pub fn count_upgrade_boot(
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(pointer) => pointer,
             Err(error) => {
-                eprintln!("bun: warning: ignoring an unreadable upgrade boot pointer: {error}");
+                crate::diag!("bun: warning: ignoring an unreadable upgrade boot pointer: {error}");
                 remove_pending_pointer(&symlink);
                 return Ok(EarlyBoot::Uncounted);
             }
@@ -222,10 +223,12 @@ pub fn count_upgrade_boot(
             })
         }
         StartupDecision::RevertAndExecPrevious { marker } => {
-            eprintln!(
+            crate::diag!(
                 "bun: upgrade to {} failed after {} boot attempt(s) running {running}; \
                  reverting to {}",
-                marker.target_version, marker.boot_attempts, marker.previous_version
+                marker.target_version,
+                marker.boot_attempts,
+                marker.previous_version
             );
             marker.store(&pointer.marker)?;
             store.activate(&marker.previous_version)?;
@@ -261,6 +264,8 @@ pub fn exec_symlink(symlink: &Path, original_argv: &[String]) -> UpgradeError {
         }
     }
 
+    // `execv` replaces the process, writer thread and queue included.
+    crate::diag::flush(crate::diag::FLUSH_PATIENCE);
     // execv only returns on failure.
     let err = nix::unistd::execv(&path_c, &argv_c)
         .err()
@@ -588,6 +593,7 @@ impl UpgradeManager {
         &self,
         directive: &UpgradeDirective,
         pre_upgrade_instances: Vec<InstanceInventory>,
+        membership_at_start: MembershipAtStart,
     ) -> Result<Option<PreparedUpgrade>, UpgradeError> {
         if let Some(existing) = self.load_marker().await? {
             if existing.upgrade_id == directive.upgrade_id {
@@ -632,6 +638,7 @@ impl UpgradeManager {
             phase: MarkerPhase::Staged,
             boot_attempts: 0,
             pre_upgrade_instances,
+            membership_at_start,
         };
 
         #[cfg(test)]
@@ -701,7 +708,7 @@ impl UpgradeManager {
         // keep the marker so the next boot's check triggers a revert rather
         // than exec the broken binary again with no marker (M17).
         if let Err(restore_err) = self.store.activate(&marker.previous_version) {
-            eprintln!(
+            crate::diag!(
                 "bun: CRITICAL: failed to restore the previous version after a failed exec \
                  ({restore_err}); leaving the upgrade marker in place so the next boot reverts"
             );
@@ -741,6 +748,7 @@ impl UpgradeManager {
         &self,
         version: Option<BinaryVersion>,
         pre_upgrade_instances: Vec<InstanceInventory>,
+        membership_at_start: MembershipAtStart,
     ) -> Result<Option<PreparedUpgrade>, UpgradeError> {
         if let Some(existing) = self.load_marker().await? {
             // A leader rolling itself back execs once its answer is written,
@@ -831,6 +839,7 @@ impl UpgradeManager {
             phase: MarkerPhase::Staged,
             boot_attempts: 0,
             pre_upgrade_instances,
+            membership_at_start,
         };
         // The bootstrap copies the running executable and the marker syncs
         // twice: both block, as in `prepare` (#794).
@@ -862,8 +871,12 @@ impl UpgradeManager {
         // process's leftover, as big as a release (#892).
         match self.store.remove_stale_candidates() {
             Ok(0) => {}
-            Ok(removed) => eprintln!("bun: removed {removed} unfinished upgrade candidate file(s)"),
-            Err(e) => eprintln!("bun: warning: cannot remove unfinished upgrade candidates: {e}"),
+            Ok(removed) => {
+                crate::diag!("bun: removed {removed} unfinished upgrade candidate file(s)")
+            }
+            Err(e) => {
+                crate::diag!("bun: warning: cannot remove unfinished upgrade candidates: {e}")
+            }
         }
         if let EarlyBoot::Counted {
             marker_path,
@@ -880,7 +893,7 @@ impl UpgradeManager {
             Ok(marker) => marker,
             Err(e) => {
                 // Corrupt marker: archive it rather than refuse to boot.
-                eprintln!("bun: warning: {e}; archiving marker");
+                crate::diag!("bun: warning: {e}; archiving marker");
                 let _ = UpgradeMarker::archive_stale(&self.marker_path);
                 remove_pending_pointer(&symlink);
                 None
@@ -898,9 +911,11 @@ impl UpgradeManager {
             }
 
             StartupDecision::RevertAndExecPrevious { marker } => {
-                eprintln!(
+                crate::diag!(
                     "bun: upgrade to {} failed after {} boot attempt(s); reverting to {}",
-                    marker.target_version, marker.boot_attempts, marker.previous_version
+                    marker.target_version,
+                    marker.boot_attempts,
+                    marker.previous_version
                 );
                 marker.store(&self.marker_path)?;
                 self.store.activate(&marker.previous_version)?;
@@ -921,15 +936,16 @@ impl UpgradeManager {
                 })?;
                 let _ = UpgradeMarker::remove(&self.marker_path);
                 remove_pending_pointer(&symlink);
-                eprintln!(
+                crate::diag!(
                     "bun: revert to {} complete; upgrade {} failed",
-                    marker.previous_version, marker.upgrade_id
+                    marker.previous_version,
+                    marker.upgrade_id
                 );
                 Ok(StartupAction::Continue { verify: None })
             }
 
             StartupDecision::ArchiveStaleMarker { reason } => {
-                eprintln!("bun: warning: archiving stale upgrade marker: {reason}");
+                crate::diag!("bun: warning: archiving stale upgrade marker: {reason}");
                 let _ = UpgradeMarker::archive_stale(&self.marker_path);
                 remove_pending_pointer(&symlink);
                 Ok(StartupAction::Continue { verify: None })
@@ -976,10 +992,10 @@ impl UpgradeManager {
         ) {
             Ok(deleted) => {
                 for version in deleted {
-                    println!("bun: retention gc removed binary {version}");
+                    crate::diag_stdout!("bun: retention gc removed binary {version}");
                 }
             }
-            Err(e) => eprintln!("bun: warning: retention gc failed: {e}"),
+            Err(e) => crate::diag!("bun: warning: retention gc failed: {e}"),
         }
         UpgradeMarker::remove(&self.marker_path)?;
         remove_pending_pointer(&self.store.symlink_path());
@@ -993,7 +1009,7 @@ impl UpgradeManager {
         marker: &UpgradeMarker,
         reason: &str,
     ) -> Result<(), UpgradeError> {
-        eprintln!(
+        crate::diag!(
             "bun: upgrade verification failed ({reason}); reverting to {}",
             marker.previous_version
         );
@@ -1150,7 +1166,7 @@ impl UpgradeManager {
             if !error.is_transient() || started.elapsed() + backoff > self.fetch_retry.budget {
                 return Err(error);
             }
-            eprintln!(
+            crate::diag!(
                 "bun: {error}; retrying the binary fetch in {}ms",
                 backoff.as_millis()
             );
@@ -1540,7 +1556,10 @@ mod tests {
         // miss anything `prepare` blocked on before its first `.await`.
         tokio::task::yield_now().await;
         let started = std::time::Instant::now();
-        let prepared = fixture.manager.prepare(&directive, vec![]).await;
+        let prepared = fixture
+            .manager
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
+            .await;
         let took = started.elapsed();
         stop.cancel();
         let longest = ticker.await.unwrap();
@@ -1562,7 +1581,13 @@ mod tests {
             b"#!/bin/sh\nprintf '%s' '{\"protocol\":1,\"state\":1}'\n",
             "incompatible",
         );
-        assert!(fixture.manager.prepare(&directive, vec![]).await.is_err());
+        assert!(
+            fixture
+                .manager
+                .prepare(&directive, vec![], MembershipAtStart::HadPeers)
+                .await
+                .is_err()
+        );
         assert!(!fixture.manager.upgrade_in_flight());
         assert!(!fixture.manager.store().binary_path(&v("0.2.0")).exists());
         assert_eq!(
@@ -1641,7 +1666,7 @@ mod tests {
 
         let error = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
 
@@ -1666,7 +1691,7 @@ mod tests {
 
         let error = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
         assert!(
@@ -1676,7 +1701,11 @@ mod tests {
         assert!(!fixture.manager.upgrade_in_flight());
 
         directive.allow_downgrade = true;
-        fixture.manager.prepare(&directive, vec![]).await.unwrap();
+        fixture
+            .manager
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1809,7 +1838,7 @@ mod tests {
 
         let err = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
 
@@ -1834,7 +1863,7 @@ mod tests {
 
         let err = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
 
@@ -1854,7 +1883,7 @@ mod tests {
 
         let err = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
         assert!(
@@ -1866,7 +1895,7 @@ mod tests {
         directive.allow_downgrade = true;
         let prepared = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap()
             .expect("an allowed downgrade stages");
@@ -1880,7 +1909,7 @@ mod tests {
 
         let prepared = fixture
             .manager
-            .prepare(&directive, inventory())
+            .prepare(&directive, inventory(), MembershipAtStart::HadPeers)
             .await
             .unwrap()
             .unwrap();
@@ -1896,6 +1925,25 @@ mod tests {
         let marker = status.in_flight.unwrap();
         assert_eq!(marker.phase, MarkerPhase::Staged);
         assert_eq!(marker.pre_upgrade_instances, inventory());
+        assert_eq!(marker.membership_at_start, MembershipAtStart::HadPeers);
+    }
+
+    // #2607: the replacement decides what proves its rejoin from the
+    // membership recorded here, before the swap.
+    #[tokio::test]
+    async fn prepare_records_the_membership_at_the_upgrades_start() {
+        let fixture = fixture();
+        let directive = directive_for(&fixture, b"new binary", "up-1");
+
+        fixture
+            .manager
+            .prepare(&directive, vec![], MembershipAtStart::SoleMember)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let marker = fixture.manager.status().in_flight.unwrap();
+        assert_eq!(marker.membership_at_start, MembershipAtStart::SoleMember);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1945,7 +1993,7 @@ mod tests {
                 let fixture = fixture;
                 fixture
                     .manager
-                    .prepare(&directive, vec![])
+                    .prepare(&directive, vec![], MembershipAtStart::HadPeers)
                     .await
                     .map(|prepared| {
                         assert!(prepared.is_some());
@@ -1970,13 +2018,17 @@ mod tests {
         let first = directive_for(&fixture, b"new binary", "up-1");
         fixture
             .manager
-            .prepare(&first, vec![])
+            .prepare(&first, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap()
             .unwrap();
 
         let second = directive_for(&fixture, b"other binary", "up-2");
-        let err = fixture.manager.prepare(&second, vec![]).await.unwrap_err();
+        let err = fixture
+            .manager
+            .prepare(&second, vec![], MembershipAtStart::HadPeers)
+            .await
+            .unwrap_err();
         assert!(matches!(err, UpgradeError::AlreadyInFlight { .. }));
     }
 
@@ -1986,13 +2038,17 @@ mod tests {
         let directive = directive_for(&fixture, b"new binary", "up-1");
         fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap()
             .unwrap();
 
         // Re-delivery of the same directive: no error, nothing to execute.
-        let again = fixture.manager.prepare(&directive, vec![]).await.unwrap();
+        let again = fixture
+            .manager
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
+            .await
+            .unwrap();
         assert!(again.is_none());
     }
 
@@ -2006,7 +2062,7 @@ mod tests {
 
         let err = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
 
@@ -2041,7 +2097,7 @@ mod tests {
         let directive = directive_for(&fixture, b"new binary", "up-1");
         let prepared = fixture
             .manager
-            .prepare(&directive, inventory())
+            .prepare(&directive, inventory(), MembershipAtStart::HadPeers)
             .await
             .unwrap()
             .unwrap();
@@ -2087,6 +2143,7 @@ mod tests {
             phase: MarkerPhase::Verifying,
             boot_attempts: 1,
             pre_upgrade_instances: vec![],
+            membership_at_start: MembershipAtStart::HadPeers,
         };
         marker.store(&fixture.manager.marker_path).unwrap();
         // A directory where the history file should be: appending fails.
@@ -2136,6 +2193,7 @@ mod tests {
             phase: MarkerPhase::Executed,
             boot_attempts: 1,
             pre_upgrade_instances: vec![],
+            membership_at_start: MembershipAtStart::HadPeers,
         };
 
         fixture.manager.commit(&marker).unwrap();
@@ -2159,7 +2217,7 @@ mod tests {
         let directive = directive_for(&fixture, b"new binary", "up-1");
         let prepared = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap()
             .unwrap();
@@ -2190,20 +2248,24 @@ mod tests {
             phase: MarkerPhase::Executed,
             boot_attempts: 1,
             pre_upgrade_instances: vec![],
+            membership_at_start: MembershipAtStart::HadPeers,
         };
         marker.store(&fixture.manager.marker_path).unwrap();
 
         assert!(
             fixture
                 .manager
-                .prepare_rollback(Some(v("0.0.9")), vec![])
+                .prepare_rollback(Some(v("0.0.9")), vec![], MembershipAtStart::HadPeers)
                 .await
                 .unwrap()
                 .is_none()
         );
         for other in [Some(v("0.0.8")), None] {
             assert!(matches!(
-                fixture.manager.prepare_rollback(other, vec![]).await,
+                fixture
+                    .manager
+                    .prepare_rollback(other, vec![], MembershipAtStart::HadPeers)
+                    .await,
                 Err(UpgradeError::AlreadyInFlight { .. })
             ));
         }
@@ -2218,7 +2280,7 @@ mod tests {
         let fixture = fixture();
         let err = fixture
             .manager
-            .prepare_rollback(Some(v("0.0.9")), vec![])
+            .prepare_rollback(Some(v("0.0.9")), vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
         assert!(matches!(err, UpgradeError::UnknownVersion { .. }));
@@ -2243,7 +2305,10 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            fixture.manager.prepare_rollback(None, vec![]).await,
+            fixture
+                .manager
+                .prepare_rollback(None, vec![], MembershipAtStart::HadPeers)
+                .await,
             Err(UpgradeError::IncompatibleFormats { .. })
         ));
         assert!(!fixture.manager.upgrade_in_flight());
@@ -2262,7 +2327,10 @@ mod tests {
         // expires as soon as the runtime idles on the silent candidate, so
         // the test proves the bound without spending a real minute.
         tokio::time::pause();
-        let prepared = fixture.manager.prepare(&directive, vec![]).await;
+        let prepared = fixture
+            .manager
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
+            .await;
         tokio::time::resume();
         // Only the deadline says "timed out"; a spawn or exit failure would
         // be a different incompatibility and must not pass as a timeout.
@@ -2317,7 +2385,7 @@ mod tests {
         .unwrap();
 
         let prepared = manager
-            .prepare_rollback(None, vec![])
+            .prepare_rollback(None, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap()
             .unwrap();
@@ -2382,7 +2450,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = manager.prepare_rollback(None, vec![]).await.unwrap_err();
+        let err = manager
+            .prepare_rollback(None, vec![], MembershipAtStart::HadPeers)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, UpgradeError::HashMismatch { .. }),
             "got: {err:?}"
@@ -2431,7 +2502,11 @@ mod tests {
             network_provenance: false,
             allow_downgrade: false,
         };
-        manager.prepare(&directive, vec![]).await.unwrap().unwrap();
+        manager
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
+            .await
+            .unwrap()
+            .unwrap();
 
         // The running binary was copied in as the rollback target, with a
         // stub envelope that records its digest.
@@ -2489,7 +2564,7 @@ mod tests {
         };
         let err = fixture
             .manager
-            .prepare(&unsigned, vec![])
+            .prepare(&unsigned, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
         assert!(matches!(err, UpgradeError::ExternalSignatureInvalid));
@@ -2501,7 +2576,7 @@ mod tests {
         };
         fixture
             .manager
-            .prepare(&signed, vec![])
+            .prepare(&signed, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap()
             .unwrap();
@@ -2745,7 +2820,11 @@ mod tests {
         .await;
         let directive = pickle_directive(&fixture, &binary, &registry);
 
-        let prepared = fixture.manager.prepare(&directive, vec![]).await.unwrap();
+        let prepared = fixture
+            .manager
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
+            .await
+            .unwrap();
 
         assert!(prepared.is_some());
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 3);
@@ -2764,7 +2843,7 @@ mod tests {
 
         let error = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
 
@@ -2783,7 +2862,7 @@ mod tests {
 
         let error = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
 
@@ -2811,7 +2890,7 @@ mod tests {
             let started = std::time::Instant::now();
             let error = fixture
                 .manager
-                .prepare(&directive, vec![])
+                .prepare(&directive, vec![], MembershipAtStart::HadPeers)
                 .await
                 .unwrap_err();
             let took = started.elapsed();
@@ -2837,7 +2916,7 @@ mod tests {
 
         let error = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
 
@@ -2888,7 +2967,11 @@ mod tests {
             flaky_registry(vec![RegistryAnswer::CutMidBody], binary.clone()).await;
         let directive = pickle_directive(&fixture, &binary, &registry);
 
-        let prepared = fixture.manager.prepare(&directive, vec![]).await.unwrap();
+        let prepared = fixture
+            .manager
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
+            .await
+            .unwrap();
 
         assert!(prepared.is_some());
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -2913,7 +2996,7 @@ mod tests {
 
         let error = fixture
             .manager
-            .prepare(&directive, vec![])
+            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
             .await
             .unwrap_err();
 
@@ -2957,7 +3040,7 @@ mod tests {
         let directive = directive_for(fixture, b"new binary", "up-early");
         let prepared = fixture
             .manager
-            .prepare(&directive, inventory())
+            .prepare(&directive, inventory(), MembershipAtStart::HadPeers)
             .await
             .unwrap()
             .unwrap();

@@ -819,9 +819,63 @@ fn the_jobs_section_shows_the_day_run_s_memory_chart_from_its_record() {
     );
 }
 
-/// The newest whole day of jobs the page leads with: the published 0.2.8's
-/// 24-hour run on the Mac Studio (#1417).
-const DAY_RUN_RECORD: &str = "2026-11-14-v0.2.8-memory-run";
+/// The newest whole day of jobs the page leads with: the published 0.3.5's
+/// 24-hour run on the Mac Studio (maintainer decision, 6 December 2026).
+const DAY_RUN_RECORD: &str = "2026-12-05-v0.3.5-day-run";
+
+/// How many tasks that day accepted, as the page quotes it.
+const DAY_RUN_COUNT: &str = "2,357,254,429";
+
+/// The worked examples are the next step after the tour, so the homepage
+/// links them from the masthead, the release note that announced them and the
+/// tour's end (maintainer decision, 6 December 2026).
+#[test]
+fn the_homepage_links_the_worked_examples_from_the_nav_the_release_note_and_the_tour() {
+    let page = read("docs/website/index.html");
+    let examples = "href=\"./examples/\"";
+
+    let start = page.find("<nav aria-label=\"Main navigation\">").unwrap();
+    let nav = &page[start..start + page[start..].find("</nav>").unwrap()];
+    let labels: Vec<String> = nav
+        .split("<a ")
+        .skip(1)
+        .map(|link| {
+            let text = &link[link.find('>').unwrap() + 1..link.find("</a>").unwrap()];
+            decode(&strip_tags(text))
+                .replace('↗', "")
+                .trim()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Agents",
+            "Tour",
+            "Install",
+            "Examples",
+            "Docs",
+            "What’s ready?",
+            "GitHub"
+        ],
+        "the masthead's links, in order"
+    );
+    assert!(nav.contains(&format!("{examples}>Examples</a>")));
+
+    let note = blocks_containing(&page, "gallery of");
+    assert!(
+        note.iter()
+            .any(|block| block.contains(&format!("{examples}>worked examples</a>"))),
+        "the release note's \"gallery of worked examples\" should link the gallery"
+    );
+
+    let start = page.find("<section id=\"tour\"").unwrap();
+    let tour = &page[start..start + page[start..].find("</section>").unwrap()];
+    assert!(
+        tour.contains(examples),
+        "the tour should end by pointing at the worked examples"
+    );
+}
 
 /// The page a new cluster serves tells people what to type next, so every
 /// command on it has to parse.
@@ -967,6 +1021,168 @@ fn comparison_pages_only_claim_the_installed_release_when_they_describe_it() {
         wrong.join("\n")
     );
 }
+
+// --- Stale pages fail the suite (#2552) --------------------------------------
+
+/// Every comparison page under `docs/website/compare/`, sorted.
+fn comparison_pages() -> Vec<PathBuf> {
+    let directory = repository().join("docs/website/compare");
+    let mut pages: Vec<PathBuf> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "html")
+        })
+        .collect();
+    pages.sort();
+    assert!(!pages.is_empty(), "no comparison pages found");
+    pages
+}
+
+/// The release a comparison page says it was last checked against, from its
+/// one visible "Checked against Reliaburger X.Y.Z" line.
+fn checked_against(page: &str) -> Result<(u64, u64, u64), String> {
+    const LINE: &str = "checked against reliaburger ";
+    let text = decode(&strip_tags(page)).to_lowercase();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let found: Vec<&str> = text
+        .match_indices(LINE)
+        .map(|(at, _)| &text[at + LINE.len()..])
+        .collect();
+    match found.as_slice() {
+        [rest] => versions_named(rest.split(' ').next().unwrap_or(""))
+            .first()
+            .copied()
+            .ok_or_else(|| "its \"Checked against Reliaburger\" line names no version".to_string()),
+        [] => Err("it has no \"Checked against Reliaburger X.Y.Z\" line".into()),
+        _ => Err(format!(
+            "it has {} \"Checked against Reliaburger\" lines",
+            found.len()
+        )),
+    }
+}
+
+/// Every Reliaburger release a page links or pins: a `/releases/tag/`,
+/// `/releases/download/`, `/tree/` or `/blob/` link to one of our tags, and a
+/// `RELIABURGER_VERSION=` install pin.
+fn tagged_versions(page: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for prefix in [
+        "github.com/reliaburger/reliaburger/releases/tag/v",
+        "github.com/reliaburger/reliaburger/releases/download/v",
+        "github.com/reliaburger/reliaburger/tree/v",
+        "github.com/reliaburger/reliaburger/blob/v",
+        "RELIABURGER_VERSION=v",
+    ] {
+        for (at, _) in page.match_indices(prefix) {
+            let rest = &page[at + prefix.len()..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(rest.len());
+            found.push(rest[..end].trim_end_matches('.').to_string());
+        }
+    }
+    found
+}
+
+/// More than one minor version behind: 0.2.x against 0.3.y is fine, 0.2.x
+/// against 0.4.0 isn't, and so is anything from an older major.
+fn more_than_one_minor_behind(checked: (u64, u64, u64), installed: (u64, u64, u64)) -> bool {
+    checked.0 < installed.0 || (checked.0 == installed.0 && checked.1 + 1 < installed.1)
+}
+
+#[test]
+fn a_release_more_than_one_minor_behind_is_stale() {
+    assert!(!more_than_one_minor_behind((0, 3, 5), (0, 3, 5)));
+    assert!(!more_than_one_minor_behind((0, 2, 2), (0, 3, 5)));
+    assert!(more_than_one_minor_behind((0, 2, 2), (0, 4, 0)));
+    assert!(more_than_one_minor_behind((0, 9, 0), (1, 0, 0)));
+}
+
+#[test]
+fn a_comparison_page_states_the_release_it_was_checked_against_once() {
+    assert_eq!(
+        checked_against("<p>Checked against <b>Reliaburger</b>\n 0.2.2.</p>"),
+        Ok((0, 2, 2))
+    );
+    assert!(checked_against("<p>Reliaburger 0.2.2</p>").is_err());
+    assert!(
+        checked_against("Checked against Reliaburger 0.2.2. Checked against Reliaburger 0.3.0")
+            .is_err()
+    );
+}
+
+#[test]
+fn tagged_links_and_install_pins_are_read_but_other_projects_tags_are_not() {
+    let page = r#"<a href="https://github.com/reliaburger/reliaburger/blob/v0.2.2/README.md">x</a>
+        <a href="https://github.com/reliaburger/reliaburger/releases/tag/v0.3.0">0.3.0</a>.
+        <code>RELIABURGER_VERSION=v0.2.2 sh</code>
+        <a href="https://github.com/hashicorp/nomad/releases/tag/v2.0.7">nomad</a>
+        <a href="https://github.com/reliaburger/reliaburger/blob/main/CHANGELOG.md">log</a>"#;
+    assert_eq!(tagged_versions(page), ["0.3.0", "0.2.2", "0.2.2"]);
+}
+
+/// Each comparison page says which release it was last checked against, and
+/// that release is at most one minor version behind the one the installer
+/// installs (maintainer decision, 28 November 2026: re-checking every page
+/// at every release costs too much). Its links to tagged sources and its
+/// install pins name that same release, so a reader who follows them reads
+/// what the page describes (#2552).
+#[test]
+fn comparison_pages_were_checked_against_a_release_at_most_one_minor_behind() {
+    let default = installer_default();
+    let installed = versions_named(default.trim_start_matches('v'))[0];
+    let mut wrong = Vec::new();
+    for path in comparison_pages() {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let page = std::fs::read_to_string(&path).unwrap();
+        let checked = match checked_against(&page) {
+            Ok(checked) => checked,
+            Err(problem) => {
+                wrong.push(format!("{name}: {problem}"));
+                continue;
+            }
+        };
+        let stated = format!("{}.{}.{}", checked.0, checked.1, checked.2);
+        if more_than_one_minor_behind(checked, installed) {
+            wrong.push(format!(
+                "{name}: checked against {stated}, more than one minor behind {default}; re-check it"
+            ));
+        }
+        for linked in tagged_versions(&page) {
+            if linked != stated {
+                wrong.push(format!(
+                    "{name}: links or pins {linked}, but says it was checked against {stated}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "stale comparison pages:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// The whitepaper's version line names the release the installer installs,
+/// so the paper doesn't present an old release as the current design (#2552).
+#[test]
+fn the_whitepaper_names_the_installed_release() {
+    let default = installer_default();
+    let version = default.trim_start_matches('v');
+    let paper = read("docs/whitepaper.md");
+    let line = paper
+        .lines()
+        .find(|line| line.starts_with("**Version "))
+        .expect("docs/whitepaper.md has no **Version …** line");
+    assert!(
+        line.starts_with(&format!("**Version {version}, ")),
+        "the whitepaper says {line:?}; the installer installs {version}"
+    );
+}
+
+// --- End of the stale-page tests (#2552) ---------------------------------------
 
 /// Every command snippet gets a copy button from the page's script, so
 /// without JavaScript there's no dead button, just selectable text (#280).
@@ -1484,7 +1700,7 @@ fn release_cards_use_roadmap_release_names() {
     }
     // The installed release's card, wherever the installer's default points.
     let installed = installer_default();
-    for release in [installed.trim_start_matches('v'), "0.3.5", "0.4.0"] {
+    for release in [installed.trim_start_matches('v'), "0.4.0", "0.4.1"] {
         assert!(
             cards.iter().any(|card| card == release),
             "no {release} card"
@@ -1525,6 +1741,36 @@ const DEMO_CHECKOUT_LINE: &str =
 
 /// `/demo/*` is what someone who just installed the release runs, so the
 /// workflow publishes it from that release's tag, not from `main` (#688).
+/// GitHub lists an uploaded Pages artifact a moment after the upload
+/// finishes, and Pages now and then refuses a deploy it takes on a retry. A
+/// deploy straight after the upload failed three times in December 2026, so
+/// the workflow waits first and retries once.
+#[test]
+fn the_pages_deploy_waits_for_the_artifact_and_retries_once() {
+    let workflow = read(".github/workflows/static.yml");
+    let upload = workflow
+        .find("actions/upload-pages-artifact@")
+        .expect("no Pages upload");
+    let wait = workflow
+        .find("run: sleep 15")
+        .expect("no wait before the deploy");
+    let deploys: Vec<usize> = workflow
+        .match_indices("uses: actions/deploy-pages@")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(deploys.len(), 2, "one deploy and one retry");
+    assert!(upload < wait && wait < deploys[0]);
+    assert!(workflow.contains("continue-on-error: true"));
+    assert_eq!(
+        workflow
+            .matches("if: steps.deployment.outcome == 'failure'")
+            .count(),
+        2,
+        "the retry and its wait run only when the first deploy failed"
+    );
+    assert!(workflow.contains("steps.deployment_retry.outputs.page_url"));
+}
+
 #[test]
 fn the_demo_assets_come_from_the_installed_release() {
     let workflow = read(".github/workflows/static.yml");
@@ -1958,6 +2204,120 @@ fn the_evidence_band_links_every_number() {
     }
 }
 
+/// The blocks of `page` (paragraphs, headings, table cells and the evidence
+/// band's entries) whose text contains `needle`, each with its tags still on.
+fn blocks_containing<'a>(page: &'a str, needle: &str) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    for (open, close) in [
+        ("<p", "</p>"),
+        ("<h2", "</h2>"),
+        ("<td", "</td>"),
+        ("<div><dt>", "</div>"),
+    ] {
+        for (at, _) in page.match_indices(open) {
+            // `<p` also matches `<path` and `<pre`.
+            let next = page[at + open.len()..].chars().next();
+            if !open.ends_with('>') && !matches!(next, Some('>' | ' ')) {
+                continue;
+            }
+            let Some(end) = page[at..].find(close) else {
+                continue;
+            };
+            let block = &page[at..at + end];
+            if decode(&strip_tags(block)).contains(needle) {
+                blocks.push(block);
+            }
+        }
+    }
+    blocks
+}
+
+/// Claims carry the caveats other pages of ours state (#2550). The site's
+/// strength is that its claims can be checked, so a claim the whitepaper or
+/// the features page qualifies says so here too, in a few words with a link
+/// to the full statement:
+///
+/// - the day run's tasks were no-op host jobs, which do no work (whitepaper
+///   §5.2, and the day run's record);
+/// - every fault needs an operator opt-in on each node and `--acknowledge`
+///   (the features page's chaos rows, the manual's chaos chapter);
+/// - host jobs have no isolation (the features page's "Host jobs" row).
+#[test]
+fn homepage_claims_carry_their_caveats() {
+    let page = read("docs/website/index.html");
+    let words = |block: &str| {
+        decode(&strip_tags(block))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let day_run = blocks_containing(&page, DAY_RUN_COUNT);
+    assert!(
+        day_run.len() >= 3,
+        "the band, the jobs heading and its paragraph quote the day run"
+    );
+    for block in &day_run {
+        let text = words(block);
+        assert!(
+            text.contains("no-op"),
+            "the day run's count should say its tasks were no-ops: {text:?}"
+        );
+    }
+    let whitepaper =
+        "https://github.com/reliaburger/reliaburger/blob/main/docs/whitepaper.md#52-job";
+    let record = format!(
+        "https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/{DAY_RUN_RECORD}.md"
+    );
+    for block in day_run.iter().filter(|block| !block.starts_with("<h2")) {
+        assert!(
+            block.contains(whitepaper) || block.contains(&record),
+            "the day run's count should link the full statement: {}",
+            words(block)
+        );
+    }
+    assert!(
+        day_run
+            .iter()
+            .any(|block| block.contains(whitepaper) && words(block).contains("do no work")),
+        "beside the count, say the tasks do no work and link the whitepaper"
+    );
+
+    let section = why_section(&page);
+    let slide = |id: &str| {
+        why_slides(section)
+            .into_iter()
+            .find(|slide| slide.starts_with(&format!(" id=\"{id}\"")))
+            .unwrap_or_else(|| panic!("no #{id} slide"))
+    };
+    let chaos = slide("why-chaos");
+    let text = words(chaos);
+    assert!(
+        text.contains("opt in") && text.contains("--acknowledge"),
+        "the chaos difference should say each node opts in and every fault needs --acknowledge: {text:?}"
+    );
+    assert!(
+        chaos.contains("docs/manual/05_chaos.md#") || chaos.contains("features#chaos"),
+        "the chaos difference should link where the opt-in is stated in full"
+    );
+
+    let jobs = slide("why-jobs");
+    assert!(
+        words(jobs).contains("no isolation"),
+        "the jobs difference should say host commands have no isolation: {:?}",
+        words(jobs)
+    );
+    let start = page.find("<section id=\"job-throughput\"").unwrap();
+    let throughput = &page[start..start + page[start..].find("</section>").unwrap()];
+    let intro = blocks_containing(throughput, "straight on the host");
+    assert_eq!(intro.len(), 1, "the jobs section's intro offers host jobs");
+    assert!(
+        words(intro[0]).contains("no isolation"),
+        "the jobs section's intro should say host jobs have no isolation: {:?}",
+        words(intro[0])
+    );
+}
+
 /// The first difference (#1731): Reliaburger was built for AI agents from the
 /// start, not retrofitted. `bun` is already "the one agent every node runs"
 /// on the slide after it, so every "agent" here is an AI agent, your agent or
@@ -2134,26 +2494,79 @@ fn the_carousel_counts_its_slides_and_keeps_pause_and_play() {
     }
 }
 
+/// The status `docs/features.toml` gives a feature, as the features page
+/// shows it ("Alpha", "Beta", "Ready" or "Planned").
+fn feature_status(name: &str) -> String {
+    let features: toml::Table = toml::from_str(&read("docs/features.toml")).unwrap();
+    let status = features["group"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["feature"].as_array().unwrap())
+        .find(|feature| feature["name"].as_str() == Some(name))
+        .unwrap_or_else(|| panic!("no feature {name:?} in docs/features.toml"))["status"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut letters = status.chars();
+    letters
+        .next()
+        .unwrap()
+        .to_uppercase()
+        .chain(letters)
+        .collect()
+}
+
+/// The install section's tabs, in the maintainer's order and words
+/// (5 December 2026).
+const INSTALL_TABS: [&str; 4] = [
+    "Ask your agent",
+    "Install on existing OS",
+    "Install on bare metal",
+    "Install CLI with Homebrew",
+];
+
 /// The install section has a tab with one prompt for an agent that sends it
 /// to the playbook on `/agents` (#1579), and one with the one-line install.
 /// They're radio buttons, so they switch without a script. The agent's tab
-/// comes first and is the one chosen when the page loads.
+/// comes first and is the one chosen when the page loads, but only while
+/// agent-guided setup is Beta or better on the features page (#2551): if
+/// the feature drops to Alpha this test fails, and the one-line install
+/// goes first. The agent's panel says the status and links its row.
 #[test]
 fn the_install_section_offers_the_one_line_install_and_an_agent_prompt() {
     let page = read("docs/website/index.html");
     let section = &page[page.find("<section id=\"install\"").unwrap()..];
     let section = &section[..section.find("</section>").unwrap()];
-    for tab in ["Kick the tyres", "With your agent"] {
-        assert!(
-            section.contains(&format!(">{tab}</label>")),
-            "no {tab:?} tab"
-        );
-    }
-    assert!(section.contains("id=\"install-agent\" checked>"));
+    let positions: Vec<usize> = INSTALL_TABS
+        .iter()
+        .map(|tab| {
+            section
+                .find(&format!(">{tab}</label>"))
+                .unwrap_or_else(|| panic!("no {tab:?} tab"))
+        })
+        .collect();
     assert!(
-        section.find(">With your agent</label>") < section.find(">Kick the tyres</label>"),
-        "the agent's tab comes first"
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "the tabs are in the order {INSTALL_TABS:?}"
     );
+    let status = feature_status("Agent-guided setup");
+    assert!(
+        status == "Beta" || status == "Ready",
+        "agent-guided setup is {status}: put the one-line install's tab first (#2551)"
+    );
+    assert!(section.contains("id=\"install-agent\" checked>"));
+    assert_eq!(section.matches(" checked>").count(), 1, "one tab is chosen");
+    let panel = &section[section.find("install-panel-agent").unwrap()..];
+    let panel = &panel[..panel.find("install-panel-tyres").unwrap()];
+    assert!(
+        panel.contains(&format!(
+            "<a href=\"features#cluster-agent-guided-setup\">{status}</a>"
+        )),
+        "the agent's panel says it's {status} and links the feature's row"
+    );
+    let features = read("docs/website/features.html");
+    assert!(features.contains("<tr id=\"cluster-agent-guided-setup\">"));
     let prompt = &section[section.find("<code data-agent-prompt>").unwrap()..];
     let prompt = &prompt["<code data-agent-prompt>".len()..prompt.find("</code>").unwrap()];
     assert_eq!(prompt, AGENT_PROMPT);
@@ -2164,16 +2577,18 @@ fn the_install_section_offers_the_one_line_install_and_an_agent_prompt() {
     assert!(!section.contains("<script"), "the tabs need no script");
 }
 
-/// A third tab installs the CLI with Homebrew (#1583): the tap, then the
-/// quickstart. It comes after the one-line install, and the Homebrew panel
-/// shows each tab its own style rule.
+/// A tab installs the CLI with Homebrew (#1583): the tap, then the
+/// quickstart. It comes after the one-line install, and each tab has its
+/// own style rule.
 #[test]
 fn the_install_section_offers_homebrew_after_the_one_line_install() {
     let page = read("docs/website/index.html");
     let section = &page[page.find("<section id=\"install\"").unwrap()..];
     let section = &section[..section.find("</section>").unwrap()];
-    let tyres = section.find(">Kick the tyres</label>").unwrap();
-    let homebrew = section.find(">Homebrew</label>").expect("no Homebrew tab");
+    let tyres = section.find(">Install on existing OS</label>").unwrap();
+    let homebrew = section
+        .find(">Install CLI with Homebrew</label>")
+        .expect("no Homebrew tab");
     assert!(
         tyres < homebrew,
         "the one-line install comes before Homebrew"
@@ -2187,21 +2602,24 @@ fn the_install_section_offers_homebrew_after_the_one_line_install() {
     assert!(style.contains("#install-homebrew:checked ~ .install-panel-homebrew"));
 }
 
-/// A fourth tab installs on real machines (#407): the four appliance
-/// commands, each parsed by the netboot test, the warning that the installer
-/// erases a disk, and links down to the netboot section and to the manual's
-/// appliance chapter. It comes after the other three, and says which release
+/// A tab installs on bare metal (#407): the four appliance commands, each
+/// parsed by the netboot test, the warning that the installer erases a disk,
+/// and links down to the netboot section and to the manual's appliance
+/// chapter. It comes after the one-line install, and says which release
 /// added it.
 #[test]
-fn the_install_section_offers_real_hardware_last() {
+fn the_install_section_offers_bare_metal_after_the_one_line_install() {
     let page = read("docs/website/index.html");
     let section = &page[page.find("<section id=\"install\"").unwrap()..];
     let section = &section[..section.find("</section>").unwrap()];
-    let homebrew = section.find(">Homebrew</label>").unwrap();
+    let tyres = section.find(">Install on existing OS</label>").unwrap();
     let hardware = section
-        .find(">Real hardware</label>")
-        .expect("no Real hardware tab");
-    assert!(homebrew < hardware, "real hardware is the last tab");
+        .find(">Install on bare metal</label>")
+        .expect("no bare-metal tab");
+    assert!(
+        tyres < hardware,
+        "bare metal comes after the one-line install"
+    );
     let panel = &section[section.find("install-panel-hardware").unwrap()..];
     let commands = marked_commands(panel, "data-netboot");
     for expected in [
@@ -2865,4 +3283,89 @@ fn the_agents_page_loads_only_the_site_s_own_files() {
     ] {
         assert!(css.contains(rule), "style.css has no {rule} rule");
     }
+}
+
+const DISCUSSIONS: &str = "https://github.com/reliaburger/reliaburger/discussions";
+
+/// Outside users get a place to ask and to say they tried it (#2555): the
+/// homepage's contributing section and footer, the feedback page and the
+/// README link GitHub Discussions, and each says that bugs go in issues.
+#[test]
+fn every_front_door_links_discussions_and_says_bugs_go_in_issues() {
+    let homepage = read("docs/website/index.html");
+    let contributing = &homepage[homepage.find("<section id=\"contributing\"").unwrap()..];
+    let contributing = &contributing[..contributing.find("</section>").unwrap()];
+    let footer = &homepage[homepage.find("<footer>").unwrap()..];
+    let footer = &footer[..footer.find("</footer>").unwrap()];
+    let feedback = read("docs/website/feedback/index.html");
+    let readme = read("README.md");
+    let readme = &readme[readme.find("## Contributing").unwrap()..];
+    let readme = &readme[..readme.find("\n## ").unwrap()];
+    for (place, text) in [
+        ("the homepage's contributing section", contributing),
+        ("the feedback page", feedback.as_str()),
+        ("the README's contributing section", readme),
+    ] {
+        assert!(
+            text.contains(DISCUSSIONS),
+            "{place} doesn't link Discussions"
+        );
+        let words = normalise(&decode(&strip_tags(text)));
+        assert!(
+            words.contains("Questions") && words.contains("Discussions"),
+            "{place} doesn't say questions go in Discussions"
+        );
+        assert!(
+            words.contains("bug") && text.contains("/issues"),
+            "{place} doesn't say bugs go in issues"
+        );
+    }
+    assert!(
+        footer.contains(&format!("href=\"{DISCUSSIONS}\"")),
+        "the footer doesn't link Discussions"
+    );
+}
+
+const ONE_POINT_OH: &str = "https://github.com/reliaburger/reliaburger/blob/main/docs/1.0.md";
+
+/// `docs/1.0.md` says what 1.0.0 requires (#2554). Each criterion links an
+/// issue or a milestone, so its state can be checked.
+/// The homepage's status box, the README's status line and the roadmap link
+/// it.
+#[test]
+fn the_1_0_page_links_an_issue_for_every_criterion_and_the_front_doors_link_it() {
+    let page = read("docs/1.0.md");
+    let criteria: Vec<&str> = page.split("\n## ").skip(1).collect();
+    assert!(criteria.len() >= 7, "only {} criteria", criteria.len());
+    for criterion in criteria {
+        let title = criterion.lines().next().unwrap();
+        if title.starts_with("Sponsor") {
+            continue;
+        }
+        assert!(
+            criterion.contains("github.com/reliaburger/reliaburger/issues/")
+                || criterion.contains("github.com/reliaburger/reliaburger/milestone/"),
+            "the criterion {title:?} links no issue or milestone"
+        );
+    }
+    let homepage = read("docs/website/index.html");
+    let status = &homepage[homepage.find("aria-label=\"Project status\"").unwrap()..];
+    let status = &status[..status.find("</aside>").unwrap()];
+    assert!(
+        status.contains(ONE_POINT_OH),
+        "the status box doesn't link the 1.0 page"
+    );
+    let readme = read("README.md");
+    let status_line = readme
+        .lines()
+        .find(|l| l.starts_with("**Status:**"))
+        .unwrap();
+    assert!(
+        status_line.contains("docs/1.0.md"),
+        "the README's status line doesn't link it"
+    );
+    assert!(
+        read("docs/roadmap.md").contains("(1.0.md)"),
+        "the roadmap doesn't link it"
+    );
 }

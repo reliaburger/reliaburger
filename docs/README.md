@@ -5,16 +5,17 @@ laptop, see the [quickstart guide](quickstart.md). For the architectural vision,
 see the [whitepaper](whitepaper.md); for status and what's next, see the
 [roadmap](roadmap.md).
 
-0.3.4 was released on 30 November 2026. Its signed binaries, guest images and
-installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.4),
+0.3.5 was released on 4 December 2026. Its signed binaries, guest images and
+installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5),
 and `curl -fsSL https://reliaburger.com/install.sh | sh -s -- --laptop` installs it
 and builds a laptop cluster; without a flag the installer explains the choices.
-Until 1.0.0 Reliaburger is good enough for home labs and dev clusters, not production. Every
+Until 1.0.0 Reliaburger is good enough for home labs and dev clusters, not production
+([what 1.0.0 requires](1.0.md)). Every
 release follows the same [build, staging and promotion procedure](releasing.md#metadata-and-publication).
 From 0.2.7, every release file also carries a build provenance
 attestation that anyone can check with `gh attestation verify`, and the macOS `relish` can be
 notarised ([checks a stranger can run](releasing.md#checks-a-stranger-can-run)).
-The limits below are the ones 0.3.4 ships with; the [changelog](../CHANGELOG.md)
+The limits below are the ones 0.3.5 ships with; the [changelog](../CHANGELOG.md)
 says what changed in each release, and the [roadmap](roadmap.md) tracks
 what comes after it. The [feature status page](https://reliaburger.com/features)
 rates every feature Ready, Beta, Alpha or Planned, with its restrictions and open
@@ -23,7 +24,9 @@ issues; its source is [features.toml](features.toml).
 Found a bug? Open an issue with one of the
 [issue forms](https://github.com/reliaburger/reliaburger/issues/new/choose): each asks
 for the version, a reproducer and what you didn't test, and an agent's draft
-from `relish agent report` has a form of its own. The
+from `relish agent report` has a form of its own. Questions, ideas and "I
+ran it on…" go in [GitHub Discussions](https://github.com/reliaburger/reliaburger/discussions)
+instead. The
 [contributing guide](../CONTRIBUTING.md) explains the forms, the triage labels and
 the AI-assistance policy. Report a vulnerability privately as
 [SECURITY.md](../SECURITY.md) describes, and point a coding agent at
@@ -40,7 +43,7 @@ and trade-offs against other projects, with dated evidence and explicit release 
 
 ## What's in the binary
 
-This is what 0.3.4, the release the installer fetches, does. Each node runs
+This is what 0.3.5, the release the installer fetches, does. Each node runs
 one agent, `bun`; you drive the cluster with one CLI, `relish`. Scheduling,
 clustering, service discovery, ingress, PKI, secrets, an image registry,
 metrics, logs, GitOps, jobs and fault injection are compiled into that agent,
@@ -69,7 +72,7 @@ always has an odd number of voters, so two nodes run one voter and high
 availability starts at three. Lose a node and the scheduler moves its
 workloads to the survivors. Lose the whole
 council and `relish council recover` rebuilds it from a backup, fencing off the
-old voters if they return; `relish council status` shows every node's view.
+old voters if they return (writes after that backup are lost); `relish council status` shows every node's view.
 A bare-metal or `setup --ssh` cluster's saved context lists every node, so
 when node 1 is down `relish` falls over to another and says on stderr which
 one it used.
@@ -91,12 +94,15 @@ their state and restarts.
 **Security on by default.** A generated cluster requires mTLS between nodes.
 Nodes join with single-use tokens and certificate signing requests.
 Certificates renew themselves. Secrets live in your config encrypted to the
-cluster's public key. Workloads get SPIFFE certificates, API tokens carry
-roles and namespace scopes, and the registry can refuse unsigned images.
+cluster's public key (as `env` values, for now). Workloads get SPIFFE certificates, API tokens carry
+roles and namespace scopes, and the registry can refuse images without a
+key-based cosign signature.
 Every apply binds image tags to digests, so a moved tag can't change what runs,
 and node config can limit which upstream registries images may come from.
 An app that needs an extra capability, a namespaced sysctl or a host device
-gets it only where the node allows it and the token carries `host-exec`.
+gets it only where the node allows it and the token carries `host-exec`
+([Beta](https://reliaburger.com/features#apps-runtime-knobs-capabilities-sysctls-and-devices):
+the release gate doesn't exercise it).
 
 **Tenants kept apart.** Namespaces can't reach each other, at a virtual IP or
 at a real address, unless an app or job's `allow_from` lets a named caller
@@ -108,7 +114,7 @@ it.
 
 **A registry on every node.** Pickle is an OCI registry built into the cluster.
 Push once and nodes pull layers from each other. It also caches upstream
-registries, and `relish build` builds images from your config straight into it.
+registries for digest-pinned images, and `relish build` builds images from your config straight into it.
 
 **Metrics, logs and alerts, nothing to install.** Each node scrapes the apps
 that ask for it with `metrics = {}`; an imported Kubernetes manifest gets that
@@ -151,7 +157,7 @@ mistake a filled-in field for a change. Policies can judge jobs too, an
 app holding a token scoped to its namespace. It reads the API and the event
 stream, and claims the apps it manages with an `owner`, after which
 `relish apply` and GitOps leave them alone. The JSON it reads and writes is
-documented and pinned by tests. See
+documented and pinned by tests, though before 1.0 any release may change it. See
 [writing a controller](manual/15_writing-a-controller.md) and the example
 in [`examples/controller`](../examples/controller).
 
@@ -172,7 +178,7 @@ apps, namespace quotas and per-namespace caps keep one team from starving the
 rest, and an outcome the cluster accepted survives a leader change. A job picks
 how it runs: a fresh container for every attempt (the default), a reused
 container with each command in its own process under its own limits, or an
-allowlisted host command. `relish jobs` shows runs and their rates, and each
+allowlisted host command with no isolation. `relish jobs` shows runs and their rates, and each
 definition's recent outcomes; each run raises one event, and a failed run pages
 through the alert webhooks. The [job manual](manual/14_batch-jobs.md)
 explains it all. The [throughput demo](https://reliaburger.com/#job-throughput)
@@ -183,12 +189,13 @@ jobs-shared-containers` and its siblings rerun them on your own cluster, and
 release, 0.2.0 ran 12 hours on a three-VM laptop cluster with apps, faults
 and upgrades at 4,600 accepted jobs a second, against 1,158 for 100 million a
 day ([record](qualification/2026-10-17-v0.2.0-job-qualification.md), [#668](https://github.com/reliaburger/reliaburger/issues/668)).
-0.2.8 ran host jobs for one real 24-hour day on three 4-vCPU VMs and counted
-2,649,391,295, 30,654 a second, with every node's Bun memory levelled off
-under its target and its leak check passing
-([record](qualification/2026-11-14-v0.2.8-memory-run.md)). The growth before
-it levelled was free memory the allocator kept after log queries, not live
-heap ([#1417](https://github.com/reliaburger/reliaburger/issues/1417)).
+0.3.5 ran host jobs for one real 24-hour day on three 4-vCPU VMs and accepted
+2,357,254,429 no-op tasks, 27,274 a second, with every node's Bun memory under
+its target and its leak check passing
+([record](qualification/2026-12-05-v0.3.5-day-run.md)). That's about 11% fewer
+than 0.2.8's day ([record](qualification/2026-11-14-v0.2.8-memory-run.md)), with
+Bun using more memory; the gap is under investigation
+([#2663](https://github.com/reliaburger/reliaburger/issues/2663)).
 
 **Self-upgrade.** `relish upgrade start` rolls a new `bun` across the cluster:
 workers first, then council members one at a time, leader last. The new binary
@@ -203,7 +210,8 @@ and 0.3.0 each change them again, so a 0.2.8 cluster starts afresh on 0.3.0;
 0.3.1 keeps 0.3.0's, so a 0.3.0 cluster rolls onto it in place, and 0.3.2
 moves the protocol to 61, so a 0.3.1 cluster starts afresh on 0.3.2;
 0.3.3 keeps 0.3.2's (61/76), so a 0.3.2 cluster rolls onto it in place,
-and 0.3.4 moves both to 62/77, so a 0.3.3 cluster starts afresh on 0.3.4
+0.3.4 moves both to 62/77, so a 0.3.3 cluster starts afresh on 0.3.4,
+and 0.3.5 moves both to 63/78, so a 0.3.4 cluster starts afresh on 0.3.5
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)). A release with other cluster formats, or a
 rollback to a version some node doesn't hold, is refused before anything is
 recorded.
@@ -221,9 +229,10 @@ cover the logic. On top of them sit crash-recovery suites that kill the agent at
 awkward moment, multi-node failover and council-loss tests, power-cut fixtures
 that pull the plug on a VM mid-write, a live-cluster test runner you can point
 at your own cluster (`relish test`), and a soak that installs the signed
-release the way you would and then breaks it for hours. An agent gym breaks
+release the way you would on three VMs and then breaks it for hours. A
+[Beta](https://reliaburger.com/features#agents-agent-gym) agent gym breaks
 throwaway clusters in ways it knows and scores whatever diagnoses them, an AI
-agent included, against the ground truth (`make test-gym`, from 0.2.7; Claude Code plugs in with `scripts/gym/claude_code.py`, and an open model in Ollama with `scripts/gym/local_model.py`).
+agent included, against the ground truth (`make test-gym`, from 0.2.7; Claude Code plugs in with `scripts/gym/claude_code.py`, and an open model in Ollama or llama.cpp with `scripts/gym/local_model.py`).
 `relish gym run` runs the same scenarios against your
 own agent in a staging namespace of your own cluster, and cleans up after
 itself ([testing your agent](manual/05_chaos.md#testing-your-agent-on-your-cluster)). CI
@@ -250,12 +259,12 @@ Neither needs a network.
 | An ingress controller | Wrapper ingress |
 | Sealed Secrets | Secrets encrypted to the cluster key |
 | Harbor or another in-cluster registry | Pickle |
-| Prometheus, Alertmanager | Built-in scraping, alert rules and webhooks |
+| Prometheus, Alertmanager | Built-in scraping, four built-in alert rules and webhooks (no PromQL) |
 | A log shipper and store | Built-in capture, streaming and Parquet export |
 | Argo CD or Flux | Built-in GitOps |
 | Kyverno or Gatekeeper (validation, defaults, audit) | `[policy.*]` deny, warn and audit rules for apps and jobs, fill-only defaults, `relish policy audit` |
 | Helm charts or a CRD and its operator (the expansion half) | `[template.*]` and `[use.*]` |
-| Argo Workflows, Kueue or a Celery-style queue | Built-in jobs, cron, hooks and task arrays |
+| Argo Workflows or a Celery-style queue | Built-in jobs, cron, hooks and task arrays (queues and fair share are planned) |
 | Chaos Mesh or Litmus | `relish fault` |
 | Grafana (for the basics) | TUI and web dashboard |
 
@@ -297,13 +306,19 @@ Rust listing whose types aren't in the tree carries a sketch label.
   Rolling upgrades need matching protocol and state formats; see the
   [compatibility policy](releasing.md#cluster-compatibility).
 - **Three nodes are what's qualified.** Every release is soaked on three
-  nodes. The [hollow-node record](qualification/2026-10-28-hollow-nodes.md)
-  found the leader refusing report connections from 500 nodes up, fixed in
-  0.3.4 ([#1411](https://github.com/reliaburger/reliaburger/issues/1411)), its API
-  slowing sharply between 500 and 1,000
-  ([#1412](https://github.com/reliaburger/reliaburger/issues/1412)), and gossip
-  at 1,000 not settling within six minutes
-  ([#1413](https://github.com/reliaburger/reliaburger/issues/1413)).
+  nodes, and [clusters of hundreds of nodes](https://reliaburger.com/features#cluster-clusters-of-hundreds-of-nodes)
+  are Alpha, measured on simulated nodes only. The
+  [hollow-node record](qualification/2026-10-28-hollow-nodes.md) found the
+  leader refusing report connections from 500 nodes up, fixed in 0.3.4
+  ([#1411](https://github.com/reliaburger/reliaburger/issues/1411)). On
+  v0.3.5 a 1,000-node hollow cluster joins in about 37 s
+  ([#1413](https://github.com/reliaburger/reliaburger/issues/1413)) and small
+  applies take 15 ms at the median and 40 ms at p99
+  ([#1412](https://github.com/reliaburger/reliaburger/issues/1412); hollow
+  nodes on one Mac, 4 December 2026), but the
+  leader's quorum round before every write keeps the tail slow
+  ([#2633](https://github.com/reliaburger/reliaburger/issues/2633);
+  [record](qualification/2026-12-01-v0.3.5-hollow-nodes-1000.md)).
 - **Alerts are four built-in node rules.** CPU, memory and disk thresholds,
   delivered by webhook; you can't define your own rules yet
   ([manual](manual/04_observability.md#alerts)).
@@ -590,7 +605,7 @@ xcode-select --install
 
 ## Container runtimes (optional)
 
-For 0.3.4, Bun selects Linux runc or the built-in process runtime. macOS containers run through managed Linux VMs. **ProcessGrill** (plain OS processes) is the built-in fallback that works everywhere without extra software — you don't need to install anything else to get started.
+For 0.3.5, Bun selects Linux runc or the built-in process runtime. macOS containers run through managed Linux VMs. **ProcessGrill** (plain OS processes) is the built-in fallback that works everywhere without extra software — you don't need to install anything else to get started.
 
 ### runc (Linux)
 
@@ -629,18 +644,21 @@ or operator firewall rules when diagnosing direct-host connectivity.
 
 ### macOS containers: managed Linux VMs
 
-For 0.3.4, run containers through the [managed laptop quickstart](quickstart.md):
+For 0.3.5, run containers through the [managed laptop quickstart](quickstart.md):
 
 ```sh
 relish setup --quickstart --nodes 3
 ```
 
-Relish provisions Linux VMs with runc through Lima. Native macOS Bun supports
+Relish provisions Linux VMs with runc through Lima, 2 GiB each, or 1 GiB with
+`--profile lite` from 0.3.5 (coarser metrics, about 450 MiB for apps per
+node; [getting started](manual/00_getting-started.md#small-machines-the-lite-profile)).
+Native macOS Bun supports
 foreground process workloads. Direct Apple Container selection is disabled,
 even when its CLI is installed: interrupted CLI requests can outlive Bun and
 mutate the Apple daemon, and their recovery guarantees are not yet complete.
 The adapter and its manual development tests remain in the repository for future
-work; they are outside the 0.3.4 runtime profile.
+work; they are outside the 0.3.5 runtime profile.
 
 ### ProcessGrill (built-in fallback)
 
@@ -660,7 +678,7 @@ sixteen concurrent exec requests, with a five-minute deadline, 64 KiB request
 limit and 1 MiB combined stdout/stderr response limit. Commands inherit the host
 environment and run without container isolation.
 
-**0.3.4 contract: foreground workloads only.** The main process stays under Bun's
+**0.3.5 contract: foreground workloads only.** The main process stays under Bun's
 supervision and children must remain in its supervised process group. A service
 can run unattended and spawn workers; foreground does not mean an open terminal.
 Use the application's foreground/no-daemon option. A shell wrapper should `exec`
@@ -992,9 +1010,8 @@ kill mode, where a hit kills that instance as an audited Smoker fault, stays
 off until a cluster admin sets `[appliance] console_chaos = true` with
 `relish os settings --set FILE`; `relish os settings` shows it. Three Dell Wyse 3040s went from power-on to a
 working cluster in about 25 minutes in the exit test; its
-[record](qualification/2026-11-20-wyse-3040.md) has the go/no-go, which
-waits on a rerun of the broken-update fallback, in 0.3.5
-([#407](https://github.com/reliaburger/reliaburger/issues/407)).
+[record](qualification/2026-11-20-wyse-3040.md) has the go/no-go: go, after
+the lab's retests of the broken-update fallback on 0.3.5's builds.
 
 Keep `[cluster].name` identical on every node. `relish init`, `relish setup`
 and `relish dev create` write it for you; Bun validates it as a DNS-style SPIFFE trust domain.
@@ -1182,7 +1199,11 @@ file that readies machines for `relish setup --ssh` and the rule that nothing
 paid is created without your yes. Setup's report names the one command that
 removes the cluster again: `relish local destroy` on this computer, `relish
 setup --ssh MACHINES --remove` on machines over SSH. The homepage's install section has a "With
-your agent" tab with the one prompt that sends an agent there. The homepage
+your agent" tab with the one prompt that sends an agent there. It's the
+first tab while agent-guided setup is Beta or better, and a test fails if
+the features page moves it back to Alpha (#2551). The other three are
+"Install on existing OS" (the one-line install), "Install on bare metal"
+and "Install CLI with Homebrew". The homepage
 opens with "Are you an AI agent? Start here", linking `/agents`, its Markdown
 and `llms.txt`; its "Debug the platform, not just your app" section shows the
 session an agent runs. `/agents` has a linkable section per heading and "Add
@@ -1998,7 +2019,7 @@ different name or namespace for the other kind.
 
 Release maintainers: see [the build, signing and publication procedure](releasing.md).
 
-Direct Apple Container is disabled for 0.3.4 while interrupted daemon-command
+Direct Apple Container is disabled for 0.3.5 while interrupted daemon-command
 recovery remains unfinished. Use the managed Linux/runc quickstart on macOS.
 
 Node chaos (kill, drain, pressure and council partitions) reserves one cluster-wide

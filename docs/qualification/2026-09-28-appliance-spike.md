@@ -7,7 +7,7 @@
 PASS for everything that can be proven without the hardware, apart from one item.
 
 - **The open item:** a rolling `relish upgrade` that swaps bun on the appliance. The appliance side is proven: an OS update carrying an older bun leaves the newer bun running (2026.40.41 → .42, bun 0.1.1 kept), and 0.1.0 refuses 0.1.1 the documented way. The swap itself waits for two release-signed versions with the same formats; 0.1.0 → 0.1.1 is a fresh-cluster upgrade by policy.
-- The plan and the full log are in [`2026-09-28-plan-appliance-lab.md`](../plans/2026-09-28-plan-appliance-lab.md) (S2–S4) and [`2026-09-28-plan-appliance-image.md`](../plans/2026-09-28-plan-appliance-image.md) (S1).
+- The plan and the full log are in [`2026-09-28-plan-appliance-lab.md`](../plans/archive/2026-09-28-plan-appliance-lab.md) (S2–S4) and [`2026-09-28-plan-appliance-image.md`](../plans/archive/2026-09-28-plan-appliance-image.md) (S1).
 - The lab is scripted in [`image/lab/`](../../image/lab/README.md).
 
 | What the spike must prove (spike plan) | Result |

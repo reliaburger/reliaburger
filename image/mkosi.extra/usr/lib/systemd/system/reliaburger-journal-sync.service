@@ -1,0 +1,25 @@
+# Syncs the journal every second from the moment it's on the disk until the
+# boot check has finished (#2583), so a boot that hangs and is then reset
+# keeps its record: /usr/lib/reliaburger/journal-sync says why journald's
+# own SyncIntervalSec= isn't enough. After the check, journald syncs on
+# its own timer again (journald.conf.d/50-reliaburger.conf).
+#
+# Started in sysinit, once systemd-journal-flush has moved the journal from
+# /run to /var/log/journal: a boot can hang before multi-user.target too.
+# Waits for the check's result, not boot-complete.target, which only a
+# counted boot pulls in.
+#
+# Enabled from /usr (sysinit.target.wants/ next to this file), not through
+# a preset: preset symlinks live in /etc, which an OS update doesn't change,
+# so a node installed from an older image would never enable it.
+[Unit]
+Description=Sync the journal every second until the boot check has finished
+DefaultDependencies=no
+After=systemd-journal-flush.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=exec
+StandardOutput=journal+console
+ExecStart=/usr/lib/reliaburger/journal-sync

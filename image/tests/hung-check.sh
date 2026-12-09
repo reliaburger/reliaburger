@@ -37,11 +37,13 @@
 # bad stays up to be looked at, instead of rebooting in a loop.
 #
 # --journal hangs the first try, as with no mode, while a heartbeat writes
-# a line to the journal (and the console) every 5 s, then resets the VM 90
-# s in, as a power cycle would (#2583). On the next boot, a unit prints the
-# last heartbeat the previous boot's journal kept. It passes when that's
-# within 15 s of the last one the console showed: a boot that hangs early
-# leaves a record on the disk.
+# a line to the journal (and the console) every second, then resets the VM
+# 90 s in, as a power cycle would (#2583). On the next boot, a unit prints
+# the last heartbeat the previous boot's journal kept. It passes when that's
+# within 3 s of the last one the console showed: until the boot check
+# finishes, reliaburger-journal-sync has journald sync every second, a line
+# can wait two of those when journald drops one, and the reset can land
+# during the next fsync (image/tests/test_journald.py).
 #
 # --failing doesn't hang the check: it fails both tries by itself, as on a
 # seeded node whose bun never answers (an empty /etc/reliaburger/node.toml,
@@ -60,27 +62,43 @@
 # an update: it passes when the check reboots it, and the next boot is
 # old.efi's, uncounted.
 #
-# --from-checkout passes this checkout's boot check, deadline units and
-# journald settings as system credentials, for an image built before them:
-# the units as systemd.extra-unit.*, the script and the settings as
-# credentials the units import, with drop-ins that use them from there.
+# --restage stages again a version whose tries ran out (#2602), with the
+# link up. The image is the running version; <release dir> holds a later
+# one's signed SHA256SUMS, UKI, /usr images and *signing-key.pub.pem (an
+# appliance build's mkosi.output, or a downloaded release), served over
+# HTTP from the host. A unit on the first boot stages the later version
+# with os-stage, renames its fresh +2-0 entry +0-2, as two failed tries
+# leave it, then stages it again and reboots. systemd-sysupdate counts a
+# version with any entry on the ESP installed and writes it no fresh one,
+# so before the fix the reboot came back on the old version, the spent
+# entry skipped. It passes when the second boot runs the later version,
+# from a +2-0 entry. With --from-checkout it runs this checkout's os-stage
+# rather than the image's, and nothing else from the checkout.
+#
+# --from-checkout passes this checkout's boot check, deadline units, journal
+# sync and journald settings as system credentials, for an image built
+# before them: the units as systemd.extra-unit.*, the scripts and the
+# settings as credentials the units import, with drop-ins that use them from
+# there.
 # Needs qemu, mtools, zstd and python3; on Linux, /dev/kvm and OVMF.
 set -euo pipefail
 export MTOOLS_SKIP_CHECK=1
-usage="usage: hung-check.sh <image .raw or .raw.zst> <version> [--from-checkout] [--exhausted | --journal | --failing | --third-try]"
+usage="usage: hung-check.sh <image .raw or .raw.zst> <version> [--from-checkout] [--exhausted | --journal | --failing | --third-try | --restage <release dir>]"
 image=${1:?$usage}
 version=${2:?$usage}
 shift 2
-from_checkout='' mode=hung
-for option in "$@"; do
-    case "$option" in
+from_checkout='' mode=hung release=''
+while [ $# -gt 0 ]; do
+    case "$1" in
         --from-checkout) from_checkout=yes ;;
         --exhausted) mode=exhausted ;;
         --journal) mode=journal ;;
         --failing) mode=failing ;;
         --third-try) mode=third-try ;;
+        --restage) mode=restage; release=$(cd "${2:?$usage}" && pwd); shift ;;
         *) echo "$usage" >&2; exit 2 ;;
     esac
+    shift
 done
 here=$(cd "$(dirname "$0")" && pwd)
 extra="$here/../mkosi.extra/usr/lib"
@@ -90,6 +108,7 @@ units="$extra/systemd/system"
 work=$(mktemp -d "${TMPDIR:-/tmp}/hung-check.XXXXXX")
 cleanup() {
     [ -n "${qemu:-}" ] && kill "$qemu" 2>/dev/null || true
+    [ -n "${http:-}" ] && kill "$http" 2>/dev/null || true
     rm -f "$work/disk.raw"
 }
 trap cleanup EXIT
@@ -122,13 +141,15 @@ case "$mode" in
 esac
 entries() { mdir -b -i "$esp" ::EFI/Linux 2>/dev/null | sed -n 's|.*/\([^/]*\.efi\)$|\1|p' | sort | tr '\n' ' '; }
 [ "$(entries)" = "$uki " ] || { echo "hung-check.sh: the ESP has $(entries), not just $uki" >&2; exit 1; }
-mcopy -i "$esp" "::EFI/Linux/$uki" "$work/uki.efi"
-mdel -i "$esp" "::EFI/Linux/$uki"
-mcopy -i "$esp" "$work/uki.efi" "::EFI/Linux/$entry"
-[ -n "$old" ] && mcopy -i "$esp" "$work/uki.efi" "::EFI/Linux/$old"
-rm -f "$work/uki.efi"
-expected=$(printf '%s\n' "$entry" $old | sort | tr '\n' ' ')
-[ "$(entries)" = "$expected" ] || { echo "hung-check.sh: the ESP has $(entries), not $expected" >&2; exit 1; }
+if [ "$mode" != restage ]; then
+    mcopy -i "$esp" "::EFI/Linux/$uki" "$work/uki.efi"
+    mdel -i "$esp" "::EFI/Linux/$uki"
+    mcopy -i "$esp" "$work/uki.efi" "::EFI/Linux/$entry"
+    [ -n "$old" ] && mcopy -i "$esp" "$work/uki.efi" "::EFI/Linux/$old"
+    rm -f "$work/uki.efi"
+    expected=$(printf '%s\n' "$entry" $old | sort | tr '\n' ' ')
+    [ "$(entries)" = "$expected" ] || { echo "hung-check.sh: the ESP has $(entries), not $expected" >&2; exit 1; }
+fi
 # rb's entry as the ESP has it now.
 rb_entry() { entries | tr ' ' '\n' | grep '^rb' || true; }
 
@@ -141,7 +162,7 @@ add() { creds+=(-smbios "$(credential "$1" "$2")"); }
 # command it runs as well as in one it hands to `sh -c`.
 check=/usr/lib/reliaburger/boot-check
 import=
-if [ -n "$from_checkout" ]; then
+if [ -n "$from_checkout" ] && [ "$mode" != restage ]; then
     check='%d/reliaburger.boot-check'
     import='ImportCredential=reliaburger.boot-check'
     add reliaburger.boot-check "$extra/reliaburger/boot-check"
@@ -161,9 +182,55 @@ ImportCredential=reliaburger.journald.conf
 ExecStartPre=-/bin/sh -c 'mkdir -p /run/systemd/journald.conf.d && cp "$${CREDENTIALS_DIRECTORY}/reliaburger.journald.conf" /run/systemd/journald.conf.d/50-reliaburger.conf'
 EOF
     add "systemd.unit-dropin.systemd-journald.service~checkout" "$work/journald.conf"
+    add reliaburger.journal-sync "$extra/reliaburger/journal-sync"
+    add systemd.extra-unit.reliaburger-journal-sync.service "$units/reliaburger-journal-sync.service"
+    printf '[Service]\nImportCredential=reliaburger.journal-sync\nExecStart=\nExecStart=/bin/sh %%d/reliaburger.journal-sync\n' \
+        >"$work/journal-sync.conf"
+    add "systemd.unit-dropin.reliaburger-journal-sync.service~checkout" "$work/journal-sync.conf"
+    printf '[Unit]\nWants=reliaburger-journal-sync.service\n' >"$work/sysinit.conf"
+    add "systemd.unit-dropin.sysinit.target~reliaburger" "$work/sysinit.conf"
 fi
 
-if [ "$mode" = exhausted ]; then
+if [ "$mode" = restage ]; then
+    # The later version and the key its SHA256SUMS is signed with, served
+    # from the host, which QEMU's user network reaches at 10.0.2.2.
+    sums=$(cd "$release" && ls reliaburger-os_*.SHA256SUMS)
+    target=${sums#reliaburger-os_}
+    target=${target%.SHA256SUMS}
+    keyfile=$(ls "$release"/*signing-key.pub.pem | head -n 1)
+    port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    python3 -m http.server --bind 127.0.0.1 --directory "$release" "$port" >"$work/http.log" 2>&1 &
+    http=$!
+    stage=/usr/lib/reliaburger/os-stage
+    if [ -n "$from_checkout" ]; then
+        stage='$CREDENTIALS_DIRECTORY/hung-check.os-stage'
+        add hung-check.os-stage "$extra/reliaburger/os-stage"
+    fi
+    add hung-check.key "$keyfile"
+    {
+        echo '. /usr/lib/os-release'
+        echo 'echo "hung-check: running $IMAGE_VERSION"'
+        echo "[ \"\$IMAGE_VERSION\" = $target ] && exit 0"
+        echo "stage() { bash $stage http://10.0.2.2:$port $target \"\$CREDENTIALS_DIRECTORY/hung-check.key\"; }"
+        echo 'linux=/boot/EFI/Linux'
+        echo 'stage || { echo "hung-check: the first stage failed"; exit 1; }'
+        echo "mv \"\$linux/reliaburger-os_$target+2-0.efi\" \"\$linux/reliaburger-os_$target+0-2.efi\" || exit 1"
+        echo 'echo "hung-check: spent: $(ls $linux | tr "\n" " ")"'
+        echo 'stage || echo "hung-check: the second stage failed"'
+        echo 'echo "hung-check: staged again: $(ls $linux | tr "\n" " ")"'
+        echo 'sync'
+        echo 'systemctl reboot'
+    } >"$work/restage"
+    add hung-check.restage "$work/restage"
+    printf '%s\n' '[Unit]' 'Description=hung-check: stage a spent version again' \
+        'Wants=network-online.target' 'After=network-online.target' \
+        '[Service]' 'Type=oneshot' 'ImportCredential=hung-check.*' 'StandardOutput=journal+console' \
+        'ExecStart=/bin/sh -c '"'"'exec bash "$${CREDENTIALS_DIRECTORY}/hung-check.restage"'"'" \
+        >"$work/restage.service"
+    printf '[Unit]\nWants=hung-check-restage.service\n' >"$work/multi-user.conf"
+    add systemd.extra-unit.hung-check-restage.service "$work/restage.service"
+    add "systemd.unit-dropin.multi-user.target~hung-check" "$work/multi-user.conf"
+elif [ "$mode" = exhausted ]; then
     printf '[Service]\n%s\nExecStart=\nExecStart=/bin/sh %s\n' "$import" "$check" >"$work/check.conf"
 elif [ "$mode" = failing ] || [ "$mode" = third-try ]; then
     cat >"$work/stuck.service" <<'EOF'
@@ -179,7 +246,7 @@ EOF
     # answers. The disk is this run's copy.
     printf '[Service]\n%s\nExecStart=\nExecStart=/bin/sh -c '"'"'mkdir -p /etc/reliaburger && touch /etc/reliaburger/node.toml && exec /bin/sh %s'"'"'\n' \
         "$import" "$check" >"$work/check.conf"
-else
+elif [ "$mode" != restage ]; then
     # The fault: on a counted boot, the check never returns.
     cat >"$work/check.conf" <<EOF
 [Service]
@@ -188,18 +255,19 @@ ExecStart=
 ExecStart=/bin/sh -c 'if [ -e /sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ]; then echo "hung-check: the boot check hangs on this counted boot"; exec sleep infinity; fi; exec /bin/sh $check'
 EOF
 fi
-add systemd.unit-dropin.reliaburger-boot-check.service "$work/check.conf"
+[ "$mode" = restage ] || add systemd.unit-dropin.reliaburger-boot-check.service "$work/check.conf"
 
 if [ "$mode" = journal ]; then
     # Info lines, which journald doesn't sync to the disk early by itself
-    # (it does for crit and worse).
+    # (it does for crit and worse). Every second, so the bound below can be
+    # as tight as the boot's syncs, also a second apart.
     cat >"$work/heartbeat.service" <<'EOF'
 [Unit]
 Description=hung-check heartbeat
 [Service]
 StandardOutput=journal+console
 SyslogIdentifier=heartbeat
-ExecStart=/bin/sh -c 'while :; do read -r up _ </proc/uptime; echo "hung-check: alive $${up%%.*}"; sleep 5; done'
+ExecStart=/bin/sh -c 'while :; do read -r up _ </proc/uptime; echo "hung-check: alive $${up%%.*}"; sleep 1; done'
 EOF
     cat >"$work/previous.service" <<'EOF'
 [Unit]
@@ -258,7 +326,11 @@ for command in sys.argv[2:]:
 s.close()
 EOF
 }
-monitor "set_link n0 off" "cont"
+if [ "$mode" = restage ]; then
+    monitor "cont"
+else
+    monitor "set_link n0 off" "cont"
+fi
 start=$(date +%s)
 
 seen() { grep -a -c -e "$1" "$log" 2>/dev/null || true; }
@@ -372,6 +444,19 @@ case "$mode" in
         fi
         title="Boot with no tries left and no link"
         ;;
+    restage)
+        wait_seen "hung-check: running $target" 900 1 && result=pass
+        stop
+        boots=$(seen "Linux version")
+        detail="$boots boots, ESP entries $(entries)"
+        if [ "$result" != pass ]; then
+            detail="$detail, never running $target"
+        elif ! grep -a -q "hung-check: staged again: .*reliaburger-os_$target+2-0.efi" "$log"; then
+            result=fail
+            detail="$detail, but staging again didn't leave a +2-0 entry"
+        fi
+        title="Staging $target again after its tries ran out"
+        ;;
     journal)
         reset_at=90
         heard=''
@@ -385,14 +470,14 @@ case "$mode" in
         kept=$(grep -a -o "hung-check: the previous boot journal ends at: .*" "$log" | tail -n 1 \
             | sed -n 's/.*hung-check: alive \([0-9]*\).*/\1/p')
         detail="the console's last heartbeat ${heard:-none} s in, the journal's ${kept:-none} s in"
-        if [ "$result" = pass ] && { [ -z "$heard" ] || [ -z "$kept" ] || [ "$kept" -lt $((heard - 15)) ]; }; then
+        if [ "$result" = pass ] && { [ -z "$heard" ] || [ -z "$kept" ] || [ "$kept" -lt $((heard - 3)) ]; }; then
             result=fail
-            detail="$detail, more than 15 s lost"
+            detail="$detail, more than 3 s lost"
         fi
         title="Journal of a hung boot after a reset"
         ;;
 esac
 echo "--- serial console ---"
-grep -a -e "Linux version" -e "hung-check:" -e "reliaburger:" -e "reboot:" "$log" || true
+grep -a -e "Linux version" -e "hung-check:" -e "reliaburger:" -e "reboot:" -e "os-stage:" "$log" || true
 echo "### $title on $version: $result: $detail" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 [ "$result" = pass ]

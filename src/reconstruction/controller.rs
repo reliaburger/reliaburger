@@ -89,7 +89,7 @@ impl ReconstructionController {
     /// a live reporter ends learning early and treats its (possibly dead) apps
     /// as running. Only fresh reporters count toward coverage.
     fn fresh_reporters(aggregated: &AggregatedState) -> impl Iterator<Item = &NodeId> {
-        let stale: HashSet<&NodeId> = aggregated.stale_nodes.iter().collect();
+        let stale = &aggregated.stale_nodes;
         aggregated
             .reports
             .keys()
@@ -295,7 +295,7 @@ mod tests {
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports,
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),

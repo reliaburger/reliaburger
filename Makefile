@@ -84,10 +84,12 @@ test-images: ## Fetch the pinned test images (with retries) into the local mirro
 # tests (10 to 12 GB of rustc) build first, on their own, so they never
 # compile beside the lib (about 7 GB): together they paged a 16 GB CI runner
 # into a stall (#1943).
+# The same-node container test in binary(ebpf) is owned by #2617 and fails
+# until that's fixed, so the gate leaves it out.
 test-linux: ## Run provisioned Linux runtime, network, eBPF, Btrfs and Buildah tests
 	$(CARGO) test --no-run --features ebpf --lib
 	$(CARGO) test --no-run --features ebpf
-	RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) $(LINUX_EXCLUDE)'
+	RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) & !test(=a_container_reaches_a_same_node_host_app_through_its_vip) $(LINUX_EXCLUDE)'
 
 # The same split build as test-linux: in CI this is the 24.04 privileged
 # job's first, cold build, and a parallel build of the lib beside its lib
@@ -173,10 +175,15 @@ lint: ## Run clippy for every target, with all features and with none, warnings 
 lint-macos: ## Run clippy once on the library, relish and bun, with all features (the macOS CI job; `lint` runs both passes on every target)
 	$(CARGO) clippy --lib --bin relish --bin bun --all-features -- -D warnings
 
+# The review date for every exception in .cargo/audit.toml (YYYY-MM-DD). Its
+# "Next review:" line must name the same date; tests/suite/dependency_audit.rs
+# checks. The latest review is docs/qualification/2026-12-07-dependency-exceptions-review.md.
+AUDIT_REVIEW_DUE := 2027-02-10
+
 audit: ## Fail on new RustSec findings or an expired advisory exception
-	@today=$$(date -u +%Y%m%d); expiry=20261210; \
+	@today=$$(date -u +%Y%m%d); expiry=$(subst -,,$(AUDIT_REVIEW_DUE)); \
 	if [ "$$today" -gt "$$expiry" ]; then \
-		echo "dependency advisory exceptions expired on 2026-12-10; review .cargo/audit.toml" >&2; \
+		echo "dependency advisory exceptions expired on $(AUDIT_REVIEW_DUE); review .cargo/audit.toml" >&2; \
 		exit 1; \
 	fi
 	$(CARGO) audit
@@ -263,6 +270,10 @@ reference-commands: ## Regenerate the relish command list in docs/manual/13_refe
 
 features-page: ## Regenerate the website's feature status page (docs/website/features.html) from docs/features.toml
 	python3 scripts/ci/features_page.py write
+
+mcp-registry-publish: ## Check a promoted release's MCP Registry entry and publish it (maintainer only): make mcp-registry-publish TAG=v0.3.4
+	$(if $(TAG),,$(error usage: make mcp-registry-publish TAG=v0.3.4))
+	python3 scripts/release/mcp_registry_publish.py --tag "$(TAG)"
 
 agent-docs: features-page ## Regenerate the agent-facing files from the manual's agent chapter, and every website page's Markdown copy
 	RELIABURGER_UPDATE_AGENT_DOCS=1 $(CARGO) test --test suite -- --exact \

@@ -41,6 +41,11 @@
 //!   closes on the blocking pool, and so does a parameter the body moves
 //!   into a closure it hands off the runtime (`spawn_blocking(move ||
 //!   drop(file))`);
+//! - in Bun's code (every file but `relish`'s own), `eprintln!`,
+//!   `eprint!`, `println!` and `print!`, which write to a stream on the
+//!   calling thread and wait when it's slow (#2592). Bun prints through
+//!   `crate::diag!` and `crate::diag_stdout!`, whose writer thread waits
+//!   instead;
 //! - a call of a synchronous crate function that is blocking (#1860): one
 //!   whose own code makes one of the calls above, or calls another such
 //!   function, however deep. The rule reads every file once to collect
@@ -145,6 +150,22 @@ const SYNC_READ_TRAITS: &[&str] = &[
 
 /// `std::io` functions that read a handle to its end, called in async code.
 const HANDLE_READ_FUNCTIONS: &[&str] = &["std::io::copy", "std::io::read_to_string"];
+
+/// The standard macros that write to stderr or stdout on the calling
+/// thread (#2592). Bun's code uses `crate::diag!` and `crate::diag_stdout!`,
+/// which hand the line to a writer thread.
+const PRINT_MACROS: &[&str] = &["eprintln", "eprint", "println", "print"];
+
+/// The files whose printing goes through `crate::diag`: everything Bun
+/// runs. `relish`'s own code prints to the terminal it was started from,
+/// and its output stays as it is.
+fn runs_in_bun(path: &str) -> bool {
+    !path.starts_with("src/relish/")
+        && !matches!(
+            path,
+            "src/bin/relish.rs" | "src/bin/testapp.rs" | "src/diag.rs"
+        )
+}
 
 /// The ways async code gets a `tokio::fs::File`. Its reads and writes run
 /// on the blocking pool, but its close doesn't: dropped while idle, it
@@ -1244,6 +1265,16 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
     /// fine: this impl is for every `'ast`, and visiting them picks the
     /// shorter lifetime of the local borrow.
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if let Some(name) = mac
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string())
+            && PRINT_MACROS.contains(&name.as_str())
+            && runs_in_bun(self.path)
+        {
+            self.record(format!("{name}!"), mac.span(), None);
+        }
         match macro_args(mac) {
             MacroArgs::Select(arms) => {
                 for arm in &arms {
@@ -2070,4 +2101,37 @@ fn the_rule_follows_owned_files_into_traits_closures_and_the_pool() {
             ("only_borrows_it_inline", &format!("file: {dropped}")),
         ])
     );
+}
+
+#[test]
+fn the_rule_flags_prints_in_buns_async_code_but_not_relishs() {
+    let source = r#"
+        fn report(error: &str) { eprintln!("bun: {error}"); }
+        fn queued(error: &str) { crate::diag!("bun: {error}"); }
+        async fn turn(error: &str) {
+            eprintln!("bun: {error}");
+            println!("bun: ready");
+            eprint!("bun: ");
+            print!("{}", format!("{error}"));
+            report(error);
+            queued(error);
+            crate::diag!("bun: {error}");
+            crate::diag_stdout!("bun: ready");
+            tokio::task::spawn_blocking(move || eprintln!("off the runtime")).await;
+            // BLOCKING-OK: a test hook, just before the process exits
+            eprintln!("bun: exiting");
+        }
+    "#;
+    assert_eq!(
+        found_in("src/bun/x.rs", source),
+        pairs(&[
+            ("turn", "eprintln!"),
+            ("turn", "println!"),
+            ("turn", "eprint!"),
+            ("turn", "print!"),
+            ("turn", "report"),
+        ])
+    );
+    assert_eq!(found_in("src/relish/x.rs", source), pairs(&[]));
+    assert_eq!(found_in("src/bin/relish.rs", source), pairs(&[]));
 }

@@ -315,7 +315,7 @@ fn unlink(item: &Pending, flags: UnlinkatFlags) -> std::io::Result<()> {
 fn kept(path: &Path, errno: Errno) -> std::io::Result<()> {
     match errno {
         Errno::EACCES | Errno::EPERM => {
-            eprintln!(
+            crate::diag!(
                 "image: whiteout kept {} in the rootfs: {errno}",
                 path.display()
             );

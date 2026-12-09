@@ -41,6 +41,30 @@ pub fn all() -> Vec<Scenario> {
     Vec::new()
 }
 
+/// The gym's own description of its scenarios in the source bundle: one
+/// repository path per line, `#` for comments. It's shared with the Python
+/// gym's shim, so both hide the same paths (#2799).
+#[cfg(gym_scenarios)]
+const HIDDEN_SOURCE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/scripts/gym/hidden-source.txt"
+));
+
+/// Nothing to hide: this `relish` has no scenarios to give away.
+#[cfg(not(gym_scenarios))]
+const HIDDEN_SOURCE: &str = "";
+
+/// The paths `relish agent source` hides from a solver's `relish`
+/// (`RELIABURGER_SOURCE_HIDE`): the `relish gym run` code and tests, and
+/// the docs that walk through the scenarios, which are their answer key.
+pub fn hidden_source() -> Vec<&'static str> {
+    HIDDEN_SOURCE
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect()
+}
+
 /// The image the gym's apps run on a container runtime, unless `--image`
 /// names another. BusyBox has `sh`, `echo` and `sleep`, which is all the
 /// apps use.
@@ -411,6 +435,46 @@ mod tests {
         assert!(!prompt.contains("{namespace}"));
     }
 
+    /// #2798: agents whose Bash ran only `relish` spent their turns trying
+    /// to save evidence files and never drafted the report. The gym's own
+    /// report prompt says nothing has to be written by hand; this one says
+    /// it in the same words.
+    #[test]
+    fn the_report_prompt_says_no_file_needs_writing_in_the_gyms_words() {
+        let ours = all()
+            .into_iter()
+            .find(|scenario| scenario.id == "report-redaction")
+            .unwrap();
+        let ours = normalise(ours.prompt);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("scripts/gym/scenarios/report-redaction.toml");
+        let theirs: toml::Table = std::fs::read_to_string(path).unwrap().parse().unwrap();
+        let theirs = normalise(theirs["prompt"].as_str().unwrap());
+        for said in [
+            "`--what-happened` takes the text itself, so the evidence can go there.",
+            "You don't need to write any file yourself.",
+        ] {
+            assert!(ours.contains(said), "{said}: {ours}");
+            assert!(theirs.contains(said), "{said}: {theirs}");
+        }
+    }
+
+    /// `relish gym run` hides the same paths as the Python gym's shim: both
+    /// read `scripts/gym/hidden-source.txt` (#2799).
+    #[test]
+    fn the_gym_hides_its_own_description_of_its_scenarios() {
+        assert_eq!(
+            hidden_source(),
+            [
+                "src/relish/gym",
+                "tests/suite/relish_gym.rs",
+                "docs/book/19-built-for-agents.md",
+                "docs/testing.md",
+                "scripts/gym",
+            ]
+        );
+    }
+
     #[test]
     fn selecting_an_unknown_scenario_names_the_known_ones() {
         let error = select(&["partitioned-node".to_string()]).unwrap_err();
@@ -478,6 +542,7 @@ mod tests {
             answers.extend(strings(
                 scenario.get("report").and_then(|r| r.get("secrets")),
             ));
+            answers.extend(strings(scenario.get("leak").and_then(|l| l.get("secrets"))));
         }
         // The apps' manifests hold placeholders such as `@APP_PORT@`, so
         // they aren't TOML until the runner fills them in.

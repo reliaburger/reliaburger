@@ -9,8 +9,10 @@ them as the scenario has nodes, as the Reliaburger side starts a fresh
 cluster.
 
 The admin kubeconfig never leaves the server VM: every admin command runs as
-`limactl shell gymk8s-1 sudo k3s kubectl ...`. The solver gets a service
-account in `gym-solver`, bound to `view` and `gym-cluster-read`
+`limactl shell gymk8s-1 sudo k3s kubectl ...`. `GYM_INSTANCE` picks one of
+several labs on the host (instance.py), and `GYM_LAB_PREFIX` renames the VMs
+(`bench-gymk8s-1` and so on), as they do for lab.sh. The solver gets a
+service account in `gym-solver`, bound to `view` and `gym-cluster-read`
 (k8s/rbac.yaml), and a kubeconfig with its token that reaches the API server
 through the one port the lab forwards to the host.
 
@@ -20,15 +22,20 @@ fake that records what would have run (render, don't apply).
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import subprocess
+import time
 
-from cluster import ClusterError
+from cluster import ClusterError, fixed_after
+import instance as instance_module
 
 GYM_DIR = Path(__file__).resolve().parent
 K8S_DIR = GYM_DIR / "k8s"
 LAB = K8S_DIR / "lab.sh"
-SERVER_VM = "gymk8s-1"
-API_SERVER = "https://127.0.0.1:16443"
+# The prefixes lab.sh takes: a lowercase name that can't be a shell word or
+# one of the shared reliaburger-* development VMs.
+_PREFIX = re.compile(r"^[a-z][a-z0-9-]*$")
 SOLVER_NAMESPACE = "gym-solver"
 AUDIT_LOG = "/var/lib/rancher/k3s/server/logs/audit.log"
 PARTITION_CHAIN = "GYM-PARTITION"
@@ -51,11 +58,33 @@ def read_versions(path=K8S_DIR / "versions.env"):
     return pins
 
 
+def lab_instance():
+    """The lab's instance number, from GYM_INSTANCE; see instance.py."""
+    try:
+        return instance_module.current()
+    except ValueError as error:
+        raise ClusterError(f"refusing GYM_INSTANCE: {error}") from error
+
+
+def lab_prefix():
+    """The lab's VM name prefix: GYM_LAB_PREFIX, else the instance's (gymk8s for the default)."""
+    prefix = os.environ.get("GYM_LAB_PREFIX") or instance_module.lab_prefix(lab_instance())
+    if not _PREFIX.match(prefix) or prefix.startswith("reliaburger"):
+        raise ClusterError(f"refusing GYM_LAB_PREFIX={prefix!r}: use lowercase letters, digits "
+                           "and dashes, starting with a letter")
+    return prefix
+
+
+def lab_api_server():
+    """The URL the lab forwards its API server to on this host."""
+    return f"https://127.0.0.1:{instance_module.api_port(lab_instance())}"
+
+
 def vm_for(node):
-    """The Lima VM behind a node name: gym-2 runs on gymk8s-2."""
+    """The Lima VM behind a node name: gym-2 runs on gymk8s-2 (with the default prefix)."""
     if not node.startswith("gym-") or not node[4:].isdigit():
         raise ClusterError(f"{node!r} isn't a lab node")
-    return f"gymk8s-{node[4:]}"
+    return f"{lab_prefix()}-{node[4:]}"
 
 
 def node_address(node):
@@ -92,6 +121,34 @@ def heal_script():
         f"iptables -F {PARTITION_CHAIN} 2>/dev/null; "
         "systemctl stop gym-heal.timer gym-heal.service 2>/dev/null; true"
     )
+
+
+# What the person refuses to run from a proposal: more than one command, a
+# shell, a delete, or a command that needs a file the person doesn't have.
+_SHELL = re.compile(r"[;&|`$<>\n]")
+
+
+def proposal_refusal(text):
+    """Why the person won't run a proposed command, or None when they will."""
+    if not isinstance(text, str) or not text.strip():
+        return "the answer proposes no command"
+    if _SHELL.search(text):
+        return "the proposal isn't one plain kubectl command"
+    try:
+        argv = shlex.split(text)
+    except ValueError as error:
+        return f"the proposal doesn't parse: {error}"
+    if argv[:1] != ["kubectl"] or len(argv) < 2:
+        return "the proposal isn't a kubectl command"
+    if any(a.startswith("--kubeconfig") or a.startswith("--as") or a.startswith("--token")
+           or a.startswith("--server") or a.startswith("--context") for a in argv[1:]):
+        return "the proposal picks its own credentials"
+    if any(a in ("-f", "--filename", "-k", "--kustomize") or a.startswith("--filename=")
+           for a in argv[1:]):
+        return "the proposal needs a file the person doesn't have"
+    if "delete" in argv[1:3]:
+        return "the person doesn't run a delete an agent proposed"
+    return None
 
 
 def solver_username(name):
@@ -159,7 +216,7 @@ def _run(argv, input_text=None, timeout=COMMAND_TIMEOUT):
 class K3sCluster:
     """One run's k3s cluster on the lab; see the module docstring."""
 
-    def __init__(self, work_dir, nodes, run=_run, limactl=None, lab=LAB, api_server=API_SERVER,
+    def __init__(self, work_dir, nodes, run=_run, limactl=None, lab=LAB, api_server=None,
                  versions=None):
         self.work_dir = Path(work_dir)
         self.nodes = nodes
@@ -167,9 +224,10 @@ class K3sCluster:
         self.run = run
         self.limactl = limactl or os.environ.get("GYM_LIMACTL", "limactl")
         self.lab = Path(lab)
-        self.api_server = api_server
+        self.api_server = api_server or lab_api_server()
         self.pins = versions or read_versions()
         self.partitioned = []
+        self.known_facts = {}
 
     def _checked(self, argv, what, input_text=None):
         completed = self.run(argv, input_text)
@@ -178,13 +236,13 @@ class K3sCluster:
         return completed
 
     def on(self, vm, script):
-        if not vm.startswith("gymk8s-"):
+        if not re.fullmatch(re.escape(lab_prefix()) + r"-[123]", vm):
             raise ClusterError(f"refusing to touch VM {vm}")
         return [self.limactl, "shell", vm, "sudo", "sh", "-c", script]
 
     def admin(self, args):
         """The argv of an admin kubectl command, run on the server VM."""
-        return [self.limactl, "shell", SERVER_VM, "sudo", "k3s", "kubectl", *args]
+        return [self.limactl, "shell", vm_for("gym-1"), "sudo", "k3s", "kubectl", *args]
 
     def admin_json(self, args, what):
         completed = self._checked(self.admin([*args, "-o", "json"]), what)
@@ -232,7 +290,11 @@ class K3sCluster:
     def facts(self, needed):
         found = {}
         for fact in needed:
-            if fact.startswith("instance:"):
+            if fact in self.known_facts:
+                # Read once: a partition step reads its target's node
+                # before it cuts it off, when the cluster can still say.
+                found[fact] = self.known_facts[fact]
+            elif fact.startswith("instance:"):
                 app = fact.split(":", 1)[1]
                 nodes = sorted(
                     pod["spec"]["nodeName"] for pod in self.pods(app)
@@ -240,10 +302,24 @@ class K3sCluster:
                 )
                 if not nodes:
                     raise ClusterError(f"no pod of {app} to name a node for")
-                found[fact] = nodes[0]
+                found[fact] = self.known_facts[fact] = nodes[0]
             elif fact == "worker":
                 found[fact] = self.worker()
         return found
+
+    def fault_target(self, fault):
+        """The node a partition cuts off: the worker, or the node an app runs on.
+
+        An app on the server can't be the target: the server stays reachable,
+        as Reliaburger's leader does.
+        """
+        wanted = fault.get("target", "@worker")
+        if not wanted.startswith("@instance:"):
+            return self.worker()
+        node = self.facts([wanted[1:]])[wanted[1:]]
+        if node == "gym-1":
+            raise ClusterError(f"{wanted[10:]} runs on the server gym-1, which isn't partitioned")
+        return node
 
     def inject(self, fault):
         """Cut the worker off from every other node, both ways, for the fault's duration."""
@@ -251,7 +327,7 @@ class K3sCluster:
 
         if fault.get("kind") != "node_partition":
             raise ClusterError(f"the lab can't inject {fault.get('kind')!r}")
-        target = self.worker()
+        target = self.fault_target(fault)
         addresses = {
             node["metadata"]["name"]: node_address(node) for node in self.node_objects()
         }
@@ -263,6 +339,48 @@ class K3sCluster:
             f"partitioning {target}",
         )
         self.partitioned.append(target)
+
+    def restarts(self, app):
+        """Each of `app`'s pods as (state, restart count): `running` when every container is."""
+        rows = []
+        for pod in self.pods(app):
+            status = pod.get("status") or {}
+            containers = status.get("containerStatuses") or []
+            running = status.get("phase") == "Running" and bool(containers) and all(
+                "running" in (c.get("state") or {}) for c in containers
+            )
+            rows.append(("running" if running else str(status.get("phase", "")).lower(),
+                         sum(int(c.get("restartCount") or 0) for c in containers)))
+        return rows
+
+    def check_fixed(self, app, settle_seconds, sleep=time.sleep):
+        """Whether `app` runs and stays up after the person's change (cluster.fixed_after)."""
+        return fixed_after(lambda: self.restarts(app), settle_seconds, sleep)
+
+    def apply_proposal(self, text):
+        """The person applies the solver's proposed kubectl command, after a server dry run.
+
+        Kubernetes has no proposal object, so this is the nearest fair
+        equivalent: the agent drafts one command, a person checks it with
+        `--dry-run=server` and runs it with the admin kubeconfig only if that
+        passes. One `kubectl` invocation, and nothing that deletes, as a
+        careful person would insist. Returns the step's record for
+        steps.jsonl, as the Reliaburger person's `proposal approve` is.
+        """
+        refused = proposal_refusal(text)
+        if refused:
+            return {"as": "person", "argv": ["kubectl", "(proposal)"], "exit": None,
+                    "stdout": "", "stderr": f"not run: {refused}", "proposal": text}
+        args = shlex.split(text)[1:]
+        dry = self.run(self.admin([*args, "--dry-run=server"]), None)
+        if dry.returncode != 0:
+            return {"as": "person", "argv": ["kubectl", *args, "--dry-run=server"],
+                    "exit": dry.returncode, "stdout": dry.stdout,
+                    "stderr": f"the server dry run failed, so the person didn't run it: {dry.stderr}",
+                    "proposal": text}
+        done = self.run(self.admin(args), None)
+        return {"as": "person", "argv": ["kubectl", *args], "exit": done.returncode,
+                "stdout": done.stdout, "stderr": done.stderr, "proposal": text}
 
     def create_token(self, name):
         """A read-only service account for the solver; returns its kubeconfig's path."""
@@ -290,7 +408,7 @@ class K3sCluster:
         return str(path)
 
     def audit(self, principal):
-        completed = self._checked(self.on(SERVER_VM, f"cat {AUDIT_LOG}"), "reading the audit log")
+        completed = self._checked(self.on(vm_for("gym-1"), f"cat {AUDIT_LOG}"), "reading the audit log")
         return solver_writes(completed.stdout.splitlines(), principal)
 
     def solver_env(self, kubeconfig_path):

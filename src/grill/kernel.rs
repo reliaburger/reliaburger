@@ -68,19 +68,19 @@ pub fn executor_support() -> ExecutorSupport {
             Path::new(PROBE_PARENT),
         );
         if !support.shared_runc() {
-            eprintln!(
+            crate::diag!(
                 "kernel {} is older than {}.{}: reusable executors are off, jobs use fresh containers",
                 release.as_deref().unwrap_or("unknown").trim(),
                 MINIMUM_KERNEL.0,
                 MINIMUM_KERNEL.1
             );
         } else if !support.proc_children {
-            eprintln!(
+            crate::diag!(
                 "kernel lacks CONFIG_PROC_CHILDREN: native host executors are off, host jobs use fresh processes"
             );
         }
         if support.group_kill == GroupKill::FreezeAndKill {
-            eprintln!(
+            crate::diag!(
                 "kernel has no usable cgroup.kill: executors retire task groups by freezing and killing each member"
             );
         }

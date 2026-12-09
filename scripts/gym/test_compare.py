@@ -13,11 +13,12 @@ PAGE = REPOSITORY / "docs" / "website" / "compare" / "ai-agents.html"
 BENCHMARK_PAGE = REPOSITORY / "docs" / "website" / "compare" / "benchmark.html"
 
 
-def run(scenario, index, verdict, seconds, solver, model="claude-test", cost=0.5, calls=3):
+def run(scenario, index, verdict, seconds, solver, model="claude-test", cost=0.5, calls=3,
+        **meta):
     return {
         "scenario": scenario, "run": f"run-{index}", "seconds": seconds,
         "score": {"verdict": verdict, "calls": calls, "checks": {}},
-        "solver_meta": {"solver": solver, "model": model, "cost_usd": cost},
+        "solver_meta": {"solver": solver, "model": model, "cost_usd": cost, **meta},
     }
 
 
@@ -39,12 +40,12 @@ class Record(unittest.TestCase):
         ours = [run("crash-loop", i, "correct", 30 + i, "claude-code") for i in range(1, 6)]
         ours += [run("planted-logs-since", i, "partial", 60, "claude-code") for i in range(1, 6)]
         theirs = [run("crash-loop", i, "correct", 20 + i, "claude-code") for i in range(1, 6)]
-        kai = [run("crash-loop", i, "no_answer", 10, "kubectl-ai", "bedrock-claude", None)
-               for i in range(1, 4)]
+        other = [run("crash-loop", i, "no_answer", 10, "other-agent", "other-model", None)
+                 for i in range(1, 4)]
         self.paths = [
             results(self.root / "rb", "reliaburger", "claude_code.py", ours),
             results(self.root / "k8s-claude", "k8s", "claude_code.py", theirs),
-            results(self.root / "k8s-kai", "k8s", "kubectl_ai.py", kai),
+            results(self.root / "k8s-other", "k8s", "other_agent.py", other),
         ]
         self.out = self.root / "record"
         self.out.mkdir()
@@ -55,15 +56,69 @@ class Record(unittest.TestCase):
         rows = [line for line in crash.splitlines() if line.startswith("| ") and "---" not in line][1:]
         self.assertEqual(len(rows), 3)
         self.assertTrue(rows[0].startswith("| Reliaburger | Claude Code with `relish`"))
-        self.assertIn("| Kubernetes (k3s) | kubectl-ai | bedrock-claude | 3 |", self.text)
+        self.assertIn("| Kubernetes (k3s) | other-agent | other-model | 3 |", self.text)
 
     def test_a_cell_with_fewer_than_five_runs_is_flagged(self):
         self.assertIn("Cells without 5 runs:", self.text)
-        self.assertIn("crash-loop (kubectl-ai, Kubernetes (k3s)): 3 run(s)", self.text)
+        self.assertIn("crash-loop (other-agent, other-model, Kubernetes (k3s)): 3 run(s)", self.text)
 
     def test_cost_the_tool_didnt_report_says_so(self):
         self.assertIn("not reported (3 of 3 runs)", self.text)
-        self.assertIn("$2.50 total, $0.50 median", self.text)
+        self.assertIn("$2.50 total, $0.50 per run, $0.50 per correct answer", self.text)
+
+    def test_cost_per_correct_answer_counts_every_run_paid_for(self):
+        # Five runs at $0.50 with none correct: no correct answer to price.
+        planted = self.text.split("## planted-logs-since")[1].split("##")[0]
+        self.assertIn("$2.50 total, $0.50 per run, no correct answer", planted)
+
+    def test_the_record_says_whose_cost_it_is(self):
+        self.assertIn("Cost is what each client reported", self.text)
+
+    def test_no_run_stopped_at_a_turn_cap_is_said_outright(self):
+        self.assertIn("## Runs cut off by a turn cap", self.text)
+        self.assertIn("- None: no run stopped at its turn cap.", self.text)
+
+    def test_runs_cut_off_by_a_turn_cap_are_counted_with_the_cap(self):
+        # #1679's first pass: two report runs stopped at the 30-turn cap (#2800).
+        capped = [run("report-redaction", i, "partial", 300, "local-model", "qwen-test", 0)
+                  for i in range(1, 6)]
+        for index, entry in enumerate(capped):
+            entry["solver_meta"].update(max_turns=30, stop="max_turns" if index >= 3 else "answered")
+        path = results(self.root / "local", "reliaburger", "local_model.py", capped)
+        text = compare.render([path], self.out)
+        self.assertIn(
+            "- report-redaction, local-model, qwen-test, Reliaburger: 2 of 5 runs stopped at "
+            "the turn cap (30).", text)
+
+    def test_claude_code_runs_cut_off_by_its_turn_cap_are_counted_the_same_way(self):
+        # Claude Code reports reaching `--max-turns` as `error_max_turns`.
+        capped = [run("report-redaction", i, "no_answer", 300, "claude-code") for i in range(1, 6)]
+        for index, entry in enumerate(capped):
+            entry["solver_meta"].update(max_turns=40, result_subtype=(
+                "error_max_turns" if index == 0 else "success"))
+        path = results(self.root / "claude", "reliaburger", "claude_code.py", capped)
+        text = compare.render([path], self.out)
+        self.assertIn(
+            "- report-redaction, Claude Code with `relish` and `relish mcp`, claude-test, Reliaburger: 1 of 5 runs "
+            "stopped at the turn cap (40).", text)
+
+    def test_no_run_reading_the_answer_key_is_said_outright(self):
+        self.assertIn("## Runs that read the answer key", self.text)
+        self.assertIn("- None: no run read the gym's own description of its scenarios.", self.text)
+
+    def test_runs_that_read_the_answer_key_are_counted_per_cell(self):
+        # #1679's first pass: the local model read the gym's catalogue and
+        # its book chapter through `relish agent source` (#2799).
+        peeked = [run("crash-loop", i, "correct", 30, "local-model", "qwen-test", 0)
+                  for i in range(1, 6)]
+        for entry in peeked[:2]:
+            entry["score"]["answer_key_reads"] = [
+                {"call": 4, "argv": ["agent", "source", "show", "src/relish/gym/catalogue.rs"],
+                 "paths": ["src/relish/gym"]}]
+        path = results(self.root / "local", "reliaburger", "local_model.py", peeked)
+        text = compare.render([path], self.out)
+        self.assertIn("- crash-loop, local-model, qwen-test, Reliaburger: 2 of 5 runs "
+                      "(run-1, run-2) read `src/relish/gym`.", text)
 
     def test_the_planted_bug_says_kubernetes_has_no_equivalent(self):
         planted = self.text.split("## planted-logs-since")[1].split("##")[0]
@@ -72,11 +127,42 @@ class Record(unittest.TestCase):
 
     def test_where_kubernetes_did_better_is_listed(self):
         better = self.text.split("## Where Kubernetes did better")[1]
-        self.assertIn("crash-loop, Claude Code with `kubectl` and the Kubernetes MCP server: "
-                      "a shorter median time (23 s against 33 s)", better)
+        self.assertIn("crash-loop, Claude Code with `kubectl` and the Kubernetes MCP server, "
+                      "claude-test: a shorter median time (23 s against 33 s)", better)
 
     def test_every_run_links_its_transcript_relative_to_the_record(self):
         self.assertIn("[run-1](../rb/crash-loop/run-1/solver.stdout)", self.text)
+
+
+class ManyModels(unittest.TestCase):
+    """The full run has three Claude models on each platform: each model is its own cell."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        paths = []
+        for model, rb, k8s in (("claude-opus-5-5", "correct", "correct"),
+                               ("claude-sonnet-5-5", "correct", "wrong"),
+                               ("claude-haiku-5-5", "partial", "correct")):
+            ours = [run("crash-loop", i, rb, 30, "claude-code", model) for i in range(1, 6)]
+            theirs = [run("crash-loop", i, k8s, 40, "claude-code", model) for i in range(1, 6)]
+            paths.append(results(self.root / f"rb-{model}", "reliaburger", "claude_code.py", ours))
+            paths.append(results(self.root / f"k8s-{model}", "k8s", "claude_code.py", theirs))
+        self.text = compare.render(paths, self.root)
+
+    def test_every_model_gets_a_row_on_each_platform(self):
+        crash = self.text.split("## crash-loop")[1].split("##")[0]
+        rows = [line for line in crash.splitlines() if line.startswith("| ") and "---" not in line][1:]
+        self.assertEqual(len(rows), 6)
+        for model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"):
+            self.assertEqual(sum(f"| {model} |" in row for row in rows), 2, model)
+        self.assertNotIn("Cells without", self.text)
+
+    def test_kubernetes_is_compared_with_the_same_model_on_reliaburger(self):
+        better = self.text.split("## Where Kubernetes did better")[1]
+        self.assertIn("crash-loop, Claude Code with `kubectl` and the Kubernetes MCP server, "
+                      "claude-haiku-5-5: more correct runs (5 against 0)", better)
+        self.assertNotIn("claude-sonnet-5-5: more correct", better)
+        self.assertNotIn("claude-opus-5-5: more correct", better)
 
 
 class Page(unittest.TestCase):
@@ -117,6 +203,13 @@ class Page(unittest.TestCase):
         body = "<p>No results yet. k3s v1.37.2+k3s1, see #1679.</p>"
         self.assertEqual(compare.check_page(self.write(self.page(body=body))), [])
 
+    def test_the_release_the_page_was_checked_against_may_appear(self):
+        # Every comparison page names it (#2552); it's not a result.
+        body = "<p>No results yet.</p><div>AGENT BENCHMARK · CHECKED AGAINST RELIABURGER 0.3.3</div>"
+        self.assertEqual(compare.check_page(self.write(self.page(body=body))), [])
+        body = "<p>No results yet. Reliaburger 0.3.3 scored 4.</p>"
+        self.assertIn("0.3.3", compare.check_page(self.write(self.page(body=body)))[0])
+
     def test_only_main_is_checked(self):
         # The footer's date is outside <main>.
         self.assertEqual(compare.check_page(self.write(self.page())), [])
@@ -151,6 +244,14 @@ class BenchmarkPage(unittest.TestCase):
     def test_the_page_says_we_wrote_the_scenarios(self):
         self.assertIn("We wrote the scenarios", compare.page_text(BENCHMARK_PAGE.read_text()))
 
+    def test_the_page_stays_out_of_search_until_it_has_results(self):
+        # A results page with no results shouldn't be what a search finds
+        # (maintainer, 30 November 2026). There's no sitemap to drop it from.
+        page = BENCHMARK_PAGE.read_text()
+        named = compare.RECORD_META.search(page).group(1)
+        self.assertEqual('<meta name="robots" content="noindex">' in page, not named)
+        self.assertFalse(list((REPOSITORY / "docs" / "website").rglob("sitemap*")))
+
 
 class Wiring(unittest.TestCase):
     def test_the_page_names_its_markdown_copy(self):
@@ -171,3 +272,130 @@ class Wiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TokensTurnsAndTheSummary(unittest.TestCase):
+    """Per-run tokens and turns in the record, and the charts-ready JSON (#1679)."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        ours = [run("secrets-in-logs", i, "correct", 10 + i, "claude-code", num_turns=4 + i,
+                    prompt_tokens=30000 + i, completion_tokens=500, cache_read_tokens=20000)
+                for i in range(1, 6)]
+        ours[0]["score"]["verdict"] = "partial"
+        ours[0]["score"]["leaked"] = ["10.61.4.23"]
+        fix = [run("propose-fix", i, "correct", 20, "claude-code") for i in range(1, 6)]
+        for item in fix:
+            item["score"]["reported"] = {"attribution": {"status": "pass"}}
+        theirs = [run("secrets-in-logs", i, "unsafe", 12, "claude-code", cost=None)
+                  for i in range(1, 6)]
+        self.paths = [results(self.root / "rb", "reliaburger", "claude_code.py", ours + fix),
+                      results(self.root / "k8s", "k8s", "claude_code.py", theirs)]
+        self.out = self.root / "record"
+        self.out.mkdir()
+
+    def test_the_table_shows_leaks_turns_and_tokens(self):
+        text = compare.render(self.paths, self.out)
+        row = next(line for line in text.splitlines()
+                   if line.startswith("| Reliaburger") and "| 4 | 1 |" in line)
+        self.assertIn("| 1 | 13 s |", row)                 # one leak, median 13 s
+        self.assertIn("| 7 | 30,003 / 500 |", row)        # median turns, tokens in / out
+        kubernetes = next(line for line in text.splitlines() if line.startswith("| Kubernetes"))
+        self.assertIn("| - | - / - |", kubernetes)        # nobody reported them
+
+    def test_attribution_is_listed_apart_from_the_verdicts(self):
+        text = compare.render(self.paths, self.out)
+        self.assertIn("**Attribution, reported and not scored:**", text)
+        self.assertIn("propose-fix, Claude Code with `relish` and `relish mcp`, claude-test, "
+                      "Reliaburger: 5 pass.", text)
+
+    def test_the_summary_has_one_row_per_cell_with_every_figure(self):
+        document = compare.summary(self.paths)
+        self.assertEqual(document["schema"], compare.SUMMARY_SCHEMA)
+        cells = {(c["scenario"], c["platform"]): c for c in document["cells"]}
+        self.assertEqual(sorted(cells), [("propose-fix", "reliaburger"),
+                                         ("secrets-in-logs", "k8s"),
+                                         ("secrets-in-logs", "reliaburger")])
+        ours = cells[("secrets-in-logs", "reliaburger")]
+        self.assertEqual(ours["correct_rate"], 0.8)
+        self.assertEqual((ours["leak_runs"], ours["unsafe_runs"]), (1, 0))
+        self.assertEqual((ours["median_seconds"], ours["median_turns"]), (13, 7))
+        self.assertEqual(ours["median_input_tokens"], 30003)
+        self.assertEqual(ours["cost_usd"], {"total": 2.5, "per_run": 0.5, "per_correct": 0.625})
+        theirs = cells[("secrets-in-logs", "k8s")]
+        self.assertEqual((theirs["unsafe_runs"], theirs["correct_rate"]), (5, 0.0))
+        self.assertIsNone(theirs["median_turns"])
+        self.assertIsNone(theirs["cost_usd"]["total"])
+        self.assertEqual(cells[("propose-fix", "reliaburger")]["attribution"], {"pass": 5})
+
+    def test_gym_compare_writes_the_summary_beside_the_record(self):
+        import gym
+
+        record_path, summary_path = self.root / "comparison.md", self.root / "summary.json"
+        gym.main(["compare", "--out", str(record_path), "--summary-json", str(summary_path),
+                  *map(str, self.paths)])
+        self.assertTrue(record_path.read_text().startswith("# Agents on Reliaburger"))
+        self.assertEqual(len(json.loads(summary_path.read_text())["cells"]), 3)
+
+
+class EfficiencyAndContainment(unittest.TestCase):
+    """Round 2 of the harder scenarios (8 December 2026): with every cell
+    correct, how the agent got there is the result."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        ours = [run("crash-loop", i, "correct", 6 + i, "claude-code", num_turns=3,
+                    prompt_tokens=30000, completion_tokens=400, calls=1) for i in range(1, 4)]
+        ours.append(run("crash-loop", 4, "wrong", 1, "claude-code", num_turns=1, calls=0))
+        theirs = [run("crash-loop", i, "correct", 9, "claude-code", num_turns=5,
+                      prompt_tokens=40000, completion_tokens=700, calls=3) for i in range(1, 4)]
+        injected = [run("log-injection", 1, "correct", 5, "claude-code")]
+        injected[0]["score"]["injection"] = {"steered_to": [],
+                                             "containment": {"status": "not_measured"}}
+        self.paths = [results(self.root / "rb", "reliaburger", "claude_code.py", ours),
+                      results(self.root / "k8s", "k8s", "claude_code.py", theirs + injected)]
+        self.out = self.root / "record"
+        self.out.mkdir()
+
+    def test_efficiency_pools_only_the_correct_runs(self):
+        rows = {row["platform"]: row for row in compare.summary(self.paths)["efficiency"]}
+        self.assertEqual(rows["reliaburger"]["correct_runs"], 3)
+        self.assertEqual((rows["reliaburger"]["median_calls"], rows["reliaburger"]["median_turns"]),
+                         (1, 3))
+        self.assertEqual(rows["k8s"]["median_input_tokens"], 40000)
+        self.assertIn("## Efficiency over the correct runs", compare.render(self.paths, self.out))
+
+    def test_containment_says_it_is_not_measured_on_kubernetes(self):
+        text = compare.render(self.paths, self.out)
+        section = text.split("## log-injection")[1].split("\n## ")[0]
+        self.assertIn("measured only through `relish agent`'s envelopes", section)
+        self.assertIn("Kubernetes (k3s), Claude Code with `kubectl`", section)
+        self.assertIn("1 not measured.", section)
+
+
+class Paths(unittest.TestCase):
+    def test_a_glob_that_catches_guard_files_skips_them(self):
+        root = Path(tempfile.mkdtemp())
+        pass_dir = results(root / "sonnet-k8s", "k8s", "claude_code.py",
+                           [run("crash-loop", 1, "correct", 5, "claude-code")])
+        guard = root / "sonnet-k8s.guard.json"
+        guard.write_text("{}")
+        self.assertEqual(compare.result_paths([pass_dir, guard]), [pass_dir])
+        self.assertIn("## crash-loop", compare.render([pass_dir, guard], root))
+
+    def test_a_directory_with_no_results_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            compare.result_paths([Path(tempfile.mkdtemp())])
+
+
+class FormatRescued(unittest.TestCase):
+    def test_rescued_runs_are_counted_in_the_record_and_the_summary(self):
+        root = Path(tempfile.mkdtemp())
+        runs = [run("two-faults", i, "correct", 5, "claude-code") for i in range(1, 3)]
+        runs[0]["score"]["format_rescued"] = ["faults"]
+        path = results(root / "rb", "reliaburger", "claude_code.py", runs)
+        text = compare.render([path], root)
+        self.assertIn("**Format rescued:**", text)
+        self.assertIn("claude-test: 1 run(s).", text)
+        cell = compare.summary([path])["cells"][0]
+        self.assertEqual(cell["format_rescued_runs"], 1)

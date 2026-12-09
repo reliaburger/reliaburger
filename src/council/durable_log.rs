@@ -128,7 +128,7 @@ impl Drop for CommittedPointer {
     fn drop(&mut self) {
         // BLOCKING-OK: one small commit, once, as the store closes.
         if let Err(error) = self.flush() {
-            eprintln!("raft: could not write the committed pointer on close: {error}");
+            crate::diag!("raft: could not write the committed pointer on close: {error}");
         }
     }
 }
@@ -140,7 +140,7 @@ impl Drop for CommittedPointer {
 /// handle takes the same lock as it drops, so it waits for a flush in
 /// flight, and it marks the store closed, so no flush starts after it. The
 /// file is closed when that drop returns, and a reopen straight after works.
-type CloseGate = std::sync::Mutex<bool>;
+pub(crate) type CloseGate = std::sync::Mutex<bool>;
 
 /// Writes a store's waiting committed pointer on a clean stop (#2437).
 ///
@@ -202,7 +202,7 @@ impl CommittedFlusher {
 
 /// Take a [`CloseGate`]. It guards one flag, set once and never left
 /// half-written, so a poisoned lock is used as it is.
-fn lock_gate(gate: &CloseGate) -> std::sync::MutexGuard<'_, bool> {
+pub(crate) fn lock_gate(gate: &CloseGate) -> std::sync::MutexGuard<'_, bool> {
     gate.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -532,9 +532,9 @@ impl DurableLogStore {
             match result {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    eprintln!("raft: could not write the committed pointer: {error}")
+                    crate::diag!("raft: could not write the committed pointer: {error}")
                 }
-                Err(error) => eprintln!("raft: the committed pointer flush failed: {error}"),
+                Err(error) => crate::diag!("raft: the committed pointer flush failed: {error}"),
             }
         });
     }

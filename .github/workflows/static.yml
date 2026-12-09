@@ -26,7 +26,7 @@ jobs:
   deploy:
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -71,6 +71,23 @@ jobs:
         with:
           # Publish only the static website assets
           path: './docs/website'
+      - name: Wait for the artifact to be listed
+        # The upload finishes before GitHub lists the artifact: a deploy
+        # 0.3 s later found none (runs 47433345983 and 47540864483,
+        # December 2026). Re-running such a run doesn't help either: the
+        # re-run's deploy finds both attempts' artifacts and refuses.
+        run: sleep 15
       - name: Deploy to GitHub Pages
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+      - name: Wait before retrying the deploy
+        # Pages also answers "Deployment failed, try again later" now and
+        # then (run 47442439676). One retry a minute later; if that fails
+        # too, the job fails.
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+      - name: Retry the deploy to GitHub Pages
+        id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v5

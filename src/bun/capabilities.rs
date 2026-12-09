@@ -99,6 +99,9 @@ pub struct StaticCapabilities {
     /// that names none. Not reported as a capability; it rides here because,
     /// like `test_policy`, only the startup path knows it.
     pub token_lifetime: crate::sesame::token::TokenLifetimePolicy,
+    /// `[resources] profile`: what this node is sized for (#2561). Reported
+    /// in its share of the cluster summary.
+    pub profile: crate::config::node::NodeProfile,
 }
 
 /// The subsystems whose presence shows up as `Some(..)` on `ApiState`.

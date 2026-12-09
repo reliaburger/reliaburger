@@ -322,7 +322,9 @@ where
             };
             evidence.degraded(name, error).await;
             if let Some(failure) = fatal {
-                eprintln!("bun: {name} {error}; shutting down so the service manager restarts bun");
+                crate::diag!(
+                    "bun: {name} {error}; shutting down so the service manager restarts bun"
+                );
                 let _ = failure.set(format!("{name} {error}"));
                 shutdown.cancel();
             }

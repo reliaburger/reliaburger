@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::node::NodeProfile;
 use crate::file_lock::FileLock;
 use crate::relish::RelishError;
 use crate::upgrade::BinaryVersion;
@@ -32,6 +33,10 @@ pub struct ClusterSpec {
     /// Existing machines to build on over SSH; empty for managed VMs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh: Vec<super::ssh::SshTarget>,
+    /// What every node is sized for (#2561); a state file that names none
+    /// is a standard cluster.
+    #[serde(default, skip_serializing_if = "NodeProfile::is_standard")]
+    pub profile: NodeProfile,
 }
 
 impl ClusterSpec {
@@ -299,6 +304,11 @@ fn spec_mismatch(saved: &ClusterSpec, requested: &ClusterSpec) -> String {
         names.join(",")
     };
     compare("machines", machines(saved), machines(requested));
+    compare(
+        "profile",
+        saved.profile.to_string(),
+        requested.profile.to_string(),
+    );
     format!(
         "existing cluster parameters differ ({}); resume with the original parameters",
         changes.join("; ")
@@ -453,6 +463,35 @@ mod tests {
         );
     }
 
+    /// #2561: the profile is one of the cluster's saved choices. A resume
+    /// with another one is refused, naming it, and a state file that names
+    /// none is a standard cluster.
+    #[test]
+    fn a_resume_must_keep_the_profile() {
+        use crate::config::node::NodeProfile;
+        let root = tempfile::tempdir().unwrap();
+        let lite = ClusterSpec {
+            profile: NodeProfile::Lite,
+            ..spec()
+        };
+        drop(Operation::open(root.path(), &lite).unwrap());
+        let error = Operation::open(root.path(), &spec())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("profile: saved lite, requested standard"),
+            "{error}"
+        );
+        assert!(Operation::open(root.path(), &lite).is_ok());
+        let saved = serde_json::to_string(&lite).unwrap();
+        assert!(saved.contains("\"profile\":\"lite\""), "{saved}");
+        let standard = serde_json::to_string(&spec()).unwrap();
+        assert!(!standard.contains("profile"), "{standard}");
+        let parsed: ClusterSpec = serde_json::from_str(&standard).unwrap();
+        assert_eq!(parsed.profile, NodeProfile::Standard);
+    }
+
     #[test]
     fn loading_a_cluster_that_was_never_created_says_so() {
         let root = tempfile::tempdir().unwrap();
@@ -514,6 +553,7 @@ mod tests {
             ingress_port: 18080,
             registry_port: 15050,
             ssh: Vec::new(),
+            profile: crate::config::node::NodeProfile::Standard,
         }
     }
 

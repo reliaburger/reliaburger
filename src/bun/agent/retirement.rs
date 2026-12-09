@@ -51,6 +51,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         self.deployed_specs
             .remove(&(app_name.to_string(), namespace.to_string()));
+        self.forget_outdated_instances(app_name, namespace);
         Ok(())
     }
 
@@ -344,14 +345,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let id = instance_id.clone();
         tokio::spawn(async move {
             if let Err(error) = grill.forget_retired(&id).await {
-                eprintln!("bun: {id}: runtime metadata kept: {error}");
+                crate::diag!("bun: {id}: runtime metadata kept: {error}");
             }
             for (initialiser, generation) in initialisers {
                 if let Err(error) = grill
                     .forget_retired_generation(&initialiser, &generation)
                     .await
                 {
-                    eprintln!("bun: {initialiser}: runtime metadata kept: {error}");
+                    crate::diag!("bun: {initialiser}: runtime metadata kept: {error}");
                 }
             }
         });
@@ -519,7 +520,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         for restart in self.take_back_all_restarts() {
             // LOOP-INLINE: shutdown's last turn; settle carries its own deadline
             if let Err(error) = restart.settle(self.stop_confirmation_timeout).await {
-                eprintln!("bun: shutting down despite a restart in flight: {error}");
+                crate::diag!("bun: shutting down despite a restart in flight: {error}");
             }
         }
 
@@ -586,8 +587,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let removal = crate::firewall::rules::removal_ruleset();
         // LOOP-INLINE: shutdown's last turn; `apply_ruleset` bounds nft itself
         match crate::firewall::rules::apply_ruleset(&removal).await {
-            Ok(()) => eprintln!("bun: every workload stopped; perimeter firewall removed"),
-            Err(error) => eprintln!("warning: removing the perimeter firewall failed: {error}"),
+            Ok(()) => crate::diag!("bun: every workload stopped; perimeter firewall removed"),
+            Err(error) => crate::diag!("warning: removing the perimeter firewall failed: {error}"),
         }
     }
 
@@ -613,13 +614,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 _ => {}
             }
             if let Err(error) = stop_instance_alone(grill, id, stop, confirmation_timeout).await {
-                eprintln!("bun: {id}: shutdown stop not confirmed: {error}");
+                crate::diag!("bun: {id}: shutdown stop not confirmed: {error}");
             }
         }));
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         // LOOP-INLINE: shutdown's last turn; bounded by the shutdown budget
         if tokio::time::timeout(left, graceful).await.is_err() {
-            eprintln!("bun: shutdown budget spent; killing what still runs");
+            crate::diag!("bun: shutdown budget spent; killing what still runs");
         }
         let kills = futures_util::future::join_all(stops.iter().map(|(id, _)| async move {
             if !matches!(grill.state(id).await, Ok(ContainerState::Stopped)) {
@@ -631,7 +632,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .await
             .is_err()
         {
-            eprintln!("bun: shutdown kills not all answered; leaving the rest");
+            crate::diag!("bun: shutdown kills not all answered; leaving the rest");
         }
     }
 }

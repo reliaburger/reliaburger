@@ -237,7 +237,7 @@ impl DisseminationQueue {
             remaining.sort_by(|a, b| b.cmp(a));
             let dropped = remaining.len() - HARD_CAP;
             remaining.truncate(HARD_CAP);
-            eprintln!(
+            crate::diag!(
                 "mustard: dissemination queue exceeded {HARD_CAP} distinct nodes; \
                  dropped {dropped} update(s) — this implies updates about non-members"
             );

@@ -232,7 +232,7 @@ impl NodeRenewalWorker {
                 Err(error) => {
                     self.state.send_replace(RenewalState::Retrying);
                     if last_error.as_ref() != Some(&error) {
-                        eprintln!("node identity renewal failed; retrying: {error}");
+                        crate::diag!("node identity renewal failed; retrying: {error}");
                         last_error = Some(error);
                     }
                     retry_at = tokio::time::Instant::now() + self.retry_delay;
@@ -264,7 +264,7 @@ impl NodeRenewalWorker {
             .await
             .unwrap_or_else(|_| Err("trust acknowledgement timed out".into()));
             if let Err(error) = acknowledged {
-                eprintln!("node trust acknowledgement failed; retrying: {error}");
+                crate::diag!("node trust acknowledgement failed; retrying: {error}");
             }
         }
         super::ca_rotation::early_renewal_due(

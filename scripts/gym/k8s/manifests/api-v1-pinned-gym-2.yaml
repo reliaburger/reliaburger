@@ -1,0 +1,22 @@
+# api on gym-2: the port of apps/api-v1-pinned-gym-2.toml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: default
+  labels: {app: api}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: gym-2
+      containers:
+        - name: api
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]

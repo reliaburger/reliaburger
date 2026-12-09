@@ -116,6 +116,16 @@ Labels travel in each node's gossip extension, not in membership updates, and ev
 
 The fix is a version counter on `MembershipTable`. Every method that changes something a snapshot shows bumps it: `apply_update` and `add_node` when they change a member, `suspect`, `declare_dead`, the reaps, `set_roles` when a flag actually flips, and two new narrow methods, `set_labels` and `acknowledge`, which replaced the places that reached into a record with `get_mut` on every datagram. `get_mut` itself still exists, and it bumps the version whatever the caller does with the reference: it can't know, so it has to assume a change. A spurious publish costs a snapshot; a missed one hides a change from the scheduler. `publish_membership` returns straight away when the version and the council roles (`watch::Receiver::has_changed`) are both where they were at the last publish. The digest comparison stays behind it, so a bump that changed nothing visible still publishes nothing. The same benchmark, `gossip_publish_after_datagram`, now reads about 210 ns per datagram at both sizes. `a_datagram_that_changes_nothing_takes_no_snapshot` took 100 snapshots for 50 datagrams before; `every_visible_change_still_publishes` checks an ACK that clears a suspicion, a relabel and new council roles still go out.
 
+That made a datagram that changes nothing cheap. A datagram that changes *something* still paid the old price, and during a mass join nearly every datagram does: a join page is 64 `Sync` datagrams of eight new members each. Profiling a hollow fleet of a thousand nodes in one process (#1413) put two thirds of its gossip CPU in `publish_membership`, mostly in `membership_digest`, the sort, and `BTreeMap::clone` on each member's labels; and every publish then cost O(N) again in each subscriber, the council's membership filter, the report aggregator and the reconcilers. One node joining a cluster of N members did O(N²) work, and a fleet of N such nodes in one process did O(N³).
+
+Three changes take that apart. First, the digest is gone. The table keeps two counters, `version` for the roster and `active_version` for the live members, and a change to a member that's down before and after (a dead node's incarnation, a reap) moves only the first. Equal counters mean equal views, so there's nothing left for a digest to catch, and `publish_membership` builds only the view whose counter moved. A property test, `equal_versions_mean_equal_views`, runs random histories of updates, joins, suspicions, deaths, reaps, relabels and role changes and checks, after every step, that an unchanged counter means an unchanged view, comparing against exactly the digest we deleted. Second, `run` paces its publishes, as the event loop section showed: a 64-datagram page now costs one publish instead of 64. `run_publishes_a_burst_of_changes_once_and_on_time` checks that 64 changes inside the interval publish nothing until it ends, and then everything at once. Pacing lives in `run`, not in `publish_membership`, so a test that drives a node step by step still sees every change at once. A benchmark, `gossip_join_page_publish`, delivers one 64-datagram join page to a node: publishing after every datagram costs 3.0 ms at 100 members, 24 ms at 1,000 and 370 ms at 10,000; paced, 0.13 ms, 0.54 ms and 4.6 ms. Third, the old value goes out of the channel before it's freed:
+
+```rust
+drop(tx.send_replace(self.membership.snapshot()));
+```
+
+`watch::Sender::send` stores the new value and drops the old one while it holds the channel's write lock, and dropping a thousand snapshots, each with its own `String` and `BTreeMap`, takes a while; every reader's `borrow()` waits for it. `send_replace` hands the old value back instead, so it's freed after the lock is released. The explicit `drop` just says that on purpose. The directory channel, which also cloned a map of every node per change, gets the same treatment: under `run` a change marks it dirty, and the paced publish sends it.
+
 ## The SWIM gossip protocol
 
 Now for the interesting part. How do 10,000 nodes discover each other, detect failures, and propagate information — without a central registry?
@@ -390,6 +400,24 @@ pub async fn heal(&self) {
 
 Bidirectional by default. Call `partition(a, b)` and neither node can reach the other. Call `heal()` to restore connectivity. This will become essential in the chaos tests we write later.
 
+### When the port is taken by your own child
+
+The real transport, `UdpMustardTransport`, binds one UDP socket and uses it for both directions. Binding can fail, and for a long time it failed with a `SendFailed` whose message said "failed to bind". That read oddly, and worse, it threw away the operating system's error, so a caller couldn't tell a taken port from any other failure. Now there's a variant of its own:
+
+```rust
+#[error("failed to bind UDP socket on {addr}: {error}")]
+BindFailed {
+    addr: std::net::SocketAddr,
+    error: std::io::Error,
+},
+```
+
+Why `error` and not the more obvious `source`? `thiserror` treats a field named `source` specially: it becomes what the standard `Error::source()` method returns, the way Go's `errors.Unwrap` walks a wrapped error. Our message already prints the OS error, so anything that walks the chain, like `anyhow`'s `{:#}`, would print it twice. The project's rule is to print a cause or return it, never both (#2577), and a test scans every error type for it. The variant keeps the `std::io::Error` all the same, so the cluster runtime can read its `ErrorKind` when it wraps this up: a taken gossip port comes out as `AddrInUse`, as a taken Raft port already did.
+
+Who needed that? Our own test fixtures ([#2597](https://github.com/reliaburger/reliaburger/issues/2597)). A fixture leases a block of four ports, checks each is free by binding it and closing it again, and starts a node on them a moment later. On the Mac Studio, that node now and then found its gossip port taken, although nothing on the host bound it. The culprit was our own process. Linux creates a socket and marks it close-on-exec in one step (`SOCK_CLOEXEC`). macOS can't: Rust's standard library calls `socket()` and then sets the flag. A child that another thread spawns in between inherits the socket, keeps it across `exec`, and holds the port until it exits. In a test process, the node already running spawns `buildah --version` as its report worker starts, right when the next node's lease runs its check. A small program that spawns on one thread while another binds, closes and binds again saw the second bind fail with `EADDRINUSE` 459 times in 50,000 tries when it spawned `/usr/bin/true`, and 2,756 times when it spawned a program that doesn't exist, which is what `buildah` is on a Mac. Without the spawning thread it never failed.
+
+You can't stop another thread spawning, so the failover fixture copes with it instead. If a node's first start fails with `AddrInUse` and the test hasn't read the node's ports yet, the fixture leases a fresh block and starts again. A node whose address the test has already handed to a peer keeps its block and fails as before.
+
 ## The SWIM probe cycle
 
 With the transport in hand, we can now build the actual protocol driver: `MustardNode`.
@@ -439,6 +467,21 @@ pub async fn run(&mut self, shutdown: CancellationToken) {
 `tokio::select!` is Rust's answer to Go's `select {}`. It waits for whichever event fires first: the shutdown signal, the next protocol interval tick, or an incoming message. Unlike Go's `select`, Tokio's version cancels the other futures when one completes: no leaked goroutines.
 
 The `CancellationToken` pattern is how we do graceful shutdown. Every long-lived task gets a token. When the parent calls `cancel()`, all tasks break out of their loops and clean up. It's cleaner than the `done := make(chan struct{})` pattern in Go because it composes: child tasks can create child tokens that cancel when the parent does.
+
+A fourth branch arrived with #1413, when a hollow fleet of a thousand nodes showed what publishing after every datagram costs during a mass join (the version counter above made a datagram that changed *nothing* cheap; one that changes something still costs a snapshot). `run` now publishes at most once per `PUBLISH_INTERVAL`, 200 ms, and a change that arrives sooner waits for a timer:
+
+```rust
+            msg = self.transport.recv() => {
+                if let Some((from, message)) = msg {
+                    self.handle_message(from, message).await;
+                }
+            }
+            () = sleep_until_due(publish_due) => {}
+        }
+        publish_due = self.publish_paced(tokio::time::Instant::now());
+```
+
+`sleep_until_due` sleeps until the deadline, or, given `None`, never wakes: its `None` arm awaits `std::future::pending()`, a future that is never ready. That's how you switch a `select!` branch off without writing two loops. After whichever branch won, `publish_paced` either publishes and returns `None`, or returns the moment the next publish is allowed, which the next turn of the loop sleeps towards. We'll come back to why it matters when we get to the join sync.
 
 ### A single probe cycle
 
@@ -902,6 +945,24 @@ A rotating window is fine for a member that already knows almost everyone. For a
 
 So a `Sync` now says how many members its sender knows, `known_members: u32`, a new field on the wire. A request from a peer that knows more than a window fewer than we do is a joiner's, and gets a *page* instead of a window: up to 512 entries in up to 64 datagrams, about 90 KB, small enough for a default UDP receive buffer to take in one burst. We keep a cursor per joiner, so its next page starts where this one stopped, and hand any one joiner at most one page per half protocol period. On the joiner's side, an exchange that taught it at least a window's worth of new members means it's still catching up, and it syncs again on the very next cycle, with the same peer. `a_joiner_learns_a_cluster_larger_than_one_sync_window_promptly` gives a seed 500 members and checks the joiner knows them all after one exchange (it knew 65 before), and `a_joiner_sees_a_10k_member_cluster_in_twenty_exchanges` in `tests/gossip_10k.rs` does 10,000 in twenty. Why not send the whole table in one go? At 10,000 members that's 1,250 datagrams, and a burst that size overruns the receiver's socket buffer, so most of it would be lost; memberlist does a full-state transfer over TCP instead, and our gossip transport is UDP only.
 
+That fixed one joiner. A *mass* join, every node of a fleet powering on within a minute, still took 140 s at 500 hollow nodes and about 250 s at 1,000 (#1413), and the CPU fixes above don't explain the 500-node figure, where the fleet wasn't short of CPU. The trouble is the nodes that joined *early*. A node that joined at second five got the whole table as it stood then. Everything that joined after it is what it lacks, and from a peer's point of view it isn't a joiner any more: it knows most of the table, so it gets the ordinary 64-entry window, ten seconds apart, from a random peer whose cursor is anywhere. With 1,000 members a given missing member turns up in about one window in sixteen. Waiting for the last few to show up in random windows is a coupon-collector problem, and its tail is minutes long. If it was behind by more than a window, it got a page, but pages run in name order from the first name, which is exactly what an early joiner already had. (Rumours don't rescue it either: every node re-gossips each member it learns, from a page too, thirty times, so after a mass join every queue holds tens of thousands of sends and the new names wait their turn.)
+
+So `answer_sync` now asks a sharper question than "is this a joiner?". The request already says how many members its sender knows, and we know how many live members we have. If it knows fewer, it's *behind*. A peer behind by more than a page (or half our table, whichever is smaller) is still a joiner and pages through the table in name order, as before. A peer behind by less gets a catch-up answer: our newest members, as many as it's missing, because those are most likely what it lacks, then the next 64 entries of our table in name order from a cursor we keep for it. The newest come from a sort by when we first saw each member:
+
+```rust
+members.sort_unstable_by(|a, b| {
+    b.first_seen
+        .cmp(&a.first_seen)
+        .then_with(|| b.node_id.cmp(&a.node_id))
+});
+```
+
+`b.first_seen.cmp(&a.first_seen)`, with `b` on the left, sorts newest first: swapping the operands reverses the order without a separate `reverse()`. `then_with` breaks ties, and takes a closure so the second comparison only runs when the first says `Equal`.
+
+The newest guess is right for a node that joined early and missed the late joiners, and `a_member_behind_by_late_joiners_learns_them_in_one_exchange` checks one exchange is enough whether it lacks 10, 100 or 400 of 1,000. It isn't always right. The hollow fleet, with a timeline the harness now samples every five seconds, showed the real tail: ten seconds after the last start, 414 of 500 nodes saw everyone, and for the next two minutes a handful of nodes each lacked one to three members they had never heard of. Not the newest anywhere, just unlucky. So the requester does its half too. A reply says how many live members its sender holds; if that's more than we hold, the peer has something we lack, and we keep exchanging with that same peer, one exchange per cycle, until its replies show we've caught up or we've spent enough exchanges for its 64-entry windows to cover its whole table (`note_sync_reply`, and `a_node_missing_old_members_sweeps_a_larger_peers_table`, which hides three of 1,000 members spread through the name order).
+
+A review of that sweep found three ways it could run for ever, and each now has a test. The first version compared whole table sizes, and a table holds down members until it reaps them. A peer with ten more `Dead` entries than us looked ten members ahead, yet a sweep could never close that gap, because an update can't introduce a member as down. So `known_members` now counts live members only, on both sides (`a_peer_ahead_only_in_down_members_draws_no_sweep`). Second, the budget re-armed with every reply, so it never stopped anything. Now one sweep gets one budget, and the next sweep of the same peer waits a whole anti-entropy interval. (Making *every* sweep wait slowed the 500-node join from 21 s to 36 s in one run: during a mass join every peer keeps learning members, and a node that has spent one peer's budget does well to sweep the next peer it asks.) A gap that can't close, such as live members we hold as dead at a higher incarnation, costs one sweep per interval (`a_sweep_that_cannot_catch_up_stops_at_its_budget`). The same bound covers a 0.3.4 peer, which still counts its down members and pages anyone who knows a window fewer: `an_old_peer_paging_on_down_members_draws_a_bounded_sweep` plays one and drew a page on every one of 21 exchanges in 20 cycles before the fix, and six (the first exchange and a budget of five) after. Third, nothing on the wire marks a reply. A request is a burst whose first datagram wants a reply and whose others don't, just like a reply's, so a peer's own request could read as its answer. A datagram now counts as the reply only if it comes from the peer we last asked, and that peer hasn't sent a request since. Last, a node that learnt members since its last exchange syncs again after a fifth of the interval, two seconds rather than ten, and pushes its own newest members instead of the next rotating window, so news travels by exchange in both directions, not only by rumour (`a_node_learning_members_syncs_sooner_and_pushes_its_newest`). Once a whole interval brings nothing new, it's back to every ten seconds. A peer that knows every live member we know still gets the rotating window, so a settled cluster's anti-entropy costs what it did, and a node behind by one member gets 65 entries, about a window's worth. No field changed on the wire: `known_members` was already there.
+
 Sending is a loop over `chunks`:
 
 ```rust
@@ -1022,6 +1083,25 @@ asks one hosted runner to impersonate a datacentre. We tried it. It couldn't fin
 learns 10,000 members through fixed-size messages, selects a probe target and makes every
 update available in bounded dissemination batches. Full multi-node convergence remains
 covered at 1,000 nodes. Different tests, different claims. Much less hand-waving.
+
+### A thousand nodes in one process
+
+Benchmarks time one node. The hollow-node harness (chapter 15) runs a real three-member council in one process and up to a thousand hollow nodes in another, each with real gossip, Raft, reporting and a placement reconciler, and a runtime that runs nothing. At 1,000 nodes the join didn't finish within six minutes in October, and took 250 s in November once other fixes landed. The fleet process sat at 720 to 800% CPU, and its 50 ms sleeps woke up to 1.8 s late.
+
+The first question about a harness like that is which of its costs are real. A real node runs one gossip task in its own process, so O(N) work per node per change is O(N) per real node and O(N²) in a process that holds N of them. The fleet multiplies every per-node cost by N, and the starvation that follows is the harness's own: probes time out because the fleet can't run them in time, not because the nodes are slow. But the per-node costs it multiplies are real, and `sample` (macOS's sampling profiler, which records every thread's stack a thousand times a second) showed which: `publish_membership`, `membership_digest`, `BTreeMap::clone` on members' labels, the council's membership filter, the reconciler's ranking, and the directory clones. Those are the fixes above. The join time was a different matter: 140 s at 500 nodes too, where the fleet wasn't short of CPU at all. That one was the protocol, and the join timeline showed its shape.
+
+Before and after, on the same Mac Studio with `qualify-hollow-nodes.sh --sizes 500,1000 --ports 36000-48000`. "Before" at 500 is a run on 30 November on the code this work started from; at 1,000 it's the run from the same code a few hours earlier, because a second attempt was stopped when another job pushed the host's load over 40.
+
+| | 500, before | 500, after | 1,000, before | 1,000, after |
+|---|---|---|---|---|
+| Every node sees every member | 135 s | 21 s | 251 s | 33 s |
+| Fleet CPU, join / steady | 113% / 164% | 76% / 98% | 360% / 721% | 190% / 343% |
+| Council lists none of the 10% it lost alive | 23 s | 15 s | 57 s | 61 s |
+| Every lost replica running again | 26 s | 17 s | 60 s | 63 s |
+| Restarted nodes seen alive again | 6.6 s | 3.4 s | 30 s | 3.9 s |
+| Report admissions that failed | 0 | 0 | 22,053 | 1,992 |
+
+Two things the table doesn't fix. Failure handling at 1,000 nodes still takes a minute, as it did before. The likeliest cause is the dissemination budget rather than CPU: a hundred `Dead` rumours, thirty sends each, drain through eight slots per datagram. We haven't measured that yet. And the failed admissions that are left are all resets on connect, the listen queue overflow the reporting section describes. Both runs are one process for the fleet on one shared machine, so the numbers are upper bounds for real hardware, as before.
 
 ### What's next
 
@@ -1326,6 +1406,8 @@ So the pointer now waits in memory and rides on the next append. `write_entries`
 The clean-stop flush shows off one of Rust's best tools, `Drop`. The waiting pointer lives in a `CommittedPointer` behind an `Arc`, shared by every clone of the store (the Raft core holds one, each replication stream's reader another). Rust runs `Drop::drop` when the last `Arc` goes away, the way a C++ destructor runs, so "the last handle to the store was dropped" is exactly when the pointer must reach disk, and `impl Drop for CommittedPointer` does it there. There's no `defer` to remember at each call site, as there would be in Go. `Drop` can't be the only path, though. A process can exit before every replication task has dropped its reader, so the runtime also takes a `CommittedFlusher` and calls it after the council shuts down. The flusher, and the task that waits out the 1-second delay, hold a `std::sync::Weak`: a reference that doesn't count towards keeping the value alive. `weak.upgrade()` returns `Some(Arc)` while the store is still open and `None` once it's gone. A strong reference there would have kept the redb file open after the node stopped, and redb refuses a second open of a file the same process holds, so a node restarted in-process would have failed to start.
 
 A `Weak` only helps until it's upgraded, though. The delayed flush upgrades it, then writes on the blocking pool, and for that fsync it holds a strong `Arc` like any other. If the council stops in that moment, the store's last handle drops, but the database stays open on the blocking thread until the commit finishes. `relish council recover` opens the store as soon as the council is down, and it found the file locked: "Database already open. Cannot acquire lock." It showed up once in a loaded `make ci`, then 9 times in 320 runs once we ran the test beside processes that fsync in a loop ([#2591](https://github.com/reliaburger/reliaburger/issues/2591)). A sleep or a retry before the reopen would only have made the window smaller. Instead, the store's close now waits for the flush. Each flush takes a lock, the `CloseGate`, before it upgrades, and holds it until its `Arc` is dropped again. `DurableLogStore` has a `Drop` of its own that takes the same lock. When `Arc::strong_count` shows it's the last handle, it marks the store closed, so no flush starts after it. Its fields drop as soon as `drop` returns, and with them the pointer and the database, so the file is closed before the caller's next line runs. The order inside the flush matters too. Rust drops local variables in reverse order of declaration, so the upgraded `Arc`, declared after the lock guard, is released before the lock is. A store handle waiting at the gate never wakes up to find a flush still holding the file. `dropping_the_last_handle_waits_for_a_flush_in_flight` holds a redb write transaction to park a flush inside its commit, drops the store on another thread and reopens the file. Before the gate it got `DatabaseAlreadyOpen`; with it, the file opens.
+
+One bug of a kind usually means more, so we went looking for every other store a background task could hold open past its owner's drop. The Raft log and the snapshot store are the only redb databases left: the task ledger's index gave up its redb B-tree for an in-memory one, and the registry, the audit log, the metrics and the rollups write files nobody locks: Parquet for metrics, append-only logs for audit. The file locks elsewhere in `src/` are a different case: a write that owns one is meant to keep it until the write lands, so a cancelled caller can't let a second owner in halfway through. The snapshot store had the same hole, wider. openraft builds a snapshot in a task it spawns and never joins, and the builder kept the whole state machine, database included, behind an `Arc`. A node that stopped mid-build left `snapshot.redb` open until the build's commit finished. It now gets the same treatment. The state machine's handles own the database through a small `SnapshotStoreHandle`, and what the builder sees is a `SnapshotWriter`: a `Weak` and the gate, upgraded only for the commit. `dropping_the_last_handle_waits_for_a_snapshot_write_in_flight` parks a build inside its commit, drops the state machine and reopens the file.
 
 The state itself sits behind a `std::sync::Mutex`, not Tokio's. It's touched in `Drop` and on the blocking pool, where an async lock can't be awaited, and it's held only to copy or set three fields, never across an `.await`. A generation counter stops a slow append that carried pointer 9 from marking pointer 10 as written.
 
@@ -1778,6 +1860,8 @@ The reporting tree is hierarchical. Each worker node is assigned to exactly one 
 With a council of 5 and 10,000 nodes, each council member aggregates reports from about 2,000 workers. That's 2,000 reports of 1-10 KB each, every 5 seconds. Plenty manageable.
 
 That's the design, and the `src/reporting/` module below can build it. It isn't what a running cluster does, though. When `bun --cluster` wires the worker up, it hands the `ReportWorker` a council list with exactly one entry: the current Raft leader (`spawn_leader_target_maintainer` in `src/cluster/runtime.rs`). So production is a flat star. Every worker, voters included, reports straight to the leader, and only the leader's aggregator ever receives anything. The two-level tree is planned ([#364](https://github.com/reliaburger/reliaburger/issues/364)). Until it lands, the leader's report listener carries the whole fleet. It used to refuse report connections from about 500 nodes up; since [#1411](https://github.com/reliaburger/reliaburger/issues/1411) it makes excess senders wait instead, and chapter 15 tells that story.
+
+Waiting has a limit of its own, and the 1,000-node hollow fleet found it (#1413). Thousands of reports a minute failed with `TCP connect ... Connection reset by peer`: refused before the leader's code ever saw them. Every report is a TCP connection of its own, three per node per five-second tick, so a thousand nodes open about 600 a second to one port. Polling `netstat -Lan` (which prints each listening socket's queue as `queued/incomplete/limit`) every ten seconds during the run showed the leader's report listener at 116, 125 and then 128 of 128. A connection the kernel has finished but nobody has `accept`ed yet waits in that queue, and when it's full, macOS answers the next one with a reset. The 128 is `kern.ipc.somaxconn`, macOS's cap on every listen queue whatever the program asks for (tokio asks for 1,024; Linux's default cap is 4,096). The queue fills because the accept loop deliberately stops accepting while all 64 of its pending slots wait for a whole frame, and in the hollow fleet the senders are a thousand nodes sharing one starved runtime, so their frames arrive late. Two of the three causes are the harness's (one process for the whole fleet, and macOS's defaults); the third, a connection per report, is ours, and it's what the reporting tree (#364) or a long-lived connection per worker would remove.
 
 ### Parent assignment
 
@@ -2409,7 +2493,7 @@ There's no `Result` here, because a short placement isn't an error the caller ca
 
 `schedule_fixed` builds `placements` and `choices` with `Vec::new()`, not `Vec::with_capacity(replica_count)`. Pre-sizing a vector is a fine habit when the length is known and small, but here the length is a number someone typed, and a million replicas on three nodes would reserve room for a million placements to hold the few that fit. The vectors grow as replicas are placed, so the memory follows what happened rather than what was asked for ([#2368](https://github.com/reliaburger/reliaburger/issues/2368)).
 
-`UnplacedReason` is an enum of the hard constraints in filter order: no ready node, no node with the labels, no node that runs containers for an image app, no node that can enforce the app's needs or run its binary, no room. `unplaced_reason` walks the nodes once per constraint and stops at the first that nobody passes, so "no node in zone east" isn't misreported as "no room" just because the east nodes don't exist.
+`UnplacedReason` is an enum of the hard constraints in filter order: no ready node, no node with the labels, no node that runs containers for an image app, no node that can enforce the app's needs or run its binary, no node with a host app's port free (the next section), no room. `unplaced_reason` walks the nodes once per constraint and stops at the first that nobody passes, so "no node in zone east" isn't misreported as "no room" just because the east nodes don't exist.
 
 The pass keeps every replica that found a node, reservations and all, so the apps planned after it see the room it took. It records `Unschedulable { placed, wanted, reason }` per short app, and the leader writes the set to the council the same way it writes quota blocks: `RaftRequest::Unschedulable`, only when the set changes. `relish status` prints `web (namespace default) is unschedulable: placed 2 of 3 replicas: no node that can run it has room`, `relish inspect` adds an `Unplaced:` line, and `relish wtf` raises an `unschedulable` warning.
 
@@ -2426,6 +2510,53 @@ The `check_quota` function is straightforward: for each limit that's set, check 
 The scheduler doesn't query gossip or the reporting tree directly. Instead, it maintains a `ClusterStateCache` with one `SchedulerNodeState` per node. This cache holds the allocatable resources, current allocations, labels, readiness status, and set of running apps. After each placement, the cache is updated immediately, so the next placement sees the correct available resources.
 
 This is a critical design choice. If the scheduler placed 3 replicas without updating the cache between placements, all three might land on the same node (it would appear to have the most free resources each time). The iterative update prevents this.
+
+### A port is a per-node resource
+
+CPU and memory aren't the only things a node runs out of. A host app (an `exec` or `script` app, which runs on the node itself rather than in a container) listens on its `port` in the node's own network, and only one process on a node can bind 8080. Since #2601 that port is where its service and the ingress send traffic, and the node holds it for the app in its port allocator. The scheduler didn't know any of that until 0.3.5 (#2611). Lose one node of three under a three-replica host app, and the leader put the lost replica on a survivor that already ran one. With a real server the newcomer failed to bind and restarted in a loop. A *different* host app on the same port fared worse: the node refused it by name, and the leader tried the same node again on every pass. Our own cluster suite had been doing this for months without noticing, because its fixtures ran `sleep`, which binds nothing.
+
+The fix is one more requirement and one more question for the filter. `WorkloadRequirements` gains `host_port`, filled in by a function that says which apps have one:
+
+```rust
+pub fn host_port(spec: &AppSpec) -> Option<u16> {
+    spec.port.filter(|_| spec.runs_on_host())
+}
+```
+
+`Option::filter` keeps the value only when the closure says yes, so this reads "the port, if it's a host app". The closure ignores its argument, the port, hence the `_`.
+
+An image app returns `None`, and that was a decision rather than an oversight. Its `port` is inside its container. The node publishes it on a host port its allocator picks from 10000 to 32767, a different one per instance, so three replicas of an image app on port 8080 can share a node happily. Nothing an image app declares ever binds a fixed port on the host, so there's nothing for placement to count.
+
+Which nodes hold a port? The cache already counts each app's replicas per node, from three sources: what the node reports running, what the council has committed to it, and what this pass has reserved so far. All three matter. Counting only reports would let two apps placed a second apart both pick the same node before either had started. So the cache learns each host app's port once per pass, and a node holds port N if any app with replicas there listens on N:
+
+```rust
+pub fn host_port_taken(
+    &self,
+    node: &SchedulerNodeState,
+    port: u16,
+    replacing: Option<&AppId>,
+) -> bool {
+    node.app_replicas.iter().any(|(app, count)| {
+        *count > 0 && Some(app) != replacing && self.host_ports.get(app) == Some(&port)
+    })
+}
+```
+
+`Some(app) != replacing` compares two `Option<&AppId>` values: Rust derives equality for `Option` whenever its contents have it, so this is true when `replacing` is `None` or names a different app. Nothing is copied to make the comparison; both sides are borrows.
+
+A fixed-size app passes `None`: its own replica on a node holds the port as firmly as anyone else's, which is exactly what keeps a second replica off. A daemon set passes its own id. Its copy on a node is being replaced, not joined, so it mustn't block itself, the same reasoning that credits back a daemon's room (#433). Its rival on the same port still blocks it.
+
+The leader's pass then needs no special case. The cache is shared across apps, so a host app placed early in a pass holds its port against an app placed later in the same pass. A replica with nowhere to go is left pending, like any other shortfall, with a reason of its own, `HostPortTaken`: `placed 2 of 3 replicas: every node that could run it already has its port taken`. That reason is a new variant in council state, so 0.3.5 bumps the cluster's protocol and state numbers, and a 0.3.5 node won't join an older cluster.
+
+A review of that first version found the rule only ran when a replica was placed. Nothing checked it again for replicas already committed, and a spec change can break it without moving anything. Give an image app with two replicas on one node an `exec` and a port. Give a portless host app a port. Move host app `cache` onto the port `queue` already holds on their shared node. Every one of those placements still "held" by the old test, which asks whether the node is alive, ready, capable and roomy. The node then refused or failed to bind the newcomer forever, and since that's not a capacity refusal, nothing ever moved it.
+
+So the leader's pass now asks a second question of a host app's committed placements, `host_port_collisions`, both when it decides whether the app has converged and when it picks which placements to keep. A placement collides if a lower ordinal of the same app is on the same node, or if another app holds the port there. "Holds" needs a tie-break that can't flip, or two apps would take turns evicting each other. The node's own report decides first: each running instance reports the host port it holds, and the cache now keeps that as `reported_ports`. Whoever the node says holds the port keeps it. Before any report (both apps freshly committed), the first app by id keeps it, which is arbitrary but the same on every pass and every leader. A colliding placement isn't kept, and it isn't left "stranded" either: the usual rule that a replica with nowhere to go stays where it was assumes it could still be running there, and this one can't.
+
+Doesn't moving a replica risk leaving its data behind? An app with a managed volume keeps its data on the node it ran on, and the scheduler never moves it to a node that would start it on an empty volume (#423). A second review worried that a colliding volume replica would be moved anyway, and for a while we kept such replicas waiting at home instead. A third review asked whether the case could happen at all, and it can't: validation refuses `volumes` on an `exec` or `script` app (#701), because the process runtime never mounts anything, so no host app has a managed volume to leave behind. We took the waiting code out again. A test, `a_host_app_with_a_port_cannot_have_a_managed_volume`, now pins the refusal the scheduler relies on, so whoever lifts it finds out what else has to change. Code for a case that can't happen still has to be read, tested and kept true, and here it would have needed a per-replica home in council state to be right.
+
+The reported ports fixed a smaller gap too. A deleted app, or one that changed its port, vanished from the cache's port map at once, but its instance holds the old port until the node stops it, and placing into that window earned a refusal and a retry. Counting what nodes report closes it, and it catches a port the node published for a container as well, which a host app couldn't take either. That widened the reason's wording to `every node that could run it already has its port taken`.
+
+Fixing the scheduler broke two cluster tests, which was the point. `losing_the_leader_node_places_only_its_replica_on_the_survivors` and `a_killed_worker_has_its_replica_rescheduled_on_the_survivors` both ran a three-replica host app on port 8080 and asserted it came back to three replicas on two nodes. That's the bug, written down as a requirement. Their subject is rescheduling, not ports, so their `web` lost its `port` and kept its spread. A new test, `a_host_apps_port_holds_one_instance_per_node`, does the opposite: `testapp`, a real HTTP server, as a host app pinned by label to one node, with two replicas and then a second app on the same port. One replica runs and keeps answering on the port; the other replica and the rival app wait with `host_port_taken`, and no second process ever tries to bind. The unit tests cover the filter, the reason's order (a node with the port free but no room still says "no room"), the daemon set, and a property test that runs random mixes of host and image apps over a pass and checks that no node ever ends up with two instances needing one host port.
 
 ## Wiring it all together
 
@@ -2948,6 +3079,22 @@ The same slow disk raised a second question: what else was inside that five-seco
 The wait was redundant anyway. The planner already refuses to promote a learner until it's within `max_promotion_lag` (64) entries of the leader. So `add_learner` now passes `false` and returns once the membership entry commits. The catch-up runs between ticks, where it can take as long as the log gap needs without holding anything up, and the next ticks plan nothing until the learner is ready. The bound stays at five seconds: it now covers a known number of commits, with plenty of room for a leader whose apply queue is busy. The regression test gives two learners a log store that takes half a millisecond per entry and an 8,000-entry gap, sets the bound to one second, and asserts that no reconciler tick reaches it while the council grows to three voters. Before the change, the first `add_learner` ran into it.
 
 The test needed a slow store, and `MemLogStore` already had one test hook, `fail_appends`, for the full-disk case. We added a second beside it, `slow_entry_writes`, which sleeps in `append` for each entry it writes. Both hooks are fields marked `#[cfg(test)]`, so they exist only when the crate is compiled for its own unit tests. A production build has neither the fields nor the code that reads them, unlike Go, where a test hook usually stays in the binary behind a flag. The delay is per entry rather than per call because catch-up time has to grow with the log gap, which is the thing we were testing.
+
+### What a tick costs
+
+The reconciler runs on every node, every two seconds, so a follower's hysteresis clocks are warm if it's elected. A tick copied the whole gossip membership, filtered it, built a directory of every member's Raft address, and ranked every member with `select_council_candidates`, which sorts them. That's O(N log N) a tick, on every node, to produce a list of at most seven names that only changes when the membership does. In a thousand-node hollow fleet it was the third-largest cost after gossip publishing and the membership filter (#1413).
+
+Two observations cut it down. Only a voter can lead, be deposed or campaign to depose, so a node outside the voter set now returns from the tick straight after reading its Raft metrics. It drops its `HealthTracker` while it does, so if it's promoted later it starts its clocks afresh instead of trusting readings from before. And on a voter, the ranking is cached. `CandidateCache` keeps the last answer with the inputs it came from: a `generation` the reconciler bumps when the membership watch, the retired names or the pressured set change, the current council, the target size and the config. The one input that moves with the clock alone is a member growing old enough for `min_node_age`, so the cache also notes the earliest moment that happens, and ranks again then. The reconciler learns whether the membership changed from the watch itself:
+
+```rust
+let members = {
+    let latest = membership_rx.borrow_and_update();
+    (latest.has_changed() || filter_changed || self.generation == 0)
+        .then(|| latest.clone())
+};
+```
+
+`borrow_and_update` marks the value seen, and the `Ref` it returns still knows whether it was new before that (`has_changed`). Taking both from one borrow matters: checking `rx.has_changed()` first and borrowing second would let a value that arrives in between be copied without bumping the generation, and the cache would keep an answer for the old membership. `bool::then` turns the condition into an `Option`, running the clone only when it's `true`, and the block ends the borrow before anything else touches a channel (the rule from #1273). `cache_answers_as_a_fresh_selection_does` drives one long-lived cache through random histories (joins, state changes, reaps, council and target changes, and waits that cross members' eligibility age with nothing else changing) and compares every answer with a fresh `select_council_candidates`. `council_candidates_per_tick` measures a tick in which nothing changed: ranking afresh costs 3.2 µs at 100 members, 30 µs at 1,000 and 359 µs at 10,000; from the cache, 110 ns at all three.
 
 ### Five voters, not seven
 

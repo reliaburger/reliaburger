@@ -20,6 +20,7 @@ pub mod directory;
 pub mod http;
 pub mod identity;
 pub mod orchestrate;
+pub mod placement_index;
 pub mod producer;
 pub mod recovery_fence;
 pub mod retirement;

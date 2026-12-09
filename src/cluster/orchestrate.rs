@@ -9,7 +9,7 @@
 //! leadership changes self-heal — there is no per-instance RPC whose
 //! failure needs bespoke bookkeeping.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -374,7 +374,7 @@ pub fn spawn_leader_scheduler(
                     }
                 }
                 if let Some(message) = &warning {
-                    eprintln!("scheduler: {message}");
+                    crate::diag!("scheduler: {message}");
                 }
                 backlog_warning = warning;
             }
@@ -390,7 +390,7 @@ pub fn spawn_leader_scheduler(
             let catalog = match build_endpoint_catalog(&members, &reports, &desired) {
                 Ok(catalog) => Some(catalog),
                 Err(error) => {
-                    eprintln!("scheduler: failed to allocate endpoint catalogue: {error}");
+                    crate::diag!("scheduler: failed to allocate endpoint catalogue: {error}");
                     None
                 }
             };
@@ -406,9 +406,9 @@ pub fn spawn_leader_scheduler(
                     // machine. Only committed catalogue state suppresses retry.
                     Ok(CouncilResponse::Applied { .. }) => {}
                     Ok(response) => {
-                        eprintln!("scheduler: endpoint catalogue was not applied: {response:?}");
+                        crate::diag!("scheduler: endpoint catalogue was not applied: {response:?}");
                     }
-                    Err(e) => eprintln!("scheduler: failed to publish endpoint catalogue: {e}"),
+                    Err(e) => crate::diag!("scheduler: failed to publish endpoint catalogue: {e}"),
                 }
             }
 
@@ -427,10 +427,10 @@ pub fn spawn_leader_scheduler(
                     .await
                 {
                     Ok(CouncilResponse::Refused { reason }) => {
-                        eprintln!("scheduler: rollout of {app_id} not recorded: {reason}");
+                        crate::diag!("scheduler: rollout of {app_id} not recorded: {reason}");
                     }
                     Ok(_) => {}
-                    Err(e) => eprintln!("scheduler: failed to record rollout of {app_id}: {e}"),
+                    Err(e) => crate::diag!("scheduler: failed to record rollout of {app_id}: {e}"),
                 }
             }
 
@@ -590,7 +590,7 @@ pub fn spawn_leader_scheduler(
                 }
 
                 if deferred > 0 {
-                    eprintln!(
+                    crate::diag!(
                         "scheduler: placement pass is full; {deferred} apps wait for the next pass"
                     );
                 }
@@ -631,12 +631,12 @@ pub fn spawn_leader_scheduler(
                             continue;
                         }
                         Ok(Ok(crate::council::types::CouncilResponse::Refused { reason })) => {
-                            eprintln!("scheduler: placement pass refused: {reason}")
+                            crate::diag!("scheduler: placement pass refused: {reason}")
                         }
                         Ok(Err(error)) => {
-                            eprintln!("scheduler: failed to commit placement pass: {error}")
+                            crate::diag!("scheduler: failed to commit placement pass: {error}")
                         }
-                        Err(_) => eprintln!(
+                        Err(_) => crate::diag!(
                             "scheduler: placement acknowledgement timed out; outcome unknown; next tick replans from committed state"
                         ),
                         // Committed: say why each app's new replicas went where
@@ -657,7 +657,7 @@ pub fn spawn_leader_scheduler(
                         let blocked = quota_blocked_events(&desired.quota_blocked, &quota_blocked);
                         record_placement_events(blocked, events.as_ref()).await
                     }
-                    Err(e) => eprintln!("scheduler: failed to record quota-blocked apps: {e}"),
+                    Err(e) => crate::diag!("scheduler: failed to record quota-blocked apps: {e}"),
                 }
             }
             // A short app is logged and raised as an event when its shortfall
@@ -668,7 +668,7 @@ pub fn spawn_leader_scheduler(
                     Ok(_) => {
                         record_placement_events(shortfall_events(&changes), events.as_ref()).await
                     }
-                    Err(e) => eprintln!("scheduler: failed to record unschedulable apps: {e}"),
+                    Err(e) => crate::diag!("scheduler: failed to record unschedulable apps: {e}"),
                 }
             }
         }
@@ -969,7 +969,7 @@ fn shortfall_events(changes: &[ShortfallChange]) -> Vec<PlacementEvent> {
 
     let mut events = Vec::new();
     for change in changes {
-        eprintln!("scheduler: {change}");
+        crate::diag!("scheduler: {change}");
         let (app_id, severity, details) = match change {
             ShortfallChange::Started(app_id, short) => {
                 let reason = serde_json::to_value(short.reason)
@@ -1193,6 +1193,7 @@ pub fn plan_pass(
     // converged, up front. A placement is only OK if it targets a node still
     // alive, ready and capable of enforcing the spec — capability loss is a
     // state change that forces the same re-plan as node loss or a cordon.
+    let port_sharers = committed_host_ports(desired);
     let mut planned: Vec<AppPass<'_>> = Vec::with_capacity(app_ids.len());
     for app_id in &app_ids {
         let Some(spec) = desired.apps.get(app_id) else {
@@ -1241,6 +1242,8 @@ pub fn plan_pass(
                     && placements
                         .iter()
                         .all(|p| p.resources == requested && liveness.keeps(app_id, p, spec, cache))
+                    && host_port_collisions(app_id, spec, placements, &port_sharers, cache)
+                        .is_empty()
             })
             .unwrap_or(false);
         planned.push(AppPass {
@@ -1317,7 +1320,7 @@ pub fn plan_pass(
         {
             // Log only news, not the same rejection every tick.
             if desired.quota_blocked.get(app_id) != Some(&e) {
-                eprintln!("scheduler: quota rejects {app_id}: {e}");
+                crate::diag!("scheduler: quota rejects {app_id}: {e}");
             }
             quota_blocked.insert(app_id.clone(), e);
             continue;
@@ -1341,10 +1344,17 @@ pub fn plan_pass(
             .get(app_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        // A replica that can't hold its host port where it is (a spec
+        // change put it there beside another holder) never starts there, so
+        // it neither stays nor waits there (#2611). Moving it never leaves
+        // data behind: a host app can't have a managed volume, since
+        // validation refuses volumes on `exec` and `script` apps (#701).
+        let collided = host_port_collisions(app_id, spec, previous, &port_sharers, cache);
         let mut kept: Vec<crate::meat::types::Placement> = match effective_spec.replicas {
             Replicas::Fixed(_) => {
                 let mut holding: Vec<_> = previous
                     .iter()
+                    .filter(|p| !collided.contains(&p.ordinal))
                     .filter(|p| liveness.keeps(app_id, p, spec, cache))
                     .cloned()
                     .collect();
@@ -1383,7 +1393,7 @@ pub fn plan_pass(
                         kept = placements;
                     }
                     HomeOutcome::Wait { node, reason } => {
-                        eprintln!(
+                        crate::diag!(
                             "scheduler: {app_id} waits for {node}, which holds its volumes: {reason}"
                         );
                         continue;
@@ -1451,6 +1461,7 @@ pub fn plan_pass(
             let mut stranded: Vec<_> = previous
                 .iter()
                 .filter(|p| !kept.iter().any(|k| k.ordinal == p.ordinal))
+                .filter(|p| !collided.contains(&p.ordinal))
                 .cloned()
                 .collect();
             stranded.sort_by_key(|p| p.ordinal);
@@ -1660,6 +1671,76 @@ fn number_placements(
     }
     placements.sort_by_key(|p| p.ordinal);
     (placements, ordinals)
+}
+
+/// For each node and host port, the host apps committed there on it, in
+/// id order (#2611).
+fn committed_host_ports(
+    desired: &crate::council::types::DesiredState,
+) -> HashMap<(NodeId, u16), BTreeSet<crate::meat::types::AppId>> {
+    let mut sharers: HashMap<(NodeId, u16), BTreeSet<crate::meat::types::AppId>> = HashMap::new();
+    for (app_id, placements) in &desired.scheduling {
+        let Some(port) = desired
+            .apps
+            .get(app_id)
+            .and_then(crate::meat::filter::host_port)
+        else {
+            continue;
+        };
+        for placement in placements {
+            sharers
+                .entry((placement.node_id.clone(), port))
+                .or_default()
+                .insert(app_id.clone());
+        }
+    }
+    sharers
+}
+
+/// The ordinals of `app_id`'s `placements` that can't hold its host port
+/// on their node (#2611). Placement keeps a host app to one instance per
+/// port per node, but a spec change can still pile them up: an image app
+/// with stacked replicas becomes an `exec` app, a host app gains a port, or
+/// one moves to a port another host app on its node holds. The node refuses
+/// or fails to bind those for good, and none of that is a capacity refusal,
+/// so nothing else moves them.
+///
+/// The tie-breaks keep the older holder, deterministically, so two apps
+/// never take turns: of one app's copies on a node, the lowest ordinal; of
+/// different apps, whichever the node reports holding the port, or, before
+/// any report, the first committed there by app id.
+fn host_port_collisions(
+    app_id: &crate::meat::types::AppId,
+    spec: &AppSpec,
+    placements: &[crate::meat::types::Placement],
+    sharers: &HashMap<(NodeId, u16), BTreeSet<crate::meat::types::AppId>>,
+    cache: &ClusterStateCache,
+) -> HashSet<u32> {
+    let Some(port) = crate::meat::filter::host_port(spec) else {
+        return HashSet::new();
+    };
+    let mut first_on: HashMap<&NodeId, u32> = HashMap::new();
+    for placement in placements {
+        let first = first_on
+            .entry(&placement.node_id)
+            .or_insert(placement.ordinal);
+        *first = (*first).min(placement.ordinal);
+    }
+    placements
+        .iter()
+        .filter(|placement| {
+            let node = &placement.node_id;
+            let holds = match cache.reported_port_holder(node, port) {
+                Some(holder) => holder == app_id,
+                None => sharers
+                    .get(&(node.clone(), port))
+                    .and_then(|apps| apps.first())
+                    .is_none_or(|first| first == app_id),
+            };
+            first_on.get(node) != Some(&placement.ordinal) || !holds
+        })
+        .map(|placement| placement.ordinal)
+        .collect()
 }
 
 /// Record in `cache` exactly the replicas of `app_id` that `kept` places on
@@ -2193,7 +2274,7 @@ pub fn spawn_autoscaler(
                     Err(e) => {
                         // Config validation catches this on apply, so a bad
                         // block shouldn't reach here — log and skip if it does.
-                        eprintln!("autoscaler: invalid [autoscale] for {app_id}: {e}");
+                        crate::diag!("autoscaler: invalid [autoscale] for {app_id}: {e}");
                         continue;
                     }
                 };
@@ -2285,14 +2366,14 @@ fn record_autoscale_write(
     match written {
         Ok(CouncilResponse::Applied { .. }) => tracker.apply_decision(decision, now),
         Ok(CouncilResponse::Refused { reason }) => {
-            eprintln!("autoscaler: council refused the override for {app_id}: {reason}")
+            crate::diag!("autoscaler: council refused the override for {app_id}: {reason}")
         }
         Ok(other) => {
-            eprintln!(
+            crate::diag!(
                 "autoscaler: unexpected council answer to the override for {app_id}: {other:?}"
             )
         }
-        Err(e) => eprintln!("autoscaler: failed to commit override for {app_id}: {e}"),
+        Err(e) => crate::diag!("autoscaler: failed to commit override for {app_id}: {e}"),
     }
 }
 
@@ -2663,6 +2744,15 @@ fn build_cluster_cache(
                 ),
             );
         }
+        for instance in &report.running_apps {
+            if let Some(port) = instance.port {
+                cache.record_reported_port(
+                    &member.node_id,
+                    &crate::meat::AppId::new(&instance.app_name, &instance.namespace),
+                    port,
+                );
+            }
+        }
         for refusal in &report.capacity_refusals {
             cache.record_capacity_refusal(
                 &member.node_id,
@@ -2699,7 +2789,12 @@ async fn adopted_instances_match(
 }
 
 /// Recheck convergence after restart without forgetting owned resources.
-/// Missing or incomplete runtime inventory returns an assignment to Pending.
+/// Missing runtime inventory returns an assignment to Pending. A count that
+/// differs from the share keeps the version without its share: an `Applied`
+/// entry means the last deploy here finished on that version, so the node
+/// still runs it, and a halt that kept a healthy replacement leaves one
+/// replica too many (#2609). Pending would strand a held assignment, which
+/// never deploys over it, and the leftover would never retire (#2610).
 pub fn retain_live_assignments(
     applied: &mut AppliedMap,
     statuses: &[crate::bun::agent::InstanceStatus],
@@ -2734,9 +2829,15 @@ pub fn retain_live_assignments(
                     )
             })
             .count();
-        if expected.is_none_or(|expected| active != expected as usize) {
-            *state = AssignmentState::Pending;
+        if expected.is_some_and(|expected| active == expected as usize) {
+            continue;
         }
+        *state = match expected {
+            Some(_) if active > 0 => {
+                version_without_share(state).unwrap_or(AssignmentState::Pending)
+            }
+            _ => AssignmentState::Pending,
+        };
     }
 }
 
@@ -2835,11 +2936,11 @@ async fn poll_consumer(
     let update = match synchronised {
         Ok(Ok(update)) => update,
         Ok(Err(error)) => {
-            eprintln!("orchestrator: {error}");
+            crate::diag!("orchestrator: {error}");
             return None;
         }
         Err(_) => {
-            eprintln!("orchestrator: cluster discovery publication timed out");
+            crate::diag!("orchestrator: cluster discovery publication timed out");
             return None;
         }
     };
@@ -2920,6 +3021,7 @@ pub fn spawn_placement_reconciler(
         state_dir,
         RECONCILE_IO_TIMEOUT,
         retire_timeout(RECONCILE_IO_TIMEOUT, stop_confirmation_timeout),
+        super::deploy_backoff::DeployBackoff::default(),
     )
 }
 
@@ -2939,6 +3041,10 @@ fn spawn_placement_reconciler_with_io_timeout(
     state_dir: Option<std::path::PathBuf>,
     io_timeout: Duration,
     retire_timeout: Duration,
+    // A deploy that fails (an image whose process exits at once, say)
+    // waits before the same specification is tried again, instead of
+    // being redeployed on every poll.
+    mut backoff: super::deploy_backoff::DeployBackoff,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let client = cluster_http.client().clone();
@@ -2957,7 +3063,9 @@ fn spawn_placement_reconciler_with_io_timeout(
             };
             match loaded {
                 Ok(owned) => break owned,
-                Err(error) => eprintln!("orchestrator: cannot load placement ownership: {error}"),
+                Err(error) => {
+                    crate::diag!("orchestrator: cannot load placement ownership: {error}")
+                }
             }
             tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -2966,10 +3074,6 @@ fn spawn_placement_reconciler_with_io_timeout(
         };
         let mut checkpoint_verified = false;
         let mut receipt_cursor = 0usize;
-        // A deploy that fails (an image whose process exits at once, say)
-        // waits before the same specification is tried again, instead of
-        // being redeployed on every poll.
-        let mut backoff = super::deploy_backoff::DeployBackoff::default();
         // Placements already reported as waiting for their allocation, so
         // the wait is logged once rather than every poll.
         let mut awaiting: HashSet<(String, String)> = HashSet::new();
@@ -3008,7 +3112,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                 };
                 retain_live_assignments(&mut applied, &statuses);
                 if let Err(error) = persist_placements(checkpoint_path.as_deref(), &applied).await {
-                    eprintln!("orchestrator: cannot persist recovered ownership: {error}");
+                    crate::diag!("orchestrator: cannot persist recovered ownership: {error}");
                     continue;
                 }
                 checkpoint_verified = true;
@@ -3083,10 +3187,11 @@ fn spawn_placement_reconciler_with_io_timeout(
                     && awaits_allocation(&assignments.endpoint_catalog, assignment)
                 {
                     if awaiting.insert(key.clone()) {
-                        eprintln!(
+                        crate::diag!(
                             "orchestrator: {}/{} is placed here but its service allocation \
                              hasn't committed yet; deploying once it has",
-                            key.0, key.1
+                            key.0,
+                            key.1
                         );
                     }
                     continue;
@@ -3108,12 +3213,15 @@ fn spawn_placement_reconciler_with_io_timeout(
                         Ok(()) => {
                             applied = next;
                             backoff.clear(&key);
-                            eprintln!(
+                            crate::diag!(
                                 "orchestrator: adopted instances of {}/{} already run their placement; not redeploying",
-                                key.0, key.1
+                                key.0,
+                                key.1
                             );
                         }
-                        Err(error) => eprintln!("orchestrator: cannot record convergence: {error}"),
+                        Err(error) => {
+                            crate::diag!("orchestrator: cannot record convergence: {error}")
+                        }
                     }
                     continue;
                 }
@@ -3131,7 +3239,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                 let mut next = applied.clone();
                 next.insert(key.clone(), AssignmentState::Pending);
                 if let Err(error) = persist_placements(checkpoint_path.as_deref(), &next).await {
-                    eprintln!("orchestrator: cannot record placement ownership: {error}");
+                    crate::diag!("orchestrator: cannot record placement ownership: {error}");
                     continue;
                 }
                 applied = next;
@@ -3184,25 +3292,43 @@ fn spawn_placement_reconciler_with_io_timeout(
                         }
                     }
                 };
-                if let Err(DeployWaitError::RolloutAborted {
-                    rolled_back,
-                    reason,
-                }) = &outcome
-                {
-                    // Every instance runs the version it ran before, so this
-                    // node is converged on that again, and reports it.
-                    if *rolled_back
-                        && let Some(before @ AssignmentState::Applied { .. }) = &converged_before
-                    {
-                        let mut next = applied.clone();
-                        next.insert(key.clone(), before.clone());
-                        match persist_placements(checkpoint_path.as_deref(), &next).await {
-                            Ok(()) => applied = next,
-                            Err(error) => {
-                                eprintln!("orchestrator: cannot record the rollback: {error}")
-                            }
+                let rolled_back = matches!(
+                    &outcome,
+                    Err(DeployWaitError::RolloutAborted {
+                        rolled_back: true,
+                        ..
+                    })
+                );
+                let aborted = matches!(&outcome, Err(DeployWaitError::RolloutAborted { .. }));
+                let outcome =
+                    rollout_of_a_new_version(outcome, converged_before.as_ref(), &version);
+                let kept_version =
+                    aborted && !matches!(&outcome, Err(DeployWaitError::RolloutAborted { .. }));
+                // A rollback leaves the instances this node had converged on,
+                // so it's converged on that again, and reports it. A refused
+                // roll of the converged version that halted runs that version
+                // too, but maybe not that share: a halt keeps the healthy
+                // replacements beside the old instances. Its entry names the
+                // version without a share, so the next assignment redeploys
+                // and retires any leftover, held or not (#2609).
+                let restored = match &converged_before {
+                    Some(before @ AssignmentState::Applied { .. }) if rolled_back => {
+                        Some(before.clone())
+                    }
+                    Some(before) if kept_version => version_without_share(before),
+                    _ => None,
+                };
+                if let Some(restored) = restored {
+                    let mut next = applied.clone();
+                    next.insert(key.clone(), restored);
+                    match persist_placements(checkpoint_path.as_deref(), &next).await {
+                        Ok(()) => applied = next,
+                        Err(error) => {
+                            crate::diag!("orchestrator: cannot record the rollback: {error}")
                         }
                     }
+                }
+                if let Err(DeployWaitError::RolloutAborted { reason, .. }) = &outcome {
                     let report = crate::cluster::rollout::RolloutFailureReport {
                         app_name: key.0.clone(),
                         namespace: key.1.clone(),
@@ -3229,7 +3355,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                         }
                         _ => backoff.record_failure(&key, &fingerprint, now),
                     };
-                    eprintln!(
+                    crate::diag!(
                         "orchestrator: deploy of {}/{} failed (attempt {}), retrying in {}s: {error}",
                         key.0,
                         key.1,
@@ -3243,7 +3369,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                 next.insert(key, AssignmentState::Applied { fingerprint });
                 match persist_placements(checkpoint_path.as_deref(), &next).await {
                     Ok(()) => applied = next,
-                    Err(error) => eprintln!("orchestrator: cannot record convergence: {error}"),
+                    Err(error) => crate::diag!("orchestrator: cannot record convergence: {error}"),
                 }
                 // The leader releases the next node once it hears this.
                 publish_converged(&cmd_tx, &applied);
@@ -3262,15 +3388,67 @@ fn spawn_placement_reconciler_with_io_timeout(
 /// in flight or halted, a newer version) stays as it is until the rollout
 /// reaches this node.
 fn held_assignment_applies(state: Option<&AssignmentState>, held: &AppSpec) -> bool {
-    match state {
-        None => true,
-        Some(AssignmentState::Pending) => false,
-        Some(AssignmentState::Applied { fingerprint }) => {
-            serde_json::from_str::<AppSpec>(fingerprint).is_ok_and(|ran| {
-                crate::meat::deploy_types::rollout_fingerprint(&ran)
-                    == crate::meat::deploy_types::rollout_fingerprint(held)
-            })
+    state.is_none()
+        || converged_on_version(state, &crate::meat::deploy_types::rollout_fingerprint(held))
+}
+
+/// Whether `state` says this node finished deploying the version whose
+/// [`rollout_fingerprint`](crate::meat::deploy_types::rollout_fingerprint)
+/// is `version`, at whatever share.
+fn converged_on_version(state: Option<&AssignmentState>, version: &str) -> bool {
+    matches!(state, Some(AssignmentState::Applied { fingerprint })
+        if serde_json::from_str::<AppSpec>(fingerprint)
+            .is_ok_and(|ran| crate::meat::deploy_types::rollout_fingerprint(&ran) == version))
+}
+
+/// `state`'s version with its share set aside: the entry for a node that
+/// runs that version at a share the reconciler can't name, after a halt
+/// kept replacements beside the old instances (#2609).
+///
+/// An assignment always names its ordinals, so it never matches this entry
+/// and deploys again. `held_assignment_applies` and the convergence report
+/// read only the version, so a held assignment still deploys and the node
+/// still reports the version it runs.
+fn version_without_share(state: &AssignmentState) -> Option<AssignmentState> {
+    let AssignmentState::Applied { fingerprint } = state else {
+        return None;
+    };
+    let mut spec = serde_json::from_str::<AppSpec>(fingerprint).ok()?;
+    spec.ordinals = None;
+    Some(AssignmentState::Applied {
+        fingerprint: serde_json::to_string(&spec).ok()?,
+    })
+}
+
+/// A deploy's outcome with a roll of the version this node had already
+/// converged on (`converged_before`), aborted because the node had no room,
+/// turned back into that capacity refusal (#2609).
+///
+/// A share that grows, on a node whose replicas can't take it in place,
+/// redeploys the version they already run. If the node can't fit the roll,
+/// it keeps what it ran: the version didn't fail, and the leader mustn't
+/// mark the app `RolloutFailed` and say it rolled back. The refusal is the
+/// outcome: the leader moves the replica that didn't fit, and the app reads
+/// "unschedulable: placed N of M replicas" if no node has room.
+///
+/// Any other abort stays a rollout failure, even of the converged version.
+/// A version that starts crash-looping can't be taken in place either, and
+/// its roll's failed health check is real news: without the mark, the
+/// leader would keep handing the broken version to empty nodes.
+fn rollout_of_a_new_version(
+    outcome: Result<(), DeployWaitError>,
+    converged_before: Option<&AssignmentState>,
+    version: &str,
+) -> Result<(), DeployWaitError> {
+    match outcome {
+        Err(DeployWaitError::RolloutAborted {
+            cause: Some(cause), ..
+        }) if matches!(*cause, DeployWaitError::CapacityRefused { .. })
+            && converged_on_version(converged_before, version) =>
+        {
+            Err(*cause)
         }
+        other => other,
     }
 }
 
@@ -3324,19 +3502,21 @@ async fn report_rollout_failure(
         result = tokio::time::timeout(io_timeout, request.send()) => result,
     };
     match sent {
-        Ok(Ok(response)) if response.status().is_success() => eprintln!(
+        Ok(Ok(response)) if response.status().is_success() => crate::diag!(
             "orchestrator: rollout of {}/{} failed here; the leader holds the app on its previous spec",
-            report.namespace, report.app_name
+            report.namespace,
+            report.app_name
         ),
-        Ok(Ok(response)) => eprintln!(
+        Ok(Ok(response)) => crate::diag!(
             "orchestrator: the leader refused the rollout failure of {}/{}: {}",
             report.namespace,
             report.app_name,
             response.status()
         ),
-        _ => eprintln!(
+        _ => crate::diag!(
             "orchestrator: could not report the rollout failure of {}/{} to the leader",
-            report.namespace, report.app_name
+            report.namespace,
+            report.app_name
         ),
     }
 }
@@ -3406,7 +3586,7 @@ impl Retirer<'_> {
             let app = &retirement.placement.app_id;
             let key = (app.name.clone(), app.namespace.clone());
             if retirement.placement.node_id.0 != self.node_name || seen.contains(&key) {
-                eprintln!("orchestrator: refusing conflicting retirement instruction");
+                crate::diag!("orchestrator: refusing conflicting retirement instruction");
                 continue;
             }
             if Some(&key) != busy {
@@ -3467,7 +3647,7 @@ impl Retirer<'_> {
                     let mut next = applied.clone();
                     next.remove(&key);
                     if let Err(error) = persist_placements(self.checkpoint_path, &next).await {
-                        eprintln!("orchestrator: cannot record retirement: {error}");
+                        crate::diag!("orchestrator: cannot record retirement: {error}");
                         continue;
                     }
                     *applied = next;
@@ -3476,23 +3656,26 @@ impl Retirer<'_> {
                     }
                 }
                 Ok(Ok(Err(e))) => {
-                    eprintln!(
+                    crate::diag!(
                         "orchestrator: retirement of {}/{} failed, will retry: {e}",
-                        key.0, key.1
+                        key.0,
+                        key.1
                     );
                     forget_convergence(applied, key, self.checkpoint_path).await;
                 }
                 Ok(Err(error)) => {
-                    eprintln!(
+                    crate::diag!(
                         "orchestrator: retirement of {}/{}: {error}; will retry",
-                        key.0, key.1
+                        key.0,
+                        key.1
                     );
                     forget_convergence(applied, key, self.checkpoint_path).await;
                 }
                 Err(_) => {
-                    eprintln!(
+                    crate::diag!(
                         "orchestrator: retirement of {}/{} exceeded {retire_timeout:?}; ownership retained",
-                        key.0, key.1
+                        key.0,
+                        key.1
                     );
                     forget_convergence(applied, key, self.checkpoint_path).await;
                 }
@@ -3517,7 +3700,7 @@ impl Retirer<'_> {
         };
         if !matches!(acknowledged, Ok(Ok(ref response)) if response.status() == reqwest::StatusCode::NO_CONTENT)
         {
-            eprintln!(
+            crate::diag!(
                 "orchestrator: lease retirement acknowledgement failed; leader retains ownership"
             );
         }
@@ -3549,7 +3732,7 @@ async fn forget_convergence(
     // The in-memory state already drives this process; a failed write only
     // means a restart re-derives convergence from the runtime inventory.
     if let Err(error) = persist_placements(checkpoint_path, applied).await {
-        eprintln!("orchestrator: cannot record unfinished retirement: {error}");
+        crate::diag!("orchestrator: cannot record unfinished retirement: {error}");
     }
 }
 
@@ -3609,8 +3792,13 @@ enum DeployWaitError {
     WatcherLost(String),
     /// A rollout over running instances failed and was cleaned up:
     /// `rolled_back` when every instance runs the previous version again.
+    /// `cause` is the error that stopped it, when the node sent one first.
     #[error("{reason}")]
-    RolloutAborted { rolled_back: bool, reason: String },
+    RolloutAborted {
+        rolled_back: bool,
+        reason: String,
+        cause: Option<Box<DeployWaitError>>,
+    },
 }
 
 /// The kind of capacity refusal a deploy stream's error status names, if
@@ -3652,18 +3840,20 @@ async fn deploy_outcome(
             } => {
                 // The abort says what happened to the instances; the first
                 // error says why. The leader's mark needs both (#1111).
-                let reason = match failure {
-                    Some(
-                        DeployWaitError::Failed(cause)
-                        | DeployWaitError::CapacityRefused { message: cause, .. },
-                    ) => {
-                        format!("{cause}; {reason}")
-                    }
-                    _ => reason,
+                let cause = failure.take().filter(|cause| {
+                    matches!(
+                        cause,
+                        DeployWaitError::Failed(_) | DeployWaitError::CapacityRefused { .. }
+                    )
+                });
+                let reason = match &cause {
+                    Some(cause) => format!("{cause}; {reason}"),
+                    None => reason,
                 };
                 failure = Some(DeployWaitError::RolloutAborted {
                     rolled_back,
                     reason,
+                    cause: cause.map(Box::new),
                 });
             }
             ApplyEvent::Error {
@@ -3759,6 +3949,22 @@ mod tests {
         commands: mpsc::Sender<AgentCommand>,
         retire_timeout: Duration,
     ) -> tokio::task::JoinHandle<()> {
+        reconciler_with_backoff(
+            address,
+            directory,
+            commands,
+            retire_timeout,
+            crate::cluster::deploy_backoff::DeployBackoff::default(),
+        )
+    }
+
+    fn reconciler_with_backoff(
+        address: std::net::SocketAddr,
+        directory: &std::path::Path,
+        commands: mpsc::Sender<AgentCommand>,
+        retire_timeout: Duration,
+        backoff: crate::cluster::deploy_backoff::DeployBackoff,
+    ) -> tokio::task::JoinHandle<()> {
         let (_, metrics_rx) = watch::channel(openraft::RaftMetrics::new_initial(1));
         let (_, directory_rx) = watch::channel(crate::mustard::directory::NodeDirectory {
             leader: Some(crate::mustard::message::LeaderHint {
@@ -3786,6 +3992,7 @@ mod tests {
             Some(directory.to_path_buf()),
             Duration::from_secs(2),
             retire_timeout,
+            backoff,
         )
     }
 
@@ -3928,6 +4135,8 @@ mod tests {
     struct ScriptedLeader {
         assignments: Arc<std::sync::Mutex<NodeAssignments>>,
         acknowledgements: Arc<std::sync::atomic::AtomicUsize>,
+        /// Every `/v1/rollouts/failed` report a node posted.
+        rollout_failures: Arc<std::sync::atomic::AtomicUsize>,
         address: std::net::SocketAddr,
         server: tokio::task::JoinHandle<()>,
     }
@@ -3938,7 +4147,16 @@ mod tests {
             let acknowledgements = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let served = assignments.clone();
             let counted = acknowledgements.clone();
+            let rollout_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reported = rollout_failures.clone();
             let router = axum::Router::new()
+                .route(
+                    "/v1/rollouts/failed",
+                    axum::routing::post(move || {
+                        reported.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        async { axum::http::StatusCode::NO_CONTENT }
+                    }),
+                )
                 .route(
                     "/v1/placements/worker",
                     axum::routing::get(move || {
@@ -3959,6 +4177,7 @@ mod tests {
             Self {
                 assignments,
                 acknowledgements,
+                rollout_failures,
                 address,
                 server,
             }
@@ -4010,6 +4229,343 @@ mod tests {
     }
 
     const SLOW_APP: &str = "[app.slow]\nimage = \"app:v1\"\ncommand = [\"sleep\", \"60\"]";
+
+    const SCALED_WEB: &str = "[app.web]\nimage = \"app:v1\"\ncommand = [\"sleep\", \"60\"]";
+
+    /// How the node's roll of the grown share ends after its refusal, as
+    /// `abort_rollout` reports it.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum RefusedRoll {
+        /// The first replacement was refused and the old instances are all
+        /// there is: rolled back, or a halt that started nothing.
+        NothingStarted { rolled_back: bool },
+        /// One replacement came up healthy before the next was refused, and
+        /// the halt (`auto_rollback = false`) keeps it beside the old one.
+        OneHealthyKept,
+    }
+
+    impl RefusedRoll {
+        fn events(self) -> Vec<ApplyEvent> {
+            let mut events = Vec::new();
+            if self == Self::OneHealthyKept {
+                events.push(ApplyEvent::Progress {
+                    message: "default__web-g1-0 healthy ✓".into(),
+                });
+            }
+            events.push(ApplyEvent::Error {
+                status: Some(crate::bun::CAPACITY_YIELDING_STATUS),
+                message: "node capacity cannot admit cpu=1000m mem=16Mi; \
+                          available cpu=500m mem=1314Mi"
+                    .into(),
+            });
+            let (rolled_back, reason) = match self {
+                Self::NothingStarted { rolled_back: true } => {
+                    (true, "rolled back — old instances preserved")
+                }
+                Self::NothingStarted { rolled_back: false } => (
+                    false,
+                    "deploy halted: 0 healthy new instance(s) left running; \
+                     0 old instance(s) already retired",
+                ),
+                Self::OneHealthyKept => (
+                    false,
+                    "deploy halted: 1 healthy new instance(s) left running; \
+                     0 old instance(s) already retired",
+                ),
+            };
+            events.push(ApplyEvent::RolloutAborted {
+                app: "web".into(),
+                rolled_back,
+                reason: reason.into(),
+            });
+            events.push(ApplyEvent::Error {
+                status: None,
+                message: reason.into(),
+            });
+            events
+        }
+    }
+
+    /// What the reconciler saw of a scale-up its node refused for room.
+    struct RefusedScaleUp {
+        /// The checkpoint's entry for `web` once the first deploy settled.
+        settled: Option<AssignmentState>,
+        /// Whether the same deploy was tried again within the capacity
+        /// retry, well before the ordinary backoff would allow.
+        retried_at_capacity_pace: bool,
+        /// Whether, once the leader gave the share back to ordinal 0 alone,
+        /// the node deployed it.
+        redeployed_the_old_share: bool,
+        rollout_failures: usize,
+    }
+
+    /// `web`'s share of ordinal 0 alone, the share this node converged on.
+    fn converged_web_share() -> (AppSpec, AssignmentState) {
+        let mut share = spec_from_toml(SCALED_WEB);
+        share.replicas = Replicas::Fixed(1);
+        share.ordinals = Some(vec![0]);
+        let converged = AssignmentState::Applied {
+            fingerprint: serde_json::to_string(&share).unwrap(),
+        };
+        (share, converged)
+    }
+
+    /// #2609: `web` ran ordinal 0 here, converged. The leader grows the
+    /// share to ordinals 0 and 1 of the same version, the node can't take
+    /// it in place, and its roll is refused for room (job work is making
+    /// some, so the capacity retry is five seconds). Then the leader gives
+    /// the share back to ordinal 0 alone.
+    async fn refused_scale_up(held: bool, roll: RefusedRoll) -> RefusedScaleUp {
+        let spec = spec_from_toml(SCALED_WEB);
+        let assignment = |ordinals: Vec<u32>| NodeAssignments {
+            apps: vec![NodeAssignment {
+                held,
+                name: "web".into(),
+                namespace: "default".into(),
+                ordinals,
+                spec: spec.clone(),
+            }],
+            ..Default::default()
+        };
+        let leader = ScriptedLeader::serve(assignment(vec![0, 1])).await;
+        let (_, converged) = converged_web_share();
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
+        let key = ("web".to_string(), "default".to_string());
+        crate::cluster::applied::save(
+            &checkpoint,
+            &[(key.clone(), converged.clone())].into_iter().collect(),
+        )
+        .unwrap();
+        let (commands, mut received) = mpsc::channel(8);
+        // An ordinary failure would wait a minute; a capacity refusal by a
+        // node making room retries after `CAPACITY_RETRY`.
+        let reconciler = reconciler_with_backoff(
+            leader.address,
+            root.path(),
+            commands,
+            Duration::from_secs(2),
+            crate::cluster::deploy_backoff::DeployBackoff::new(
+                Duration::from_secs(60),
+                Duration::from_secs(600),
+            ),
+        );
+        let running = crate::bun::agent::InstanceStatus {
+            id: "default__web-0".into(),
+            app_name: "web".into(),
+            namespace: "default".into(),
+            state: "running".into(),
+            restart_count: 0,
+            host_port: None,
+            exit_code: None,
+            pid: Some(42),
+            runtime_unknown: false,
+            status_age_ms: None,
+            age_seconds: None,
+            image: None,
+            data_on_node: false,
+            sidecars: Vec::new(),
+            reason: None,
+        };
+        // The ordinals of every deploy the node was asked for.
+        let deploys = Arc::new(std::sync::Mutex::new(Vec::<Vec<u32>>::new()));
+        let recorded = deploys.clone();
+        let agent = tokio::spawn(async move {
+            while let Some(command) = received.recv().await {
+                let command = match command {
+                    AgentCommand::Status { response } => {
+                        let _ = response.send(vec![running.clone()]);
+                        continue;
+                    }
+                    AgentCommand::AdoptedPlacementMatches { response, .. } => {
+                        let _ = response.send(false);
+                        continue;
+                    }
+                    other => other,
+                };
+                let Some(AgentCommand::Deploy { config, events }) = answer_housekeeping(command)
+                else {
+                    continue;
+                };
+                let ordinals = config
+                    .app
+                    .values()
+                    .next()
+                    .and_then(|spec| spec.ordinals.clone())
+                    .unwrap_or_default();
+                recorded.lock().unwrap().push(ordinals);
+                for event in roll.events() {
+                    let _ = events.send(event).await;
+                }
+            }
+        });
+        let deployed = |count: usize| {
+            let deploys = deploys.clone();
+            async move {
+                while deploys.lock().unwrap().len() < count {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        tokio::time::timeout(RECONCILE_INTERVAL * 3, deployed(1))
+            .await
+            .expect("the scale-up never deployed");
+        // The deploy settles once its stream closes.
+        let settled = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let entry = crate::cluster::applied::load(&checkpoint)
+                    .unwrap()
+                    .get(&key)
+                    .cloned();
+                if !matches!(entry, Some(AssignmentState::Pending)) {
+                    return entry;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or(Some(AssignmentState::Pending));
+        let retried_at_capacity_pace = tokio::time::timeout(
+            crate::cluster::deploy_backoff::CAPACITY_RETRY + RECONCILE_INTERVAL * 3,
+            deployed(2),
+        )
+        .await
+        .is_ok();
+        // Let the retry settle, then give the share back.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        leader.assign(assignment(vec![0]));
+        let redeployed_the_old_share = tokio::time::timeout(RECONCILE_INTERVAL * 3, async {
+            while !deploys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ordinals| ordinals == &[0])
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok();
+        reconciler.abort();
+        let _ = reconciler.await;
+        agent.abort();
+        leader.server.abort();
+        RefusedScaleUp {
+            settled,
+            retried_at_capacity_pace,
+            redeployed_the_old_share,
+            rollout_failures: leader
+                .rollout_failures
+                .load(std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+
+    /// The version `web` runs, as the checkpoint entry `state` records it.
+    fn recorded_version(state: Option<&AssignmentState>) -> Option<String> {
+        let Some(AssignmentState::Applied { fingerprint }) = state else {
+            return None;
+        };
+        let spec = serde_json::from_str::<AppSpec>(fingerprint).ok()?;
+        Some(crate::meat::deploy_types::rollout_fingerprint(&spec))
+    }
+
+    /// Assert what the reconciler did with a refused scale-up of the
+    /// converged version: no rollout failure posted, the node converged on
+    /// that version again, and the retry at the capacity pace. Returns what
+    /// it saw.
+    async fn assert_refused_scale_up_is_retried_not_reported(
+        held: bool,
+        roll: RefusedRoll,
+    ) -> RefusedScaleUp {
+        let (share, _) = converged_web_share();
+        let seen = refused_scale_up(held, roll).await;
+        assert_eq!(seen.rollout_failures, 0, "reported a rollout failure");
+        assert_eq!(
+            recorded_version(seen.settled.as_ref()),
+            Some(crate::meat::deploy_types::rollout_fingerprint(&share)),
+            "not converged on the version again: {:?}",
+            seen.settled
+        );
+        assert!(
+            seen.retried_at_capacity_pace,
+            "not retried at the capacity pace"
+        );
+        seen
+    }
+
+    /// #2609 review: the reconciler itself, not just the helper. A refused
+    /// scale-up of the converged version that rolled back posts no rollout
+    /// failure, leaves the node converged on its old share and retries at
+    /// the capacity pace. Given the old share back, it has nothing to do.
+    #[tokio::test]
+    async fn a_refused_scale_up_that_rolled_back_is_retried_not_reported() {
+        let seen = assert_refused_scale_up_is_retried_not_reported(
+            false,
+            RefusedRoll::NothingStarted { rolled_back: true },
+        )
+        .await;
+        assert_eq!(seen.settled, Some(converged_web_share().1));
+        assert!(!seen.redeployed_the_old_share, "redeployed what it ran");
+    }
+
+    /// #2609 review: a halted abort (`auto_rollback = false`, or a restore
+    /// that failed) of the converged version is no rollout failure either.
+    /// It used to stay pending, and the retry of a pending entry reported
+    /// the failure the first attempt didn't. The reconciler can't tell from
+    /// a halt what the node kept, so the entry names the version without a
+    /// share: no assignment matches it, and the old share redeploys.
+    #[tokio::test]
+    async fn a_refused_scale_up_that_halted_is_retried_not_reported() {
+        let seen = assert_refused_scale_up_is_retried_not_reported(
+            false,
+            RefusedRoll::NothingStarted { rolled_back: false },
+        )
+        .await;
+        assert!(
+            seen.redeployed_the_old_share,
+            "the old share never redeployed"
+        );
+    }
+
+    /// #2609 re-review: a halt can keep a healthy replacement beside the
+    /// old instance. Recording the old share as converged meant the leader
+    /// giving that share back matched the record, and the leftover replica
+    /// was never retired. The node must deploy the old share again.
+    #[tokio::test]
+    async fn a_halt_that_kept_a_replacement_redeploys_the_old_share() {
+        let seen =
+            assert_refused_scale_up_is_retried_not_reported(false, RefusedRoll::OneHealthyKept)
+                .await;
+        assert_ne!(seen.settled, Some(converged_web_share().1));
+        assert!(
+            seen.redeployed_the_old_share,
+            "the leftover replacement would never retire"
+        );
+    }
+
+    /// #2609 review: a held assignment retries only from a converged entry,
+    /// so a pending one would never be tried again.
+    #[tokio::test]
+    async fn a_held_refused_scale_up_that_rolled_back_is_retried_not_reported() {
+        assert_refused_scale_up_is_retried_not_reported(
+            true,
+            RefusedRoll::NothingStarted { rolled_back: true },
+        )
+        .await;
+    }
+
+    /// #2609 review: as above, for held assignments whose abort halted,
+    /// with or without a replacement kept.
+    #[tokio::test]
+    async fn a_held_refused_scale_up_that_halted_is_retried_not_reported() {
+        for roll in [
+            RefusedRoll::NothingStarted { rolled_back: false },
+            RefusedRoll::OneHealthyKept,
+        ] {
+            let seen = assert_refused_scale_up_is_retried_not_reported(true, roll).await;
+            assert!(seen.redeployed_the_old_share, "{roll:?}");
+        }
+    }
 
     /// V02 (#251 follow-up): a placement that had left this node waited for
     /// every deploy of the same cycle, each allowed five minutes, before it
@@ -5521,6 +6077,61 @@ image = "busybox:latest"
         );
     }
 
+    /// #2610: a halt that kept a healthy replacement beside the old
+    /// instances leaves one more replica than the entry's share. A restart
+    /// that finds it used to turn the entry Pending, and a held assignment
+    /// never deploys over Pending, so the leftover was never retired. The
+    /// node still runs the version, so the entry keeps it without a share:
+    /// the held assignment applies, and no assignment matches it.
+    #[test]
+    fn a_restart_that_finds_a_halts_leftover_keeps_the_version_for_a_held_assignment() {
+        let mut spec = spec_from_toml(
+            r#"[app.web]
+image = "web:v1"
+"#,
+        );
+        spec.replicas = Replicas::Fixed(2);
+        spec.ordinals = Some(vec![0, 1]);
+        let key: (String, String) = ("web".into(), "default".into());
+        let mut applied = BTreeMap::from([(
+            key.clone(),
+            AssignmentState::Applied {
+                fingerprint: serde_json::to_string(&spec).unwrap(),
+            },
+        )]);
+        let running = |id: &str| crate::bun::agent::InstanceStatus {
+            id: id.into(),
+            app_name: "web".into(),
+            namespace: "default".into(),
+            state: "running".into(),
+            restart_count: 0,
+            host_port: None,
+            exit_code: None,
+            pid: Some(42),
+            runtime_unknown: false,
+            status_age_ms: None,
+            age_seconds: None,
+            image: None,
+            data_on_node: false,
+            sidecars: Vec::new(),
+            reason: None,
+        };
+        let statuses = vec![running("web-0"), running("web-1"), running("web-g2-0")];
+
+        retain_live_assignments(&mut applied, &statuses);
+
+        let entry = &applied[&key];
+        assert_ne!(*entry, AssignmentState::Pending);
+        assert!(held_assignment_applies(Some(entry), &spec));
+        assert_ne!(
+            *entry,
+            AssignmentState::Applied {
+                fingerprint: serde_json::to_string(&spec).unwrap(),
+            },
+            "the assignment must deploy again to retire the leftover"
+        );
+    }
+
     // -- M14: reconciler deploy-wait timeout ---------------------------------
 
     #[tokio::test]
@@ -5623,7 +6234,7 @@ image = "busybox:latest"
         drop(tx);
         assert!(matches!(
             deploy_outcome(rx, Duration::from_secs(5)).await,
-            Err(DeployWaitError::RolloutAborted { rolled_back: true, ref reason })
+            Err(DeployWaitError::RolloutAborted { rolled_back: true, ref reason, .. })
                 if reason.ends_with("rolled back — old instances preserved")
         ));
     }
@@ -5684,6 +6295,134 @@ image = "busybox:latest"
             Err(DeployWaitError::RolloutAborted { ref reason, .. })
                 if reason == "rolled back — old instances preserved"
         ));
+    }
+
+    /// The events a node sends when a roll of `web` can't reserve room for
+    /// its first replacement: the capacity refusal, then the abort.
+    async fn capacity_refused_roll() -> Result<(), DeployWaitError> {
+        let (tx, rx) = mpsc::channel(4);
+        for event in [
+            ApplyEvent::Error {
+                status: Some(crate::bun::CAPACITY_FULL_STATUS),
+                message: "node capacity cannot admit cpu=1000m mem=16Mi; \
+                          available cpu=500m mem=1314Mi"
+                    .into(),
+            },
+            ApplyEvent::RolloutAborted {
+                app: "web".into(),
+                rolled_back: true,
+                reason: "rolled back — old instances preserved".into(),
+            },
+            ApplyEvent::Error {
+                status: None,
+                message: "rolled back — old instances preserved".into(),
+            },
+        ] {
+            tx.send(event).await.unwrap();
+        }
+        drop(tx);
+        deploy_outcome(rx, Duration::from_secs(5)).await
+    }
+
+    fn web_spec(image: &str, replicas: u32) -> AppSpec {
+        toml::from_str(&format!("image = \"{image}\"\nreplicas = {replicas}\n")).unwrap()
+    }
+
+    fn applied_at(spec: &AppSpec) -> AssignmentState {
+        AssignmentState::Applied {
+            fingerprint: serde_json::to_string(spec).unwrap(),
+        }
+    }
+
+    /// #2609: a scale-up whose share this node couldn't fit redeployed the
+    /// version it already ran. Its abort isn't a failed rollout: nothing
+    /// new was rolled out, so nothing rolled back. The outcome is the
+    /// node's capacity refusal, which moves the replica elsewhere, and the
+    /// leader isn't told the spec failed (it used to read "RolloutFailed …
+    /// rolled back — old instances preserved" while 9 of 12 ran).
+    #[tokio::test]
+    async fn an_aborted_redeploy_of_the_version_the_node_ran_is_its_capacity_refusal() {
+        let before = applied_at(&web_spec("nginx:1", 3));
+        let version = crate::meat::deploy_types::rollout_fingerprint(&web_spec("nginx:1", 4));
+
+        let outcome =
+            rollout_of_a_new_version(capacity_refused_roll().await, Some(&before), &version);
+
+        let Err(DeployWaitError::CapacityRefused { kind, message }) = outcome else {
+            panic!("the capacity refusal must be the outcome: {outcome:?}");
+        };
+        assert_eq!(
+            kind,
+            crate::bun::execution_budget::CapacityRefusalKind::Full
+        );
+        assert_eq!(
+            message,
+            "node capacity cannot admit cpu=1000m mem=16Mi; available cpu=500m mem=1314Mi"
+        );
+    }
+
+    /// The events of a roll of `web` whose replacement failed for a reason
+    /// other than room (`first`, when the node sent one), then the abort.
+    async fn roll_aborted_after(first: Option<&str>) -> Result<(), DeployWaitError> {
+        let (tx, rx) = mpsc::channel(4);
+        if let Some(message) = first {
+            tx.send(ApplyEvent::Error {
+                status: None,
+                message: message.into(),
+            })
+            .await
+            .unwrap();
+        }
+        tx.send(ApplyEvent::RolloutAborted {
+            app: "web".into(),
+            rolled_back: true,
+            reason: "rolled back — old instances preserved".into(),
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        deploy_outcome(rx, Duration::from_secs(5)).await
+    }
+
+    /// #2609 review: only a capacity refusal makes a roll of the converged
+    /// version no rollout. A converged version that starts crash-looping
+    /// can't be taken in place either, and its roll's failed health check
+    /// is a real rollout failure: swallowing it would let the leader keep
+    /// handing the broken version to empty nodes. An abort with no cause
+    /// says nothing about room, so it stays a failure too.
+    #[tokio::test]
+    async fn an_aborted_redeploy_of_the_converged_version_for_another_cause_is_still_reported() {
+        let before = applied_at(&web_spec("nginx:1", 3));
+        let version = crate::meat::deploy_types::rollout_fingerprint(&web_spec("nginx:1", 4));
+        for first in [Some("default__web-g2-0 failed its health check"), None] {
+            let outcome =
+                rollout_of_a_new_version(roll_aborted_after(first).await, Some(&before), &version);
+            assert!(
+                matches!(&outcome, Err(DeployWaitError::RolloutAborted { reason, .. })
+                    if reason.ends_with("rolled back — old instances preserved")),
+                "{first:?}: {outcome:?}"
+            );
+        }
+    }
+
+    /// #2609: a new version's abort is still a failed rollout, with the
+    /// reason the leader marks it by.
+    #[tokio::test]
+    async fn an_aborted_rollout_of_a_new_version_stays_a_rollout_failure() {
+        let version = crate::meat::deploy_types::rollout_fingerprint(&web_spec("nginx:2", 3));
+        for before in [
+            Some(applied_at(&web_spec("nginx:1", 3))),
+            Some(AssignmentState::Pending),
+            None,
+        ] {
+            let outcome =
+                rollout_of_a_new_version(capacity_refused_roll().await, before.as_ref(), &version);
+            assert!(
+                matches!(&outcome, Err(DeployWaitError::RolloutAborted { reason, .. })
+                    if reason.ends_with("rolled back — old instances preserved")),
+                "{before:?}: {outcome:?}"
+            );
+        }
     }
 
     /// The reconciler waits long enough for a large share to roll and, if
@@ -5850,7 +6589,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -5898,7 +6637,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -5942,7 +6681,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("guarded"), guarded)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::from([(NodeId::new("guarded"), capability)]),
             readiness: HashMap::new(),
@@ -5996,7 +6735,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("unsafe"), unsafe_report)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::from([(NodeId::new("unsafe"), capability)]),
             readiness: HashMap::new(),
@@ -6024,7 +6763,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -6207,7 +6946,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -6267,7 +7006,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -6503,7 +7242,7 @@ image = "busybox:latest"
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -7557,7 +8296,7 @@ image = "busybox:latest"
         reports
             .readiness
             .insert(NodeId::new("busy"), readiness("busy", true));
-        reports.stale_nodes.push(NodeId::new("home"));
+        reports.stale_nodes.insert(NodeId::new("home"));
         let alive = HashSet::from([NodeId::new("busy"), NodeId::new("home")]);
         reports.receive_deadlines = reports
             .reports
@@ -8431,7 +9170,7 @@ image = "busybox:latest"
                 },
             );
         }
-        reports.stale_nodes.push(NodeId::new("stale"));
+        reports.stale_nodes.insert(NodeId::new("stale"));
 
         let unheard = unheard_nodes(&alive, &reports, Duration::from_secs(300));
 
@@ -9465,7 +10204,7 @@ image = "busybox:latest"
                 tokio::time::Instant::now() + Duration::from_secs(30),
             )]),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -9503,7 +10242,7 @@ image = "busybox:latest"
                 tokio::time::Instant::now() + Duration::from_secs(30),
             )]),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
-            stale_nodes: vec![],
+            stale_nodes: Default::default(),
             stale_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
@@ -9675,7 +10414,7 @@ mod audit_stale_endpoints {
             resources: None,
         }];
         let mut reports = AggregatedState::default();
-        reports.stale_nodes.push(id.clone());
+        reports.stale_nodes.insert(id.clone());
         reports.reports.insert(
             id.clone(),
             StateReport {
@@ -9727,7 +10466,7 @@ mod audit_stale_endpoints {
 
         // Its payload is evicted but the node stays stale: withdrawn, not carried.
         let mut evicted = AggregatedState::default();
-        evicted.stale_nodes.push(NodeId::new("n1"));
+        evicted.stale_nodes.insert(NodeId::new("n1"));
         let catalog = build_endpoint_catalog(&members, &evicted, &desired).unwrap();
         assert!(
             backends(&catalog).is_empty(),
@@ -9780,9 +10519,9 @@ mod audit_stale_endpoints {
             },
         );
         assert!(!has_stale_member(&members, &reports));
-        reports.stale_nodes.push(NodeId::new("retired"));
+        reports.stale_nodes.insert(NodeId::new("retired"));
         assert!(!has_stale_member(&members, &reports));
-        reports.stale_nodes.push(NodeId::new("planned"));
+        reports.stale_nodes.insert(NodeId::new("planned"));
         assert!(has_stale_member(&members, &reports));
     }
 }
@@ -10577,7 +11316,7 @@ mod scheduler_policy {
     /// report fresh.
     fn stale_for(stale: &str, ago: Duration) -> AggregatedState {
         let mut reports = AggregatedState::default();
-        reports.stale_nodes.push(NodeId::new(stale));
+        reports.stale_nodes.insert(NodeId::new(stale));
         reports
             .stale_since
             .insert(NodeId::new(stale), Instant::now().checked_sub(ago).unwrap());
@@ -10694,14 +11433,14 @@ mod scheduler_policy {
     #[test]
     fn only_alive_nodes_stale_past_the_grace_have_lapsed() {
         let mut reports = stale_for("lapsed", GRACE + Duration::from_secs(5));
-        reports.stale_nodes.push(NodeId::new("recent"));
+        reports.stale_nodes.insert(NodeId::new("recent"));
         reports.stale_since.insert(
             NodeId::new("recent"),
             Instant::now().checked_sub(Duration::from_secs(5)).unwrap(),
         );
         // Stale with no time recorded: hold rather than guess.
-        reports.stale_nodes.push(NodeId::new("unknown"));
-        reports.stale_nodes.push(NodeId::new("departed"));
+        reports.stale_nodes.insert(NodeId::new("unknown"));
+        reports.stale_nodes.insert(NodeId::new("departed"));
         reports.stale_since.insert(
             NodeId::new("departed"),
             Instant::now().checked_sub(GRACE * 2).unwrap(),
@@ -10735,7 +11474,12 @@ mod scheduler_policy {
             .or_default()
             .release(&previous);
         let released = |desired: &DesiredState| -> Vec<String> {
-            let shares = app_shares(desired, &AggregatedState::default(), &app);
+            let shares = app_shares(
+                desired,
+                &AggregatedState::default(),
+                &app,
+                tokio::time::Instant::now(),
+            );
             plan_release(&current, desired.rollouts.get(&app), &shares)
                 .into_iter()
                 .filter(|(_, release)| matches!(release, Release::Desired))
@@ -11118,5 +11862,303 @@ mod scheduler_policy {
                 reason: UnplacedReason::NoContainerRuntime,
             })
         );
+    }
+
+    /// A node that runs `script` host apps as well as containers.
+    fn host_node(name: &str) -> SchedulerNodeState {
+        let mut node = node(name, 4000);
+        node.capabilities.process = crate::meat::cluster_state::ProcessWorkloadCapability {
+            enabled: true,
+            allowed_binaries: vec!["/bin/sh".into()],
+        };
+        node
+    }
+
+    fn host_app(port: u16, replicas: u32) -> AppSpec {
+        let mut spec: AppSpec =
+            toml::from_str(&format!("script = \"serve\"\nport = {port}")).unwrap();
+        spec.replicas = Replicas::Fixed(replicas);
+        spec
+    }
+
+    /// #2611: a host app on three nodes loses one. Its replica can't go to
+    /// either survivor, which each listen on its port already, so it stays
+    /// pending with the reason, and the survivors keep theirs.
+    #[test]
+    fn a_host_apps_lost_replica_waits_rather_than_stack_on_a_survivor() {
+        let app = AppId::new("web", "default");
+        let spec = host_app(8080, 3);
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&spec, &["n1", "n2", "n3"]));
+        desired.apps.insert(app.clone(), spec);
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(host_node("n1"));
+        cache.set_node(host_node("n2"));
+        let members = PassMembers {
+            alive: names(&["n1", "n2"]),
+            ..Default::default()
+        };
+
+        let plan = plan_pass(
+            &mut cache,
+            &desired,
+            &members,
+            &mut QuotaLedger::default(),
+            false,
+        );
+
+        assert_eq!(
+            plan.unschedulable.get(&app),
+            Some(&Unschedulable {
+                placed: 2,
+                wanted: 3,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+        for decision in &plan.decisions {
+            let mut nodes = nodes_of(decision);
+            nodes.sort_unstable();
+            nodes.dedup();
+            assert_eq!(
+                nodes.len(),
+                decision.placements.len(),
+                "{:?}",
+                decision.placements
+            );
+        }
+    }
+
+    /// #2611: a host app committed on a node holds its port there for the
+    /// next pass, before the node has reported it running. A new host app
+    /// on the same port goes to the other node, and one more replica of it
+    /// has nowhere to go.
+    #[test]
+    fn a_committed_host_app_holds_its_port_against_a_new_one() {
+        let queue = AppId::new("queue", "default");
+        let queue_spec = host_app(6379, 1);
+        let cache_app = AppId::new("cache", "default");
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(queue.clone(), placed_on(&queue_spec, &["n1"]));
+        desired.apps.insert(queue.clone(), queue_spec);
+        desired.apps.insert(cache_app.clone(), host_app(6379, 2));
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(host_node("n1"));
+        cache.set_node(host_node("n2"));
+        let members = PassMembers {
+            alive: names(&["n1", "n2"]),
+            ..Default::default()
+        };
+
+        let plan = plan_pass(
+            &mut cache,
+            &desired,
+            &members,
+            &mut QuotaLedger::default(),
+            false,
+        );
+
+        let placed = plan
+            .decisions
+            .iter()
+            .find(|decision| decision.app_id == cache_app)
+            .expect("cache is placed");
+        assert_eq!(nodes_of(placed), ["n2"]);
+        assert_eq!(
+            plan.unschedulable.get(&cache_app),
+            Some(&Unschedulable {
+                placed: 1,
+                wanted: 2,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+    }
+
+    /// Plan one pass over host nodes `nodes`, all alive, with `reported`
+    /// (node, app, port) instances already holding ports there.
+    fn host_pass(
+        desired: &DesiredState,
+        nodes: &[&str],
+        reported: &[(&str, &AppId, u16)],
+    ) -> PassPlan {
+        let mut cache = ClusterStateCache::new();
+        for name in nodes {
+            cache.set_node(host_node(name));
+        }
+        for (node, app, port) in reported {
+            cache.record_reported_port(&NodeId::new(*node), app, *port);
+        }
+        let members = PassMembers {
+            alive: names(nodes),
+            ..Default::default()
+        };
+        plan_pass(
+            &mut cache,
+            desired,
+            &members,
+            &mut QuotaLedger::default(),
+            false,
+        )
+    }
+
+    fn decided<'a>(plan: &'a PassPlan, app: &AppId) -> Option<Vec<&'a str>> {
+        plan.decisions
+            .iter()
+            .find(|decision| &decision.app_id == app)
+            .map(nodes_of)
+    }
+
+    /// #2611 review: host app `cache` changes its port to the one `queue`
+    /// already listens on, on the node they share. The node would refuse
+    /// it for good, so its placement there no longer holds: it moves to a
+    /// node with the port free, and `queue`, which holds the port, stays.
+    #[test]
+    fn a_host_app_moved_onto_another_apps_port_leaves_that_node() {
+        let queue = AppId::new("queue", "default");
+        let cache_app = AppId::new("cache", "default");
+        let queue_spec = host_app(6379, 1);
+        let cache_spec = host_app(6379, 1);
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(queue.clone(), placed_on(&queue_spec, &["n1"]));
+        desired
+            .scheduling
+            .insert(cache_app.clone(), placed_on(&cache_spec, &["n1"]));
+        desired.apps.insert(queue.clone(), queue_spec);
+        desired.apps.insert(cache_app.clone(), cache_spec);
+
+        let plan = host_pass(&desired, &["n1", "n2"], &[("n1", &queue, 6379)]);
+
+        assert_eq!(decided(&plan, &cache_app), Some(vec!["n2"]));
+        assert_eq!(decided(&plan, &queue), None);
+
+        // With nowhere else to go it waits, and isn't left committed where
+        // it can't start.
+        let plan = host_pass(&desired, &["n1"], &[("n1", &queue, 6379)]);
+        assert_eq!(decided(&plan, &cache_app), Some(vec![]));
+        assert_eq!(
+            plan.unschedulable.get(&cache_app),
+            Some(&Unschedulable {
+                placed: 0,
+                wanted: 1,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+    }
+
+    /// #2611 review: an image app with two replicas on one node becomes an
+    /// `exec` app with a port. Only one of them can bind it there: the
+    /// lower ordinal stays and the other moves to a free node.
+    #[test]
+    fn an_image_app_turned_host_app_unstacks_its_replicas() {
+        let web = AppId::new("web", "default");
+        let spec = host_app(8080, 3);
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(web.clone(), placed_on(&spec, &["n1", "n1", "n2"]));
+        desired.apps.insert(web.clone(), spec);
+
+        let plan = host_pass(&desired, &["n1", "n2", "n3"], &[]);
+
+        let decision = plan
+            .decisions
+            .iter()
+            .find(|decision| decision.app_id == web)
+            .expect("web is re-planned");
+        let placed: Vec<(u32, &str)> = decision
+            .placements
+            .iter()
+            .map(|p| (p.ordinal, p.node_id.0.as_str()))
+            .collect();
+        assert_eq!(placed, [(0, "n1"), (1, "n3"), (2, "n2")]);
+        assert!(plan.unschedulable.is_empty(), "{:?}", plan.unschedulable);
+    }
+
+    /// #2611 review: a host app with no port gains one while two of its
+    /// replicas share a node, in a cluster with no free node. The extra
+    /// replica is retired and waits, rather than failing to bind for good.
+    #[test]
+    fn a_host_app_gaining_a_port_retires_a_stacked_replica_it_cannot_move() {
+        let web = AppId::new("web", "default");
+        let spec = host_app(8080, 3);
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(web.clone(), placed_on(&spec, &["n1", "n1", "n2"]));
+        desired.apps.insert(web.clone(), spec);
+
+        let plan = host_pass(&desired, &["n1", "n2"], &[]);
+
+        let mut nodes = decided(&plan, &web).expect("web is re-planned");
+        nodes.sort_unstable();
+        assert_eq!(nodes, ["n1", "n2"]);
+        assert_eq!(
+            plan.unschedulable.get(&web),
+            Some(&Unschedulable {
+                placed: 2,
+                wanted: 3,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+    }
+
+    /// #2611 review: a host daemon set and a fixed host app on one port.
+    /// Whichever holds a node first keeps it; the other never lands there.
+    #[test]
+    fn a_daemon_set_and_a_fixed_app_on_one_port_share_no_node() {
+        let web = AppId::new("web", "default");
+        let agent = AppId::new("agent", "system");
+        let mut daemon = host_app(9100, 1);
+        daemon.replicas = Replicas::DaemonSet;
+
+        let mut desired = DesiredState::default();
+        let web_spec = host_app(9100, 1);
+        desired
+            .scheduling
+            .insert(web.clone(), placed_on(&web_spec, &["n1"]));
+        desired.apps.insert(web.clone(), web_spec);
+        desired.apps.insert(agent.clone(), daemon.clone());
+        let plan = host_pass(&desired, &["n1", "n2", "n3"], &[]);
+        let mut daemons = decided(&plan, &agent).expect("the daemon set is placed");
+        daemons.sort_unstable();
+        assert_eq!(daemons, ["n2", "n3"]);
+        assert_eq!(decided(&plan, &web), None);
+
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(agent.clone(), placed_on(&daemon, &["n1", "n2"]));
+        desired.apps.insert(agent.clone(), daemon);
+        desired.apps.insert(web.clone(), host_app(9100, 2));
+        let plan = host_pass(&desired, &["n1", "n2", "n3"], &[]);
+        assert_eq!(decided(&plan, &web), Some(vec!["n3"]));
+        assert_eq!(
+            plan.unschedulable.get(&web),
+            Some(&Unschedulable {
+                placed: 1,
+                wanted: 2,
+                reason: UnplacedReason::HostPortTaken,
+            })
+        );
+    }
+
+    /// #2611 review: an instance a node still reports holds its port, even
+    /// when its app was deleted or moved to another port this pass: the
+    /// node's allocator still has it.
+    #[test]
+    fn a_reported_instance_holds_its_port_after_its_app_is_gone() {
+        let gone = AppId::new("old", "default");
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(web.clone(), host_app(8080, 1));
+
+        let plan = host_pass(&desired, &["n1", "n2"], &[("n1", &gone, 8080)]);
+
+        assert_eq!(decided(&plan, &web), Some(vec!["n2"]));
     }
 }
