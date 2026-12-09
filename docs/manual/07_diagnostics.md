@@ -241,12 +241,14 @@ with the reason, such as `binary not found: /usr/local/bin/ghost-server`.
 of a generic under-replication (see `deploy-an-app`).
 
 When a node dies, an app pinned to it has nowhere to go, so it also reports
-`unschedulable` (or `under-replicated` while the scheduler waits) and, if it
-serves traffic, `no-backends`. `wtf` ties them to the node: the `node-dead`
-finding gets a `strands app api/default (pinned to it)` line for each such
-app, and each of the app's findings ends with `caused by node node-3, which
-is dead: ...`, its next step starts with the node, and it sorts after every
-finding of its severity that has no cause. `--short` adds a `caused by:`
+`replicas-unknown` while its replicas may still run there (`unschedulable`
+or `under-replicated` for a real shortfall) and, if it serves traffic,
+`no-backends`. `wtf` ties them to the node: the `node-dead` finding gets a
+`strands app api/default (pinned to it)` line for each such app, and each of
+the app's findings ends with `caused by node node-3, which is dead: ...`, its
+next step starts with the node, and it sorts after every finding of its
+severity that has no cause. `replicas-unknown` already names the node and
+what to do, so it gains only the `cause`. `--short` adds a `caused by:`
 line, and `--output json` carries `cause` and `strands` (see
 `working-with-an-ai-agent`). The ids don't change. A `cause` looks like
 `{"id": "node-dead", "affected_resource": "node.node-3", "relation":

@@ -1846,6 +1846,18 @@ of something gossip already knows, one that can disagree with it. Nothing in
 the scheduler changed. It still moves an unpinned app off a dead node, and
 still keeps a pinned one where it was.
 
+This landed beside the `cause` pass from "One cause, not three problems" above, and
+the two met in `remote-cause`'s exact shape: an app pinned to a dead node
+now reads as `replicas-unknown`, not `unschedulable`. So `replicas-unknown`
+joined the list of findings a dead node can cause, and gets its `cause` and
+a place in the node's `strands` like the others. It doesn't get the extra
+"caused by node ..." sentence or the rewritten suggestion, though: its own
+details already say the node is dead and the replica may still run there,
+and its suggestion already starts with the node. Saying it twice is noise,
+and `awaiting_replacement`'s "lost until the scheduler places them" would
+contradict "may still run". A small `ALREADY_NAME_THE_NODE` list in
+`causes.rs` holds that exception.
+
 The one new fact is the time. Gossip keeps an `Instant` for each member's
 last state change, but `Instant` is a monotonic clock with no meaning outside
 the process, as `relish apps`'s AGE column already taught us, and gossip

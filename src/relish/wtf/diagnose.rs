@@ -965,6 +965,9 @@ fn replicas_unknown_finding(
         ),
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
+        // `causes::relate_to_dead_nodes` names the node as the cause.
+        cause: None,
+        strands: Vec::new(),
     }
 }
 
@@ -4136,9 +4139,11 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
-            unschedulable: Some(format!(
-                "placed 0 of {desired_replicas} replicas: no ready node has its required labels"
-            )),
+            unschedulable: Some(crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted: desired_replicas,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            }),
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
@@ -4242,6 +4247,7 @@ pub(super) mod tests {
     ) -> WtfInputs {
         let mut inputs = healthy_inputs();
         let node = |id: &str, state: &str, reachable| NodeObservation {
+            unreachable_since_unix_ms: None,
             node_id: id.to_string(),
             membership_state: state.to_string(),
             agent_reachable: reachable,
@@ -4279,7 +4285,9 @@ pub(super) mod tests {
     /// `no-backends` beside the node's `node-dead`, as three problems, and
     /// agents chased the symptom. They're one: the node ranks first and
     /// names the app, and the app's findings keep their ids and name the
-    /// node as their cause.
+    /// node as their cause. Since #2826 the app's replica there reads as
+    /// `replicas-unknown`, which already names the node, so it gains only
+    /// the `cause`.
     #[test]
     fn a_dead_node_ranks_first_and_names_the_app_pinned_to_it() {
         let report = diagnose(&inputs_with_an_app_on_a_dead_node(Some(
@@ -4324,31 +4332,47 @@ pub(super) mod tests {
             "a finding with a cause ranks below every finding without one: {:#?}",
             report.critical
         );
-        let unschedulable = report
+        let backends = &report.critical[no_backends];
+        assert_eq!(backends.affected_resource, "app.api/default");
+        assert_eq!(backends.cause, cause);
+        assert_eq!(
+            backends.details.last().unwrap(),
+            "caused by node node-3, which is dead: no live node has the app's required \
+             labels, so it's pinned there and has nowhere else to go"
+        );
+        assert!(
+            backends.suggestion.starts_with("start with node node-3"),
+            "{}",
+            backends.suggestion
+        );
+        assert!(backends.strands.is_empty());
+
+        let unknown = report
             .warnings
             .iter()
-            .find(|finding| finding.id == "unschedulable")
-            .expect("the symptom is still reported");
-        for finding in [&report.critical[no_backends], unschedulable] {
-            assert_eq!(finding.affected_resource, "app.api/default");
-            assert_eq!(finding.cause, cause, "{}", finding.id);
-            assert_eq!(
-                finding.details.last().unwrap(),
-                "caused by node node-3, which is dead: no live node has the app's required \
-                 labels, so it's pinned there and has nowhere else to go"
-            );
-            assert!(
-                finding.suggestion.starts_with("start with node node-3"),
-                "{}",
-                finding.suggestion
-            );
-            assert!(finding.strands.is_empty());
-        }
+            .find(|finding| finding.id == "replicas-unknown")
+            .expect("the unseen replica is reported");
+        assert_eq!(unknown.affected_resource, "app.api/default");
+        assert_eq!(unknown.cause, cause);
         assert!(
-            report
-                .warnings
+            unknown
+                .details
                 .iter()
-                .all(|finding| finding.id != "under-replicated"),
+                .all(|line| !line.starts_with("caused by")),
+            "the finding names the node already: {:?}",
+            unknown.details
+        );
+        assert!(
+            unknown.suggestion.starts_with("look at node-3"),
+            "{}",
+            unknown.suggestion
+        );
+        assert!(unknown.strands.is_empty());
+        assert!(
+            report.warnings.iter().all(|finding| !matches!(
+                finding.id.as_str(),
+                "under-replicated" | "unschedulable"
+            )),
             "{:#?}",
             report.warnings
         );
@@ -4356,7 +4380,7 @@ pub(super) mod tests {
 
     /// #2809: an app whose replica was on the dead node, and which the
     /// scheduler can still move, waits for the replacement; the node is its
-    /// cause all the same.
+    /// cause all the same. (#2826: the replica reads as unknown, not lost.)
     #[test]
     fn replicas_lost_with_a_dead_node_name_it_as_their_cause() {
         let report = diagnose(&inputs_with_an_app_on_a_dead_node(None));
@@ -4364,8 +4388,8 @@ pub(super) mod tests {
         let under = report
             .warnings
             .iter()
-            .find(|finding| finding.id == "under-replicated")
-            .expect("one replica is missing");
+            .find(|finding| finding.id == "replicas-unknown")
+            .expect("one replica is unseen");
         let cause = under.cause.as_ref().expect("the dead node is the cause");
         assert_eq!(cause.affected_resource, "node.node-3");
         assert_eq!(cause.relation, CauseRelation::AwaitingReplacement);

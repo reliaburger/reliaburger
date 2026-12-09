@@ -1235,14 +1235,15 @@ The key differentiator: `wtf` doesn't just enumerate problems. It correlates the
 
 Findings that share a cause say so rather than stand side by side (#2809).
 When a node is dead or suspect, every app finding that follows from it
-(`unschedulable`, `under-replicated`, `volume-home-away`, `no-backends` for
-an app with a placement on that node) keeps its id and gains a `cause`: the
+(`replicas-unknown`, `unschedulable`, `under-replicated`, `volume-home-away`,
+`no-backends` for an app with a placement on that node) keeps its id and
+gains a `cause`: the
 `node-dead` finding's id and resource, and a `relation` (`pinned` when the
 scheduler's reason is that no live node has the app's required labels,
 `no_other_placement` for any other reason, `volume_home`, or
 `awaiting_replacement` when the scheduler hasn't given up yet). Its details
 end with a sentence naming the node, and its suggestion starts with the
-node. The `node-dead` finding lists the apps in `strands`. Within each
+node, except `replicas-unknown`'s (#2826), which name it already. The `node-dead` finding lists the apps in `strands`. Within each
 severity, a finding with a cause sorts after every finding without one, so
 the node outranks its symptoms. The pass (`src/relish/wtf/causes.rs`) runs
 after every check, over their findings, and reads the scheduler's

@@ -339,6 +339,17 @@ mod tests {
         assert_eq!(redactor.summary(), RedactionSummary::default());
     }
 
+    /// #2826's `replicas-unknown` lines name the node and a time, never an
+    /// address, and the time isn't taken for one.
+    #[test]
+    fn a_state_unknown_since_line_is_left_alone() {
+        let mut redactor = redactor(&[("gym-3", "10.0.0.3:9443")]);
+        let text = "ledger: 1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z \
+                    (node unreachable)";
+        assert_eq!(redactor.addresses(text), text);
+        assert_eq!(redactor.summary(), RedactionSummary::default());
+    }
+
     #[test]
     fn host_names_in_the_node_list_are_skipped() {
         let nodes =

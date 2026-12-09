@@ -2672,7 +2672,8 @@ async fn authenticated_node_kill_fails_and_restores_a_real_cluster_member() {
 }
 
 /// #2809: when a node dies, the app pinned to it also reports
-/// `unschedulable` (or `under-replicated`) beside the node's `node-dead`.
+/// `replicas-unknown` (#2826), `unschedulable` or `under-replicated`, and
+/// `no-backends`, beside the node's `node-dead`.
 /// `relish wtf` relates them: the node's finding names the app it strands,
 /// ranks above every finding it causes, and each of the app's findings
 /// names the node as its cause.

@@ -24,10 +24,16 @@ pub(super) fn is_dead(membership_state: &str) -> bool {
 /// The findings an app gets when the node under it dies (#2809).
 const CAUSED_BY_A_DEAD_NODE: &[&str] = &[
     "no-backends",
+    "replicas-unknown",
     "unschedulable",
     "under-replicated",
     "volume-home-away",
 ];
+
+/// The findings that already name the node, and say what to do about it,
+/// in their own details and suggestion (#2826): they gain the `cause`, but
+/// not a second sentence about the node.
+const ALREADY_NAME_THE_NODE: &[&str] = &["replicas-unknown"];
 
 /// #2809: a dead node and the apps it strands are one problem, not
 /// several. An app pinned to a dead node also reports `unschedulable` and
@@ -68,16 +74,18 @@ pub(super) fn relate_to_dead_nodes(inputs: &WtfInputs, report: &mut WtfReport) {
         let Some(&(node, relation)) = stranded.get(&finding.affected_resource) else {
             continue;
         };
-        let state = dead
-            .get(node)
-            .map_or_else(|| "dead".to_string(), |state| state.to_ascii_lowercase());
-        finding.details.push(format!(
-            "caused by node {node}, which is {state}: {}",
-            cause_explanation(relation)
-        ));
-        if let Some(remedy) = cause_remedy(relation, node) {
-            finding.suggestion =
-                format!("start with node {node}, in its node-dead finding: {remedy}");
+        if !ALREADY_NAME_THE_NODE.contains(&finding.id.as_str()) {
+            let state = dead
+                .get(node)
+                .map_or_else(|| "dead".to_string(), |state| state.to_ascii_lowercase());
+            finding.details.push(format!(
+                "caused by node {node}, which is {state}: {}",
+                cause_explanation(relation)
+            ));
+            if let Some(remedy) = cause_remedy(relation, node) {
+                finding.suggestion =
+                    format!("start with node {node}, in its node-dead finding: {remedy}");
+            }
         }
         finding.cause = Some(WtfCause {
             id: "node-dead".to_string(),
