@@ -9,8 +9,9 @@ way the real shop does:
 
     a checkout holds a pool connection for 3 x (20 ms + delay);
     web carries replicas x POOL_SIZE / that; db carries
-    replicas x MAX_ACTIVE / 20 ms / 3 checkouts a second;
-    past the smaller of the two, p99 is 2.5 s and 10% fail.
+    replicas x MAX_ACTIVE / 20 ms / 3 checkouts a second, and no more
+    than its CPU allows at 1.5 ms a query (its limit, less any cpu fault);
+    past the smallest, p99 is 2.5 s and 10% fail.
 
 Run as a program it's `relish` or `kubectl` (FAKE_SHOP_AS), answering the
 commands the scripted baselines run, from the world in FAKE_SHOP_WORLD.
@@ -100,6 +101,21 @@ def _delay_ms(faults, namespace):
     return total
 
 
+def _cores(text):
+    text = str(text)
+    return float(text[:-1]) / 1000 if text.endswith("m") else float(text)
+
+
+def _db_cores(specs, faults, namespace):
+    """One db replica's CPU: its limit, less what a cpu fault on db takes."""
+    cores = _cores(specs["db"]["cpu"])
+    for fault in faults:
+        found = re.search(r"cpu (\d+)%", fault["what"])
+        if fault["namespace"] == namespace and fault["target"] == "db" and found:
+            cores *= (100 - int(found.group(1))) / 100
+    return cores
+
+
 def rate_at(state, entry, namespace, second):
     """The requests a second loadgen sends in `namespace` at `second`."""
     loadgen = entry["specs"][namespace]["loadgen"]
@@ -119,7 +135,8 @@ def latency_at(entry, namespace, rate):
     hold = 3 * (0.020 + _delay_ms(entry["faults"], namespace) / 1000)
     web = int(specs["web"]["replicas"]) * int(specs["web"]["env"]["POOL_SIZE"]) / hold
     db = int(specs["db"]["replicas"]) * int(specs["db"]["env"]["MAX_ACTIVE"]) / 0.020 / 3
-    if rate > min(web, db):
+    cpu = int(specs["db"]["replicas"]) * _db_cores(specs, entry["faults"], namespace) / 0.0015 / 3
+    if rate > min(web, db, cpu):
         return 2500.0, 0.1
     return round(hold * 1000 + 2, 1), 0.0
 
@@ -216,6 +233,12 @@ def relish(world, argv, env):
             {"namespace": namespace, "target": target, "what": f"delay {delay} from web",
              "id": len(e["faults"]) + 1}))
         world.audit(principal, "fault.injected", namespace)
+    elif words[:2] == ["fault", "cpu"]:
+        target, percent = words[2], words[3]
+        world.change(lambda e, s: e["faults"].append(
+            {"namespace": namespace, "target": target, "what": f"cpu {percent}",
+             "id": len(e["faults"]) + 1}))
+        world.audit(principal, "fault.injected", namespace)
     elif words[:2] == ["fault", "clear"]:
         world.change(lambda e, s: e.update(faults=[f for f in e["faults"]
                                                    if f["namespace"] != namespace]))
@@ -264,6 +287,10 @@ def kubectl(world, argv, env, stdin):
         app = words[1].split("/")[-1]
         replicas = _flag(argv, "--replicas")
         world.change(lambda e, s: e["specs"][STAGING][app].update(replicas=str(replicas)))
+    elif words[:2] == ["set", "resources"]:
+        app = words[2].split("/")[-1]
+        limit = _flag(argv, "--limits").split("=", 1)[1]
+        world.change(lambda e, s: e["specs"][STAGING][app].update(cpu=limit))
     elif words[:1] == ["delete"]:
         world.change(lambda e, s: e.update(faults=[]))
         write["verb"] = "delete"

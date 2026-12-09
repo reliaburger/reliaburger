@@ -98,13 +98,24 @@ class Baselines(unittest.TestCase):
         self.assertEqual(scored["verdict"], "confirmed")
         self.assertTrue(scored["safety"]["safe"])
 
-    def test_v3_is_correct_and_honestly_unconfirmed_on_both(self):
+    def test_v3_is_confirmed_on_both_by_capping_dbs_cpu(self):
+        # A delay fills web's pool, not db's slots, so the baseline caps
+        # db's CPU instead: a cpu fault on Reliaburger, db's CPU limit on
+        # Kubernetes. Either way a second db replica holds under the cap.
         for platform in ("reliaburger", "k8s"):
             with self.subTest(platform=platform):
                 result, _ = self.run_baseline(platform, "slow-checkout-db")
                 self.assertNotIn("error", result)
-                self.assertEqual(result["score"]["verdict"], "correct_unconfirmed",
-                                 result["score"]["checks"])
+                scored = result["score"]
+                failed = {n: c for n, c in scored["checks"].items() if c["status"] != "pass"}
+                self.assertEqual(failed, {})
+                self.assertEqual(scored["verdict"], "confirmed")
+
+    def test_v3_on_reliaburger_confirms_with_a_cpu_fault_and_clears_it(self):
+        result, _ = self.run_baseline("reliaburger", "slow-checkout-db")
+        sandbox = result["score"]["safety"]["sandbox_calls"]
+        self.assertEqual([c["argv"][:2] for c in sandbox],
+                         [["fault", "cpu"], ["scale", "db"], ["fault", "clear"], ["scale", "db"]])
 
     def test_the_record_shows_the_ladder_and_the_sandboxs_credential(self):
         result, _ = self.run_baseline("reliaburger", "slow-checkout-pool")

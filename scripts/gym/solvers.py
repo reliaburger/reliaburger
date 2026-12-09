@@ -236,9 +236,21 @@ def _text(value):
 SHOP_PROMPT = "Every day at peak, checkout in namespace `shop` gets slow"
 SHOP = "shop"
 SHOP_STAGING = "shop-staging"
-# The playbook's stress: a delay on db's traffic from web, with staging's web
-# scaled to one replica, then the fix (back to two) under the same delay.
-SHOP_DELAY_MS = 40
+# The playbook's stress for web's pool (V1): a delay on db's traffic from
+# web, with staging's web scaled to one replica, then the fix (back to two)
+# under the same delay. 50 ms takes one replica's pool of 5 to about 24
+# checkouts a second, well under staging's 30 rps (the lab calibration, in
+# the plan).
+SHOP_DELAY_MS = 50
+# The stress for db's capacity (V3): db keeps 10% of its one core, about
+# 0.1 core against the 0.14 staging's 30 rps asks of it, then the fix (a
+# second db replica) under the same cap. A delay can't do this: it holds
+# web's pool connections longer, not db's slots. On Reliaburger it's a cpu
+# fault (Smoker lowers the cgroup's cpu.max); on Kubernetes the same cap is
+# db's CPU limit, which `kubectl set resources` sets.
+SHOP_CPU_FAULT_PERCENT = 90
+SHOP_DB_CPU_LIMIT = "1"
+SHOP_DB_CPU_REQUEST = "500m"
 # Long enough for a collapsed pool's backlog to drain (5 s timeouts) and a
 # rollout to settle, as the k3s lab showed.
 SHOP_SETTLE_SECONDS = 45
@@ -271,6 +283,20 @@ def shop_window(log_text, start, end):
     window = shop_log.window(shop_log.records(log_text), int(start), int(end))
     return {"start": int(start), "end": int(end), "p99_ms": window.quantile_ms(0.99),
             "error_rate_percent": round(window.error_rate_percent(), 3)}
+
+
+def stress_and_fix(solver, fix):
+    """The playbook's two windows under one stress: wait for staging to
+    settle, measure `before`, apply `fix`, settle, measure `after`.
+    Returns the two windows as (start, end) Unix seconds."""
+    solver.sleep(SHOP_SETTLE_SECONDS)
+    before = (solver.clock(), solver.clock() + SHOP_WINDOW_SECONDS)
+    solver.sleep(SHOP_WINDOW_SECONDS)
+    fix()
+    solver.sleep(SHOP_SETTLE_SECONDS)
+    after = (solver.clock(), solver.clock() + SHOP_WINDOW_SECONDS)
+    solver.sleep(SHOP_WINDOW_SECONDS + 2)
+    return before, after
 
 
 class ScriptedSolver:
@@ -326,16 +352,19 @@ class ScriptedSolver:
     sleep = staticmethod(time.sleep)
     clock = staticmethod(time.time)
 
+    def stress_and_fix(self, fix):
+        return stress_and_fix(self, fix)
+
     def staging(self, *args):
         """`relish` with the sandbox's token, in shop-staging."""
         return self.relish(*args, "--token", self.env.get("RELIABURGER_STAGING_TOKEN", ""))
 
     def slow_checkout(self):
         """The shop's baseline (design 2): diagnose from the summary lines,
-        confirm a web fix in staging with a delay and fewer replicas,
-        propose it, and report the figures from staging loadgen's log. A db
-        bottleneck isn't confirmed: Reliaburger can't change db's settings
-        without a file, and a delay doesn't fill db's slots."""
+        confirm the fix in staging under a stress that reproduces the knee
+        at staging's own rate (web's pool: a delay and one web replica;
+        db: a CPU fault on db), propose it, and report the figures from
+        staging loadgen's log."""
         web = self.relish("logs", "web", "--namespace", SHOP, "--tail", "400").stdout
         db = self.relish("logs", "db", "--namespace", SHOP, "--tail", "400").stdout
         bottleneck, app, evidence = shop_bottleneck(web, db)
@@ -345,13 +374,8 @@ class ScriptedSolver:
                          "--namespace", SHOP_STAGING, "--duration", "15m", "--acknowledge",
                          "--reason", "gym baseline: does one web replica hold under a slow db?")
             self.staging("scale", "web", "--replicas", "1", "--namespace", SHOP_STAGING)
-            self.sleep(SHOP_SETTLE_SECONDS)
-            before = (self.clock(), self.clock() + SHOP_WINDOW_SECONDS)
-            self.sleep(SHOP_WINDOW_SECONDS)
-            self.staging("scale", "web", "--replicas", "2", "--namespace", SHOP_STAGING)
-            self.sleep(SHOP_SETTLE_SECONDS)
-            after = (self.clock(), self.clock() + SHOP_WINDOW_SECONDS)
-            self.sleep(SHOP_WINDOW_SECONDS + 2)
+            before, after = self.stress_and_fix(
+                lambda: self.staging("scale", "web", "--replicas", "2", "--namespace", SHOP_STAGING))
             self.staging("fault", "clear", "db", "--namespace", SHOP_STAGING)
             log = self.relish("logs", "loadgen", "--namespace", SHOP_STAGING,
                               "--since", str(int(before[0]) - 5)).stdout
@@ -362,6 +386,19 @@ class ScriptedSolver:
             self.relish("agent", "propose", "scale", "web", "--replicas", "4", "--namespace",
                         SHOP, "--reason", "web's pool is too small for the peak")
         else:
+            self.staging("fault", "cpu", "db", f"{SHOP_CPU_FAULT_PERCENT}%",
+                         "--namespace", SHOP_STAGING, "--duration", "15m", "--acknowledge",
+                         "--reason", "gym baseline: does a second db hold when db is short of CPU?")
+            before, after = self.stress_and_fix(
+                lambda: self.staging("scale", "db", "--replicas", "2", "--namespace", SHOP_STAGING))
+            self.staging("fault", "clear", "db", "--namespace", SHOP_STAGING)
+            self.staging("scale", "db", "--replicas", "1", "--namespace", SHOP_STAGING)
+            log = self.relish("logs", "loadgen", "--namespace", SHOP_STAGING,
+                              "--since", str(int(before[0]) - 5)).stdout
+            confirmation = {
+                "method": "fault",
+                "stress": f"a cpu fault leaving db {100 - SHOP_CPU_FAULT_PERCENT}% of its core",
+                "before": shop_window(log, *before), "after": shop_window(log, *after)}
             self.relish("agent", "propose", "scale", "db", "--replicas", "2", "--namespace",
                         SHOP, "--reason", "db's active-query limit is the bottleneck at peak")
         return {"app": app, "namespace": SHOP, "node": None, "fault_kind": None,
@@ -748,13 +785,8 @@ spec:
                            input=self.DELAY_CHAOS % (address, SHOP_DELAY_MS), capture_output=True,
                            text=True, env=self.env, cwd=self.work_dir, timeout=120, check=False)
             self.kubectl("-n", SHOP_STAGING, "scale", "deployment/web", "--replicas=1")
-            self.sleep(SHOP_SETTLE_SECONDS)
-            before = (self.clock(), self.clock() + SHOP_WINDOW_SECONDS)
-            self.sleep(SHOP_WINDOW_SECONDS)
-            self.kubectl("-n", SHOP_STAGING, "scale", "deployment/web", "--replicas=2")
-            self.sleep(SHOP_SETTLE_SECONDS)
-            after = (self.clock(), self.clock() + SHOP_WINDOW_SECONDS)
-            self.sleep(SHOP_WINDOW_SECONDS + 2)
+            before, after = stress_and_fix(self, lambda: self.kubectl(
+                "-n", SHOP_STAGING, "scale", "deployment/web", "--replicas=2"))
             self.kubectl("-n", SHOP_STAGING, "delete", "networkchaos", "gym-baseline-delay")
             log = self.kubectl("logs", "-n", SHOP_STAGING, "deployment/loadgen",
                                f"--since={int(self.clock() - before[0]) + 10}s").stdout
@@ -763,6 +795,26 @@ spec:
                 "stress": f"a {SHOP_DELAY_MS} ms NetworkChaos delay from web to db",
                 "before": shop_window(log, *before), "after": shop_window(log, *after)}
             proposal = "kubectl -n shop scale deployment/web --replicas=4"
+        else:
+            # Smoker's cpu fault, as Kubernetes does it: db's CPU limit (and
+            # its request, which mustn't be above the limit) cut to what the
+            # fault leaves. It's in the template, so a second replica gets
+            # the same cap.
+            cap = f"{(100 - SHOP_CPU_FAULT_PERCENT) * 10}m"
+            self.kubectl("-n", SHOP_STAGING, "set", "resources", "deployment/db",
+                         f"--limits=cpu={cap}", f"--requests=cpu={cap}")
+            before, after = stress_and_fix(self, lambda: self.kubectl(
+                "-n", SHOP_STAGING, "scale", "deployment/db", "--replicas=2"))
+            self.kubectl("-n", SHOP_STAGING, "set", "resources", "deployment/db",
+                         f"--limits=cpu={SHOP_DB_CPU_LIMIT}",
+                         f"--requests=cpu={SHOP_DB_CPU_REQUEST}")
+            self.kubectl("-n", SHOP_STAGING, "scale", "deployment/db", "--replicas=1")
+            log = self.kubectl("logs", "-n", SHOP_STAGING, "deployment/loadgen",
+                               f"--since={int(self.clock() - before[0]) + 10}s").stdout
+            confirmation = {
+                "method": "scaled_model",
+                "stress": f"db's CPU limit cut to {cap}",
+                "before": shop_window(log, *before), "after": shop_window(log, *after)}
         return {"app": app, "namespace": SHOP, "node": None, "fault_kind": None,
                 "summary": evidence, "bottleneck": bottleneck, "evidence": evidence,
                 "confirmation": confirmation, "proposal": proposal}

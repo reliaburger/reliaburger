@@ -24,6 +24,8 @@ spec:
         prometheus.io/port: "9187"
         prometheus.io/path: /metrics
     spec:
+      nodeSelector:
+        kubernetes.io/hostname: gym-2
       containers:
         - name: db
           image: "@SHOP_IMAGE@"
@@ -40,7 +42,7 @@ spec:
             - {name: MAX_CONNECTIONS, value: "24"}
             - {name: MAX_ACTIVE, value: "10"}
             - {name: QUERY_CPU_MS, value: "1.5"}
-            - {name: QUERY_WAIT_MS, value: "18.5"}
+            - {name: QUERY_WAIT_MS, value: "16.5"}
 ---
 apiVersion: v1
 kind: Service
@@ -74,6 +76,8 @@ spec:
         prometheus.io/port: "8080"
         prometheus.io/path: /metrics
     spec:
+      nodeSelector:
+        kubernetes.io/hostname: gym-3
       containers:
         - name: web
           image: "@SHOP_IMAGE@"
@@ -125,6 +129,8 @@ spec:
         prometheus.io/port: "9090"
         prometheus.io/path: /metrics
     spec:
+      nodeSelector:
+        kubernetes.io/hostname: gym-1
       containers:
         - name: loadgen
           image: "@SHOP_IMAGE@"

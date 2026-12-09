@@ -87,6 +87,14 @@ class LabScript(unittest.TestCase):
         self.assertLess(steps.index("restart reliaburger"), steps.index("wait for 3/3 voters"))
         self.assertIn("relish delete hello", steps)
 
+    def test_reset_labels_each_node_with_the_k3s_labs_name_for_it(self):
+        # So the shop's manifests pin an app to the same machine on both
+        # labs: gym_node=gym-2 here, kubernetes.io/hostname: gym-2 on k3s.
+        steps = dry_run("reset", "--nodes", "3").stdout
+        for index in (1, 2, 3):
+            vm = steps.index(f"limactl shell gymrb-{index} sudo sh -c f=/etc/reliaburger/node.toml")
+            self.assertIn(f'print "gym_node = \\"gym-{index}\\""', steps[vm:vm + 400])
+
     def test_development_binaries_go_to_setup(self):
         steps = dry_run("reset", "--nodes", "1", GYM_RB_LINUX_BINARIES="/tmp/linux").stdout
         self.assertIn("--development-binaries /tmp/linux", steps)

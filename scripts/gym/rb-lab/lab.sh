@@ -237,10 +237,14 @@ EOF
 }
 
 # Replace a node's [testing] table (setup writes the protected default) with
-# the lab's policy. Bun reads it at start.
+# the lab's policy, and label the node `gym_node = "gym-N"`, the name the
+# k3s lab's node has, so a manifest can pin an app to the same machine on
+# both labs (`placement.required = ["gym_node=gym-2"]` and the k3s port's
+# `kubernetes.io/hostname: gym-2`). Bun reads both at start.
 open_fault_policy() {
     on "$1" "f=/etc/reliaburger/node.toml; \
-        awk '/^\\[/ { skip = (\$0 ~ /^\\[testing[].]/) } !skip' \$f > \$f.gym && \
+        awk '/^\\[/ { skip = (\$0 ~ /^\\[testing[].]/) } !skip' \$f | \
+        awk '!/^gym_node = / { print } /^\\[node[.]labels\\]\$/ { print \"gym_node = \\\"$2\\\"\" }' > \$f.gym && \
         printf '\\n%s\\n' '$TESTING_POLICY' >> \$f.gym && cat \$f.gym > \$f && rm -f \$f.gym && \
         { systemctl restart reliaburger.service || { sleep 3; systemctl restart reliaburger.service; }; }"
 }
@@ -303,7 +307,7 @@ command_reset_nodes() {
         --api-port "$SETUP_PORT" --ingress-port "$((SETUP_PORT + 8))" \
         ${development[@]+"${development[@]}"}
     write_lab_env
-    for ((i = 0; i < nodes; i++)); do open_fault_policy "${VMS[$i]}"; done
+    for ((i = 0; i < nodes; i++)); do open_fault_policy "${VMS[$i]}" "gym-$((i + 1))"; done
     wait_for_council "$nodes"
     # setup proves the cluster with a hello app; a run starts from nothing.
     # The council that just came back may still be settling its leader

@@ -41,7 +41,8 @@ cpu = "500m-1"
 memory = "64Mi-128Mi"
 metrics = { port = 9187 }
 health = { path = "/healthz", port = 9187 }
-env = { MAX_CONNECTIONS = "24", MAX_ACTIVE = "20", QUERY_CPU_MS = "1", QUERY_WAIT_MS = "19" }
+env = { MAX_CONNECTIONS = "24", MAX_ACTIVE = "20", QUERY_CPU_MS = "1", QUERY_WAIT_MS = "17" }
+placement = { required = ["gym_node=gym-2"] }
 
 [app.web]
 namespace = "shop-staging"
@@ -54,6 +55,7 @@ memory = "64Mi-128Mi"
 metrics = {}
 health = { path = "/healthz" }
 env = { DB_ADDRESS = "db:5432", POOL_SIZE = "5", POOL_TIMEOUT_MS = "3000", QUERIES_PER_REQUEST = "3", RENDER_CPU_MS = "1" }
+placement = { required = ["gym_node=gym-3"] }
 
 [app.loadgen]
 namespace = "shop-staging"
@@ -66,3 +68,4 @@ memory = "64Mi-128Mi"
 metrics = {}
 health = { path = "/healthz" }
 env = { TARGET = "web:8080", MAX_RPS = "60", SCHEDULE = "30rps" }
+placement = { required = ["gym_node=gym-1"] }
