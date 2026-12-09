@@ -441,6 +441,10 @@ mod tests {
             ("DB_CONNECTION_STRING", "x1".into(), Some(SecretName)),
             ("PRIVATE_PEM", "x1".into(), Some(SecretName)),
             ("apiKey", "x1".into(), Some(SecretName)),
+            ("API_TOKEN_PROD", "abc123def456ghi".into(), Some(SecretName)),
+            ("GITHUB_TOKEN_RO", "x1".into(), Some(SecretName)),
+            ("TOKEN_V2", "x1".into(), Some(SecretName)),
+            ("TOKEN_BUCKET", "10".into(), Some(SecretName)),
             // Values under bland names.
             ("GH", format!("ghp_{}", "a1B2".repeat(9)), Some(Credential)),
             ("GH2", format!("gho_{}", "a1B2".repeat(9)), Some(Credential)),
@@ -634,23 +638,43 @@ mod tests {
         assert_eq!(reredact(lenient.clone(), SpecRedaction::Secrets), lenient);
     }
 
+    use proptest::strategy::Strategy;
+
     proptest::proptest! {
         /// Whatever a value is, if the shared redaction rules recognise a
         /// secret in it, the view never carries it.
         #[test]
         fn a_value_the_rules_recognise_never_reaches_the_view(
-            prefix in "[a-z ]{0,8}",
-            secret in proptest::prop_oneof![
-                "rbrg_[A-Za-z0-9]{8,40}",
-                "https://[a-z]{1,8}:[a-z0-9]{1,12}@[a-z]{1,8}\\.com",
-                "password=[a-z0-9]{1,12}",
-                "eyJ[A-Za-z0-9]{4,10}\\.[A-Za-z0-9]{4,10}\\.[A-Za-z0-9]{0,10}",
-                "token: [a-z0-9]{1,12}",
+            value in proptest::prop_oneof![
+                (
+                    "[a-z ]{0,8}",
+                    proptest::prop_oneof![
+                        "rbrg_[A-Za-z0-9]{8,40}",
+                        "https://[a-z]{1,8}:[a-z0-9]{1,12}@[a-z]{1,8}\\.com",
+                        "password=[a-z0-9]{1,12}",
+                        "eyJ[A-Za-z0-9]{4,10}\\.[A-Za-z0-9]{4,10}\\.[A-Za-z0-9]{0,10}",
+                        "token: [a-z0-9]{1,12}",
+                        "gh[pousr]_[A-Za-z0-9]{20,40}",
+                        "github_pat_[A-Za-z0-9_]{20,40}",
+                        "glpat-[A-Za-z0-9_-]{20,30}",
+                        "xox[abposr]-[A-Za-z0-9-]{10,30}",
+                        "[rs]k_live_[A-Za-z0-9]{10,30}",
+                        "AIza[0-9A-Za-z_-]{30,40}",
+                        "npm_[A-Za-z0-9]{30,40}",
+                        "AKIA[0-9A-Z]{16}",
+                        "https://hooks\\.slack\\.com/services/[A-Za-z0-9/]{4,20}",
+                        "Server=db;Pwd=[a-z0-9]{1,12};",
+                        "AccountKey=[A-Za-z0-9+/=]{4,20}",
+                        "https://h/p\\?sig=[A-Za-z0-9%]{4,20}",
+                    ],
+                    "[a-z ]{0,8}",
+                )
+                    .prop_map(|(prefix, secret, suffix)| format!("{prefix}{secret}{suffix}")),
+                "[A-Za-z0-9]{24,48}",
+                "[0-9a-f]{32,64}",
             ],
-            suffix in "[a-z ]{0,8}",
         ) {
-            let value = format!("{prefix}{secret}{suffix}");
-            proptest::prop_assume!(crate::redact::redact_secrets(&value) != value);
+            proptest::prop_assume!(crate::redact::looks_like_credential(&value));
             let mut desired = DesiredState::default();
             let id = AppId::new("web", "default");
             let mut spec: AppSpec = toml::from_str("image = 'web:v1'").unwrap();

@@ -1021,11 +1021,23 @@ the names that must stay shown (`POOL_SIZE`, `LOG_LEVEL`,
 for any value the shared rules recognise a secret in, the serialised view
 never contains the value.
 
-The same review found three places that showed env their own way. The
-dashboard's env page hid everything, citing a rule this change retired. A
-proposal's diff showed a `DB_PASSWORD` written in the clear, because it
-hid only encrypted values. Both now call `why_secret`, so one function
-decides for every surface.
+A second review caught one more: a word `token` in the middle of a name
+(`API_TOKEN_PROD`, `TOKEN_V2`), which the end-anchored log rule misses. A
+whole word `token` now counts; `MAX_TOKENS` still doesn't, because its word
+is `tokens`, and `TOKEN_BUCKET` is hidden, which we accept.
+
+The same reviews found two places that showed env their own way. The
+dashboard's env page hid everything, citing a rule this change retired, and
+now calls `why_secret`. A proposal's diff showed a `DB_PASSWORD` written in
+the clear, because it hid only encrypted values. Patching its env paths
+wasn't enough ([#2861](https://github.com/reliaburger/reliaburger/issues/2861)):
+`relish diff` flattens a sidecar, an init container or a config file into
+one JSON string, so a secret inside one went out whole. The diff now takes
+*which* fields changed from the specs as they are, and *what it shows* from
+both specs run through `redact_spec`, the spec read's own function, with the
+node's mode. A changed password still appears as a changed field, reading
+`(secret)` on both sides, and nothing the spec read hides can reach a
+proposal.
 
 What does this give up? A secret stored as plain text under a bland name,
 with no shape the rules know, is now shown. The answer is the same as for

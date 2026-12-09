@@ -82,7 +82,8 @@ pub fn is_secret_key(key: &str) -> bool {
 /// `secret`, `credential`, `auth`, `dsn`, `webhook`, `salt`, `pepper`,
 /// `signature`, `cookie`, `session`, `private` or a connection string
 /// (`conn_str`, `connection_string`); when one of its words is `pw`, `pwd`,
-/// `sig` or ends in `key` (`APP_KEY`, `apiKey`), unless the next word is
+/// `sig` or `token` (`API_TOKEN_PROD`), or ends in `key` (`APP_KEY`,
+/// `apiKey`), unless the next word is
 /// `id`, `file` or `path` (`AWS_ACCESS_KEY_ID`, `TLS_KEY_PATH`); or when
 /// [`is_secret_key`] says so. `POOL_SIZE`, `MAX_CONNECTIONS` and
 /// `MAX_TOKENS` don't.
@@ -110,7 +111,7 @@ pub fn is_secret_env_name(name: &str) -> bool {
     }
     let words = name_words(name);
     words.iter().enumerate().any(|(index, word)| {
-        if matches!(word.as_str(), "pw" | "pwd" | "sig") {
+        if matches!(word.as_str(), "pw" | "pwd" | "sig" | "token") {
             return true;
         }
         let names_a_path_or_id = words

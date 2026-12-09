@@ -163,8 +163,8 @@ all use one rule. An env value reads `[redacted]` when it's:
 - under a name that names a secret: one containing `pass`, `secret`,
   `credential`, `auth`, `dsn`, `webhook`, `salt`, `pepper`, `signature`,
   `cookie`, `session`, `private` or a connection string, or with a word
-  `pw`, `pwd`, `sig` or one ending in `key` (`APP_KEY`, `apiKey`), unless
-  `id`, `file` or `path` follows it (`AWS_ACCESS_KEY_ID`);
+  `pw`, `pwd`, `sig`, `token` or one ending in `key` (`APP_KEY`, `apiKey`),
+  unless `id`, `file` or `path` follows it (`AWS_ACCESS_KEY_ID`);
 - shaped like a credential: a vendor token (`ghp_`, `glpat-`, `xoxb-`,
   `sk_live_`, `AIza`, `npm_`, `AKIA`), a JWT, a private key, a URL password,
   a Slack or Discord webhook, `Pwd=`, `AccountKey=`, `sig=`,
@@ -182,9 +182,11 @@ take it from a provider, or set
 spec_redaction = "all"   # default "secrets"
 ```
 
-to hide every env value. A proposal's diff always uses the default rule,
-and the dashboard uses the setting of the node serving it. Elsewhere the
-strictest setting wins: a node in `"all"`
+to hide every env value. A proposal's diff shows the two specs as the spec
+read would, so a secret in a sidecar, an init container or a config file
+reads `(secret)` or `[redacted]` there too; it and the dashboard use the
+setting of the node that builds or serves them. Elsewhere the strictest
+setting wins: a node in `"all"`
 hides plain values in any answer it passes on (a follower forwarding the
 leader's spec, a node merging every node's history), and the leader's
 setting applies to every spec read. Set it on every node to make it hold
