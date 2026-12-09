@@ -259,10 +259,13 @@ connections over the whole sweep, from its summary lines:
 - **V1's knee moved from 170 to 160 rps** on both labs, still inside 160
   ±10%. A pool whose connections are all open and recycled on one 30 s
   clock gives a little less than one opened as needed.
-- V3 with the eager pool (first version of it): holds 150 on Reliaburger
-  (81.5 ms) and reaches 555 ms at 160, so its knee is 160 to 170. The k3s
-  sweep collapsed at 150 right after a host spell at 120 rps; the
-  morning's k3s V3 sweep (knee 170) stands until a quiet re-run.
+- **V3 with the final image keeps its knee at 170 rps on both labs**
+  (Reliaburger 315 ms at 160 and 4,350 at 170; k3s 305 and 4,550), and db
+  at two replicas holds 200 rps (195 and 205 ms, no errors). These ran on
+  the clusters the smoke left (Reliaburger at `release-1-3-6`, staging
+  still running beside), which is why the 60 rps step on Reliaburger is
+  all start-up connect errors. The first eager version's k3s V3 sweep
+  collapsed at 150 right after a host spell; that one isn't a result.
 
 ### The Sonnet smoke found three harness bugs (9 December 2026)
 
