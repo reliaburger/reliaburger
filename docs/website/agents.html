@@ -359,23 +359,19 @@ command you need; each fits on its own:</p>
 with <code>context</code>, the way you'd start with <code>relish status</code>:</p>
 <pre><code class="language-sh">relish agent context
 </code></pre>
-<p><code>data</code> has <code>relish status</code>'s screen (<code>status</code>: its <code>verdict</code>, its <code>lines</code>
-and the summary's <code>apps</code> section), <code>wtf</code>'s findings in one line each
-(<code>critical</code>, <code>warnings</code>), the checks it couldn't make (<code>unknown</code>), the
-Smoker <code>faults</code> (how many are <code>active</code>, and the ten that expire soonest,
-each with who injected it, when, for how long and why), the <code>leases</code> held now, the open
-<code>proposals</code> and the newest cluster events (<code>timeline</code>, newest
-first, each message in an <code>untrusted</code> object). <code>--events</code> sets how many
-events, 10 by default and at most 200.</p>
+<p><code>data</code> has <code>relish status</code>'s screen (<code>status</code>: <code>verdict</code>, <code>lines</code> and the
+summary's <code>apps</code>), <code>wtf</code>'s findings in one line each (<code>critical</code>,
+<code>warnings</code>), the checks it couldn't make (<code>unknown</code>), the Smoker <code>faults</code>
+(the <code>active</code> count and the ten that expire soonest, each with who injected
+it, when, for how long and why), <code>leases</code>, open <code>proposals</code> and the newest
+events (<code>timeline</code>, messages <code>untrusted</code>; <code>--events</code>, 10 by default, at
+most 200).</p>
 <p>Findings name their <code>nodes</code>, and a crash loop its app's <code>first_error</code>
 line (inside <code>untrusted</code>). <code>next</code> starts with the command that usually
 finishes the job, such as <code>relish agent logs web --tail 20</code>; <code>explain</code>
-comes last. A dead node's finding says which apps it <code>strands</code>, or <code>no app</code>.</p>
-<p><code>brief</code> says when that's enough. <code>brief.apps</code> names every app that isn't
-running, with why, and ends "every other app (N) running": an app it
-doesn't name is running. <code>brief.unknown</code> groups the unknowns by why, such
-as "8 of 11 because gym-3 doesn't answer". <code>brief.causes</code> is there when
-each finding already names its cause; <code>next</code> then only confirms it.</p>
+comes last. <code>brief</code> comes first: <code>apps</code> names every app that isn't
+running, then "every other app (N) running"; with <code>causes</code>, <code>next</code> only
+confirms.</p>
 <p><code>status</code> and <code>apps</code> have a <code>source</code>: <code>complete</code>, <code>partial</code> (some nodes
 didn't answer; counts are lower bounds) or <code>missing</code> (<code>value</code> is <code>null</code>,
 <code>reason</code> says why); <code>faults</code>, <code>leases</code>, <code>proposals</code> and <code>timeline</code> a
@@ -414,8 +410,8 @@ and holds now and each replica's newest decision. An unknown app is
 read-only token too:</p>
 <pre><code class="language-sh">relish agent spec payments --namespace shop
 </code></pre>
-<p>Every env value reads <code>[redacted]</code> (a provider reference stays), and
-<code>data.redacted</code> lists every field left out.</p>
+<p>Plain values show; secret ones (by name or shape) read <code>[redacted]</code>,
+listed in <code>data.redacted</code>.</p>
 </section>
 <section class="agents-section" id="taking-turns-leases">
 <h2>Taking turns: leases <a class="permalink" href="#taking-turns-leases" aria-label="Link to this section">#</a></h2>

@@ -7774,6 +7774,8 @@ yaml` answers it in one call. (#2792)
 `relish agent spec payments` is that call now. It's a thin command on
 purpose: the leader redacts, and the agent command only wraps the answer in
 the envelope, so there's one definition of a secret, not two that can drift.
+Since #2860 that definition shows plain configuration values; secret values
+(by name or shape) read `[redacted]`, each listed in `redacted`.
 
 ```rust
 pub struct SpecData {

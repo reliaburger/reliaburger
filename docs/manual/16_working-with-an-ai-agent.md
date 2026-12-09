@@ -357,25 +357,20 @@ with `context`, the way you'd start with `relish status`:
 relish agent context
 ```
 
-`data` has `relish status`'s screen (`status`: its `verdict`, its `lines`
-and the summary's `apps` section), `wtf`'s findings in one line each
-(`critical`, `warnings`), the checks it couldn't make (`unknown`), the
-Smoker `faults` (how many are `active`, and the ten that expire soonest,
-each with who injected it, when, for how long and why), the `leases` held now, the open
-`proposals` and the newest cluster events (`timeline`, newest
-first, each message in an `untrusted` object). `--events` sets how many
-events, 10 by default and at most 200.
+`data` has `relish status`'s screen (`status`: `verdict`, `lines` and the
+summary's `apps`), `wtf`'s findings in one line each (`critical`,
+`warnings`), the checks it couldn't make (`unknown`), the Smoker `faults`
+(the `active` count and the ten that expire soonest, each with who injected
+it, when, for how long and why), `leases`, open `proposals` and the newest
+events (`timeline`, messages `untrusted`; `--events`, 10 by default, at
+most 200).
 
 Findings name their `nodes`, and a crash loop its app's `first_error`
 line (inside `untrusted`). `next` starts with the command that usually
 finishes the job, such as `relish agent logs web --tail 20`; `explain`
-comes last. A dead node's finding says which apps it `strands`, or `no app`.
-
-`brief` says when that's enough. `brief.apps` names every app that isn't
-running, with why, and ends "every other app (N) running": an app it
-doesn't name is running. `brief.unknown` groups the unknowns by why, such
-as "8 of 11 because gym-3 doesn't answer". `brief.causes` is there when
-each finding already names its cause; `next` then only confirms it.
+comes last. `brief` comes first: `apps` names every app that isn't
+running, then "every other app (N) running"; with `causes`, `next` only
+confirms.
 
 `status` and `apps` have a `source`: `complete`, `partial` (some nodes
 didn't answer; counts are lower bounds) or `missing` (`value` is `null`,
@@ -428,8 +423,8 @@ read-only token too:
 relish agent spec payments --namespace shop
 ```
 
-Every env value reads `[redacted]` (a provider reference stays), and
-`data.redacted` lists every field left out.
+Plain values show; secret ones (by name or shape) read `[redacted]`,
+listed in `data.redacted`.
 
 ## Taking turns: leases
 
