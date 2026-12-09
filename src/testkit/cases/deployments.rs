@@ -218,6 +218,7 @@ mod tests {
                         namespace: "rbtest-history-00".into(),
                         history: reads.lock().await.clone(),
                         warnings: Vec::new(),
+                        spec_redaction: Default::default(),
                     })
                 }
             }));

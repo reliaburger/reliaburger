@@ -496,6 +496,31 @@ pub struct SecuritySection {
 
     /// API token defaults (`[security.tokens]`).
     pub tokens: TokensSection,
+
+    /// What an app's spec read (`GET /v1/apps/{app}/{namespace}/spec`,
+    /// `relish agent spec`, `relish apps NAME --spec`) and its deploy
+    /// history leave out (#2857): `"secrets"` (the default) hides only what
+    /// looks secret, `"all"` hides every env value. The strictest setting
+    /// among the nodes an answer passes through wins (the leader and the
+    /// node asked, for the spec read; every node that answered, for the
+    /// history), so setting it on every node makes it hold cluster-wide.
+    pub spec_redaction: SpecRedaction,
+}
+
+/// How much of an app's env the spec read hides (`[security]
+/// spec_redaction`).
+///
+/// Ordered loosest first, so `max` picks the stricter of two.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecRedaction {
+    /// Hide encrypted values, values under a name that names a secret
+    /// (`DB_PASSWORD`, `API_TOKEN`) and values that look like a credential;
+    /// show plain config such as `POOL_SIZE = "5"`.
+    #[default]
+    Secrets,
+    /// Hide every env value except a `PROVIDER[...]` reference.
+    All,
 }
 
 // Written by hand rather than derived: a derived `Default` would give
@@ -513,6 +538,7 @@ impl Default for SecuritySection {
             allow_insecure_cluster: false,
             leaf_lifetime_override_secs: None,
             tokens: TokensSection::default(),
+            spec_redaction: SpecRedaction::default(),
         }
     }
 }

@@ -532,7 +532,8 @@ impl Cluster {
 }
 
 /// #1322: a controller reads back the spec of the app it owns: its image,
-/// its resources and its owner, with every env value left out and named.
+/// its resources and its owner, with its secrets left out and named and its
+/// plain config shown (#2857).
 #[tokio::test]
 async fn a_controller_reads_its_apps_spec_without_its_secrets() {
     let cluster = cluster("spec-read").await;
@@ -547,16 +548,21 @@ async fn a_controller_reads_its_apps_spec_without_its_secrets() {
         .get("/v1/apps/db/pg/spec", &cluster.controller)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(
-        !body.contains("hunter2") && !body.contains("/data"),
-        "{body}"
-    );
+    assert!(!body.contains("hunter2"), "{body}");
     let view: crate::bun::spec_read::AppSpecView = serde_json::from_str(&body).unwrap();
     assert_eq!((view.app.as_str(), view.namespace.as_str()), ("db", "pg"));
     assert_eq!(view.owner.as_deref(), Some("pg-failover"));
     assert_eq!(view.spec.image.as_deref(), Some("postgres:17"));
     assert!(view.spec.memory.is_some());
-    assert_eq!(view.redacted, ["spec.env.PGDATA", "spec.env.PGPASSWORD"]);
+    assert_eq!(view.redacted, ["spec.env.PGPASSWORD"]);
+    assert_eq!(
+        view.reasons["spec.env.PGPASSWORD"],
+        crate::bun::spec_read::RedactionReason::SecretName
+    );
+    assert_eq!(
+        view.spec.env["PGDATA"],
+        crate::config::EnvValue::Plain("/data".into())
+    );
 }
 
 /// #1322: the spec read keeps to the token's scope, and names an app the
