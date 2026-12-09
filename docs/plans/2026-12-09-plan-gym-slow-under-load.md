@@ -281,6 +281,19 @@ found, and a replica started later runs uncapped** (checked on the lab:
 the second db's `cpu.max` was `100000 100000`). k3s's limit is in the
 Deployment's template, so both replicas run capped, at 58% each. So
 k3s's "after" is the stricter test, and the reason its p99 sits higher.
+
+That higher p99 is throttling, not the knee. Once a capped cgroup has
+spent its quota, a query waits out the rest of the 100 ms CFS period, and
+with both replicas at 58% that happens often enough to lift p99 to 200 ms
+or so. The first k3s run held at 215 ms against a bar of 131 (2 × the
+65.5 ms baseline) and failed "holds". So "holds" now allows for a CPU cap
+kept on for both windows the way it already allowed for a delay: each of
+a checkout's three queries may wait the share of one period the cap took,
+3 × 100 ms × 0.88 = 264 ms at 12%, so the bar is 2 × (65.5 + 264) = 659
+ms. The cap counts whether it's a Reliaburger cpu fault (`cpu 88%`) or a
+lower CPU limit than the app had when the agent started; a broken "after"
+still times out at 5 s, so the allowance can't pass a wrong fix
+(`cpu_period_ms` in `[shop.confirm]`).
 Chaos Mesh's StressChaos, which also touches only the pods it found,
 doesn't cap: it adds stress workers that compete with db for its limit,
 which isn't the same stress. A k3s agent could resize just the running
@@ -303,6 +316,12 @@ measured from it averaged 160 rps (the deploy history shows the rollout
 completed, 4 of 4). The peak test now waits, on both platforms, until
 loadgen's own records show the peak rate, for up to five minutes, then
 warms up and measures.
+
+The warm-up is now 60 s, not 20. The first k3s V3 run's peak, with db at
+two replicas, read 2.5 s for its first 15 s and 90 ms after: web's pooled
+connections stay on the db they first reached until their 30 s lifetime
+ends, so the second replica takes its share only then. The sweeps never
+saw it, because each deployed a fresh shop.
 
 ### Where the baselines work around #2857 and #2858
 
