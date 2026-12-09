@@ -7,6 +7,16 @@ use super::apps::{SpecChangeCaller, StoredSpecChange, change_stored_spec};
 use super::*;
 use crate::config::types::EnvValue;
 
+/// The longest key a change may name, in bytes. Real names are a few dozen.
+pub(super) const MAX_KEY_BYTES: usize = 256;
+
+/// The most keys one change may set and unset together.
+pub(super) const MAX_KEYS: usize = 100;
+
+/// The longest value a change may set, in bytes: Linux refuses a single
+/// `KEY=VALUE` string longer than 128 KiB (`MAX_ARG_STRLEN`) at `execve`.
+pub(super) const MAX_VALUE_BYTES: usize = 128 * 1024;
+
 /// The body of `POST /v1/env/{app}/{namespace}`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,7 +26,7 @@ pub(super) struct EnvRequest {
     /// `PROVIDER[...]` a reference.
     #[serde(default)]
     set: BTreeMap<String, EnvValue>,
-    /// Keys to remove. Each must be in the app's env now.
+    /// Keys to remove. One that isn't set is left alone.
     #[serde(default)]
     unset: Vec<String>,
 }
@@ -30,9 +40,11 @@ pub(super) struct EnvRequest {
 /// env means new instances. It isn't an override: the next apply of the
 /// app's file puts back the file's env.
 ///
-/// Refused: a change that names no key, a key both set and unset, a key to
-/// unset that the app doesn't have, a key no environment can hold, and an
-/// app GitOps manages without `?force=true`. The audit record names the
+/// Refused: a change that names no key or more than [`MAX_KEYS`], a key
+/// both set and unset, a key or value no environment can hold, the
+/// `[redacted]` placeholder as a value, a host app's change by a caller
+/// without `host-exec`, and an app GitOps manages without `?force=true`.
+/// Unsetting a key that isn't set succeeds. The audit record names the
 /// keys and never a value, which may be a secret.
 // An axum handler takes one argument per extractor.
 #[allow(clippy::too_many_arguments)]
@@ -67,6 +79,7 @@ pub(super) async fn env_handler(
     }
     let change = StoredSpecChange {
         verb: "env",
+        judge_as_workload: true,
         body_shape: "the body is {\"set\": {\"KEY\": \"VALUE\"}, \"unset\": [\"KEY\"]}",
         standalone: "a standalone node keeps no desired state to change; change `env` in the \
                      app's file and run `relish apply`",
@@ -94,6 +107,11 @@ fn env_config(
     if request.set.is_empty() && request.unset.is_empty() {
         return refused("name at least one key to set or unset".to_string());
     }
+    if request.set.len() + request.unset.len() > MAX_KEYS {
+        return refused(format!(
+            "a change may name at most {MAX_KEYS} keys; split it, or put them in the app's file"
+        ));
+    }
     if let Some(key) = request
         .set
         .keys()
@@ -101,8 +119,18 @@ fn env_config(
         .find(|key| !is_env_name(key))
     {
         return refused(format!(
-            "{key:?} can't be an environment variable's name: it must be non-empty, \
-             with no `=` and no NUL"
+            "{key:?} can't be an environment variable's name: it must be 1 to \
+             {MAX_KEY_BYTES} bytes, with no `=` and no NUL"
+        ));
+    }
+    if let Some((key, _)) = request.set.iter().find(|(_, value)| {
+        let value = value.as_str();
+        value.len() > MAX_VALUE_BYTES || value.contains('\0')
+    }) {
+        // The value isn't echoed: it may be a secret.
+        return refused(format!(
+            "the value for {key} can't be an environment variable's value: it must be at \
+             most {MAX_VALUE_BYTES} bytes, with no NUL"
         ));
     }
     if let Some(key) = request
@@ -118,16 +146,8 @@ fn env_config(
             format!("there's no app {app_id} to change"),
         ));
     };
-    if let Some(key) = request
-        .unset
-        .iter()
-        .find(|key| !spec.env.contains_key(*key))
-    {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("{app_id} has no env {key} to unset; nothing changed"),
-        ));
-    }
+    // Unsetting a key that isn't set changes nothing and succeeds, as
+    // `kubectl set env X-` does, so a retry after a lost answer is safe.
     let joined = |keys: Vec<&String>| {
         keys.into_iter()
             .map(String::as_str)
@@ -163,7 +183,7 @@ fn env_config(
 
 /// Whether `key` can name an environment variable: `execve` takes
 /// `KEY=VALUE` strings ending in NUL, so a name can't be empty or hold
-/// either.
+/// either, and [`MAX_KEY_BYTES`] keeps it a name.
 fn is_env_name(key: &str) -> bool {
-    !key.is_empty() && !key.contains(['=', '\0'])
+    !key.is_empty() && key.len() <= MAX_KEY_BYTES && !key.contains(['=', '\0'])
 }

@@ -801,16 +801,22 @@ through the same path as `relish apply`: validation, policies, owners,
 agent leases, the audit record and a [rolling deploy](#rolling-deploys).
 Because the leader reads and writes the spec in one request, the change
 lands on the spec the cluster has now, not on a copy someone fetched a
-minute ago. The rest of the spec stays as it was, and the image stays the
+minute ago. An apply that commits in the moment between that read and
+write can still be lost, as with `relish scale`. The rest of the spec stays as it was, and the image stays the
 digest it was bound to. As with a scale, the file wins in the end: apply it
 again and its env comes back, and until you do, `relish apply app.toml
 --dry-run` shows the app as changed. If the new value should stay, put it
 in the file.
 
 `KEY=VALUE` splits at the first `=`, so `URL=postgres://db?sslmode=require`
-works as you'd expect. A later pair for the same key wins. `relish set env`
-refuses a key you both set and unset, a key to unset that the app doesn't
-have (nothing changes), and an app GitOps manages unless you pass `--force`.
+works as you'd expect. A later pair for the same key wins. Unsetting a key
+the app doesn't have succeeds and changes nothing, so running the command
+again after a lost answer is safe. `relish set env` refuses a key you both
+set and unset, a key that's empty, longer than 256 bytes or holds `=`, a
+value longer than 128 KiB or holding a NUL byte, more than 100 keys at once,
+the placeholder `[redacted]` as a value (a spec read shows it in place of a
+secret; sending it back would overwrite the secret), and an app GitOps
+manages unless you pass `--force`.
 
 Secrets need a little care. A value typed on the command line shows in the
 process list and your shell history, so encrypt it first and pass the
@@ -825,8 +831,12 @@ Whatever you pass, `relish set env` never prints a value: its output, its
 `-o json` answer (`app`, `namespace`, `set` and `unset` as lists of keys,
 and `forced`) and its audit record name the keys only. It needs a `deployer`
 token with the `deploy` permission on the app, since new env means new
-instances, and an agent's lease on the app refuses it unless you pass
-`--break-lease`. It's audited as `app.env_changed`, with `env_set` and
+instances. An app that runs on the host (`exec`, `script`, a host path or a
+runtime knob) needs `host-exec` too, as applying it does: its env reaches a
+host process, where `LD_PRELOAD` alone runs code. An agent token is refused,
+as it is for `apply`; it proposes instead. An agent's lease on the app
+refuses the change unless you pass `--break-lease`, and policies judge the
+changed spec as they judge an apply. It's audited as `app.env_changed`, with `env_set` and
 `env_unset` listing the keys, so `relish audit` and `relish timeline --app
 web` show who changed what. A standalone node has no cluster state to
 change, so there you edit `env` and apply.

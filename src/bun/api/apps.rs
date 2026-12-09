@@ -282,6 +282,7 @@ pub(super) async fn scale_handler(
         body_shape: "the body is {\"replicas\": N}, optionally with \"current_replicas\"",
         standalone: "a standalone node keeps no desired state to scale; change `replicas` in \
                      the app's file and run `relish apply`",
+        judge_as_workload: false,
         build: |desired, app_id, request: ScaleRequest| {
             scaled_config(desired, app_id, request.replicas, request.current_replicas)
         },
@@ -305,6 +306,11 @@ pub(super) struct StoredSpecChange<R> {
     pub(super) body_shape: &'static str,
     /// What a standalone node, which keeps no desired state, says instead.
     pub(super) standalone: &'static str,
+    /// Judge the changed spec as a workload apply judges it: an app that
+    /// runs on the host needs `host-exec` as well as `deploy`
+    /// (`authorize_workload`). An env change decides what code runs (one
+    /// `LD_PRELOAD` does); a scale runs more of the same, so it doesn't.
+    pub(super) judge_as_workload: bool,
     /// The one-app config to apply: the stored spec with the change made,
     /// or why there's none. It runs on the leader, against its own state.
     pub(super) build: BuildChangedConfig<R>,
@@ -403,6 +409,27 @@ pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
         Ok(config) => config,
         Err((status, message)) => return change_refused(status, message),
     };
+    // The checks `apply_handler` makes before it calls `cluster_apply`,
+    // which doesn't make them itself: a `[redacted]` placeholder sent back
+    // as a value would overwrite the secret it stands for, and a host app's
+    // spec needs `host-exec`.
+    if let Err(error) = config.refuse_redaction_placeholders() {
+        return change_refused(StatusCode::BAD_REQUEST, error.to_string());
+    }
+    if change.judge_as_workload {
+        let permissions = super::permission_map(&state).await;
+        for (name, spec) in &config.app {
+            if let Err(response) = crate::sesame::auth::authorize_workload(
+                auth.as_ref(),
+                name,
+                spec.namespace.as_deref().unwrap_or("default"),
+                spec.needs_host_access(),
+                &permissions,
+            ) {
+                return response;
+            }
+        }
+    }
     let raw = toml::to_string(&config).unwrap_or_default();
     let response = cluster_apply(
         state.clone(),

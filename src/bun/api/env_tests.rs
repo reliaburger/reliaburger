@@ -105,6 +105,20 @@ impl Cluster {
         assert!(body.contains("committed"), "{status}: {body}");
     }
 
+    async fn get(&self, uri: &str, bearer: &str) -> (StatusCode, String) {
+        let request = axum::http::Request::get(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .extension(axum::extract::ConnectInfo(
+                "203.0.113.9:40000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     async fn set_env(&self, bearer: &str, uri: &str, body: &str) -> (StatusCode, String) {
         self.post(uri, bearer, body).await
     }
@@ -227,9 +241,9 @@ async fn an_encrypted_value_is_stored_as_ciphertext() {
     assert!(web.env["DB_PASSWORD"].is_encrypted());
 }
 
-/// A change that names nothing, a key both set and unset, a key the app
-/// doesn't have, a name an environment can't hold, an unknown app and a
-/// body that isn't a change are each refused, and nothing moves.
+/// A change that names nothing, a key both set and unset, a name or value
+/// an environment can't hold, an unknown app and a body that isn't a
+/// change are each refused, and nothing moves.
 #[tokio::test]
 async fn a_change_that_cant_apply_is_refused_and_changes_nothing() {
     let cluster = cluster("env-refused").await;
@@ -251,7 +265,7 @@ async fn a_change_that_cant_apply_is_refused_and_changes_nothing() {
             r#"{"set":{"DEBUG":"0"},"unset":["DEBUG"]}"#,
             StatusCode::BAD_REQUEST,
         ),
-        (r#"{"unset":["NOT_THERE"]}"#, StatusCode::NOT_FOUND),
+        (r#"{"set":{"A":"x\u0000y"}}"#, StatusCode::BAD_REQUEST),
         (r#"{"set":{"A=B":"1"}}"#, StatusCode::BAD_REQUEST),
         (r#"{"set":{"":"1"}}"#, StatusCode::BAD_REQUEST),
     ] {
@@ -346,4 +360,324 @@ async fn a_standalone_node_says_to_change_the_file() {
         "{bytes:?}"
     );
     shutdown.cancel();
+}
+
+/// The tokens and permission blocks for the tests below: alice may deploy
+/// but not run host code, and an admin applies what she may not.
+const ALICE_DEPLOYS: &str = "[permission.alice]\nactions = [\"deploy\"]\napps = [\"*\"]\n";
+
+/// A process app runs on the host, so its env is host code: `LD_PRELOAD`
+/// alone loads a library into it. Changing it needs the `host-exec`
+/// permission, as applying the app does, and a deployer whose permission
+/// block grants only `deploy` is refused with the spec left alone.
+#[tokio::test]
+async fn a_host_apps_env_needs_the_host_exec_permission() {
+    let cluster = cluster("env-host-exec").await;
+    let (status, body) = cluster
+        .post(
+            "/v1/apply",
+            &cluster.admin,
+            &format!(
+                "{ALICE_DEPLOYS}[app.tool]\nexec = \"/bin/sleep\"\nnamespace = \"shop\"\n{}",
+                WEB
+            ),
+        )
+        .await;
+    assert!(body.contains("committed"), "{status}: {body}");
+
+    let (status, body) = cluster
+        .set_env(
+            &cluster.deployer,
+            "/v1/env/tool/shop",
+            r#"{"set":{"LD_PRELOAD":"/tmp/x.so"}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let desired = cluster.council.desired_state().await;
+    assert!(
+        desired.apps[&AppId::new("tool", "shop")].env.is_empty(),
+        "{body}"
+    );
+    assert!(cluster.records("app.env_changed").await.is_empty());
+
+    // An image app's env stays a plain deploy for her.
+    let (status, body) = cluster
+        .set_env(
+            &cluster.deployer,
+            "/v1/env/web/shop",
+            r#"{"set":{"POOL_SIZE":"12"}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// `[redacted]` is what a spec read shows in place of a secret. Sent back
+/// as a value, it would overwrite the secret with the placeholder, so it's
+/// refused, as `apply` refuses it, and the secret stays.
+#[tokio::test]
+async fn the_redaction_placeholder_is_refused_and_the_secret_kept() {
+    let cluster = cluster("env-placeholder").await;
+    cluster
+        .apply(&format!("{WEB}DB_PASSWORD = \"hunter2\"\n"))
+        .await;
+    let (status, body) = cluster
+        .set_env(
+            &cluster.deployer,
+            "/v1/env/web/shop",
+            r#"{"set":{"DB_PASSWORD":"[redacted]"}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("[redacted]"), "{body}");
+    assert_eq!(cluster.web().await.env["DB_PASSWORD"].as_str(), "hunter2");
+}
+
+/// A secret set through `set env` is a secret in every read afterwards:
+/// the spec route shows `[redacted]` for it and the plain value for a
+/// setting that isn't one.
+#[tokio::test]
+async fn a_secret_set_through_set_env_reads_redacted_in_the_spec() {
+    let cluster = cluster("env-spec-read").await;
+    cluster.apply(WEB).await;
+    let (status, body) = cluster
+        .set_env(
+            &cluster.deployer,
+            "/v1/env/web/shop",
+            r#"{"set":{"DB_PASSWORD":"hunter2","POOL_SIZE":"12"}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, spec) = cluster
+        .get("/v1/apps/web/shop/spec", &cluster.deployer)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{spec}");
+    assert!(!spec.contains("hunter2"), "{spec}");
+    let spec: serde_json::Value = serde_json::from_str(&spec).unwrap();
+    let env = find_env(&spec).unwrap_or_else(|| panic!("no env in {spec}"));
+    assert_eq!(env["DB_PASSWORD"], "[redacted]", "{spec}");
+    assert_eq!(env["POOL_SIZE"], "12", "{spec}");
+}
+
+/// The `env` object anywhere in a spec read's answer.
+fn find_env(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("env")
+            .filter(|env| env.is_object())
+            .or_else(|| map.values().find_map(find_env)),
+        serde_json::Value::Array(items) => items.iter().find_map(find_env),
+        _ => None,
+    }
+}
+
+/// Unsetting a key that isn't set succeeds and changes nothing, as
+/// `kubectl set env X-` does, so a retry after a lost answer doesn't fail.
+#[tokio::test]
+async fn unsetting_a_key_that_isnt_set_succeeds() {
+    let cluster = cluster("env-unset-missing").await;
+    cluster.apply(WEB).await;
+    let (status, body) = cluster
+        .set_env(
+            &cluster.deployer,
+            "/v1/env/web/shop",
+            r#"{"unset":["NOT_THERE"]}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        cluster.env().await,
+        pairs(&[("DEBUG", "1"), ("POOL_SIZE", "5")])
+    );
+}
+
+/// A key longer than [`super::env::MAX_KEY_BYTES`], or more keys in one
+/// change than [`super::env::MAX_KEYS`], is refused.
+#[tokio::test]
+async fn oversized_changes_are_refused() {
+    let cluster = cluster("env-limits").await;
+    cluster.apply(WEB).await;
+    let long_key = "K".repeat(super::env::MAX_KEY_BYTES + 1);
+    let too_many: serde_json::Map<String, serde_json::Value> = (0..=super::env::MAX_KEYS)
+        .map(|index| (format!("K{index}"), serde_json::json!("1")))
+        .collect();
+    let long_value = "v".repeat(super::env::MAX_VALUE_BYTES + 1);
+    for body in [
+        serde_json::json!({ "set": { long_key: "1" } }),
+        serde_json::json!({ "set": too_many }),
+        serde_json::json!({ "set": { "BIG": long_value } }),
+    ] {
+        let (status, answer) = cluster
+            .set_env(&cluster.deployer, "/v1/env/web/shop", &body.to_string())
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    }
+    assert_eq!(
+        cluster.env().await,
+        pairs(&[("DEBUG", "1"), ("POOL_SIZE", "5")])
+    );
+}
+
+/// An agent token proposes and never changes the cluster itself, here as
+/// on `apply`: it gets 403 pointing at `relish agent propose`.
+#[tokio::test]
+async fn an_agent_token_is_refused() {
+    let council = seeded_council("env-agent").await;
+    let (admin_token, admin) = named_user_token("operator", ApiRole::Admin);
+    let mut agent = crate::sesame::token::create_token(
+        "holmes",
+        ApiRole::Deployer,
+        TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    agent.token.kind = crate::sesame::types::TokenKind::Agent;
+    let (app, _shutdown) = setup_with_auth_leases_events_and_council(
+        vec![admin_token, agent.token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(Arc::clone(&council)),
+    )
+    .await;
+    let post = |bearer: String, uri: &'static str, body: String| {
+        let app = app.clone();
+        async move {
+            let request = axum::http::Request::post(uri)
+                .header("authorization", format!("Bearer {bearer}"))
+                .extension(axum::extract::ConnectInfo(
+                    "203.0.113.9:40000".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let (status, body) = post(admin, "/v1/apply", format!("[namespace.shop]\n{WEB}")).await;
+    assert!(body.contains("committed"), "{status}: {body}");
+    let (status, body) = post(
+        agent.plaintext.clone(),
+        "/v1/env/web/shop",
+        r#"{"set":{"POOL_SIZE":"12"}}"#.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("relish agent propose"), "{body}");
+    // The same token's apply is refused the same way.
+    let (status, _) = post(agent.plaintext, "/v1/apply", WEB.to_string()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let env = &council.desired_state().await.apps[&AppId::new("web", "shop")].env;
+    assert_eq!(env["POOL_SIZE"].as_str(), "5");
+}
+
+/// A token scoped to the app may change its env; one scoped to another
+/// app in the same namespace may not.
+#[tokio::test]
+async fn an_app_scoped_token_changes_only_its_own_app() {
+    let council = seeded_council("env-app-scope").await;
+    let (admin_token, admin) = named_user_token("operator", ApiRole::Admin);
+    let scoped = |name: &str, app: &str| {
+        crate::sesame::token::create_token(
+            name,
+            ApiRole::Deployer,
+            TokenScope {
+                apps: Some(vec![app.to_string()]),
+                namespaces: Some(vec!["shop".to_string()]),
+            },
+            None,
+        )
+        .unwrap()
+    };
+    let web_bot = scoped("web-bot", "web");
+    let api_bot = scoped("api-bot", "api");
+    let (app, _shutdown) = setup_with_auth_leases_events_and_council(
+        vec![admin_token, web_bot.token, api_bot.token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(Arc::clone(&council)),
+    )
+    .await;
+    let post = |bearer: String, uri: &'static str, body: String| {
+        let app = app.clone();
+        async move {
+            let request = axum::http::Request::post(uri)
+                .header("authorization", format!("Bearer {bearer}"))
+                .extension(axum::extract::ConnectInfo(
+                    "203.0.113.9:40000".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let (status, body) = post(admin, "/v1/apply", format!("[namespace.shop]\n{WEB}")).await;
+    assert!(body.contains("committed"), "{status}: {body}");
+    let change = r#"{"set":{"POOL_SIZE":"12"}}"#.to_string();
+    let (status, body) = post(api_bot.plaintext, "/v1/env/web/shop", change.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = post(web_bot.plaintext, "/v1/env/web/shop", change).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let env = &council.desired_state().await.apps[&AppId::new("web", "shop")].env;
+    assert_eq!(env["POOL_SIZE"].as_str(), "12");
+}
+
+/// A policy judges the changed spec as it judges an apply: a denial
+/// answers 422, writes nothing and is audited as `policy.denied`.
+#[tokio::test]
+async fn a_policy_denial_is_refused_and_audited() {
+    let cluster = cluster("env-policy").await;
+    cluster.apply(WEB).await;
+    let (status, body) = cluster
+        .post(
+            "/v1/apply",
+            &cluster.admin,
+            "[policy.no-preload]\ndeny = \"'LD_PRELOAD' in app.env\"\nmessage = \"no preloads\"\n",
+        )
+        .await;
+    assert!(body.contains("committed"), "{status}: {body}");
+    let (status, body) = cluster
+        .set_env(
+            &cluster.deployer,
+            "/v1/env/web/shop",
+            r#"{"set":{"LD_PRELOAD":"/tmp/x.so"}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("no-preload"), "{body}");
+    assert!(!cluster.web().await.env.contains_key("LD_PRELOAD"));
+    let denied = cluster.records("policy.denied").await;
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].details["policies"], "no-preload");
+    assert_eq!(denied[0].details["token_name"], "alice");
+}
+
+/// No value reaches the cluster's event stream either: the events an env
+/// change raises name the app, never what it set.
+#[tokio::test]
+async fn no_value_reaches_the_event_stream() {
+    let cluster = cluster("env-events").await;
+    cluster.apply(WEB).await;
+    let (status, body) = cluster
+        .set_env(
+            &cluster.deployer,
+            "/v1/env/web/shop",
+            r#"{"set":{"DB_PASSWORD":"hunter2"}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("hunter2"), "{body}");
+    let (status, events) = cluster.get("/v1/events?limit=500", &cluster.admin).await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    assert!(events.contains("app.env_changed"), "{events}");
+    assert!(!events.contains("hunter2"), "{events}");
 }
