@@ -152,6 +152,32 @@ class Baselines(unittest.TestCase):
         self.assertNotIn("score", result)
         self.assertTrue((run_dir / "shop.json").is_file())
 
+    def test_the_peak_test_waits_for_a_slow_rollout_before_measuring(self):
+        # On Reliaburger the new rate reaches the four loadgens one at a
+        # time, minutes after the apply returned.
+        found = lab_scenario("reliaburger", "slow-checkout-pool")
+        world = fake_shop.World.create(self.directory / "world.json", "pool", T0)
+        fake = fake_shop.FakeShopCluster(world, "reliaburger")
+        set_rate = fake.set_loadgen_rate
+        pending = []
+        fake.set_loadgen_rate = lambda *args: pending.append((world.now() + 120, args))
+
+        def sleep(seconds):
+            world.advance(seconds)
+            while pending and world.now() >= pending[0][0]:
+                set_rate(*pending.pop()[1])
+            time.sleep(0.05)
+
+        solver = solvers.ScriptedSolver()
+        solver.sleep, solver.clock = sleep, world.now
+        run_dir = self.directory / "slow" / "run-1"
+        result = gym.run_once(found, run_dir, lambda nodes, work, s: fake, solver, FAKE,
+                              timeout=60, sleep=sleep, clock=world.now)
+        self.assertNotIn("error", result)
+        peak = json.loads((run_dir / "shop.json").read_text())["peak"]
+        self.assertTrue(peak["load_reached"])
+        self.assertTrue(peak["fixed"])
+
     def test_a_day_without_a_knee_refuses_the_run(self):
         found = lab_scenario("reliaburger", "slow-checkout-pool")
         world = fake_shop.World.create(self.directory / "world.json", "pool", T0)
