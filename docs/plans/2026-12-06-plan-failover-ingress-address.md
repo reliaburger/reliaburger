@@ -644,6 +644,23 @@ This plan changes neither.
     ([#2656](https://github.com/reliaburger/reliaburger/issues/2656)) is
     0.4.1's, so this run is by hand from a run sheet.
 
+## Decided
+
+The maintainer decided on 9 December 2026, about 07:15 GMT: "All recommended, no public IP."
+
+1. The mechanism: **(a)**, a lease from the council, announced by Bun.
+2. Where an address is declared: **(a)**, an `[address.<name>]` table applied like apps and policies, listed by `relish addresses`.
+3. IPv6 in 0.4.0: **(a)**, IPv4 and IPv6 both, with a `[::]` listener.
+4. The timings: **(a)**, fixed constants: renew every 1 s, a 5 s lease, a 2 s margin. The exit test passes at 15 s.
+5. How many addresses: **(a)**, several, up to eight, each held on its own.
+6. A returning node: **(a)**, no; the address stays where it is.
+7. Which nodes may hold one: **(a)**, every node with ingress enabled on the address's segment.
+8. VPS floating addresses: **(a)**, out of 0.4.0; a follow-up issue for a takeover hook.
+9. The exit test's public reachability: **(b)**. The line has no public IPv4, so a small VPS forwards 80 and 443 to the lab's failover address over WireGuard, under a `lab.` subdomain whose record the maintainer controls. The exit test's run sheet gains the VPS and the WireGuard tunnel, and an issue covers setting them up. The VPS provider and the subdomain are still to be chosen with the maintainer.
+10. The handover drain: **(a)**, up to 5 s for requests in flight before releasing.
+11. What the address answers: **(a)**, only the ingress ports, by an nftables rule per address.
+12. What gates the tag: **(a)**, the Wyse exit test, run by hand before the tag with its record, plus the QEMU appliance lane in the gate.
+
 ## Done when
 
 The record, lease and node side are on `release-1-4-0` with their tests; the
