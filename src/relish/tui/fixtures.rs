@@ -393,7 +393,11 @@ fn fixture_web_spec() -> Option<crate::bun::spec_read::AppSpecView> {
     let id = crate::meat::AppId::new("web", "default");
     let mut desired = crate::council::types::DesiredState::default();
     desired.apps.insert(id.clone(), spec);
-    crate::bun::spec_read::app_spec_view(&desired, &id)
+    crate::bun::spec_read::app_spec_view(
+        &desired,
+        &id,
+        crate::bun::spec_read::SpecRedaction::Secrets,
+    )
 }
 
 /// Render styles-agnostic terminal text for assertions and snapshots.

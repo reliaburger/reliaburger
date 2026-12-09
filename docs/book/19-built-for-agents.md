@@ -945,6 +945,125 @@ binary the way an agent's tool runner does, with stdin closed and no `TERM`,
 checking for one line of JSON, an empty stderr and the right exit code,
 including for usage errors and a refused endpoint.
 
+### Redacting too much is a bug too
+
+The spec read (`GET /v1/apps/{app}/{namespace}/spec`, chapter 18) first hid
+every env value, on the argument that no pattern can tell a password from a
+feature flag. The benchmark against Kubernetes
+([#1679](https://github.com/reliaburger/reliaburger/issues/1679)) showed the
+cost. Its "slow under load" scenario sets `POOL_SIZE = "5"` on an app that
+needs fifty connections. On Kubernetes, `kubectl get deploy -o yaml` shows
+the value and the agent finds the bottleneck. On Reliaburger the agent read
+`POOL_SIZE = "[redacted]"` and had to guess
+([#2857](https://github.com/reliaburger/reliaburger/issues/2857)). A rule
+that hides the evidence an operator needs isn't safe, just unhelpful in a
+different way.
+
+So the spec read now hides what this module can say is secret, and shows the
+rest. `why_secret` in `src/bun/spec_read.rs` decides each value:
+
+```rust
+pub fn why_secret(key: &str, value: &EnvValue, mode: SpecRedaction) -> Option<RedactionReason> {
+    let text = match value {
+        EnvValue::Provider(_) => return None,
+        EnvValue::Encrypted(_) => return Some(RedactionReason::Encrypted),
+        EnvValue::Plain(text) if text == REDACTED => return None,
+        EnvValue::Plain(text) => text,
+    };
+    if is_secret_env_name(key) {
+        Some(RedactionReason::SecretName)
+    } else if looks_like_credential(text) {
+        Some(RedactionReason::Credential)
+    } else if mode == SpecRedaction::All {
+        Some(RedactionReason::Strict)
+    } else {
+        None
+    }
+}
+```
+
+`match` with an early `return` in some arms is a common Rust shape for "deal
+with the easy cases, then bind what's left": the last arm's `text` is a
+`&String` borrowed from inside the enum, and it lives on past the `match`.
+The third arm has a *guard*, `if text == REDACTED`, so it matches only a
+value that's already the placeholder. `Option<RedactionReason>` replaces a
+`bool`, so the caller learns *why*. The answer gains a `reasons` map next to
+`redacted`, keyed by the same paths, and serde writes each reason in
+`snake_case`: `encrypted`, `secret_name`, `credential`, `config_file` or
+`strict`. We kept `redacted` as the list it was, so a client that only counts
+or prints the paths didn't have to change.
+
+Our first cut reused `is_secret_key`, the log redactor's name rule, and a
+security review of the change found it far too narrow for env. That rule is
+anchored at the end of a key, because in log text `token_bucket=3` is not a
+secret. Env names are different: `SECRET_KEY_BASE`, `DB_PASS`, `MYSQL_PWD`,
+`APP_KEY`, `BASIC_AUTH` and `SENTRY_DSN` all leaked, and so did vendor
+tokens under bland names (`ghp_…`, `xoxb-…`, `sk_live_…`), Slack webhook URLs,
+`AccountKey=` in an Azure connection string and base64 service-account
+JSON. So `src/redact.rs` gained two env-only functions.
+`is_secret_env_name` matches words anywhere in the name (`pass`, `secret`,
+`auth`, `dsn`, `session` and the rest) and any word ending in `key`, unless
+`id`, `file` or `path` follows (`AWS_ACCESS_KEY_ID` is an identifier, not a
+secret). `looks_like_credential` adds vendor prefixes, webhook hosts,
+signature parameters and a check for one long random-looking token: 24 or
+more base64 characters with upper case, lower case and digits and at least
+3.5 bits of Shannon entropy per character, or 32 or more hex digits. That
+last rule passes a path, a host name and a UUID, and catches most generated
+keys.
+
+The rules lean towards hiding. `SESSION_TIMEOUT` reads `[redacted]` because
+of `session`, and `AUTHOR` because of `auth`. We accepted that: for env, a
+false positive hides one value, and a false negative puts a credential in an
+agent's transcript. The test that pins it all is a table in `spec_read.rs`:
+every leak the review found, each with the reason it must be hidden by, and
+the names that must stay shown (`POOL_SIZE`, `LOG_LEVEL`,
+`MAX_CONNECTIONS`, `PORT`, `MAX_TOKENS`). A property test runs alongside:
+for any value the shared rules recognise a secret in, the serialised view
+never contains the value.
+
+A second review caught one more: a word `token` in the middle of a name
+(`API_TOKEN_PROD`, `TOKEN_V2`), which the end-anchored log rule misses. A
+whole word `token` now counts; `MAX_TOKENS` still doesn't, because its word
+is `tokens`, and `TOKEN_BUCKET` is hidden, which we accept.
+
+The same reviews found two places that showed env their own way. The
+dashboard's env page hid everything, citing a rule this change retired, and
+now calls `why_secret`. A proposal's diff showed a `DB_PASSWORD` written in
+the clear, because it hid only encrypted values. Patching its env paths
+wasn't enough ([#2861](https://github.com/reliaburger/reliaburger/issues/2861)):
+`relish diff` flattens a sidecar, an init container or a config file into
+one JSON string, so a secret inside one went out whole. The diff now takes
+*which* fields changed from the specs as they are, and *what it shows* from
+both specs run through `redact_spec`, the spec read's own function, with the
+node's mode. A changed password still appears as a changed field, reading
+`(secret)` on both sides, and nothing the spec read hides can reach a
+proposal.
+
+What does this give up? A secret stored as plain text under a bland name,
+with no shape the rules know, is now shown. The answer is the same as for
+logs: encrypt it (`relish secret encrypt`) or take it from a provider. For
+an operator who'd rather not rely on the rules at all, `[security]
+spec_redaction = "all"` brings back the old behaviour; its values report
+the reason `strict`.
+
+A per-node setting raises a question: whose setting applies? The spec read
+is answered by the leader and may be forwarded by a follower; the history
+is collected from every node. The review pointed out that a node in strict
+mode passing on a lenient leader's answer, or collecting a lenient peer's
+history, would show what its own setting forbids. So the strictest setting
+wins. `SpecRedaction` derives `PartialOrd` and `Ord`, which for a fieldless
+enum orders the variants as they're written, `Secrets` before `All`, so
+`a.max(b)` is the stricter of two. The view carries the `mode` it was
+redacted with, and `reredact` runs a forwarded answer through the rules
+again with `view.mode.max(mode)`. Running the rules over a view that's
+already redacted is safe: `[redacted]` is not a secret to any rule, and
+`Redactions::hide` ignores a path it already holds. The history answer
+carries each node's setting, and the collecting node redacts every entry
+with the strictest one. We looked at making it a single cluster setting
+held in Raft, which would end the question, but that's a new kind of
+replicated configuration for one key. Strictest-wins, set on every node,
+gives the same answer without it.
+
 ## What's going on here?
 
 With the contract in place, we can follow the loop. A person who lands on a broken cluster runs `relish status`, then `relish
