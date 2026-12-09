@@ -7246,7 +7246,11 @@ app is now pinned to the same machine on both labs. The lab's reset gives
 each Reliaburger node a `gym_node` label matching the k3s node's hostname.
 A Reliaburger CPU fault caps the instances it found, and a replica started
 afterwards runs uncapped, while k3s's limit lives in the template and caps
-both: k3s's "after" window is the harder test, and the plan says so. And
+both: k3s's "after" window is the harder test, and the plan says so. Its
+p99 sat at 215 ms, against a bar of twice the 65 ms baseline, and that's
+throttling, not the knee: once a capped cgroup spends its quota, a query
+waits out the rest of the 100 ms CFS period. So "holds" now allows for a
+CPU cap kept on in both windows, as it already did for a delay. And
 the host matters. Every ten minutes or so both labs slowed for twenty
 seconds, at the same second, while other agents built on the same Mac.
 A knee shrugs that off, because past it everything times out within
