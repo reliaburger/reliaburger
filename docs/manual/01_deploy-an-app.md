@@ -525,6 +525,7 @@ see `images-and-volumes`.
 relish apply app.toml            # deploy (or converge) everything in the file
 relish apply app.toml --wait     # ...and return once its apps run and pass their health checks
 relish apply app.toml --dry-run  # preview; no-agent output states its offline assumption
+cat app.toml | relish apply -f - # the manifest from standard input, for a pipe or an agent with no files
 relish lint app.toml             # validate only
 relish logs web -f               # stream logs from every node (--tail 20 for the last 20)
 relish exec web env              # run a command inside an instance; exits with its exit code
@@ -533,6 +534,7 @@ relish events --app web          # the cluster's recent events for one app
 relish top                       # every workload on every node, with CPU and memory
 relish inspect web               # every instance on every node, desired vs running
 relish scale web --replicas 3    # set the count; the next apply of the file puts back its count
+relish set env web POOL_SIZE=12  # change one env value as a deploy; the next apply puts back the file's
 relish stop web                  # scale to zero; `relish apply` starts it again
 relish delete web                # remove the app from the cluster
 ```
@@ -774,6 +776,60 @@ Instances tab does the same with `+` and `-`, after asking
 `Scale web from 2 to 3? Applying its file again puts back the file's count. [y/N]`.
 A standalone node has no cluster state to change, so there you edit
 `replicas` and apply.
+
+### Changing env without editing the file
+
+Say `web`'s connection pool is too small, and the fix is `POOL_SIZE=12`
+instead of `5`. You could edit the file and apply it again. `relish set env`
+does it in one command:
+
+```sh
+relish set env web POOL_SIZE=12
+relish set env web POOL_SIZE=12 REGION=eu --unset DEBUG
+relish set env web --unset DEBUG --namespace shop
+```
+
+```text
+$ relish set env web POOL_SIZE=12 --unset DEBUG
+set POOL_SIZE; unset DEBUG on web in default; a rolling deploy starts its instances with the new env (`relish history web` shows it)
+applying the app's file again puts back the file's env
+```
+
+It's a deploy like any other, not a side door. The leader takes the spec it
+holds for `web`, makes the change to its `env`, and applies the result
+through the same path as `relish apply`: validation, policies, owners,
+agent leases, the audit record and a [rolling deploy](#rolling-deploys).
+Because the leader reads and writes the spec in one request, the change
+lands on the spec the cluster has now, not on a copy someone fetched a
+minute ago. The rest of the spec stays as it was, and the image stays the
+digest it was bound to. As with a scale, the file wins in the end: apply it
+again and its env comes back, and until you do, `relish apply app.toml
+--dry-run` shows the app as changed. If the new value should stay, put it
+in the file.
+
+`KEY=VALUE` splits at the first `=`, so `URL=postgres://db?sslmode=require`
+works as you'd expect. A later pair for the same key wins. `relish set env`
+refuses a key you both set and unset, a key to unset that the app doesn't
+have (nothing changes), and an app GitOps manages unless you pass `--force`.
+
+Secrets need a little care. A value typed on the command line shows in the
+process list and your shell history, so encrypt it first and pass the
+ciphertext, which stays encrypted in the cluster until an instance starts:
+
+```sh
+relish secret encrypt --pubkey "$(relish secret pubkey)" --value-file pw.txt
+relish set env web DB_PASSWORD='ENC[AGE:...]'
+```
+
+Whatever you pass, `relish set env` never prints a value: its output, its
+`-o json` answer (`app`, `namespace`, `set` and `unset` as lists of keys,
+and `forced`) and its audit record name the keys only. It needs a `deployer`
+token with the `deploy` permission on the app, since new env means new
+instances, and an agent's lease on the app refuses it unless you pass
+`--break-lease`. It's audited as `app.env_changed`, with `env_set` and
+`env_unset` listing the keys, so `relish audit` and `relish timeline --app
+web` show who changed what. A standalone node has no cluster state to
+change, so there you edit `env` and apply.
 
 A delete followed straight away by an apply of the same file may not restart
 anything. A node that hasn't acted on the delete yet sees the app come back

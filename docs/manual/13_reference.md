@@ -630,6 +630,8 @@ See [deploy an app](01_deploy-an-app.md) and [writing a controller](15_writing-a
 - `relish history <APP>`: Show deploy history for an app, from every node
 - `relish rollback <APP>`: Rollback an app to the previous version
 - `relish scale --replicas <REPLICAS> <APP>`: Set an app's replica count. It lasts until the app's file is applied again, which puts back the file's count
+- `relish set`: Change one of an app's settings without a manifest, as a deploy *(0.3.6, not in 0.3.5)*
+  - `relish set env <APP> [KEY=VALUE]...`: Set or unset an app's environment variables. It's a deploy like any other: the cluster changes the app's stored spec and rolls it out, and `relish history` and the audit log show it. It lasts until the app's file is applied again, which puts back the file's env. Output names the keys, never their values *(0.3.6, not in 0.3.5)*
 - `relish stop <APP>`: Scale an app to zero, keeping its configuration; `relish apply` starts it again
 - `relish delete <APP>`: Remove an app from the cluster; each node then stops its instances
 - `relish release <APP>`: Take an app back from the controller that owns it, so `relish apply` and GitOps manage it again (owner or admin)

@@ -1,4 +1,5 @@
-//! App lifecycle routes: stop, delete, release and exec.
+//! App lifecycle routes: stop, delete, release, scale and exec, and the
+//! shared path that changes one app's stored spec without a manifest.
 
 use super::*;
 
@@ -276,39 +277,106 @@ pub(super) async fn scale_handler(
     {
         return resp;
     }
-    // Like `apply --wait`: a token revoked mid-scale ends the progress
-    // stream, not the scale (#2399, #2526).
-    let watch = watch.map(|extension| extension.0);
-    // Parsed after the checks above, so a caller who may not scale the app
-    // learns that, not what's wrong with their body.
-    let request: ScaleRequest = match serde_json::from_str(&body) {
+    let change = StoredSpecChange {
+        verb: "scale",
+        body_shape: "the body is {\"replicas\": N}, optionally with \"current_replicas\"",
+        standalone: "a standalone node keeps no desired state to scale; change `replicas` in \
+                     the app's file and run `relish apply`",
+        build: |desired, app_id, request: ScaleRequest| {
+            scaled_config(desired, app_id, request.replicas, request.current_replicas)
+        },
+    };
+    let caller = SpecChangeCaller {
+        watch: watch.map(|extension| extension.0),
+        auth: auth.map(|extension| extension.0),
+        binder: binder.map(|extension| extension.0),
+        headers,
+    };
+    change_stored_spec(state, caller, app, namespace, query.force, body, change).await
+}
+
+/// A change to one app's stored spec that a route makes without a
+/// manifest: `relish scale` (#2176) and `relish set env` (#2858).
+pub(super) struct StoredSpecChange<R> {
+    /// The route's first segment after `/v1/`, which a follower forwards
+    /// to, and the word refusals use.
+    pub(super) verb: &'static str,
+    /// What the body should look like, for the 400 when it doesn't.
+    pub(super) body_shape: &'static str,
+    /// What a standalone node, which keeps no desired state, says instead.
+    pub(super) standalone: &'static str,
+    /// The one-app config to apply: the stored spec with the change made,
+    /// or why there's none. It runs on the leader, against its own state.
+    pub(super) build: BuildChangedConfig<R>,
+}
+
+/// Builds the one-app config a [`StoredSpecChange`] applies from the
+/// leader's desired state, the app and the parsed request body, or answers
+/// with the status and message of a refusal.
+pub(super) type BuildChangedConfig<R> = fn(
+    &crate::council::types::DesiredState,
+    &crate::meat::AppId,
+    R,
+) -> Result<Config, (StatusCode, String)>;
+
+/// Who asked for a [`StoredSpecChange`], and with what.
+pub(super) struct SpecChangeCaller {
+    pub(super) watch: Option<crate::sesame::auth::CredentialWatch>,
+    pub(super) auth: Option<crate::sesame::auth::AuthContext>,
+    pub(super) binder: Option<crate::pickle::binding::ImageBinder>,
+    pub(super) headers: HeaderMap,
+}
+
+/// Make `change` to an app's stored spec and apply the result through
+/// `cluster_apply`, the path `relish apply` takes: validation, policy,
+/// owners, agent leases, the audit record, the Raft write and the rollout
+/// are all the apply's. The route has already checked the caller's role,
+/// scope and `[permission]` action, in its own handler, where the
+/// route-matrix tests look for them; an app GitOps manages needs `force`.
+///
+/// The read and the write both happen on the leader, in this one request,
+/// so the change lands on the spec the leader holds and not on a copy the
+/// caller fetched earlier. A follower forwards the request whole.
+pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
+    state: ApiState,
+    caller: SpecChangeCaller,
+    app: String,
+    namespace: String,
+    force: bool,
+    body: String,
+    change: StoredSpecChange<R>,
+) -> Response {
+    let SpecChangeCaller {
+        watch,
+        auth,
+        binder,
+        headers,
+    } = caller;
+    // Parsed after the checks above, so a caller who may not change the
+    // app learns that, not what's wrong with their body.
+    let request: R = match serde_json::from_str(&body) {
         Ok(request) => request,
         Err(error) => {
-            return scale_refused(
+            return change_refused(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    "the body is {{\"replicas\": N}}, optionally with \"current_replicas\": {error}"
-                ),
+                format!("{}: {error}", change.body_shape),
             );
         }
     };
     let Some(council) = state.council.clone() else {
-        return scale_refused(
-            StatusCode::BAD_REQUEST,
-            "a standalone node keeps no desired state to scale; change `replicas` in the \
-             app's file and run `relish apply`"
-                .to_string(),
-        );
+        return change_refused(StatusCode::BAD_REQUEST, change.standalone.to_string());
     };
+    // Like `apply --wait`: a token revoked mid-change ends the progress
+    // stream, not the change (#2399, #2526).
     if !crate::bun::leadership::leads(&council).await {
         let response = super::deploys::forward_streamed_to_leader(
             &state,
             &council,
             super::deploys::StreamedChange {
-                verb: "scale",
+                verb: change.verb,
                 app: &app,
                 namespace: &namespace,
-                force: query.force,
+                force,
                 body,
             },
             &headers,
@@ -322,23 +390,18 @@ pub(super) async fn scale_handler(
     }
     let app_id = crate::meat::AppId::new(&app, &namespace);
     if let Some(refusal) =
-        super::apply::owner_command_refusal(&council, auth.as_deref(), &app_id, "scale").await
+        super::apply::owner_command_refusal(&council, auth.as_ref(), &app_id, change.verb).await
     {
         return refusal;
     }
     if let Some(refusal) =
-        gitops_managed_refusal(&council, &app, &namespace, "scale", query.force).await
+        gitops_managed_refusal(&council, &app, &namespace, change.verb, force).await
     {
         return refusal;
     }
-    let config = match scaled_config(
-        &council.desired_state().await,
-        &app_id,
-        request.replicas,
-        request.current_replicas,
-    ) {
+    let config = match (change.build)(&council.desired_state().await, &app_id, request) {
         Ok(config) => config,
-        Err((status, message)) => return scale_refused(status, message),
+        Err((status, message)) => return change_refused(status, message),
     };
     let raw = toml::to_string(&config).unwrap_or_default();
     let response = cluster_apply(
@@ -349,8 +412,8 @@ pub(super) async fn scale_handler(
         None,
         headers,
         None,
-        binder.map(|extension| extension.0),
-        auth.map(|extension| extension.0),
+        binder,
+        auth,
     )
     .await;
     crate::sesame::auth::end_with_credential(
@@ -446,7 +509,7 @@ fn scaled_config(
     Ok(config)
 }
 
-fn scale_refused(status: StatusCode, message: String) -> Response {
+fn change_refused(status: StatusCode, message: String) -> Response {
     (status, Json(serde_json::json!({ "error": message }))).into_response()
 }
 

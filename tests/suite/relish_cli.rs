@@ -124,6 +124,67 @@ script = "exec true"
     assert!(output.stderr.is_empty());
 }
 
+/// #2858: `relish apply -f -` reads the manifest from standard input, and
+/// plans exactly what `-f FILE` plans for the same text.
+#[test]
+fn apply_from_stdin_matches_apply_from_a_file() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = "[app.web]\nscript = \"exec true\"\nreplicas = 2\n";
+    let config = dir.path().join("app.toml");
+    std::fs::write(&config, manifest).unwrap();
+
+    let from_file = relish_command(&dir.path().join("home"))
+        .args(["apply", "-f"])
+        .arg(&config)
+        .args(["--dry-run", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        from_file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_file.stderr)
+    );
+
+    let mut child = relish_command(&dir.path().join("home"))
+        .args(["apply", "-f", "-", "--dry-run", "-o", "json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(manifest.as_bytes())
+        .unwrap();
+    let from_stdin = child.wait_with_output().unwrap();
+    assert!(
+        from_stdin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_stdin.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&from_stdin.stdout),
+        String::from_utf8_lossy(&from_file.stdout)
+    );
+    assert!(String::from_utf8_lossy(&from_stdin.stdout).contains("web"));
+
+    // An empty pipe is refused, not an apply of nothing.
+    let empty = relish_command(&dir.path().join("home"))
+        .args(["apply", "-f", "-", "--dry-run"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("nothing arrived"),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+}
+
 #[test]
 fn missing_apply_file_exits_nonzero_and_uses_stderr() {
     let output = run(&["apply", "/definitely/missing/reliaburger.toml", "--dry-run"]);

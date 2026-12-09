@@ -1761,6 +1761,30 @@ impl BunClient {
         self.follow_apply_events(response).await
     }
 
+    /// Set and unset an app's environment variables (#2858): the leader
+    /// makes the change to the spec it holds and applies it as a deploy.
+    /// Progress streams to stderr, as an apply's does.
+    pub async fn set_env(
+        &self,
+        app: &str,
+        namespace: &str,
+        set: &std::collections::BTreeMap<String, String>,
+        unset: &[String],
+        force: bool,
+    ) -> Result<(), RelishError> {
+        let url = format!(
+            "{}{}{}",
+            self.base_url,
+            app_path("/v1/env", app, namespace)?,
+            force_query(force)
+        );
+        let body = serde_json::json!({ "set": set, "unset": unset });
+        let response = self
+            .start_stream(self.lease_header(self.streaming_http()?.post(&url).json(&body)))
+            .await?;
+        self.follow_apply_events(response).await
+    }
+
     /// Read an apply-shaped progress stream to its end: progress on stderr,
     /// and the first error as the result.
     async fn follow_apply_events(&self, response: reqwest::Response) -> Result<(), RelishError> {

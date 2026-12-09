@@ -49,6 +49,7 @@ pub(crate) mod audit;
 mod ca;
 mod deploys;
 mod discovery;
+mod env;
 mod exec_session;
 mod export;
 mod faults;
@@ -92,6 +93,7 @@ use deploys::{
     deploys_operations_handler, rollback_handler,
 };
 use discovery::{resolve_all_handler, resolve_handler, routes_handler};
+use env::env_handler;
 use exec_session::ws_exec_handler;
 use export::cluster_export_handler;
 pub use faults::ClusterFaultList;
@@ -798,6 +800,7 @@ pub fn router_with_upgrade(
         .route("/v1/delete/{app}/{namespace}", post(delete_handler))
         .route("/v1/release/{app}/{namespace}", post(release_handler))
         .route("/v1/scale/{app}/{namespace}", post(scale_handler))
+        .route("/v1/env/{app}/{namespace}", post(env_handler))
         .route("/v1/logs/{app}/{namespace}", get(logs_handler))
         .route(
             "/v1/logs/entries/{app}/{namespace}",
@@ -1620,6 +1623,8 @@ mod permission_tests;
 
 #[cfg(test)]
 mod contract_tests;
+#[cfg(test)]
+mod env_tests;
 #[cfg(test)]
 mod lease_tests;
 #[cfg(test)]
