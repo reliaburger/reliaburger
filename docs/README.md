@@ -1139,21 +1139,25 @@ ending in the command to run next. It exits 0 when it got an answer;
 3 when it couldn't reach or authenticate to the cluster, 4 when it was
 refused and 5 for anything else, in every output format. `-o json` prints the agent
 envelope. The lists live in `relish apps` (one row per app, problems first;
-`relish apps NAME` or `--instances` for instances) and `relish nodes`
+`relish apps NAME` or `--instances` for instances, and `relish apps NAME
+--spec` for an app's spec with its secrets left out) and `relish nodes`
 (version, usage and allocation per node); both filter with `--unhealthy`.
 
 `relish agent` is the family for LLM agents: every command prints one
 `relish.agent/v1` JSON envelope within a byte budget, never prompts, and exits
 `0` whenever it answered. It has `guide` (the manual's agent chapter),
-`version`, `schema`, `context` (the first call: `relish status`'s screen and
-summary, findings, unknowns, the soonest faults with who injected them,
-leases, proposals and the newest events), `diagnose` (`wtf`'s findings
-with their evidence and pointers into the manual and the source; a finding
-that follows from another, such as an app pinned to a dead node, names it as
-its `cause`), `explain`
+`version`, `schema`, `context` (the first call: `relish status`'s screen,
+findings with their nodes and a crash loop's first error line, unknowns, the
+soonest faults with who injected them, leases, proposals, the newest events,
+and a `next` that names the command that usually finishes the job),
+`diagnose` (`wtf`'s findings with their evidence and pointers into the
+manual and the source; a finding that follows from another, such as an app
+pinned to a dead node, names it as its `cause`), `explain`
 (what a finding id means and the constants and code that decide it, or why the
 cluster restarted an instance, placed it or refused a deploy: the rule, the
-evidence and the code), `timeline` (what changed in a window, merged from
+evidence and the code; `--placement APP` answers for every replica, placed or
+not), `spec` (an app's declared and running spec, every env value and secret
+redacted, which a read-only token may read), `timeline` (what changed in a window, merged from
 events, the audit log and deploys, also `relish timeline` for people), `source`
 (`version`, `tree`, `grep`, `show` and `extract` over the code this binary was
 built from, with a warning when a node runs another commit), `logs` (an app's
@@ -1201,7 +1205,8 @@ nothing. Its answers are 8 KiB unless a call asks for more,
 up to 128 KiB, so a small local model's window holds them; `--max-bytes`
 changes the default. A budget too small for the whole agent guide gets its
 outline, the contents and the sections to read first, and `relish agent
-guide --section` reads one section. `relish mcp --propose` adds the proposing and lease
+guide --section` reads one section, by its id or the name of a command it
+explains (`--section report`). `relish mcp --propose` adds the proposing and lease
 tools, with a deployer agent token it makes for itself, confined to
 `--namespace`. See [Working with an AI
 agent](manual/16_working-with-an-ai-agent.md). That chapter is the one source

@@ -31,6 +31,7 @@ pub mod redaction;
 pub mod report;
 pub mod setup;
 pub mod source;
+pub mod spec;
 pub mod timeline;
 pub mod untrusted;
 pub mod upgrade_check;
@@ -83,15 +84,18 @@ pub enum AgentCommand {
     },
     /// The source this binary was built from: search it, read it, extract it.
     Source(source::SourceOptions),
-    /// An app's recent log lines, newest kept, each wrapped as untrusted.
+    /// An app's newest log lines, as untrusted text: usually why it fails.
     Logs(logs::LogsArgs),
+    /// An app's settings, labels and resources, declared and running,
+    /// secrets redacted.
+    Spec(spec::SpecArgs),
     /// The manual compiled into this binary: search it, show a section.
     Manual {
         #[command(subcommand)]
         command: manual::ManualCommand,
     },
-    /// The first call: `relish status`'s screen and summary, findings,
-    /// unknowns, active faults and the newest events, in one bounded answer.
+    /// Start here: the cluster's status and findings, each with its nodes,
+    /// first error line and the command that answers it.
     Context(context::ContextArgs),
     /// Every finding with its evidence, read-only next steps, and pointers
     /// into the manual and the source.
@@ -117,8 +121,8 @@ pub enum AgentCommand {
     Setup(setup::SetupOptions),
     /// Take, renew or release a lease on an app or a namespace.
     Lease(lease::LeaseOptions),
-    /// Propose a change for a person to approve: apply, scale, rollback,
-    /// stop or delete. Shows the summary, blast radius and undo command.
+    /// Propose a change for a person to approve, with its blast radius and
+    /// undo command.
     Propose(propose::ProposeArgs),
     /// Proposals you can see, newest first; one when given its number.
     Proposals(propose::ProposalsArgs),
@@ -177,6 +181,7 @@ impl AgentCommand {
             // Which commit the nodes run, beside the bundle's own.
             AgentCommand::Source(_) => ClusterUse::Optional,
             AgentCommand::Logs(_)
+            | AgentCommand::Spec(_)
             | AgentCommand::Context(_)
             | AgentCommand::Diagnose(_)
             | AgentCommand::Explain(_)
@@ -210,6 +215,7 @@ impl AgentCommand {
             AgentCommand::Schema { .. } => CommandName::Schema,
             AgentCommand::Source(options) => options.command.name(),
             AgentCommand::Logs(_) => CommandName::Logs,
+            AgentCommand::Spec(_) => CommandName::Spec,
             AgentCommand::Manual { command } => command.name(),
             AgentCommand::Context(_) => CommandName::Context,
             AgentCommand::Diagnose(_) => CommandName::Diagnose,
@@ -268,6 +274,7 @@ pub async fn run(options: &AgentOptions, rerun: &str) -> Rendered {
         ),
         AgentCommand::Source(source) => source::run(source, max_bytes, rerun).await,
         AgentCommand::Logs(args) => logs::run(args, max_bytes, rerun).await,
+        AgentCommand::Spec(args) => spec::run(args, max_bytes, rerun).await,
         AgentCommand::Manual { command } => manual::run(command, max_bytes, rerun),
         AgentCommand::Context(args) => context::run(args, max_bytes, rerun).await,
         AgentCommand::Diagnose(args) => diagnose::run_diagnose(args, max_bytes, rerun).await,
@@ -372,6 +379,7 @@ pub fn data_schema(command: CommandName) -> Option<Value> {
         CommandName::SourceShow => Some(schema_of::<source::ShowData>()),
         CommandName::SourceExtract => Some(schema_of::<source::ExtractData>()),
         CommandName::Logs => Some(schema_of::<logs::LogsData>()),
+        CommandName::Spec => Some(schema_of::<spec::SpecData>()),
         CommandName::ManualSearch => Some(schema_of::<manual::SearchData>()),
         CommandName::ManualShow => Some(schema_of::<manual::ShowData>()),
         CommandName::Context => Some(schema_of::<context::ContextData>()),
@@ -691,6 +699,7 @@ mod tests {
                 "source show",
                 "source extract",
                 "logs",
+                "spec",
                 "manual search",
                 "manual show",
                 "context",

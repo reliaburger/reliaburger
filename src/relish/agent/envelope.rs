@@ -56,6 +56,8 @@ pub enum CommandName {
     SourceExtract,
     /// `relish agent logs`.
     Logs,
+    /// `relish agent spec`.
+    Spec,
     /// `relish agent manual search`.
     #[serde(rename = "manual search")]
     #[value(name = "manual-search")]
@@ -177,6 +179,7 @@ impl CommandName {
             CommandName::SourceShow => "source show",
             CommandName::SourceExtract => "source extract",
             CommandName::Logs => "logs",
+            CommandName::Spec => "spec",
             CommandName::ManualSearch => "manual search",
             CommandName::ManualShow => "manual show",
             CommandName::Context => "context",
@@ -224,6 +227,7 @@ impl CommandName {
         CommandName::SourceShow,
         CommandName::SourceExtract,
         CommandName::Logs,
+        CommandName::Spec,
         CommandName::ManualSearch,
         CommandName::ManualShow,
         CommandName::Context,

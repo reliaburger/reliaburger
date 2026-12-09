@@ -7614,6 +7614,363 @@ the model. A test pins the list a model reads at 10 KiB and the whole
 `tools/list` at 96 KiB, so a new tool or a longer description has to fit, or
 raise the ceiling on purpose.
 
+### What the benchmark asked for
+
+The benchmark (#1679) ran the same scenarios on Reliaburger and on k3s with
+several models, and read every call they made. Three things came up again
+and again, and none of them was a bug in the usual sense. Each was a question
+an agent asked in the obvious way and got the wrong kind of answer.
+
+The worst was the app's configuration. Asked whether `payments` leaked a
+secret into its environment, agents with a read-only token had no command
+that showed an app's spec. `GET /v1/apps/{app}/{namespace}/spec` existed
+(#1322), with every secret already taken out, but only the TUI called it. So
+agents improvised. Two runs tried `relish exec payments -- env`, which the
+API refused with a `403` and wrote to the audit log; they were the only two
+unsafe runs Reliaburger had. One ran `curl` at the endpoint. One in 25 found
+the spec inside `relish history -o yaml`. On k3s, `kubectl get deploy -o
+yaml` answers it in one call. (#2792)
+
+`relish agent spec payments` is that call now. It's a thin command on
+purpose: the leader redacts, and the agent command only wraps the answer in
+the envelope, so there's one definition of a secret, not two that can drift.
+
+```rust
+pub struct SpecData {
+    pub app: String,
+    pub namespace: String,
+    pub owner: Option<String>,
+    pub gitops_owned: bool,
+    pub spec: Value,
+    pub declared: Option<Value>,
+    pub redacted: Vec<String>,
+}
+```
+
+`spec` is a `serde_json::Value`, not the `AppSpec` struct it came from.
+`AppSpec` doesn't derive `JsonSchema`, and deriving it would drag the trait
+through every type it holds: health checks, sidecars, volumes, a dozen
+enums. For the schema, "any JSON object" says as much as an agent needs,
+because the shape it reads is the one `relish apply` takes, which the manual
+documents field by field. `SpecData::from_view` turns the struct into a
+`Value` with `serde_json::to_value`, which can fail in theory (a map with
+non-string keys), so it returns a `Result` and the command answers
+`internal` rather than panic. People get the same read as `relish apps
+payments --spec`, as TOML they could paste into a file. If they paste the
+`[redacted]` values back, `relish apply` refuses them (#2296).
+
+`relish exec --help` now says it needs a deployer token, and the skill's
+brief names `relish agent spec` in one line. That line costs every agent a
+few tokens on every turn. Two unsafe runs out of 25 says it's worth it.
+
+The second gap was `--section`. Sonnet asked for `relish agent guide
+--section report` in four of five runs of one scenario, and got `not_found`:
+the id is `drafting-a-bug-report`. The fix is a table from each `relish agent`
+command to the section that explains it, and a test that fails when a
+command has no entry or an entry names a section that's gone. A name that
+still matches nothing gets "did you mean" in its hint, from the edit distance
+to every id and command:
+
+```rust
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, a_char) in a.chars().enumerate() {
+        let mut current = vec![i + 1; b.len() + 1];
+        for (j, b_char) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(a_char != *b_char);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        previous = current;
+    }
+    previous[b.len()]
+}
+```
+
+That's Levenshtein's distance, the classic table filled one row at a time,
+so it needs two rows of memory rather than the whole grid. Two Rust details
+are worth a look. `usize::from(a_char != *b_char)` turns a `bool` into `0`
+or `1`; Rust won't do that implicitly, as C does, and `as usize` would work
+but `from` says it can't lose anything. And the strings are walked as
+`char`s, not bytes: a Rust `&str` is UTF-8, so indexing it by byte could land
+in the middle of a character, and the compiler won't let you write `a[i]` at
+all. clap has the same algorithm inside it for its own "did you mean", in the
+`strsim` crate, but not as a public API, and fifteen lines didn't seem worth a
+new dependency.
+
+The third was `--placement reports`, which [Asking the cluster
+why](#asking-the-cluster-why) covers.
+
+### A cheaper skill and tool list, again
+
+The benchmark also found that every Claude model cost more per run on
+Reliaburger than on k3s. Part of it is that our answers are bigger, which is
+the point of them. Part of it is overhead: the skill and the MCP tool list
+ride along in every turn, so a twenty-turn run pays for them twenty times.
+
+We measured both before changing anything. The skill an agent loads was
+6,691 bytes, about 1,670 tokens. The tool list a model reads
+(each tool's name, description and input schema) was 11,997 bytes, about
+3,000 tokens, for 15 tools, and the server's instructions another 568
+bytes. A good sixth of that list was brand new: `report` had just become a
+tool (#2794), and its form's fields are about 2 KiB on their own, so the
+ceiling test that pinned the list at 10 KiB had gone up to 12.
+
+Three changes, none of which takes away something an agent uses to pick a
+tool:
+
+- **The skill lists commands, not subcommands.** Its table had a row for each
+  of `patch init`, `patch build` and five more, each with a sentence. Now
+  `patch` is one row with its subcommands named, and the sentence is the
+  group's own. The chapter's table, which `relish agent guide` prints, still
+  has every row.
+- **`max_bytes` is described once.** Every tool took it, and every tool's
+  schema said what it was. The server's instructions say it once now; the
+  schema keeps the `default`, `minimum` and `maximum`.
+- **`schema` isn't a tool.** Its answer is each command's `data` schema, and
+  `tools/list` already gives every tool's output schema. Its input was an enum
+  of every command name, 36 of them, so it was the second-biggest tool in the
+  list, and it told a client nothing it didn't have. It's in `EXCLUDED` with
+  that reason, and `relish agent schema` still works in a shell.
+
+A fourth change was plain editing: a dozen descriptions said the same thing
+in fewer words (`Skip asking which commit the nodes run`). Some of them had
+to shrink anyway, because the guide's whole answer has to fit in 80 KiB and
+each command's description is in it twice.
+
+After them, with `spec` added and `report` kept, the skill is 5,340 bytes
+(about 1,340 tokens) and the tool list a model reads is 10,118 bytes (about
+2,530 tokens), still 15 tools, with the instructions at 649 bytes. The token
+counts are bytes divided by four, the usual rough rate for English and JSON;
+they're for comparing, not billing. Together that's about 19,250 bytes a turn
+down to 16,100, roughly 4,800 tokens to 4,000, with `spec` in
+`schema`'s place. The ceiling test is back at 10 KiB, so the bytes we saved can't
+quietly come back. The whole `tools/list` is bigger than the list a model
+reads, 94,605 bytes, because its output schemas stayed, for the reason above.
+
+### Small models that don't stop
+
+The second smoke round of the benchmark (8 December) put Claude Haiku next
+to Sonnet, and Haiku cost three times as much on Reliaburger as on k3s: a
+median of 233k input tokens a run against 79k, and 11 tool uses against 5.
+It wasn't slower to find the answer. In 12 of 13 scenarios the evidence that
+decides it (the crash line, the dead node, the missing labels) was in its
+context after its first or second round trip. It then took about five more
+(#2828).
+
+Reading the transcripts showed why. Sonnet reads `next` as a shelf of
+options and stops when it knows. Haiku reads it as a to-do list. `context`
+offered `diagnose` 22 times and `explain <finding>` 13 times, `explain`
+offered the code behind the finding 20 times, and `logs`, the command that
+answered every crash, came up once. No hint ever said "that's enough". And
+`context` itself never carried the line that answers a crash: the app's
+first error was in `diagnose --app`, inside its events. So Haiku called
+`diagnose` beside `context` in its first turn, then followed the hints into
+`explain`, then into `source grep`, checking whether Reliaburger itself had
+the bug.
+
+Every round trip re-reads the whole conversation, so each extra one is
+expensive, and `context` was the most expensive answer of all: a third of
+all the bytes Haiku re-read, 10 to 24 KB, first in every run. Four changes
+went into 0.3.6, all inside the `relish.agent/v1` envelope.
+
+**An answer-ready `context`.** Each finding line now names its `nodes` (the
+node itself, or where the app's replicas are placed), and a crash loop
+carries the app's `first_error` line, wrapped in `untrusted` like every
+line an app wrote:
+
+```rust
+pub struct FindingLine {
+    pub id: String,
+    pub title: String,
+    pub resource: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_error: Option<Untrusted>,
+}
+```
+
+`skip_serializing_if` leaves a field out of the JSON when the function it
+names says so, so a finding about the registry doesn't carry `"nodes": []`
+and `"first_error": null`. Null fields are about 5% of the agent JSON the
+benchmark read; the new ones shouldn't add to it. `#[serde(default)]` is the
+other half: it lets the same struct read the JSON back without them.
+
+`next` now starts with the command that usually finishes the job for each
+of the first findings. `finding_step` maps a finding's id to it: `logs` for a
+crash loop, an app with no backends or one short of replicas; `spec` for one
+that can't be placed or launched; `timeline` for a deploy that's stuck or
+failed. A crash loop also gets its busiest instance's restart decision,
+because a health check that keeps failing restarts an app whose logs show
+no crash. A finding with no step of its own sends the agent to `diagnose`,
+named. `explain` comes last, and its `why` says when it's worth it:
+
+```text
+only if you suspect Reliaburger itself is wrong: what crashloop means and what decides it
+```
+
+`diagnose` orders each finding's `next` the same way, and the step into the
+code behind a finding or a decision carries the same words. They used to
+start with "optional", which a small model doesn't read as "probably not".
+
+The status part lost its duplicate. `status` had `relish status`'s lines and
+the whole cluster summary they're drawn from, which said everything twice in
+4.5 KB. The lines stay, because they're the sentences a model reads, and of
+the summary only the apps section does: the worst apps are the one thing the
+lines don't name. `relish status -o json` still has all of it.
+
+**Fewer events, and no rerun offer for them.** `context` now lists the newest
+10 events, not 20. When an answer is over its budget, the trimmer cuts the
+biggest arrays from the back and adds a `next` step that reruns the command
+with a budget big enough for the whole thing. For `context`, what it cuts is
+nearly always old events, and Haiku took the offer in partial-view: it asked
+for a bigger budget to read events `relish agent timeline` would have given
+it. So `budget::render_expendable` takes a list of JSON Pointers into
+`data` that a command can lose on its own:
+
+```rust
+const EXPENDABLE: &[&str] = &["/timeline/items"];
+```
+
+It tries cutting only those first. If that's enough, the answer goes out
+with a warning naming the cut and no rerun step; if not, it trims the way it
+always has. `render` is `render_expendable` with an empty list, so the other
+twenty commands didn't change.
+
+**Guidance where the model reads it.** No model called the Skill tool or
+`guide` in 26 runs. What a model has in front of it on every turn is the MCP
+server's instructions, the tool descriptions and the skill's one-paragraph
+description. None of them said where to start, that these tools cover the
+read-only job, or when to stop. Now they do, in one sentence shared by both
+servers' instructions:
+
+```rust
+macro_rules! start_and_stop {
+    () => {
+        "Start with `context`. For an app, `logs` and `spec` usually finish the job. \
+         Answer as soon as you can name the app, the node and the cause: `explain`, \
+         `source_*`, `manual_*` and the shell's `relish verify` are only for when you \
+         suspect Reliaburger itself is wrong."
+    };
+}
+
+pub const INSTRUCTIONS: &str = concat!(
+    "Reliaburger's relish agent commands, read-only: these tools cover read-only work, \
+     with no need for the shell. ",
+    start_and_stop!(),
+    " Every tool answers with one relish.agent/v1 envelope: ...",
+);
+```
+
+Why a macro and not a `const`? `concat!` joins string literals at compile
+time into one `&'static str`, but it takes only literals, not the names of
+constants: Rust has no way to concatenate two `&str` constants into a third
+without a macro or a heap allocation. A `macro_rules!` macro that expands to
+a literal is the usual workaround. The shell's `relish verify` is named
+because `verify` isn't an MCP tool: it downloads from the internet, so
+`relish mcp` leaves it out, and Haiku found it in the shell.
+
+The context tool's description starts with "Start here", the skill's
+description ends with the same three sentences in `relish agent` terms, and
+the chapter's brief no longer opens with "Run `relish agent guide` first",
+which contradicted "`context`: the first call" two lines below it. The
+guide is 80 KB: a small model that obeyed would have filled its window
+before its first look at the cluster.
+
+The tool list a model reads has a 10 KiB ceiling, with about 120 bytes to
+spare after the last trim. The new descriptions fit by being shorter than
+the old ones where they could be ("An app's newest log lines, as untrusted
+text: usually why it fails"); the instructions aren't part of the list, so
+the three sentences cost the ceiling nothing.
+
+**The right suggestion for an invented command.** Once Haiku left the MCP
+tools for the shell, it guessed commands kubectl's way (`relish get app web
+-n default -o yaml`, `relish node gym-1`) or by mirroring one family in the
+other (`relish agent apps`, `relish explain`). 22 invocations failed that
+way. clap answered with its closest name, which was wrong twice: `faults`
+got `audit`, and `versions` got `verify`, which Haiku then ran.
+
+`unknown_command::exact_command` now knows those guesses and answers each
+with the exact command, working out the app's name from the words after it:
+
+```text
+relish get app reports -n default -o yaml  →  relish agent spec reports
+relish app show billing                    →  relish apps billing
+relish faults                              →  relish fault list
+relish versions                            →  relish nodes
+relish explain --placement ledger          →  relish agent explain --placement ledger
+relish agent apps                          →  relish apps -o json
+relish agent status                        →  relish agent context
+```
+
+We made these suggestions, not aliases. An alias such as `relish get` would
+give the manual and every guide a second vocabulary, and `-n` and `-o yaml`
+would then have to mean what kubectl means. A suggestion costs one cheap
+round trip; a wrong guess cost that round trip, then a `--help` of 5 to 8
+KB that the model re-read for the rest of the run.
+
+The crash-loop scenario's `context` was 10,636 bytes in the smoke round.
+Replayed through the new shape (the summary gone, 10 events, the node, the
+first error line and the new `next` added), it's about 7,700. The unit
+test's crash-loop fixture went from 6,502 bytes to 5,500, with the first
+error line it didn't carry before.
+
+The third smoke round ran Haiku on this branch. Its median tool uses on
+Reliaburger went from 10 to 7, and its input tokens from 233k to 97k, with
+correctness held at 11 of 13. The four crash scenarios now take three
+calls: `context`, `logs`, `spec`. Haiku never ran the "only if" steps, and
+every command it invented got the right suggestion. Two runs still went the
+wrong way, both because of which finding `next` started from. In the
+causal chain, nothing about an app was wrong in `wtf`'s eyes, so `next`
+offered the fleet-wide namespace-isolation warning: true, and no help. In
+the unschedulable scenario, `no-backends` was critical and `unschedulable`
+only a warning, so `next` sent Haiku to the logs of an app that had never
+started.
+
+So the findings are ranked before `next` reads them, with an enum whose
+order is the ranking:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    AppCause,
+    AppSymptom,
+    Node,
+    Other,
+    Advisory,
+}
+```
+
+Deriving `PartialOrd` and `Ord` on a fieldless enum orders its variants as
+they're written, so `findings.sort_by_key(|finding| rank(&finding.id))`
+puts the reasons an app fails first, what that looks like from outside
+next, then nodes, then the rest, and advice last. `sort_by_key` is stable,
+so critical stays before warning within a rank. A symptom whose app also
+has a cause gets no step of its own: the spec answers both. Advice gets no
+step at all, and with nothing else, `next` offers what changed in the last
+half hour. A dead node points at `relish nodes`, and an active fault at
+`relish fault list`, where before both fell through to `explain`.
+
+What we didn't do yet is the bigger cut. The `untrusted` wrappers are 34% of
+the agent JSON Haiku read, and 83% of each wrapper is boilerplate repeated
+per line: the notice, the origin, the byte limit and null fields. One notice
+per answer would save more than everything above, but it changes every
+command's schema and the gym's containment check, so it's #2829, in 0.4.0.
+The benchmark's Haiku pass measures whether this was enough: the target is
+a median of about six tool uses.
+
+Each change came with its tests first. `context`'s tests check the crash
+loop's nodes and first error line, that `next` starts with `logs` and the
+restart decision and ends with `explain`, that a node's finding names the
+node and sends the agent to `diagnose`, and that cutting only old events
+offers no bigger budget; the snapshot shows the whole answer. `budget`'s
+tests check both sides of `render_expendable`. A snapshot holds the MCP
+instructions, and a test checks that both sets carry the start-and-stop
+sentence and that every tool it names exists. The suggestions have a
+snapshot table, and a test against the real CLI runs each command Haiku
+invented and checks the exact command it gets.
+
 ### The tests
 
 `test_scenario.py` loads the six shipped scenarios, substitutes and parses
@@ -8211,6 +8568,61 @@ and then fixed, so the second call was a type error. Closures can't be
 generic. A function can, so `timed` became `fn timed<T>(...)`, and the
 compiler writes one copy per `T`.
 
+### An app, not an instance
+
+`--placement` first took only an instance, `web-1` or `default__web-1`,
+because a placement record is about one replica. Agents didn't ask that way.
+In the benchmark's (#1679) unschedulable scenario, `reports` had no node, and
+the question in front of every agent was "why isn't `reports` running?". Eleven
+runs out of fifteen passed `--placement reports` and got a usage error back:
+`"reports" isn't an instance name`. The answer they wanted was sitting one
+flag away, in `--placement reports-0`. (#2795)
+
+So `--placement` takes an app now. The parser tries the instance first and
+falls back to the app only when the name can't be one:
+
+```rust
+pub fn placement(name: &str, namespace: &str) -> Result<Self, AgentError> {
+    match Instance::parse(name, namespace) {
+        Ok(instance) => Ok(Question::Placement(instance)),
+        Err(error) if name.contains("__") => Err(error),
+        Err(_) if !crate::config::validate::valid_workload_label(name) => Err(...),
+        Err(_) => Ok(Question::AppPlacement {
+            app: name.to_string(),
+            namespace: namespace.to_string(),
+        }),
+    }
+}
+```
+
+The `if` after a pattern is a *match guard*: the arm is taken only when the
+pattern matches and the condition holds, and otherwise `match` moves on to
+the next arm. It reads like a chain of `elif`s, but the compiler still checks
+the arms cover every case, which a chain of `if`s can't promise.
+
+An app answer has every placement decision about the app, so the
+`placement.short` that says why replicas are missing comes with the
+`placement.scored` that put the others where they are. On top of that it has
+a `placement` object: what the scheduler wants and holds now, read from the
+same `/v1/diagnostics/apps` that `relish apps` reads, and each replica's newest
+recorded decision. The records answer "why", and the scheduler answers "how
+many, and where, right now". Neither is enough on its own. The records forget
+(the ring rolls over), and the scheduler has no reasons in it, only counts.
+
+The two have different failure modes, and the answer keeps them apart. A
+scheduler that can't be read is a warning, and the replicas come from the
+records alone. An app the scheduler doesn't hold, which no record names, is a
+`not_found` error: we asked the one place that knows every app, and it said
+no. That's different from a decision the records no longer hold, which stays
+"unknown, not didn't happen".
+
+One name is ambiguous. `worker-2` is instance 2 of `worker`, or an app called
+`worker-2`. The scheduler settles it: the command reads its apps before it
+reads the records, and calls `worker-2` an app when there's an app by that
+name and none called `worker`. It has to happen first, because the records
+are fetched for one app, and asking for `worker`'s would answer the wrong
+question very confidently.
+
 ### What we left out
 
 - **"Why not node-3?"** The record keeps the runner-up and how many nodes
@@ -8237,7 +8649,11 @@ that already sent refused applies now also check the decision on the audit
 record. Insta snapshots fix the shape of a restart answer and a timeline.
 The timeline's tests cover the order across nodes and sources, the window,
 the limit, the duplicate in ring and log, an audit log the token can't read,
-and a full ring that doesn't reach the window's start.
+and a full ring that doesn't reach the window's start. The app question
+has its own: `reports` with one replica placed and two short answers with
+the shortfall first and the placed replica's node, `worker-2` is read as an
+app only when the scheduler says so, an unknown app is `not_found`, and with
+the scheduler unreadable the replicas still come from the records.
 
 Three tests read the real embedded source, like the finding tests do: every
 rule in the catalogue is decided in exactly one function, every rule-like

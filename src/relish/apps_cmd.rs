@@ -18,6 +18,7 @@ use super::client::BunClient;
 use super::{OutputFormat, RelishError};
 use crate::bun::agent::{ClusterInstanceStatus, NodeStatus};
 use crate::bun::diagnostics::DesiredAppEvidence;
+use crate::bun::spec_read::AppSpecView;
 use crate::bun::summary::{AppState, UnseenReplicas, app_state, unseen_replicas};
 
 /// How long each node gets to answer before it's reported as not answering.
@@ -39,6 +40,8 @@ pub struct AppsArgs {
     pub node: Option<String>,
     /// List every instance of every app.
     pub instances: bool,
+    /// Show `name`'s spec instead of its instances (#2792).
+    pub spec: bool,
 }
 
 /// One app, rolled up from its instances.
@@ -88,6 +91,13 @@ pub async fn run_with_client(
     output: OutputFormat,
     client: &BunClient,
 ) -> Result<(), RelishError> {
+    if args.spec {
+        let name = args.name.as_deref().unwrap_or_default();
+        let namespace = args.namespace.as_deref().unwrap_or("default");
+        let view = client.app_spec(name, namespace).await?;
+        print!("{}", spec_output(&view, output)?);
+        return Ok(());
+    }
     let instances = collect_instances(client).await?;
     for (node, why) in &instances.unanswered {
         eprintln!("warning: node {node} didn't answer ({why}); its instances aren't listed");
@@ -106,6 +116,58 @@ pub async fn run_with_client(
     let desired = client.desired_apps().await?;
     let rows = filter_apps(rollup(&desired, &instances), args);
     print(&rows, output, || render_apps(&rows, &desired))
+}
+
+/// `relish apps NAME --spec`: the app's spec as the API answers it, with
+/// every env value and secret left out. A person gets the TOML `relish
+/// apply` reads, under a comment saying what was left out; `-o json` and
+/// `-o yaml` get the answer whole, `redacted` paths included.
+pub fn spec_output(view: &AppSpecView, output: OutputFormat) -> Result<String, RelishError> {
+    match output {
+        OutputFormat::Json => serde_json::to_string_pretty(view)
+            .map(|json| json + "\n")
+            .map_err(RelishError::SerialiseJson),
+        OutputFormat::Yaml => yaml_serde::to_string(view).map_err(RelishError::SerialiseYaml),
+        OutputFormat::Human => Ok(render_spec(view)),
+    }
+}
+
+fn render_spec(view: &AppSpecView) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# {}/{}: the spec the cluster runs",
+        view.namespace, view.app
+    );
+    if let Some(owner) = &view.owner {
+        let _ = writeln!(out, "# owned by the controller token {owner}");
+    }
+    if view.gitops_owned {
+        let _ = writeln!(out, "# owned by GitOps");
+    }
+    if !view.redacted.is_empty() {
+        let _ = writeln!(
+            out,
+            "# {} values read {REDACTED:?}: env values and secrets are left out, and apply \
+             refuses them back (-o json lists each)",
+            view.redacted.len(),
+            REDACTED = crate::redact::REDACTED
+        );
+    }
+    out.push_str(&spec_toml(&view.app, &view.spec));
+    if let Some(declared) = &view.declared {
+        out.push_str("\n# as declared, before policy defaults and image digests\n");
+        out.push_str(&spec_toml(&view.app, declared));
+    }
+    out
+}
+
+/// `spec` under `[app.NAME]`, as a manifest holds it.
+fn spec_toml(app: &str, spec: &crate::config::AppSpec) -> String {
+    let apps = std::collections::BTreeMap::from([(app, spec)]);
+    let root = std::collections::BTreeMap::from([("app", apps)]);
+    toml::to_string_pretty(&root)
+        .unwrap_or_else(|error| format!("# the spec can't be shown as TOML: {error}\n"))
 }
 
 fn print<T: Serialize>(
@@ -532,6 +594,49 @@ pub fn render_instances(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn leaky_view() -> AppSpecView {
+        let config = crate::config::Config::parse(
+            "[app.payments]\nimage = 'payments:v3'\n\
+             [app.payments.env]\nSTRIPE_SECRET = 'sk_live_planted'\nLOG_LEVEL = 'info'\n",
+        )
+        .unwrap();
+        let (name, spec) = config.app.into_iter().next().unwrap();
+        let id = crate::meat::types::AppId::new(&name, "default");
+        let mut desired = crate::council::types::DesiredState::default();
+        desired.apps.insert(id.clone(), spec);
+        crate::bun::spec_read::app_spec_view(&desired, &id).unwrap()
+    }
+
+    #[test]
+    fn a_spec_for_a_person_is_toml_with_its_secrets_left_out() {
+        let text = spec_output(&leaky_view(), OutputFormat::Human).unwrap();
+        assert!(!text.contains("sk_live_planted"), "{text}");
+        assert!(text.starts_with("# default/payments: the spec the cluster runs\n"));
+        assert!(text.contains("# 2 values read \"[redacted]\""), "{text}");
+        assert!(text.contains("[app.payments]"), "{text}");
+        assert!(text.contains("STRIPE_SECRET = \"[redacted]\""), "{text}");
+        // What it prints is a manifest again.
+        let body: String = text
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let parsed = crate::config::Config::parse(&body).unwrap();
+        assert_eq!(parsed.app["payments"].image.as_deref(), Some("payments:v3"));
+    }
+
+    #[test]
+    fn a_spec_as_json_is_the_apis_answer_with_the_redacted_paths() {
+        let text = spec_output(&leaky_view(), OutputFormat::Json).unwrap();
+        assert!(!text.contains("sk_live_planted"), "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["spec"]["env"]["STRIPE_SECRET"], "[redacted]");
+        assert_eq!(
+            value["redacted"],
+            serde_json::json!(["spec.env.LOG_LEVEL", "spec.env.STRIPE_SECRET"])
+        );
+    }
 
     fn evidence(app: &str, replicas: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
