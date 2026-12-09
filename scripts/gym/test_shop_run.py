@@ -300,7 +300,9 @@ class Shim(unittest.TestCase):
         self.echo.chmod(0o755)
 
     def run_shim(self, program, argv, **env):
-        if program == "relish":
+        if program == "relish-staging":
+            extra = {"GYM_REAL_RELISH": str(self.echo)}
+        elif program == "relish":
             extra = shim.install(self.directory / "bin", self.echo)
         else:
             shim.install_program(self.directory / "bin", program, str(self.echo))
@@ -322,6 +324,19 @@ class Shim(unittest.TestCase):
         self.run_shim("relish", ["scale", "web"], RELIABURGER_STAGING_TOKEN="s3cret",
                       RELIABURGER_TOKEN="s3cret")
         self.assertEqual(shim.read_log(self.log)[-1]["token"], "staging")
+
+    def test_relish_staging_is_relish_with_the_staging_token(self):
+        # Claude Code's `Bash(relish *)` rule doesn't match a command that
+        # expands a variable, so a session can't run `relish --token
+        # "$RELIABURGER_STAGING_TOKEN"` (seen on the lab, 9 December
+        # 2026); `relish-staging` needs no expansion in the command.
+        shim.install(self.directory / "bin", self.echo)
+        done = self.run_shim("relish-staging", ["scale", "web", "--replicas", "1"],
+                             RELIABURGER_STAGING_TOKEN="s3cret", RELIABURGER_TOKEN="agent")
+        self.assertIn("--token s3cret", done.stdout)
+        entry = shim.read_log(self.log)[-1]
+        self.assertEqual(entry["token"], "staging")
+        self.assertNotIn("s3cret", json.dumps(entry))
 
     def test_a_call_with_the_agent_token_carries_no_mark(self):
         self.run_shim("relish", ["apps"], RELIABURGER_STAGING_TOKEN="s3cret",

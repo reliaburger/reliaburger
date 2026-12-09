@@ -162,7 +162,8 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(argv[argv.index("--tools") + 1], "Bash,Skill")
         start = argv.index("--allowedTools") + 1
         allowed = argv[start:argv.index("--disallowedTools")]
-        self.assertEqual(allowed, ["Bash(relish *)", "mcp__reliaburger", "Skill"])
+        self.assertEqual(allowed, ["Bash(relish *)", "Bash(relish-staging *)",
+                                   "mcp__reliaburger", "Skill"])
         self.assertIn("--strict-mcp-config", argv)
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
         self.assertTrue((Path(argv[argv.index("--plugin-dir") + 1]) / ".mcp.json").is_file())

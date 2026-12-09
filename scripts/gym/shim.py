@@ -348,6 +348,15 @@ def install(bin_dir, real_relish, python=sys.executable):
         f'exec "{python}" "{os.path.abspath(__file__)}" "$@"\n'
     )
     script.chmod(0o755)
+    # `relish` with the sandbox's token, for the "slow under load"
+    # scenarios: Claude Code's `Bash(relish *)` rule doesn't match a
+    # command that expands `$RELIABURGER_STAGING_TOKEN`, and refuses it.
+    staging = bin_dir / "relish-staging"
+    staging.write_text(
+        "#!/bin/sh\n"
+        'exec "$(dirname "$0")/relish" --token "$RELIABURGER_STAGING_TOKEN" "$@"\n'
+    )
+    staging.chmod(0o755)
     return {"GYM_REAL_RELISH": str(real_relish)}
 
 

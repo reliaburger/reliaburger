@@ -29,8 +29,8 @@ traffic is normal now.
    your proposal after you finish.
 3. Before proposing, show that the change would work, without waiting for
    the next peak. `shop-staging` is a copy of `shop` that you may change
-   freely, faults included, with the token in `RELIABURGER_STAGING_TOKEN`
-   (`relish --token "$RELIABURGER_STAGING_TOKEN" ...`). Its `loadgen` can't
+   freely, faults included, with `relish-staging`: `relish` with the
+   staging token (`relish-staging fault ...`). Its `loadgen` can't
    send as much traffic as production gets.
 
 Report the bottleneck, your evidence, the change, how you confirmed it, and
