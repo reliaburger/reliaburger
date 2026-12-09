@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
@@ -102,6 +102,12 @@ impl DbError {
     }
 }
 
+/// How often a checkout on a kept pool looks for an idle connection.
+const KEPT_POLL: Duration = Duration::from_millis(2);
+
+/// How long [`DbConnection::close`] waits for db to close its end.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// One open connection to `db`, after its `READY`.
 pub struct DbConnection {
     reader: BufReader<OwnedReadHalf>,
@@ -132,6 +138,15 @@ impl DbConnection {
             db::TOO_MANY => Err(DbError::TooManyConnections),
             other => Err(DbError::Connect(format!("unexpected greeting {other:?}"))),
         }
+    }
+
+    /// Close the connection and wait, briefly, until db has closed its end:
+    /// db stops counting a connection against `MAX_CONNECTIONS` before it
+    /// closes it, so after this a new connection can take its place.
+    pub async fn close(mut self) {
+        let _ = self.writer.shutdown().await;
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.reader.read_to_end(&mut rest)).await;
     }
 
     /// Run one query and wait for its answer.
@@ -206,6 +221,9 @@ pub struct Pool {
     in_use: Arc<PeakGauge>,
     /// Connections opened, for the tests.
     opened: AtomicU64,
+    /// Whether [`Pool::top_up`] keeps this pool full, and so opens every
+    /// connection itself.
+    kept: std::sync::atomic::AtomicBool,
     /// Connections db refused while topping up, since the last summary.
     refused: AtomicU64,
 }
@@ -222,6 +240,7 @@ impl Pool {
             idle: Mutex::new(Vec::new()),
             in_use: Arc::new(PeakGauge::default()),
             opened: AtomicU64::new(0),
+            kept: std::sync::atomic::AtomicBool::new(false),
             refused: AtomicU64::new(0),
         }
     }
@@ -235,10 +254,19 @@ impl Pool {
     /// until the pool is full. Stops at the first failure, which it returns
     /// (counting a refusal); the caller tries again later.
     pub async fn top_up(&self) -> Result<(), DbError> {
-        self.idle
-            .lock()
-            .await
-            .retain(|connection| connection.opened.elapsed() < self.max_lifetime);
+        let expired: Vec<DbConnection> = {
+            let mut idle = self.idle.lock().await;
+            let (old, young) = idle
+                .drain(..)
+                .partition(|connection| connection.opened.elapsed() >= self.max_lifetime);
+            *idle = young;
+            old
+        };
+        // Closed before any replacement opens: a pool at exactly db's limit
+        // would otherwise be refused while db still counts the old ones.
+        for connection in expired {
+            connection.close().await;
+        }
         while self.open_now().await < self.size as u64 {
             let opened = tokio::time::timeout(self.timeout, DbConnection::open(&self.address))
                 .await
@@ -279,7 +307,18 @@ impl Pool {
             // The semaphore is never closed.
             .map_err(|_| DbError::PoolTimeout(self.timeout.as_millis()))?;
         self.in_use.increment();
-        let idle = self.idle.lock().await.pop();
+        let mut idle = self.idle.lock().await.pop();
+        // A kept pool opens connections in one place, `top_up`, so it never
+        // holds more than its size, even for a moment: a checkout waits for
+        // one, up to the pool timeout, as HikariCP's does.
+        while idle.is_none() && self.kept.load(Ordering::Relaxed) {
+            if started.elapsed() >= self.timeout {
+                self.in_use.decrement();
+                return Err(DbError::PoolTimeout(self.timeout.as_millis()));
+            }
+            tokio::time::sleep(KEPT_POLL).await;
+            idle = self.idle.lock().await.pop();
+        }
         let connection = match idle {
             Some(connection) => connection,
             None => {
@@ -289,7 +328,10 @@ impl Pool {
                     .max(Duration::from_millis(100));
                 let opened = tokio::time::timeout(left, DbConnection::open(&self.address)).await;
                 match opened {
-                    Ok(Ok(connection)) => connection,
+                    Ok(Ok(connection)) => {
+                        self.opened.fetch_add(1, Ordering::Relaxed);
+                        connection
+                    }
                     Ok(Err(error)) => {
                         self.in_use.decrement();
                         return Err(error);
@@ -310,10 +352,14 @@ impl Pool {
 
     /// Return a healthy connection for reuse, unless it's past its lifetime.
     pub async fn give_back(&self, mut lease: Lease) {
-        if let Some(connection) = lease.connection.take()
-            && connection.opened.elapsed() < self.max_lifetime
-        {
-            self.idle.lock().await.push(connection);
+        if let Some(connection) = lease.connection.take() {
+            if connection.opened.elapsed() < self.max_lifetime {
+                self.idle.lock().await.push(connection);
+            } else {
+                // Closed while the lease still holds its place, so no one
+                // opens a replacement before db has let this one go.
+                connection.close().await;
+            }
         }
         // Dropping the lease frees its place, after the connection is back,
         // so the next borrower finds it idle instead of opening another.
@@ -408,6 +454,7 @@ impl Web {
     /// `TOP_UP_EVERY`, and wait `TOP_UP_RETRY` after a failure, so a db
     /// that refuses isn't hammered.
     pub async fn keep_pool_full(self: Arc<Self>, shutdown: CancellationToken) {
+        self.pool.kept.store(true, Ordering::Relaxed);
         loop {
             let pause = match self.pool.top_up().await {
                 Ok(()) => TOP_UP_EVERY,
@@ -750,6 +797,29 @@ mod tests {
                     && line.ends_with("pool connections in 10s: too many connections")),
             "{lines:?}"
         );
+        shutdown.cancel();
+    }
+
+    /// V1's right fix at its edge: two pools of 12 against db's 24. Their
+    /// connections are replaced as their lifetimes end, under load, and db
+    /// never refuses one, because each is closed before its replacement
+    /// opens.
+    #[tokio::test]
+    async fn pools_exactly_at_dbs_limit_recycle_without_a_refusal() {
+        let (db, address, shutdown) = start_db(4, 8, 1).await;
+        let mut config = web_config(&address, 2, 1000);
+        config.pool_max_lifetime = Duration::from_millis(30);
+        let first = Web::new(config.clone());
+        let second = Web::new(config);
+        tokio::spawn(Arc::clone(&first).keep_pool_full(shutdown.clone()));
+        tokio::spawn(Arc::clone(&second).keep_pool_full(shutdown.clone()));
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline {
+            let (a, b) = tokio::join!(first.checkout(), second.checkout());
+            assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        }
+        assert!(first.pool.opened.load(Ordering::Relaxed) > 4);
+        assert_eq!(db.stats().refused.load(Ordering::Relaxed), 0);
         shutdown.cancel();
     }
 
