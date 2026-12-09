@@ -14,6 +14,7 @@ expression: view
     "memory": "536870912",
     "env": {
       "PGPASSWORD": "[redacted]",
+      "POOL_SIZE": "5",
       "VAULT": "PROVIDER[vault:kv/pg]"
     },
     "namespace": "pg",
@@ -26,6 +27,7 @@ expression: view
     "memory": "536870912",
     "env": {
       "PGPASSWORD": "[redacted]",
+      "POOL_SIZE": "5",
       "VAULT": "PROVIDER[vault:kv/pg]"
     },
     "namespace": "pg",
@@ -34,5 +36,10 @@ expression: view
   "redacted": [
     "spec.env.PGPASSWORD",
     "declared.env.PGPASSWORD"
-  ]
+  ],
+  "reasons": {
+    "declared.env.PGPASSWORD": "secret_name",
+    "spec.env.PGPASSWORD": "secret_name"
+  },
+  "mode": "secrets"
 }

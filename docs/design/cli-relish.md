@@ -565,6 +565,7 @@ relish status --check               # Exit 1 on DEGRADED, 2 on DOWN; no answer: 
 relish apps                         # One row per app (state, ready, restarts, nodes, age), problems first
 relish apps <app>                   # That app's instances (node, state, PID, restarts, age) and why any isn't running
 relish apps --instances             # Every instance of every app
+relish apps <app> --spec            # The spec the cluster runs, env values and secrets redacted (#2792)
 relish apps --namespace <ns> --unhealthy --node <node>  # Narrow the list
 relish apply <path>                 # Apply a TOML config file or directory
 relish apply -f <path-or-https-url> # Same; also takes Kubernetes YAML (imported in memory)
@@ -893,6 +894,18 @@ APP NAMESPACE STATE PID RESTARTS AGE`, then the same reasons in full), and
 `--instances` lists every instance of every app that way. A node that didn't
 answer is a warning on stderr. `-o json` prints the rows, or with `NAME` or
 `--instances` the instance records.
+
+`relish apps NAME --spec` prints the app's spec instead (#2792), from `GET
+/v1/apps/{app}/{namespace}/spec` (#1322), which any token may read: the spec
+the cluster runs, as the TOML `relish apply` reads, and the declared one when
+it differs, under a comment that counts the values left out. Every env value
+except a provider reference, every inline config file and every secret the
+redaction rules find in a command line reads `[redacted]`; the leader redacts
+before it answers. `-o json` prints the API's answer, whose `redacted` lists
+each path. `relish agent spec NAME` is the same read in the agent envelope.
+It exists because a read-only agent asked about an app's configuration had no
+command for it, and reached for `relish exec APP -- env`, which a read-only
+token can't run.
 
 **`relish nodes`**
 
@@ -1233,6 +1246,38 @@ contract with separate `critical`, `warnings`, `unknown`, and `ok` lists.
 
 The key differentiator: `wtf` doesn't just enumerate problems. It correlates them with recent events, identifies likely root causes, and suggests specific remediation. For example, it links a crashlooping app to a recent deploy and shows the relevant log line, saving the operator from running `logs`, `events`, and `history` separately.
 
+Findings that share a cause say so rather than stand side by side (#2809).
+When a node is dead or suspect, every app finding that follows from it
+(`replicas-unknown`, `unschedulable`, `under-replicated`, `volume-home-away`,
+`no-backends` for an app with a placement on that node) keeps its id and
+gains a `cause`: the
+`node-dead` finding's id and resource, and a `relation` (`pinned` when the
+scheduler's reason is that no live node has the app's required labels,
+`no_other_placement` for any other reason, `volume_home`, or
+`awaiting_replacement` when the scheduler hasn't given up yet). Its details
+end with a sentence naming the node, and its suggestion starts with the
+node, except `replicas-unknown`'s (#2826), which name it already. The `node-dead` finding lists the apps in `strands`. Within each
+severity, a finding with a cause sorts after every finding without one, so
+the node outranks its symptoms. The pass (`src/relish/wtf/causes.rs`) runs
+after every check, over their findings, and reads the scheduler's
+`Unschedulable` value rather than its sentence. It sits outside
+`diagnose.rs` so each finding id stays in exactly one function there, which
+is how `relish agent explain` finds where an id is decided. `relish agent diagnose` carries `cause` and `strands` on each
+finding, gives a caused finding `relish nodes --unhealthy` as its first next
+step, and starts the answer's `next` with the node that causes the most.
+
+The agent answers that carry text an app wrote (`relish agent logs`,
+`timeline`, `context` and `diagnose`) replace its IP addresses after its
+secrets (#2810). One `Redactor` per answer maps each address to the name of
+the cluster node it belongs to (from `/v1/cluster/nodes`, gossip and API
+addresses; an address two nodes share isn't mapped) or to a per-answer alias,
+`ipv4-N` or `ipv6-N`. Loopback and unspecified addresses stay. Each answer
+reports a `redactions` map of rule to count: the secret rules, and
+`ipv4_address`, `ipv6_address` and `node_address`, as the report's manifest
+names them. The detector is the one `relish agent report` uses, so the
+two agree on what an address is. The human `relish logs` and `relish
+timeline` show addresses unchanged.
+
 `--app <app>` scopes the check to a single app for deeper, faster diagnosis. `--watch` runs continuously with 30-second refresh -- useful during deploys or incidents.
 
 Exit codes: 0 (all observed checks OK), 1 (criticals found), 3 (warnings or
@@ -1363,6 +1408,9 @@ app is placed on or that it's stopped, from its copy of the desired state,
 limit is `timeout_seconds`, held between 1 s and five minutes; without one it's
 five minutes. `relish test` asks for at most 55 s (#2128). The MCP server and
 `relish agent` use this path, and `relish -o json exec` refuses `-i` and `-t`.
+Both paths need a Deployer token with the `exec` permission on the app, which
+`relish exec --help` says, pointing a read-only caller at `relish apps NAME
+--spec` for the app's configuration.
 
 **A session (a person at a terminal, #710).** `relish exec` without `-o`
 opens a WebSocket:

@@ -137,10 +137,13 @@ pub(super) async fn ui_logout_handler(
 /// rollup the summary, `relish apps` and `relish status` use, so an app
 /// can't read `degraded` in one place and something else here. The
 /// statuses come from every node or the call fails, so no node is
-/// unanswered; findings are `wtf`'s, which Brioche doesn't run.
+/// unanswered; findings are `wtf`'s, which Brioche doesn't run. Replicas
+/// placed on an `unreachable` node may still run, so they make a short app
+/// `unknown` and are listed with their last-known node (#2835).
 pub(super) fn statuses_to_dashboard_apps(
     statuses: &[InstanceStatus],
     desired: &[crate::bun::diagnostics::DesiredAppEvidence],
+    unreachable: &std::collections::BTreeMap<String, Option<u64>>,
 ) -> Vec<DashboardApp> {
     let mut running: std::collections::BTreeMap<(&str, &str), usize> =
         std::collections::BTreeMap::new();
@@ -159,10 +162,11 @@ pub(super) fn statuses_to_dashboard_apps(
                 .get(&(app.namespace.as_str(), app.app.as_str()))
                 .copied()
                 .unwrap_or(0);
+            let unseen = crate::bun::summary::unseen_replicas(&app.placements, unreachable);
             let state = crate::bun::summary::app_state(
                 app.desired_replicas,
                 u32::try_from(instances_running).unwrap_or(u32::MAX),
-                0,
+                unseen.iter().map(|replicas| replicas.replicas).sum(),
                 false,
                 false,
             );
@@ -172,6 +176,7 @@ pub(super) fn statuses_to_dashboard_apps(
                 instances_running,
                 instances_desired: app.desired_replicas as usize,
                 state: state.word().to_string(),
+                unseen,
             }
         })
         .collect();
@@ -186,11 +191,13 @@ pub(super) fn statuses_to_dashboard_apps(
 pub(super) async fn gather_dashboard_apps(
     state: &ApiState,
     directory: Option<&LeaderDirectory>,
+    known: Option<&KnownMembers>,
     auth: Option<&crate::sesame::auth::AuthContext>,
 ) -> Result<Vec<DashboardApp>, String> {
-    let (statuses, mut desired) = tokio::try_join!(
+    let (statuses, mut desired, unreachable) = tokio::try_join!(
         cluster_statuses(state),
-        gather_desired_apps(state, DesiredAppsSource::Caller(directory))
+        gather_desired_apps(state, DesiredAppsSource::Caller(directory)),
+        async { Ok::<_, String>(unreachable_members(state, known).await) },
     )?;
     let visible = |app: &str, namespace: &str| {
         crate::sesame::auth::authorize_scoped(auth, app, namespace).is_ok()
@@ -201,7 +208,29 @@ pub(super) async fn gather_dashboard_apps(
         .map(|row| row.instance)
         .filter(|instance| visible(&instance.app_name, &instance.namespace))
         .collect();
-    Ok(statuses_to_dashboard_apps(&statuses, &desired))
+    Ok(statuses_to_dashboard_apps(
+        &statuses,
+        &desired,
+        &unreachable,
+    ))
+}
+
+/// The members gossip calls suspect or dead, each with since when it has
+/// been unreachable, read now from the member list `/v1/cluster/nodes`
+/// serves. Empty when the members can't be listed: the dashboard then
+/// reads a replica it can't see as missing, as it did before (#2835).
+pub(super) async fn unreachable_members(
+    state: &ApiState,
+    known: Option<&KnownMembers>,
+) -> std::collections::BTreeMap<String, Option<u64>> {
+    // A standalone node has no peers to lose.
+    if state.membership.is_none() {
+        return std::collections::BTreeMap::new();
+    }
+    super::summary::cluster_members(state, known)
+        .await
+        .map(|members| crate::bun::summary::unreachable_nodes(&members))
+        .unwrap_or_default()
 }
 
 /// Build the dashboard data from current agent state: the cluster
@@ -215,7 +244,7 @@ pub(super) async fn gather_dashboard_data(
 ) -> DashboardData {
     let (summary, apps, alerts, nodes) = tokio::join!(
         super::summary::gather_cluster_summary(state, auth, sources),
-        gather_dashboard_apps(state, sources.directory, auth),
+        gather_dashboard_apps(state, sources.directory, sources.known, auth),
         firing_dashboard_alerts(state, auth),
         gather_dashboard_nodes(state, auth),
     );
@@ -372,14 +401,16 @@ pub(super) async fn app_detail_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     directory: Option<axum::Extension<LeaderDirectory>>,
+    known: Option<axum::Extension<KnownMembers>>,
     Path((app, namespace)): Path<(String, String)>,
 ) -> Response {
     if let Err(resp) = crate::sesame::auth::authorize_scoped(auth.as_deref(), &app, &namespace) {
         return resp;
     }
-    let (rows, desired) = match tokio::try_join!(
+    let (rows, desired, unreachable) = match tokio::try_join!(
         cluster_statuses(&state),
-        gather_desired_apps(&state, DesiredAppsSource::Caller(directory.as_deref()))
+        gather_desired_apps(&state, DesiredAppsSource::Caller(directory.as_deref())),
+        async { Ok::<_, String>(unreachable_members(&state, known.as_deref()).await) },
     ) {
         Ok(result) => result,
         Err(error) => return unavailable_response(error),
@@ -389,12 +420,12 @@ pub(super) async fn app_detail_handler(
         .map(|row| row.instance)
         .filter(|instance| instance.app_name == app && instance.namespace == namespace)
         .collect();
-    let summary = statuses_to_dashboard_apps(&instances, &desired)
+    let summary = statuses_to_dashboard_apps(&instances, &desired, &unreachable)
         .into_iter()
         .find(|row| row.name == app && row.namespace == namespace);
-    let (overall_state, desired_instances) = summary
-        .map(|row| (row.state, row.instances_desired))
-        .unwrap_or_else(|| ("unknown".to_string(), 0));
+    let (overall_state, desired_instances, unseen) = summary
+        .map(|row| (row.state, row.instances_desired, row.unseen))
+        .unwrap_or_else(|| ("unknown".to_string(), 0, Vec::new()));
     let blocked =
         desired
             .iter()
@@ -417,7 +448,7 @@ pub(super) async fn app_detail_handler(
             .apps
             .iter()
             .find(|(id, _)| id.name == app && id.namespace == namespace)
-            .map(|(_, spec)| safe_env(&spec.env))
+            .map(|(_, spec)| safe_env(&spec.env, state.static_capabilities.spec_redaction))
             .unwrap_or_default()
     } else {
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -437,7 +468,7 @@ pub(super) async fn app_detail_handler(
         })
         .await;
         match result {
-            Ok(Ok(Some(spec))) => safe_env(&spec.env),
+            Ok(Ok(Some(spec))) => safe_env(&spec.env, state.static_capabilities.spec_redaction),
             Ok(Ok(None)) => Vec::new(),
             Ok(Err(error)) => return unavailable_response(error.to_string()),
             Err(_) => return unavailable_response("app configuration query timed out".to_string()),
@@ -470,6 +501,7 @@ pub(super) async fn app_detail_handler(
         namespace,
         state: overall_state,
         blocked,
+        unseen,
         desired_instances,
         instances,
         env,
@@ -591,9 +623,17 @@ pub(super) async fn gitops_handler(State(state): State<ApiState>) -> Response {
 pub(super) async fn fragment_apps_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     directory: Option<axum::Extension<LeaderDirectory>>,
+    known: Option<axum::Extension<KnownMembers>>,
     State(state): State<ApiState>,
 ) -> Response {
-    match gather_dashboard_apps(&state, directory.as_deref(), auth.as_deref()).await {
+    match gather_dashboard_apps(
+        &state,
+        directory.as_deref(),
+        known.as_deref(),
+        auth.as_deref(),
+    )
+    .await
+    {
         Ok(apps) => html_response(fragments::render_apps_table_fragment(&apps)),
         Err(error) => unavailable_response(error),
     }
@@ -736,7 +776,11 @@ pub(super) async fn app_env_handler(
     })
     .await
     {
-        Ok(Some(spec)) => Json(safe_env(&spec.env)).into_response(),
+        Ok(Some(spec)) => Json(safe_env(
+            &spec.env,
+            state.static_capabilities.spec_redaction,
+        ))
+        .into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "app not found"})),

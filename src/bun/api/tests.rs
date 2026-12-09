@@ -9526,6 +9526,48 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
     assert_eq!(homes(&retired)[0].1, ["node-1".to_string()]);
 }
 
+/// #2835: `ledger` is pinned to node-3, which gossip calls dead. Its
+/// replica may still run there, so the dashboard calls it unknown and
+/// names the node it was last on, as the summary does, not down.
+#[test]
+fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
+    let ledger = crate::bun::diagnostics::DesiredAppEvidence {
+        owner: None,
+        app: "ledger".into(),
+        namespace: "default".into(),
+        desired_replicas: 1,
+        scheduled_replicas: 0,
+        placements: std::collections::BTreeMap::from([("node-3".to_string(), 1)]),
+        service_port: None,
+        blocked: None,
+        volume_home_away: None,
+        unschedulable: Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        }),
+        rollout_failed: None,
+        volume_homes: Vec::new(),
+    };
+    let unreachable =
+        std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
+    let rows = statuses_to_dashboard_apps(&[], std::slice::from_ref(&ledger), &unreachable);
+    assert_eq!(rows[0].state, "unknown");
+    assert_eq!(
+        rows[0].unseen,
+        [crate::bun::summary::UnseenReplicas {
+            node: "node-3".to_string(),
+            replicas: 1,
+            since_unix_ms: Some(1_800_000_000_000),
+        }]
+    );
+
+    // Placed on a node that's alive and not running there, it's down.
+    let rows = statuses_to_dashboard_apps(&[], &[ledger], &Default::default());
+    assert_eq!(rows[0].state, "down");
+    assert!(rows[0].unseen.is_empty());
+}
+
 #[test]
 fn dashboard_states_come_from_the_shared_app_rollup() {
     let mut running: InstanceStatus = serde_json::from_value(serde_json::json!({
@@ -9566,7 +9608,11 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             volume_homes: Vec::new(),
         },
     ];
-    let rows = statuses_to_dashboard_apps(&[running.clone(), failed.clone()], &desired);
+    let rows = statuses_to_dashboard_apps(
+        &[running.clone(), failed.clone()],
+        &desired,
+        &Default::default(),
+    );
     let web = rows.iter().find(|row| row.name == "web").unwrap();
     assert_eq!((web.instances_running, web.instances_desired), (1, 3));
     assert_eq!(web.state, "degraded", "the word relish apps and status use");
@@ -9582,7 +9628,11 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     second.id = "web-2".into();
     let mut third = running.clone();
     third.id = "web-3".into();
-    let rows = statuses_to_dashboard_apps(&[running.clone(), second, third, failed], &desired);
+    let rows = statuses_to_dashboard_apps(
+        &[running.clone(), second, third, failed],
+        &desired,
+        &Default::default(),
+    );
     assert_eq!(
         rows.iter().find(|row| row.name == "web").unwrap().state,
         "running"
@@ -9591,7 +9641,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     // An app that wants no replicas is stopped.
     let mut stopped = desired.clone();
     stopped[1].desired_replicas = 0;
-    let rows = statuses_to_dashboard_apps(&[running.clone()], &stopped);
+    let rows = statuses_to_dashboard_apps(&[running.clone()], &stopped, &Default::default());
     assert_eq!(
         rows.iter().find(|row| row.name == "pending").unwrap().state,
         "stopped"
@@ -9605,14 +9655,14 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
         current: 1,
         limit: 1,
     });
-    let rows = statuses_to_dashboard_apps(&[running.clone()], &quota_blocked);
+    let rows = statuses_to_dashboard_apps(&[running.clone()], &quota_blocked, &Default::default());
     assert_eq!(
         rows.iter().find(|row| row.name == "pending").unwrap().state,
         "down"
     );
 
     running.state = "stopped".into();
-    let rows = statuses_to_dashboard_apps(&[running], &desired);
+    let rows = statuses_to_dashboard_apps(&[running], &desired, &Default::default());
     assert_eq!(
         rows.iter()
             .find(|row| row.name == "web")
@@ -13547,6 +13597,106 @@ async fn a_follower_passes_on_its_leaders_spec_read_404() {
         reply.contains(r#"no app \"web\" in namespace \"default\""#),
         "{reply}"
     );
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #2857: strictest wins. A follower set to `spec_redaction = "all"`
+/// passing on a leader's answer made in the default mode hides the plain
+/// config the leader showed, and says which mode it applied.
+#[tokio::test]
+async fn a_strict_follower_hides_plain_config_its_lenient_leader_showed() {
+    let config = crate::config::Config::parse(
+        "[app.web]\nimage = 'web:v1'\n[app.web.env]\nPOOL_SIZE = '5'\nDB_PASSWORD = 'hunter2'\n",
+    )
+    .unwrap();
+    let id = crate::meat::AppId::new("web", "default");
+    let mut desired = crate::council::types::DesiredState::default();
+    desired.apps.insert(id.clone(), config.app["web"].clone());
+    let lenient = crate::bun::spec_read::app_spec_view(
+        &desired,
+        &id,
+        crate::bun::spec_read::SpecRedaction::Secrets,
+    )
+    .unwrap();
+    assert_eq!(
+        lenient.spec.env["POOL_SIZE"],
+        crate::config::EnvValue::Plain("5".into())
+    );
+    let leader = Router::new().route(
+        "/v1/apps/{app}/{namespace}/spec",
+        axum::routing::get(move || {
+            let lenient = lenient.clone();
+            async move { Json(lenient) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, leader).await.unwrap() });
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let nodes = three_council_nodes().await;
+    let (commands, _receiver) = mpsc::channel(4);
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = vec![admin];
+    let follower = router_with_upgrade(
+        commands,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(nodes[1].clone()),
+        Some(store),
+        Some("internal".into()),
+        None,
+        None,
+        None,
+        None,
+        port,
+        None,
+        None,
+        None,
+        "default".to_string(),
+        None,
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        crate::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        crate::bun::capabilities::StaticCapabilities {
+            spec_redaction: crate::bun::spec_read::SpecRedaction::All,
+            ..Default::default()
+        },
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/apps/web/default/spec",
+        &admin_key,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let view: crate::bun::spec_read::AppSpecView = serde_json::from_str(&reply).unwrap();
+    assert_eq!(view.mode, crate::bun::spec_read::SpecRedaction::All);
+    assert_eq!(
+        view.spec.env["POOL_SIZE"],
+        crate::config::EnvValue::Plain(crate::redact::REDACTED.into())
+    );
+    assert_eq!(
+        view.reasons["spec.env.POOL_SIZE"],
+        crate::bun::spec_read::RedactionReason::Strict
+    );
+    assert!(!reply.contains("hunter2"), "{reply}");
     for node in nodes {
         node.shutdown().await.unwrap();
     }

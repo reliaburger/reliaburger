@@ -234,6 +234,7 @@ pub(super) async fn proposal_create_handler(
     let context = crate::proposal::build::BuildContext {
         history_target: rollback_history_target(&state, &desired, &request).await,
         fault,
+        spec_redaction: state.static_capabilities.spec_redaction,
     };
     let built = {
         let author = author.clone();

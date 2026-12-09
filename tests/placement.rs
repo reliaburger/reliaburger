@@ -2309,6 +2309,13 @@ async fn an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable() 
         std::collections::BTreeMap::from([("k3".to_string(), 1)])
     );
 
+    // `relish inspect` doesn't call it unplaced either (#2835).
+    let inspection = reliaburger::relish::inspect::collect(&n1.client, "ledger")
+        .await
+        .expect("inspect collects through k1");
+    let rendered = reliaburger::relish::inspect::render(&inspection);
+    assert!(!rendered.contains("Unplaced:"), "{rendered}");
+
     // `wtf` (and so `agent context`) never calls it unplaceable. Here k3's
     // Bun API still answers relish through k1's relay, since the partition
     // cuts gossip and Raft only, so `wtf` may see the replica running and
@@ -2662,6 +2669,177 @@ async fn authenticated_node_kill_fails_and_restores_a_real_cluster_member() {
         "{} did not rejoin after node fault reversal",
         target.name
     );
+
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
+/// #2809: when a node dies, the app pinned to it also reports
+/// `replicas-unknown` (#2826), `unschedulable` or `under-replicated`, and
+/// `no-backends`, beside the node's `node-dead`.
+/// `relish wtf` relates them: the node's finding names the app it strands,
+/// ranks above every finding it causes, and each of the app's findings
+/// names the node as its cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node node-failure acceptance; run with make test-cluster"]
+async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
+    use reliaburger::mustard::state::NodeState;
+    use reliaburger::relish::wtf;
+    use reliaburger::smoker::types::{FaultRequest, FaultType};
+
+    let auth = NodeFaultAuth::admin("cause-admin");
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let setup = |zone: &str| NodeSetup {
+        labels: [("zone".to_string(), zone.to_string())].into(),
+        // The leader gives up the dead node's placement soon, so the
+        // scheduler records the pinned app as unschedulable.
+        stale_node_grace: Some(Duration::from_secs(5)),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with(
+        "c1",
+        base,
+        vec![],
+        &shutdown,
+        Some(auth.clone()),
+        setup("a"),
+    )
+    .await;
+    let n2 = start_node_with(
+        "c2",
+        base + 4,
+        vec![local(base)],
+        &shutdown,
+        Some(auth.clone()),
+        setup("a"),
+    )
+    .await;
+    let n3 = start_node_with(
+        "c3",
+        base + 8,
+        vec![local(base)],
+        &shutdown,
+        Some(auth),
+        setup("c"),
+    )
+    .await;
+    let nodes = [&n1, &n2, &n3];
+    let converged = wait_until(Duration::from_secs(30), || {
+        nodes.iter().all(|observer| {
+            ["c1", "c2", "c3"]
+                .iter()
+                .all(|target| peer_state(observer, target) == Some(NodeState::Alive))
+        })
+    })
+    .await;
+    assert!(converged, "cluster never fully converged to Alive");
+    let voters_ready = wait_until(Duration::from_secs(60), || {
+        council_membership_settled(&nodes, 3)
+    })
+    .await;
+    assert!(voters_ready, "council never settled on three voters");
+
+    // Pinned to zone c: only c3 can run it.
+    let pinned = r#"
+        [app.api]
+        image = "app:v1"
+        command = ["sleep", "600"]
+
+        [app.api.placement]
+        required = ["zone=c"]
+    "#;
+    assert_eq!(apply_until_live(&n1, &nodes, pinned, "api").await, ["c3"]);
+
+    // c3 dies: its cluster transports close and its containers go.
+    let request = FaultRequest {
+        workload: Default::default(),
+        task_index: None,
+        fault_type: FaultType::NodeKill {
+            kill_containers: true,
+        },
+        target_service: String::new(),
+        namespace: None,
+        target_instance: None,
+        target_node: Some("c3".to_string()),
+        duration: Duration::from_secs(120),
+        injected_by: String::new(),
+        reason: Some("#2809 acceptance".to_string()),
+        include_leader: true,
+        override_safety: false,
+        acknowledged: true,
+    };
+    // c1 survives, so it sends the fault and asks wtf afterwards.
+    let observer = &n1;
+    inject_node_fault_once_council_settles(observer, &request)
+        .await
+        .expect("the node fault reaches c3");
+    let failed = wait_until(Duration::from_secs(30), || {
+        peer_state(&n1, "c3") != Some(NodeState::Alive)
+            && peer_state(&n2, "c3") != Some(NodeState::Alive)
+    })
+    .await;
+    assert!(failed, "c1 and c2 still see c3 alive");
+
+    // Ask wtf until the app's findings are tied to the node.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let report = loop {
+        let latest = match wtf::collect(&observer.client, None).await {
+            Ok(inputs) => Some(wtf::diagnose(&inputs)),
+            Err(_) => None,
+        };
+        let related = latest.as_ref().is_some_and(|report| {
+            report.critical.iter().any(|finding| {
+                finding.id == "node-dead"
+                    && finding.affected_resource == "node.c3"
+                    && finding.strands == ["app.api/default"]
+            })
+        });
+        if related {
+            break latest.unwrap();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wtf never named c3 as the cause of api's findings: {latest:#?}"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+
+    let findings: Vec<&wtf::WtfFinding> = report.critical.iter().chain(&report.warnings).collect();
+    let app_findings: Vec<&&wtf::WtfFinding> = findings
+        .iter()
+        .filter(|finding| finding.affected_resource == "app.api/default")
+        .collect();
+    assert!(!app_findings.is_empty(), "{report:#?}");
+    for finding in &app_findings {
+        let Some(cause) = finding.cause.as_ref() else {
+            panic!("{} on api names no cause: {report:#?}", finding.id);
+        };
+        assert_eq!(cause.id, "node-dead");
+        assert_eq!(cause.affected_resource, "node.c3");
+        if finding.id == "unschedulable" {
+            assert_eq!(cause.relation, wtf::CauseRelation::Pinned, "{report:#?}");
+        }
+    }
+    let node_dead = report
+        .critical
+        .iter()
+        .position(|finding| finding.id == "node-dead")
+        .unwrap();
+    for (index, finding) in report.critical.iter().enumerate() {
+        if finding.cause.is_some() {
+            assert!(
+                index > node_dead,
+                "{} ranks above its cause: {report:#?}",
+                finding.id
+            );
+        }
+    }
 
     shutdown.cancel();
     for node in nodes {

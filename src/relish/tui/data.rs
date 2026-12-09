@@ -273,6 +273,7 @@ impl DataProvider for MockDataProvider {
                 namespace: namespace.to_string(),
                 history: Vec::new(),
                 warnings: Vec::new(),
+                spec_redaction: Default::default(),
             }))
     }
     async fn app_metrics(

@@ -36,13 +36,22 @@ use crate::relish::agent::{self, CommandName};
 pub struct Exclusion {
     /// The command as a caller types it after `relish agent`.
     pub command: &'static str,
-    /// Why it isn't safe to hand to an agent through MCP.
+    /// Why it isn't offered: it isn't safe to hand to an agent through
+    /// MCP, or `tools/list` already holds its answer.
     pub why: &'static str,
 }
 
 /// The commands `relish mcp` never offers. Naming them here means none
 /// becomes a tool by accident, whatever its `data` schema.
 pub const EXCLUDED: &[Exclusion] = &[
+    // Every tool's output schema is its command's `data` schema, so a
+    // client has them all from `tools/list`. As a tool, `schema` cost each
+    // turn about 850 bytes, most of it the enum of every command (#2792's
+    // token trim).
+    Exclusion {
+        command: "schema",
+        why: "repeats what each tool's outputSchema in tools/list already holds",
+    },
     Exclusion {
         command: "source extract",
         why: "writes the source tree into a local directory",
@@ -602,13 +611,15 @@ pub const MAX_BYTES_CEILING: usize = 128 * 1024;
 /// The argument that carries a call's budget.
 const MAX_BYTES: &str = "max_bytes";
 
-/// `max_bytes`'s description in every tool's input schema. The CLI's says
-/// which default each command has, which `relish mcp` doesn't use, and at
-/// about 200 bytes in each of 14 tools it was a quarter of what a model
-/// read of the tool list every turn (#1687). The schema's `default`,
-/// `minimum` and `maximum` carry the numbers.
-const BUDGET_DESCRIPTION: &str =
-    "Largest answer in bytes; a bigger one is trimmed and marked `truncated`";
+/// What `max_bytes` means, said once in the server's instructions rather
+/// than in every tool's input schema. The CLI's description says which
+/// default each command has, which `relish mcp` doesn't use; at about 200
+/// bytes in each of 14 tools it was a quarter of what a model read of the
+/// tool list every turn (#1687), and the short one that replaced it still
+/// cost 1 KiB a turn. The schema's `default`, `minimum` and `maximum` carry
+/// the numbers.
+pub const BUDGET_DESCRIPTION: &str =
+    "max_bytes caps an answer's size; a bigger one is trimmed and marked `truncated`";
 
 /// Why a [`Selection`] can't be served.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -680,7 +691,7 @@ impl ToolSpec {
         if let Some(Value::Object(properties)) = schema.get_mut("properties")
             && let Some(Value::Object(property)) = properties.get_mut(MAX_BYTES)
         {
-            property.insert("description".into(), json!(BUDGET_DESCRIPTION));
+            property.remove("description");
             property.insert("default".into(), json!(budget));
             property.insert("minimum".into(), json!(agent::MIN_MAX_BYTES));
             property.insert("maximum".into(), json!(MAX_BYTES_CEILING));

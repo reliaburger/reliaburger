@@ -386,9 +386,19 @@ fn render_short(report: &WtfReport) -> String {
         for finding in findings {
             let _ = write!(
                 output,
-                "\n{label} [{}] {} ({})\n  next: {}",
-                finding.id, finding.title, finding.affected_resource, finding.suggestion
+                "\n{label} [{}] {} ({})",
+                finding.id, finding.title, finding.affected_resource
             );
+            // #2809: a symptom says what it follows from, so the reader
+            // starts with the cause.
+            if let Some(cause) = &finding.cause {
+                let _ = write!(
+                    output,
+                    "\n  caused by: [{}] {}",
+                    cause.id, cause.affected_resource
+                );
+            }
+            let _ = write!(output, "\n  next: {}", finding.suggestion);
         }
     }
     for unknown in &report.unknown {
@@ -564,6 +574,8 @@ mod tests {
             suggestion: "inspect council".to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
         report.unknown.push(WtfUnknown {
             source: "events".to_string(),
@@ -650,6 +662,8 @@ mod tests {
                 message: "exit code 1".to_string(),
             }],
             affected_resource: "app.api/default".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
         for (node, percent) in [("node-1", "88.0"), ("node-2", "90.5")] {
             report.warnings.push(WtfFinding {
@@ -661,6 +675,8 @@ mod tests {
                 ),
                 correlated_events: Vec::new(),
                 affected_resource: format!("node.{node}"),
+                cause: None,
+                strands: Vec::new(),
             });
         }
         report.unknown.push(WtfUnknown {
@@ -693,6 +709,35 @@ mod tests {
     #[test]
     fn short_lists_only_what_is_not_ok_with_its_next_step() {
         insta::assert_snapshot!(human(&mixed_report(), WtfView::Short));
+    }
+
+    /// #2809: `--short` says what a symptom follows from.
+    #[test]
+    fn short_names_a_findings_cause() {
+        let mut report = report();
+        report.critical.push(WtfFinding {
+            id: "no-backends".to_string(),
+            title: "service api/default has no healthy backends".to_string(),
+            details: Vec::new(),
+            suggestion: "start with node node-3".to_string(),
+            correlated_events: Vec::new(),
+            affected_resource: "app.api/default".to_string(),
+            cause: Some(crate::relish::wtf::WtfCause {
+                id: "node-dead".to_string(),
+                affected_resource: "node.node-3".to_string(),
+                relation: crate::relish::wtf::CauseRelation::Pinned,
+            }),
+            strands: Vec::new(),
+        });
+        let short = human(&report, WtfView::Short);
+        assert!(
+            short.contains(
+                "CRITICAL [no-backends] service api/default has no healthy backends \
+                 (app.api/default)\n  caused by: [node-dead] node.node-3\n  next: start with \
+                 node node-3"
+            ),
+            "{short}"
+        );
     }
 
     #[test]
