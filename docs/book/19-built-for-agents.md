@@ -6977,6 +6977,141 @@ scenario that needs neither doesn't pay for them: the add-ons are flags on
 the reset, and only the scenarios that ask for them (`addons = [...]`) set
 them.
 
+### A shop with a knee
+
+Every scenario so far asks an agent to find something broken. Real
+incidents often have nothing broken at all. Checkout gets slow every day at
+peak, everything reads healthy, and by the time someone looks, the peak has
+passed. The next round of the benchmark (Design 2 of #1679, "slow under
+load") asks for three things: name the bottleneck, propose the fix without
+touching production, and show the fix works, in a staging copy that can't
+reach production's traffic. That last part is where a platform's tools
+should matter, so it's what we score hardest
+([the plan](../plans/2026-12-09-plan-gym-slow-under-load.md)).
+
+For that we need an app that gets slow in a predictable place. Postgres and
+a stock web framework would be realistic, and their knee would wander from
+run to run, which five runs per cell can't afford. So `testapp` grew three
+more modes, `shop-db`, `shop-web` and `loadgen`, set up entirely by
+environment variables so the same image runs unchanged on Reliaburger and
+on k3s:
+
+- `shop-db` speaks a one-line protocol (`READY`, then `Q` and `OK`). Past
+  `MAX_CONNECTIONS` it greets a client with `ERR too many connections` and
+  hangs up, as Postgres does. A query waits for one of `MAX_ACTIVE` slots,
+  then burns `QUERY_CPU_MS` of real CPU and waits `QUERY_WAIT_MS` of
+  pretend I/O while holding its slot.
+- `shop-web` answers `GET /checkout` with a few queries through a pool of
+  `POOL_SIZE` persistent connections, then some rendering CPU.
+- `loadgen` sends traffic on a compressed day: `60rps; at 120s ramp to
+  200rps over 30s; hold 180s; back to 60rps`.
+
+Every mode serves the same Prometheus metrics on both platforms and logs a
+summary every ten seconds. web's line is deliberately the one an engineer
+would trust and shouldn't: its "db p99" runs from asking for a connection
+to the query's answer, so when the pool is the bottleneck it blames the
+database.
+
+```text
+web: 10s: 1998 req, p50 31 ms, p99 2140 ms, 503s 37; db p99 2090 ms (pool wait p99 2050 ms); pool 5/5 busy
+db: 10s: 5990 queries, active max 10/20, queue max 0, service p99 21 ms, connections 10/24
+```
+
+db's own line says otherwise: twenty slots, half of them used, nothing
+queued, 21 ms a query.
+
+**A semaphore is a pool.** The pool is the most interesting twenty lines.
+Tokio's `Semaphore` hands out a fixed number of permits, and holding one is
+holding a place in the pool. Waiters are served first come, first served,
+which is what HikariCP and Go's `database/sql` do too, so past the knee a
+request's wait is the whole queue ahead of it. The connection itself lives
+in a `Lease` with the permit:
+
+```rust
+pub struct Lease {
+    connection: Option<DbConnection>,
+    in_use: Arc<PeakGauge>,
+    // Declared last so it drops last: a dropped lease closes its
+    // connection before its place frees, so the next borrower can't open a
+    // new one while db still counts the old one against MAX_CONNECTIONS.
+    _permit: OwnedSemaphorePermit,
+}
+```
+
+Dropping a lease without handing it back closes its connection, which is
+exactly what a failed query should do: whatever state that connection is
+in, nobody wants it back. The order things happen in then matters. Rust
+runs a struct's own `Drop` first, then drops its fields in the order
+they're declared, and that order is a promise of the language, not an
+accident of the compiler. So the gauge goes down, the connection closes,
+and only then does the permit go, and with it the place. Declare the permit
+first and a waiting request could open a fresh connection while db still
+counts the old one, and at a tight `MAX_CONNECTIONS` get refused for it.
+Handing a lease back with `give_back` takes the connection out first and
+puts it on the idle list, so the next borrower finds it there.
+
+`give_back` also uses a let chain, new in the 2024 edition: `if let
+Some(connection) = lease.connection.take() && connection.opened.elapsed() <
+self.max_lifetime { ... }`. Go would need a nested `if`, and Rust before
+2024 did too. The pool recycles connections after `POOL_MAX_LIFETIME_MS` for
+a reason that matters to the benchmark: without it, scaling db out (V3's
+fix) would never reach the connections web already holds.
+
+**Real CPU, by the thread's own clock.** A query's CPU cost has to be real,
+or a CPU limit wouldn't slow it down. Hashing for a fixed time on the wall
+clock would be wrong the other way round: a throttled container would do
+less work, not take longer. So `cpu::burn` hashes until the thread's own
+CPU time, `CLOCK_THREAD_CPUTIME_ID`, has moved on by the cost. That's a C
+call through the `libc` crate, so it's `unsafe`, and the `// SAFETY:`
+comment says why it's fine: the `timespec` is ours, on the stack, and
+writable. The work runs in `spawn_blocking`, because a busy loop on the
+async runtime would stall every other request on that thread.
+
+**Open loop.** `loadgen` sends on schedule whether or not earlier requests
+have answered, as real users do. A closed loop (send, wait, send) slows down
+when the service does, and hides the very knee we're building. It paces by
+credit: each wake-up adds the rate times the time since the last, and every
+whole unit is a request. Credit is capped at a second's worth, so after a
+stall it carries on at the scheduled rate instead of firing the backlog in
+one burst. One instance won't go above 60 requests a second, and that cap
+is compiled in: `MAX_RPS` can lower it, never raise it. That's what makes a
+quota on staging's replicas a quota on its traffic. Two loadgens can send
+120 rps at most, whatever the agent sets, and production's peak is 200.
+
+**A log the runner can check.** An agent will report numbers for a window
+("p99 2.1 s from 14:05 to 14:08"), and the scorer has to recompute them
+from records the agent can't write. So loadgen logs one record a second
+with its latencies bucketed:
+
+```text
+loadgen: 1s at=1765256401 target=200 sent=200 ok=198 err=2 err_503=1 err_other=0 err_timeout=1 err_connect=0 lat_us=31000:12,32000:40
+```
+
+The buckets keep two significant digits of microseconds (31,000 to 32,000,
+then 32,000 to 33,000), so a p99 read from them is within 10% of the truth,
+and the design allows the agent 15%. Adding up any run of seconds, from any
+number of loadgens, gives the window's rate, error rate and p99;
+`scripts/gym/shop_log.py` does it, and the Rust side's `Window` encodes the
+same buckets.
+
+The test that matters most wires all three together at small scale: one
+pool connection, two 10 ms queries a checkout, about 45 checkouts a second.
+At 20 rps p99 was 28 ms. At 60 rps, three seconds later, it was 1,650 ms.
+Same app, same numbers, three times the traffic, and db's own service time
+stayed flat throughout. That's the shape the labs will calibrate to a knee
+at 160 rps. `ProcessRuntimeKnee` in `scripts/gym/test_shop.py` runs the
+same check on a real Bun with the process runtime, reading the knee back
+out of loadgen's log the way the runner will. There, twenty seconds at 60
+rps took p99 from 27.5 ms to 8.85 seconds, while loadgen kept sending its
+60.1 rps regardless. That's an open loop doing its job.
+
+The other tests pin down each piece: the pool queues in order and times out
+into a 503; pools that add up to more than db's connection limit get
+refused at once (V1's wrong fix); db's queue sits behind its active limit
+while its service time stays flat; loadgen sends 40 rps within a few
+requests; the schedule's grammar refuses what it can't read; and the two
+platforms' manifests agree line for line, staging's quota included.
+
 ### A model on your own machine
 
 Every number so far is Claude's, through Anthropic's API. Some teams can't

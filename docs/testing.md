@@ -365,6 +365,7 @@ record goes in [`qualification/`](qualification):
 | `make test-gym` (the agent gym's scenarios on throwaway local clusters, [below](#an-agent-gym)) | macOS or Linux, about ten minutes and the ports from `GYM_PORT_BASE` (default 29400) to 29413 free; nothing else. `GYM_SOLVER=command:PROGRAM` runs an agent instead of the scripted baseline, which costs API spend | The maintainer, before any release that changes `relish wtf`, `relish agent` or a scenario; the 0.2.7 exit test ([#1093](https://github.com/reliaburger/reliaburger/issues/1093)) runs it with an agent. The record goes in [`qualification/`](qualification) |
 | `GYM_BENCH_LIVE=reliaburger` or `k8s` with `test_benchmark.py -k LiveBench` (the benchmark's scripted agent on a real crash loop, [below](#as-a-benchmark)) | Reliaburger: the debug binaries and the gym's ports, about two minutes. k8s: the k3s lab (`k8s/lab.sh tools`, `create`, under its own `LIMA_HOME`), about a minute per run. No API spend | The maintainer or an agent, after changing the gym's runner, the contract, the schema or the lab |
 | `GYM_LAB_LIVE=linux-lab` with `test_rb_lab.py -k LiveLab` (the Reliaburger Linux lab, [above](#on-linux-labs-the-chaos-scenarios)) | The lab's VMs (`rb-lab/lab.sh tools`, `create`, under their own `LIMA_HOME`), about two minutes. No API spend | The maintainer or an agent, after changing `rb-lab/lab.sh`, `rb_lab_cluster.py` or SSH setup |
+| `GYM_SHOP_KNEE=1` with `test_shop.py -k ProcessRuntimeKnee` (the benchmark's shop on a one-node process-runtime cluster: past the pool's capacity p99 must rise sharply, read from loadgen's log, [below](#the-shop-slow-under-load)) | The debug `relish`, `bun` and `testapp` in `CARGO_TARGET_DIR`, and ports from `GYM_PORT_BASE` (default 47100) to 47105 free; about two minutes. No API spend | The maintainer or an agent, after changing the shop's modes (`src/bun/testapp/shop/`) or `apps/shop/proc-knee.toml` |
 | `make test-gym-user` (`relish gym run` on a throwaway local cluster: the baseline, then Ctrl-C mid-run, [below](#on-a-users-cluster-relish-gym-run)) | macOS or Linux, about ten minutes, and the ports from `GYM_PORT_BASE` free; no API spend | The maintainer, before any release that changes `relish gym`, Smoker's workload faults or token scoping |
 | `qualify-profile.sh` (the release profile: where the time goes, against the previous release) | A quiet Mac with Lima: no build or soak beside it. It creates and deletes a disposable VM, and runs `perf` on each version's never-shipped profiling build from `build.yml` | The maintainer, after the tag, on every minor release and on a patch release that changes the job path or follows a throughput regression ([release step 9](releasing.md#staging-a-candidate), [#2488](https://github.com/reliaburger/reliaburger/issues/2488)); `the_newest_minor_release_has_a_profile_record` checks the newest minor series has a record. Its rules report what they would flag and don't gate yet. `make test-ci-scripts` tests its parsing, medians, rules and README ([`test_profile.py`](../scripts/release/test_profile.py)) |
 | `qualify-v02-loops-local.sh` (the loop lanes of `v02-loops.yml` on one Mac, [below](#loops-on-one-mac)) | A quiet Apple-silicon Mac with `cargo-nextest`, and a running arm64 Lima VM with Rust, `cargo-nextest`, `make`, `btrfs-progs` and passwordless `sudo` (`reliaburger-test` by default), with 40 GiB free on each | The maintainer, when the loop record is taken on the Mac Studio instead of GitHub ([#287](https://github.com/reliaburger/reliaburger/issues/287)). `make test-ci-scripts` checks its lanes, filters and archive against the workflow ([`test_loop_summary.py`](../scripts/release/test_loop_summary.py)) |
@@ -1743,6 +1744,25 @@ the binaries in `CARGO_TARGET_DIR`, or on the k3s lab. No model, no spend.
 ```sh
 GYM_BENCH_LIVE=reliaburger python3 -m unittest discover -s scripts/gym -p test_benchmark.py -k LiveBench
 LIMA_HOME=... GYM_K8S_HOME=... GYM_BENCH_LIVE=k8s python3 -m unittest discover -s scripts/gym -p test_benchmark.py -k LiveBench
+```
+
+### The shop: slow under load
+
+The "slow under load" scenarios (#1679,
+[plan](plans/2026-12-09-plan-gym-slow-under-load.md)) run `testapp`'s
+`shop-db`, `shop-web` and `loadgen` modes. Their unit tests are in the
+portable suite (`bun::testapp::shop`), including
+`past_the_pools_capacity_p99_rises_sharply`, which wires the three together
+over real sockets and checks the knee: p99 under 100 ms at 20 rps, and more
+than five times that, and over 250 ms, at 60 rps, about six seconds.
+`make test-ci-scripts` runs [`test_shop.py`](../scripts/gym/test_shop.py)'s
+portable cases: loadgen's log reader (`shop_log.py`), the two platforms'
+manifests agreeing line for line, staging's quota, and the lab scenarios'
+consistency. Its live case runs the shop on a local process-runtime
+cluster:
+
+```sh
+GYM_SHOP_KNEE=1 python3 -m unittest discover -s scripts/gym -p test_shop.py -k ProcessRuntimeKnee
 ```
 
 ### On a user's cluster: `relish gym run`
