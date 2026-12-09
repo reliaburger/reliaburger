@@ -171,6 +171,20 @@ should make Reliaburger cheaper.
    Reliaburger an agent can't change an app's environment without writing
    a manifest file, which its session can't; and no route confirms V3 by
    fault (a delay fills web's pool, not db's slots).
+
+   First live runs (scripted baseline, V1, both labs, 9 December 2026):
+   the whole path works on both (setup check, the observer's snapshots and
+   records, sandbox writes scoped and audited, the proposal applied, the
+   peak test, cleanup, the rescore). What they found: a NetworkChaos whose
+   `target` selects db's pods delays nothing web sends through db's
+   Service (kube-proxy's DNAT is outside web's netns), so the k3s baseline
+   names db's ClusterIP in `externalTargets`; Reliaburger's spec API
+   redacts every env value, plain ones too, so the runner can't see a
+   `POOL_SIZE` change there; Reliaburger packs the 30-app fleet and db on
+   node 1, where k3s spreads them, and staging collapsed now and then at
+   its 30 rps baseline; and on Reliaburger the peak test's loadgen rollout
+   rolled back on node 1, which the runner now reports as its own error.
+   None of the runs was `confirmed`: the knees aren't calibrated (step 3).
 3. **Calibration** on both labs to a knee of 160 rps ±10%, including V3's
    db CPU so raising `MAX_ACTIVE` doesn't help, and a check that a staging
    rollout fits the quota on Reliaburger.
