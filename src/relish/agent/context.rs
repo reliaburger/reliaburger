@@ -16,8 +16,13 @@
 //! nodes and, for a crash loop, the app's first error line, and `next`
 //! starts with the one command that usually finishes the job (`logs`,
 //! `spec` or `timeline` for the app). `explain` comes last, for when the
-//! agent suspects Reliaburger itself is wrong.
+//! agent suspects Reliaburger itself is wrong. And the answer says when it
+//! has enough: `brief` names every app that isn't running and closes with
+//! "every other app (N) running", says why the unknowns are unknown, and
+//! notes when each finding already names its cause, so `next` only
+//! confirms it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use schemars::JsonSchema;
@@ -35,13 +40,15 @@ use crate::bun::events::ClusterEvent;
 pub use crate::bun::summary::AppState;
 use crate::bun::summary::verdict::{Line, Verdict, assess, problems, verdict};
 use crate::bun::summary::{AppsSection, ClusterSummary, Section as SummarySection};
+use crate::bun::summary::{app_state, unseen_replicas};
 use crate::proposal::lease::LeaseListing;
 use crate::proposal::view::ProposalListing;
 use crate::relish::RelishError;
 use crate::relish::client::BunClient;
 use crate::relish::status_cmd::wtf_check;
 use crate::relish::wtf::{
-    self, Evidence, FaultObservation, WtfCause, WtfFinding, WtfInputs, WtfReport,
+    self, CorrelatedEvent, Evidence, FaultObservation, ReplicaObservation, WtfCause, WtfFinding,
+    WtfInputs, WtfReport,
 };
 
 /// How many events `--events` asks for unless told otherwise. Ten, not
@@ -94,6 +101,13 @@ pub const CONTEXT_LEASES_MAX: usize = 50;
 /// rest.
 pub const CONTEXT_PROPOSALS_MAX: usize = 20;
 
+/// The most apps `brief.apps` names. Past it, the line counts the rest and
+/// points at `relish apps --unhealthy`; it still closes with how many run.
+pub const BRIEF_APPS_MAX: usize = 50;
+
+/// What `brief.causes` says when each finding names its cause.
+const CAUSES_NAMED: &str = "each finding names its cause; the steps in `next` only confirm it";
+
 /// `relish agent context`'s flags.
 #[derive(Debug, Clone, clap::Args)]
 pub struct ContextArgs {
@@ -109,6 +123,8 @@ pub struct ContextArgs {
 /// `data` for `relish agent context`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ContextData {
+    /// What the rest adds up to; read it first.
+    pub brief: Brief,
     /// The cluster.
     pub cluster: ClusterHeader,
     /// `relish status`'s screen and the summary it's drawn from. `missing`
@@ -134,6 +150,20 @@ pub struct ContextData {
     pub timeline: Section<TimelineEntry>,
     /// What was redacted in the events (#2810).
     pub redactions: RedactionSummary,
+}
+
+/// What a context adds up to, so a model knows when it has enough (#2828).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Brief {
+    /// Every app that isn't running, and why, then how many others run: an
+    /// app it doesn't name is running.
+    pub apps: String,
+    /// Why the checks in `unknown` are unknown, grouped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<String>,
+    /// Set when each finding names its cause: `next` then only confirms it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causes: Option<String>,
 }
 
 /// `relish status`'s screen: the verdict, one line per section of the
@@ -246,8 +276,14 @@ pub struct FaultLine {
 }
 
 impl FaultList {
-    /// The list from `wtf`'s fault evidence, soonest to expire first.
-    fn from_evidence(evidence: &Evidence<Vec<FaultObservation>>) -> Self {
+    /// The list from `wtf`'s fault evidence, soonest to expire first. When
+    /// only `unreachable` nodes kept it from being read, the reason says so,
+    /// with the count the live nodes reported in the summary (`live`).
+    fn from_evidence(
+        evidence: &Evidence<Vec<FaultObservation>>,
+        unreachable: &BTreeMap<String, Option<u64>>,
+        live: Option<u32>,
+    ) -> Self {
         let (state, reason, faults) = match evidence {
             Evidence::Available { value, .. } => (SectionState::Known, None, value),
             Evidence::AvailableWithCaveat { value, caveat, .. } => {
@@ -257,9 +293,25 @@ impl FaultList {
                 (SectionState::Partial, Some(reason.clone()), value)
             }
             Evidence::Unavailable { reason } | Evidence::Unsupported { reason } => {
+                let reason = match only_unreachable(reason, unreachable) {
+                    Some(nodes) => {
+                        let live = match live {
+                            Some(0) => "the live nodes report none".to_string(),
+                            Some(active) => format!("the live nodes report {active}"),
+                            None => "the live nodes' count couldn't be read either".to_string(),
+                        };
+                        let its = if nodes.len() == 1 { "its" } else { "their" };
+                        format!(
+                            "{} {}, so {its} faults can't be read; {live}",
+                            nodes.join(" and "),
+                            answer_verb(nodes.len())
+                        )
+                    }
+                    None => reason.clone(),
+                };
                 return FaultList {
                     state: SectionState::Unknown,
-                    reason: Some(reason.clone()),
+                    reason: Some(reason),
                     active: None,
                     items: Vec::new(),
                 };
@@ -313,6 +365,12 @@ pub struct FindingLine {
     /// often the whole answer. Left out when there's none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_error: Option<Untrusted>,
+    /// On a dead node, the apps it strands, or `no app`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strands: Option<String>,
+    /// For replicas on an unreachable node, why they can't move elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// One cluster event.
@@ -407,6 +465,12 @@ pub fn context(
     for entry in &mut timeline.items {
         entry.message.redact_addresses(&mut redactor);
     }
+    let unreachable = unreachable_nodes(inputs);
+    let live_faults = summary
+        .as_ref()
+        .ok()
+        .and_then(|summary| summary.faults.value.as_ref())
+        .map(|faults| faults.active);
     let (critical, warnings) = {
         let mut lines = |findings: &[&WtfFinding]| -> Vec<FindingLine> {
             findings
@@ -420,13 +484,18 @@ pub fn context(
         )
     };
     let data = ContextData {
+        brief: Brief {
+            apps: app_states(inputs, report, &unreachable),
+            unknown: unknown_groups(report, &unreachable),
+            causes: each_finding_names_its_cause(report).then(|| CAUSES_NAMED.to_string()),
+        },
         cluster: ClusterHeader::of(report, None),
         status: status_view(report, summary),
         summary: Summary::from(&report.summary),
         critical,
         warnings,
         unknown: unknown_lines(report),
-        faults: FaultList::from_evidence(&inputs.cluster.faults),
+        faults: FaultList::from_evidence(&inputs.cluster.faults, &unreachable, live_faults),
         leases: lease_section(leases),
         proposals: proposal_section(proposals),
         timeline,
@@ -446,25 +515,42 @@ fn finding_line(inputs: &WtfInputs, finding: &WtfFinding, redactor: &mut Redacto
     let app = app_of(&finding.affected_resource);
     // `wtf` puts the app's first error line in the finding's events as a
     // `log` event; it's the app's own text, so it travels as untrusted.
-    let first_error = finding
-        .correlated_events
+    let first_error = first_error_event(finding).map(|event| {
+        let line = Untrusted::with_line_bytes_max(
+            Origin::WorkloadLog,
+            [event.message.as_str()],
+            FIRST_ERROR_BYTES_MAX,
+        );
+        let mut line = match app {
+            Some((name, namespace)) => line.for_app(name, namespace),
+            None => line,
+        };
+        // The app's own line can name an address, like any log line
+        // (#2810).
+        line.redact_addresses(redactor);
+        line
+    });
+    // #2828: "strands no app" says the node explains nothing else.
+    let strands = (finding.id == "node-dead").then(|| {
+        if finding.strands.is_empty() {
+            "no app".to_string()
+        } else {
+            finding
+                .strands
+                .iter()
+                .map(|app| app.strip_prefix("app.").unwrap_or(app))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    });
+    // #2867 has the full fix: `relish apps` and `explain --placement` call
+    // this app unschedulable. Until then, the line says why.
+    let detail = finding
+        .details
         .iter()
-        .find(|event| event.kind == "log" && !event.message.is_empty())
-        .map(|event| {
-            let line = Untrusted::with_line_bytes_max(
-                Origin::WorkloadLog,
-                [event.message.as_str()],
-                FIRST_ERROR_BYTES_MAX,
-            );
-            let mut line = match app {
-                Some((name, namespace)) => line.for_app(name, namespace),
-                None => line,
-            };
-            // The app's own line can name an address, like any log line
-            // (#2810).
-            line.redact_addresses(redactor);
-            line
-        });
+        .filter(|_| finding.id == "replicas-unknown")
+        .find(|detail| detail.starts_with("the scheduler can't move it"))
+        .cloned();
     FindingLine {
         id: finding.id.clone(),
         title: finding.title.clone(),
@@ -472,7 +558,270 @@ fn finding_line(inputs: &WtfInputs, finding: &WtfFinding, redactor: &mut Redacto
         cause: finding.cause.clone(),
         nodes: finding_nodes(inputs, &finding.affected_resource),
         first_error,
+        strands,
+        detail,
     }
+}
+
+/// The `log` event `wtf` puts in a crash loop's events: the app's first
+/// error line.
+fn first_error_event(finding: &WtfFinding) -> Option<&CorrelatedEvent> {
+    finding
+        .correlated_events
+        .iter()
+        .find(|event| event.kind == "log" && !event.message.is_empty())
+}
+
+/// The node a resource such as `node.gym-3` names.
+fn node_of(resource: &str) -> Option<&str> {
+    resource
+        .strip_prefix("node.")
+        .or_else(|| resource.strip_prefix("node/"))
+}
+
+/// The nodes gossip suspects or has declared dead, with since when.
+fn unreachable_nodes(inputs: &WtfInputs) -> BTreeMap<String, Option<u64>> {
+    inputs
+        .cluster
+        .nodes
+        .value()
+        .into_iter()
+        .flatten()
+        .filter(|node| {
+            matches!(
+                node.membership_state.to_ascii_lowercase().as_str(),
+                "suspect" | "dead"
+            )
+        })
+        .map(|node| (node.node_id.clone(), node.unreachable_since_unix_ms))
+        .collect()
+}
+
+/// "doesn't answer" for one node, "don't answer" for more.
+fn answer_verb(nodes: usize) -> &'static str {
+    if nodes == 1 {
+        "doesn't answer"
+    } else {
+        "don't answer"
+    }
+}
+
+/// The nodes a reason such as `node gym-3: faults: ...; node gym-2: ...`
+/// blames, when every one of them is in `unreachable`. `None` when the
+/// reason blames a live node too, or no node at all.
+fn only_unreachable<'a>(
+    reason: &'a str,
+    unreachable: &BTreeMap<String, Option<u64>>,
+) -> Option<Vec<&'a str>> {
+    if !reason.starts_with("node ") {
+        return None;
+    }
+    // A node's own reason can hold "; ", so only a segment that starts
+    // with "node " starts another node's.
+    let nodes: BTreeSet<&str> = reason
+        .split("; ")
+        .filter_map(|segment| segment.strip_prefix("node "))
+        .filter_map(|segment| segment.split_once(':').map(|(node, _)| node))
+        .collect();
+    let all_unreachable = nodes.iter().all(|node| unreachable.contains_key(*node));
+    (!nodes.is_empty() && all_unreachable).then(|| nodes.into_iter().collect())
+}
+
+/// Every app that isn't running, worst first, with why, then how many
+/// others run: one closed statement, so an app it doesn't name is running
+/// (#2828). Built from `wtf`'s replicas, which list every app, not from the
+/// summary's worst five.
+fn app_states(
+    inputs: &WtfInputs,
+    report: &WtfReport,
+    unreachable: &BTreeMap<String, Option<u64>>,
+) -> String {
+    let apps = match &inputs.applications.replicas {
+        Evidence::Unavailable { reason } | Evidence::Unsupported { reason } => {
+            return format!("unknown: the apps' replicas couldn't be read: {reason}");
+        }
+        evidence => evidence.value().map(Vec::as_slice).unwrap_or_default(),
+    };
+    let findings: Vec<&WtfFinding> = ranked_findings(report)
+        .into_iter()
+        .filter(|finding| rank(&finding.id) != Rank::Advisory)
+        .collect();
+    let mut listed: Vec<(AppState, &str, &str, String)> = Vec::new();
+    let mut running = 0usize;
+    for app in apps {
+        let finding = findings
+            .iter()
+            .find(|finding| app_of(&finding.affected_resource) == Some((&app.app, &app.namespace)))
+            .copied();
+        let (state, line) = app_state_line(inputs, app, finding, unreachable);
+        match state {
+            AppState::Running => running += 1,
+            _ => listed.push((state, &app.namespace, &app.app, line)),
+        }
+    }
+    listed.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    let named = listed.len();
+    let mut parts: Vec<String> = listed
+        .into_iter()
+        .take(BRIEF_APPS_MAX)
+        .map(|(_, _, _, line)| line)
+        .collect();
+    if named > BRIEF_APPS_MAX {
+        parts.push(format!(
+            "{} more not running: `relish apps --unhealthy`",
+            named - BRIEF_APPS_MAX
+        ));
+    }
+    parts.push(match (named, running) {
+        (0, 0) => "no apps".to_string(),
+        (0, running) => format!("every app ({running}) running"),
+        (_, 0) => "no other app".to_string(),
+        (_, running) => format!("every other app ({running}) running"),
+    });
+    parts.join("; ")
+}
+
+/// `app`'s state, the way the summary rolls it up, and its part of
+/// `brief.apps`: `web down (crash loop on gym-1)`. An app that runs every
+/// replica but has a finding is `troubled`.
+fn app_state_line(
+    inputs: &WtfInputs,
+    app: &ReplicaObservation,
+    finding: Option<&WtfFinding>,
+    unreachable: &BTreeMap<String, Option<u64>>,
+) -> (AppState, String) {
+    let running: u32 = app.running.values().sum();
+    let unseen = unseen_replicas(&app.placed, unreachable);
+    let unseen_count = unseen.iter().map(|unseen| unseen.replicas).sum();
+    // A live node that didn't answer leaves its replicas unknown too; a
+    // dead one is already counted in `unseen`.
+    let silent: Vec<&str> = app
+        .placed
+        .iter()
+        .filter(|(node, count)| {
+            **count > 0 && app.unanswered.contains(node) && !unreachable.contains_key(*node)
+        })
+        .map(|(node, _)| node.as_str())
+        .collect();
+    let mut state = app_state(
+        app.desired_replicas,
+        running,
+        unseen_count,
+        !silent.is_empty(),
+        false,
+    );
+    if state == AppState::Running && finding.is_some() {
+        state = AppState::Troubled;
+    }
+    let name = if app.namespace == "default" {
+        app.app.clone()
+    } else {
+        format!("{}/{}", app.namespace, app.app)
+    };
+    let mut line = format!("{name} {}", state.word());
+    if state == AppState::Degraded {
+        line.push_str(&format!(", {running} of {}", app.desired_replicas));
+    }
+    let unseen_nodes: Vec<&str> = unseen.iter().map(|unseen| unseen.node.as_str()).collect();
+    let why = match finding {
+        Some(finding) => Some(finding_phrase(inputs, finding)),
+        None if !unseen_nodes.is_empty() => {
+            Some(format!("{} unreachable", unseen_nodes.join(", ")))
+        }
+        None if !silent.is_empty() => Some(format!("{} didn't answer", silent.join(", "))),
+        None => None,
+    };
+    if let Some(why) = why {
+        line.push_str(&format!(" ({why})"));
+    }
+    (state, line)
+}
+
+/// A finding in a few words, for `brief.apps`: `crash loop on gym-1`, or
+/// `gym-3 unreachable` for an app a dead node strands.
+fn finding_phrase(inputs: &WtfInputs, finding: &WtfFinding) -> String {
+    if let Some(cause) = &finding.cause {
+        return match node_of(&cause.affected_resource) {
+            Some(node) => format!("{node} unreachable"),
+            None => format!("{}, caused by {}", finding.id, cause.id),
+        };
+    }
+    let nodes = finding_nodes(inputs, &finding.affected_resource).join(", ");
+    let what = match finding.id.as_str() {
+        "replicas-unknown" => return format!("{nodes} unreachable"),
+        "crashloop" => "crash loop".to_string(),
+        id => id.replace('-', " "),
+    };
+    if nodes.is_empty() {
+        what
+    } else {
+        format!("{what} on {nodes}")
+    }
+}
+
+/// Why the unknowns are unknown, grouped: those only unreachable nodes
+/// kept back, those the token's role can't read, and the rest, named.
+fn unknown_groups(report: &WtfReport, unreachable: &BTreeMap<String, Option<u64>>) -> Vec<String> {
+    let total = report.unknown.len();
+    let mut by_nodes: BTreeMap<Vec<&str>, usize> = BTreeMap::new();
+    let mut forbidden: Vec<&str> = Vec::new();
+    let mut other: Vec<&str> = Vec::new();
+    for unknown in &report.unknown {
+        if let Some(nodes) = only_unreachable(&unknown.reason, unreachable) {
+            *by_nodes.entry(nodes).or_default() += 1;
+        } else if unknown.reason.contains("(status 403)") {
+            forbidden.push(&unknown.source);
+        } else {
+            other.push(&unknown.source);
+        }
+    }
+    let mut groups: Vec<(usize, String)> = by_nodes
+        .into_iter()
+        .map(|(nodes, count)| {
+            (
+                count,
+                format!(
+                    "{count} of {total} because {} {}",
+                    nodes.join(" and "),
+                    answer_verb(nodes.len())
+                ),
+            )
+        })
+        .collect();
+    groups.sort_by_key(|group| std::cmp::Reverse(group.0));
+    let mut lines: Vec<String> = groups.into_iter().map(|(_, line)| line).collect();
+    if !forbidden.is_empty() {
+        lines.push(format!(
+            "{} of {total} because this token's role can't read them: {}",
+            forbidden.len(),
+            forbidden.join(", ")
+        ));
+    }
+    if !other.is_empty() {
+        lines.push(format!(
+            "{} of {total} for reasons of their own, in `unknown`: {}",
+            other.len(),
+            other.join(", ")
+        ));
+    }
+    lines
+}
+
+/// Whether every finding but advice names its cause, or is one: a crash
+/// loop with its first error, a node that's gone (with what it strands),
+/// or a finding another one causes. Then `next` only confirms (#2828).
+fn each_finding_names_its_cause(report: &WtfReport) -> bool {
+    let findings: Vec<&WtfFinding> = ranked_findings(report)
+        .into_iter()
+        .filter(|finding| rank(&finding.id) != Rank::Advisory)
+        .collect();
+    !findings.is_empty()
+        && findings.iter().all(|finding| {
+            finding.cause.is_some()
+                || first_error_event(finding).is_some()
+                || rank(&finding.id) == Rank::Node
+                || caused_by_another(finding, &findings)
+        })
 }
 
 /// The app and namespace a finding's resource names, as `app.web/default`.
@@ -483,10 +832,7 @@ fn app_of(resource: &str) -> Option<(&str, &str)> {
 /// The nodes `resource` is on: a node's own name, or the nodes an app's
 /// replicas are placed on, at most [`FINDING_NODES_MAX`].
 fn finding_nodes(inputs: &WtfInputs, resource: &str) -> Vec<String> {
-    if let Some(node) = resource
-        .strip_prefix("node.")
-        .or_else(|| resource.strip_prefix("node/"))
-    {
+    if let Some(node) = node_of(resource) {
         return vec![node.to_string()];
     }
     let Some((app, namespace)) = app_of(resource) else {
@@ -610,8 +956,16 @@ fn next_steps(inputs: &WtfInputs, report: &WtfReport, data: &ContextData) -> Vec
             continue;
         }
         match finding_step(&finding.id, &finding.affected_resource) {
-            Some(step) => {
-                let restart = (finding.id == "crashloop")
+            Some(mut step) => {
+                // #2828: the first error line usually says why it crashes,
+                // so the logs only confirm it, and a crash rules out the
+                // health check the restart decision would show.
+                let crash_line = finding.id == "crashloop" && first_error_event(finding).is_some();
+                if crash_line {
+                    step.why = "only if `first_error` above doesn't say why: the app's last lines"
+                        .to_string();
+                }
+                let restart = (finding.id == "crashloop" && !crash_line)
                     .then(|| restart_step(inputs, &finding.affected_resource))
                     .flatten();
                 for step in std::iter::once(step).chain(restart) {
@@ -797,7 +1151,12 @@ fn status_view(
             fault.reason = None;
         }
     }
-    let lines = assess(&summary, &wtf_check(report));
+    let mut lines = assess(&summary, &wtf_check(report));
+    // One list of steps, not two: `next` has them, and `relish status`
+    // keeps its lines' own (#2828).
+    for line in &mut lines {
+        line.next = None;
+    }
     SummarySection::complete(StatusView {
         verdict: verdict(&lines),
         problems: problems(&lines),
@@ -1589,13 +1948,13 @@ mod tests {
             line("apps")["text"],
             "4: 1 running, 1 degraded, 1 down, 1 stopped"
         );
-        assert_eq!(line("apps")["next"], "relish apps --unhealthy");
+        // `next` has the steps; the lines don't repeat them (#2828).
+        assert!(line("apps")["next"].is_null());
         assert_eq!(line("faults")["mark"], "note");
         assert_eq!(
             line("agents")["text"],
             "1 lease held: app:default/web by holmes"
         );
-        assert_eq!(line("agents")["next"], "relish lease list");
         // wtf's line counts the report this same call diagnosed.
         assert!(
             line("wtf")["text"].as_str().unwrap().contains("critical"),
@@ -1668,7 +2027,12 @@ mod tests {
         );
         let runs = runs(&value);
         assert_eq!(runs[0], "relish agent logs web --tail 20", "{runs:?}");
-        assert_eq!(runs[1], "relish agent explain --restart web-0", "{runs:?}");
+        // The first error line answers the crash, so the restart decision
+        // isn't offered (#2828).
+        assert!(
+            !runs.iter().any(|run| run.contains("--restart")),
+            "{runs:?}"
+        );
         let diagnose = value["next"]
             .as_array()
             .unwrap()
@@ -1807,6 +2171,7 @@ mod tests {
             DEFAULT_EVENTS,
             DEFAULT_MAX_BYTES,
         );
+        eprintln!("crash loop: {} bytes", rendered.json.len());
         assert!(
             rendered.json.len() <= 8 * 1024,
             "{} bytes",
@@ -2164,5 +2529,430 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(value["data"]["critical"][0]["id"], "crashloop");
+    }
+
+    /// What gym-3's peers say when it can't vouch for a token: the reason
+    /// a source that needed it is unknown in the node-loss scenarios.
+    fn gym_3_refuses(what: &str) -> String {
+        format!(
+            "node gym-3: {what}: API error (status 503): can't verify credentials while \
+             partitioned from the council: this node can't tell whether the token was \
+             created since it lost touch; ask another node"
+        )
+    }
+
+    fn unknown_on_gym_3<T>(what: &str) -> Evidence<T> {
+        Evidence::Unavailable {
+            reason: gym_3_refuses(what),
+        }
+    }
+
+    /// An app with one replica on `node`, running there or not.
+    fn one_replica(app: &str, node: &str, running: bool) -> ReplicaObservation {
+        ReplicaObservation {
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([(node.to_string(), 1)]),
+            running: if running {
+                BTreeMap::from([(node.to_string(), 1)])
+            } else {
+                BTreeMap::new()
+            },
+            unanswered: vec!["gym-3".to_string()],
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            refused_sidecars: Vec::new(),
+            launch_failures: Vec::new(),
+        }
+    }
+
+    /// The agent benchmark's node-loss clusters (#2828, smoke round 4):
+    /// three nodes, gym-3 dead, `web` crash-looping on gym-1 with its first
+    /// error, `api` running on gym-2 and 30 other apps running. With
+    /// `ledger`, an app pinned to gym-3 that the scheduler can't move
+    /// (partial-view); without it, gym-3 strands nothing (two-faults). Most
+    /// unknowns are gym-3 not vouching for the token; one is the token's
+    /// own role, and two have reasons of their own.
+    fn node_loss_inputs(ledger: bool) -> WtfInputs {
+        let node = |id: &str, state: &str| NodeObservation {
+            unreachable_since_unix_ms: (state == "Dead").then_some(NOW * 1000 - 60_000),
+            node_id: id.to_string(),
+            membership_state: state.to_string(),
+            agent_reachable: true,
+        };
+        let mut replicas = vec![
+            one_replica("web", "gym-1", false),
+            one_replica("api", "gym-2", true),
+        ];
+        if ledger {
+            let mut pinned = one_replica("ledger", "gym-3", false);
+            pinned.unschedulable = Some(crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted: 1,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            });
+            replicas.push(pinned);
+        }
+        replicas.extend((0..30).map(|index| {
+            one_replica(
+                &format!("filler-{index:02}"),
+                if index % 2 == 0 { "gym-1" } else { "gym-2" },
+                true,
+            )
+        }));
+        let restart = |timestamp| RestartObservation {
+            app: "web".to_string(),
+            namespace: "default".to_string(),
+            instance: Some("default__web-g1-0".to_string()),
+            timestamp,
+            reason: "process exited".to_string(),
+        };
+        let mut inputs = inputs();
+        inputs.cluster_name = "default".to_string();
+        inputs.cluster.nodes = available(vec![
+            node("gym-1", "Alive"),
+            node("gym-2", "Alive"),
+            node("gym-3", "Dead"),
+        ]);
+        inputs.cluster.faults = unknown_on_gym_3("faults");
+        inputs.cluster.disks = unknown_on_gym_3("diagnostics");
+        inputs.cluster.export_holds = unknown_on_gym_3("diagnostics");
+        inputs.cluster.image_collection = unknown_on_gym_3("diagnostics");
+        inputs.cluster.backups = unknown_on_gym_3("diagnostics");
+        inputs.cluster.gitops = unknown_on_gym_3("gitops status");
+        inputs.cluster.certificates = Evidence::Unavailable {
+            reason: format!(
+                "node gym-2: identity issuance is enabled but no safe certificate inventory \
+                 is available; {}",
+                gym_3_refuses("diagnostics")
+            ),
+        };
+        inputs.cluster.tokens = Evidence::Unavailable {
+            reason: "token list: API error (status 403): insufficient permissions: requires \
+                     admin role"
+                .to_string(),
+        };
+        inputs.applications = ApplicationEvidence {
+            restarts: available(vec![
+                restart(NOW - 300),
+                restart(NOW - 200),
+                restart(NOW - 100),
+            ]),
+            deploys: unknown_on_gym_3("deploy operations"),
+            services: available(Vec::new()),
+            replicas: available(replicas),
+            alerts: unknown_on_gym_3("alerts"),
+            cpu_throttling: Evidence::Unavailable {
+                reason: format!(
+                    "node gym-1: CPU throttling needs Linux cgroup v2's cpu controller; {}",
+                    gym_3_refuses("diagnostics")
+                ),
+            },
+            recent_logs: available(vec![LogObservation {
+                app: "web".to_string(),
+                namespace: "default".to_string(),
+                timestamp: NOW - 290,
+                is_error: true,
+                line: "web: fatal: listener refused to bind".to_string(),
+            }]),
+        };
+        inputs
+    }
+
+    /// The summary of the same cluster, as the live nodes report it.
+    fn node_loss_summary(ledger: bool) -> ClusterSummary {
+        let mut summary = summary();
+        summary.answered_by = "gym-1".to_string();
+        summary.nodes = SummarySection::from_nodes(
+            NodesSection {
+                alive: 2,
+                dead: 1,
+                ..NodesSection::default()
+            },
+            Coverage {
+                answered: 2,
+                asked: 2,
+            },
+            &[],
+        );
+        let mut worst = vec![AppBrief {
+            app: "web".to_string(),
+            namespace: "default".to_string(),
+            state: AppState::Down,
+            desired: 1,
+            running: 0,
+            unseen: Vec::new(),
+        }];
+        if ledger {
+            worst.push(AppBrief {
+                app: "ledger".to_string(),
+                namespace: "default".to_string(),
+                state: AppState::Unknown,
+                desired: 1,
+                running: 0,
+                unseen: vec![crate::bun::summary::UnseenReplicas {
+                    node: "gym-3".to_string(),
+                    replicas: 1,
+                    since_unix_ms: Some(NOW * 1000 - 60_000),
+                }],
+            });
+        }
+        summary.apps = SummarySection::complete(AppsSection {
+            total: if ledger { 33 } else { 32 },
+            running: 31,
+            down: 1,
+            unknown: u32::from(ledger),
+            worst,
+            ..AppsSection::default()
+        });
+        summary.faults = SummarySection::complete(FaultsSection::default());
+        summary.alerts = SummarySection::complete(AlertsSection::default());
+        summary.agents = SummarySection::complete(AgentsSection::default());
+        summary
+    }
+
+    /// `context` over a node-loss cluster, with ten events.
+    fn node_loss_context(ledger: bool) -> (Rendered, Value) {
+        rendered(
+            &node_loss_inputs(ledger),
+            Ok(node_loss_summary(ledger)),
+            Ok(events(DEFAULT_EVENTS as u64)),
+            DEFAULT_EVENTS,
+            DEFAULT_MAX_BYTES,
+        )
+    }
+
+    /// partial-view (#2828): the brief names web and ledger with why, and
+    /// closes with every other app running; `next` doesn't offer what the
+    /// first error already says; the unknowns are grouped by the node that
+    /// doesn't answer; and ledger's line says the scheduler can't move it.
+    #[test]
+    fn snapshot_of_a_partial_view_context() {
+        let (rendered, value) = node_loss_context(true);
+        assert_eq!(rendered.exit.code(), 0);
+        insta::assert_json_snapshot!(value);
+    }
+
+    /// two-faults (#2828): two unrelated causes. The dead node says it
+    /// strands no app, and the faults say why they're unknown.
+    #[test]
+    fn snapshot_of_a_two_faults_context() {
+        let (rendered, value) = node_loss_context(false);
+        assert_eq!(rendered.exit.code(), 0);
+        insta::assert_json_snapshot!(value);
+    }
+
+    /// The brief names every app that isn't running, however many, and
+    /// closes with the rest: an app it doesn't list is running (#2828).
+    #[test]
+    fn the_brief_names_every_app_not_running_and_closes_with_the_rest() {
+        let (_, value) = node_loss_context(true);
+        assert_eq!(
+            value["data"]["brief"]["apps"],
+            "web down (crash loop on gym-1); ledger unknown (gym-3 unreachable); \
+             every other app (31) running"
+        );
+
+        let mut inputs = node_loss_inputs(false);
+        let replicas = inputs.applications.replicas.value().unwrap().clone();
+        let down: Vec<ReplicaObservation> = replicas
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut app)| {
+                if index < 9 {
+                    app.running.clear();
+                }
+                app
+            })
+            .collect();
+        inputs.applications.replicas = available(down);
+        let (_, value) = rendered(
+            &inputs,
+            Ok(node_loss_summary(false)),
+            Ok(events(0)),
+            DEFAULT_EVENTS,
+            DEFAULT_MAX_BYTES,
+        );
+        let apps = value["data"]["brief"]["apps"].as_str().unwrap();
+        for name in ["web", "api", "filler-00", "filler-06"] {
+            assert!(apps.contains(&format!("{name} down")), "{apps}");
+        }
+        assert!(apps.ends_with("every other app (23) running"), "{apps}");
+    }
+
+    /// A crash loop whose first error is in its line needs no restart
+    /// decision, and its logs only if the error doesn't say why (#2828).
+    #[test]
+    fn a_first_error_drops_the_restart_step_and_softens_the_logs_step() {
+        let (_, value) = node_loss_context(true);
+        let next = value["next"].as_array().unwrap();
+        assert!(
+            !next
+                .iter()
+                .any(|step| step["run"].as_str().unwrap().contains("--restart")),
+            "{next:?}"
+        );
+        let logs = next
+            .iter()
+            .find(|step| step["run"] == "relish agent logs web --tail 20")
+            .unwrap();
+        assert!(
+            logs["why"].as_str().unwrap().starts_with("only if"),
+            "{logs}"
+        );
+
+        // Without a first error, the restart decision tells a failed
+        // health check from a crash.
+        let mut inputs = node_loss_inputs(true);
+        inputs.applications.recent_logs = available(Vec::new());
+        let (_, value) = rendered(
+            &inputs,
+            Ok(node_loss_summary(true)),
+            Ok(events(0)),
+            DEFAULT_EVENTS,
+            DEFAULT_MAX_BYTES,
+        );
+        assert!(
+            runs(&value).contains(&"relish agent explain --restart default__web-g1-0".to_string()),
+            "{:?}",
+            runs(&value)
+        );
+    }
+
+    /// One to-do list, not two: the status lines carry no `next` of their
+    /// own in `context`; `relish status` keeps them (#2828).
+    #[test]
+    fn the_status_lines_carry_no_next_of_their_own() {
+        let (_, value) = node_loss_context(true);
+        for line in value["data"]["status"]["value"]["lines"]
+            .as_array()
+            .unwrap()
+        {
+            assert!(line["next"].is_null(), "{line}");
+        }
+    }
+
+    /// When each finding names its cause, the brief says `next` only
+    /// confirms it; when one doesn't, it says nothing (#2828).
+    #[test]
+    fn the_brief_says_when_each_finding_names_its_cause() {
+        let (_, value) = node_loss_context(true);
+        assert_eq!(
+            value["data"]["brief"]["causes"],
+            "each finding names its cause; the steps in `next` only confirm it"
+        );
+        let mut inputs = node_loss_inputs(true);
+        inputs.applications.recent_logs = available(Vec::new());
+        let (_, value) = rendered(
+            &inputs,
+            Ok(node_loss_summary(true)),
+            Ok(events(0)),
+            DEFAULT_EVENTS,
+            DEFAULT_MAX_BYTES,
+        );
+        assert!(
+            value["data"]["brief"].get("causes").is_none(),
+            "{}",
+            value["data"]["brief"]
+        );
+    }
+
+    /// The unknowns say why, grouped: most because gym-3 doesn't answer
+    /// (#2828).
+    #[test]
+    fn unknowns_are_grouped_by_why() {
+        let (_, value) = node_loss_context(false);
+        let unknown: Vec<&str> = value["data"]["brief"]["unknown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        let total = value["data"]["unknown"].as_array().unwrap().len();
+        assert_eq!(
+            unknown[0],
+            format!("{} of {total} because gym-3 doesn't answer", total - 3)
+        );
+        assert!(
+            unknown
+                .iter()
+                .any(|line| line.contains("token") && line.contains("tokens")),
+            "{unknown:?}"
+        );
+    }
+
+    /// A dead node says which apps it strands, and says so when it's none:
+    /// then nothing else follows from it (#2828).
+    #[test]
+    fn a_dead_node_says_what_it_strands_even_when_nothing() {
+        let dead = |value: &Value| {
+            value["data"]["critical"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|line| line["id"] == "node-dead")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(dead(&node_loss_context(false).1)["strands"], "no app");
+        assert_eq!(
+            dead(&node_loss_context(true).1)["strands"],
+            "ledger/default"
+        );
+    }
+
+    /// Faults unknown only because the dead node doesn't answer say so,
+    /// and what the live nodes report, rather than sit unexplained beside
+    /// the status screen's "none active" (#2828).
+    #[test]
+    fn faults_unknown_because_of_the_dead_node_say_so() {
+        let (_, value) = node_loss_context(false);
+        let faults = &value["data"]["faults"];
+        assert_eq!(faults["state"], "unknown");
+        assert_eq!(faults["active"], Value::Null);
+        assert_eq!(
+            faults["reason"],
+            "gym-3 doesn't answer, so its faults can't be read; the live nodes report none"
+        );
+    }
+
+    /// An app pinned to the dead node says the scheduler can't move it,
+    /// before the model meets the shortfall in the events (#2828, #2867).
+    #[test]
+    fn replicas_unknown_says_the_scheduler_cannot_move_it() {
+        let (_, value) = node_loss_context(true);
+        let ledger = value["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|line| line["id"] == "replicas-unknown")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            ledger["detail"],
+            "the scheduler can't move it elsewhere: placed 0 of 1 replicas: no ready node has \
+             its required labels"
+        );
+    }
+
+    /// The node-loss answers stay small: a model re-reads them on every
+    /// turn (#2828).
+    #[test]
+    fn a_node_loss_context_stays_small() {
+        for ledger in [true, false] {
+            let (rendered, _) = node_loss_context(ledger);
+            eprintln!(
+                "node loss (ledger: {ledger}): {} bytes",
+                rendered.json.len()
+            );
+            assert!(
+                rendered.json.len() <= 16 * 1024,
+                "{} bytes",
+                rendered.json.len()
+            );
+        }
     }
 }

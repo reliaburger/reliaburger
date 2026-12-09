@@ -142,7 +142,7 @@ Three commands answer "is it all right?" at three depths:
 | Command | Flags | What it shows |
 |---|---|---|
 | `relish status` | `--quick` skips `wtf`'s checks (otherwise run with a 2 s budget); `--check` sets the exit code from the verdict | one screen: a verdict (`HEALTHY`, `DEGRADED` or `DOWN`), then one line per part of the cluster, each needing attention ending in the command that shows the detail |
-| `relish apps [NAME]` | `--namespace NS`, `--unhealthy` (not running and ready), `--node NODE`, `--instances`, `--spec` (with `NAME`; 0.3.6, not in 0.3.5) | one row per app, problems first, then why each isn't fully running; with `NAME` or `--instances`, one row per instance with its PID, restarts and age, and its sidecars under it; with `NAME --spec`, the spec the cluster runs as TOML, every env value and secret reading `[redacted]` (a read-only token may; `-o json` adds the paths it left out) |
+| `relish apps [NAME]` | `--namespace NS`, `--unhealthy` (not running and ready), `--node NODE`, `--instances`, `--spec` (with `NAME`; 0.3.6, not in 0.3.5) | one row per app, problems first, then why each isn't fully running; with `NAME` or `--instances`, one row per instance with its PID, restarts and age, and its sidecars under it; with `NAME --spec`, the spec the cluster runs as TOML: plain configuration values are shown; secret values (by name or shape) read `[redacted]` (a read-only token may; `-o json` lists each in `redacted` with a reason) |
 | `relish nodes` | `--unhealthy` (not alive, cordoned, under disk pressure or not answering) | one row per node: gossip state, council seat, leader, version, CPU, memory and disk use, and what the scheduler allocated |
 
 An app's state in `relish apps` is, worst first, `down` (it wants replicas

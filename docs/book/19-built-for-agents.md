@@ -7774,6 +7774,8 @@ yaml` answers it in one call. (#2792)
 `relish agent spec payments` is that call now. It's a thin command on
 purpose: the leader redacts, and the agent command only wraps the answer in
 the envelope, so there's one definition of a secret, not two that can drift.
+Since #2860 that definition shows plain configuration values; secret values
+(by name or shape) read `[redacted]`, each listed in `redacted`.
 
 ```rust
 pub struct SpecData {
@@ -8110,6 +8112,74 @@ instructions, and a test checks that both sets carry the start-and-stop
 sentence and that every tool it names exists. The suggestions have a
 snapshot table, and a test against the real CLI runs each command Haiku
 invented and checks the exact command it gets.
+
+The fourth smoke round (9 December) found where Haiku still wandered: the
+two node-loss scenarios. In partial-view it made 16 calls where Sonnet made
+2, and the transcripts showed why. The question asked for the state of
+three apps, and `context` named only two of them: `web`, crash-looping, and
+`ledger`, unknown because its node was dead. The third, `api`, was running,
+but only by elimination: it wasn't among the worst apps, and the counts
+added up. Sonnet spent one call checking it. Haiku spent four, then three
+more deciding whether `ledger` was unknown or unschedulable, then three
+re-reading the crash its `first_error` had already explained. In
+two-faults, nothing said the dead node and the crash were unrelated, and
+`faults` read `unknown` beside a status line saying "none active", so Haiku
+went looking for an injected fault.
+
+Nothing in the answer said "that's everything". So `context` grew a
+`brief`. Its name puts it first: the answer goes out through
+`serde_json::Value`, whose objects keep their keys sorted:
+
+```json
+"brief": {
+  "apps": "web down (crash loop on gym-1); ledger unknown (gym-3 unreachable); every other app (31) running",
+  "causes": "each finding names its cause; the steps in `next` only confirm it",
+  "unknown": [
+    "8 of 11 because gym-3 doesn't answer",
+    "1 of 11 because this token's role can't read them: tokens",
+    "2 of 11 for reasons of their own, in `unknown`: certificates, cpu_throttling"
+  ]
+}
+```
+
+The apps line is a closed statement, not counts: Sonnet had the counts and
+still checked. It's built from `wtf`'s replicas, which list every app,
+rather than from the summary's five worst, so it names every app that isn't
+running and ends with how many others are. It uses the summary's own
+`app_state`, so it agrees with `status`, and it calls an app `troubled`
+when it runs every replica but has a finding. Past 50 apps it counts the
+rest and points at `relish apps --unhealthy`, so a big outage can't blow
+the budget.
+
+`next` stopped offering what's already answered. A crash loop with its
+first error no longer gets the restart decision, which only helps when the
+logs show no crash, and its logs step now says "only if `first_error` above
+doesn't say why". The status lines lost their own `next`s: `relish status`
+keeps them, but in `context` they were a second to-do list. A dead node's
+finding says which apps it `strands`, and "no app" when it's none, which
+is what two-faults needed. When the faults are unknown only because the dead
+node doesn't answer, their `reason` says so and what the live nodes report.
+And `ledger`'s line carries diagnose's "the scheduler can't move it
+elsewhere" detail, a stopgap until `relish apps` and `explain --placement`
+stop calling it unschedulable (#2867).
+
+The MCP stop rule gained a sentence for status questions: "an app
+`context` doesn't list is running; `next` lists ways to confirm, not a
+to-do list". The old rule, name the app, the node and the cause, never
+fires on a question about three apps.
+
+`brief` costs bytes, and the rest pays for it. On the unit tests' fixtures,
+the partial-view answer went from 10,939 bytes to 11,090, the two-faults one
+from 10,431 to 10,426, and the crash loop from 8,088 to 8,057. The status
+lines' `next`s and the restart step it no longer offers roughly cover the
+new lines.
+
+Two snapshot tests hold the node-loss answers whole, and the other tests
+each check one piece: every app that isn't running is named with the
+closing clause, a first error drops the restart step, the status lines carry
+no `next`, the causes note appears only when every finding has one, the
+unknowns group by node, a dead node says "no app", and the faults explain
+themselves.
 
 ### The tests
 

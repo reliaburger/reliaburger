@@ -772,9 +772,9 @@ enum Command {
         /// List every instance of every app, one row each.
         #[arg(long, conflicts_with = "name")]
         instances: bool,
-        /// Show NAME's spec as the cluster runs it, with env values and
-        /// secrets left out, instead of its instances. A read-only token
-        /// may.
+        /// Show NAME's spec as the cluster runs it, instead of its
+        /// instances: plain configuration values are shown; secret values
+        /// (by name or shape) read `[redacted]`. A read-only token may.
         #[arg(long, requires = "name", conflicts_with_all = ["unhealthy", "node"])]
         spec: bool,
     },
