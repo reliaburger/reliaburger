@@ -237,9 +237,10 @@ pub(super) struct DiagnosticsQuery {
 
 /// `GET /v1/diagnostics` — bounded local evidence for `relish wtf`.
 ///
-/// CPU throttling is a delta between two cumulative cgroup samples. The
-/// caller can request a 1–10 second window; one second is the default so the
-/// endpoint cannot be turned into an arbitrarily long-lived request.
+/// CPU throttling is read from the metrics this node stored over the last
+/// `window_seconds` (#2847), not sampled live, so a peak that has ended
+/// still shows and the request doesn't wait. The window is 60 s to an
+/// hour; ten minutes is the default.
 pub(super) async fn diagnostics_handler(
     live_identity: Option<axum::Extension<crate::sesame::credentials::LiveNodeIdentity>>,
     renewal: Option<axum::Extension<crate::sesame::renewal_worker::RenewalMonitor>>,
@@ -249,7 +250,10 @@ pub(super) async fn diagnostics_handler(
 ) -> Json<crate::bun::diagnostics::LocalDiagnosticSnapshot> {
     use crate::bun::diagnostics::{DiagnosticSource, LocalDiagnosticSnapshot};
 
-    let window_seconds = query.window_seconds.unwrap_or(1).clamp(1, 10);
+    let window_seconds = query
+        .window_seconds
+        .unwrap_or(crate::bun::diagnostics::CPU_THROTTLE_WINDOW_SECONDS)
+        .clamp(60, 3600);
     let first_observed_at = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -260,28 +264,7 @@ pub(super) async fn diagnostics_handler(
         crate::bun::diagnostics::collect_disk_usage(&storage_paths, first_observed_at)
     });
 
-    let cpu_throttling = if state.static_capabilities.cgroup_faults {
-        let first_statuses = gather_statuses(&state).await;
-        let first = crate::bun::diagnostics::collect_cpu_throttle_totals(
-            &first_statuses,
-            first_observed_at,
-        )
-        .await;
-        tokio::time::sleep(std::time::Duration::from_secs(window_seconds)).await;
-        let observed_at = std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let second_statuses = gather_statuses(&state).await;
-        let second =
-            crate::bun::diagnostics::collect_cpu_throttle_totals(&second_statuses, observed_at)
-                .await;
-        crate::bun::diagnostics::cpu_throttle_window(first, second, window_seconds, observed_at)
-    } else {
-        DiagnosticSource::Unsupported {
-            reason: "actual CPU throttled time requires rootful Linux cgroup v2".to_string(),
-        }
-    };
+    let cpu_throttling = local_cpu_throttling(&state, window_seconds, first_observed_at).await;
 
     let observed_at = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -367,6 +350,61 @@ pub(super) async fn diagnostics_handler(
         export_holds: state.static_capabilities.diagnostics.export_holds.current(),
         image_collection,
     })
+}
+
+/// This node's instances' CPU throttling over the last `window_seconds`,
+/// from its metrics store (#2847).
+async fn local_cpu_throttling(
+    state: &ApiState,
+    window_seconds: u64,
+    now: u64,
+) -> crate::bun::diagnostics::DiagnosticSource<Vec<crate::bun::diagnostics::CpuThrottleEvidence>> {
+    use crate::bun::diagnostics::{DiagnosticSource, cpu_throttle_history, read_cpu_limits};
+    use crate::mayo::collector::{
+        CPU_PERIODS_METRIC, CPU_THROTTLED_PERIODS_METRIC, CPU_THROTTLED_SECONDS_METRIC,
+    };
+    let Some(mayo) = &state.mayo else {
+        return DiagnosticSource::Unavailable {
+            reason: "this node keeps no metrics store".to_string(),
+        };
+    };
+    let since = now.saturating_sub(window_seconds);
+    // Copy a snapshot under the read guard, in one statement, and query it
+    // after (#2530).
+    let snapshot = mayo.read().await.snapshot_since(since).await;
+    let rows = match snapshot {
+        Ok(snapshot) => {
+            snapshot
+                .query_names_since(
+                    &[
+                        CPU_PERIODS_METRIC,
+                        CPU_THROTTLED_PERIODS_METRIC,
+                        CPU_THROTTLED_SECONDS_METRIC,
+                    ],
+                    since,
+                )
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            return DiagnosticSource::Unavailable {
+                reason: format!("could not read the stored CPU throttling counters: {error}"),
+            };
+        }
+    };
+    if rows.is_empty() && !state.static_capabilities.cgroup_faults {
+        return DiagnosticSource::Unsupported {
+            reason: "CPU throttling needs Linux cgroup v2's cpu controller".to_string(),
+        };
+    }
+    let limits = read_cpu_limits(&gather_statuses(state).await).await;
+    DiagnosticSource::Available {
+        observed_at: now,
+        value: cpu_throttle_history(&rows, window_seconds, &limits),
+    }
 }
 
 /// `GET /v1/diagnostics/apps` — desired replicas and scheduler coverage.

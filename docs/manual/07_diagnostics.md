@@ -273,6 +273,29 @@ or another reason), `volume_home` (the node holds its volume) or
 diagnose` gives each such finding `relish nodes --unhealthy` as its first
 next step, and starts its answer's `next` with the node that causes the most.
 
+A Smoker fault is linked the same way. An app a fault acts on, as its target
+or as the caller a `delay` or `partition` is limited to with `--from`, gets a
+`fault-on-app` warning: "calls from web to api are delayed 300 ms by fault 4,
+injected by dana at 2026-12-09T07:00:00Z, for 30 m (20 m left)". The
+cluster-wide `active-faults` warning lists every fault with its namespace,
+start and duration, and names the apps in `strands`. An app finding the fault
+explains (a crash loop or missing replicas after a `kill`, throttling under
+a `cpu` fault, an alert under any of them) ends with `caused by a fault: ...`
+and carries a `cause` with `"id": "fault-on-app"` and `"relation":
+"fault"`; `relish agent diagnose` gives it `relish fault list` as its first
+step. A fault doesn't explain an app that can't be placed or launched, so
+those keep no cause. `relish wtf --app web` keeps the faults on web and its
+calls, and none of the others.
+
+`cpu-throttling` reads each instance's stored CPU throttling counters over
+the last 10 minutes, so it shows after the peak: "web throttled 38% of
+periods in the last 10 m; CPU limit 250m", a warning from 25% of periods
+and critical from 50% (why those numbers: `observability`). It and
+`fault-on-app` are why an app misbehaves, so `relish agent context` ranks
+them with the other causes, ahead of `no-backends` or an alert on the same
+app, and points `next` at `relish metrics web --name
+process_cpu_throttled_percent` or `relish fault list`.
+
 ### Every finding
 
 Each finding has a stable id. `relish agent explain <id>` prints what it
@@ -296,7 +319,8 @@ means, the numbers that decide it and the line of code that does (see
 | `no-leader` | critical | The council has no leader. After 60 s, service calls and ingress routes with no instance on the same node fail ([why](03_networking.md#when-the-council-has-no-leader)) |
 | `quorum-loss` | critical | Fewer than a majority of council members answer. After 60 s without a leader, service calls and ingress routes with no instance on the same node fail ([why](03_networking.md#when-the-council-has-no-leader)) |
 | `council-member-down` | warning | A council member is missing, quorum holds |
-| `active-faults` | warning | Smoker faults are active |
+| `active-faults` | warning | Smoker faults are active; `strands` names the apps they act on |
+| `fault-on-app` | warning | A Smoker fault acts on this app or its calls: what, who, when and for how long |
 | `disk-high` | warning, critical | A filesystem is 85% full (critical at 95%) |
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
 | `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
@@ -331,7 +355,7 @@ means, the numbers that decide it and the line of code that does (see
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |
-| `cpu-throttling` | warning | An app was CPU throttled |
+| `cpu-throttling` | warning, critical | An app ran out of CPU quota in 25% of its periods in the last 10 minutes (critical at 50%) |
 
 ## `relish timeline`: what changed, and why did it do that?
 

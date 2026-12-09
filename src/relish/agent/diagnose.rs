@@ -353,28 +353,42 @@ pub fn diagnosis(
 /// The read-only command a node's trouble starts from.
 const NODES_STEP: &str = "relish nodes --unhealthy";
 
+/// The read-only command a fault on an app starts from (#2842).
+const FAULTS_STEP: &str = "relish fault list";
+
+/// The command that reads `cause`: the faults for a fault on the app, the
+/// nodes for a dead node.
+fn cause_step(cause: &WtfCause) -> &'static str {
+    if cause.id == "fault-on-app" {
+        FAULTS_STEP
+    } else {
+        NODES_STEP
+    }
+}
+
 /// #2809: when findings follow from another, the answer's first next step
 /// is the cause: the finding that causes the most others.
 fn cause_first(findings: &[Finding]) -> Option<NextStep> {
-    let mut caused: Vec<(&str, usize)> = Vec::new();
+    let mut caused: Vec<(&WtfCause, usize)> = Vec::new();
     for cause in findings.iter().filter_map(|finding| finding.cause.as_ref()) {
         match caused
             .iter_mut()
-            .find(|(resource, _)| *resource == cause.affected_resource)
+            .find(|(known, _)| known.affected_resource == cause.affected_resource)
         {
             Some((_, count)) => *count += 1,
-            None => caused.push((cause.affected_resource.as_str(), 1)),
+            None => caused.push((cause, 1)),
         }
     }
     // The first of the most, so ties keep the report's order.
-    let (resource, count) = caused.into_iter().rev().max_by_key(|(_, count)| *count)?;
+    let (cause, count) = caused.into_iter().rev().max_by_key(|(_, count)| *count)?;
+    let resource = &cause.affected_resource;
     let what = if count == 1 {
         "finding follows"
     } else {
         "findings follow"
     };
     Some(NextStep {
-        run: NODES_STEP.to_string(),
+        run: cause_step(cause).to_string(),
         why: format!("start with {resource}: {count} other {what} from it"),
         read_only: true,
     })
@@ -426,7 +440,7 @@ fn reshape(
     // #2809: a finding with a cause looks at the cause first.
     if let Some(cause) = &finding.cause {
         next.push(NextStep {
-            run: NODES_STEP.to_string(),
+            run: cause_step(cause).to_string(),
             why: format!(
                 "the cause: {} ({}); this finding follows from it",
                 cause.affected_resource, cause.id

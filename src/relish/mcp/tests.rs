@@ -535,8 +535,11 @@ const MODEL_FACING_CEILING: usize = 10 * 1024;
 /// `cause`/`strands` on `diagnose` and `context` findings (#2809) and the
 /// `redactions` map on four answers (#2810): about 3.7 KiB of output schema
 /// once the redaction summary was a flat map, and the train had left 247
-/// bytes.
-const TOOLS_LIST_CEILING: usize = 100 * 1024;
+/// bytes. Raised to 104 KiB when #2837's `spec` tool met the train's
+/// `exec` (77 bytes over) and the fault and throttling findings (#2842,
+/// #2843, #2847) gave `context`'s faults their namespace, start, duration
+/// and reason, and causes their `fault` relation: about 1.3 KiB.
+const TOOLS_LIST_CEILING: usize = 104 * 1024;
 
 #[test]
 fn the_tool_list_a_model_reads_stays_under_its_ceiling() {

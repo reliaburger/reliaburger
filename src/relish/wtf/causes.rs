@@ -1,5 +1,5 @@
 //! How `wtf`'s findings relate: the dead node under an app is the cause of
-//! the app's own findings (#2809).
+//! the app's own findings (#2809), and so is a fault on the app (#2842).
 //!
 //! The checks in [`super::diagnose`] each report what they see. This pass
 //! runs after them and ties together the findings that share a cause. It
@@ -9,8 +9,10 @@
 
 use std::collections::BTreeMap;
 
-use super::diagnose::{app_matches, app_resource};
-use super::model::{CauseRelation, ReplicaObservation, WtfCause, WtfInputs, WtfReport};
+use super::diagnose::{app_matches, app_resource, fault_apps, fault_effect, fault_provenance};
+use super::model::{
+    CauseRelation, FaultObservation, ReplicaObservation, WtfCause, WtfInputs, WtfReport,
+};
 
 /// Whether Mustard has given up on a node, or suspects it: the
 /// `node-dead` finding's test.
@@ -176,6 +178,7 @@ fn cause_explanation(relation: CauseRelation) -> &'static str {
         CauseRelation::AwaitingReplacement => {
             "the app's replicas there are lost until the scheduler places them on another node"
         }
+        CauseRelation::Fault => "a fault acts on the app",
     }
 }
 
@@ -195,8 +198,8 @@ fn cause_remedy(relation: CauseRelation, node: &str) -> Option<String> {
                 .to_string(),
         ),
         // `volume-home-away` already says to bring the node back or write
-        // its volume off.
-        CauseRelation::VolumeHome => None,
+        // its volume off; a fault's finding says how to end it.
+        CauseRelation::VolumeHome | CauseRelation::Fault => None,
     }
 }
 
@@ -207,5 +210,77 @@ fn strand_word(relation: CauseRelation) -> &'static str {
         CauseRelation::NoOtherPlacement => "no other node can take it",
         CauseRelation::VolumeHome => "its volume lives there",
         CauseRelation::AwaitingReplacement => "replicas there not yet replaced",
+        CauseRelation::Fault => "a fault acts on it",
+    }
+}
+
+/// The app findings each kind of fault can explain, by the first word of
+/// its type as Smoker shows it (#2842). A fault doesn't explain an app
+/// that can't be placed or launched, so those never gain it as a cause.
+fn caused_by_a_fault(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "kill" | "pause" => &[
+            "crashloop",
+            "under-replicated",
+            "no-backends",
+            "alerts-firing",
+        ],
+        "memory" => &["crashloop", "under-replicated", "alerts-firing"],
+        "cpu" => &["cpu-throttling", "alerts-firing"],
+        "delay" | "drop" | "partition" | "dns" | "bandwidth" => &["crashloop", "alerts-firing"],
+        _ => &["alerts-firing"],
+    }
+}
+
+/// #2842: an app's finding that an active fault on the app explains names
+/// the app's `fault-on-app` finding as its `cause` and says which fault,
+/// so an agent reading a crash loop sees the drill behind it. A finding
+/// that a dead node already causes keeps the node.
+pub(super) fn relate_to_faults(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(faults) = inputs.cluster.faults.value() else {
+        return;
+    };
+    let mut on_app: BTreeMap<String, Vec<&FaultObservation>> = BTreeMap::new();
+    for fault in faults {
+        for resource in fault_apps(fault) {
+            on_app.entry(resource).or_default().push(fault);
+        }
+    }
+    // Only an app with a `fault-on-app` finding, which the scope kept, has
+    // a cause to name.
+    on_app.retain(|resource, _| {
+        report
+            .warnings
+            .iter()
+            .any(|finding| finding.id == "fault-on-app" && &finding.affected_resource == resource)
+    });
+    for finding in report.critical.iter_mut().chain(report.warnings.iter_mut()) {
+        if finding.cause.is_some() || finding.id == "fault-on-app" {
+            continue;
+        }
+        let Some(faults) = on_app.get(&finding.affected_resource) else {
+            continue;
+        };
+        let explaining = faults.iter().find(|fault| {
+            let kind = fault
+                .fault_type
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            caused_by_a_fault(kind).contains(&finding.id.as_str())
+        });
+        let Some(fault) = explaining else {
+            continue;
+        };
+        finding.details.push(format!(
+            "caused by a fault: {}{}",
+            fault_effect(fault),
+            fault_provenance(fault)
+        ));
+        finding.cause = Some(WtfCause {
+            id: "fault-on-app".to_string(),
+            affected_resource: finding.affected_resource.clone(),
+            relation: CauseRelation::Fault,
+        });
     }
 }

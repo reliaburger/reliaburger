@@ -235,6 +235,25 @@ An instance with no CPU limit runs no throttled periods, so it reads 0%. An
 instance without a cgroup (the process runtime, or a node that isn't Linux)
 has no throttling series at all, and shows `-`. cgroup v1 isn't supported.
 
+`relish wtf` reads the same counters, over the last 10 minutes, and reports
+an app throttled in 25% or more of its periods as a `cpu-throttling`
+warning, critical from 50%. It reads stored history, not a live sample, so
+it still shows after the peak that caused it:
+
+```text
+web throttled 38% of periods in the last 10 m; CPU limit 250m
+```
+
+The details name each instance, its node and its own share. 25% is the
+default of kubernetes-mixin's widely used `CPUThrottlingHigh` alert
+([config.libsonnet](https://github.com/kubernetes-monitoring/kubernetes-mixin/blob/master/config.libsonnet)):
+past it, a request that lands in a throttled period waits for the next, up
+to 100 ms. At 50%, the app runs out of quota in most periods it runs, so its
+latency follows its limit rather than its load. An app with fewer than 100
+periods in the window (10 seconds of running) isn't judged. If every
+instance throttles, raise the CPU limit; if the load grew, add replicas.
+`relish metrics web --name process_cpu_throttled_percent` shows when.
+
 Each node also sends the council a one-minute summary of every series it
 has, which is what `/v1/metrics/cluster` sums. A node with many series sends
 its minute in several parts; if a single series is too large to send at all

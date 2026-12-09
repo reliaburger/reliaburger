@@ -672,15 +672,16 @@ mod tests {
         // `context` and `diagnose` arrived; `schema <command>` is the
         // bounded call, and the test below holds each one to the default.
         // The whole schema passed 128 KiB when 0.2.8's timeline, verify,
-        // leases and proposals met on the train.
+        // leases and proposals met on the train, and 192 KiB when #2837's
+        // `spec` met the train's `exec` and the fault findings (#2843).
         let rendered = run(
-            &parse("agent schema --max-bytes 196608").unwrap(),
+            &parse("agent schema --max-bytes 204800").unwrap(),
             "relish agent schema",
         )
         .await;
         assert_eq!(rendered.exit, ExitStatus::Answered);
         let value = json_of(&rendered);
-        assert_eq!(value["truncated"], false, "the whole schema fits 192 KiB");
+        assert_eq!(value["truncated"], false, "the whole schema fits 200 KiB");
         let names: Vec<&str> = value["data"]["commands"]
             .as_array()
             .unwrap()

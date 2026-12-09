@@ -410,6 +410,9 @@ async fn local_faults(state: &ApiState) -> Vec<FaultBrief> {
             },
             namespace: fault.namespace,
             remaining_seconds: fault.remaining_secs,
+            started_at_unix_secs: fault.started_at_unix_secs,
+            duration_secs: fault.duration_secs,
+            reason: fault.reason,
         })
         .collect()
 }
