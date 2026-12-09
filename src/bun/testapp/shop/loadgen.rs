@@ -78,7 +78,8 @@ impl LoadgenConfig {
         Ok(Self {
             target: env.text("TARGET", "web:8080"),
             path: env.text("TARGET_PATH", "/checkout"),
-            schedule: Schedule::parse(&env.text("SCHEDULE", DEFAULT_SCHEDULE))?,
+            schedule: Schedule::parse(&env.text("SCHEDULE", DEFAULT_SCHEDULE))
+                .map_err(ConfigError::Schedule)?,
             max_rps,
             timeout: env.millis("TIMEOUT_MS", 5000.0)?,
         })
