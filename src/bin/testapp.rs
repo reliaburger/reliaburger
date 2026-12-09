@@ -14,14 +14,18 @@
 //!   exit-after N      — exits cleanly after N requests
 //!   slow DELAY_MS     — responds after a delay
 //!   alloc MIB         — holds MIB megabytes resident, otherwise healthy
+//!   shop-web, shop-db, loadgen — the agent benchmark's shop (#1679),
+//!                       configured by environment variables; see
+//!                       `reliaburger::bun::testapp::shop`
 
 use clap::Parser;
-use reliaburger::bun::testapp::{TestApp, parse_mode};
+use reliaburger::bun::testapp::run_until_interrupted;
 
 #[derive(Parser)]
 #[command(name = "testapp", version, about = "Configurable test HTTP server")]
 struct Cli {
-    /// Behaviour: healthy, unhealthy-after, hang, exit-after, slow, alloc.
+    /// Behaviour: healthy, unhealthy-after, hang, exit-after, slow, alloc,
+    /// shop-web, shop-db, loadgen.
     #[arg(long, default_value = "healthy")]
     mode: String,
 
@@ -46,28 +50,15 @@ struct Cli {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    // One parser, shared with `bun testapp`. The two used to have separate
-    // match arms and had already drifted — this binary silently lacked
-    // `exit-after`, which the library had supported for some time.
-    let mode = match parse_mode(&cli.mode, cli.count, cli.delay, cli.alloc_mib) {
-        Ok(mode) => mode,
-        Err(message) => {
-            eprintln!("testapp: {message}");
-            std::process::exit(1);
-        }
-    };
-
-    let app = TestApp::start_on_port(mode, cli.port)
-        .await
-        .map_err(|error| anyhow::anyhow!("failed to bind testapp on port {}: {error}", cli.port))?;
-    println!(
-        "testapp: listening on 0.0.0.0:{} (mode: {})",
-        app.port(),
-        cli.mode
-    );
-
-    tokio::signal::ctrl_c().await.ok();
-    println!("\ntestapp: shutting down");
-    app.shutdown();
+    // One parser and one runner, shared with `bun testapp`. The two used to
+    // have separate match arms and had already drifted — this binary
+    // silently lacked `exit-after`, which the library had supported for
+    // some time.
+    if let Err(message) =
+        run_until_interrupted(&cli.mode, cli.port, cli.count, cli.delay, cli.alloc_mib).await
+    {
+        eprintln!("testapp: {message}");
+        std::process::exit(1);
+    }
     Ok(())
 }

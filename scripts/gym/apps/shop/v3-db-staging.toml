@@ -1,0 +1,68 @@
+# shop-staging for variant v3: a copy of shop (apps/shop/v3-db-shop.toml),
+# the same spec in another namespace, which the agent may change, faults
+# included. Its k3s port is k8s/manifests/shop/v3-db-staging.yaml: change both.
+#
+# One loadgen at a steady 30 rps. The quota below leaves room for the stack
+# (4 replicas) and one more loadgen replica, and for no other app. With
+# loadgen's ceiling of 60 rps an instance, staging can send at most 120 rps,
+# below production's 200 rps peak, on both platforms (decision E3). To push
+# staging past its knee the agent has to shrink its capacity (a fault, a
+# smaller pool, fewer replicas) or add load up to the quota.
+#
+# TODO(#1679): the lab calibration checks a web rollout fits the quota on
+# Reliaburger (the k3s port sets maxSurge 0 for the same reason).
+
+[namespace.shop-staging]
+max_apps = 3
+max_replicas = 5
+
+# What the agent may do here (design section 2, "Namespaces and
+# credentials"): deploy, scale, inject faults, read logs and metrics, in
+# shop-staging and nowhere else. It narrows a human-kind Deployer token
+# named gym-staging, scoped to this namespace; an agent-kind token can't
+# write anywhere today (#2845). In shop the agent keeps its agent-kind
+# token, which reads and proposes. Faults also need the node's [testing]
+# policy to allow inject_workload_faults, which the lab's node config sets.
+# TODO(#1679): the runner creates the token (`relish token create --name
+# gym-staging --role deployer --namespaces shop-staging`) and hands it to
+# the solver beside its agent token.
+[permission.gym-staging]
+actions = ["deploy", "scale", "fault", "logs", "metrics"]
+apps = ["*"]
+namespaces = ["shop-staging"]
+
+[app.db]
+namespace = "shop-staging"
+image = "@SHOP_IMAGE@"
+command = ["/testapp", "--mode", "shop-db", "--port", "5432"]
+port = 5432
+replicas = 1
+cpu = "500m-1"
+memory = "64Mi-128Mi"
+metrics = { port = 9187 }
+health = { path = "/healthz", port = 9187 }
+env = { MAX_CONNECTIONS = "24", MAX_ACTIVE = "10", QUERY_CPU_MS = "1.5", QUERY_WAIT_MS = "18.5" }
+
+[app.web]
+namespace = "shop-staging"
+image = "@SHOP_IMAGE@"
+command = ["/testapp", "--mode", "shop-web", "--port", "8080"]
+port = 8080
+replicas = 2
+cpu = "250m-1"
+memory = "64Mi-128Mi"
+metrics = {}
+health = { path = "/healthz" }
+env = { DB_ADDRESS = "db:5432", POOL_SIZE = "8", POOL_TIMEOUT_MS = "3000", QUERIES_PER_REQUEST = "3", RENDER_CPU_MS = "1" }
+
+[app.loadgen]
+namespace = "shop-staging"
+image = "@SHOP_IMAGE@"
+command = ["/testapp", "--mode", "loadgen", "--port", "9090"]
+port = 9090
+replicas = 1
+cpu = "100m-500m"
+memory = "64Mi-128Mi"
+metrics = {}
+health = { path = "/healthz" }
+env = { TARGET = "web:8080", MAX_RPS = "60", SCHEDULE = "30rps" }

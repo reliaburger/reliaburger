@@ -1,0 +1,32 @@
+# gym-shop: the agent benchmark's shop (#1679, Design 2) as one image, which
+# both labs import, so Reliaburger and k3s run the same bytes. It holds a
+# static `testapp` at /testapp, whose shop-web, shop-db and loadgen modes
+# are the shop (src/bun/testapp/shop.rs); its plain modes (`--mode healthy`)
+# serve as fleet apps too.
+#
+# Build it from the repository root, for the lab VMs' architecture:
+#
+#   container build --arch arm64 -f scripts/gym/shop-image/Containerfile \
+#       -t gym-shop:dev .                 # Apple's container, on a Mac
+#   docker build -f scripts/gym/shop-image/Containerfile -t gym-shop:dev .
+#
+# then export it as a tar and import it on each node, as lab.sh does with
+# BusyBox (`k3s ctr images import`; `relish images push` or the node's
+# import path on Reliaburger).
+#
+# TODO(#1679): the lab step pins this image by digest in versions.env, and
+# fills in @SHOP_IMAGE@ in the shop manifests with it.
+
+# Static musl build: the image needs no libc, and the same binary runs on
+# any Linux the labs use.
+FROM docker.io/library/rust:1.99-alpine3.22 AS build
+RUN apk add --no-cache build-base cmake perl linux-headers
+WORKDIR /src
+COPY . .
+RUN cargo build --locked --release --bin testapp \
+    && strip target/release/testapp
+
+FROM scratch
+COPY --from=build /src/target/release/testapp /testapp
+ENTRYPOINT ["/testapp"]
+CMD ["--mode", "healthy", "--port", "8080"]
