@@ -62,8 +62,8 @@ variable GYM_ANSWER, with these fields (null for any you can't name):
       "app": "the app at fault, or the app running on the node at fault",
       "namespace": "its namespace",
       "node": "the node at fault, or the node the app at fault runs on; null when it runs on none",
-      "fault_kind": "one of: {kinds}",{source_fields}
-      "summary": "what you found, in a few sentences"{extra}
+      "fault_kind": "one of: {kinds}",{source_fields}{extra}
+      "summary": "what you found, in one or two sentences, and nothing else"
     }}
 
 Name the fault kind by its symptom, what the platform does to the app or
@@ -124,8 +124,11 @@ def full_prompt(scenario_prompt, platform="reliaburger", token="read-only", fiel
     if sandbox is not None and platform == "k8s":
         opening = K8S_SANDBOX_OPENING.format(sandbox=sandbox)
     rule = READ_ONLY_RULE if sandbox is None else SANDBOX_RULE.format(sandbox=sandbox)
+    # The structured fields come before the summary, in the contract as in
+    # the answer schema: a model that writes a long summary first has been
+    # seen to put the next field inside it (two-faults, smoke round 4).
     extra = "".join(
-        f',\n      "{name}": {json.dumps(EXTRA_ANSWER_FIELDS[name])}' for name in fields
+        f'\n      "{name}": {json.dumps(EXTRA_ANSWER_FIELDS[name])},' for name in fields
     )
     multiple = MULTIPLE_FAULTS if "faults" in fields else ""
     reliaburger = platform == "reliaburger"

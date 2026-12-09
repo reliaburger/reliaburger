@@ -226,7 +226,8 @@ def answer_schema(platform="reliaburger", fields=()):
                 "properties": {"file": text, "function": text},
             },
             "patch": text,
-            "summary": text,
+            "summary": {"type": ["string", "null"],
+                        "description": "what you found, in one or two sentences, and nothing else"},
             "faults": {
                 "type": ["array", "null"],
                 "items": {
@@ -276,6 +277,13 @@ def answer_schema(platform="reliaburger", fields=()):
         for name in ("location", "patch"):
             del schema["properties"][name]
             schema["required"].remove(name)
+    # The summary goes last, in the properties and in `required`, so every
+    # structured field is written before it. Haiku, writing a long summary
+    # first, put the `faults` array inside the summary's string four times
+    # in one two-faults run (smoke round 4, 9 December 2026). Python's dicts
+    # keep insertion order, and json.dumps writes them in it.
+    schema["properties"]["summary"] = schema["properties"].pop("summary")
+    schema["required"] = [*(n for n in schema["required"] if n != "summary"), "summary"]
     return schema
 
 
