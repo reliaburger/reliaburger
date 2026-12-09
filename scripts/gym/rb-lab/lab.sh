@@ -323,6 +323,18 @@ command_reset_nodes() {
         say "reliaburger $RELIABURGER_VERSION on $nodes node(s) in $(( $(date +%s) - started )) s; API at https://127.0.0.1:$API_PORT"
     fi
 }
+PUSH_IMAGE=$here/push_image.py
+
+# Refuse a gym-shop archive that isn't the pinned build (versions.env).
+check_shop_digest() {
+    local got
+    if [ -n "$DRY_RUN" ]; then
+        printf '+ check %s is %s\n' "$SHOP_TAR" "$GYM_SHOP_IMAGE_DIGEST"
+        return 0
+    fi
+    got=$(python3 "$PUSH_IMAGE" --digest "$SHOP_TAR" linux/arm64)
+    [ "$got" = "$GYM_SHOP_IMAGE_DIGEST" ] || die "$SHOP_TAR holds $got, not the pinned $GYM_SHOP_IMAGE_DIGEST"
+}
 
 # Push gym-shop into the new cluster's registry from node 1, as admin, with
 # push_image.py (the node has python3 and no registry client). Apps then name
@@ -333,6 +345,7 @@ push_shop_image() {
         say "no gym-shop archive at $SHOP_TAR: the shop scenarios can't run on this cluster"
         return 0
     fi
+    check_shop_digest
     run "$LIMACTL" copy "$SHOP_TAR" "$vm:/tmp/gym-shop.tar"
     run "$LIMACTL" copy "$here/push_image.py" "$vm:/tmp/push_image.py"
     if [ -n "$DRY_RUN" ]; then

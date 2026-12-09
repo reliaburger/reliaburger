@@ -406,6 +406,18 @@ class LabResets(unittest.TestCase):
             self.assertIn(f"copy /tmp/gym-shop.tar {vm}:/tmp/gym-shop.tar", steps)
         self.assertEqual(steps.count("/opt/gym/images/gym-shop.tar"), 3)
 
+    def test_both_resets_check_the_archive_against_the_pin_first(self):
+        pin = k8s_cluster.read_versions()["GYM_SHOP_IMAGE_DIGEST"]
+        for lab, home in (("rb-lab/lab.sh", "GYM_RB_HOME"), ("k8s/lab.sh", "GYM_K8S_HOME")):
+            steps = self.dry_run(lab, home, "reset", "--nodes", "1").stdout
+            check = steps.index(f"check /tmp/gym-shop.tar is {pin}")
+            self.assertLess(check, steps.index("copy /tmp/gym-shop.tar"), lab)
+
+    def test_the_pin_is_the_digest_push_image_reads(self):
+        archive = Path(tempfile.mkdtemp()) / "gym-shop.tar"
+        manifest, _, _ = oci_archive(archive)
+        self.assertEqual(push_image.archive_digest(archive, "linux/arm64"), manifest)
+
 
 class AssembleImage(unittest.TestCase):
     def test_the_image_is_the_base_plus_one_layer_with_testapp(self):

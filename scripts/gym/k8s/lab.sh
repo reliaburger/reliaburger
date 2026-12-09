@@ -288,6 +288,18 @@ uninstall() {
 keep_binary() {
     on "$1" "test -x /opt/gym/k3s || install -m 0755 /usr/local/bin/k3s /opt/gym/k3s"
 }
+PUSH_IMAGE=$here/../rb-lab/push_image.py
+
+# Refuse a gym-shop archive that isn't the pinned build (versions.env).
+check_shop_digest() {
+    local got
+    if [ -n "$DRY_RUN" ]; then
+        printf '+ check %s is %s\n' "$SHOP_TAR" "$GYM_SHOP_IMAGE_DIGEST"
+        return 0
+    fi
+    got=$(python3 "$PUSH_IMAGE" --digest "$SHOP_TAR" linux/arm64)
+    [ "$got" = "$GYM_SHOP_IMAGE_DIGEST" ] || die "$SHOP_TAR holds $got, not the pinned $GYM_SHOP_IMAGE_DIGEST"
+}
 
 # gym-shop into a node's image directory, so k3s imports it at start with the
 # rest. A reset without the archive leaves it out, and says so.
@@ -297,6 +309,7 @@ shop_image_in() {
         on "$1" "rm -f /opt/gym/images/gym-shop.tar"
         return 0
     fi
+    check_shop_digest
     run "$LIMACTL" copy "$SHOP_TAR" "$1:/tmp/gym-shop.tar"
     on "$1" "install -m 0644 /tmp/gym-shop.tar /opt/gym/images/gym-shop.tar && rm -f /tmp/gym-shop.tar"
 }

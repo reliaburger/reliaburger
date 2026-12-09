@@ -471,6 +471,8 @@ mod tests {
                 "docs/book/19-built-for-agents.md",
                 "docs/testing.md",
                 "scripts/gym",
+                "src/bun/testapp/shop.rs",
+                "src/bun/testapp/shop",
             ]
         );
     }

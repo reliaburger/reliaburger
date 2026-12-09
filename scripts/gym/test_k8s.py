@@ -674,7 +674,8 @@ class Shims(unittest.TestCase):
         self.assertEqual(list(shim.GYM_SOURCE), listed)
         self.assertEqual(shim.GYM_SOURCE, ("src/relish/gym", "tests/suite/relish_gym.rs",
                                            "docs/book/19-built-for-agents.md", "docs/testing.md",
-                                           "scripts/gym"))
+                                           "scripts/gym", "src/bun/testapp/shop.rs",
+                                           "src/bun/testapp/shop"))
 
     def test_the_relish_shim_hides_the_gyms_own_files_from_the_source_and_kubectl_isnt_told(self):
         # The gym's description of its scenarios is their answer key (#2799).

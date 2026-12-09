@@ -23,8 +23,8 @@
 # `rust:1.99-trixie` container with the checkout mounted, save
 # debian:trixie-slim as an OCI archive, and add the binary as a layer.
 #
-# TODO(#1679): pin the image by digest in versions.env once a build is
-# recorded with a run.
+# versions.env pins the build by its manifest's digest
+# (GYM_SHOP_IMAGE_DIGEST); rebuild, then move the pin with the build.
 
 # A glibc build on Debian, not a static musl one: the crate doesn't build
 # for musl (nix's statfs types differ in src/grill/btrfs.rs, and musl's

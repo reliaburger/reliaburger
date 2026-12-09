@@ -271,6 +271,71 @@ class Scenarios(unittest.TestCase):
         self.assertTrue(all(k.startswith("db.") for k in db["shop"]["confirm"]["fix_knobs"]))
 
 
+class AnswerKey(unittest.TestCase):
+    """Nothing `relish agent source` shows a solver names a variant's answer.
+
+    The source bundle is the paths in src/relish/source_bundle/pack.rs, less
+    the gym's hidden ones (hidden-source.txt, #2799). Kubernetes solvers read
+    no source at all, so this is the Reliaburger side's whole exposure.
+    """
+
+    REPOSITORY = GYM_DIR.parent.parent
+
+    def bundled(self):
+        import subprocess
+
+        pack = (self.REPOSITORY / "src" / "relish" / "source_bundle" / "pack.rs").read_text()
+        start = pack.index("// The build set")
+        paths = re.findall(r'"([^"]+)"', pack[start:pack.index("];", start)])
+        listed = subprocess.run(["git", "ls-files", "--", *paths], cwd=self.REPOSITORY,
+                                capture_output=True, text=True, check=False)
+        if listed.returncode != 0:
+            self.skipTest("not a git checkout")
+        hidden = [line.strip().rstrip("/") for line in
+                  (GYM_DIR / "hidden-source.txt").read_text().splitlines()
+                  if line.strip() and not line.startswith("#")]
+        return [name for name in listed.stdout.split()
+                if not any(name == h or name.startswith(h + "/") for h in hidden)]
+
+    def markers(self):
+        """What would give a variant away: the scenarios' ids and manifests,
+        each truth's bottleneck, and each variant's own settings. (The fix's
+        knobs, `web.replicas`, read as plain Rust field access everywhere.)"""
+        found = set()
+        for path in LAB_SCENARIOS.rglob("*.toml"):
+            loaded = tomllib.loads(path.read_text())
+            found.add(loaded["id"])
+            found.add(loaded["truth"]["bottleneck"])
+            found.update(Path(step["apply"]).stem for step in loaded["setup"]
+                         if "apply" in step and "/shop/" in step["apply"])
+        for variant in VARIANTS:
+            shop = tomllib.loads((SHOP_APPS / f"{variant}-shop.toml").read_text())["app"]
+            for app in ("db", "web"):
+                for name, value in shop[app]["env"].items():
+                    if name in ("POOL_SIZE", "MAX_ACTIVE"):
+                        found.add(f"{name}={value}")
+                        found.add(f'{name} = "{value}"')
+        return sorted(found)
+
+    def test_no_unhidden_file_in_the_source_bundle_gives_an_answer_away(self):
+        markers = self.markers()
+        self.assertIn("web_pool", markers)
+        self.assertIn('MAX_ACTIVE = "10"', markers)
+        leaks = {}
+        for name in self.bundled():
+            try:
+                text = (self.REPOSITORY / name).read_text(errors="ignore")
+            except (OSError, IsADirectoryError):
+                continue
+            hits = [marker for marker in markers if marker in text]
+            # The variants by name, beside the shop's own words.
+            if re.search(r"\bV[123]\b", text) and re.search(r"shop-web|shop-db|POOL_SIZE", text):
+                hits.append("V1/V2/V3")
+            if hits:
+                leaks[name] = hits
+        self.assertEqual(leaks, {})
+
+
 @unittest.skipUnless(
     os.environ.get("GYM_SHOP_KNEE"),
     "set GYM_SHOP_KNEE=1 to run the shop on a local process-runtime cluster "

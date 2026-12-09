@@ -9,3 +9,8 @@ tests/suite/relish_gym.rs
 docs/book/19-built-for-agents.md
 docs/testing.md
 scripts/gym
+# The "slow under load" scenarios' shop (#1679, design 2): its comments and
+# tests name which variant saturates where, and the agent's job is to find
+# that out on the cluster.
+src/bun/testapp/shop.rs
+src/bun/testapp/shop

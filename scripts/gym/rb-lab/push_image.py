@@ -144,7 +144,21 @@ def push(archive_path, registry, reference, token, wanted):
     return "sha256:" + hashlib.sha256(body).hexdigest()
 
 
+def archive_digest(archive_path, wanted):
+    """The digest of the image manifest the archive holds for `wanted`: what
+    versions.env pins as GYM_SHOP_IMAGE_DIGEST and Pickle stores."""
+    body, _ = choose_manifest(Archive(archive_path), wanted)
+    return "sha256:" + hashlib.sha256(body).hexdigest()
+
+
 def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv[:1] == ["--digest"]:
+        # `push_image.py --digest ARCHIVE`: the labs check the pin before
+        # loading the archive anywhere.
+        print(archive_digest(argv[1], machine_platform() if len(argv) < 3 else argv[2]))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("archive")
     parser.add_argument("registry", help="e.g. http://127.0.0.1:5050")
