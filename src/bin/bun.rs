@@ -3416,6 +3416,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         test_policy: config.testing.clone(),
         token_lifetime: config.security.token_lifetime(),
         profile: config.resources.profile,
+        spec_redaction: config.security.spec_redaction,
     };
 
     // Enable workload-JWT bearer authentication when the cluster has an OIDC

@@ -13602,6 +13602,106 @@ async fn a_follower_passes_on_its_leaders_spec_read_404() {
     }
 }
 
+/// #2857: strictest wins. A follower set to `spec_redaction = "all"`
+/// passing on a leader's answer made in the default mode hides the plain
+/// config the leader showed, and says which mode it applied.
+#[tokio::test]
+async fn a_strict_follower_hides_plain_config_its_lenient_leader_showed() {
+    let config = crate::config::Config::parse(
+        "[app.web]\nimage = 'web:v1'\n[app.web.env]\nPOOL_SIZE = '5'\nDB_PASSWORD = 'hunter2'\n",
+    )
+    .unwrap();
+    let id = crate::meat::AppId::new("web", "default");
+    let mut desired = crate::council::types::DesiredState::default();
+    desired.apps.insert(id.clone(), config.app["web"].clone());
+    let lenient = crate::bun::spec_read::app_spec_view(
+        &desired,
+        &id,
+        crate::bun::spec_read::SpecRedaction::Secrets,
+    )
+    .unwrap();
+    assert_eq!(
+        lenient.spec.env["POOL_SIZE"],
+        crate::config::EnvValue::Plain("5".into())
+    );
+    let leader = Router::new().route(
+        "/v1/apps/{app}/{namespace}/spec",
+        axum::routing::get(move || {
+            let lenient = lenient.clone();
+            async move { Json(lenient) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, leader).await.unwrap() });
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let nodes = three_council_nodes().await;
+    let (commands, _receiver) = mpsc::channel(4);
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = vec![admin];
+    let follower = router_with_upgrade(
+        commands,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(nodes[1].clone()),
+        Some(store),
+        Some("internal".into()),
+        None,
+        None,
+        None,
+        None,
+        port,
+        None,
+        None,
+        None,
+        "default".to_string(),
+        None,
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        crate::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        crate::bun::capabilities::StaticCapabilities {
+            spec_redaction: crate::bun::spec_read::SpecRedaction::All,
+            ..Default::default()
+        },
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/apps/web/default/spec",
+        &admin_key,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let view: crate::bun::spec_read::AppSpecView = serde_json::from_str(&reply).unwrap();
+    assert_eq!(view.mode, crate::bun::spec_read::SpecRedaction::All);
+    assert_eq!(
+        view.spec.env["POOL_SIZE"],
+        crate::config::EnvValue::Plain(crate::redact::REDACTED.into())
+    );
+    assert_eq!(
+        view.reasons["spec.env.POOL_SIZE"],
+        crate::bun::spec_read::RedactionReason::Strict
+    );
+    assert!(!reply.contains("hunter2"), "{reply}");
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
 // --- The appliance console's kill mode (#2151) ---
 
 /// A one-node cluster for the console's kill mode: a seeded council, two

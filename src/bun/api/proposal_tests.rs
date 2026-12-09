@@ -1459,6 +1459,7 @@ async fn a_clear_fault_proposal_records_what_clearing_did() {
     let context = crate::proposal::build::BuildContext {
         history_target: None,
         fault: Some(fault),
+        ..Default::default()
     };
     let create = |now| {
         let proposal = crate::proposal::build::build_with_context(
