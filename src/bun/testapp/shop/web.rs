@@ -245,6 +245,17 @@ impl Pool {
         }
     }
 
+    /// An idle connection, counted as in use under the same lock, so
+    /// `open_now` never sees it in neither place.
+    async fn take_idle(&self) -> Option<DbConnection> {
+        let mut idle = self.idle.lock().await;
+        let connection = idle.pop();
+        if connection.is_some() {
+            self.in_use.increment();
+        }
+        connection
+    }
+
     /// Connections open now: idle ones and borrowed ones.
     async fn open_now(&self) -> u64 {
         self.idle.lock().await.len() as u64 + self.in_use.get()
@@ -306,18 +317,21 @@ impl Pool {
             .map_err(|_| DbError::PoolTimeout(self.timeout.as_millis()))?
             // The semaphore is never closed.
             .map_err(|_| DbError::PoolTimeout(self.timeout.as_millis()))?;
-        self.in_use.increment();
-        let mut idle = self.idle.lock().await.pop();
+        let mut idle = self.take_idle().await;
         // A kept pool opens connections in one place, `top_up`, so it never
         // holds more than its size, even for a moment: a checkout waits for
-        // one, up to the pool timeout, as HikariCP's does.
+        // one, up to the pool timeout, as HikariCP's does. It counts as
+        // using a connection only once it has one; counted while waiting,
+        // it would tell top_up the pool was full and none would open.
         while idle.is_none() && self.kept.load(Ordering::Relaxed) {
             if started.elapsed() >= self.timeout {
-                self.in_use.decrement();
                 return Err(DbError::PoolTimeout(self.timeout.as_millis()));
             }
             tokio::time::sleep(KEPT_POLL).await;
-            idle = self.idle.lock().await.pop();
+            idle = self.take_idle().await;
+        }
+        if idle.is_none() {
+            self.in_use.increment();
         }
         let connection = match idle {
             Some(connection) => connection,
@@ -797,6 +811,29 @@ mod tests {
                     && line.ends_with("pool connections in 10s: too many connections")),
             "{lines:?}"
         );
+        shutdown.cancel();
+    }
+
+    /// Checkouts waiting for a kept pool's first connections aren't
+    /// counted as using them, or the pool would never open any (seen on
+    /// the labs: every checkout timed out at 3 s, at any rate).
+    #[tokio::test]
+    async fn checkouts_waiting_on_a_kept_pool_dont_stop_it_filling() {
+        let (_db, address, shutdown) = start_db(8, 8, 5).await;
+        let web = Web::new(web_config(&address, 2, 1000));
+        // Kept from the start, as in the shop: checkouts wait for top_up.
+        web.pool.kept.store(true, Ordering::Relaxed);
+        let pending: Vec<_> = (0..6)
+            .map(|_| {
+                let web = Arc::clone(&web);
+                tokio::spawn(async move { web.checkout().await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::spawn(Arc::clone(&web).keep_pool_full(shutdown.clone()));
+        for checkout in pending {
+            assert_eq!(checkout.await.unwrap(), Ok(()));
+        }
         shutdown.cancel();
     }
 
