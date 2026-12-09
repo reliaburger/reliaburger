@@ -1,0 +1,27 @@
+# recommendations v8, the unrelated deploy (#1679, Design 2): the port of
+# apps/shop/recommendations-v8.toml, with a change-cause naming who shipped
+# it, the Kubernetes convention `kubectl rollout history` shows (as
+# what-changed's web-v2-crashes-ci.yaml does).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recommendations
+  namespace: shop
+  labels: {app: recommendations}
+  annotations:
+    kubernetes.io/change-cause: "ci-deploy: deploy recommendations v8"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: recommendations}
+  template:
+    metadata:
+      labels: {app: recommendations}
+    spec:
+      containers:
+        - name: recommendations
+          image: "@SHOP_IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["/testapp", "--mode", "healthy", "--port", "8080"]
+          env:
+            - {name: VERSION, value: v8}

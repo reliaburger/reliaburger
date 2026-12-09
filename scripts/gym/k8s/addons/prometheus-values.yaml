@@ -1,0 +1,38 @@
+# Prometheus's chart values on the k3s lab (lab.sh reset --prometheus).
+# Design 2 of the chaos scenarios (#1679): the headline k3s side runs
+# Prometheus, as nearly every production cluster does.
+#
+# - The server alone: no Alertmanager, node exporter, kube-state-metrics or
+#   Pushgateway. The chart's own scrape jobs cover what the benchmark needs:
+#   every pod annotated prometheus.io/scrape (the annotation Reliaburger
+#   reads), and each kubelet's cAdvisor for container_cpu_cfs_throttled_*.
+# - Read-only: no lifecycle or admin API (the chart turns lifecycle on for
+#   its config reloader, which this leaves out), so the agent can query and
+#   change nothing.
+# - On gym-1's own network, so its port 9090 is a real socket Lima can
+#   forward to the host (lab.sh create), and no volume: a run keeps its
+#   history for the run's few minutes, and a reset starts it empty.
+# - A 10-second scrape, as Reliaburger's own app scrape.
+alertmanager:
+  enabled: false
+kube-state-metrics:
+  enabled: false
+prometheus-node-exporter:
+  enabled: false
+prometheus-pushgateway:
+  enabled: false
+configmapReload:
+  prometheus:
+    enabled: false
+server:
+  extraFlags: []
+  hostNetwork: true
+  nodeSelector:
+    kubernetes.io/hostname: gym-1
+  persistentVolume:
+    enabled: false
+  retention: 1d
+  global:
+    scrape_interval: 10s
+    scrape_timeout: 5s
+    evaluation_interval: 30s

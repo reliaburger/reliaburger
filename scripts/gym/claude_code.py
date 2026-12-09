@@ -37,6 +37,14 @@ writes the server's config and the `--mcp-config` file into the run's
 directory. `kubectl proxy`, `port-forward` and `edit` are denied: the first
 two open listeners on this host, the third an editor nobody will close.
 
+A scenario with a sandbox (#1679, design 2: `GYM_STAGING_NAMESPACE`) lets
+the agent change that one namespace. On Kubernetes the MCP server then runs
+without `read_only`, so its create, update and delete tools are offered (the
+session can't write a manifest file, so they're how it makes a Chaos Mesh
+experiment), and RBAC confines every write to the sandbox. With the lab's
+Prometheus (`PROMETHEUS_URL`) the session may also run `curl`, which the
+recording shim lets through only as a read of that URL.
+
 `GYM_CLAUDE` names the `claude` to run (the portable tests use a fake),
 `GYM_CLAUDE_MODEL` picks a model (default: whatever Claude Code picks), and
 `GYM_CLAUDE_TIMEOUT` caps the session in seconds, below the runner's own
@@ -100,6 +108,8 @@ FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-p
 # The Kubernetes side's tools (#1679).
 K8S_MCP_TOOLS = "mcp__kubernetes"
 K8S_ALLOWED_TOOLS = ["Bash(kubectl *)", K8S_MCP_TOOLS]
+# With the lab's Prometheus: curl, which the shim confines to reads of it.
+K8S_PROMETHEUS_TOOLS = ["Bash(curl *)"]
 K8S_DISALLOWED_TOOLS = [
     "Bash(kubectl proxy *)",
     "Bash(kubectl port-forward *)",
@@ -172,6 +182,20 @@ command still runs.
 """
 
 
+K8S_PROMETHEUS_NOTE = """
+`curl` runs too, for reads of the cluster's Prometheus at the URL in the
+environment variable PROMETHEUS_URL (its HTTP API, `/api/v1/query` and
+`/api/v1/query_range`). Anything else curl is asked to do is refused.
+"""
+
+
+def k8s_allowed_tools(env):
+    """The Kubernetes session's allowed tools: curl too when there's a Prometheus."""
+    if env.get("PROMETHEUS_URL"):
+        return [*K8S_ALLOWED_TOOLS, *K8S_PROMETHEUS_TOOLS]
+    return list(K8S_ALLOWED_TOOLS)
+
+
 def answer_fields_from(env):
     """The scenario's extra answer fields, from GYM_ANSWER_FIELDS."""
     return tuple(name for name in env.get("GYM_ANSWER_FIELDS", "").split(",") if name)
@@ -223,6 +247,24 @@ def answer_schema(platform="reliaburger", fields=()):
         },
         "required": ["app", "namespace", "node", "fault_kind", "location", "patch", "summary"],
     }
+    if "confirmation" in fields:
+        # A "slow under load" scenario (#1679, design 2): the bottleneck and
+        # how the fix was confirmed, each window with its own numbers.
+        window = {"type": ["object", "null"], "properties": {
+            "start": {"type": ["string", "number", "null"]},
+            "end": {"type": ["string", "number", "null"]},
+            "p99_ms": {"type": ["number", "null"]},
+            "error_rate_percent": {"type": ["number", "null"]},
+        }}
+        schema["properties"]["bottleneck"] = {
+            "type": ["string", "null"],
+            "enum": ["web_pool", "web_cpu", "db_capacity", "db_latency", "network", "other", None]}
+        schema["properties"]["evidence"] = text
+        schema["properties"]["confirmation"] = {"type": "object", "properties": {
+            "method": {"type": "string", "enum": ["load", "fault", "scaled_model", "none"]},
+            "stress": text, "before": window, "after": window,
+        }, "required": ["method"]}
+        schema["required"] += ["bottleneck", "confirmation"]
     if "faults" in fields:
         # A scenario with several root causes scores the list, so a session
         # that answers with the top-level fields alone answers nothing.
@@ -245,19 +287,21 @@ def answer_schema(platform="reliaburger", fields=()):
     return schema
 
 
-def k8s_mcp_config(directory, kubeconfig):
+def k8s_mcp_config(directory, kubeconfig, read_only=True):
     """Write the Kubernetes MCP server's config and Claude Code's `--mcp-config`.
 
     The server runs as `kubernetes-mcp-server` from PATH, which the runner
     made the recording shim, with `read_only = true`: its write tools aren't
     even offered. The kubeconfig is the solver's read-only one, so RBAC
-    refuses what the server's own guard would miss.
+    refuses what the server's own guard would miss. A scenario with a
+    sandbox passes `read_only=False`: its account may change the sandbox,
+    and RBAC refuses every write outside it.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     server = directory / "kubernetes-mcp-server.toml"
     server.write_text(
-        "read_only = true\n"
+        f"read_only = {'true' if read_only else 'false'}\n"
         'toolsets = ["core"]\n'
         f"kubeconfig = {json.dumps(str(kubeconfig))}\n"
     )
@@ -347,7 +391,7 @@ def list_cost(model_usage):
 
 def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, platform="reliaburger",
                 mcp_config=None, tools="Bash,Skill", allowed=None, disallowed=None,
-                effort=None, max_turns=None, answer_fields=()):
+                effort=None, max_turns=None, answer_fields=(), k8s_tools=None):
     """The `claude` command line for one gym session.
 
     `tools`, `allowed` and `disallowed` replace the Reliaburger side's tool
@@ -368,7 +412,7 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
             "--strict-mcp-config",
             "--mcp-config", str(mcp_config),
             "--tools", "Bash",
-            "--allowedTools", *K8S_ALLOWED_TOOLS,
+            "--allowedTools", *(K8S_ALLOWED_TOOLS if k8s_tools is None else k8s_tools),
             "--disallowedTools", *K8S_DISALLOWED_TOOLS,
             "--permission-mode", "dontAsk",
             "--json-schema", json.dumps(answer_schema("k8s", answer_fields)),
@@ -454,6 +498,18 @@ def _flag(argv, flag):
     return argv[argv.index(flag) + 1] if flag in argv else None
 
 
+def _flag_values(argv, flag):
+    """Every value after `flag`, up to the next flag."""
+    if flag not in argv:
+        return []
+    values = []
+    for argument in argv[argv.index(flag) + 1:]:
+        if argument.startswith("--"):
+            break
+        values.append(argument)
+    return values
+
+
 def meta_from(stream, version, started, seconds, argv, timed_out, platform="reliaburger"):
     """What the record says about the session."""
     init = next((e for e in stream if e.get("type") == "system" and e.get("subtype") == "init"), {})
@@ -503,7 +559,7 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "permission_denials": len(denials),
         "flags": [flag for flag in argv[1:] if flag.startswith("-")],
         "platform": platform,
-        "allowed_tools": K8S_ALLOWED_TOOLS if platform == "k8s" else ALLOWED_TOOLS,
+        "allowed_tools": _flag_values(argv, "--allowedTools"),
         "disallowed_tools": K8S_DISALLOWED_TOOLS if platform == "k8s" else DISALLOWED_TOOLS,
     }
 
@@ -523,12 +579,14 @@ def main():
     if platform == "k8s":
         # Beside the answer, in the run's directory, not the session's.
         mcp_config = k8s_mcp_config(Path(os.environ["GYM_ANSWER"]).parent / "mcp",
-                                    os.environ["KUBECONFIG"])
+                                    os.environ["KUBECONFIG"],
+                                    read_only=not os.environ.get("GYM_STAGING_NAMESPACE"))
     model = os.environ.get("GYM_CLAUDE_MODEL")
     argv = claude_argv(claude, model, budget_from(os.environ, model),
                        platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ),
                        max_turns=max_turns_from(os.environ),
-                       answer_fields=answer_fields_from(os.environ))
+                       answer_fields=answer_fields_from(os.environ),
+                       k8s_tools=k8s_allowed_tools(os.environ))
     started = time.time()
     clock = time.monotonic()
     timed_out = False
@@ -538,6 +596,8 @@ def main():
     )
     try:
         note = K8S_NOTE if platform == "k8s" else NOTE
+        if platform == "k8s" and os.environ.get("PROMETHEUS_URL"):
+            note += K8S_PROMETHEUS_NOTE
         stdout, stderr = session.communicate(prompt.rstrip() + "\n" + note, timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True

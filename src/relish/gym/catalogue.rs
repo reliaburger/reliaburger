@@ -471,6 +471,8 @@ mod tests {
                 "docs/book/19-built-for-agents.md",
                 "docs/testing.md",
                 "scripts/gym",
+                "src/bun/testapp/shop.rs",
+                "src/bun/testapp/shop",
             ]
         );
     }
@@ -545,10 +547,19 @@ mod tests {
             answers.extend(strings(scenario.get("leak").and_then(|l| l.get("secrets"))));
         }
         // The apps' manifests hold placeholders such as `@APP_PORT@`, so
-        // they aren't TOML until the runner fills them in.
-        for entry in std::fs::read_dir(gym.join("apps")).unwrap() {
-            let manifest = std::fs::read_to_string(entry.unwrap().path()).unwrap();
-            answers.extend(printed_lines(&manifest));
+        // they aren't TOML until the runner fills them in. Some sit in a
+        // directory of their own (`apps/shop/`).
+        let mut directories = vec![gym.join("apps")];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path);
+                    continue;
+                }
+                let manifest = std::fs::read_to_string(path).unwrap();
+                answers.extend(printed_lines(&manifest));
+            }
         }
         let mut answers: Vec<String> = answers
             .iter()

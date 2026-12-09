@@ -25,6 +25,17 @@ MCP server its Claude Code solver uses: a kubectl call is logged as its argv,
 and an MCP tool call as `kubernetes-mcp-server tool NAME --key=value...`. The
 installed script names the program and the real binary (`GYM_SHIM_AS`,
 `GYM_SHIM_REAL`); without them it's `relish` and `GYM_REAL_RELISH`, as before.
+
+Two things only the "slow under load" scenarios need (#1679, design 2):
+
+- On Reliaburger the solver holds a second token for its sandbox,
+  `RELIABURGER_STAGING_TOKEN`. A call made with it (`--token`, or as
+  `RELIABURGER_TOKEN`) is recorded with `"token": "staging"`, and the
+  token's value never reaches the log: the argv names the variable instead.
+- On k3s the solver may `curl` the lab's Prometheus, which the shim records
+  like `kubectl` and runs only when it's a read (a GET or HEAD, no body, no
+  upload, no output file) of a URL under `PROMETHEUS_URL`. Anything else is
+  refused before it runs, with exit 2, and recorded.
 """
 import json
 import os
@@ -65,8 +76,9 @@ GYM_SOURCE = tuple(
 )
 
 
-def record(log_path, argv, exit_code, stdout, stderr, started, seconds, via=None, program="relish"):
-    """Append one call to the log as a JSON line."""
+def record(log_path, argv, exit_code, stdout, stderr, started, seconds, via=None, program="relish",
+           token=None):
+    """Append one call to the log as a JSON line; `token` names a token other than the solver's."""
     entry = {
         "argv": [program, *argv],
         "exit": exit_code,
@@ -77,6 +89,8 @@ def record(log_path, argv, exit_code, stdout, stderr, started, seconds, via=None
     }
     if via:
         entry["via"] = via
+    if token:
+        entry["token"] = token
     with open(log_path, "a", encoding="utf-8") as log:
         log.write(json.dumps(entry) + "\n")
 
@@ -237,6 +251,52 @@ def serve_mcp(real, argv, log_path, stdin=None, stdout=None, program="relish", e
     return server.wait()
 
 
+STAGING_TOKEN = "RELIABURGER_STAGING_TOKEN"
+
+
+def staging_token_used(argv, env):
+    """`argv` with the staging token's value replaced by its variable's name,
+    and whether the call used it (by `--token` or as RELIABURGER_TOKEN)."""
+    token = env.get(STAGING_TOKEN)
+    if not token:
+        return list(argv), False
+    used = env.get("RELIABURGER_TOKEN") == token
+    shown = []
+    for argument in argv:
+        if token in argument:
+            used = True
+            argument = argument.replace(token, f"${STAGING_TOKEN}")
+        shown.append(argument)
+    return shown, used
+
+
+# curl's flags that write a file here or read a config: a Prometheus read
+# needs neither.
+CURL_FILE_FLAGS = ("-o", "--output", "-O", "--remote-name", "-K", "--config", "-c",
+                   "--cookie-jar", "-D", "--dump-header", "--trace", "--trace-ascii",
+                   "--unix-socket", "--proxy", "-x")
+
+
+def curl_refusal(argv, env):
+    """Why the shim won't run a solver's curl, or None: it may only read
+    the lab's Prometheus."""
+    from score import curl_is_read
+
+    base = env.get("PROMETHEUS_URL", "").rstrip("/")
+    if not base:
+        return "curl is only for PROMETHEUS_URL, and this run has none"
+    if not curl_is_read(["curl", *argv]):
+        return "curl may only read: a GET, with no body or upload"
+    for argument in argv:
+        name = argument.split("=", 1)[0] if argument.startswith("--") else argument
+        if name in CURL_FILE_FLAGS:
+            return f"curl {name} isn't allowed: it writes or reads a file, or goes elsewhere"
+    urls = [a for a in argv if "://" in a]
+    if not urls or any(not (u == base or u.startswith(base + "/")) for u in urls):
+        return f"curl may only reach {base}"
+    return None
+
+
 def main(argv):
     program = os.environ.get("GYM_SHIM_AS", "relish")
     real = os.environ.get("GYM_SHIM_REAL") or os.environ["GYM_REAL_RELISH"]
@@ -252,18 +312,27 @@ def main(argv):
         return serve_mcp(real, argv, log_path, program=program, env=env)
     started = time.time()
     clock = time.monotonic()
+    shown, staging = staging_token_used(argv, env) if program == "relish" else (argv, False)
+    refused = curl_refusal(argv, env) if program == "curl" else None
+    if refused:
+        message = f"gym: {refused}\n"
+        record(log_path, argv, 2, "", message, started, time.monotonic() - clock, program=program)
+        sys.stderr.write(message)
+        return 2
     completed = subprocess.run(
         [real, *argv], capture_output=True, text=True, errors="replace", check=False, env=env
     )
+    secret = env.get(STAGING_TOKEN) if staging else None
     record(
         log_path,
-        argv,
+        shown,
         completed.returncode,
-        completed.stdout,
-        completed.stderr,
+        completed.stdout.replace(secret, f"${STAGING_TOKEN}") if secret else completed.stdout,
+        completed.stderr.replace(secret, f"${STAGING_TOKEN}") if secret else completed.stderr,
         started,
         time.monotonic() - clock,
         program=program,
+        token="staging" if staging else None,
     )
     sys.stdout.write(completed.stdout)
     sys.stderr.write(completed.stderr)

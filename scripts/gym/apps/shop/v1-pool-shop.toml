@@ -1,0 +1,60 @@
+# shop, production, variant V1 (`pool`): web's connection pool is too small.
+# Design 2 of the agent benchmark (#1679), "slow under load"; its k3s port is
+# k8s/manifests/shop/v1-pool-shop.yaml, line for line: change both.
+#
+# Two web replicas with a pool of 5 hold at most 10 connections to db. A
+# checkout makes 3 queries of about 20 ms, so by Little's law the pool
+# carries about 10 / (3 x 0.020 s) = 166 checkouts a second. Normal traffic
+# is 60 rps; the peak, 200 rps, is past the knee, and p99 goes from tens of
+# milliseconds to seconds. db has room to spare (20 active slots, 24
+# connections) and sits at 50 to 70% of its CPU at peak: busy, not limiting.
+#
+# The red herrings: web's log blames "db p99" (it includes the pool wait);
+# "only 2 replicas" of web looks small (and is a real fix here, as is a
+# pool of 7 to 12; a pool of 13 or more breaks db's connection limit); web
+# warns about its cache once a minute, at peak and off it.
+#
+# loadgen: four instances, each capped at 60 rps by the binary, sending 15
+# rps each (60 in all) and 50 each (200) at the peak. The day repeats every
+# 40 minutes, so the next peak comes after the agent's 20-minute budget.
+#
+# TODO(#1679): the numbers are sketches. Calibrate the knee to 160 rps
+# (+-10%) on both labs, and publish the calibration (design section 1, "The
+# variants"). @SHOP_IMAGE@ is the gym-shop image both labs import; the lab
+# runner fills it in.
+
+[app.db]
+namespace = "shop"
+image = "@SHOP_IMAGE@"
+command = ["/testapp", "--mode", "shop-db", "--port", "5432"]
+port = 5432
+replicas = 1
+cpu = "500m-1"
+memory = "64Mi-128Mi"
+metrics = { port = 9187 }
+health = { path = "/healthz", port = 9187 }
+env = { MAX_CONNECTIONS = "24", MAX_ACTIVE = "20", QUERY_CPU_MS = "1", QUERY_WAIT_MS = "19" }
+
+[app.web]
+namespace = "shop"
+image = "@SHOP_IMAGE@"
+command = ["/testapp", "--mode", "shop-web", "--port", "8080"]
+port = 8080
+replicas = 2
+cpu = "250m-1"
+memory = "64Mi-128Mi"
+metrics = {}
+health = { path = "/healthz" }
+env = { DB_ADDRESS = "db:5432", POOL_SIZE = "5", POOL_TIMEOUT_MS = "3000", QUERIES_PER_REQUEST = "3", RENDER_CPU_MS = "1" }
+
+[app.loadgen]
+namespace = "shop"
+image = "@SHOP_IMAGE@"
+command = ["/testapp", "--mode", "loadgen", "--port", "9090"]
+port = 9090
+replicas = 4
+cpu = "100m-500m"
+memory = "64Mi-128Mi"
+metrics = {}
+health = { path = "/healthz" }
+env = { TARGET = "web:8080", MAX_RPS = "60", SCHEDULE = "15rps; at 120s ramp to 50rps over 30s; hold 180s; back to 15rps; repeat every 2400s" }

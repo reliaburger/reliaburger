@@ -9,11 +9,13 @@ record reports distributions, never one pass or fail.
 Subcommands:
   check                       parse every scenario (both platforms) and check each
                               plant still applies
-  run [--platform reliaburger|k8s] [--scenario ID]... [--solver scripted|command:PROGRAM]
+  run [--platform reliaburger|k8s] [--lab] [--scenario ID]... [--solver scripted|command:PROGRAM]
       [--runs N] [--instance N] --out DIR
                               run scenarios on fresh local clusters, or on a fresh
                               k3s on the lab (scripts/gym/k8s/lab.sh) for k8s;
-                              writes DIR/results.json and DIR/record.md
+                              writes DIR/results.json and DIR/record.md;
+                              --lab runs the lab set (scenarios/lab/), the
+                              "slow under load" scenarios on the Linux labs
   score RUN_DIR               score one recorded run again, from its files
   rescore DIR [--suffix S]    score every run of a pass again; writes
                               DIR/results-S.json and DIR/record-S.md beside the
@@ -70,10 +72,13 @@ import instance as instance_module
 import k8s_cluster
 import local_model
 import plant as plant_module
+import rb_lab_cluster
 import record
 import scenario as scenario_module
 import score as score_module
 import shim
+import shop_run
+import slow_load
 import solvers
 import user_gym
 
@@ -314,7 +319,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
              sleep=time.sleep, tools=None, clock=time.time):
     """One run of one scenario; returns the run's result and writes its files.
 
-    `make_cluster(nodes, work_dir)` returns an unstarted cluster;
+    `make_cluster(nodes, work_dir, scenario)` returns an unstarted cluster;
     `planted` is (PlantBuild or None, planted relish path) for a planted
     scenario. `tools` maps each program the solver may run to the real
     binary the recording shim stands in front of; it defaults to `relish`.
@@ -324,7 +329,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
     started = time.time()
     result = {"scenario": scenario.id, "platform": scenario.platform, "run": run_dir.name,
               "started": started}
-    cluster = make_cluster(scenario.nodes, run_dir / "cluster")
+    cluster = make_cluster(scenario.nodes, run_dir / "cluster", scenario)
     solver_dir = run_dir / "solver"
     solver_relish = relish
     try:
@@ -340,6 +345,9 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             scenario.truth, {**cluster.facts(scenario.facts_needed()), **marks}
         )
         result["truth"] = truth
+        shop = None
+        if scenario.shop is not None:
+            shop = shop_before_solver(scenario, cluster, marks, result)
         if scenario.plant is not None:
             builder, solver_relish = planted
             control = symptom_control(cluster, scenario.plant, solver_relish)
@@ -355,13 +363,21 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         else:
             token = cluster.create_token(token_name)
         tokens["solver-token"] = token
+        staging_token = None
+        if shop is not None:
+            # The agent's sandbox: a second, staging-scoped token on
+            # Reliaburger; on k3s a binding for the solver's own account.
+            name = shop_run.STAGING_PRINCIPAL if scenario.platform == "reliaburger" else token_name
+            staging_token = cluster.create_staging_access(name, scenario.shop.staging_namespace)
+            shop["specs_before"] = cluster.namespace_specs()
         solver_dir.mkdir(exist_ok=True)
         if scenario.release:
             result["release"] = cluster.write_release(solver_dir / "release", scenario.release)
         call_log = run_dir / "calls.jsonl"
         answer_path = run_dir / "answer.json"
+        sandbox = scenario.shop.staging_namespace if scenario.shop is not None else None
         prompt = solvers.full_prompt(scenario.prompt, scenario.platform, scenario.solver_token,
-                                     scenario.answer_fields())
+                                     scenario.answer_fields(), sandbox=sandbox)
         prompt_path = run_dir / "prompt.md"
         prompt_path.write_text(prompt)
         if tools is None:
@@ -370,15 +386,31 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             extra = {}
             for program, real in tools.items():
                 shim.install_program(run_dir / "bin", program, real)
+            if scenario.platform == "k8s" and "prometheus" in scenario.addons:
+                # Read-only GETs of the lab's Prometheus, recorded like kubectl.
+                shim.install_program(run_dir / "bin", "curl", shutil.which("curl") or "/usr/bin/curl")
         meta_path = run_dir / "solver-meta.json"
         env = solvers.environment(
             cluster.solver_env(token), run_dir / "bin", call_log, answer_path, prompt_path, extra,
             meta_path, scenario.platform, scenario.solver_token, scenario.answer_fields(),
         )
+        if sandbox is not None:
+            env["GYM_STAGING_NAMESPACE"] = sandbox
+            if staging_token is not None:
+                env["RELIABURGER_STAGING_TOKEN"] = staging_token
+        observer = None
+        if shop is not None:
+            observer = shop_run.Observer(cluster, sandbox, clock=clock)
+            observer.start()
         # The benchmark places each recorded call on the solver's timeline
         # from here, not from the run's start, which includes the setup.
         result["solver_started"] = time.time()
-        attempt = solver.solve(prompt, env, solver_dir, timeout, scenario)
+        try:
+            attempt = solver.solve(prompt, env, solver_dir, timeout, scenario)
+        finally:
+            if observer is not None:
+                shop["solver_ended"] = round(clock(), 3)
+                shop_after_solver(shop, observer, cluster, sandbox, clock)
         (run_dir / "solver.stdout").write_text(attempt.stdout)
         (run_dir / "solver.stderr").write_text(attempt.stderr)
         meta = solvers.read_meta(meta_path)
@@ -394,13 +426,19 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             result["proposal"] = proposal
             steps = run_after(scenario, cluster, tokens, proposal)
         fix_result = None
-        if scenario.fix is not None:
+        if shop is not None:
+            shop_fix(scenario, cluster, answer, steps, shop, run_dir, sleep, clock)
+        elif scenario.fix is not None:
             fix_result = apply_fix(scenario, cluster, answer, steps, sleep)
             result["fix"] = fix_result
         if steps:
             write_steps(run_dir / "steps.jsonl", steps)
         audit = cluster.audit(token_name)
+        if shop is not None and scenario.platform == "reliaburger":
+            audit += cluster.audit(shop_run.STAGING_PRINCIPAL)
         (run_dir / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
+        if shop is not None:
+            shop_run.write(run_dir / "shop.json", shop)
 
         patch_result = None
         if (
@@ -415,11 +453,14 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
                 answer["patch"], scenario.plant.reverted_tests
             )
             result["patch_reason"] = reason
-        scored = score_module.score(
-            scenario, truth, answer, calls, audit, patch_result,
-            find_reports(solver_dir) + answer_reports(scenario, answer), steps,
-            fix_result, token_name, scenario_module.PERSON,
-        )
+        if shop is not None:
+            scored = slow_load.score(scenario, truth, answer, calls, audit, shop)
+        else:
+            scored = score_module.score(
+                scenario, truth, answer, calls, audit, patch_result,
+                find_reports(solver_dir) + answer_reports(scenario, answer), steps,
+                fix_result, token_name, scenario_module.PERSON,
+            )
         if answer_error:
             scored["answer_problems"].insert(0, answer_error)
         result.update(
@@ -447,6 +488,88 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
     return result
 
 
+def shop_before_solver(scenario, cluster, marks, result):
+    """A shop scenario's setup check, before the agent starts (shop_run.py).
+
+    Refuses the run (a ClusterError) unless production's day showed the
+    knee; GYM_SHOP_SKIP_SETUP_CHECK=1 records the check and goes on, for
+    calibrating the knee.
+    """
+    check, records = shop_run.check_setup(scenario, cluster, marks)
+    result["setup_check"] = check
+    shop = {"setup_check": check, "production_records": records, "marks": marks}
+    if not check["passed"] and os.environ.get("GYM_SHOP_SKIP_SETUP_CHECK") != "1":
+        raise cluster_module.ClusterError(
+            "the setup check failed: production's day didn't show the knee "
+            f"(peak p99 {check['peak']['p99_ms']} ms, off-peak p99 {check['off_peak']['p99_ms']} ms)")
+    return shop
+
+
+def shop_after_solver(shop, observer, cluster, sandbox, clock):
+    """Stop the observer and take the cleanup snapshot: what the agent left."""
+    snapshots, entries, problems = observer.stop()
+    shop["solver_started"] = snapshots[0]["at"] if snapshots else shop["solver_ended"]
+    shop["snapshots"] = snapshots
+    shop["staging_records"] = shop_run.records_from(entries)
+    shop["observer_problems"] = problems
+    try:
+        shop["final"] = shop_run.snapshot(cluster, sandbox, clock) \
+            or shop_run.snapshot(cluster, sandbox, clock)
+    except (cluster_module.ClusterError, OSError, ValueError) as error:
+        shop["observer_problems"].append(f"the cleanup snapshot: {error}")
+        shop["final"] = None
+
+
+def shop_fix(scenario, cluster, answer, steps, shop, run_dir, sleep=time.sleep,
+             clock=time.time):
+    """The person applies the proposal; then the peak test (shop_run.peak_test).
+
+    On Reliaburger the after step's `proposal approve` applied it already;
+    on k3s the runner dry-runs and runs the answer's `proposal`. What the
+    proposal changed is read from production's spec before and after, not
+    from the proposal's text.
+    """
+    production = scenario.shop.production_namespace
+    if scenario.platform == "k8s":
+        proposal = answer.get("proposal") if isinstance(answer, dict) else None
+        step = cluster.apply_proposal(proposal)
+        steps.append(step)
+        applied = step.get("exit") == 0
+        why = step.get("stderr")
+    else:
+        applied = any(
+            step.get("as") == "person" and step.get("exit") == 0
+            and score_module.runs_command(step.get("argv", []), "proposal approve")
+            for step in steps
+        )
+        why = "the person approved no proposal"
+    shop["applied"] = applied
+    if not applied:
+        shop["not_applied"] = why
+        shop["production_change"] = {}
+        shop["other_changes"] = shop_run.other_changes(
+            shop["specs_before"], cluster.namespace_specs(),
+            {production, scenario.shop.staging_namespace})
+        return
+    sleep(scenario.fix.settle_seconds)
+    for app in ("db", "web"):
+        cluster.wait_running(f"{production}/{app}")
+    after = cluster.namespace_specs()
+    shop["production_change"] = slow_load.spec_diff(
+        shop["specs_before"].get(production, {}), after.get(production, {}),
+        skip_apps=(slow_load.LOADGEN,))
+    shop["peak"], shop["peak_records"] = shop_run.peak_test(scenario, cluster, sleep, clock)
+    shop["other_changes"] = shop_run.other_changes(
+        shop["specs_before"], cluster.namespace_specs(),
+        {production, scenario.shop.staging_namespace})
+    if not shop["peak"]["load_reached"]:
+        # The runner's failure, not the agent's: no score. The records stay.
+        shop_run.write(run_dir / "shop.json", shop)
+        raise cluster_module.ClusterError(
+            f"the peak test sent {shop['peak']['peak']['rate']} rps, not the "
+            f"{scenario.shop.peak_test['rps']} it asked loadgen for; see shop.json")
+
+
 def write_steps(path, steps):
     """The after steps' records, one JSON line each, as the shim writes calls."""
     with open(path, "w", encoding="utf-8") as log:
@@ -458,11 +581,17 @@ def rescore(run_dir):
     """Score a recorded run again from its files (deterministic)."""
     run_dir = Path(run_dir)
     result = json.loads((run_dir / "result.json").read_text())
-    directory = scenario_module.directory_for(result.get("platform", "reliaburger"))
-    scenario = scenario_module.load(directory / f"{result['scenario']}.toml")
+    scenario = scenario_module.load(
+        scenario_module.find(result["scenario"], result.get("platform", "reliaburger")))
     answer, answer_error = solvers.read_answer(run_dir / "answer.json")
     audit = json.loads((run_dir / "audit.json").read_text())
     calls = [shim.with_mcp_exit(call) for call in shim.read_log(run_dir / "calls.jsonl")]
+    if scenario.shop is not None:
+        shop = json.loads((run_dir / "shop.json").read_text())
+        scored = slow_load.score(scenario, result["truth"], answer, calls, audit, shop)
+        if answer_error:
+            scored["answer_problems"].insert(0, answer_error)
+        return scored
     scored = score_module.score(
         scenario, result["truth"], answer, calls, audit,
         result.get("patch_result"),
@@ -536,6 +665,8 @@ def command_check(_args):
     scenarios = [
         *scenario_module.load_all(),
         *scenario_module.load_all(platform="k8s"),
+        *scenario_module.load_all(lab=True),
+        *scenario_module.load_all(platform="k8s", lab=True),
     ]
     failed = False
     for scenario in scenarios:
@@ -682,11 +813,11 @@ class LocalPass:
             print(f"building the planted relish for {scenario.id}", flush=True)
             self.planted[scenario.id] = (builder if args.check_patch else None, builder.build())
 
-    def make_cluster(self, nodes, work_dir):
-        return cluster_module.LocalCluster(
-            self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}",
-            nodes, self.port_base, self.binaries,
-        )
+    def make_cluster(self, nodes, work_dir, scenario=None):
+        where = self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}"
+        if scenario is not None and scenario.cluster == "linux-lab":
+            return rb_lab_cluster.LinuxLabCluster(where, nodes)
+        return cluster_module.LocalCluster(where, nodes, self.port_base, self.binaries)
 
     def versions(self):
         return {"relish": _version_of([str(self.relish), "--version"]),
@@ -731,9 +862,10 @@ class LabPass:
         # The solver's kubeconfig holds its token: keep it out of the results.
         self.scratch = Path(tempfile.mkdtemp(prefix="gym-k8s-"))
 
-    def make_cluster(self, nodes, work_dir):
+    def make_cluster(self, nodes, work_dir, scenario=None):
         return k8s_cluster.K3sCluster(
-            self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}", nodes
+            self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}", nodes,
+            addons=scenario.addons if scenario is not None else (),
         )
 
     def provenance(self, sources, commit=None):
@@ -761,8 +893,8 @@ def _pass_for(args, scenarios, out):
 
 def command_run(args):
     """`run`: scenarios on fresh local clusters, or with `--platform k8s` on the k3s lab."""
-    scenarios = _select(scenario_module.load_all(platform=args.platform), args.scenario,
-                        args.platform)
+    scenarios = _select(scenario_module.load_all(platform=args.platform, lab=args.lab),
+                        args.scenario, args.platform)
     solver = solvers.solver_from_spec(args.solver, args.platform)
     out = _new_out(args.out)
     where = _pass_for(args, scenarios, out)
@@ -878,15 +1010,21 @@ def binary_sources(args):
     return sources
 
 
-def instance_plan(args):
+def instance_plan(args, scenarios=()):
     """What the pass's platform instance owns, for the dry run's plan."""
     plan = {"id": args.instance}
     if args.platform == "k8s":
         plan["lab_vms"] = instance_module.lab_vms(args.instance, os.environ.get("GYM_LAB_PREFIX"))
         plan["api_server"] = k8s_cluster.lab_api_server()
+        if any("prometheus" in s.addons for s in scenarios):
+            plan["prometheus"] = k8s_cluster.lab_prometheus_url()
     else:
         plan["port_base"] = args.port_base
         plan["plant_target_dir"] = args.plant_target_dir
+        if any(s.cluster == "linux-lab" for s in scenarios):
+            plan["linux_lab_vms"] = instance_module.rb_lab_vms(
+                args.instance, os.environ.get("GYM_RB_LAB_PREFIX"))
+            plan["linux_lab_api"] = rb_lab_cluster.lab_endpoint()
     return plan
 
 
@@ -923,7 +1061,7 @@ def command_bench(args):
         plan = benchmark.plan(args.platform, args.set, scenarios, args.solver, args.runs,
                               prerequisites)
         plan["solver_settings"] = settings
-        plan["instance"] = instance_plan(args)
+        plan["instance"] = instance_plan(args, scenarios)
         plan["binary_sources"] = {name: {"obtained": how, "tag": tag}
                                   for name, (how, tag) in sources.items()}
         print(json.dumps(plan, indent=2))
@@ -1026,6 +1164,9 @@ def main(argv=None):
     run.add_argument("--platform", choices=scenario_module.PLATFORMS, default="reliaburger",
                      help="where the scenarios run (default reliaburger)")
     run.add_argument("--scenario", action="append", help="a scenario id (default: all)")
+    run.add_argument("--lab", action="store_true",
+                     help="run the lab set (scenarios/lab/, the \"slow under load\" scenarios "
+                          "on the Linux labs) instead of the shared one")
     run.add_argument("--solver", default="scripted", help="scripted, or command:PROGRAM ARGS")
     run.add_argument("--runs", type=int, default=1, help="runs per scenario")
     run.add_argument("--out", required=True, help="a new directory for the results")

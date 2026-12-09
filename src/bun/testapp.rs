@@ -31,6 +31,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+pub mod shop;
+
 /// Ceiling on a single `/payload` response.
 ///
 /// The size comes off the wire, so it's attacker-controlled in exactly the
@@ -319,6 +321,67 @@ impl TestApp {
     }
 }
 
+/// What a `--mode` asks the test app to run: one of the plain HTTP
+/// behaviours, or a part of the benchmark's shop ([`shop`]).
+#[derive(Debug, Clone)]
+pub enum Workload {
+    App(TestAppMode),
+    Shop(shop::Role),
+}
+
+/// Parse a `--mode` string into a [`Workload`]: the shop's modes, or
+/// whatever [`parse_mode`] accepts.
+pub fn parse_workload(
+    mode: &str,
+    count: u32,
+    delay_ms: u64,
+    alloc_mib: usize,
+) -> Result<Workload, String> {
+    match shop::Role::from_mode(mode) {
+        Some(role) => Ok(Workload::Shop(role)),
+        None => parse_mode(mode, count, delay_ms, alloc_mib).map(Workload::App),
+    }
+}
+
+/// Run `mode` on `port` until Ctrl-C (or SIGINT), printing where it
+/// listens. Shared by the standalone `testapp` binary and `bun testapp`,
+/// so the two run the same modes the same way. The shop's modes read their
+/// settings from the environment.
+pub async fn run_until_interrupted(
+    mode: &str,
+    port: u16,
+    count: u32,
+    delay_ms: u64,
+    alloc_mib: usize,
+) -> Result<(), String> {
+    match parse_workload(mode, count, delay_ms, alloc_mib)? {
+        Workload::Shop(role) => {
+            let shutdown = CancellationToken::new();
+            let interrupted = shutdown.clone();
+            tokio::spawn(async move {
+                tokio::signal::ctrl_c().await.ok();
+                interrupted.cancel();
+            });
+            shop::run(role, port, &shop::Env::from_process(), shutdown)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        Workload::App(parsed) => {
+            let app = TestApp::start_on_port(parsed, port)
+                .await
+                .map_err(|error| format!("failed to bind testapp on port {port}: {error}"))?;
+            crate::diag_stdout!(
+                "testapp: listening on 0.0.0.0:{} (mode: {mode})",
+                app.port()
+            );
+            tokio::signal::ctrl_c().await.ok();
+            crate::diag_stdout!("testapp: shutting down");
+            app.shutdown();
+            Ok(())
+        }
+    }
+}
+
 /// Parse a `--mode` string into a [`TestAppMode`].
 ///
 /// Shared by the standalone `testapp` binary and `bun testapp`, so the two
@@ -339,7 +402,7 @@ pub fn parse_mode(
         "alloc" => Ok(TestAppMode::Alloc(alloc_mib)),
         other => Err(format!(
             "unknown mode {other:?}; valid modes: healthy, unhealthy-after, hang, \
-             exit-after, slow, alloc"
+             exit-after, slow, alloc, shop-web, shop-db, loadgen"
         )),
     }
 }
@@ -481,6 +544,16 @@ mod tests {
         ] {
             assert!(parse_mode(mode, 3, 100, 8).is_ok(), "{mode} must parse");
         }
+        for mode in ["shop-web", "shop-db", "loadgen"] {
+            assert!(
+                matches!(parse_workload(mode, 3, 100, 8), Ok(Workload::Shop(_))),
+                "{mode} must be a shop mode"
+            );
+        }
+        assert!(matches!(
+            parse_workload("healthy", 3, 100, 8),
+            Ok(Workload::App(TestAppMode::Healthy))
+        ));
         let error = parse_mode("banana", 3, 100, 8).unwrap_err();
         assert!(error.contains("banana"), "{error}");
         assert!(

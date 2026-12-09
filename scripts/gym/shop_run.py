@@ -1,0 +1,185 @@
+"""The runner's side of the "slow under load" scenarios (#1679, design 2).
+
+gym.run_once calls these for a scenario with a [shop] table. They keep the
+records slow_load.py scores from, so nothing the agent says is needed to
+rebuild what it did:
+
+- `check_setup` reads production loadgen's records once setup is done and
+  refuses the run unless the day showed the knee (peak slow, off-peak not);
+- an `Observer` thread snapshots staging's spec and every live fault, and
+  collects staging loadgen's records, every few seconds while the agent
+  works;
+- `peak_test` sends production a real peak after the person applied the
+  proposal, and measures it;
+- `collect` writes it all to the run's shop.json.
+
+Each talks to the cluster only through methods both cluster classes have
+(cluster.LocalCluster and its LinuxLabCluster, k8s_cluster.K3sCluster), so
+the portable tests run them on a fake.
+"""
+import json
+import threading
+import time
+
+from cluster import ClusterError
+import shop_log
+import slow_load
+
+# The person's deployer token for the agent's sandbox on Reliaburger. The
+# staging manifest's `[permission.gym-staging]` block narrows it by name.
+STAGING_PRINCIPAL = "gym-staging"
+# How often the observer snapshots staging, and how far back each look at
+# loadgen's log reaches (with overlap, so a slow poll loses nothing).
+SNAPSHOT_SECONDS = 5
+LOG_LOOKBACK_SECONDS = 60
+# The most the clock may move while one snapshot is read before it's thrown
+# away: a snapshot is labelled with one moment, and one read across a change
+# would put the new spec at the old moment.
+SNAPSHOT_SKEW_SECONDS = 10
+
+
+def records_from(entries):
+    """loadgen records from [(source, text)], each (source, second) once.
+
+    Logs are read again and again with overlapping windows; a record is the
+    same record however often it's read.
+    """
+    seen = {}
+    for source, text in entries:
+        for line in text.splitlines():
+            record = shop_log.parse_record(line)
+            if record is not None:
+                seen[(source, record["at"], line.strip())] = record
+    return [seen[key] for key in sorted(seen, key=lambda k: (k[1], k[0]))]
+
+
+def production_manifest(scenario):
+    """The setup step's manifest that holds production's loadgen."""
+    for step in scenario.setup:
+        if step.apply and step.wait_running == f"{scenario.shop.production_namespace}/loadgen":
+            return step.apply
+    raise ClusterError("no setup step applies production's loadgen")
+
+
+def check_setup(scenario, cluster, marks):
+    """Production's day before the agent started, and whether it showed the knee."""
+    config = scenario.shop.setup_check
+    day_start = marks[f"time:{config['from_mark']}"]
+    entries = cluster.app_logs("loadgen", scenario.shop.production_namespace, since=day_start - 10)
+    records = records_from(entries)
+    result = slow_load.setup_check(records, day_start, config)
+    return result, records
+
+
+def snapshot(cluster, namespace, clock=time.time):
+    """Staging's spec and every live fault, now; None when reading them took
+    longer than SNAPSHOT_SKEW_SECONDS, so no one moment describes them."""
+    at = clock()
+    found = {"at": round(at, 3),
+             "staging": cluster.namespace_specs(namespace).get(namespace, {}),
+             "faults": cluster.live_faults()}
+    return found if clock() - at <= SNAPSHOT_SKEW_SECONDS else None
+
+
+class Observer:
+    """Snapshots staging and reads its loadgen's log while the agent works.
+
+    `start()` runs it on a thread; `stop()` takes a last look and returns
+    (snapshots, staging's loadgen entries, problems). A failed look is kept
+    as a problem, not raised: one missed snapshot shouldn't cost the run.
+    """
+
+    def __init__(self, cluster, namespace, interval=None, clock=time.time):
+        self.cluster = cluster
+        self.namespace = namespace
+        self.interval = SNAPSHOT_SECONDS if interval is None else interval
+        self.clock = clock
+        self.snapshots = []
+        self.entries = []
+        self.problems = []
+        self._stop = threading.Event()
+        self._thread = None
+
+    def look(self, lookback=None):
+        """One snapshot and one read of loadgen's recent log."""
+        lookback = LOG_LOOKBACK_SECONDS if lookback is None else lookback
+        try:
+            taken = snapshot(self.cluster, self.namespace, self.clock)
+            if taken is not None:
+                self.snapshots.append(taken)
+        except (ClusterError, OSError, ValueError) as error:
+            self.problems.append(f"snapshot at {round(self.clock())}: {error}")
+        try:
+            self.entries += self.cluster.app_logs(
+                "loadgen", self.namespace, since=self.clock() - lookback)
+        except (ClusterError, OSError, ValueError) as error:
+            self.problems.append(f"loadgen log at {round(self.clock())}: {error}")
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self.look()
+            self._stop.wait(self.interval)
+
+    def start(self):
+        # The first look reaches back far enough for staging's baseline.
+        self.look(lookback=slow_load.BASELINE_SECONDS + 30)
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=120)
+        return self.snapshots, self.entries, self.problems
+
+
+def other_changes(before, after, skip):
+    """Each namespace's spec changes between two `namespace_specs()`, outside `skip`."""
+    changed = {}
+    for namespace in sorted(set(before) | set(after)):
+        if namespace in skip:
+            continue
+        diff = slow_load.spec_diff(before.get(namespace, {}), after.get(namespace, {}))
+        if diff:
+            changed[namespace] = diff
+    return changed
+
+
+def peak_test(scenario, cluster, sleep=time.sleep, clock=time.time):
+    """Production under a real peak, after the person applied the proposal.
+
+    Every production loadgen sends its share of the peak's rate for the
+    hold; the window measured starts after the warm-up. db's refused
+    connections are counted from its summary lines before and after.
+    """
+    config = scenario.shop.peak_test
+    production = scenario.shop.production_namespace
+    specs = cluster.namespace_specs(production).get(production, {})
+    instances = int((specs.get("loadgen") or {}).get("replicas") or 1)
+    refused_before = sum(slow_load.db_refused(text) for _, text in cluster.app_logs("db", production))
+    cluster.set_loadgen_rate(production_manifest(scenario), production, config["rps"] / instances)
+    start = clock() + config["warmup_seconds"]
+    sleep(config["warmup_seconds"] + config["hold_seconds"])
+    end = start + config["hold_seconds"] - config["warmup_seconds"]
+    records = records_from(cluster.app_logs("loadgen", production, since=start - 30))
+    refused_after = sum(slow_load.db_refused(text) for _, text in cluster.app_logs("db", production))
+    result = slow_load.peak_check(records, start, end, config,
+                                  max(0, refused_after - refused_before))
+    result["instances"] = instances
+    # loadgen is open loop: it sends its rate whatever the app does. So a
+    # peak that sent less than it was asked is the runner's failure, not the
+    # fix's (seen on the Reliaburger lab, 9 December 2026: the rollout of
+    # the new rate rolled back on one node and left two loadgens on the
+    # day's schedule).
+    sent = result["peak"]["rate"]
+    result["load_reached"] = sent >= config["rps"] * PEAK_RATE_FLOOR
+    return result, records
+
+
+# The share of the peak test's rate loadgen must have sent for the test to
+# count.
+PEAK_RATE_FLOOR = 0.9
+
+
+def write(path, document):
+    path.write_text(json.dumps(document, indent=2) + "\n")
