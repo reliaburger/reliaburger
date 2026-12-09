@@ -1159,7 +1159,7 @@ mod tests {
     ) -> BTreeMap<String, u32> {
         let mut per_node = BTreeMap::new();
         for i in 0..count {
-            let app = AppId::new(&format!("{prefix}{i}"), "shop");
+            let app = AppId::new(format!("{prefix}{i}"), "shop");
             let decision = scheduler.schedule_app(&app, spec).unwrap();
             *per_node
                 .entry(decision.placements[0].node_id.to_string())
@@ -1318,7 +1318,7 @@ mod tests {
         let mut scheduler = Scheduler::new(cluster);
 
         for i in 0..50 {
-            let app = AppId::new(&format!("tiny{i}"), "shop");
+            let app = AppId::new(format!("tiny{i}"), "shop");
             let decision = scheduler.schedule_app(&app, &default_spec()).unwrap();
             assert_eq!(decision.placements[0].resources, Resources::default());
         }
