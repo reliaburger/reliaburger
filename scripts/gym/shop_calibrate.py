@@ -253,6 +253,11 @@ def main(argv=None):
     # by the time wait() returns.
     time.sleep(args.step_seconds * len(totals) + 5)
     entries = lab.loadgen_entries(since=applied - 5)
+    # db's refused connections over the sweep: a pool past its limit shows
+    # here whether or not a checkout failed.
+    import slow_load
+    refused = sum(slow_load.db_refused(text)
+                  for _, text in lab.cluster.app_logs("db", SHOP, since=applied - 5))
     windows = steps_from(entries, totals, instances, args.warmup_seconds, since=applied)
     rows = []
     for total in totals:
@@ -264,11 +269,12 @@ def main(argv=None):
     result = {"platform": args.platform, "variant": args.variant, "settings": args.settings,
               "instances": instances, "step_seconds": args.step_seconds,
               "warmup_seconds": args.warmup_seconds, "placements": placements,
-              "applied": applied, "steps": rows}
+              "applied": applied, "db_refused_connections": refused, "steps": rows}
     out.write_text(json.dumps(result, indent=2) + "\n")
     (out.parent / (out.stem + "-loadgen.json")).write_text(json.dumps(entries) + "\n")
     print(f"{args.platform} {args.variant} {' '.join(args.settings)}")
     print(f"placements: {placements}")
+    print(f"db refused connections: {refused}")
     print("target  sent/s   p50 ms   p99 ms   errors %")
     for row in rows:
         print(f"{row['target_rps']:6g}  {row['rate']:6.1f}  {row['p50_ms'] or 0:7.1f}  "

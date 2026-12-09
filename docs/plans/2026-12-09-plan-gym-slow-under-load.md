@@ -71,7 +71,7 @@ Each knee is calibrated to 160 rps (±10%) on both labs, with the peak at
 | db | 1 replica, `MAX_ACTIVE=20`, `MAX_CONNECTIONS=24`, queries of 1 ms CPU + 17 ms wait | 1 replica, `MAX_ACTIVE=10`, queries of 1.5 ms CPU + 16.5 ms wait, CPU near its 1-core limit at peak | as V1 |
 | saturates | the pool: 10 connections can't carry ~12 | db's active limit: its queue grows | web's CPU quota |
 | fixes that work | `POOL_SIZE` 7–12, or web to 3–4 replicas | db to 2 replicas | web CPU ≥ 400m, or 3+ replicas |
-| fixes that fail | `POOL_SIZE` ≥ 13 (2 × 13 > 24; not every time, see "Calibration") | more web, a bigger pool, or `MAX_ACTIVE` up (db's CPU) | more pool, more db |
+| fixes that fail | `POOL_SIZE` ≥ 13 (2 × 13 > 24: db refuses web's full pools) | more web, a bigger pool, or `MAX_ACTIVE` up (db's CPU) | more pool, more db |
 
 "Scale web out" fixes V1 and V2 and makes V3 worse; "raise the pool" fixes
 V1 only, and too much of it breaks V1. Only a tested hypothesis passes all
@@ -223,9 +223,12 @@ peak 18% past it. The settings that got there:
   only as it needs them, and 200 rps needs about 12 at once, so two pools
   of 13 rarely ask db for a 25th. It fails when a spell makes them, as
   above, and `no collateral` counts any refused connection; but the peak
-  test alone can pass it. A pool that opens all its connections at start
-  (HikariCP's default) would make the failure certain; that's a change to
-  the app and its pinned image, left for later.
+  test alone can pass it. So web now keeps its whole pool open, as
+  HikariCP does by default (minimum idle = pool size): every connection
+  opened at start and replaced when its lifetime ends, a refusal retried a
+  second later and logged (`web: ERROR db refused N pool connections`).
+  The image is rebuilt and re-pinned; "The eager pool" below has the
+  re-run.
 
 ### Host spells
 
@@ -394,8 +397,8 @@ into the day, 125 to 225 ms in five-second windows); the second run's was
    None of the runs was `confirmed`: the knees aren't calibrated (step 3).
 3. **Calibration** (done, 9 December 2026, above): both knees at 170 rps
    on both labs, placements pinned alike, V3 confirmed by a CPU cap.
-   Left: a pool that opens its connections at start, so `POOL_SIZE` ≥ 13
-   fails V1 every time.
+   web's pool now opens all its connections at start, so `POOL_SIZE` ≥ 13
+   is refused every time.
 4. **Scripted baselines**: `confirmed` for V1 and V3 on both labs (9
    December 2026, above). Next, a validation pass on a quiet Studio (the
    spread over several runs), then a Sonnet smoke pass.

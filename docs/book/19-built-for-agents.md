@@ -7239,6 +7239,16 @@ off V1's query wait and two off V3's moved them to 170 on both labs, and
 the fixes behaved: web to four replicas or db to two held the peak; more
 web in V3, or a higher `MAX_ACTIVE` with db's CPU near its limit, didn't.
 
+One wrong fix didn't fail reliably. Two pools of 13 are 26 connections
+against db's 24, but web opened connections only when a checkout needed
+one, and 200 rps needs about 12 at once, so db seldom saw the 25th. Real
+pools don't work that way: HikariCP opens its whole pool at start and
+keeps it full. So now does web. A task tops the pool up every 200 ms,
+replaces a connection when its lifetime ends, and backs off a second when
+db refuses, logging each refusal. `Web::keep_pool_full` is a plain loop
+with a `tokio::select!` on the shutdown token, the pattern every
+long-lived task in Reliaburger uses.
+
 Three things turned up that no arithmetic would have. Reliaburger packed
 the shop onto the node with the fleet where k3s spread it (#2859), and a
 knee measured on one placement says little about another, so every shop
