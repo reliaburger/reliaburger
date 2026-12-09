@@ -6,9 +6,9 @@
 //! token can't run, or `curl` against the API. The API already answers the
 //! question: `GET /v1/apps/{app}/{namespace}/spec` (#1322) returns the spec
 //! the cluster runs and, where it kept one apart, the one that was
-//! declared, with every env value, every inline config file and every
-//! secret in a command line replaced by `[redacted]` before it leaves the
-//! leader. This command puts that answer in the envelope; it redacts
+//! declared. Plain configuration values are shown; secret values (by name
+//! or shape), inline config files and secrets in a command line read
+//! `[redacted]` before the answer leaves the leader (#2860). This command puts that answer in the envelope; it redacts
 //! nothing itself, so the two can't disagree about what's a secret.
 
 use schemars::JsonSchema;
@@ -43,8 +43,8 @@ pub struct SpecData {
     pub gitops_owned: bool,
     /// The spec the cluster runs, as `relish apply` reads it: the declared
     /// one with policy defaults filled in and each image tag bound to its
-    /// digest. Every env value reads `[redacted]`, except a provider
-    /// reference, which names where a secret lives.
+    /// digest. Plain configuration values are shown; secret values (by
+    /// name or shape) read `[redacted]`. A provider reference stays.
     pub spec: Value,
     /// The spec as declared, when it differs from the one the cluster
     /// runs; `null` when they're the same.
@@ -192,7 +192,7 @@ mod tests {
         let id = AppId::new(&name, spec.namespace.as_deref().unwrap_or("default"));
         let mut desired = DesiredState::default();
         desired.apps.insert(id.clone(), spec);
-        app_spec_view(&desired, &id).unwrap()
+        app_spec_view(&desired, &id, crate::config::node::SpecRedaction::Secrets).unwrap()
     }
 
     /// A node that answers the spec route for `payments` in `default` and
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_spec_shows_every_env_key_with_its_value_redacted() {
+    async fn a_spec_shows_plain_values_and_redacts_secret_ones() {
         let url = fake_node(view_of(LEAKY)).await;
         let rendered = run_with(
             &args("payments"),
@@ -258,7 +258,9 @@ mod tests {
         let value: Value = serde_json::from_str(&rendered.json).unwrap();
         assert_eq!(value["command"], "spec");
         let env = &value["data"]["spec"]["env"];
-        for key in ["LOG_LEVEL", "STRIPE_SECRET", "DB_URL"] {
+        // #2860: plain config is shown; a secret by name or shape isn't.
+        assert_eq!(env["LOG_LEVEL"], "info", "{env}");
+        for key in ["STRIPE_SECRET", "DB_URL"] {
             assert_eq!(env[key], crate::redact::REDACTED, "{env}");
         }
         // A provider reference names where the secret lives, not the secret.
