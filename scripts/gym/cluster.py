@@ -413,8 +413,10 @@ class LocalCluster:
         deploy, scale, fault, logs and metrics. Returns its plaintext, which
         the solver gets as RELIABURGER_STAGING_TOKEN.
         """
+        # The manifest applied the [permission.NAME] block first, so the
+        # token inherits it, on purpose.
         created = self.relish(["token", "create", "--name", name, "--role", "deployer",
-                               "--namespaces", namespace])
+                               "--namespaces", namespace, "--inherit-permissions"])
         if created.returncode != 0:
             raise ClusterError(f"couldn't create the staging token {name}: {created.stderr.strip()}")
         return created.stdout.strip().splitlines()[-1].strip()
