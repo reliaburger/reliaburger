@@ -946,8 +946,11 @@ fn main() -> anyhow::Result<()> {
     // Before any worker runs: a page of Bun's code that the kernel evicts
     // under memory pressure holds whichever worker runs it next (#2726).
     // Only the node agent: the testapp and appliance steps have no loop.
+    // node.toml can turn it off (#2757); run_agent reads the file again
+    // below and refuses one that doesn't parse.
     if cli.command.is_none() {
-        reliaburger::bun::resident_code::keep_code_resident();
+        let wanted = reliaburger::bun::resident_code::wanted_by(cli.config.as_deref());
+        reliaburger::bun::resident_code::keep_code_resident(wanted);
     }
     let runtime = reliaburger::bun::runtime_threads::agent_runtime()
         .map_err(|error| anyhow::anyhow!("failed to construct Tokio runtime: {error}"))?;
@@ -1650,14 +1653,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // plain http otherwise. Shared by the API fan-out, batch/build dispatch,
     // placement reconciler and upgrade orchestrator.
     let cluster_http = match &api_identity {
-        Some(identity) => reliaburger::cluster::ClusterHttp::secure(
-            reliaburger::sesame::mtls::build_live_cluster_http_client(
-                identity,
-                crl_refresh.clone().unwrap_or_default(),
-                None,
-            )
-            .map_err(|e| anyhow::anyhow!("failed to build cluster HTTP client: {e}"))?,
-        ),
+        // A fresh connection pool after each leaf renewal (#2713).
+        Some(identity) => reliaburger::cluster::ClusterHttp::live(
+            identity.clone(),
+            crl_refresh.clone().unwrap_or_default(),
+        )
+        .map_err(|e| anyhow::anyhow!("failed to build cluster HTTP client: {e}"))?,
         None => reliaburger::cluster::ClusterHttp::plaintext(),
     };
 
@@ -3174,7 +3175,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Bun is down still gets its resolve sent (#2478).
     let alerts_state_path = data_base.join("alerts-firing.json");
     let alerts: Option<Arc<RwLock<AlertEvaluator>>> = if config.metrics.alerts_enabled {
-        let mut evaluator = AlertEvaluator::with_defaults();
+        let mut evaluator = AlertEvaluator::with_thresholds(&config.alerts.thresholds);
         // BLOCKING-OK: startup, before the evaluation loop runs; one small file
         let restored = evaluator.restore_firing(&alerts_state_path);
         if restored > 0 {
@@ -3415,6 +3416,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         test_policy: config.testing.clone(),
         token_lifetime: config.security.token_lifetime(),
         profile: config.resources.profile,
+        spec_redaction: config.security.spec_redaction,
     };
 
     // Enable workload-JWT bearer authentication when the cluster has an OIDC
@@ -3458,23 +3460,18 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
 
     let leader_directory = registry_directory.clone().map(api::LeaderDirectory);
     let registry_forwarder = if let Some(directory) = registry_directory {
-        let mut builder =
-            reliaburger::http_client::builder().redirect(reqwest::redirect::Policy::none());
-        if let Some(identity) = &api_identity {
-            builder = builder.use_preconfigured_tls(
-                (*reliaburger::sesame::mtls::build_live_mtls_client_config(
-                    identity,
-                    crl_refresh.clone().unwrap_or_default(),
-                    None,
-                )?)
-                .clone(),
-            );
-        }
-        let client = builder.build()?;
-        let http = if api_identity.is_some() {
-            reliaburger::cluster::ClusterHttp::secure(client)
-        } else {
-            reliaburger::cluster::ClusterHttp::plaintext_with_client(client)
+        // Like `cluster_http`, a fresh connection pool after each leaf
+        // renewal, so a proposal never goes out with a retired leaf (#2713).
+        let http = match &api_identity {
+            Some(identity) => reliaburger::cluster::ClusterHttp::live(
+                identity.clone(),
+                crl_refresh.clone().unwrap_or_default(),
+            )?,
+            None => reliaburger::cluster::ClusterHttp::plaintext_with_client(
+                reliaburger::http_client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?,
+            ),
         }
         .with_bearer(service_token.clone());
         Some(reliaburger::pickle::authority::RegistryForwarder::new(

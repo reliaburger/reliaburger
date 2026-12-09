@@ -1322,14 +1322,26 @@ behaviour set the ceiling to one byte and expected the layer to be fetched
 anyway; its new sibling expects zero layer requests.
 
 The slow-layer test needed a registry that keeps sending. The hermetic
-fixture gained a `trickle` fault that sends the layer in five pieces 40
-seconds apart. The test pauses Tokio's clock, advances 40 seconds, resumes
-for a moment so the piece can cross the socket, and repeats. Five gaps make
-200 simulated seconds, past the old 120-second attempt, each inside the 60-
-second idle deadline. Under the old code the attempt was abandoned and the
-layer requested twice; now it arrives once. A `resumable` fault sends a true
-prefix, breaks the connection, and honours the range on the retry, and its
-test counts exactly one ranged request.
+fixture gained a `trickle` fault that sends the layer in pieces 40 seconds
+apart. The test pauses Tokio's clock, advances 40 seconds, resumes, and
+repeats. Five gaps make 200 simulated seconds, past the old 120-second
+attempt, each inside the 60-second idle deadline. Under the old code the
+attempt was abandoned and the layer requested twice; now it arrives once. A
+`resumable` fault sends a true prefix, breaks the connection, and honours the
+range on the retry, and its test counts exactly one ranged request.
+
+The first version resumed the clock for a real 100 ms "for the piece to
+cross the socket" before the next advance. On a loaded host 100 ms isn't
+always enough, and a piece the puller hasn't read yet makes the next advance
+count twice against its idle deadline: 80 simulated seconds without a byte
+(#2801). So now the test advances only once it has seen the piece arrive. The
+fixture pads the layer to five and a half megabytes and cuts the pieces at
+exactly one write batch, so the puller appends each piece to its upload file
+as soon as the last byte of it arrives, and the test watches that file grow.
+It also waits for the server to have armed the next gap's timer, since an
+advance made before then would move the clock past a timer that doesn't
+exist yet. The bytes crossing the socket still take real time, but nothing
+in the verdict depends on how much.
 
 The cache's lock went per image. `FillLocks` maps
 `"<cached repository>@<tag or digest>"` to an `Arc<Mutex<()>>`, and a fill

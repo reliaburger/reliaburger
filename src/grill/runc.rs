@@ -927,6 +927,14 @@ impl super::Grill for RuncGrill {
         self.owned_exec(instance, command).await
     }
 
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &super::exec_stream::AttachRequest,
+    ) -> Result<super::exec_stream::ExecSession, GrillError> {
+        self.owned_attach(instance, request).await
+    }
+
     async fn follow_logs(
         &self,
         instance: &InstanceId,
@@ -2593,6 +2601,89 @@ mod tests {
         assert!(by_cgroup > 50.0, "the container read as {by_cgroup}% busy");
         let by_pid = by_pid.expect("the launcher is a live process");
         assert!(by_pid < 20.0, "the launcher itself read as {by_pid}% busy");
+    }
+
+    /// #2847: a container spinning against a 100m CPU limit runs out of
+    /// quota in most CFS periods. The collector stores the cgroup's period
+    /// counters, and the throttled one rises between two ticks.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_a_cpu_limited_container_counts_throttled_periods() {
+        use crate::mayo::collector::{
+            CPU_PERIODS_METRIC, CPU_THROTTLED_PERIODS_METRIC, CPU_THROTTLED_SECONDS_METRIC,
+            CollectedMetric, InstanceProcess, SystemCollector,
+        };
+        use crate::mayo::job_metrics::CgroupCpu;
+
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let id = InstanceId("default__throttled-0".to_string());
+        remove_test_network(&id);
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let (grill, mut spec) = image_app(
+            tmp.path(),
+            &id,
+            &format!(
+                "image = \"{ALPINE_IMAGE}\"\ncpu = \"50m-100m\"\n\
+                 command = [\"/bin/sh\", \"-c\", \"while :; do :; done\"]\n"
+            ),
+        );
+        spec.linux.cgroups_path = Some(format!("/reliaburger-test/{}", id.0));
+        let cgroup = PathBuf::from(format!("/sys/fs/cgroup/reliaburger-test/{}", id.0));
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let pid = grill
+            .pid(&id)
+            .await
+            .unwrap()
+            .expect("a running container has a pid");
+
+        let collector = SystemCollector::new();
+        let mut cgroups = CgroupCpu::default();
+        let instance = InstanceProcess {
+            pid: Some(pid),
+            namespace: "default",
+            app: "throttled",
+            instance: &id.0,
+            cgroup: Some(cgroup.as_path()),
+        };
+        let value = |metrics: &[CollectedMetric], name: &str| {
+            metrics
+                .iter()
+                .find(|m| m.key.name.as_str() == name)
+                .map(|m| m.value)
+        };
+        let first = collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let second = collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups);
+        let cpu_stat = std::fs::read_to_string(cgroup.join("cpu.stat")).unwrap_or_default();
+
+        grill.kill(&id).await.unwrap();
+        let _ = std::fs::remove_dir("/sys/fs/cgroup/reliaburger-test");
+
+        eprintln!("cpu.stat after two seconds:\n{cpu_stat}");
+        let periods = |metrics: &[CollectedMetric]| {
+            value(metrics, CPU_PERIODS_METRIC).expect("the cgroup has the cpu controller")
+        };
+        let throttled = |metrics: &[CollectedMetric]| {
+            value(metrics, CPU_THROTTLED_PERIODS_METRIC).expect("nr_throttled is stored")
+        };
+        let ran = periods(&second) - periods(&first);
+        let throttled_in = throttled(&second) - throttled(&first);
+        eprintln!("{throttled_in} of {ran} periods throttled");
+        // Two seconds of 100 ms periods is about 20, and a spinner capped at
+        // a tenth of a core runs out of quota in nearly all of them.
+        assert!(ran >= 10.0, "only {ran} periods in two seconds");
+        assert!(
+            throttled_in >= ran / 2.0,
+            "{throttled_in} of {ran} periods throttled"
+        );
+        assert!(
+            value(&second, CPU_THROTTLED_SECONDS_METRIC).unwrap()
+                > value(&first, CPU_THROTTLED_SECONDS_METRIC).unwrap(),
+            "throttled time didn't grow"
+        );
     }
 
     /// #2420: renaming the host doesn't strand its containers. A runtime

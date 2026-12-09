@@ -252,12 +252,33 @@ runtime blocks creates on a semaphore, the proxy tests gate requests with notifi
 reporting waits for its watch receiver to change, and Raft tests poll replicated state rather
 than guessing how long replication needs. Genuine deadlines remain in `make test-slow`.
 
+A portable test also runs under `make coverage`, on a contended host and on macOS
+efficiency cores, where everything takes three to ten times longer (#2801). So a
+wall-clock bound that stays is a hang guard of seconds, never the margin a test depends
+on. A timeout that a test isn't about gets a long value of its own: the quickstart
+download tests give a request 30 seconds to connect and answer, so only the body's stall
+limit is short. Councils that a test only needs as a stable leader use one- to two-second
+election timeouts, so a heartbeat starved for a few hundred milliseconds can't depose the
+leader the test took once. Fast elections are for the tests about elections.
+
 Harnesses own their spawned tasks and cancellation tokens. The main ProcessGrill harness
 waits for shutdown in `Drop`, then aborts only after a bounded grace period. TCP reporting
 does the same for listeners, workers and aggregators. Tests bind port `0`, use temporary
 directories and keep every resource scoped so worktrees and nextest processes can run
 concurrently. A listener that must come back on the same port after a restart or an
 upgrade exec is the exception: it leases its port instead (see the cluster fixtures below).
+
+Some properties are about where work runs or what a peer has received, and a wall-clock
+gap only approximates them, so the test measures the thing itself (#2801).
+`preparing_a_large_binary_leaves_the_runtime_free` compares the CPU time of a one-thread
+runtime's only thread during `prepare` with one SHA-256 pass over the binary, which a
+loaded host doesn't change. `a_slow_probe_launch_leaves_the_runtime_free` holds the probe
+between fork and exec until a task on the runtime answers it, so a launch made on the
+runtime's thread can never finish. The trickled-layer tests in `grill/image.rs` advance
+their paused clock only after the puller has written the last piece to its upload file.
+A test whose cases share one deadline, like the testkit runner's, runs the cases that must
+pass in a run of their own with seconds to spare, and gives only the case that must time
+out a short deadline.
 
 ## A new executable's first launch
 

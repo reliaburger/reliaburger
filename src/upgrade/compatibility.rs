@@ -293,10 +293,17 @@ async fn query_with(
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    /// macOS's first-launch assessment (#793) holds the parent's spawn
+    /// until the kernel has finished with the new file. This launch stands
+    /// in for it: between fork and exec it waits until a task on the
+    /// runtime answers it. On this one-thread runtime, a launch made on the
+    /// runtime's thread would hold the only thread that could answer, so
+    /// the child gives up after 30 s and the query fails. No wall-clock
+    /// bound decides the verdict (#2801).
+    #[tokio::test(flavor = "current_thread")]
     async fn a_slow_probe_launch_leaves_the_runtime_free() {
-        use std::time::Duration;
-        use tokio_util::sync::CancellationToken;
+        use std::os::fd::AsRawFd as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let directory = tempfile::tempdir().unwrap();
         let formats = serde_json::to_string(&crate::compatibility::CURRENT).unwrap();
         let script = format!("#!/bin/sh\nprintf '%s' '{formats}'\nexit 0\n");
@@ -313,56 +320,42 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        // Stand in for macOS's first-launch assessment (#793), which holds
-        // the parent's spawn until the kernel has finished with the new
-        // file. A sleep between fork and exec holds it the same way, on any
-        // host. (A slow script can't: `spawn` returns once exec succeeds,
-        // before the script's first line runs.)
+        let (parent_end, child_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        parent_end.set_nonblocking(true).unwrap();
+        let mut parent_end = tokio::net::UnixStream::from_std(parent_end).unwrap();
+        let child_fd = child_end.as_raw_fd();
         // SAFETY: the closure runs in the forked child before exec, where
-        // only async-signal-safe calls are allowed. `thread::sleep` is a
-        // loop around nanosleep, which is one, and it neither allocates nor
-        // takes a lock.
+        // only async-signal-safe calls are allowed: `write` and `poll` are,
+        // and reading errno or building an `io::Error` from a code neither
+        // allocates nor takes a lock. `child_fd` stays open in the parent
+        // until the query ends, so the child inherits it.
         unsafe {
-            command.pre_exec(|| {
-                std::thread::sleep(Duration::from_secs(1));
+            command.pre_exec(move || {
+                let held = b'h';
+                if libc::write(child_fd, (&raw const held).cast(), 1) != 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut answer = libc::pollfd {
+                    fd: child_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if libc::poll(&mut answer, 1, 30_000) != 1 {
+                    return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                }
                 Ok(())
             });
         }
-
-        let stop = CancellationToken::new();
-        let ticker = tokio::spawn({
-            let stop = stop.clone();
-            async move {
-                let mut longest = Duration::ZERO;
-                let mut last = std::time::Instant::now();
-                while !stop.is_cancelled() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    longest = longest.max(last.elapsed());
-                    last = std::time::Instant::now();
-                }
-                longest
-            }
+        let answerer = tokio::spawn(async move {
+            let mut held = [0; 1];
+            parent_end.read_exact(&mut held).await.unwrap();
+            parent_end.write_all(b"g").await.unwrap();
         });
-        // Let the ticker take its first reading: on this one-thread runtime
-        // it doesn't run until the test yields, and a launch that blocks
-        // before its first `.await` would otherwise go unseen.
-        tokio::task::yield_now().await;
-        let started = std::time::Instant::now();
-        let answered = query_with(command).await;
-        let took = started.elapsed();
-        stop.cancel();
-        let longest = ticker.await.unwrap();
 
-        answered.unwrap();
-        assert!(
-            took >= Duration::from_secs(1),
-            "the launch took only {took:?}"
-        );
-        // The same bound as `preparing_a_large_binary_leaves_the_runtime_free`:
-        // a quarter of Raft's shortest election timeout.
-        assert!(
-            longest < Duration::from_millis(250),
-            "the probe launch held the runtime for {longest:?} of its {took:?}"
-        );
+        let answered = query_with(command).await;
+        drop(child_end);
+
+        answered.expect("the launch was never answered: did it hold the runtime's thread?");
+        answerer.await.unwrap();
     }
 }

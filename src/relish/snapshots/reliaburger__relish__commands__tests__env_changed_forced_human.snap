@@ -1,0 +1,6 @@
+---
+source: src/relish/commands.rs
+expression: "EnvChanged::from(&change).to_string()"
+---
+set DB_PASSWORD, POOL_SIZE on web in shop; a rolling deploy starts its instances with the new env (`relish history web` shows it)
+the next GitOps sync puts back the repository's env

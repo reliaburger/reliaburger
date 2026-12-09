@@ -273,6 +273,7 @@ impl DataProvider for MockDataProvider {
                 namespace: namespace.to_string(),
                 history: Vec::new(),
                 warnings: Vec::new(),
+                spec_redaction: Default::default(),
             }))
     }
     async fn app_metrics(
@@ -321,6 +322,9 @@ impl DataProvider for MockDataProvider {
             task_index: None,
             target_node: Some(target.node.clone()),
             remaining_secs: 0,
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
             injected_by: "test".into(),
             node: Some(target.node.clone()),
             routed: Vec::new(),

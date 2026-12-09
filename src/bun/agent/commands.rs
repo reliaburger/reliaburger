@@ -63,6 +63,15 @@ pub struct LogExecutionSelection {
     pub selected_instance: Option<String>,
 }
 
+/// A streaming exec the agent started (#710), and the instance it runs in.
+#[derive(Debug)]
+pub struct AttachedSession {
+    /// The instance the command runs in.
+    pub instance: crate::grill::InstanceId,
+    /// The session; dropping it kills the command.
+    pub session: crate::grill::exec_stream::ExecSession,
+}
+
 /// Commands sent to the agent over the command channel.
 pub enum AgentCommand {
     ResolveExecutionLogs {
@@ -173,11 +182,22 @@ pub enum AgentCommand {
     Exec {
         app_name: String,
         namespace: String,
+        /// The instance to run in; any running one of the app's when `None`.
+        instance: Option<String>,
         command: Vec<String>,
         /// How long the command may run: the request's `timeout_seconds`,
         /// capped by [`exec_timeout`].
         timeout: std::time::Duration,
         response: oneshot::Sender<Result<crate::grill::ExecOutput, BunError>>,
+    },
+    /// Start a streaming exec in a running instance of an app (#710).
+    Attach {
+        app_name: String,
+        namespace: String,
+        /// The instance to run in; any running one of the app's when `None`.
+        instance: Option<String>,
+        request: crate::grill::exec_stream::AttachRequest,
+        response: oneshot::Sender<Result<AttachedSession, BunError>>,
     },
     /// Find the address a `relish port-forward` tunnel connects to: an
     /// instance of the app on this node, and its port (#2111).
@@ -443,6 +463,7 @@ impl AgentCommand {
             AgentCommand::Logs { .. } => "logs",
             AgentCommand::FollowLogs { .. } => "follow_logs",
             AgentCommand::Exec { .. } => "exec",
+            AgentCommand::Attach { .. } => "attach",
             AgentCommand::PortForwardTarget { .. } => "port_forward_target",
             AgentCommand::Trace { .. } => "trace",
             AgentCommand::Nodes { .. } => "nodes",
@@ -715,6 +736,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             AgentCommand::Exec {
                 app_name,
                 namespace,
+                instance,
                 command,
                 timeout,
                 response,
@@ -724,7 +746,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // long command (`relish exec app -- sleep 3600`) stall health
                 // checks, restarts and every other command — the exact reason
                 // Trace was moved off the loop.
-                match self.resolve_running_instance(&app_name, &namespace) {
+                match self.resolve_running_instance(&app_name, &namespace, instance.as_deref()) {
                     Ok(instance_id) => {
                         let grill = self.supervisor.grill().clone();
                         tokio::spawn(async move {
@@ -735,6 +757,45 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                                 timeout,
                             )
                             .await;
+                            let _ = response.send(result);
+                        });
+                    }
+                    Err(error) => {
+                        let _ = response.send(Err(error));
+                    }
+                }
+            }
+            AgentCommand::Attach {
+                app_name,
+                namespace,
+                instance,
+                request,
+                response,
+            } => {
+                // As exec: resolve on the loop, start the session off it. Only
+                // the start is bounded; the session runs as long as its caller
+                // keeps it.
+                match self.resolve_running_instance(&app_name, &namespace, instance.as_deref()) {
+                    Ok(instance_id) => {
+                        let grill = self.supervisor.grill().clone();
+                        tokio::spawn(async move {
+                            let started = tokio::time::timeout(
+                                exec_deadline::ATTACH_START_TIMEOUT,
+                                grill.attach(&instance_id, &request),
+                            )
+                            .await;
+                            let result = match started {
+                                Ok(Ok(session)) => Ok(AttachedSession {
+                                    instance: instance_id,
+                                    session,
+                                }),
+                                Ok(Err(error)) => Err(BunError::from(error)),
+                                Err(_) => Err(BunError::ExecTimeout {
+                                    app_name,
+                                    namespace,
+                                    seconds: exec_deadline::ATTACH_START_TIMEOUT.as_secs(),
+                                }),
+                            };
                             let _ = response.send(result);
                         });
                     }

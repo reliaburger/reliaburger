@@ -18,6 +18,13 @@ Not released yet: this is what the train carries.
 ### Added
 
 - `relish port-forward <namespace>/<app>[:instance] <local>:<remote>` tunnels a local port to one port of one running instance over the API connection, with the caller's token and `relish exec`'s authorisation. TCP only; each connection is audited as `app.port_forward`, nothing is published or left on the node, and the forward ends, saying so, when its instance stops or is replaced. A runc instance is reached on any port in its own network namespace, a host app only on its own `port`. The node relay streams the tunnel to the node that runs the instance ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)).
+- `[node] lock_code_in_memory = false` turns off the lock that keeps Bun's code pages in memory (on by default). The lock pins about 100 MB on a 2 GB node; without it, agent-loop turns can stall again under memory pressure. Bun says once at startup when it's off ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
+- `[alerts.thresholds]` sets the four built-in alert rules' percentages per node: `cpu_throttle`, `oom_risk`, `memory_high` and `disk_high`. Bun refuses a value outside (0, 100] and a `memory_high` above `oom_risk`, and each alert's description quotes the value in force ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
+
+### Changed
+
+- `relish agent context` leads to the answer: each finding names its `nodes`, a crash loop carries the app's `first_error` line (inside `untrusted`), and `next` starts with the command that usually finishes the job (`relish agent logs APP --tail 20`, `relish agent spec APP`), with `explain` last, for a suspected Reliaburger bug. It lists 10 events, not 20, offers no bigger budget when only old events were cut, and `data.status` keeps the summary's `apps` section, not the whole summary (`relish status -o json` has it). `relish mcp`'s instructions say where to start and when to stop, and a command guessed from kubectl (`relish get app web`, `relish faults`, `relish agent apps`) gets the exact command as its suggestion ([#2828](https://github.com/reliaburger/reliaburger/issues/2828)).
+- The built-in memory alerts fire later: `memory_high` (warning) above 85% for 10 minutes, was 70%, and `oom_risk` (critical) above 95% for 2 minutes, was 85%. `cpu_throttle` (90%) and `disk_high` (80%) are unchanged ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
 
 ## [0.3.5] - 2026-12-04
 

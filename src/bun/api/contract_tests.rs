@@ -106,7 +106,7 @@ fn app_spec() {
     let config = crate::config::Config::parse(
         "[app.db-a]\nimage = 'postgres:17'\nnamespace = 'pg'\nowner = 'db-failover'\n\
          replicas = 1\nport = 5432\nmemory = '512Mi'\n\
-         [app.db-a.env]\nPGPASSWORD = 'hunter2'\nVAULT = 'PROVIDER[vault:kv/pg]'\n",
+         [app.db-a.env]\nPGPASSWORD = 'hunter2'\nPOOL_SIZE = '5'\nVAULT = 'PROVIDER[vault:kv/pg]'\n",
     )
     .unwrap();
     let declared = config.app["db-a"].clone();
@@ -116,7 +116,12 @@ fn app_spec() {
     let mut desired = crate::council::types::DesiredState::default();
     desired.apps.insert(id.clone(), effective);
     desired.declared_apps.insert(id.clone(), declared);
-    let view = crate::bun::spec_read::app_spec_view(&desired, &id).unwrap();
+    let view = crate::bun::spec_read::app_spec_view(
+        &desired,
+        &id,
+        crate::bun::spec_read::SpecRedaction::Secrets,
+    )
+    .unwrap();
     insta::assert_json_snapshot!(view);
 }
 

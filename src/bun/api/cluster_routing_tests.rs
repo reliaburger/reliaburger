@@ -99,6 +99,9 @@ fn summary_of(id: u64, request: &FaultRequest) -> FaultSummary {
         target_instance: request.target_instance.clone(),
         target_node: request.target_node.clone(),
         remaining_secs: 60,
+        started_at_unix_secs: None,
+        duration_secs: None,
+        reason: None,
         injected_by: request.injected_by.clone(),
         node: None,
         routed: Vec::new(),
@@ -151,6 +154,7 @@ fn spawn_fake_agent(
                     let nodes = members
                         .iter()
                         .map(|member| crate::bun::agent::NodeStatus {
+                            unreachable_since_unix_ms: None,
                             node_id: member.clone(),
                             address: String::new(),
                             api_address: None,
@@ -195,6 +199,65 @@ fn spawn_fake_agent(
                         generation,
                         port,
                     ));
+                }
+                // An exec answers with the node it ran on, so a test can
+                // tell which node `relish exec` picked (#2682).
+                AgentCommand::Exec {
+                    app_name,
+                    namespace,
+                    instance: wanted,
+                    response,
+                    ..
+                } => {
+                    let found = instances.iter().find(|candidate| {
+                        candidate.app_name == app_name
+                            && candidate.namespace == namespace
+                            && candidate.state == "running"
+                            && wanted.as_deref().is_none_or(|id| candidate.id == id)
+                    });
+                    let _ = response.send(match found {
+                        Some(found) => Ok(crate::grill::ExecOutput {
+                            output: format!("{name} {}", found.id),
+                            exit_code: 0,
+                        }),
+                        None => Err(crate::bun::BunError::AppNotFound {
+                            app_name,
+                            namespace,
+                        }),
+                    });
+                }
+                // Every node's service map holds every app it runs, on port 80.
+                AgentCommand::ResolveAll { response } => {
+                    let _ = response.send(
+                        instances
+                            .iter()
+                            .map(|instance| crate::onion::types::ResolveResponse {
+                                app_name: instance.app_name.clone(),
+                                namespace: instance.namespace.clone(),
+                                vip: "127.128.0.2".to_string(),
+                                port: 80,
+                                healthy_backends: 1,
+                                total_backends: 1,
+                                backends: Vec::new(),
+                            })
+                            .collect(),
+                    );
+                }
+                // A path probe passes, and says which node it ran on.
+                AgentCommand::Trace {
+                    request, response, ..
+                } => {
+                    let _ = response.send(Ok(crate::onion::trace::TraceResult {
+                        schema_version: crate::onion::trace::TRACE_SCHEMA_VERSION,
+                        source: format!("{}/{}", request.source_namespace, request.source),
+                        destination: request.destination.clone(),
+                        destination_port: request.port.unwrap_or(80),
+                        source_node: name.clone(),
+                        steps: Vec::new(),
+                        overall_result: crate::onion::trace::TraceVerdict::Pass,
+                        latency_ms: None,
+                        connects: None,
+                    }));
                 }
                 AgentCommand::SnapshotCreate {
                     namespace,
@@ -1569,4 +1632,147 @@ async fn the_streamed_relay_passes_back_a_refusal() {
         "{:?}",
         logs.err()
     );
+}
+
+/// Two nodes running `web`, a third running nothing: the layout the
+/// node-choice tests below share (#2682).
+async fn web_on_two_of_three_nodes() -> FakeCluster {
+    start_cluster(vec![
+        ("node-1", vec![instance("default__web-0", "web", "running")]),
+        ("node-2", vec![instance("default__web-1", "web", "running")]),
+        ("node-3", vec![]),
+    ])
+    .await
+}
+
+fn operator_at(cluster: &FakeCluster, entry: usize) -> crate::relish::client::BunClient {
+    crate::relish::client::BunClient::new(&cluster.nodes[entry].url).with_token(&cluster.operator)
+}
+
+/// #2682: `relish exec` sent to node-2, which runs `web`, runs there and not
+/// on node-1, the lowest-named node with an instance. Sent to node-3, which
+/// runs none, it falls back to node-1. The target names the instance and
+/// the node it ran on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_runs_on_the_node_relish_is_connected_to_when_it_has_an_instance() {
+    let cluster = web_on_two_of_three_nodes().await;
+    let command = ["hostname".to_string()];
+    for (entry, node, instance) in [
+        (1, "node-2", "default__web-1"),
+        (2, "node-1", "default__web-0"),
+    ] {
+        let target = crate::relish::node_choice::exec_client(
+            &operator_at(&cluster, entry),
+            "web",
+            "default",
+            None,
+        )
+        .await
+        .unwrap();
+        // What relish names (on stderr and in `-o json`) is where it ran.
+        assert_eq!(target.node, node, "entry node-{}", entry + 1);
+        assert_eq!(target.instance, instance, "entry node-{}", entry + 1);
+        let output = target
+            .client
+            .exec_in("web", "default", &command, Some(&target.instance), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            output.output,
+            format!("{node} {instance}"),
+            "entry node-{}",
+            entry + 1
+        );
+    }
+}
+
+/// `relish exec --instance` takes an instance's short names, as
+/// port-forward does: `web-0` and `0` find node-1's `default__web-0` from
+/// node-2, and the request then names the full id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_finds_an_instance_by_its_short_name_on_another_node() {
+    let cluster = web_on_two_of_three_nodes().await;
+    for wanted in ["default__web-0", "web-0", "0"] {
+        let target = crate::relish::node_choice::exec_client(
+            &operator_at(&cluster, 1),
+            "web",
+            "default",
+            Some(wanted),
+        )
+        .await
+        .unwrap();
+        assert_eq!(target.node, "node-1", "--instance {wanted}");
+        assert_eq!(target.instance, "default__web-0", "--instance {wanted}");
+    }
+    let missing = crate::relish::node_choice::exec_client(
+        &operator_at(&cluster, 1),
+        "web",
+        "default",
+        Some("7"),
+    )
+    .await;
+    assert!(
+        matches!(
+            &missing,
+            Err(crate::relish::RelishError::ApiError { status: 404, body })
+                if body.contains("no running instance 7 of default/web")
+                    && body.contains("relish apps web --namespace default")
+        ),
+        "{:?}",
+        missing.err()
+    );
+}
+
+/// #2682: `relish path` sent to node-2 probes from node-2's instance, not
+/// from node-1's, and its answer names node-2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_probes_from_the_node_relish_is_connected_to_when_it_has_an_instance() {
+    let cluster = web_on_two_of_three_nodes().await;
+    let request = crate::onion::trace::TraceRequest {
+        source: "web".to_string(),
+        source_namespace: "default".to_string(),
+        destination: "web".to_string(),
+        destination_namespace: "default".to_string(),
+        port: None,
+        count: Some(1),
+    };
+    for (entry, expected) in [(1, "node-2"), (2, "node-1")] {
+        let result = crate::relish::path_cmd::probe_path(&request, &operator_at(&cluster, entry))
+            .await
+            .unwrap();
+        assert_eq!(result.source_node, expected, "entry node-{}", entry + 1);
+    }
+}
+
+/// #2682: `relish port-forward` sent to node-2 reaches node-2's instance,
+/// and says so, though node-1's has the lower id. Sent to node-3, which
+/// runs none, it reaches the lowest-named node's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_reaches_the_instance_on_the_node_relish_is_connected_to() {
+    let cluster = web_on_two_of_three_nodes().await;
+    let spec =
+        crate::relish::port_forward::ForwardTargetSpec::parse("default/web", "default").unwrap();
+    for (entry, node, instance) in [
+        (1, "node-2", "default__web-1"),
+        (2, "node-1", "default__web-0"),
+    ] {
+        let located = crate::relish::port_forward::locate(&operator_at(&cluster, entry), &spec, 80)
+            .await
+            .unwrap();
+        assert_eq!(located.node, node, "entry node-{}", entry + 1);
+        assert_eq!(
+            located.target.instance,
+            instance,
+            "entry node-{}",
+            entry + 1
+        );
+    }
+    // A named instance is found wherever it runs.
+    let named =
+        crate::relish::port_forward::ForwardTargetSpec::parse("default/web:0", "default").unwrap();
+    let located = crate::relish::port_forward::locate(&operator_at(&cluster, 1), &named, 80)
+        .await
+        .unwrap();
+    assert_eq!(located.node, "node-1");
+    assert_eq!(located.target.instance, "default__web-0");
 }

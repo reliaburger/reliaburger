@@ -72,6 +72,19 @@ fn full_screen_commands_fail_fast_without_a_terminal() {
     }
 }
 
+/// `relish exec web` with no command used to reach the node, which
+/// answered with its wire-level JSON: `API error (status 400):
+/// {"error":"no command to run: add one or more `command` parameters"}`.
+/// It's a usage error, caught before anything is sent.
+#[test]
+fn exec_without_a_command_is_a_usage_error() {
+    let output = run(&["--endpoint", "http://127.0.0.1:1", "exec", "web"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("<COMMAND>"), "{stderr}");
+    assert!(!stderr.contains("API error"), "{stderr}");
+}
+
 #[test]
 fn invalid_output_format_exits_with_clap_error() {
     let output = run(&["--output", "xml", "status"]);
@@ -109,6 +122,67 @@ script = "exec true"
     assert!(stdout.contains("web"), "{stdout}");
     assert!(stdout.contains("dry run"), "{stdout}");
     assert!(output.stderr.is_empty());
+}
+
+/// #2858: `relish apply -f -` reads the manifest from standard input, and
+/// plans exactly what `-f FILE` plans for the same text.
+#[test]
+fn apply_from_stdin_matches_apply_from_a_file() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = "[app.web]\nscript = \"exec true\"\nreplicas = 2\n";
+    let config = dir.path().join("app.toml");
+    std::fs::write(&config, manifest).unwrap();
+
+    let from_file = relish_command(&dir.path().join("home"))
+        .args(["apply", "-f"])
+        .arg(&config)
+        .args(["--dry-run", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        from_file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_file.stderr)
+    );
+
+    let mut child = relish_command(&dir.path().join("home"))
+        .args(["apply", "-f", "-", "--dry-run", "-o", "json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(manifest.as_bytes())
+        .unwrap();
+    let from_stdin = child.wait_with_output().unwrap();
+    assert!(
+        from_stdin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_stdin.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&from_stdin.stdout),
+        String::from_utf8_lossy(&from_file.stdout)
+    );
+    assert!(String::from_utf8_lossy(&from_stdin.stdout).contains("web"));
+
+    // An empty pipe is refused, not an apply of nothing.
+    let empty = relish_command(&dir.path().join("home"))
+        .args(["apply", "-f", "-", "--dry-run"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("nothing arrived"),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
 }
 
 #[test]
@@ -1260,6 +1334,182 @@ fn agent_report_writes_a_redacted_draft_and_posts_nothing() {
     }
 }
 
+/// The secrets and addresses [`stub_bun_with_leaky_logs`] plants.
+const LEAKY_PLANTED: &[&str] = &["rbrg_0123abcd", "logpw-hunter2", "10.1.2.3", "wolf4"];
+
+/// A stub Bun whose `payments` app logged a token, a password and an
+/// address on node `wolf4`; everything else it's asked answers 404 (#2793).
+async fn stub_bun_with_leaky_logs() -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{Json, Router, routing::get};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let entries = serde_json::json!({
+        "entries": [
+            {"timestamp": now - 60, "sequence": 1, "instance": "payments-0", "node": "wolf4",
+             "stream": "Stderr", "line": "checkout failed: token rbrg_0123abcd refused by 10.1.2.3"},
+            {"timestamp": now - 59, "sequence": 2, "instance": "payments-0", "node": "wolf4",
+             "stream": "Stderr", "line": "login failed user=bob password=logpw-hunter2"},
+        ],
+        "node_count": 1,
+        "warnings": [],
+    });
+    let app = Router::new()
+        .route(
+            "/v1/health",
+            get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route(
+            "/v1/logs/query/{app}/{namespace}",
+            get(move || {
+                let entries = entries.clone();
+                async move { Json(entries) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), server)
+}
+
+/// The text flags every report needs.
+const REPORT_FIELDS: &[&str] = &[
+    "--title",
+    "payments logs a token",
+    "--what-happened",
+    "the payments app wrote its token to stderr",
+    "--expected",
+    "no token in the logs",
+    "--not-tested",
+    "any other app",
+    "--caught-by",
+    "test",
+    "--finding",
+    "token-in-logs",
+];
+
+/// #2793: `--collect` reads the app's logs and a diagnosis from the
+/// cluster, and the report redacts them: the bundle holds the log lines,
+/// the manifest counts what was taken out, and no planted string is in any
+/// file or the answer.
+#[tokio::test]
+async fn agent_report_collects_logs_and_a_diagnosis_and_redacts_them() {
+    let (endpoint, server) = stub_bun_with_leaky_logs().await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("report");
+    let mut args = vec!["agent", "report"];
+    args.extend_from_slice(REPORT_FIELDS);
+    args.extend([
+        "--collect",
+        "logs=payments",
+        "--collect",
+        "diagnose=payments",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    let output = run_against(&endpoint, &args).await;
+    server.abort();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let value = agent_envelope(&output);
+    assert_eq!(value["ok"], true, "{value}");
+    let mut texts = vec![("the answer".to_string(), stdout)];
+    for name in ["issue.md", "bundle.json", "MANIFEST.json"] {
+        texts.push((
+            name.to_string(),
+            std::fs::read_to_string(out.join(name)).unwrap(),
+        ));
+    }
+    for (name, text) in &texts {
+        for planted in LEAKY_PLANTED {
+            assert!(!text.contains(planted), "{planted} in {name}:\n{text}");
+        }
+    }
+    let bundle = &texts[2].1;
+    assert!(bundle.contains("checkout failed: token rbrg_"), "{bundle}");
+    assert!(
+        bundle.contains("relish agent diagnose --app payments"),
+        "{bundle}"
+    );
+    let manifest: serde_json::Value = serde_json::from_str(&texts[3].1).unwrap();
+    assert_eq!(manifest["logs"], "collected_only");
+    let logs = manifest["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "relish agent logs payments")
+        .unwrap();
+    assert_eq!(logs["kind"], "collected");
+    assert!(
+        !logs["redactions"].as_object().unwrap().is_empty(),
+        "{logs}"
+    );
+}
+
+/// #2793 and #2794: `--evidence -` reads standard input, and `--out -`
+/// answers with the draft and writes nothing.
+#[test]
+fn agent_report_reads_stdin_and_prints_the_draft_without_writing() {
+    use std::io::Write as _;
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut args = vec!["agent", "report"];
+    args.extend_from_slice(REPORT_FIELDS);
+    args.extend(["--evidence", "-", "--out", "-"]);
+    let mut child = relish_command(home.path())
+        .args(&args)
+        .current_dir(cwd.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env_remove("TERM")
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"payments-0 at 10.1.2.3 printed rbrg_0123abcd and password=logpw-hunter2\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    // A bare host name in prose isn't recognised (manual 16), so this
+    // input carries only the shapes the rules know.
+    for planted in ["rbrg_0123abcd", "logpw-hunter2", "10.1.2.3"] {
+        assert!(!stdout.contains(planted), "{planted}: {stdout}");
+    }
+    let value = agent_envelope(&output);
+    let draft = &value["data"]["draft"];
+    assert!(
+        draft["issue_md"]
+            .as_str()
+            .unwrap()
+            .contains("### What happened"),
+        "{draft}"
+    );
+    assert_eq!(draft["bundle"]["evidence"][0]["name"], "stdin");
+    assert!(
+        !draft["manifest"]["redactions"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(value["data"]["dir"], serde_json::Value::Null);
+    assert_eq!(
+        std::fs::read_dir(cwd.path()).unwrap().count(),
+        0,
+        "--out - wrote something"
+    );
+    let post = value["next"].as_array().unwrap().last().unwrap();
+    assert_eq!(post["read_only"], false);
+    assert!(
+        post["run"].as_str().unwrap().ends_with("--body-file -"),
+        "{post}"
+    );
+}
+
 /// A stub Bun that answers `/v1/events` with one health-check restart of
 /// `web-0` and the event before it, and refuses `/v1/audit` the way a
 /// token without audit access is refused (#1685).
@@ -1698,4 +1948,188 @@ async fn a_failed_apply_under_output_json_exits_non_zero_with_empty_stdout() {
         String::from_utf8_lossy(&output.stdout)
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("error:"));
+}
+
+/// A Bun for `relish exec -o json` (#2815). Its `/v1/status` lists a
+/// running `default/web` when `running` is set, and nothing otherwise; every
+/// one-shot exec is answered with `status` and `body`.
+async fn stub_bun_for_exec(
+    running: bool,
+    status: u16,
+    body: &'static str,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{
+        Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    let code = StatusCode::from_u16(status).unwrap();
+    let instances = if running {
+        serde_json::json!([{
+            "id": "default__web-0",
+            "app_name": "web",
+            "namespace": "default",
+            "state": "running",
+            "restart_count": 0,
+            "host_port": null,
+            "pid": null
+        }])
+    } else {
+        serde_json::json!([])
+    };
+    let app = Router::new()
+        .route(
+            "/v1/status",
+            get(move || {
+                let instances = instances.clone();
+                async move { axum::Json(instances) }
+            }),
+        )
+        .route(
+            "/v1/cluster/nodes",
+            get(|| async { axum::Json(serde_json::json!([])) }),
+        )
+        .route(
+            "/v1/exec/web/default",
+            post(move || async move { (code, body) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (endpoint, server)
+}
+
+/// What `relish exec -o json` printed on stdout, as JSON in the agent
+/// envelope.
+fn exec_envelope(output: &Output) -> serde_json::Value {
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("stdout isn't JSON ({error}): {output:?}"));
+    assert_eq!(value["schema"], "relish.agent/v1", "{value}");
+    assert_eq!(value["command"], "exec", "{value}");
+    value
+}
+
+/// #2815: a command that ran is an answer, whatever its exit code. The code
+/// is in `data.exit_code`, and relish exits with it.
+#[tokio::test]
+async fn exec_under_output_json_answers_with_the_command_exit_code() {
+    let (endpoint, server) =
+        stub_bun_for_exec(true, 200, r#"{"output":"hi\n","exit_code":3}"#).await;
+    let output = run_against(&endpoint, &["-o", "json", "exec", "web", "--", "false"]).await;
+    server.abort();
+    let value = exec_envelope(&output);
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["data"]["exit_code"], 3, "{value}");
+    assert_eq!(value["data"]["command"][0], "false", "{value}");
+    assert_eq!(
+        value["data"]["output"]["untrusted"]["lines"][0], "hi",
+        "{value}"
+    );
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+}
+
+/// #2815: every way `relish exec -o json` can fail to run the command is an
+/// agent envelope on stdout, with the envelope's code and exit status, never
+/// an `error:` line on stderr.
+#[tokio::test]
+async fn exec_failures_under_output_json_are_agent_envelopes() {
+    let not_running_here = r#"{"error":"no running instance of app \"web\" in namespace \"default\" on node \"node-1\"; it's placed on node-2 (relish exec finds the node for you)"}"#;
+    let start_failed = r#"{"error":"container default__web-0 failed to start: exec failed: No such file or directory (os error 2)"}"#;
+    for (running, status, body, code, exit, wording) in [
+        (
+            false,
+            200,
+            "{}",
+            "not_found",
+            5,
+            "no running instance of default/web on any reachable node",
+        ),
+        (
+            true,
+            404,
+            not_running_here,
+            "not_found",
+            5,
+            "it's placed on node-2",
+        ),
+        (
+            true,
+            403,
+            "insufficient permissions: requires deployer role",
+            "forbidden",
+            4,
+            "requires deployer role",
+        ),
+        (
+            true,
+            500,
+            start_failed,
+            "api",
+            5,
+            "exec failed: No such file or directory",
+        ),
+    ] {
+        let (endpoint, server) = stub_bun_for_exec(running, status, body).await;
+        let output = run_against(&endpoint, &["-o", "json", "exec", "web", "--", "nosuch"]).await;
+        server.abort();
+        let value = exec_envelope(&output);
+        assert_eq!(value["ok"], false, "HTTP {status}: {value}");
+        assert_eq!(value["error"]["code"], code, "HTTP {status}: {value}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains(wording), "HTTP {status}: {message}");
+        // The node's JSON is unwrapped to its sentence.
+        assert!(!message.contains(r#"{"error""#), "HTTP {status}: {message}");
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "HTTP {status}: {output:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("error:"),
+            "HTTP {status}: {output:?}"
+        );
+    }
+
+    // Nothing listens on port 1: the connection is refused.
+    let output = run(&[
+        "--endpoint",
+        "http://127.0.0.1:1",
+        "-o",
+        "json",
+        "exec",
+        "web",
+        "--",
+        "true",
+    ]);
+    let value = exec_envelope(&output);
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["error"]["code"], "unreachable", "{value}");
+    assert_eq!(value["error"]["endpoint"], "http://127.0.0.1:1", "{value}");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+}
+
+/// #2815: `-o json` is the one-shot form, so `-i` and `-t` are usage
+/// errors, said plainly in the envelope with the command to run instead,
+/// and refused before anything is sent.
+#[test]
+fn exec_under_output_json_refuses_a_session_as_a_usage_error() {
+    for (flags, wording, instead) in [
+        (&["-i"][..], "no stdin", "relish exec -i web"),
+        (&["-t"][..], "terminal", "relish exec -it web"),
+        (&["-it"][..], "terminal", "relish exec -it web"),
+    ] {
+        let mut args = vec!["--endpoint", "http://127.0.0.1:1", "-o", "json", "exec"];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["web", "--", "cat"]);
+        let output = run(&args);
+        let value = exec_envelope(&output);
+        assert_eq!(value["ok"], false, "{flags:?}: {value}");
+        assert_eq!(value["error"]["code"], "usage", "{flags:?}: {value}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("invalid --"), "{flags:?}: {message}");
+        assert!(message.contains(wording), "{flags:?}: {message}");
+        let hint = value["error"]["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains(instead), "{flags:?}: {hint}");
+        assert_eq!(output.status.code(), Some(2), "{flags:?}: {output:?}");
+    }
 }

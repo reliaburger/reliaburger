@@ -5,12 +5,13 @@
 //! becomes a visible gap rather than silently shrinking the list. Rendering
 //! is a pure function of what was collected.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
 use crate::bun::agent::{InstanceStatus, NodeStatus};
 use crate::bun::diagnostics::DesiredAppEvidence;
+use crate::bun::summary::{UnseenReplicas, unseen_replicas};
 use crate::relish::RelishError;
 use crate::relish::client::BunClient;
 
@@ -56,6 +57,10 @@ pub struct Inspection {
     pub desired: Result<Vec<DesiredAppEvidence>, String>,
     /// One entry per node, in node order.
     pub nodes: Vec<NodeReport>,
+    /// The members gossip calls suspect or dead, each with since when it has
+    /// been unreachable: replicas placed there are unknown, not unplaced
+    /// (#2835).
+    pub unreachable: BTreeMap<String, Option<u64>>,
 }
 
 /// Ask every node for its instances of `name`, plus the council for how many
@@ -85,6 +90,7 @@ pub async fn collect(client: &BunClient, name: &str) -> Result<Inspection, Relis
         };
         return Ok(Inspection {
             name: name.to_string(),
+            unreachable: BTreeMap::new(),
             desired: desired_for(desired, name),
             nodes: vec![NodeReport {
                 node: STANDALONE_NODE.to_string(),
@@ -99,6 +105,7 @@ pub async fn collect(client: &BunClient, name: &str) -> Result<Inspection, Relis
     );
     Ok(Inspection {
         name: name.to_string(),
+        unreachable: crate::bun::summary::unreachable_nodes(&members),
         desired: desired_for(desired, name),
         nodes,
     })
@@ -187,6 +194,18 @@ struct InspectionJson<'a> {
     desired: Option<&'a [DesiredAppEvidence]>,
     desired_error: Option<&'a str>,
     nodes: Vec<NodeJson<'a>>,
+    /// Replicas placed on a suspect or dead node, by namespace: they may
+    /// still run, but nobody can see them (#2835).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unseen: Vec<UnseenJson<'a>>,
+}
+
+/// One node's unseen replicas of the app in one namespace.
+#[derive(serde::Serialize)]
+struct UnseenJson<'a> {
+    namespace: &'a str,
+    #[serde(flatten)]
+    replicas: UnseenReplicas,
 }
 
 /// One node in [`InspectionJson`], tagged by whether it answered.
@@ -232,6 +251,20 @@ impl serde::Serialize for Inspection {
             desired: self.desired.as_deref().ok(),
             desired_error: self.desired.as_ref().err().map(String::as_str),
             nodes,
+            unseen: self
+                .desired
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|app| {
+                    unseen_replicas(&app.placements, &self.unreachable)
+                        .into_iter()
+                        .map(|replicas| UnseenJson {
+                            namespace: &app.namespace,
+                            replicas,
+                        })
+                })
+                .collect(),
         }
         .serialize(serializer)
     }
@@ -299,9 +332,18 @@ pub fn render(inspection: &Inspection) -> String {
         let wanted = desired.iter().find(|app| app.namespace == namespace);
         match (wanted, &inspection.desired) {
             (Some(app), _) => {
+                // Replicas on a suspect or dead node may still run; nobody
+                // can see them, so they're unknown, not missing (#2835).
+                let unseen = unseen_replicas(&app.placements, &inspection.unreachable);
+                let unseen_count: u32 = unseen.iter().map(|u| u.replicas).sum();
+                let unknown = if unseen_count > 0 {
+                    format!(", {unseen_count} unknown")
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(
                     out,
-                    "  Replicas:  {} desired, {running} running",
+                    "  Replicas:  {} desired, {running} running{unknown}",
                     app.desired_replicas
                 );
                 if !app.placements.is_empty() {
@@ -322,8 +364,17 @@ pub fn render(inspection: &Inspection) -> String {
                         "  Waiting:   for {home}, which holds its volume and is out of the cluster"
                     );
                 }
+                for replicas in &unseen {
+                    let _ = writeln!(out, "  Unknown:   {}", replicas.describe());
+                }
                 // #702: some replicas found no node; say how many and why.
-                if let Some(short) = &app.unschedulable {
+                // The scheduler records an app pinned to a lost node as
+                // short, since it can't move it; when the replicas it keeps
+                // there cover the shortfall, nothing is unplaced (#2835).
+                let running = u32::try_from(running).unwrap_or(u32::MAX);
+                if let Some(short) = &app.unschedulable
+                    && running.saturating_add(unseen_count) < app.desired_replicas
+                {
                     let _ = writeln!(out, "  Unplaced:  {short}");
                 }
             }
@@ -370,8 +421,6 @@ pub fn render(inspection: &Inspection) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use axum::extract::Path;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -402,6 +451,7 @@ mod tests {
 
     fn member(node_id: &str, state: &str, is_leader: bool) -> NodeStatus {
         NodeStatus {
+            unreachable_since_unix_ms: None,
             node_id: node_id.to_string(),
             address: "127.0.0.1:7946".to_string(),
             api_address: None,
@@ -540,12 +590,101 @@ mod tests {
             output.contains("warning: node node-3 is dead; its instances are not listed"),
             "{output}"
         );
+        assert_eq!(
+            inspection.unreachable,
+            BTreeMap::from([("node-3".to_string(), None)]),
+            "what's placed on node-3 is unknown"
+        );
+    }
+
+    /// #2835: `hello` is pinned to node-3, which gossip has declared dead,
+    /// so the scheduler records it as short. Its replica may still run
+    /// there: it's unknown on its last-known node, not unplaced.
+    fn hello_on_a_dead_node(replicas: u32) -> Inspection {
+        Inspection {
+            name: "hello".to_string(),
+            unreachable: BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]),
+            desired: Ok(vec![DesiredAppEvidence {
+                unschedulable: Some(crate::meat::types::Unschedulable {
+                    placed: 1,
+                    wanted: replicas,
+                    reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                }),
+                ..desired(replicas, &[("node-3", 1)])
+            }]),
+            nodes: vec![
+                NodeReport {
+                    node: "node-1".to_string(),
+                    answer: NodeAnswer::Answered(Vec::new()),
+                },
+                NodeReport {
+                    node: "node-3".to_string(),
+                    answer: NodeAnswer::Down {
+                        state: "dead".to_string(),
+                    },
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_replica_on_a_dead_node_is_unknown_there_not_unplaced() {
+        let output = render(&hello_on_a_dead_node(1));
+        assert!(
+            output.contains("  Replicas:  1 desired, 0 running, 1 unknown\n"),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                "  Unknown:   1 replica on node-3, state unknown since 2027-01-15T08:00:00Z \
+                 (node unreachable)\n"
+            ),
+            "{output}"
+        );
+        assert!(!output.contains("Unplaced:"), "{output}");
+    }
+
+    /// What's on node-3 doesn't cover a second replica that has no node,
+    /// so the app is still short of a place for that one.
+    #[test]
+    fn an_app_short_beyond_its_unknown_replicas_is_still_unplaced() {
+        let output = render(&hello_on_a_dead_node(2));
+        assert!(
+            output.contains("  Unknown:   1 replica on node-3"),
+            "{output}"
+        );
+        assert!(
+            output.contains("  Unplaced:  placed 1 of 2 replicas"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn an_inspection_as_json_names_its_unknown_replicas() {
+        let json: serde_json::Value = serde_json::from_str(
+            &crate::relish::output::format_output(
+                &hello_on_a_dead_node(1),
+                crate::relish::OutputFormat::Json,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            json["unseen"],
+            serde_json::json!([{
+                "namespace": "default",
+                "node": "node-3",
+                "replicas": 1,
+                "since_unix_ms": 1_800_000_000_000_u64,
+            }])
+        );
     }
 
     #[test]
     fn missing_replicas_show_as_fewer_running_than_desired() {
         let inspection = Inspection {
             name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
             desired: Ok(vec![desired(3, &[("node-1", 3)])]),
             nodes: vec![NodeReport {
                 node: "node-1".to_string(),
@@ -573,6 +712,7 @@ mod tests {
     fn an_over_quota_app_says_why_it_is_not_placed() {
         let inspection = Inspection {
             name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
             desired: Ok(vec![DesiredAppEvidence {
                 blocked: Some(crate::meat::quota::QuotaError::CpuExceeded {
                     namespace: "default".to_string(),
@@ -607,6 +747,7 @@ mod tests {
     fn a_short_app_says_how_much_is_placed_and_why() {
         let inspection = Inspection {
             name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
             desired: Ok(vec![DesiredAppEvidence {
                 unschedulable: Some(crate::meat::types::Unschedulable {
                     placed: 1,
@@ -635,6 +776,7 @@ mod tests {
     fn a_volume_app_waiting_for_its_home_node_says_so() {
         let inspection = Inspection {
             name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
             desired: Ok(vec![DesiredAppEvidence {
                 volume_home_away: Some("node-2".to_string()),
                 ..desired(1, &[("node-2", 1)])
@@ -658,6 +800,7 @@ mod tests {
     fn unknown_desired_state_is_said_not_guessed() {
         let inspection = Inspection {
             name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
             desired: Err("council unavailable".to_string()),
             nodes: vec![NodeReport {
                 node: STANDALONE_NODE.to_string(),
@@ -677,6 +820,7 @@ mod tests {
     fn an_app_nobody_runs_or_wants_says_so() {
         let inspection = Inspection {
             name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
             desired: Ok(Vec::new()),
             nodes: vec![NodeReport {
                 node: "node-1".to_string(),
@@ -728,6 +872,7 @@ mod tests {
         other.app_name = "other".to_string();
         let inspection = Inspection {
             name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
             desired: Ok(vec![desired(3, &[("node-1", 2), ("node-2", 1)])]),
             nodes: vec![
                 NodeReport {
@@ -761,6 +906,7 @@ mod tests {
     fn an_inspection_without_desired_state_says_why_in_json() {
         let inspection = Inspection {
             name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
             desired: Err("council unreachable".to_string()),
             nodes: Vec::new(),
         };

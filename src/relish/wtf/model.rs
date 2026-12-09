@@ -111,6 +111,11 @@ pub struct NodeObservation {
     pub membership_state: String,
     /// Whether that node's authenticated Bun API answered collection.
     pub agent_reachable: bool,
+    /// When the node relish asked first saw this one stop being alive,
+    /// Unix milliseconds; `None` while it's alive or when that's unknown
+    /// (#2826).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_since_unix_ms: Option<u64>,
 }
 
 /// The Bun build one node runs, as its `/v1/version` reports it.
@@ -224,9 +229,10 @@ pub struct ReplicaObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
     /// The scheduler placed only some replicas, and why the rest have no
-    /// node (#702).
+    /// node (#702). It's the scheduler's own value, so a dead node an app
+    /// is pinned to can be told from a lack of room (#2809).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unschedulable: Option<String>,
+    pub unschedulable: Option<crate::meat::types::Unschedulable>,
     /// The app's current spec failed to roll out on a node, so the leader
     /// holds the other nodes on the previous spec (#692).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,10 +266,29 @@ pub struct FaultObservation {
     pub fault_type: String,
     /// Target resource.
     pub target: String,
+    /// The app the fault acts on; `None` for a node fault (#2842).
+    #[serde(default)]
+    pub target_app: Option<String>,
+    /// The target app's namespace; `None` for a node fault (#2843).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// For a delay or partition limited to one caller (`--from`), that
+    /// caller (#2841).
+    #[serde(default)]
+    pub source_app: Option<String>,
     /// Principal which injected the fault.
     pub injected_by: String,
     /// Remaining lifetime, in seconds.
     pub remaining_seconds: u64,
+    /// When it started, in Unix seconds (#2843).
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    /// How long it was asked to run, in seconds; zero for a kill.
+    #[serde(default)]
+    pub duration_seconds: Option<u64>,
+    /// Why it was injected, from `--reason` or a scenario step.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// One firing alert.
@@ -341,17 +366,30 @@ pub struct OrphanVolumeObservation {
     pub removing: bool,
 }
 
-/// Observed cgroup CPU throttling for one application.
+/// One instance's CPU throttling over a window of its stored history
+/// (#2847): the increase of its cgroup's `cpu.stat` counters, as the
+/// node's metrics store recorded them, so it's there after the peak.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CpuThrottleObservation {
     /// Application name.
     pub app: String,
     /// Application namespace.
     pub namespace: String,
-    /// Increase in throttled CPU seconds over the observation window.
-    pub throttled_seconds_delta: f64,
-    /// Observation window in seconds.
+    /// Instance identifier.
+    pub instance: String,
+    /// Node that runs it.
+    pub node: String,
+    /// CFS periods in which it ran (`nr_periods`) over the window.
+    pub periods: u64,
+    /// Periods in which it ran out of quota (`nr_throttled`).
+    pub throttled_periods: u64,
+    /// Time it spent throttled, in seconds summed over CPUs.
+    pub throttled_seconds: f64,
+    /// The window, in seconds.
     pub window_seconds: u64,
+    /// Its CPU limit in millicores, from the cgroup's `cpu.max`; `None`
+    /// when it has none or has gone.
+    pub cpu_limit_millicores: Option<u64>,
 }
 
 /// Public certificate lifecycle metadata.
@@ -588,6 +626,44 @@ pub struct WtfFinding {
     pub correlated_events: Vec<CorrelatedEvent>,
     /// Resource affected by the finding.
     pub affected_resource: String,
+    /// The finding that explains this one, when another finding does: an
+    /// app pinned to a dead node names that node's `node-dead` finding
+    /// (#2809). The id stays this finding's own, so a caller matching on it
+    /// still does; the cause says where to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<WtfCause>,
+    /// On a `node-dead` finding, the apps the node strands, as
+    /// `app.<name>/<namespace>`. Each of their findings names the node as
+    /// its `cause` (#2809).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strands: Vec<String>,
+}
+
+/// The finding causing another (#2809).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WtfCause {
+    /// Its id, e.g. `node-dead`.
+    pub id: String,
+    /// Its resource, e.g. `node.node-3`.
+    pub affected_resource: String,
+    /// How.
+    pub relation: CauseRelation,
+}
+
+/// How a dead node, or a fault, causes an app's finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CauseRelation {
+    /// No live node has the app's required labels.
+    Pinned,
+    /// No other node can take it, e.g. for room.
+    NoOtherPlacement,
+    /// The node holds its volume.
+    VolumeHome,
+    /// The scheduler hasn't moved it yet.
+    AwaitingReplacement,
+    /// An active Smoker fault acts on the app (#2842).
+    Fault,
 }
 
 /// A diagnostic check whose evidence could not be established.

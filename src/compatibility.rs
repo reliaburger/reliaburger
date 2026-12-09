@@ -345,8 +345,8 @@ pub struct Compatibility {
 /// (`DesiredState::unschedulable`) and in `RaftRequest::Unschedulable`: no
 /// node that could run a host app has its port free (#2611).
 ///
-/// 0.4.0 (63/79): one bump for the whole release, made by its first wire or
-/// state change. Each later 0.4.0 change adds its line below this one.
+/// 0.3.6 (63/79): one bump for the whole release, made by its first wire or
+/// state change. Each later 0.3.6 change adds its line below this one.
 /// The node's egress ownership checkpoint (`egress-owners.checkpoint`,
 /// schema 3) records each owner's sidecar cgroups, and refuses a schema 2
 /// checkpoint (#2693).
@@ -354,12 +354,30 @@ pub struct Compatibility {
 /// so a re-apply of an earlier manifest after a later one is a new
 /// deployment; the record refuses unknown fields, so an older replica can't
 /// read it (#2637).
-///
+/// A process owner's exec helper record carries `stdio`, the stdio a
+/// streaming exec handed in, and refuses unknown fields; owners take an
+/// `attach` request with descriptors beside it. On the wire, `POST /v1/exec`
+/// takes an `instance`, and `GET /v1/ws/exec` (relayed as
+/// `/v1/nodes/{node}/relay/v1/ws/exec`) is new; this release's state bump
+/// already keeps an older node out of the cluster (#710, #2682). Every
+/// container's OCI spec mounts its own `/dev/pts`, which `runc exec --tty`
+/// needs (#710).
 /// `relish port-forward` (#2111) adds routes and changes no existing format,
 /// so it needs no bump: `GET /v1/port-forward/{app}/{namespace}` and the
 /// `/v1/ws/port-forward/{app}/{namespace}` tunnel, which the node relay now
 /// streams as a WebSocket. A node without them answers `404`, and an entry
 /// node without the streaming relay refuses the handshake.
+/// `FaultSummary` carries optional `started_at_unix_secs`, `duration_secs`
+/// and `reason` (#2843), which need no bump: the fault registry is in memory
+/// only, the summary crosses the wire only as JSON that ignores unknown
+/// fields and defaults missing ones, and the `FaultRequest` in the council's
+/// node-fault reservation is unchanged.
+/// `PlacementSpec` (an app's `[placement]`, inside every `AppSpec` in council
+/// state and on `POST /v1/apply`) takes an optional `strategy`, `"spread"`
+/// or `"pack"` (#2859). It's written only when it's `"pack"`, so a spec that
+/// doesn't set it encodes as before; `PlacementSpec` refuses unknown fields,
+/// so an older node can't read one that does, and this release's state bump
+/// already keeps an older node out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

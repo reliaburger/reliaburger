@@ -1,5 +1,5 @@
 //! What `relish apply` reads: a Reliaburger TOML file, or Kubernetes YAML,
-//! from a local path or an `https://` URL.
+//! from a local path, an `https://` URL or standard input (`-f -`).
 //!
 //! Kubernetes YAML goes through the importer in memory, so "run your
 //! Kubernetes app" is one command. The migration report still goes to
@@ -26,12 +26,19 @@ pub enum ManifestSource {
     File(PathBuf),
     /// An `https://` URL.
     Url(String),
+    /// Standard input, spelt `-` (#2858): `relish apply -f -` reads what
+    /// another command printed, without a file in between.
+    Stdin,
 }
 
 impl ManifestSource {
-    /// Read a command-line argument: `https://…` is a URL, anything else a
-    /// path. Plain `http://` is refused: a manifest decides what runs.
+    /// Read a command-line argument: `-` is standard input, `https://…` a
+    /// URL, anything else a path. Plain `http://` is refused: a manifest
+    /// decides what runs.
     pub fn parse(argument: &str) -> Result<Self, RelishError> {
+        if argument == "-" {
+            return Ok(Self::Stdin);
+        }
         if argument.starts_with("https://") {
             return Ok(Self::Url(argument.to_string()));
         }
@@ -86,8 +93,39 @@ pub async fn load(source: &ManifestSource) -> Result<LoadedManifest, RelishError
     let content = match source {
         ManifestSource::File(path) => read_file(path)?,
         ManifestSource::Url(url) => fetch(url).await?,
+        ManifestSource::Stdin => read_stdin(tokio::io::stdin(), MAX_MANIFEST_BYTES).await?,
     };
     parse(&content)
+}
+
+/// Read a manifest from `input`, standard input in `relish apply -f -`, as
+/// bounded as a download: at most `limit` bytes of UTF-8. Nothing at all is
+/// refused, so an empty pipe doesn't look like an apply of no apps.
+async fn read_stdin<R>(input: R, limit: usize) -> Result<String, RelishError>
+where
+    // `AsyncRead + Unpin`: anything tokio can read from without pinning it
+    // first, so a test can hand in a byte slice instead of the real stdin.
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+    let refused = |reason: String| RelishError::InvalidArgument {
+        argument: "manifest on standard input".to_string(),
+        reason,
+    };
+    let mut body = Vec::new();
+    // One byte over the limit tells "exactly the limit" from "more".
+    input.take(limit as u64 + 1).read_to_end(&mut body).await?;
+    if body.len() > limit {
+        return Err(refused(format!("it is larger than {limit} bytes")));
+    }
+    let text = String::from_utf8(body).map_err(|_| refused("it is not UTF-8 text".to_string()))?;
+    if text.trim().is_empty() {
+        return Err(refused(
+            "nothing arrived; pipe a manifest in, as in `cat app.toml | relish apply -f -`"
+                .to_string(),
+        ));
+    }
+    Ok(text)
 }
 
 /// Read and parse a local manifest file. `lint`, `deploy`, `diff` and
@@ -234,6 +272,12 @@ spec:
             ManifestSource::parse("deploy/app.yaml").unwrap(),
             ManifestSource::File("deploy/app.yaml".into())
         );
+        assert_eq!(ManifestSource::parse("-").unwrap(), ManifestSource::Stdin);
+        // `./-` is still a file someone named `-`.
+        assert_eq!(
+            ManifestSource::parse("./-").unwrap(),
+            ManifestSource::File("./-".into())
+        );
         assert!(matches!(
             ManifestSource::parse("http://example.com/app.yaml"),
             Err(RelishError::ManifestFetch { .. })
@@ -343,6 +387,31 @@ spec:
         );
         let refused = read_bounded(response("0123456789"), 4).await;
         assert!(refused.unwrap_err().contains("larger than 4 bytes"));
+    }
+
+    /// `apply -f -` reads what a file would hold (#2858), bounded like a
+    /// download, and refuses an empty pipe rather than applying nothing.
+    #[tokio::test]
+    async fn standard_input_reads_like_a_file_and_is_bounded() {
+        let manifest = "[app.web]\nimage = \"nginx:1\"\n";
+        let from_stdin = read_stdin(manifest.as_bytes(), 1024).await.unwrap();
+        assert_eq!(from_stdin, manifest);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.toml");
+        std::fs::write(&path, manifest).unwrap();
+        assert_eq!(
+            format!("{:?}", parse(&from_stdin).unwrap().config),
+            format!("{:?}", load_file(&path).unwrap().config)
+        );
+
+        let exact = read_stdin("0123".as_bytes(), 4).await.unwrap();
+        assert_eq!(exact, "0123");
+        let error = read_stdin("01234".as_bytes(), 4).await.unwrap_err();
+        assert!(error.to_string().contains("larger than 4 bytes"), "{error}");
+        let error = read_stdin(&[0xff_u8, 0xfe][..], 64).await.unwrap_err();
+        assert!(error.to_string().contains("not UTF-8"), "{error}");
+        let error = read_stdin(" \n".as_bytes(), 64).await.unwrap_err();
+        assert!(error.to_string().contains("nothing arrived"), "{error}");
     }
 
     #[tokio::test]

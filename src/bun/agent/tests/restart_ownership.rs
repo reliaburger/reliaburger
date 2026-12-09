@@ -10,6 +10,7 @@
 use super::commands::AgentCommand;
 use super::loop_harness::{calls_of, crash, replicated};
 use super::*;
+use crate::bun::loop_meter::LoopBranch;
 use crate::grill::mock::MockCall;
 
 const WEB_0: &str = "default__web-0";
@@ -122,21 +123,32 @@ async fn a_retirement_waits_for_a_restart_in_flight_and_then_wins() {
 
 /// Ticks keep coming while a restart's kill is slow. None of them may start
 /// a second restart of the same instance.
+///
+/// The kill is held at a barrier, and the stop confirmation outlasts any
+/// wait here, so the test waits for ticks to happen, not for time to pass
+/// (#2801): a retry after a confirmation timeout would be legitimate, and a
+/// loaded host used to reach the old 2 s one before its second tick.
 #[tokio::test]
 async fn a_slow_restart_is_never_started_twice() {
     let (mut agent, _tx, shutdown, grill) = test_agent_with_grill();
     expect_complete(&drain_deploy(&mut agent, replicated("web", 1)).await);
+    agent.set_stop_confirmation_timeout(std::time::Duration::from_secs(300));
+    let meter = agent.loop_meter();
     grill.block_kills();
     let kills_before = calls_of(&grill, "kill");
     let task = tokio::spawn(async move { agent.run().await });
     crash(&grill);
-    tokio::time::timeout(std::time::Duration::from_secs(10), grill.wait_for_kills(1))
+    tokio::time::timeout(std::time::Duration::from_secs(30), grill.wait_for_kills(1))
         .await
         .expect("the crashed replica's restart never reached its kill");
-    // At least one more tick, inside the 2 s stop-confirmation timeout the
-    // test agent gives the kill (past it, the step fails and a retry is
-    // legitimate).
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let ticks = meter.finished_turns(LoopBranch::HealthTick);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while meter.finished_turns(LoopBranch::HealthTick) < ticks + 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no health tick ran while the kill was held");
     assert_eq!(
         calls_of(&grill, "kill") - kills_before,
         1,
@@ -221,7 +233,9 @@ async fn a_state_read_from_before_a_restart_leaves_the_replacement_alone() {
 /// The sweep reads in parallel, under one deadline: ten slow reads take
 /// about two batches, not ten reads one after another, and a read that
 /// hangs past the deadline comes back unknown instead of holding the sweep.
-#[tokio::test]
+/// The clock is paused, so the bounds measure the sweep's waits, not the
+/// host's load (#2801).
+#[tokio::test(start_paused = true)]
 async fn a_state_sweep_reads_in_parallel_under_one_deadline() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
     expect_complete(&drain_deploy(&mut agent, replicated("web", 10)).await);
@@ -229,7 +243,7 @@ async fn a_state_sweep_reads_in_parallel_under_one_deadline() {
     assert_eq!(reads.len(), 10);
 
     grill.set_call_delay(MockCall::State, Some(std::time::Duration::from_millis(200)));
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let sweep = state_sweep::sweep_states(
         grill.clone(),
         reads.clone(),
@@ -245,7 +259,7 @@ async fn a_state_sweep_reads_in_parallel_under_one_deadline() {
     );
 
     grill.set_call_delay(MockCall::State, Some(std::time::Duration::from_secs(30)));
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let sweep =
         state_sweep::sweep_states(grill.clone(), reads, state_sweep::UnfinishedReads::new()).await;
     assert!(started.elapsed() < state_sweep::STATE_SWEEP_DEADLINE * 2);
@@ -543,7 +557,7 @@ async fn a_replica_never_healthy_without_its_identity_is_restarted_not_failed() 
     // for the identity while the replica waits, the leader signs, and the
     // app's first healthy probe makes it Running.
     agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
-    agent.check_identity_rotation();
+    agent.check_identity_rotation(None);
     assert_eq!(
         agent.identity_signings.len(),
         1,

@@ -171,6 +171,7 @@ pub(super) async fn cluster_members(
             .await
             .into_iter()
             .map(|member| crate::bun::agent::NodeStatus {
+                unreachable_since_unix_ms: None,
                 node_id: member.info.node_id.0.clone(),
                 address: member.gossip_address.to_string(),
                 api_address: member.info.api_advertised.then_some(member.info.address),
@@ -200,7 +201,31 @@ pub(super) async fn cluster_members(
                 .map(|member| member.address);
         }
     }
+    if let Some(known) = known {
+        stamp_unreachable_since(&mut nodes, &known.unreachable_since().await);
+    }
     Ok(nodes)
+}
+
+/// Says since when each member that isn't alive has been unreachable, as
+/// Unix milliseconds on the wall clock, from when this node first saw it
+/// stop being alive (#2826).
+fn stamp_unreachable_since(
+    nodes: &mut [crate::bun::agent::NodeStatus],
+    since: &[(crate::meat::NodeId, std::time::Instant)],
+) {
+    let now = std::time::Instant::now();
+    let now_unix_ms = system_time_millis(std::time::SystemTime::now());
+    for node in nodes.iter_mut().filter(|node| node.state != "alive") {
+        node.unreachable_since_unix_ms =
+            since
+                .iter()
+                .find(|(id, _)| id.0 == node.node_id)
+                .map(|(_, at)| {
+                    let ago = now.saturating_duration_since(*at).as_millis();
+                    now_unix_ms.saturating_sub(u64::try_from(ago).unwrap_or(u64::MAX))
+                });
+    }
 }
 
 /// Every live peer's share, and each peer that didn't answer with why.
@@ -385,6 +410,9 @@ async fn local_faults(state: &ApiState) -> Vec<FaultBrief> {
             },
             namespace: fault.namespace,
             remaining_seconds: fault.remaining_secs,
+            started_at_unix_secs: fault.started_at_unix_secs,
+            duration_secs: fault.duration_secs,
+            reason: fault.reason,
         })
         .collect()
 }

@@ -4,6 +4,7 @@
 //! what it observed, including unavailable and unsupported sources, while the
 //! pure engine turns that evidence into a stable report.
 
+mod causes;
 pub mod checks;
 mod collect;
 mod diagnose;
@@ -14,14 +15,14 @@ pub use collect::collect;
 pub(crate) use collect::node_client;
 pub use diagnose::{check_environment, diagnose};
 pub use model::{
-    AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation,
+    AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation, CauseRelation,
     CertificateObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,
     CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
     FaultObservation, GitOpsObservation, ImageCollectionObservation, IsolationObservation,
     LaunchFailureObservation, LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
     NodeIsolation, NodeObservation, OrphanVolumeObservation, RegistryObservation,
-    ReplicaObservation, RestartObservation, ServiceObservation, TokenObservation, WtfFinding,
-    WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
+    ReplicaObservation, RestartObservation, ServiceObservation, TokenObservation, WtfCause,
+    WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };
 
 /// Current serialised `wtf` report contract.

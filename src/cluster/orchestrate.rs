@@ -3089,7 +3089,6 @@ fn spawn_placement_reconciler_with_io_timeout(
     mut backoff: super::deploy_backoff::DeployBackoff,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let client = cluster_http.client().clone();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         let checkpoint_path = state_dir
             .as_deref()
@@ -3122,7 +3121,7 @@ fn spawn_placement_reconciler_with_io_timeout(
         let retirer = Retirer {
             node_name: &node_name,
             cmd_tx: &cmd_tx,
-            client: &client,
+            cluster_http: &cluster_http,
             service_token: &service_token,
             checkpoint_path: checkpoint_path.as_deref(),
             shutdown: &shutdown,
@@ -3385,7 +3384,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                         reason: reason.clone(),
                     };
                     report_rollout_failure(
-                        &client,
+                        &cluster_http.client(),
                         &service_token,
                         &leader_url,
                         &report,
@@ -3606,7 +3605,7 @@ fn assigned_keys(assignments: &NodeAssignments) -> HashSet<(String, String)> {
 struct Retirer<'a> {
     node_name: &'a str,
     cmd_tx: &'a mpsc::Sender<AgentCommand>,
-    client: &'a reqwest::Client,
+    cluster_http: &'a crate::cluster::ClusterHttp,
     service_token: &'a Option<String>,
     checkpoint_path: Option<&'a std::path::Path>,
     shutdown: &'a CancellationToken,
@@ -3743,7 +3742,8 @@ impl Retirer<'_> {
     /// shutdown interrupted it.
     async fn acknowledge(&self, leader_url: &str, confirmation: &LeaseRetirement) -> Option<()> {
         let mut request = self
-            .client
+            .cluster_http
+            .client()
             .post(format!("{leader_url}/v1/test/leases/retired"))
             .json(confirmation);
         if let Some(token) = self.service_token {
@@ -8206,8 +8206,7 @@ image = "web:v1"
         spec
     }
 
-    /// Two nodes where the scheduler, left to itself, prefers `busy`: it
-    /// bin-packs onto the fuller node. The volume app last ran on `home`.
+    /// Plan one pass over the `alive` nodes, with no quotas.
     fn provenance_of(
         cache: &mut ClusterStateCache,
         desired: &DesiredState,
@@ -8359,11 +8358,16 @@ image = "web:v1"
         desired
             .last_placed_nodes
             .insert(app, vec![NodeId::new("home")]);
+        // `home`, where the app last ran, is the fuller node, so placement
+        // left to itself (spread, the default) would choose `busy`: only the
+        // volume brings the app back home (#2859).
         let mut cache = ClusterStateCache::new();
         let mut busy = sched_node("busy", 4000, BTreeMap::new());
-        busy.allocated = Resources::new(3000, 0, 0);
+        busy.allocated = Resources::new(2000, 0, 0);
         cache.set_node(busy);
-        cache.set_node(sched_node("home", 4000, BTreeMap::new()));
+        let mut home = sched_node("home", 4000, BTreeMap::new());
+        home.allocated = Resources::new(3000, 0, 0);
+        cache.set_node(home);
         (desired, cache)
     }
 
@@ -9247,7 +9251,7 @@ image = "web:v1"
         assert!(["n1", "n2"].contains(&nodes[2]), "{nodes:?}");
     }
 
-    /// A survivor's load outside this app, so the bin-packer prefers it.
+    /// A survivor's load outside this app, so the score ranks it apart.
     fn busier_node(name: &str, used_cpu: u64) -> SchedulerNodeState {
         let mut node = sched_node(name, 4000, BTreeMap::new());
         node.allocated = Resources::new(used_cpu, 0, 0);
@@ -9265,7 +9269,9 @@ image = "web:v1"
 
     /// #346: a node running two of four replicas dies. Both survivors run
     /// the app and one is busier, so the bin-packer used to put both
-    /// replacements there: three on one node, one on the other.
+    /// replacements there: three on one node, one on the other. Spreading
+    /// (#2859) would put both on the emptier one for the same reason, were
+    /// the replica count not the first sort key.
     #[test]
     fn replacements_spread_over_the_survivors_with_fewest_replicas() {
         let app = AppId::new("frontend", "default");
@@ -9287,12 +9293,93 @@ image = "web:v1"
             plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
 
         let nodes = nodes_of(&decisions[0]);
-        assert_eq!(nodes[..2], ["n2", "n3"], "survivors keep their replicas");
+        let ordinals = ordinals_of(&decisions[0]);
+        assert!(
+            ordinals.contains(&(2, "n2")) && ordinals.contains(&(3, "n3")),
+            "survivors keep their replicas: {ordinals:?}"
+        );
         assert_eq!(
             per_node(&decisions[0]),
             BTreeMap::from([("n2", 2), ("n3", 2)]),
             "{nodes:?}"
         );
+    }
+
+    /// A one-replica app that states no CPU or memory request.
+    fn request_less_app() -> AppSpec {
+        let mut spec: AppSpec = toml::from_str(r#"image = "x:1""#).unwrap();
+        spec.replicas = Replicas::Fixed(1);
+        spec
+    }
+
+    /// #2859: request-less replicas already committed on `n1` count towards
+    /// spread in the leader's pass, before any report lists them, so a new
+    /// request-less app goes elsewhere.
+    #[test]
+    fn committed_request_less_placements_steer_a_new_app_away_in_the_pass() {
+        let mut desired = DesiredState::default();
+        for name in ["fleet0", "fleet1", "fleet2"] {
+            let app = AppId::new(name, "default");
+            desired.apps.insert(app.clone(), request_less_app());
+            desired.scheduling.insert(
+                app,
+                vec![crate::meat::types::Placement {
+                    node_id: NodeId::new("n1"),
+                    resources: Resources::default(),
+                    ordinal: 0,
+                }],
+            );
+        }
+        let db = AppId::new("db", "default");
+        desired.apps.insert(db.clone(), request_less_app());
+        let (mut cache, alive) = three_node_cache();
+
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        let placed: Vec<_> = decisions
+            .iter()
+            .filter(|d| d.app_id == db)
+            .flat_map(nodes_of)
+            .collect();
+        assert_eq!(placed.len(), 1, "{decisions:?}");
+        assert_ne!(placed[0], "n1", "{decisions:?}");
+        assert!(
+            decisions.iter().all(|d| d.app_id == db),
+            "the committed fleet stays put: {decisions:?}"
+        );
+    }
+
+    /// #2859: what a spreading pass placed, committed, is what the next pass
+    /// keeps. Spread mustn't keep finding a slightly emptier node.
+    #[test]
+    fn a_spread_pass_is_stable_once_committed() {
+        let mut desired = DesiredState::default();
+        for i in 0..6 {
+            desired.apps.insert(
+                AppId::new(format!("fleet{i}"), "default"),
+                request_less_app(),
+            );
+        }
+        let (mut cache, alive) = three_node_cache();
+
+        let first = plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        let mut per_node: BTreeMap<String, usize> = BTreeMap::new();
+        for decision in &first {
+            for node in nodes_of(decision) {
+                *per_node.entry(node.to_string()).or_default() += 1;
+            }
+            desired
+                .scheduling
+                .insert(decision.app_id.clone(), decision.placements.clone());
+        }
+        assert_eq!(per_node.len(), 3, "{per_node:?}");
+
+        let (mut cache, alive) = three_node_cache();
+        let second =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+        assert!(second.is_empty(), "{second:?}");
     }
 
     /// #346: the survivors' kept placements count towards spread even before
@@ -11266,8 +11353,8 @@ mod revalidation_in_place {
         spec
     }
 
-    /// `home` runs one 600m replica of `app`; `busy` is fuller, so the
-    /// bin-packing scheduler would pick it for anything placed afresh.
+    /// `home` runs one 600m replica of `app`; `busy` has more room left, so
+    /// spread, the default, would pick it for anything placed afresh.
     fn running_on_home(app: &AppId, home_cpu: u64) -> ClusterStateCache {
         let mut home = node("home", home_cpu, "east");
         home.allocated = Resources::new(600, 0, 0);

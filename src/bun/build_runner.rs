@@ -1347,7 +1347,7 @@ async fn run_build_inner(
     // service-token bearer. Pickle authorises registry writes by that bearer,
     // which `buildah push` has no way to send (B1).
     let published = crate::pickle::build::upload_oci_layout(
-        state.cluster_http.client(),
+        &state.cluster_http.client(),
         state.registry_scheme,
         state.registry_port,
         &job.destination.name,
@@ -1734,7 +1734,7 @@ pub async fn build_submit_handler(
         // The builder fetches the context from its *own* registry, so
         // the blob must be there before the run request lands (JOB5).
         if let Err(e) = transfer_context_to_builder(
-            state.cluster_http.client(),
+            &state.cluster_http.client(),
             state.registry_scheme,
             state.registry_port,
             &candidate.registry_address,

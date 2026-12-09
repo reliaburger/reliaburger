@@ -18,7 +18,8 @@ use super::client::BunClient;
 use super::{OutputFormat, RelishError};
 use crate::bun::agent::{ClusterInstanceStatus, NodeStatus};
 use crate::bun::diagnostics::DesiredAppEvidence;
-use crate::bun::summary::{AppState, app_state};
+use crate::bun::spec_read::AppSpecView;
+use crate::bun::summary::{AppState, UnseenReplicas, app_state, unseen_replicas};
 
 /// How long each node gets to answer before it's reported as not answering.
 pub const NODE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -39,6 +40,8 @@ pub struct AppsArgs {
     pub node: Option<String>,
     /// List every instance of every app.
     pub instances: bool,
+    /// Show `name`'s spec instead of its instances (#2792).
+    pub spec: bool,
 }
 
 /// One app, rolled up from its instances.
@@ -72,6 +75,9 @@ pub struct Instances {
     pub rows: Vec<ClusterInstanceStatus>,
     /// `(node, why)` for each node that didn't.
     pub unanswered: Vec<(String, String)>,
+    /// The members gossip calls suspect or dead, each with since when; what
+    /// is placed there is unknown, not down (#2826).
+    pub unreachable: std::collections::BTreeMap<String, Option<u64>>,
 }
 
 /// Run `relish apps` against the configured endpoint.
@@ -85,6 +91,13 @@ pub async fn run_with_client(
     output: OutputFormat,
     client: &BunClient,
 ) -> Result<(), RelishError> {
+    if args.spec {
+        let name = args.name.as_deref().unwrap_or_default();
+        let namespace = args.namespace.as_deref().unwrap_or("default");
+        let view = client.app_spec(name, namespace).await?;
+        print!("{}", spec_output(&view, output)?);
+        return Ok(());
+    }
     let instances = collect_instances(client).await?;
     for (node, why) in &instances.unanswered {
         eprintln!("warning: node {node} didn't answer ({why}); its instances aren't listed");
@@ -103,6 +116,58 @@ pub async fn run_with_client(
     let desired = client.desired_apps().await?;
     let rows = filter_apps(rollup(&desired, &instances), args);
     print(&rows, output, || render_apps(&rows, &desired))
+}
+
+/// `relish apps NAME --spec`: the app's spec as the API answers it, with
+/// its secret values left out. A person gets the TOML `relish
+/// apply` reads, under a comment saying what was left out; `-o json` and
+/// `-o yaml` get the answer whole, `redacted` paths included.
+pub fn spec_output(view: &AppSpecView, output: OutputFormat) -> Result<String, RelishError> {
+    match output {
+        OutputFormat::Json => serde_json::to_string_pretty(view)
+            .map(|json| json + "\n")
+            .map_err(RelishError::SerialiseJson),
+        OutputFormat::Yaml => yaml_serde::to_string(view).map_err(RelishError::SerialiseYaml),
+        OutputFormat::Human => Ok(render_spec(view)),
+    }
+}
+
+fn render_spec(view: &AppSpecView) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# {}/{}: the spec the cluster runs",
+        view.namespace, view.app
+    );
+    if let Some(owner) = &view.owner {
+        let _ = writeln!(out, "# owned by the controller token {owner}");
+    }
+    if view.gitops_owned {
+        let _ = writeln!(out, "# owned by GitOps");
+    }
+    if !view.redacted.is_empty() {
+        let _ = writeln!(
+            out,
+            "# {} values read {REDACTED:?}: secret values are left out, and apply \
+             refuses them back (-o json lists each)",
+            view.redacted.len(),
+            REDACTED = crate::redact::REDACTED
+        );
+    }
+    out.push_str(&spec_toml(&view.app, &view.spec));
+    if let Some(declared) = &view.declared {
+        out.push_str("\n# as declared, before policy defaults and image digests\n");
+        out.push_str(&spec_toml(&view.app, declared));
+    }
+    out
+}
+
+/// `spec` under `[app.NAME]`, as a manifest holds it.
+fn spec_toml(app: &str, spec: &crate::config::AppSpec) -> String {
+    let apps = std::collections::BTreeMap::from([(app, spec)]);
+    let root = std::collections::BTreeMap::from([("app", apps)]);
+    toml::to_string_pretty(&root)
+        .unwrap_or_else(|error| format!("# the spec can't be shown as TOML: {error}\n"))
 }
 
 fn print<T: Serialize>(
@@ -194,6 +259,7 @@ pub async fn collect_instances(client: &BunClient) -> Result<Instances, RelishEr
         return Ok(Instances {
             rows: client.cluster_status().await?,
             unanswered: Vec::new(),
+            unreachable: Default::default(),
         });
     }
     let (answered, unanswered) =
@@ -216,7 +282,11 @@ pub async fn collect_instances(client: &BunClient) -> Result<Instances, RelishEr
             &b.instance.id,
         ))
     });
-    Ok(Instances { rows, unanswered })
+    Ok(Instances {
+        rows,
+        unanswered,
+        unreachable: crate::bun::summary::unreachable_nodes(&nodes),
+    })
 }
 
 /// One row per app the council wants, worst first, then by namespace and
@@ -239,16 +309,41 @@ pub fn rollup(desired: &[DesiredAppEvidence], instances: &Instances) -> Vec<AppR
                 .count();
             let running = u32::try_from(running).unwrap_or(u32::MAX);
             let nodes: BTreeSet<&str> = own.iter().map(|row| row.node.as_str()).collect();
+            let unseen = unseen_replicas(&app.placements, &instances.unreachable);
+            let unseen_count = unseen.iter().map(|u| u.replicas).sum();
+            let state = app_state(
+                app.desired_replicas,
+                running,
+                unseen_count,
+                nodes_unanswered,
+                false,
+            );
+            // Replicas on an unreachable node that make up the shortfall
+            // are the reason, ahead of the scheduler's: it can't move them,
+            // but they may still run (#2826).
+            let reason = if !unseen.is_empty()
+                && running.saturating_add(unseen_count) >= app.desired_replicas
+            {
+                Some(
+                    unseen
+                        .iter()
+                        .map(UnseenReplicas::describe)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                )
+            } else {
+                reason(app, &own)
+            };
             AppRow {
                 namespace: app.namespace.clone(),
                 app: app.app.clone(),
-                state: app_state(app.desired_replicas, running, nodes_unanswered, false),
+                state,
                 desired: app.desired_replicas,
                 running,
                 restarts: own.iter().map(|row| row.instance.restart_count).sum(),
                 nodes: nodes.into_iter().map(str::to_string).collect(),
                 age_seconds: own.iter().filter_map(|row| row.instance.age_seconds).max(),
-                reason: reason(app, &own),
+                reason,
             }
         })
         .collect();
@@ -514,6 +609,56 @@ pub fn render_instances(
 mod tests {
     use super::*;
 
+    fn leaky_view() -> AppSpecView {
+        let config = crate::config::Config::parse(
+            "[app.payments]\nimage = 'payments:v3'\n\
+             [app.payments.env]\nSTRIPE_SECRET = 'sk_live_planted'\nLOG_LEVEL = 'info'\n",
+        )
+        .unwrap();
+        let (name, spec) = config.app.into_iter().next().unwrap();
+        let id = crate::meat::types::AppId::new(&name, "default");
+        let mut desired = crate::council::types::DesiredState::default();
+        desired.apps.insert(id.clone(), spec);
+        crate::bun::spec_read::app_spec_view(
+            &desired,
+            &id,
+            crate::config::node::SpecRedaction::Secrets,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_spec_for_a_person_is_toml_with_its_secrets_left_out() {
+        let text = spec_output(&leaky_view(), OutputFormat::Human).unwrap();
+        assert!(!text.contains("sk_live_planted"), "{text}");
+        assert!(text.starts_with("# default/payments: the spec the cluster runs\n"));
+        assert!(text.contains("# 1 values read \"[redacted]\""), "{text}");
+        // #2860: plain config is shown.
+        assert!(text.contains("LOG_LEVEL = \"info\""), "{text}");
+        assert!(text.contains("[app.payments]"), "{text}");
+        assert!(text.contains("STRIPE_SECRET = \"[redacted]\""), "{text}");
+        // What it prints is a manifest again.
+        let body: String = text
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let parsed = crate::config::Config::parse(&body).unwrap();
+        assert_eq!(parsed.app["payments"].image.as_deref(), Some("payments:v3"));
+    }
+
+    #[test]
+    fn a_spec_as_json_is_the_apis_answer_with_the_redacted_paths() {
+        let text = spec_output(&leaky_view(), OutputFormat::Json).unwrap();
+        assert!(!text.contains("sk_live_planted"), "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["spec"]["env"]["STRIPE_SECRET"], "[redacted]");
+        assert_eq!(
+            value["redacted"],
+            serde_json::json!(["spec.env.STRIPE_SECRET"])
+        );
+    }
+
     fn evidence(app: &str, replicas: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
             owner: None,
@@ -571,6 +716,7 @@ mod tests {
                 instance("node-2", "api", 1, "failed"),
             ],
             unanswered: Vec::new(),
+            unreachable: Default::default(),
         };
         (desired, instances)
     }
@@ -603,6 +749,31 @@ mod tests {
         let rows = rollup(&desired, &instances);
         let api = rows.iter().find(|r| r.app == "api").unwrap();
         assert_eq!(api.state, AppState::Unknown);
+    }
+
+    /// #2826: `db` is placed on node-3, which gossip has declared dead, and
+    /// the scheduler can't move it. Its replica may still run there.
+    #[test]
+    fn an_app_on_a_dead_node_is_unknown_and_says_where_it_was() {
+        let (mut desired, mut instances) = cluster();
+        let db = desired.iter_mut().find(|app| app.app == "db").unwrap();
+        db.placements = std::collections::BTreeMap::from([("node-3".to_string(), 1)]);
+        db.unschedulable = Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        });
+        instances.unreachable =
+            std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
+        let rows = rollup(&desired, &instances);
+        let db = rows.iter().find(|r| r.app == "db").unwrap();
+        assert_eq!(db.state, AppState::Unknown);
+        assert_eq!(
+            db.reason.as_deref(),
+            Some(
+                "1 replica on node-3, state unknown since 2027-01-15T08:00:00Z (node unreachable)"
+            )
+        );
     }
 
     #[test]
@@ -899,6 +1070,7 @@ mod tests {
             &Instances {
                 rows: vec![row],
                 unanswered: Vec::new(),
+                unreachable: Default::default(),
             },
         );
         assert_eq!(

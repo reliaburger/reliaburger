@@ -1,0 +1,6 @@
+---
+source: src/relish/commands.rs
+expression: human
+---
+set DB_PASSWORD, POOL_SIZE; unset DEBUG on web in shop; a rolling deploy starts its instances with the new env (`relish history web` shows it)
+applying the app's file again puts back the file's env

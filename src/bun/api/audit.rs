@@ -63,6 +63,12 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
         Operation,
     ),
     audited(Post, "/v1/scale/{app}/{namespace}", "app.scaled", Operation),
+    audited(
+        Post,
+        "/v1/env/{app}/{namespace}",
+        "app.env_changed",
+        Operation,
+    ),
     audited(Post, "/v1/exec/{app}/{namespace}", "app.exec", Operation),
     // One record per tunnelled connection, when its WebSocket opens.
     audited(
@@ -203,6 +209,10 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
 /// Mutating routes whose handlers record their own audit events, with the
 /// fault id, token name or rotation stage only they know.
 pub(crate) const HANDLER_AUDITED_ROUTES: &[(RouteMethod, &str)] = &[
+    // A streaming exec records its start and its end, with the instance,
+    // the command and how it ended (#710). Its success is a `101`, which
+    // the layer doesn't see as one.
+    (Get, "/v1/ws/exec/{app}/{namespace}"),
     (Post, "/v1/fault"),
     (Delete, "/v1/fault"),
     (Delete, "/v1/fault/{id}"),
@@ -443,10 +453,7 @@ fn mark_refusal(
     auth: Option<&crate::sesame::auth::AuthContext>,
     note: AuditNote,
 ) {
-    if !matches!(
-        response.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ) {
+    if !crate::sesame::auth::RefusalReason::is_refusal(response) {
         return;
     }
     if let Some(named) = response.extensions_mut().get_mut::<RefusedCaller>() {
@@ -480,6 +487,7 @@ fn refused_route(method: &axum::http::Method, path: &str) -> Option<RefusedRoute
         });
     }
     let method = match *method {
+        axum::http::Method::GET => Get,
         axum::http::Method::POST => Post,
         axum::http::Method::DELETE => Delete,
         _ => return None,
@@ -494,8 +502,9 @@ fn refused_route(method: &axum::http::Method, path: &str) -> Option<RefusedRoute
 }
 
 /// The layer outside the auth layer that records refused requests to
-/// audited routes (#798): a missing or unknown credential (401), or a role,
-/// `[permission]` or scope refusal (403).
+/// audited routes (#798): a missing or unknown credential (401), a role,
+/// `[permission]` or scope refusal (403), or a token a node out of touch
+/// with the council couldn't check (503, #2822).
 ///
 /// Each record names the principal (or `anonymous`), the source address,
 /// the route, the app and namespace when known, and the reason. It never
@@ -529,15 +538,21 @@ pub(super) async fn refusal_layer(
         .run(axum::extract::Request::from_parts(parts, body))
         .await;
     use crate::sesame::auth::RefusalReason;
+    if !RefusalReason::is_refusal(&response) {
+        return response;
+    }
     let reason = match response.status() {
         StatusCode::UNAUTHORIZED => RefusalReason::Unauthenticated,
-        StatusCode::FORBIDDEN => response
+        _ => response
             .extensions()
             .get::<RefusalReason>()
             .copied()
             .unwrap_or(RefusalReason::Forbidden),
-        _ => return response,
     };
+    let council_silence = response
+        .extensions()
+        .get::<crate::sesame::auth::CouncilSilence>()
+        .map(|silence| silence.0);
     let refused = response.extensions_mut().remove::<RefusedCaller>();
     record_refusal(
         &state,
@@ -547,6 +562,7 @@ pub(super) async fn refusal_layer(
             caller,
             parameters,
             reason,
+            council_silence,
             refused,
         },
     )
@@ -561,6 +577,10 @@ struct Refusal {
     caller: Option<std::net::SocketAddr>,
     parameters: Vec<(String, String)>,
     reason: crate::sesame::auth::RefusalReason,
+    /// How long the node had been out of touch with the council, for an
+    /// [`Unverifiable`](crate::sesame::auth::RefusalReason::Unverifiable)
+    /// refusal (#2822).
+    council_silence: Option<std::time::Duration>,
     refused: Option<RefusedCaller>,
 }
 
@@ -579,6 +599,7 @@ async fn record_refusal(state: &ApiState, refusal: Refusal) {
         caller,
         parameters,
         reason,
+        council_silence,
         refused,
     } = refusal;
     let mut app = None;
@@ -595,6 +616,12 @@ async fn record_refusal(state: &ApiState, refusal: Refusal) {
     details.insert("reason".to_string(), reason.as_str().to_string());
     if let Some(attempted) = route.attempted {
         details.insert("attempted".to_string(), attempted.to_string());
+    }
+    if let Some(silence) = council_silence {
+        details.insert(
+            "council_silence_seconds".to_string(),
+            silence.as_secs().to_string(),
+        );
     }
     let (principal, principal_kind) = match refused {
         Some(refused) => {

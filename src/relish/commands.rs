@@ -887,46 +887,159 @@ impl std::fmt::Display for SearchRows {
     }
 }
 
+/// How `relish exec` runs its command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecOptions {
+    /// `-i`: send local stdin to the command.
+    pub stdin: bool,
+    /// `-t`: give the command a terminal.
+    pub tty: bool,
+    /// `--instance`: run in this instance rather than any running one.
+    pub instance: Option<String>,
+}
+
 /// Execute a command inside a running container.
 ///
-/// One-shot: no stdin and no terminal, so an interactive shell exits at
-/// once. Relish exits with the command's own exit code (D34).
+/// Printed for a person, the command's output streams as it writes it:
+/// stdout to stdout, stderr to stderr. `-i` sends stdin, and `-t` gives
+/// the command a terminal, with the local one in raw mode, so
+/// `relish exec -it web -- sh` is a shell (#710). Relish exits with the
+/// command's own exit code (D34).
 ///
-/// `-o json` prints `{app, namespace, command, exit_code, output}`; relish
-/// still exits with the command's exit code.
+/// Either way it runs in one instance on one node (#2682): the node relish
+/// is connected to when it runs one, and otherwise the lowest-named node
+/// that does. A person sees `exec: INSTANCE on NODE` on stderr before the
+/// command starts.
+///
+/// `-o json` stays one-shot: no stdin and no terminal, and it prints
+/// `{app, namespace, command, instance, node, exit_code, output}` once the
+/// command has exited; relish still exits with the command's exit code.
+///
+/// Under `-o json` and `-o yaml` every outcome is the agent envelope
+/// (#2815): that report is `data`, and a command that couldn't run is
+/// `ok: false` with an `error.code`, exiting with the envelope's code.
 pub async fn exec(
     app: &str,
     command: &[String],
     namespace: &str,
+    options: &ExecOptions,
     output: OutputFormat,
 ) -> Result<super::CommandOutcome, RelishError> {
-    exec_with_client(app, namespace, command, output, &BunClient::default_local()).await
+    let client = BunClient::default_local();
+    if output == OutputFormat::Human {
+        return exec_streaming(app, namespace, command, options, &client).await;
+    }
+    if let Some(refusal) =
+        super::exec_answer::session_refusal(app, namespace, options.stdin, options.tty, output)
+    {
+        return super::exec_answer::print_failure(refusal, output);
+    }
+    let answer = exec_with_client(
+        app,
+        namespace,
+        command,
+        options.instance.as_deref(),
+        output,
+        &client,
+    )
+    .await;
+    match answer {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => super::exec_answer::print_failure(
+            super::exec_answer::failure(error, app, namespace),
+            output,
+        ),
+    }
+}
+
+/// `relish exec` for a person: a streaming session (#710).
+async fn exec_streaming(
+    app: &str,
+    namespace: &str,
+    command: &[String],
+    options: &ExecOptions,
+    client: &BunClient,
+) -> Result<super::CommandOutcome, RelishError> {
+    use std::io::IsTerminal;
+    if options.tty && !std::io::stdin().is_terminal() {
+        return Err(RelishError::InvalidFlag {
+            flag: "tty".to_string(),
+            reason: "the input device is not a terminal; drop -t to pipe input with -i".to_string(),
+        });
+    }
+    let target =
+        super::node_choice::exec_client(client, app, namespace, options.instance.as_deref())
+            .await?;
+    // Before the session puts the terminal in raw mode, and on stderr, so
+    // the command's own stdout stays clean.
+    eprintln!("{}", exec_banner(&target.instance, &target.node));
+    let parameters = crate::bun::exec_wire::SessionParameters {
+        command: command.to_vec(),
+        stdin: options.stdin,
+        terminal: options.tty.then(super::exec_session::local_terminal_size),
+        instance: Some(target.instance.clone()),
+    };
+    let socket = target
+        .client
+        .exec_session(app, namespace, &parameters)
+        .await?;
+    let outcome = super::exec_session::run(socket, options.stdin, options.tty).await?;
+    if outcome == super::exec_session::SessionOutcome::Exited(None) {
+        eprintln!("relish: the command was killed by a signal");
+    }
+    Ok(match outcome.exit_code() {
+        0 => super::CommandOutcome::Clean,
+        code => super::CommandOutcome::Exited(code),
+    })
 }
 
 async fn exec_with_client(
     app: &str,
     namespace: &str,
     command: &[String],
+    instance: Option<&str>,
     output: OutputFormat,
     client: &BunClient,
 ) -> Result<super::CommandOutcome, RelishError> {
     // The entry node only runs its own instances; exec on the node that
     // runs this app (through the entry node's relay on a laptop cluster).
-    let target = super::path_cmd::find_source_client(client, app, namespace).await?;
-    let answer = target.exec(app, namespace, command).await?;
-    print_output(
-        &ExecReport::new(app, namespace, command, answer.exit_code, &answer.output),
+    let target = super::node_choice::exec_client(client, app, namespace, instance).await?;
+    let answer = target
+        .client
+        .exec_in(app, namespace, command, Some(&target.instance), None)
+        .await?;
+    super::exec_answer::print(
+        &super::exec_answer::answered(
+            ExecReport::new(
+                app,
+                namespace,
+                command,
+                &target.instance,
+                &target.node,
+                answer.exit_code,
+                &answer.output,
+            ),
+            super::agent::envelope::BuildInfo::current(),
+        ),
         output,
     )?;
     Ok(exec_outcome(answer.exit_code))
 }
 
-/// What a `relish exec` ran and what it printed.
-#[derive(Debug, serde::Serialize)]
-struct ExecReport<'a> {
+/// What a `relish exec` ran and what it printed: `data` in its envelope.
+/// `exit_code` is the command's own exit code; any code means it ran.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub struct ExecReport<'a> {
+    /// The app the command ran in.
     app: &'a str,
+    /// The app's namespace.
     namespace: &'a str,
+    /// The command and its arguments.
     command: &'a [String],
+    /// The instance the command ran in.
+    instance: &'a str,
+    /// The node that instance runs on.
+    node: &'a str,
     exit_code: i32,
     /// stdout and stderr, as the instance wrote them.
     #[serde(skip)]
@@ -937,10 +1050,12 @@ struct ExecReport<'a> {
 }
 
 impl<'a> ExecReport<'a> {
-    fn new(
+    pub(crate) fn new(
         app: &'a str,
         namespace: &'a str,
         command: &'a [String],
+        instance: &'a str,
+        node: &'a str,
         exit_code: i32,
         output: &'a str,
     ) -> Self {
@@ -948,6 +1063,8 @@ impl<'a> ExecReport<'a> {
             app,
             namespace,
             command,
+            instance,
+            node,
             exit_code,
             output,
             wrapped: workload_output(output).for_app(app, namespace),
@@ -959,6 +1076,12 @@ impl std::fmt::Display for ExecReport<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.output)
     }
+}
+
+/// The line `relish exec` writes to stderr, before the command starts, to
+/// say where it runs (#2682).
+fn exec_banner(instance: &str, node: &str) -> String {
+    format!("exec: {instance} on {node}")
 }
 
 /// The outcome that makes relish exit with a remote command's exit code.
@@ -1091,6 +1214,126 @@ impl std::fmt::Display for Scaled<'_> {
                 f,
                 "applying the app's file again puts back the file's count"
             )
+        }
+    }
+}
+
+/// Read one `KEY=VALUE` from `relish set env`: the key is everything
+/// before the first `=`, the value everything after, `=` signs and all.
+pub fn parse_env_assignment(text: &str) -> Result<(String, String), String> {
+    let Some((key, value)) = text.split_once('=') else {
+        return Err(format!(
+            "{text:?} has no `=`; write KEY=VALUE, or --unset KEY to remove a key"
+        ));
+    };
+    if key.is_empty() {
+        return Err("a key can't be empty; write KEY=VALUE".to_string());
+    }
+    if key.contains('\0') || value.contains('\0') {
+        return Err("an environment variable can't hold a NUL byte".to_string());
+    }
+    Ok((key.to_string(), value.to_string()))
+}
+
+/// What `relish set env` asks for: keys to set, with their values, and
+/// keys to unset.
+#[derive(Debug, Clone)]
+pub struct EnvChange {
+    pub app: String,
+    pub namespace: String,
+    /// `KEY=VALUE` pairs, as typed. A later pair for the same key wins.
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+    /// Change an app GitOps manages anyway.
+    pub force: bool,
+}
+
+/// Set and unset an app's environment variables without a manifest
+/// (#2858). The cluster makes the change to the app's stored spec and
+/// deploys it through `apply`'s path, so it rolls out, lands in history
+/// and the audit log, and lasts until the app's file is applied again.
+/// Nothing printed carries a value: a value may be a secret.
+pub async fn set_env(
+    change: &EnvChange,
+    break_lease: bool,
+    output: OutputFormat,
+) -> Result<(), RelishError> {
+    let client = BunClient::default_local().breaking_leases(break_lease);
+    set_env_with_client(change, output, &client).await
+}
+
+async fn set_env_with_client(
+    change: &EnvChange,
+    output: OutputFormat,
+    client: &BunClient,
+) -> Result<(), RelishError> {
+    let set: std::collections::BTreeMap<String, String> = change.set.iter().cloned().collect();
+    client
+        .set_env(
+            &change.app,
+            &change.namespace,
+            &set,
+            &change.unset,
+            change.force,
+        )
+        .await?;
+    print_output(&EnvChanged::from(change), output)
+}
+
+/// An env change the cluster committed: which keys, never their values.
+#[derive(Debug, serde::Serialize)]
+pub struct EnvChanged<'a> {
+    pub app: &'a str,
+    pub namespace: &'a str,
+    /// The keys set or changed, sorted, without their values.
+    pub set: Vec<&'a str>,
+    /// The keys removed, sorted.
+    pub unset: Vec<&'a str>,
+    /// `--force` changed an app GitOps manages; the next sync puts back
+    /// the repository's env.
+    pub forced: bool,
+}
+
+impl<'a> From<&'a EnvChange> for EnvChanged<'a> {
+    fn from(change: &'a EnvChange) -> Self {
+        let sorted = |keys: Vec<&'a str>| {
+            let mut keys = keys;
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        };
+        Self {
+            app: &change.app,
+            namespace: &change.namespace,
+            set: sorted(change.set.iter().map(|(key, _)| key.as_str()).collect()),
+            unset: sorted(change.unset.iter().map(String::as_str).collect()),
+            forced: change.force,
+        }
+    }
+}
+
+impl std::fmt::Display for EnvChanged<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        if !self.set.is_empty() {
+            parts.push(format!("set {}", self.set.join(", ")));
+        }
+        if !self.unset.is_empty() {
+            parts.push(format!("unset {}", self.unset.join(", ")));
+        }
+        writeln!(
+            f,
+            "{} on {} in {}; a rolling deploy starts its instances with the new env \
+             (`relish history {}` shows it)",
+            parts.join("; "),
+            self.app,
+            self.namespace,
+            self.app
+        )?;
+        if self.forced {
+            writeln!(f, "the next GitOps sync puts back the repository's env")
+        } else {
+            writeln!(f, "applying the app's file again puts back the file's env")
         }
     }
 }
@@ -2719,8 +2962,9 @@ pub fn export_k8s(file: &Path, strict: bool, output: OutputFormat) -> Result<(),
 }
 
 /// Show every workload in the cluster with its node, state and latest CPU and
-/// memory. The figures are the last samples the node's metrics collector took
-/// (every few seconds), not a live meter; `-` means no sample yet.
+/// memory, and the percent of its CPU periods throttled. The figures are the
+/// last samples the node's metrics collector took (every few seconds), not a
+/// live meter; `-` means no sample yet.
 pub async fn top(output: OutputFormat) -> Result<(), RelishError> {
     let client = BunClient::default_local();
     let top = client.cluster_top().await?;
@@ -2762,8 +3006,8 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
         return "no workloads running\n".to_string();
     }
     let mut output = format!(
-        "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10}\n",
-        "NODE", "APP", "NAMESPACE", "STATE", "PID", "RESTARTS", "CPU", "MEMORY"
+        "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10} {:>9}\n",
+        "NODE", "APP", "NAMESPACE", "STATE", "PID", "RESTARTS", "CPU", "MEMORY", "THROTTLED"
     );
     for row in rows {
         // A job row stands for many tasks, so it shows their count, not a PID.
@@ -2778,9 +3022,13 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
             .memory_bytes
             .map(format_memory)
             .unwrap_or_else(|| "-".to_string());
+        let throttled = row
+            .cpu_throttled_percent
+            .map(|share| format!("{share:.1}%"))
+            .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(
             output,
-            "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10}",
+            "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10} {:>9}",
             row.node,
             row.instance.app_name,
             row.instance.namespace,
@@ -2788,7 +3036,8 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
             pid,
             row.instance.restart_count,
             cpu,
-            memory
+            memory,
+            throttled
         );
     }
     output
@@ -5560,6 +5809,7 @@ mod tests {
             },
             cpu_percent: cpu,
             memory_bytes: memory,
+            cpu_throttled_percent: None,
             tasks: None,
         }
     }
@@ -5611,6 +5861,30 @@ mod tests {
             ),
             top_row("rb-3", "default__podinfo-0", None, None, None),
         ]));
+    }
+
+    /// #2847: a CPU-limited instance shows the share of its CFS periods
+    /// throttled; one without a cgroup reading shows `-`.
+    #[test]
+    fn top_shows_how_throttled_each_instance_is() {
+        let mut capped = top_row(
+            "rb-1",
+            "default__podinfo-0",
+            Some(2311),
+            Some(25.0),
+            Some(24_117_248),
+        );
+        capped.cpu_throttled_percent = Some(38.2);
+        let mut unlimited = top_row(
+            "rb-2",
+            "default__podinfo-1",
+            Some(2290),
+            Some(3.0),
+            Some(900),
+        );
+        unlimited.cpu_throttled_percent = Some(0.0);
+        let unmeasured = top_row("rb-3", "default__podinfo-2", Some(17), Some(1.0), Some(900));
+        insta::assert_snapshot!(render_top(&[capped, unlimited, unmeasured]));
     }
 
     #[test]
@@ -6329,7 +6603,8 @@ spec:
             "web",
             "default",
             &["sh".to_string()],
-            OutputFormat::Human,
+            None,
+            OutputFormat::Json,
             &bogus_client(),
         )
         .await
@@ -6365,6 +6640,77 @@ spec:
         scaled.forced = true;
         insta::assert_snapshot!("scaled_forced_human", scaled.to_string());
         insta::assert_json_snapshot!("scaled_json", scaled);
+    }
+
+    fn env_change() -> EnvChange {
+        EnvChange {
+            app: "web".to_string(),
+            namespace: "shop".to_string(),
+            set: vec![
+                ("POOL_SIZE".to_string(), "12".to_string()),
+                ("DB_PASSWORD".to_string(), "hunter2".to_string()),
+            ],
+            unset: vec!["DEBUG".to_string()],
+            force: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn set_env_returns_agent_unreachable() {
+        let err = set_env_with_client(&env_change(), OutputFormat::Human, &bogus_client())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RelishError::AgentUnreachable { .. }));
+    }
+
+    /// `KEY=VALUE` splits at the first `=`, so a value may hold more; a
+    /// pair with no `=` or no key is refused, saying what to write.
+    #[test]
+    fn an_env_assignment_splits_at_the_first_equals_sign() {
+        assert_eq!(
+            parse_env_assignment("POOL_SIZE=12").unwrap(),
+            ("POOL_SIZE".to_string(), "12".to_string())
+        );
+        assert_eq!(
+            parse_env_assignment("URL=postgres://db?sslmode=require").unwrap(),
+            (
+                "URL".to_string(),
+                "postgres://db?sslmode=require".to_string()
+            )
+        );
+        assert_eq!(
+            parse_env_assignment("EMPTY=").unwrap(),
+            ("EMPTY".to_string(), String::new())
+        );
+        assert!(
+            parse_env_assignment("POOL_SIZE")
+                .unwrap_err()
+                .contains("--unset")
+        );
+        assert!(parse_env_assignment("=12").is_err());
+        assert!(parse_env_assignment("A=b\0c").is_err());
+    }
+
+    /// `relish set env` names the keys it set and unset, never a value,
+    /// and says what puts the file's env back; `-o json` is the same facts
+    /// as data.
+    #[test]
+    fn a_set_env_reports_its_keys_and_never_a_value() {
+        let mut change = env_change();
+        let human = EnvChanged::from(&change).to_string();
+        let json = format_output(&EnvChanged::from(&change), OutputFormat::Json).unwrap();
+        for text in [&human, &json] {
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(!text.contains("12"), "{text}");
+        }
+        insta::assert_snapshot!("env_changed_human", human);
+        insta::assert_json_snapshot!("env_changed_json", EnvChanged::from(&change));
+        change.force = true;
+        change.unset.clear();
+        insta::assert_snapshot!(
+            "env_changed_forced_human",
+            EnvChanged::from(&change).to_string()
+        );
     }
 
     #[tokio::test]
@@ -7576,6 +7922,8 @@ mod json_shapes {
             "web",
             "default",
             &command,
+            "default__web-0",
+            "node-1",
             0,
             "\x1b]0;title\x07HOME=/\nAPI_TOKEN=rbrg_0123abcd\n",
         ));
@@ -7599,6 +7947,29 @@ mod json_shapes {
         );
     }
 
+    /// `-o json` names the instance and node the command ran in, as the
+    /// line on stderr does for a person (#2682).
+    #[test]
+    fn exec_names_the_instance_and_node_it_ran_on() {
+        let command = ["hostname".to_string()];
+        let exec = json(&ExecReport::new(
+            "web",
+            "default",
+            &command,
+            "default__web-1",
+            "node-2",
+            0,
+            "web-1\n",
+        ));
+        let exec: serde_json::Value = serde_json::from_str(&exec).unwrap();
+        assert_eq!(exec["instance"], "default__web-1");
+        assert_eq!(exec["node"], "node-2");
+        assert_eq!(
+            exec_banner("default__web-1", "node-2"),
+            "exec: default__web-1 on node-2"
+        );
+    }
+
     #[test]
     fn exec_as_json_carries_the_exit_code_and_output() {
         let command = ["cat".to_string(), "/ready".to_string()];
@@ -7606,6 +7977,8 @@ mod json_shapes {
             "web",
             "default",
             &command,
+            "default__web-1",
+            "node-2",
             1,
             "cat: /ready: No such file or directory\n",
         )));

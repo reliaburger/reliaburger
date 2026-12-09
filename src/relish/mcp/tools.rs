@@ -5,7 +5,8 @@
 //! that has a `data` schema becomes a tool, its flags and positionals become
 //! the input schema, and its `relish agent schema` becomes the output schema.
 //! A command that lands in `relish agent` later is a tool the moment it
-//! merges, with no change here, unless [`EXCLUDED`] names it.
+//! merges, with no change here, unless [`EXCLUDED`] names it or
+//! [`NARROWED`] fixes or drops some of its arguments.
 //!
 //! The one decision a new command can't make for itself is whether it's safe
 //! to hand to an agent unattended, so that's the list here. `relish mcp`
@@ -35,20 +36,25 @@ use crate::relish::agent::{self, CommandName};
 pub struct Exclusion {
     /// The command as a caller types it after `relish agent`.
     pub command: &'static str,
-    /// Why it isn't safe to hand to an agent through MCP.
+    /// Why it isn't offered: it isn't safe to hand to an agent through
+    /// MCP, or `tools/list` already holds its answer.
     pub why: &'static str,
 }
 
 /// The commands `relish mcp` never offers. Naming them here means none
 /// becomes a tool by accident, whatever its `data` schema.
 pub const EXCLUDED: &[Exclusion] = &[
+    // Every tool's output schema is its command's `data` schema, so a
+    // client has them all from `tools/list`. As a tool, `schema` cost each
+    // turn about 850 bytes, most of it the enum of every command (#2792's
+    // token trim).
+    Exclusion {
+        command: "schema",
+        why: "repeats what each tool's outputSchema in tools/list already holds",
+    },
     Exclusion {
         command: "source extract",
         why: "writes the source tree into a local directory",
-    },
-    Exclusion {
-        command: "report",
-        why: "writes a report bundle into local files, for a human to read and post",
     },
     Exclusion {
         command: "patch",
@@ -69,6 +75,42 @@ pub const EXCLUDED: &[Exclusion] = &[
         why: "writes the configuration of the user's agents",
     },
 ];
+
+/// A command `relish mcp` offers only in a narrower form than the command
+/// line has.
+#[derive(Debug, Clone, Copy)]
+pub struct Narrowed {
+    /// The command as a caller types it after `relish agent`.
+    pub command: &'static str,
+    /// Arguments fixed to one value, which the caller can't pass.
+    pub pinned: &'static [(&'static str, &'static str)],
+    /// Arguments the tool doesn't take at all.
+    pub dropped: &'static [&'static str],
+    /// Whether a text argument starting with `@` is refused, because the
+    /// command would read that local file.
+    pub no_at_files: bool,
+    /// Whether the answer can quote text a workload wrote, outside the
+    /// `untrusted` objects its schema would show.
+    pub quotes_workload_text: bool,
+}
+
+/// The narrowed commands. `report` is a draft that writes nothing (#2794):
+/// `--out -` returns it in the answer, and `--evidence`, `--patch` and
+/// `@file` text, which read local files, aren't offered. `--collect` reads
+/// evidence from the cluster instead (#2793), and a collected log line can
+/// end up quoted in `issue_md`, so `--no-logs` leaves the tool out.
+pub const NARROWED: &[Narrowed] = &[Narrowed {
+    command: "report",
+    pinned: &[("out", "-")],
+    dropped: &["evidence", "patch"],
+    no_at_files: true,
+    quotes_workload_text: true,
+}];
+
+/// The narrowing for `command`, if there is one.
+pub fn narrowed(command: &str) -> Option<&'static Narrowed> {
+    NARROWED.iter().find(|entry| entry.command == command)
+}
 
 /// A `relish agent` command only `relish mcp --propose` offers (#1682).
 #[derive(Debug, Clone, Copy)]
@@ -276,7 +318,8 @@ fn tool_spec(words: &[String], command: &clap::Command, data: Value) -> ToolSpec
         .filter(|argument| !is_builtin(argument))
         .map(argument_spec)
         .collect();
-    let returns_workload_text = carries_untrusted(&data);
+    let returns_workload_text = carries_untrusted(&data)
+        || narrowed(&name).is_some_and(|narrowed| narrowed.quotes_workload_text);
     let description = command
         .get_about()
         .map(|about| about.to_string())
@@ -298,7 +341,7 @@ fn tool_spec(words: &[String], command: &clap::Command, data: Value) -> ToolSpec
             // The tool's world is this binary and the cluster it points at.
             .open_world(false),
     );
-    ToolSpec {
+    let spec = ToolSpec {
         command: name,
         toolset: words[0].clone(),
         returns_workload_text,
@@ -306,6 +349,10 @@ fn tool_spec(words: &[String], command: &clap::Command, data: Value) -> ToolSpec
         pinned: JsonObject::new(),
         budget: None,
         tool,
+    };
+    match narrowed(&spec.command) {
+        Some(narrowed) => spec.narrow(narrowed),
+        None => spec,
     }
 }
 
@@ -564,13 +611,15 @@ pub const MAX_BYTES_CEILING: usize = 128 * 1024;
 /// The argument that carries a call's budget.
 const MAX_BYTES: &str = "max_bytes";
 
-/// `max_bytes`'s description in every tool's input schema. The CLI's says
-/// which default each command has, which `relish mcp` doesn't use, and at
-/// about 200 bytes in each of 14 tools it was a quarter of what a model
-/// read of the tool list every turn (#1687). The schema's `default`,
-/// `minimum` and `maximum` carry the numbers.
-const BUDGET_DESCRIPTION: &str =
-    "Largest answer in bytes; a bigger one is trimmed and marked `truncated`";
+/// What `max_bytes` means, said once in the server's instructions rather
+/// than in every tool's input schema. The CLI's description says which
+/// default each command has, which `relish mcp` doesn't use; at about 200
+/// bytes in each of 14 tools it was a quarter of what a model read of the
+/// tool list every turn (#1687), and the short one that replaced it still
+/// cost 1 KiB a turn. The schema's `default`, `minimum` and `maximum` carry
+/// the numbers.
+pub const BUDGET_DESCRIPTION: &str =
+    "max_bytes caps an answer's size; a bigger one is trimmed and marked `truncated`";
 
 /// Why a [`Selection`] can't be served.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -642,7 +691,7 @@ impl ToolSpec {
         if let Some(Value::Object(properties)) = schema.get_mut("properties")
             && let Some(Value::Object(property)) = properties.get_mut(MAX_BYTES)
         {
-            property.insert("description".into(), json!(BUDGET_DESCRIPTION));
+            property.remove("description");
             property.insert("default".into(), json!(budget));
             property.insert("minimum".into(), json!(agent::MIN_MAX_BYTES));
             property.insert("maximum".into(), json!(MAX_BYTES_CEILING));
@@ -672,6 +721,32 @@ impl ToolSpec {
             Some(_) => {}
         }
         arguments
+    }
+
+    /// The same tool as `narrowed` limits it.
+    fn narrow(self, narrowed: &Narrowed) -> Self {
+        let mut spec = self;
+        for (property, value) in narrowed.pinned {
+            spec = spec.pin(property, value);
+        }
+        for property in narrowed.dropped {
+            spec = spec.drop_argument(property);
+        }
+        spec
+    }
+
+    /// The same tool without `property`: a call that passes it is refused.
+    fn drop_argument(mut self, property: &str) -> Self {
+        self.arguments.retain(|spec| spec.property != property);
+        let mut schema = (*self.tool.input_schema).clone();
+        if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+            properties.remove(property);
+        }
+        if let Some(Value::Array(required)) = schema.get_mut("required") {
+            required.retain(|name| name != property);
+        }
+        self.tool.input_schema = Arc::new(schema);
+        self
     }
 
     /// The same tool with `property` fixed to `value`, when it takes it.
@@ -707,9 +782,14 @@ impl ToolSpec {
         }
         for key in arguments.keys() {
             if let Some(value) = self.pinned.get(key) {
-                return Err(format!(
-                    "{key} is fixed to {value} by relish mcp --{key}; leave it out"
-                ));
+                let narrowed_pin = narrowed(&self.command)
+                    .is_some_and(|narrowed| narrowed.pinned.iter().any(|(pin, _)| pin == key));
+                let by = if narrowed_pin {
+                    "relish mcp, which writes no local file".to_string()
+                } else {
+                    format!("relish mcp --{key}")
+                };
+                return Err(format!("{key} is fixed to {value} by {by}; leave it out"));
             }
             if !self.arguments.iter().any(|spec| &spec.property == key) {
                 let known: Vec<&str> = self
@@ -723,6 +803,9 @@ impl ToolSpec {
                     known.join(", ")
                 ));
             }
+        }
+        if narrowed(&self.command).is_some_and(|narrowed| narrowed.no_at_files) {
+            refuse_at_files(arguments)?;
         }
         let arguments = &self.budgeted(arguments);
         let mut line: Vec<String> = std::iter::once("agent".to_string())
@@ -757,6 +840,25 @@ impl ToolSpec {
         }
         Ok(line)
     }
+}
+
+/// Refuse a text argument that starts with `@`: the command would read the
+/// file it names, and `relish mcp` reads no local file for a caller.
+fn refuse_at_files(arguments: &JsonObject) -> Result<(), String> {
+    for (property, value) in arguments {
+        let texts: Vec<&str> = match value {
+            Value::String(text) => vec![text.as_str()],
+            Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        if texts.iter().any(|text| text.starts_with('@')) {
+            return Err(format!(
+                "{property} starts with @, which would read a local file, and relish mcp reads \
+                 none; give the text itself, without the @"
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl ArgumentSpec {

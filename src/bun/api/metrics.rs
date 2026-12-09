@@ -484,7 +484,7 @@ pub(super) async fn metrics_cluster_handler(
         let result = crate::mayo::query_fanout::fan_out_cluster_query(
             &query,
             &urls,
-            state.cluster_http.client(),
+            &state.cluster_http.client(),
             timeout,
             state.service_token.as_deref(),
             &expected,
@@ -583,7 +583,7 @@ pub(super) async fn app_metric_rows(
                 return Ok(crate::mayo::query_fanout::fan_out_app_query(
                     &query,
                     &urls,
-                    state.cluster_http.client(),
+                    &state.cluster_http.client(),
                     timeout,
                     state.service_token.as_deref(),
                 )
@@ -722,6 +722,8 @@ pub(super) struct AppChartParams {
     pub(super) name: String,
     /// How rows become lines.
     pub(super) kind: crate::mayo::series::ChartKind,
+    /// The denominator counter of a `kind=percent` chart.
+    pub(super) over: Option<String>,
     pub(super) start: Option<u64>,
     pub(super) end: Option<u64>,
 }
@@ -735,11 +737,13 @@ pub(super) struct AppChartResponse {
     pub(super) warnings: Vec<crate::mayo::rollup::QueryWarning>,
 }
 
-/// `GET /v1/metrics/app/{app}/{namespace}/chart?name=X&kind=gauge|rate|mean`
+/// `GET /v1/metrics/app/{app}/{namespace}/chart?name=X&kind=gauge|rate|mean|percent[&over=Y]`
 /// — one metric as one line per instance, ready to draw.
 ///
-/// `gauge` draws values, `rate` draws a counter's per-second rate, and
-/// `mean` draws `rate(X_sum) / rate(X_count)`, a histogram's mean.
+/// `gauge` draws values, `rate` draws a counter's per-second rate, `mean`
+/// draws `rate(X_sum) / rate(X_count)`, a histogram's mean, and `percent`
+/// draws `100 x rate(X) / rate(Y)`, such as the share of CPU periods
+/// throttled (#2847). A `percent` chart without `over` is a 400.
 pub(super) async fn metrics_app_chart_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
@@ -761,6 +765,13 @@ pub(super) async fn metrics_app_chart_handler(
     .await
     {
         return resp;
+    }
+    if params.kind == ChartKind::Percent && params.over.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "kind=percent needs over=<counter>" })),
+        )
+            .into_response();
     }
     let (start, end) = app_query_window(params.start, params.end);
     let fetch = |name: String| {
@@ -788,6 +799,20 @@ pub(super) async fn metrics_app_chart_handler(
                     warnings.extend(count.warnings);
                     Ok(AppChartResponse {
                         chart: series::mean_chart(&sum.data, &count.data),
+                        warnings,
+                    })
+                }
+                Err(error) => Err(error),
+            }
+        }
+        ChartKind::Percent => {
+            let over = params.over.clone().unwrap_or_default();
+            match tokio::try_join!(fetch(params.name.clone()), fetch(over)) {
+                Ok((numerator, denominator)) => {
+                    let mut warnings = numerator.warnings;
+                    warnings.extend(denominator.warnings);
+                    Ok(AppChartResponse {
+                        chart: series::percent_chart(&numerator.data, &denominator.data),
                         warnings,
                     })
                 }

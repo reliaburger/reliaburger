@@ -56,6 +56,13 @@ pub const SKILL_DESCRIPTION_MAX: usize = 1024;
 const SKILL_TRIGGER: &str = "Use when operating, debugging or upgrading a Reliaburger cluster, \
 or when you suspect a bug in Reliaburger itself.";
 
+/// Where to start and when to stop. It ends the skill's description, which
+/// a model has in front of it on every turn; in the agent benchmark (#1679)
+/// no model loaded the skill's body (#2828).
+const SKILL_START: &str = "Start with `relish agent context` (the MCP tool `context`); for an \
+app, `relish agent logs APP` and `relish agent spec APP` usually finish the job. Answer once \
+you can name the app, the node and the cause.";
+
 /// Paths of the generated files, relative to the repository root.
 pub mod paths {
     /// The chapter itself: its command table is generated.
@@ -279,6 +286,40 @@ pub fn command_table(commands: &[CommandSummary]) -> String {
     table
 }
 
+/// The commands as the skill lists them: one row per `relish agent`
+/// command, with a group's subcommands named in its row. An agent carries
+/// the skill on every turn once it's loaded, so it says only enough to pick
+/// a command; the chapter's table, which `relish agent guide` prints, has a
+/// row for each subcommand.
+pub fn skill_command_table(agent: &Command) -> String {
+    let visible = |command: &Command| !command.is_hide_set() && command.get_name() != "help";
+    let mut table = String::from("| Command | What it does |\n|---|---|\n");
+    for sub in agent.get_subcommands().filter(|sub| visible(sub)) {
+        let children: Vec<String> = sub
+            .get_subcommands()
+            .filter(|child| visible(child))
+            .map(|child| format!("`{}`", child.get_name()))
+            .collect();
+        let command = match children.split_first() {
+            None => format!("`relish agent {}`", sub.get_name()),
+            Some((first, rest)) => {
+                let first = first.trim_matches('`');
+                let mut cell = format!("`relish agent {} {first}`", sub.get_name());
+                for child in rest {
+                    let _ = write!(cell, ", {child}");
+                }
+                cell
+            }
+        };
+        let about = sub
+            .get_about()
+            .map(|about| one_line(&about.to_string()))
+            .unwrap_or_default();
+        let _ = writeln!(table, "| {command} | {} |", about.replace('|', "\\|"));
+    }
+    table
+}
+
 /// Whether `line` is one of the comments that steer generation or the doc
 /// snippet checks, which no reader needs to see.
 fn is_marker(line: &str) -> bool {
@@ -372,8 +413,8 @@ pub struct GuideData {
 /// `relish agent guide`'s arguments.
 #[derive(Debug, Clone, clap::Args)]
 pub struct GuideArgs {
-    /// Only this section, by its id in `contents` (such as `the-envelope`)
-    /// or its heading.
+    /// Only this section: its id in `contents` (`the-envelope`), its heading,
+    /// or a command it explains (`report`).
     #[arg(long)]
     pub section: Option<String>,
 }
@@ -459,11 +500,101 @@ pub fn guide_envelope(chapter: &str, agent: &Command, relish: BuildInfo) -> Enve
     })
 }
 
-/// Where in `sections` the one `wanted` names is, by id or heading, in any
-/// case, with or without a leading `#`.
+/// The section that explains each `relish agent` command, so `--section`
+/// takes a command's name too (#2796): agents asked for `--section report`
+/// far more often than for `drafting-a-bug-report`. A test holds every
+/// command to an entry and every entry to a section.
+pub const COMMAND_SECTIONS: &[(&str, &str)] = &[
+    ("guide", "commands"),
+    ("version", "commands"),
+    ("schema", "commands"),
+    ("source", "reading-the-source"),
+    ("logs", "reading-an-apps-logs"),
+    ("spec", "reading-the-cluster"),
+    ("manual", "searching-the-manual"),
+    ("context", "reading-the-cluster"),
+    ("diagnose", "reading-the-cluster"),
+    ("explain", "reading-the-cluster"),
+    ("timeline", "reading-the-cluster"),
+    ("upgrade-check", "before-an-upgrade"),
+    ("verify", "is-this-the-release"),
+    ("report", "drafting-a-bug-report"),
+    ("patch", "proving-a-fix"),
+    ("setup", "wiring-up-your-agent"),
+    ("lease", "taking-turns-leases"),
+    ("propose", "proposing-a-change"),
+    ("proposals", "proposing-a-change"),
+    ("withdraw", "proposing-a-change"),
+    ("undo", "proposing-a-change"),
+    ("mcp", "through-mcp"),
+];
+
+/// Where in `sections` the one `wanted` names is: by id or heading, in any
+/// case, with or without a leading `#`; else by a command's name, with or
+/// without `relish agent` before it (`report`, `source grep`,
+/// `upgrade_check`); else the one section whose id holds `wanted` as whole
+/// words (`envelope`).
 fn find_section(sections: &[GuideSection], wanted: &str) -> Option<usize> {
     let wanted = slug(wanted.trim().trim_start_matches('#'));
-    sections.iter().position(|section| section.id == wanted)
+    let position = |id: &str| sections.iter().position(|section| section.id == id);
+    if let Some(index) = position(&wanted) {
+        return Some(index);
+    }
+    let command = wanted
+        .trim_start_matches("relish-")
+        .trim_start_matches("agent-")
+        .replace('_', "-");
+    let by_command = COMMAND_SECTIONS.iter().find(|(name, _)| {
+        command == *name
+            || command
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('-'))
+    });
+    if let Some((_, id)) = by_command {
+        return position(id);
+    }
+    let words = format!("-{command}-");
+    let mut holding = sections
+        .iter()
+        .enumerate()
+        .filter(|(_, section)| format!("-{}-", section.id).contains(&words));
+    match (holding.next(), holding.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => None,
+    }
+}
+
+/// The section id closest to `wanted`, by edit distance over the ids and
+/// the command names, for a "did you mean" (#2796).
+fn closest_section(sections: &[GuideSection], wanted: &str) -> Option<String> {
+    let wanted = slug(wanted.trim().trim_start_matches('#'));
+    let ids = sections
+        .iter()
+        .map(|section| (section.id.as_str(), section.id.as_str()));
+    // Each pair is rebuilt so its `'static` strings shorten to the
+    // sections' lifetime: `chain` needs both sides' items to be one type.
+    let commands = COMMAND_SECTIONS.iter().map(|&(name, id)| (name, id));
+    ids.chain(commands)
+        .min_by_key(|(name, _)| edit_distance(&wanted, name))
+        .map(|(_, id)| id.to_string())
+}
+
+/// The Levenshtein distance between `a` and `b`: the fewest one-character
+/// insertions, deletions and substitutions that turn one into the other.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    // One row of the classic table at a time: `previous[j]` is the distance
+    // between the first i-1 characters of `a` and the first j of `b`.
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, a_char) in a.chars().enumerate() {
+        let mut current = vec![i + 1; b.len() + 1];
+        for (j, b_char) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(a_char != *b_char);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        previous = current;
+    }
+    previous[b.len()]
 }
 
 /// A `next` step that reads the section `id`.
@@ -494,11 +625,18 @@ fn section_envelope(
             .iter()
             .map(|entry| entry.id.as_str())
             .collect();
+        let guess = closest_section(&data.sections, wanted)
+            .map(|id| format!("did you mean {id:?}? "))
+            .unwrap_or_default();
         return Err(AgentError::new(
             ErrorCode::NotFound,
             format!("the guide has no section {wanted:?}"),
         )
-        .with_hint(format!("sections: {}", ids.join(", "))));
+        .with_hint(format!(
+            "{guess}--section takes a section id, a heading or a relish agent command; \
+             sections: {}",
+            ids.join(", ")
+        )));
     };
     let following = data.contents.get(index + 1).cloned();
     let section = data.sections[index].clone();
@@ -778,7 +916,7 @@ pub fn generate(inputs: &Inputs<'_>, agent: &Command) -> Result<Vec<Artefact>, G
     let rules = region(paths::CHAPTER, &chapter, Region::Rules)?.to_string();
     let (title, _) = sections(&chapter);
     let page = manual_links_absolute(&without_markers(&chapter), inputs.version);
-    let skill = skill_md(&summary, &brief, &table)?;
+    let skill = skill_md(&summary, &brief, &skill_command_table(agent))?;
 
     let agents_md = replace_region(
         paths::AGENTS_MD,
@@ -1168,7 +1306,7 @@ fn agents_html(title: &str, summary: &str, page: &str, version: &str) -> String 
 }
 
 fn skill_description(summary: &str) -> Result<String, GuideError> {
-    let description = format!("{SKILL_TRIGGER} {summary}");
+    let description = format!("{SKILL_TRIGGER} {summary} {SKILL_START}");
     let length = description.chars().count();
     if length > SKILL_DESCRIPTION_MAX {
         return Err(GuideError::SkillDescriptionTooLong { length });
@@ -1183,8 +1321,8 @@ fn skill_md(summary: &str, brief: &str, table: &str) -> Result<String, GuideErro
     Ok(format!(
         "---\nname: {SKILL_NAME}\ndescription: {description}\nlicense: {LICENSE}\n---\n\n\
          {note}\n\n# Reliaburger\n\n{brief}\n\n## Commands\n\n{table}\n\
-         `relish agent guide` prints the whole chapter this skill is made from, as the \
-         installed `relish` has it, and `relish agent schema` the shape of every answer.\n",
+         `relish agent guide --section COMMAND` explains one, and `relish agent schema \
+         COMMAND` gives the shape of its answer.\n",
         note = generated_note(),
     ))
 }
@@ -1951,6 +2089,67 @@ Intro paragraph.\n\n## In brief\n\n\
         );
     }
 
+    /// `--section` takes a command's name (#2796): the name agents reach
+    /// for before they've seen the contents.
+    #[test]
+    fn a_section_is_found_by_a_commands_name() {
+        for (wanted, heading) in [
+            ("report", "Drafting a bug report"),
+            ("verify", "Is this the release?"),
+            ("relish agent report", "Drafting a bug report"),
+            ("source grep", "Reading the source"),
+            ("source_grep", "Reading the source"),
+            ("upgrade-check", "Before an upgrade"),
+            ("lease take", "Taking turns: leases"),
+            ("spec", "Reading the cluster"),
+            ("envelope", "The envelope"),
+        ] {
+            let value = guide_at(8 * 1024, Some(wanted));
+            assert_eq!(value["ok"], true, "{wanted}: {value}");
+            assert_eq!(value["data"]["sections"][0]["heading"], heading, "{wanted}");
+        }
+    }
+
+    /// Every `relish agent` command names a section, and every section a
+    /// command names is in the chapter.
+    #[test]
+    fn every_agent_command_has_a_section_that_exists() {
+        let ids: Vec<String> = embedded_sections()
+            .into_iter()
+            .map(|section| section.id)
+            .collect();
+        for (command, id) in COMMAND_SECTIONS {
+            assert!(ids.contains(&id.to_string()), "{command} names {id}");
+        }
+        for sub in super::super::agent_command().get_subcommands() {
+            let name = sub.get_name();
+            assert!(
+                COMMAND_SECTIONS.iter().any(|(command, _)| *command == name),
+                "relish agent {name} has no entry in COMMAND_SECTIONS"
+            );
+        }
+    }
+
+    /// An unknown section's hint starts with the closest one.
+    #[test]
+    fn an_unknown_section_suggests_the_closest() {
+        for (wanted, closest) in [
+            ("reprot", "drafting-a-bug-report"),
+            ("verfy", "is-this-the-release"),
+            ("bug-reports", "drafting-a-bug-report"),
+            ("the-envelop", "the-envelope"),
+        ] {
+            let rendered = run(8 * 1024, Some(wanted), "relish agent guide");
+            let value: serde_json::Value = serde_json::from_str(&rendered.json).unwrap();
+            assert_eq!(value["error"]["code"], "not_found", "{wanted}");
+            let hint = value["error"]["hint"].as_str().unwrap();
+            assert!(
+                hint.starts_with(&format!("did you mean {closest:?}?")),
+                "{wanted}: {hint}"
+            );
+        }
+    }
+
     /// A section bigger than its budget is cut between paragraphs, never
     /// inside a sentence, and says so: `truncated`, a warning with what it
     /// kept, and a first `next` step that asks for the whole section.
@@ -2213,6 +2412,33 @@ Intro paragraph.\n\n## In brief\n\n\
         let install = html.find("id=\"add-to-your-agent\"").unwrap();
         assert!(html.find("Intro paragraph.").unwrap() < install);
         assert!(install < html.find("id=\"in-brief\"").unwrap());
+    }
+
+    /// The skill lists one row per command, a group's subcommands in its
+    /// row, so it costs an agent less on every turn than the chapter's
+    /// table, and still names every command.
+    #[test]
+    fn the_skills_table_has_a_row_per_command_and_names_every_subcommand() {
+        let agent = super::super::agent_command();
+        let compact = skill_command_table(&agent);
+        let full = command_table(&commands(&agent));
+        assert!(compact.len() < full.len() * 3 / 4, "{compact}");
+        let rows = compact.lines().count() - 2;
+        let top = agent
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+            .count();
+        assert_eq!(rows, top, "{compact}");
+        assert!(compact.contains("| `relish agent spec` | "), "{compact}");
+        assert!(
+            compact
+                .contains("| `relish agent source version`, `tree`, `grep`, `show`, `extract` |"),
+            "{compact}"
+        );
+        for summary in commands(&agent) {
+            let last = summary.command.rsplit(' ').next().unwrap();
+            assert!(compact.contains(last), "{} is missing", summary.command);
+        }
     }
 
     #[test]

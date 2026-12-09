@@ -21,6 +21,7 @@ pub mod discovery_owners;
 pub mod disk_pressure;
 mod egress_owners;
 pub mod events;
+pub mod exec_wire;
 pub mod execution_budget;
 mod fence_file;
 pub mod gpu;
@@ -167,6 +168,16 @@ pub enum BunError {
     #[error("app {app_name:?} not found in namespace {namespace:?}")]
     AppNotFound { app_name: String, namespace: String },
 
+    /// This node runs no running instance of the app (or not the one named
+    /// `instance`). It says nothing about other nodes: an exec runs only in
+    /// the answering node's own instances (#2764).
+    #[error("{}", no_running_instance(.app_name, .namespace, .instance.as_deref(), None))]
+    NotRunningHere {
+        app_name: String,
+        namespace: String,
+        instance: Option<String>,
+    },
+
     /// A deployment still owns mutations for the requested workload.
     #[error(
         "workload {namespace}/{app_name} is still owned by deploy {operation_id}; wait or cancel the deploy before stopping"
@@ -263,6 +274,27 @@ pub enum BunError {
     /// Self-upgrade is not configured on this node.
     #[error("self-upgrade is not available on this node (no upgrade manager)")]
     UpgradesUnavailable,
+}
+
+/// What a node says when it has no running instance to exec in (#2764):
+/// `no running instance of app "web" in namespace "default" on node
+/// "node-1"`, with the instance after "instance" when one was asked for.
+/// `node` is `None` for a node with no cluster name, which says "this node".
+pub fn no_running_instance(
+    app_name: &str,
+    namespace: &str,
+    instance: Option<&str>,
+    node: Option<&str>,
+) -> String {
+    let instance = instance
+        .map(|instance| format!(" {instance:?}"))
+        .unwrap_or_default();
+    let node = node
+        .map(|node| format!("node {node:?}"))
+        .unwrap_or_else(|| "this node".to_string());
+    format!(
+        "no running instance{instance} of app {app_name:?} in namespace {namespace:?} on {node}"
+    )
 }
 
 crate::error_chain::cause_from!(

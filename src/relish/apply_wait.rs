@@ -1289,6 +1289,7 @@ mod tests {
         Instances {
             rows,
             unanswered: Vec::new(),
+            unreachable: Default::default(),
         }
     }
 

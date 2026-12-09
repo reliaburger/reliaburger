@@ -552,7 +552,7 @@ pub fn app_change_action(before: &AppRevision, after: &AppRevision) -> &'static 
 /// proposal, its kind, its author and the author's reason, and who
 /// approved it. The reason is the author's own words, unverified, as it is
 /// on the proposal's own records.
-fn proposal_facts(proposal: &Proposal) -> std::collections::BTreeMap<String, String> {
+pub fn proposal_facts(proposal: &Proposal) -> std::collections::BTreeMap<String, String> {
     const CARRIED: [&str; 7] = [
         "proposal",
         "kind",

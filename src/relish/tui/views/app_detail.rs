@@ -260,7 +260,7 @@ fn push_config(app: &TuiApp, name: &str, namespace: &str, lines: &mut Vec<Line<'
     )));
     if !view.redacted.is_empty() {
         lines.push(Line::raw(format!(
-            "redacted       {} value(s): env values, config file contents and secrets in commands",
+            "redacted       {} value(s): secrets in env and commands, config file contents",
             view.redacted.len()
         )));
     }
@@ -326,7 +326,12 @@ mod tests {
         let id = crate::meat::AppId::new("web", "default");
         let mut desired = crate::council::types::DesiredState::default();
         desired.apps.insert(id.clone(), config.app["web"].clone());
-        crate::bun::spec_read::app_spec_view(&desired, &id).unwrap()
+        crate::bun::spec_read::app_spec_view(
+            &desired,
+            &id,
+            crate::bun::spec_read::SpecRedaction::Secrets,
+        )
+        .unwrap()
     }
 
     #[test]

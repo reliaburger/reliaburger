@@ -153,13 +153,46 @@ relish token revoke ci-deploy
 | `deployer` | apply, deploy, stop and roll back workloads, inject workload faults |
 | `read-only` | status, logs, metrics and diagnostics (the default role) |
 
-No token reads an app's secrets back. The app's spec
-(`/v1/apps/{app}/{namespace}/spec`), the specs in its deploy history
-(`relish history`, `/v1/deploys/history/{app}`) and the dashboard's env page
-all show `[redacted]` for every env value, plain or encrypted, and for each
-inline config file's content, whatever the role. A `PROVIDER[...]` reference
-stays, because it names where the secret lives, not the secret. Only the
-nodes themselves read history whole, for a rollback.
+Secret values are never shown, by name or by shape, whatever the role;
+plain configuration is. The app's spec (`/v1/apps/{app}/{namespace}/spec`),
+the specs in its deploy history (`relish history`,
+`/v1/deploys/history/{app}`), the dashboard's env page and a proposal's diff
+all use one rule. An env value reads `[redacted]` when it's:
+
+- encrypted (`ENC[AGE:...]`);
+- under a name that names a secret: one containing `pass`, `secret`,
+  `credential`, `auth`, `dsn`, `webhook`, `salt`, `pepper`, `signature`,
+  `cookie`, `session`, `private` or a connection string, or with a word
+  `pw`, `pwd`, `sig`, `token` or one ending in `key` (`APP_KEY`, `apiKey`),
+  unless `id`, `file` or `path` follows it (`AWS_ACCESS_KEY_ID`);
+- shaped like a credential: a vendor token (`ghp_`, `glpat-`, `xoxb-`,
+  `sk_live_`, `AIza`, `npm_`, `AKIA`), a JWT, a private key, a URL password,
+  a Slack or Discord webhook, `Pwd=`, `AccountKey=`, `sig=`,
+  `X-Amz-Signature=`, or one long random-looking token.
+
+Inline config file content always reads `[redacted]`. Plain config, such as
+`POOL_SIZE = "5"`, is shown, because that's what you need to diagnose an
+app. The rule leans towards hiding: `SESSION_TIMEOUT` is hidden too. The
+answer's `reasons` says why each field went. A secret kept as plain text
+under a bland name, in no shape the rules know, gets through: encrypt it,
+take it from a provider, or set
+
+```toml
+[security]
+spec_redaction = "all"   # default "secrets"
+```
+
+to hide every env value. A proposal's diff shows the two specs as the spec
+read would, so a secret in a sidecar, an init container or a config file
+reads `(secret)` or `[redacted]` there too; it and the dashboard use the
+setting of the node that builds or serves them. Elsewhere the strictest
+setting wins: a node in `"all"`
+hides plain values in any answer it passes on (a follower forwarding the
+leader's spec, a node merging every node's history), and the leader's
+setting applies to every spec read. Set it on every node to make it hold
+cluster-wide. A `PROVIDER[...]` reference stays, because it names where the
+secret lives, not the secret. Only the nodes themselves read history whole,
+for a rollback.
 
 `--apps` and `--namespaces` narrow a token to those apps and namespaces. In the
 image registry that means repositories named `<namespace>/<app>` inside the
@@ -320,7 +353,7 @@ block reaches it within one security refresh (five seconds):
 |--------|----------------|
 | `deploy` | apply, delete and roll back the listed apps, cancel their deploys, create, restore and delete their volume snapshots, and push images to their repositories, with `relish build` or any registry client (see `images-and-volumes`) |
 | `scale` | stop the listed apps |
-| `exec` | `relish exec` and `relish port-forward` into the listed apps |
+| `exec` | `relish exec` (one-shot, or a session with `-i` and `-t`) and `relish port-forward` into the listed apps |
 | `host-exec` | jobs and process workloads that run host commands, apps with a host-path `source` on a volume or `config_file` (each node also needs an allowlist entry, and mounts the resolved path it checked; see `images-and-volumes`), and apps with `[runtime]` knobs (each node also lists each knob; see "Runtime knobs" below) |
 | `fault` | `relish fault` inject and clear on the listed apps; node faults and clearing every fault need it with `apps = ["*"]` and no `namespaces` |
 | `logs` | the listed apps' logs: `relish logs`, follow, WebSocket stream, entries |
@@ -1072,7 +1105,7 @@ What's recorded:
 
 | Area | Actions |
 |------|---------|
-| Workloads | `app.applied`, `app.stopped`, `app.deleted`, `app.exec`, `app.port_forward` (one per tunnelled connection, with its instance and port), `deploy.rolled_back`, `deploy.cancelled`, `snapshot.created`, `snapshot.restored`, `snapshot.deleted` |
+| Workloads | `app.applied`, `app.stopped`, `app.deleted`, `app.exec`, `app.exec_session_started`, `app.exec_session_ended`, `app.port_forward` (one per tunnelled connection, with its instance and port), `deploy.rolled_back`, `deploy.cancelled`, `snapshot.created`, `snapshot.restored`, `snapshot.deleted` |
 | Jobs and builds | `job.submitted`, `job.replayed`, `job.schedule_disabled`, `batch.submitted`, `array.submitted`, `batch.cancelled`, `build.submitted` |
 | The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
 | Policies | `policy.denied`, `policy.deleted`; an apply that writes a policy is `app.applied` with the policy names under `policies` |
@@ -1081,6 +1114,16 @@ What's recorded:
 
 The cluster's own actions (a fault expiring, an expired token being swept)
 are recorded as `system`.
+
+A one-shot `relish exec -o json` is one `app.exec` record. A session (`relish
+exec` at a terminal) is two, written by the node the command runs on:
+`app.exec_session_started` when the command starts and
+`app.exec_session_ended` when it's over. Both name the `instance`, the
+`command` (as a JSON list) and whether it had a terminal (`tty`); the end adds
+the `outcome` (`exited with code 0`, `client disconnected`, `idle for 30
+minutes`, `token revoked or expired`), the `exit_code` and how long it lasted
+(`duration_seconds`). What went through the session, typed or printed, is never
+recorded.
 
 Every record's `principal_kind` says what kind of principal acted, and the
 table's `KIND` column shows it:
@@ -1104,8 +1147,9 @@ A proposal's apply writes the same records as the direct command would:
 by what happened to the app. They're attributed to whoever approved it (a
 person, or `policy:<name>` as `policy`), and they also carry the proposal's
 facts: `proposal`, `kind`, `author`, `author_kind`, `reason` and
-`approved_by`. An undo writes them too, with `undo` set. So "which agent made
-this change, and why" has its answer in the change's own record, and
+`approved_by`. An undo writes them too, with `undo` set. An approved
+`clear_fault` proposal writes `fault.cleared` with the same facts. So "which
+agent made this change, and why" has its answer in the change's own record, and
 `--proposal 17` finds the proposal's records and every app record it wrote.
 The table shows it on a line of its own, with the reason marked as the
 author's words, which nothing has checked:

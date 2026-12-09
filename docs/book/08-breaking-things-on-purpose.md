@@ -86,6 +86,60 @@ Each door leaves a mark in the audit log, too. A clear is someone's request, so 
 
 The registry is wrapped in `Arc<tokio::sync::Mutex<FaultRegistry>>` because the agent event loop and the expiry background task both need access. We use `tokio::sync::Mutex`, not `std::sync::Mutex`. In async code, a standard mutex can block the tokio runtime if the lock is held across an `.await` point. The tokio mutex yields instead.
 
+### When, and why?
+
+Picture an agent, or a person, coming to a cluster at three in the morning. Checkout is slow, and `relish fault list` shows a 200 ms delay on `checkout` with 47 minutes left. Is that tonight's game day, or something somebody forgot last Tuesday? For a long time the list couldn't say. It had the fault's id, type, target and remaining seconds, and the when and why lived only in the `fault.injected` event. The events ring keeps the last 1,024 events, and on a busy node a fault outlives its event within the hour.
+
+So the fault carries them itself. `FaultRule` already had `duration_ns` and the caller's `reason`; what it lacked was a start time anyone could read. `activated_at_ns` is the monotonic clock, which counts from boot (it has to, since the eBPF programs compare against `bpf_ktime_get_ns()`), and "41,023 seconds after boot" means nothing to a person. So `FaultRule::new` also reads the wall clock:
+
+```rust
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
+}
+```
+
+`SystemTime` is Rust's wall clock and `Instant` its monotonic one, and the type system keeps them apart: you can't subtract an `Instant` from a `SystemTime`. `duration_since` returns a `Result`, because a clock set before 1970 would make the answer negative, and a `Duration` can't be. We map that to zero. The monotonic clock still decides when the fault expires; the wall clock is only for showing.
+
+`FaultSummary`, what the list API returns, gains three fields:
+
+```rust
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub started_at_unix_secs: Option<u64>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub duration_secs: Option<u64>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub reason: Option<String>,
+```
+
+`#[serde(default)]` lets a summary without them still deserialise (to `None`), and `skip_serializing_if` leaves them out of the JSON rather than writing `null`. The summary already had the target's `namespace`, so the table now shows it too. In `From<&FaultRule>`, `(rule.started_at_unix_secs > 0).then_some(rule.started_at_unix_secs)` turns the zero a broken clock gives into `None`: `bool::then_some(value)` is `Some(value)` when the bool is true and `None` otherwise.
+
+Does that need a compatibility bump? The registry is in memory, never on disk and never in Raft, and `FaultSummary` crosses the wire only as the JSON of the fault list and of a routed injection, which ignores fields it doesn't know. The one fault type in Raft, the node-fault reservation, holds a `FaultRequest`, and that already had its `reason`. So no.
+
+The reason gets a cap, 256 characters, because it now rides in every fault listing, in the audit record and, for a node fault, in the council's reservation. `check_fault_reason` counts with `reason.chars().count()`, not `reason.len()`: `len()` is the length in bytes of the UTF-8 encoding, so "é" is two, and a byte cap would give someone writing in Polish or Japanese a shorter limit than someone writing in English. The CLI checks it while parsing (`#[arg(long, value_parser = parse_reason)]`, so clap reports a long reason the way it reports a malformed number), the API checks it before routing anything, and `apply_fault_locally` checks it again for a fault a peer forwarded. A scenario step's description becomes its fault's reason, so a scenario with a longer description is refused before its first step runs.
+
+`a_fault_keeps_its_start_and_reason_after_the_events_ring_wraps` is the test the whole change exists for. It injects a fault, records 1,025 more events so the injection falls off the ring, checks that it has, and then reads the fault list and finds the start time, duration, reason and namespace still there.
+
+### The fault on the app it hurts
+
+A fault list that answers "when and why" is only useful to someone who thinks to read it. Back at three in the morning, the agent asked about slow checkout runs `relish wtf --app checkout`, because the scoped diagnosis of the slow app is where anyone looks first. And until 0.3.6 that diagnosis never mentioned a fault at all. `diagnose` ran `check_faults` only `if inputs.app.is_none()`, alongside the cluster-wide checks such as the council and the disks, so `--app` hid the one thing that explained the symptom (#2841). The unscoped `wtf` did report it, as a cluster-wide `active-faults` warning, "what you see may be a drill", and left the reader to connect fault 4 to the app it was slowing (#2842).
+
+The fix has two halves. First, `check_faults` moved out of the unscoped block and runs for every diagnosis, keeping, under `--app web`, the faults whose target or `--from` caller is `web` in `web`'s namespace. Scope only filters: a kill on an unrelated app stays out. Second, each app a fault acts on gets a finding of its own, `fault-on-app`, in one sentence a person can read aloud:
+
+```text
+calls from web to api are delayed 300 ms by fault 4, injected by dana at 2026-12-09T07:00:00Z, for 30 m (20 m left)
+```
+
+A delay from `web` to `api` lands on both apps, since the caller sees the slowness and the target is where it was injected. The caller isn't a field of the fault summary; it's part of the fault type Smoker prints, `delay 300ms from web`, so `collect.rs` reads it back with `rsplit_once(" from ")`, and only for a `delay` or a `partition`, the two faults `--from` applies to. `council-partition from node-1,node-2` also has a "from", and its "source" is a list of nodes. Matching on the kind first keeps that out.
+
+Where the app also has a symptom finding, the fault becomes its `cause`, exactly the way a dead node became the cause of the apps it stranded in Chapter 19. A second pass, `relate_to_faults` in `src/relish/wtf/causes.rs`, runs after the checks. It only links what the fault could have done: a `kill` explains a crash loop, missing replicas or no backends; a `cpu` fault explains throttling; any fault explains an alert. A delay doesn't make an app unschedulable, so an unschedulable app keeps no cause, and a finding a dead node already explains keeps the node. The table of which fault explains what is a `match` on the fault's first word returning a `&'static [&'static str]`: a slice of string literals that lives for the whole program, so the function can hand it out without allocating.
+
+The reason stays out of those sentences. Whoever injected the fault wrote it, and a finding's title is something an agent reads as the cluster's own words. So the reason travels in the fault evidence and in `relish agent context`'s faults, wrapped as untrusted text with origin `fault_reason`, and the `relish status` line, which a person reads, quotes it.
+
+The tests are the issues' own: `a_scoped_diagnosis_keeps_the_faults_on_its_app_and_its_calls` injects a delay from `web` to `api` and a kill on `billing`, and checks `--app web` reports the first and not the second; `a_kill_on_api_is_the_cause_of_its_crash_loop` checks the crash loop names `fault-on-app` as its cause; `a_fault_names_no_cause_it_cant_explain` checks the delay leaves an unschedulable app alone.
+
 ## Process faults: the easy ones
 
 The simplest faults are process signals.

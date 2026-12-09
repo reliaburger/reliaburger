@@ -43,7 +43,7 @@ Relish can target any node in the cluster. It doesn't need to know which node is
 The `relish exec` command requires the Bun agent running on the target node. Bun handles:
 
 - Container namespace entry for `exec` (entering the container's PID, mount, and network namespaces) and running the command there.
-- Streaming the exec session's stdin/stdout/stderr over the API connection.
+- Streaming the exec session's stdin/stdout/stderr over the API connection: a WebSocket on `GET /v1/ws/exec/{app}/{namespace}` (#710; protocol under "Interactive Commands" below).
 
 The `exec --debug`, `exec --privileged` and `exec --node` variants (debug containers, firewall bypass, host-level execution) are **not yet implemented**.
 
@@ -172,7 +172,7 @@ The API client is a thin wrapper around `reqwest` configured with:
 - **HTTP or HTTPS** to the Bun agent. With `--ca-cert` (or `RELIABURGER_CA_CERT`) the client trusts the cluster root CA and uses HTTPS; otherwise it talks plaintext HTTP to the local agent. There is no client-certificate file on disk.
 - **Token authentication** via a `Bearer <token>` header from `--token` or `RELIABURGER_TOKEN`.
 - **Endpoint:** `--endpoint` / `RELIABURGER_ENDPOINT` first, then the laptop cluster's saved context, then `http://127.0.0.1:9117` (manual 13). There is no automatic multi-node endpoint discovery.
-- **Plain HTTP for streams:** `relish logs -f` reads a streamed HTTP response, and `exec` is a plain `POST /v1/exec/{app}/{namespace}`.
+- **Plain HTTP for streams, a WebSocket for exec:** `relish logs -f` reads a streamed HTTP response. `relish exec` at a terminal opens a WebSocket (`GET /v1/ws/exec/{app}/{namespace}`), since a session sends as well as receives; `relish -o json exec` is a plain `POST /v1/exec/{app}/{namespace}`.
 - **No automatic retries** on ordinary requests. A few calls retry a specific answer themselves (a fault clear retries a 504 within a budget, for example), and write calls that take an `Idempotency-Key` are safe for the caller to repeat.
 - **Request timeout:** 300 s for a request that answers in one go, and for the wait until a streaming response starts. Once it streams (`relish logs -f`, the apply and rollback progress streams), a response ends after 60 s of silence, and the agent sends an SSE keep-alive comment every 15 s. A deploy's progress stream also stops after 30 minutes, with an error saying the deploy may still be running.
 
@@ -565,6 +565,7 @@ relish status --check               # Exit 1 on DEGRADED, 2 on DOWN; no answer: 
 relish apps                         # One row per app (state, ready, restarts, nodes, age), problems first
 relish apps <app>                   # That app's instances (node, state, PID, restarts, age) and why any isn't running
 relish apps --instances             # Every instance of every app
+relish apps <app> --spec            # The spec the cluster runs, env values and secrets redacted (#2792)
 relish apps --namespace <ns> --unhealthy --node <node>  # Narrow the list
 relish apply <path>                 # Apply a TOML config file or directory
 relish apply -f <path-or-https-url> # Same; also takes Kubernetes YAML (imported in memory)
@@ -898,6 +899,18 @@ APP NAMESPACE STATE PID RESTARTS AGE`, then the same reasons in full), and
 answer is a warning on stderr. `-o json` prints the rows, or with `NAME` or
 `--instances` the instance records.
 
+`relish apps NAME --spec` prints the app's spec instead (#2792), from `GET
+/v1/apps/{app}/{namespace}/spec` (#1322), which any token may read: the spec
+the cluster runs, as the TOML `relish apply` reads, and the declared one when
+it differs, under a comment that counts the values left out. Every env value
+except a provider reference, every inline config file and every secret the
+redaction rules find in a command line reads `[redacted]`; the leader redacts
+before it answers. `-o json` prints the API's answer, whose `redacted` lists
+each path. `relish agent spec NAME` is the same read in the agent envelope.
+It exists because a read-only agent asked about an app's configuration had no
+command for it, and reached for `relish exec APP -- env`, which a read-only
+token can't run.
+
 **`relish nodes`**
 
 One row per node: `NODE ADDRESS STATE COUNCIL LEADER VERSION CPU MEM DISK
@@ -1142,8 +1155,11 @@ time-filtered record.
 
 **`relish path <app> --to <app|host> [--count N]`**
 
-End-to-end connectivity diagnosis. Relish finds a running source instance and
-calls `POST /v1/path` on that node. Bun runs only fixed probe scripts; request
+End-to-end connectivity diagnosis. Relish finds a node with a running source
+instance, by the rule `relish exec` and `relish port-forward` share (the node
+it's connected to when that node runs one, and otherwise the lowest-named node
+that does; `relish::node_choice`, #2682), and calls `POST /v1/path` on that
+node. Bun runs only fixed probe scripts; request
 values become positional arguments and never shell syntax. The source image
 must provide a POSIX `sh`, `nslookup` and `nc` for every observation to run.
 The response (schema version 2) contains five steps:
@@ -1234,6 +1250,38 @@ contract with separate `critical`, `warnings`, `unknown`, and `ok` lists.
 
 The key differentiator: `wtf` doesn't just enumerate problems. It correlates them with recent events, identifies likely root causes, and suggests specific remediation. For example, it links a crashlooping app to a recent deploy and shows the relevant log line, saving the operator from running `logs`, `events`, and `history` separately.
 
+Findings that share a cause say so rather than stand side by side (#2809).
+When a node is dead or suspect, every app finding that follows from it
+(`replicas-unknown`, `unschedulable`, `under-replicated`, `volume-home-away`,
+`no-backends` for an app with a placement on that node) keeps its id and
+gains a `cause`: the
+`node-dead` finding's id and resource, and a `relation` (`pinned` when the
+scheduler's reason is that no live node has the app's required labels,
+`no_other_placement` for any other reason, `volume_home`, or
+`awaiting_replacement` when the scheduler hasn't given up yet). Its details
+end with a sentence naming the node, and its suggestion starts with the
+node, except `replicas-unknown`'s (#2826), which name it already. The `node-dead` finding lists the apps in `strands`. Within each
+severity, a finding with a cause sorts after every finding without one, so
+the node outranks its symptoms. The pass (`src/relish/wtf/causes.rs`) runs
+after every check, over their findings, and reads the scheduler's
+`Unschedulable` value rather than its sentence. It sits outside
+`diagnose.rs` so each finding id stays in exactly one function there, which
+is how `relish agent explain` finds where an id is decided. `relish agent diagnose` carries `cause` and `strands` on each
+finding, gives a caused finding `relish nodes --unhealthy` as its first next
+step, and starts the answer's `next` with the node that causes the most.
+
+The agent answers that carry text an app wrote (`relish agent logs`,
+`timeline`, `context` and `diagnose`) replace its IP addresses after its
+secrets (#2810). One `Redactor` per answer maps each address to the name of
+the cluster node it belongs to (from `/v1/cluster/nodes`, gossip and API
+addresses; an address two nodes share isn't mapped) or to a per-answer alias,
+`ipv4-N` or `ipv6-N`. Loopback and unspecified addresses stay. Each answer
+reports a `redactions` map of rule to count: the secret rules, and
+`ipv4_address`, `ipv6_address` and `node_address`, as the report's manifest
+names them. The detector is the one `relish agent report` uses, so the
+two agree on what an address is. The human `relish logs` and `relish
+timeline` show addresses unchanged.
+
 `--app <app>` scopes the check to a single app for deeper, faster diagnosis. `--watch` runs continuously with 30-second refresh -- useful during deploys or incidents.
 
 Exit codes: 0 (all observed checks OK), 1 (criticals found), 3 (warnings or
@@ -1304,24 +1352,133 @@ DONE TOTAL`. A member that didn't answer is a `warning: history incomplete: …`
 line on stderr, so `-o json` stays parseable. Scale events, restarts, alerts
 and actors, and `--since`, are **planned — not yet implemented**.
 
+**`relish agent report`**
+
+Drafts a redacted bug report for a human to post; it never posts. The
+`relish agent` commands are specified in the manual's agent chapter, which
+`relish agent guide` prints; what follows is the report's shape.
+
+- **Out:** `issue.md` (one `###` section per field of the agent-drafted issue
+  form), `bundle.json` (the redacted evidence) and `MANIFEST.json` (every
+  item, its size, and each redaction rule's count), written into `--out`,
+  which must be new or empty. `--out -` writes nothing and returns the three
+  in the envelope as `data.draft` (#2794).
+- **Evidence:** `--evidence FILE` (`-` is standard input, refused when it's a
+  terminal), and `--collect logs=APP | diagnose[=APP] | timeline=APP`, which
+  runs that read-only `relish agent` command in the same process, against the
+  cluster, and redacts its envelope like a file (#2793). `logs=APP` keeps the
+  app's log lines; every other workload log line stays out without
+  `--include-logs`. `--namespace` names the apps' namespace.
+- **Network:** only `--collect`'s read-only cluster requests. Nothing goes to
+  GitHub: the `gh` search and post commands are `next` steps, and the post is
+  `read_only: false`.
+- **Over MCP:** a tool with `out` pinned to `-`, and no `evidence`, `patch`
+  or `@file` text (`tools::NARROWED`), so it reads and writes no local file.
+
 #### Interactive Commands
 
-**`relish exec <app> <cmd...>`**
+**`relish exec [-i] [-t] [--instance NAME] <app> [--] <cmd...>`**
 
-Runs a command once inside a running instance of an app, on the node that runs
-it, which enters the container's namespaces and executes it. Takes a **bare app
-name** and the command as trailing arguments (no `--` separator is required);
-`--namespace` scopes the lookup.
+Runs a command inside a running instance of an app, on the node that runs
+it, which enters the container's namespaces (or, for a host app, the app's
+own environment) and executes it. Takes a **bare app name** and the command
+as trailing arguments, and at least one is required (a usage error
+otherwise). No `--` separator is required, but until the command's first
+word a flag is still relish's (`relish exec web -i cat`); after `--`, or
+after that first word, everything belongs to the command. `--namespace`
+scopes the lookup.
 
-It is one-shot: no stdin and no terminal, and the output comes back when the
-command ends (D34). `POST /v1/exec/{app}/{namespace}` answers `200` with
-`{"output", "exit_code"}` whatever the code, and relish exits with that code.
-Only failing to run the command is an HTTP error: `404` when no instance is
-running, `504` when it outlives its limit, `500` otherwise. The limit is the
-body's optional `timeout_seconds`, held between 1 s and five minutes; without
-one it's five minutes, which is what `relish exec` gets. `relish test` asks
-for at most 55 s (#2128).
-Interactive, streaming exec is #710 (0.4.0).
+**Which instance.** `--instance NAME` names one: its id, the id without its
+namespace (`web-0`) or the ordinal (`0`), matched by port-forward's
+`names_instance`. Without it, relish uses the
+node it's connected to when that node runs a running instance of the app,
+and otherwise the lowest-named node that does, and takes the lowest running
+instance id there (#2682). The request carries the name either way, so the
+node runs it in exactly that instance or answers `404`. A session prints
+`exec: INSTANCE on NODE` to stderr before it opens, so the line never lands in
+the command's stdout or in the raw-mode terminal; `-o json` carries `instance`
+and `node` in `data`. The node's name comes from the entry node's
+`GET /v1/version` (`node`), or from the node list for another node. When no
+reachable node runs a match, relish answers `404` itself, saying so and
+pointing at `relish apps APP --namespace NS`.
+
+**One-shot (`-o json`, and agents).** `POST /v1/exec/{app}/{namespace}` with
+`{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`
+with `{"output", "exit_code"}` whatever the code, and relish exits with that
+code (D34). Only failing to run the command is an HTTP error: `404` when this
+node runs no running instance (the message names the node, then the nodes the
+app is placed on or that it's stopped, from its copy of the desired state,
+#2764), `504` when it outlives its limit, `500` otherwise. The
+limit is `timeout_seconds`, held between 1 s and five minutes; without one it's
+five minutes. `relish test` asks for at most 55 s (#2128). The MCP server and
+`relish agent` use this path, and `relish -o json exec` refuses `-i` and `-t`.
+Both paths need a Deployer token with the `exec` permission on the app, which
+`relish exec --help` says, pointing a read-only caller at `relish apps NAME
+--spec` for the app's configuration.
+
+**A session (a person at a terminal, #710).** `relish exec` without `-o`
+opens a WebSocket:
+
+```text
+GET /v1/ws/exec/web/default?command=sh&command=-c&command=ls&stdin=true&tty=true&rows=24&cols=80&instance=default__web-0
+```
+
+`command` repeats once per argument, in order (32 KiB in all). `stdin` and
+`tty` default to false; `rows` and `cols` (default 24 by 80, each held to
+1–1000) only matter with `tty`; `instance` is as above. An unknown parameter is
+a `400`. The node checks exactly what a one-shot exec checks (Deployer role,
+the token's scope, the `exec` permission) and starts the command **before**
+it upgrades, so a refusal is a `403`, an unknown app a `404`, a node already
+running 16 sessions a `429`, all as ordinary HTTP answers.
+
+Once upgraded, the socket carries two kinds of message:
+
+| Direction | Message | Meaning |
+|---|---|---|
+| client → node | binary, first byte `0` | stdin bytes |
+| client → node | text `{"type":"resize","rows":R,"cols":C}` | the terminal's new size |
+| client → node | text `{"type":"stdin_eof"}` | no more stdin; closes the command's stdin (ignored with a terminal, where Ctrl-D is a byte) |
+| node → client | text `{"type":"started","instance":I,"node":N}` | first message: where the command runs |
+| node → client | binary, first byte `1` | stdout bytes (the terminal's output with `tty`) |
+| node → client | binary, first byte `2` | stderr bytes (never with `tty`) |
+| node → client | text `{"type":"exit","code":C}` | the command exited, after all its output; `code` is `null` when a signal killed it |
+| node → client | text `{"type":"error","message":M}` | the session failed or the node ended it; the command has been killed |
+
+Control messages are a tagged serde enum (`bun::exec_wire::ClientControl`
+and `ServerControl`) that refuses unknown types and fields. The node sends
+`started`, then output as the command writes it, then exactly one `exit` or
+`error`, then closes. A client closing the socket, or going away, ends the
+session and the node kills the command. So do 30 minutes with no input and
+no output, and the token that opened the session being revoked or expiring
+(`error` says which). Every queue between the command and the socket is
+bounded: a client that doesn't read stops the command at its next write, and
+a command that doesn't read stops the client's input at the socket. A
+client's message holds at most 64 KiB (`exec_wire::MAX_CLIENT_MESSAGE`;
+relish sends stdin in 16 KiB chunks), and a bigger one ends the session.
+The node writes to the socket from a task of its own, so a client that stops
+reading can't keep the session from noticing its idle timeout or a revoked
+token; relish likewise sends stdin from its own future and never stops
+reading output while its input waits.
+
+Relish copies stdout and stderr to its own, exits with the command's code (`1`
+when a signal killed it, with a line saying so), and with `-t` and `-i` puts
+the local terminal in raw mode for the session, restoring it on every way
+out. Without `-t`, Ctrl-C closes the session and relish exits `130`. `-t`
+needs stdin to be a terminal. Window-size changes (SIGWINCH) become `resize`
+messages.
+
+Through the node relay, a session is `GET
+/v1/nodes/{node}/relay/v1/ws/exec/{app}/{namespace}?...`, carried by the
+relay's streaming half that `relish port-forward` uses too
+(`bun/api/stream_relay.rs`): it repeats the handshake to the target under
+the caller's own credential (extensions dropped) and copies bytes both ways
+until either side closes. The target does every check and audits the
+session.
+
+Each session writes two audit records on the node that runs it,
+`app.exec_session_started` and `app.exec_session_ended`, with the principal,
+app, namespace, instance, command and, at the end, how it ended and its exit
+code; never what crossed the socket.
 
 The `--debug`, `--privileged` and `--node` variants are **Status: planned — not
 yet implemented.** `exec` runs a command in the app's own container only; there
@@ -1522,7 +1679,8 @@ green skip. Full profiles fail on a skipped required case, any `Fail`, any
 `Unknown`, or unconfirmed cleanup.
 
 A node's `POST /v1/exec` runs only in that node's own instances, and answers
-`404` ("app … not found in namespace …") for an app that runs on another node.
+`404` ("no running instance of app … in namespace … on node …", then the nodes
+the app is placed on) for an app that runs on another node (#2764).
 So a case that execs into a workload never sends it to the entry node blindly:
 it finds the node running the instance from each node's `/v1/status`
 (`TestContext::node_running`, or `exec_in_workload`, which does both) and execs

@@ -61,8 +61,8 @@ pub enum PatchCommand {
         /// The directory to create; it must not exist or be empty.
         dir: PathBuf,
     },
-    /// Build the workspace: `relish` for this machine, `bun` and a Linux
-    /// `relish` for the nodes (in the build VM on macOS). Both by default.
+    /// Build the workspace's `relish` for this machine and `bun` for the
+    /// nodes (in the build VM on macOS).
     Build {
         /// The workspace `init` made.
         dir: PathBuf,
@@ -105,8 +105,8 @@ pub enum PatchCommand {
         /// The workspace `init` made.
         dir: PathBuf,
     },
-    /// Apply a unified diff to the workspace, matching each hunk by its
-    /// lines rather than its header's counts. All or nothing.
+    /// Apply a unified diff to the workspace, all or nothing, matching hunks
+    /// by their lines.
     Apply {
         /// The workspace `init` made.
         dir: PathBuf,
@@ -118,7 +118,6 @@ pub enum PatchCommand {
         check: bool,
     },
     /// Remove the workspace's throwaway cluster, or every one with `--all`.
-    /// The workspace and its source stay.
     Destroy {
         /// The workspace whose cluster to remove.
         #[arg(required_unless_present = "all", conflicts_with = "all")]

@@ -1120,9 +1120,9 @@ functions, one per kind of change:
   owner, whatever the old spec said.
 - **Reads.** `GET /v1/diagnostics/apps` carries `owner`, and a policy sees it
   as `app.owner`. `GET /v1/apps/{app}/{namespace}/spec` reads one app's spec
-  back, as run and as declared, with every env value, config file content and
-  recognisable secret redacted on the leader before it answers
-  (`bun::spec_read`, #1322). `GET /v1/events` trims each node's events to a
+  back, as run and as declared, with every secret-looking env value, config
+  file content and recognisable secret redacted on the leader before it
+  answers, and plain config shown (`bun::spec_read`, #1322, #2857). `GET /v1/events` trims each node's events to a
   scoped token's namespaces before the merge takes the newest `limit`. The JSON a controller reads and writes is documented in the
   manual's "Writing a controller" chapter and pinned by
   `src/bun/api/contract_tests.rs`.

@@ -3,8 +3,9 @@
 //! Every command here prints one JSON document on stdout, the
 //! `relish.agent/v1` [`Envelope`], within a byte budget, and exits with a
 //! code that says only whether it answered. None of them is interactive: no
-//! prompt, no TUI, no stdin. `-o` is accepted and ignored, because there is
-//! only one format.
+//! prompt and no TUI, and only `report --evidence -` reads stdin, which it
+//! refuses when stdin is a terminal. `-o` is accepted and ignored, because
+//! there is only one format.
 //!
 //! This module holds the contract ([`envelope`], [`budget`], and
 //! [`untrusted`] for text a workload wrote), the first two commands,
@@ -26,9 +27,11 @@ pub mod logs;
 pub mod manual;
 pub mod patch;
 pub mod propose;
+pub mod redaction;
 pub mod report;
 pub mod setup;
 pub mod source;
+pub mod spec;
 pub mod timeline;
 pub mod untrusted;
 pub mod upgrade_check;
@@ -81,15 +84,18 @@ pub enum AgentCommand {
     },
     /// The source this binary was built from: search it, read it, extract it.
     Source(source::SourceOptions),
-    /// An app's recent log lines, newest kept, each wrapped as untrusted.
+    /// An app's newest log lines, as untrusted text: usually why it fails.
     Logs(logs::LogsArgs),
+    /// An app's settings, labels and resources, declared and running,
+    /// secrets redacted.
+    Spec(spec::SpecArgs),
     /// The manual compiled into this binary: search it, show a section.
     Manual {
         #[command(subcommand)]
         command: manual::ManualCommand,
     },
-    /// The first call: `relish status`'s screen and summary, findings,
-    /// unknowns, active faults and the newest events, in one bounded answer.
+    /// Start here: the cluster's status and findings, each with its nodes,
+    /// first error line and the command that answers it.
     Context(context::ContextArgs),
     /// Every finding with its evidence, read-only next steps, and pointers
     /// into the manual and the source.
@@ -106,6 +112,7 @@ pub enum AgentCommand {
     /// `verified`, `mismatch` or `unknown`.
     Verify(verify::VerifyArgs),
     /// Draft a redacted bug report for a human to post. Never posts.
+    #[command(after_help = "A text flag starting with @ is read from that file, as curl does.")]
     Report(Box<report::ReportArgs>),
     /// Build, test and try a fix on a throwaway cluster.
     Patch(patch::PatchOptions),
@@ -114,8 +121,8 @@ pub enum AgentCommand {
     Setup(setup::SetupOptions),
     /// Take, renew or release a lease on an app or a namespace.
     Lease(lease::LeaseOptions),
-    /// Propose a change for a person to approve: apply, scale, rollback,
-    /// stop or delete. Shows the summary, blast radius and undo command.
+    /// Propose a change for a person to approve, with its blast radius and
+    /// undo command.
     Propose(propose::ProposeArgs),
     /// Proposals you can see, newest first; one when given its number.
     Proposals(propose::ProposalsArgs),
@@ -159,8 +166,10 @@ impl AgentCommand {
             AgentCommand::Guide(_)
             | AgentCommand::Version
             | AgentCommand::Schema { .. }
-            | AgentCommand::Manual { .. }
-            | AgentCommand::Report(_) => ClusterUse::None,
+            | AgentCommand::Manual { .. } => ClusterUse::None,
+            // `--collect` reads the cluster; otherwise a report reads only
+            // what it's given.
+            AgentCommand::Report(args) if args.collect.is_empty() => ClusterUse::None,
             // A finding id or `--rules` reads only this binary; a decision
             // question reads the cluster's records.
             AgentCommand::Explain(args)
@@ -172,12 +181,14 @@ impl AgentCommand {
             // Which commit the nodes run, beside the bundle's own.
             AgentCommand::Source(_) => ClusterUse::Optional,
             AgentCommand::Logs(_)
+            | AgentCommand::Spec(_)
             | AgentCommand::Context(_)
             | AgentCommand::Diagnose(_)
             | AgentCommand::Explain(_)
             | AgentCommand::Timeline(_)
             | AgentCommand::UpgradeCheck(_)
             | AgentCommand::Verify(_)
+            | AgentCommand::Report(_)
             | AgentCommand::Patch(_)
             | AgentCommand::Setup(_)
             | AgentCommand::Lease(_)
@@ -204,6 +215,7 @@ impl AgentCommand {
             AgentCommand::Schema { .. } => CommandName::Schema,
             AgentCommand::Source(options) => options.command.name(),
             AgentCommand::Logs(_) => CommandName::Logs,
+            AgentCommand::Spec(_) => CommandName::Spec,
             AgentCommand::Manual { command } => command.name(),
             AgentCommand::Context(_) => CommandName::Context,
             AgentCommand::Diagnose(_) => CommandName::Diagnose,
@@ -262,6 +274,7 @@ pub async fn run(options: &AgentOptions, rerun: &str) -> Rendered {
         ),
         AgentCommand::Source(source) => source::run(source, max_bytes, rerun).await,
         AgentCommand::Logs(args) => logs::run(args, max_bytes, rerun).await,
+        AgentCommand::Spec(args) => spec::run(args, max_bytes, rerun).await,
         AgentCommand::Manual { command } => manual::run(command, max_bytes, rerun),
         AgentCommand::Context(args) => context::run(args, max_bytes, rerun).await,
         AgentCommand::Diagnose(args) => diagnose::run_diagnose(args, max_bytes, rerun).await,
@@ -269,7 +282,7 @@ pub async fn run(options: &AgentOptions, rerun: &str) -> Rendered {
         AgentCommand::Timeline(args) => timeline::run(args, max_bytes, rerun).await,
         AgentCommand::UpgradeCheck(args) => upgrade_check::run(args, max_bytes, rerun).await,
         AgentCommand::Verify(args) => verify::run(args, max_bytes, rerun).await,
-        AgentCommand::Report(args) => report::run(args, max_bytes, rerun),
+        AgentCommand::Report(args) => report::run(args, max_bytes, rerun).await,
         AgentCommand::Patch(patch) => patch::run(patch, max_bytes, rerun).await,
         AgentCommand::Setup(setup) => setup::run(setup, max_bytes, rerun).await,
         AgentCommand::Lease(lease) => lease::run(lease, max_bytes, rerun).await,
@@ -366,6 +379,7 @@ pub fn data_schema(command: CommandName) -> Option<Value> {
         CommandName::SourceShow => Some(schema_of::<source::ShowData>()),
         CommandName::SourceExtract => Some(schema_of::<source::ExtractData>()),
         CommandName::Logs => Some(schema_of::<logs::LogsData>()),
+        CommandName::Spec => Some(schema_of::<spec::SpecData>()),
         CommandName::ManualSearch => Some(schema_of::<manual::SearchData>()),
         CommandName::ManualShow => Some(schema_of::<manual::ShowData>()),
         CommandName::Context => Some(schema_of::<context::ContextData>()),
@@ -392,6 +406,7 @@ pub fn data_schema(command: CommandName) -> Option<Value> {
         CommandName::Proposals => Some(schema_of::<propose::ProposalsData>()),
         CommandName::Status => Some(schema_of::<crate::relish::status_cmd::StatusData>()),
         CommandName::Apply => Some(schema_of::<crate::relish::apply_wait::ApplyWaitData>()),
+        CommandName::Exec => Some(schema_of::<crate::relish::commands::ExecReport<'static>>()),
         CommandName::SetupRemove => Some(schema_of::<
             crate::relish::quickstart::server_removal::RemoveData,
         >()),
@@ -657,15 +672,16 @@ mod tests {
         // `context` and `diagnose` arrived; `schema <command>` is the
         // bounded call, and the test below holds each one to the default.
         // The whole schema passed 128 KiB when 0.2.8's timeline, verify,
-        // leases and proposals met on the train.
+        // leases and proposals met on the train, and 192 KiB when #2837's
+        // `spec` met the train's `exec` and the fault findings (#2843).
         let rendered = run(
-            &parse("agent schema --max-bytes 196608").unwrap(),
+            &parse("agent schema --max-bytes 204800").unwrap(),
             "relish agent schema",
         )
         .await;
         assert_eq!(rendered.exit, ExitStatus::Answered);
         let value = json_of(&rendered);
-        assert_eq!(value["truncated"], false, "the whole schema fits 192 KiB");
+        assert_eq!(value["truncated"], false, "the whole schema fits 200 KiB");
         let names: Vec<&str> = value["data"]["commands"]
             .as_array()
             .unwrap()
@@ -684,6 +700,7 @@ mod tests {
                 "source show",
                 "source extract",
                 "logs",
+                "spec",
                 "manual search",
                 "manual show",
                 "context",
@@ -710,6 +727,7 @@ mod tests {
                 "undo",
                 "status",
                 "apply",
+                "exec",
                 "setup remove",
             ]
         );

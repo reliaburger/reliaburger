@@ -12,18 +12,19 @@
       "tools": [
         "guide",
         "version",
-        "schema",
         "source_version",
         "source_tree",
         "source_grep",
         "source_show",
         "logs",
+        "spec",
         "manual_search",
         "manual_show",
         "context",
         "diagnose",
         "explain",
-        "timeline"
+        "timeline",
+        "report"
       ],
       "transport": "stdio"
     }
