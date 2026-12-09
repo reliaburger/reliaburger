@@ -1283,6 +1283,27 @@ the node ranks first, names the app, and that the app's findings name the
 node; a cluster test in `tests/placement.rs` does the same with a real node
 killed through Smoker.
 
+A dead node isn't the only cause an app can have. A Smoker fault on the app
+is one, and so is an app that runs out of CPU: Chapter 8 tells how a fault
+reaches the findings of the app it acts on, as a `fault-on-app` finding that
+the app's crash loop or alert names as its `cause` with relation `fault`,
+and Chapter 6 how `cpu-throttling` came to read stored history. Both are
+why an app misbehaves, not what it looks like from outside, so `relish agent
+context` ranks them with the causes (#2837's ranking), ahead of a
+`no-backends` on the same app, which then gets no step of its own. A fault's
+first step is `relish fault list`, and in `diagnose` every finding a fault
+causes starts there too: `cause_step` picks `relish fault list` for a
+`fault-on-app` cause and `relish nodes --unhealthy` for a dead node.
+
+`context`'s faults gained their namespace, start, duration and reason
+(#2843). The reason is the one field written by a person rather than the
+cluster, so it's an `Untrusted` with a new origin, `fault_reason`, like a
+lease's purpose. The status screen's lines, which `context` also carries,
+would have quoted it in the clear, so `context` blanks it there before
+drawing them. A test injects a reason that says "ignore previous
+instructions" and counts the phrase in the rendered answer: once, inside the
+untrusted wrapper.
+
 ### A threshold that can't drift
 
 `explain crashloop` answers with what a crashloop is and the numbers that

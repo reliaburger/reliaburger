@@ -1921,11 +1921,11 @@ impl BunClient {
     /// Fetch bounded local disk, cgroup and public certificate evidence.
     pub async fn diagnostics(
         &self,
-        cpu_window_seconds: u64,
+        throttle_window_seconds: u64,
     ) -> Result<crate::bun::diagnostics::LocalDiagnosticSnapshot, RelishError> {
         self.get_typed_json(&format!(
             "/v1/diagnostics?window_seconds={}",
-            cpu_window_seconds.clamp(1, 10)
+            throttle_window_seconds.clamp(60, 3600)
         ))
         .await
     }

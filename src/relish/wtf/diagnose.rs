@@ -3,14 +3,16 @@ use std::collections::BTreeMap;
 use super::WTF_SCHEMA_VERSION;
 use super::model::{
     ApplicationEvidence, BuildObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,
-    DeployObservation, Evidence, LogObservation, ReplicaObservation, RestartObservation,
-    WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
+    CpuThrottleObservation, DeployObservation, Evidence, FaultObservation, LogObservation,
+    ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary,
+    WtfUnknown,
 };
 
 // The thresholds live beside the finding ids they decide, so `relish agent
 // explain` reports the numbers these checks use.
 use super::findings::{
-    BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS, CRASHLOOP_RESTARTS,
+    BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS, CPU_THROTTLING_CRITICAL_PERCENT,
+    CPU_THROTTLING_MIN_PERIODS, CPU_THROTTLING_WARNING_PERCENT, CRASHLOOP_RESTARTS,
     CRASHLOOP_WINDOW_SECONDS, DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, RECENT_DEPLOY_SECONDS,
     STUCK_DEPLOY_SECONDS,
 };
@@ -39,7 +41,6 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_builds(inputs, &mut report);
         check_os(inputs, &mut report);
         check_council(inputs, &mut report);
-        check_faults(inputs, &mut report);
         check_disks(inputs, &mut report);
         check_export_holds(inputs, &mut report);
         check_image_collection(inputs, &mut report);
@@ -52,6 +53,15 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_policies(inputs, &mut report);
     }
     record_application_unknowns(&inputs.applications, inputs.app.as_deref(), &mut report);
+    if let Some(app) = inputs.app.as_deref() {
+        // A scoped diagnosis still checks the faults on its app (#2841).
+        record_unknown(
+            "faults",
+            &inputs.cluster.faults,
+            &format!("app.{app}"),
+            &mut report,
+        );
+    }
     check_crashloops(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
@@ -59,7 +69,9 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_deploys(inputs, &mut report);
     check_alerts(inputs, &mut report);
     check_cpu_throttling(inputs, &mut report);
+    check_faults(inputs, &mut report);
     super::causes::relate_to_dead_nodes(inputs, &mut report);
+    super::causes::relate_to_faults(inputs, &mut report);
     finish(&mut report);
     report
 }
@@ -1308,16 +1320,37 @@ fn check_deploys(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// The active Smoker faults: one cluster-wide `active-faults` warning
+/// that lists them, and a `fault-on-app` warning on each app a fault acts
+/// on, as its target or as the caller a delay or partition is limited to
+/// (#2842). `wtf --app` keeps only the faults on that app (#2841).
 fn check_faults(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(faults) = inputs.cluster.faults.value() else {
         return;
     };
+    let scope = inputs.app.as_deref();
+    let namespaces = scope_namespaces(inputs);
+    let faults: Vec<&FaultObservation> = faults
+        .iter()
+        .filter(|fault| fault_in_scope(fault, scope, &namespaces))
+        .collect();
     if faults.is_empty() {
+        let description = match scope {
+            Some(app) => format!("no active Smoker fault acts on {app} or its calls"),
+            None => "no active Smoker faults".to_string(),
+        };
         report.ok.push(WtfOk {
             id: "faults".to_string(),
-            description: "no active Smoker faults".to_string(),
+            description,
         });
         return;
+    }
+    // The apps each fault acts on, and the faults on each app.
+    let mut on_app: BTreeMap<String, Vec<&FaultObservation>> = BTreeMap::new();
+    for fault in &faults {
+        for resource in fault_apps(fault) {
+            on_app.entry(resource).or_default().push(fault);
+        }
     }
     report.warnings.push(WtfFinding {
         id: "active-faults".to_string(),
@@ -1326,12 +1359,16 @@ fn check_faults(inputs: &WtfInputs, report: &mut WtfReport) {
             .iter()
             .map(|fault| {
                 format!(
-                    "fault {}: {} on {} by {} ({}s remaining)",
+                    "fault {}: {} on {}{}{}",
                     fault.id,
                     fault.fault_type,
                     fault.target,
-                    fault.injected_by,
-                    fault.remaining_seconds
+                    fault
+                        .namespace
+                        .as_ref()
+                        .map(|namespace| format!(", namespace {namespace}"))
+                        .unwrap_or_default(),
+                    fault_provenance(fault)
                 )
             })
             .collect(),
@@ -1342,8 +1379,139 @@ fn check_faults(inputs: &WtfInputs, report: &mut WtfReport) {
         correlated_events: Vec::new(),
         affected_resource: "cluster".to_string(),
         cause: None,
-        strands: Vec::new(),
+        strands: on_app.keys().cloned().collect(),
     });
+    for (resource, faults) in on_app {
+        let Some((app, _)) = resource
+            .strip_prefix("app.")
+            .and_then(|app| app.split_once('/'))
+        else {
+            continue;
+        };
+        if !app_matches(scope, app) {
+            continue;
+        }
+        let sentences: Vec<String> = faults
+            .iter()
+            .map(|fault| format!("{}{}", fault_effect(fault), fault_provenance(fault)))
+            .collect();
+        let title = match sentences.len() {
+            1 => sentences[0].clone(),
+            more => format!("{}, and {} more fault(s)", sentences[0], more - 1),
+        };
+        let clear = faults
+            .iter()
+            .map(|fault| format!("`relish fault clear {}`", fault.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        report.warnings.push(WtfFinding {
+            id: "fault-on-app".to_string(),
+            title,
+            details: sentences,
+            suggestion: format!(
+                "if it isn't your drill, ask whoever injected it; {clear} ends it early"
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: resource,
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
+/// The namespaces the scoped app runs in, as far as the replicas say;
+/// empty when unscoped or unknown, which keeps every namespace.
+fn scope_namespaces(inputs: &WtfInputs) -> Vec<&str> {
+    let (Some(scope), Some(apps)) = (inputs.app.as_deref(), inputs.applications.replicas.value())
+    else {
+        return Vec::new();
+    };
+    apps.iter()
+        .filter(|app| app.app == scope)
+        .map(|app| app.namespace.as_str())
+        .collect()
+}
+
+/// Whether `fault` acts on the scoped app: as its target, or as the caller
+/// a delay or partition is limited to, in the app's namespace (#2841).
+fn fault_in_scope(fault: &FaultObservation, scope: Option<&str>, namespaces: &[&str]) -> bool {
+    let Some(scope) = scope else {
+        return true;
+    };
+    let names_it =
+        fault.target_app.as_deref() == Some(scope) || fault.source_app.as_deref() == Some(scope);
+    names_it && (namespaces.is_empty() || namespaces.contains(&fault_namespace(fault)))
+}
+
+/// The namespace a workload fault's apps are in.
+fn fault_namespace(fault: &FaultObservation) -> &str {
+    fault.namespace.as_deref().unwrap_or("default")
+}
+
+/// The apps `fault` acts on, as resources: its target and, for a delay or
+/// partition limited to one caller, that caller. None for a node fault.
+pub(super) fn fault_apps(fault: &FaultObservation) -> Vec<String> {
+    let namespace = fault_namespace(fault);
+    fault
+        .target_app
+        .iter()
+        .chain(fault.source_app.iter())
+        .map(|app| app_resource(app, namespace))
+        .collect()
+}
+
+/// What `fault` does, in a sentence that names it: "calls from web to api
+/// are delayed 300 ms by fault 4".
+pub(super) fn fault_effect(fault: &FaultObservation) -> String {
+    let id = fault.id;
+    let target = fault.target_app.as_deref().unwrap_or(&fault.target);
+    let mut words = fault.fault_type.split_whitespace();
+    let kind = words.next().unwrap_or_default();
+    let amount = words.next().unwrap_or_default();
+    let calls = match &fault.source_app {
+        Some(source) => format!("calls from {source} to {target}"),
+        None => format!("calls to {target}"),
+    };
+    match kind {
+        "delay" => format!(
+            "{calls} are delayed {} by fault {id}",
+            amount.replace("ms", " ms")
+        ),
+        "partition" => format!("{calls} are blocked by fault {id}"),
+        "drop" => format!("{amount} of connections to {target} are dropped by fault {id}"),
+        "dns" => format!("{target}'s name doesn't resolve (NXDOMAIN) because of fault {id}"),
+        "bandwidth" => format!("traffic to {target} is limited to {amount} by fault {id}"),
+        "kill" => format!("{target}'s instances were killed by fault {id}"),
+        "pause" => format!("{target} is paused by fault {id}"),
+        "cpu" => format!(
+            "{target}'s CPU is stressed ({}) by fault {id}",
+            fault.fault_type
+        ),
+        "memory" => format!(
+            "{target} is under memory pressure ({}) by fault {id}",
+            fault.fault_type
+        ),
+        _ => format!("fault {id} ({}) acts on {target}", fault.fault_type),
+    }
+}
+
+/// Who injected `fault`, when and for how long (#2843), as a clause to
+/// follow a sentence about it. The reason stays out: whoever injected the
+/// fault wrote it, so it travels only in the fault evidence, and in
+/// `relish agent context` as untrusted text.
+pub(super) fn fault_provenance(fault: &FaultObservation) -> String {
+    use crate::bun::summary::verdict::span;
+    let mut text = format!(", injected by {}", fault.injected_by);
+    if let Some(at) = fault.started_at.and_then(crate::relish::commands::rfc3339) {
+        text.push_str(&format!(" at {at}"));
+    }
+    if let Some(duration) = fault.duration_seconds.filter(|duration| *duration > 0) {
+        text.push_str(&format!(", for {}", span(duration * 1000)));
+    }
+    if fault.remaining_seconds > 0 {
+        text.push_str(&format!(" ({} left)", span(fault.remaining_seconds * 1000)));
+    }
+    text
 }
 
 fn check_alerts(inputs: &WtfInputs, report: &mut WtfReport) {
@@ -1514,41 +1682,90 @@ fn check_image_collection(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// CPU throttling from each instance's stored counters over the window
+/// (#2847), added up per app: the share of its CFS periods that ran out of
+/// quota. It reads history, so it shows after the peak.
 fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(observations) = inputs.applications.cpu_throttling.value() else {
         return;
     };
-    let mut found = false;
+    let mut apps: BTreeMap<(&str, &str), Vec<&CpuThrottleObservation>> = BTreeMap::new();
     for observation in observations
         .iter()
         .filter(|item| app_matches(inputs.app.as_deref(), &item.app))
-        .filter(|item| item.throttled_seconds_delta > 0.0)
     {
+        apps.entry((observation.app.as_str(), observation.namespace.as_str()))
+            .or_default()
+            .push(observation);
+    }
+    let mut found = false;
+    for ((app, namespace), instances) in apps {
+        let periods: u64 = instances.iter().map(|item| item.periods).sum();
+        let throttled: u64 = instances.iter().map(|item| item.throttled_periods).sum();
+        if periods < CPU_THROTTLING_MIN_PERIODS {
+            continue;
+        }
+        let percent = throttled * 100 / periods;
+        if percent < CPU_THROTTLING_WARNING_PERCENT {
+            continue;
+        }
         found = true;
-        report.warnings.push(WtfFinding {
+        let window = crate::bun::summary::verdict::span(
+            instances
+                .iter()
+                .map(|item| item.window_seconds)
+                .max()
+                .unwrap_or_default()
+                * 1000,
+        );
+        let limit = instances
+            .iter()
+            .filter_map(|item| item.cpu_limit_millicores)
+            .max()
+            .map(|limit| format!("; CPU limit {limit}m"))
+            .unwrap_or_default();
+        let mut worst = instances.clone();
+        worst.sort_by_key(|item| {
+            std::cmp::Reverse(item.throttled_periods * 1000 / item.periods.max(1))
+        });
+        let finding = WtfFinding {
             id: "cpu-throttling".to_string(),
-            title: format!(
-                "app {}/{} was CPU throttled",
-                observation.app, observation.namespace
-            ),
-            details: vec![format!(
-                "{:.3}s of throttling over a {}s observation window",
-                observation.throttled_seconds_delta, observation.window_seconds
-            )],
+            title: format!("{app} throttled {percent}% of periods in the last {window}{limit}"),
+            details: worst
+                .iter()
+                .map(|item| {
+                    format!(
+                        "instance {} on {}: {}% of {} periods, {:.1} s throttled",
+                        item.instance,
+                        item.node,
+                        item.throttled_periods * 100 / item.periods.max(1),
+                        item.periods,
+                        item.throttled_seconds
+                    )
+                })
+                .collect(),
             suggestion: format!(
-                "app {} is being CPU throttled; raise the limit or scale out",
-                observation.app
+                "{app} wants more CPU than its limit: raise its CPU limit if every instance \
+                 throttles, or add replicas to spread the load; `relish metrics {app} --name \
+                 process_cpu_throttled_percent` shows when"
             ),
             correlated_events: Vec::new(),
-            affected_resource: app_resource(&observation.app, &observation.namespace),
+            affected_resource: app_resource(app, namespace),
             cause: None,
             strands: Vec::new(),
-        });
+        };
+        if percent >= CPU_THROTTLING_CRITICAL_PERCENT {
+            report.critical.push(finding);
+        } else {
+            report.warnings.push(finding);
+        }
     }
     if !found {
         report.ok.push(WtfOk {
             id: "cpu-throttling".to_string(),
-            description: "no application accumulated throttled CPU time".to_string(),
+            description: format!(
+                "no application was throttled in {CPU_THROTTLING_WARNING_PERCENT}% or more of its CPU periods"
+            ),
         });
     }
 }
@@ -2437,6 +2654,277 @@ pub(super) mod tests {
 
     fn available<T>(value: T) -> Evidence<T> {
         Evidence::available(NOW, value)
+    }
+
+    /// A fault Smoker reports on `target`, injected by dana 10 minutes ago
+    /// for 30.
+    fn fault(id: u64, fault_type: &str, target: &str, source: Option<&str>) -> FaultObservation {
+        FaultObservation {
+            id,
+            fault_type: fault_type.to_string(),
+            target: format!("{target} (reported by node-1)"),
+            target_app: Some(target.to_string()),
+            namespace: Some("default".to_string()),
+            source_app: source.map(str::to_string),
+            injected_by: "dana".to_string(),
+            remaining_seconds: 20 * 60,
+            started_at: Some(NOW - 10 * 60),
+            duration_seconds: Some(30 * 60),
+            reason: Some("game day".to_string()),
+        }
+    }
+
+    /// One instance's stored throttling over the ten-minute window.
+    fn throttling(
+        app: &str,
+        instance: &str,
+        periods: u64,
+        throttled_periods: u64,
+    ) -> CpuThrottleObservation {
+        CpuThrottleObservation {
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            instance: instance.to_string(),
+            node: "node-1".to_string(),
+            periods,
+            throttled_periods,
+            throttled_seconds: throttled_periods as f64 * 0.05,
+            window_seconds: 600,
+            cpu_limit_millicores: Some(250),
+        }
+    }
+
+    fn finding_on<'a>(report: &'a WtfReport, id: &str, resource: &str) -> Option<&'a WtfFinding> {
+        report
+            .critical
+            .iter()
+            .chain(report.warnings.iter())
+            .find(|finding| finding.id == id && finding.affected_resource == resource)
+    }
+
+    /// #2841: `wtf --app web` keeps the delay on web's calls to api and
+    /// leaves out a kill on an unrelated app.
+    #[test]
+    fn a_scoped_diagnosis_keeps_the_faults_on_its_app_and_its_calls() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.faults = available(vec![
+            fault(4, "delay 300ms from web", "api", Some("web")),
+            fault(5, "kill", "billing", None),
+        ]);
+        inputs.app = Some("web".to_string());
+
+        let report = diagnose(&inputs);
+
+        let active = finding_on(&report, "active-faults", "cluster").expect("active-faults");
+        assert_eq!(active.details.len(), 1, "{:?}", active.details);
+        assert!(active.details[0].starts_with("fault 4: delay 300ms from web"));
+        assert!(finding_on(&report, "fault-on-app", "app.web/default").is_some());
+        // Scope only filters: api's own finding is for `wtf --app api`.
+        assert!(finding_on(&report, "fault-on-app", "app.api/default").is_none());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|finding| !finding.title.contains("billing"))
+        );
+    }
+
+    #[test]
+    fn a_scoped_diagnosis_with_no_fault_on_its_app_says_so() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.faults = available(vec![fault(5, "kill", "billing", None)]);
+        inputs.app = Some("web".to_string());
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "active-faults", "cluster").is_none());
+        assert!(
+            report
+                .ok
+                .iter()
+                .any(|ok| ok.id == "faults" && ok.description.contains("web"))
+        );
+    }
+
+    /// #2841: a scoped diagnosis that can't read the faults says so,
+    /// rather than reporting none.
+    #[test]
+    fn a_scoped_diagnosis_reports_unreadable_faults_as_unknown() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.faults = Evidence::Unavailable {
+            reason: "node node-1: faults: timed out".to_string(),
+        };
+        inputs.app = Some("web".to_string());
+
+        let report = diagnose(&inputs);
+
+        assert!(
+            report
+                .unknown
+                .iter()
+                .any(|unknown| unknown.source == "faults" && unknown.affected_resource == "app.web")
+        );
+    }
+
+    /// #2842, #2843: a delay from web to api is on both apps' findings, in
+    /// one sentence with who injected it, when and for how long; the
+    /// cluster warning names both apps.
+    #[test]
+    fn a_delay_from_web_to_api_is_on_both_apps_findings() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.faults =
+            available(vec![fault(4, "delay 300ms from web", "api", Some("web"))]);
+
+        let report = diagnose(&inputs);
+
+        let started = crate::relish::commands::rfc3339(NOW - 10 * 60).unwrap();
+        let sentence = format!(
+            "calls from web to api are delayed 300 ms by fault 4, injected by dana at {started}, \
+             for 30 m (20 m left)"
+        );
+        for app in ["app.web/default", "app.api/default"] {
+            let finding = finding_on(&report, "fault-on-app", app).expect(app);
+            assert_eq!(finding.title, sentence);
+            assert!(finding.suggestion.contains("relish fault clear 4"));
+        }
+        let active = finding_on(&report, "active-faults", "cluster").unwrap();
+        assert_eq!(active.strands, ["app.api/default", "app.web/default"]);
+        assert!(active.details[0].contains("namespace default"));
+        assert!(active.details[0].contains(&started));
+        // The reason is the injector's text: it stays in the evidence.
+        assert!(!active.details[0].contains("game day"));
+    }
+
+    /// #2842: a kill on api is the cause of api's crash loop, which says
+    /// which fault, and ranks after it.
+    #[test]
+    fn a_kill_on_api_is_the_cause_of_its_crash_loop() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.faults = available(vec![fault(6, "kill", "api", None)]);
+        inputs.applications.restarts = available(vec![
+            restart(NOW - 300),
+            restart(NOW - 200),
+            restart(NOW - 100),
+        ]);
+
+        let report = diagnose(&inputs);
+
+        let crashloop = finding_on(&report, "crashloop", "app.api/default").expect("crashloop");
+        let cause = crashloop.cause.as_ref().expect("a cause");
+        assert_eq!(cause.id, "fault-on-app");
+        assert_eq!(cause.affected_resource, "app.api/default");
+        assert_eq!(
+            cause.relation,
+            crate::relish::wtf::model::CauseRelation::Fault
+        );
+        assert!(
+            crashloop.details.iter().any(|detail| detail
+                .starts_with("caused by a fault: api's instances were killed by fault 6")),
+            "{:?}",
+            crashloop.details
+        );
+    }
+
+    /// A delay doesn't make an app unschedulable: a finding the fault
+    /// can't explain keeps no cause.
+    #[test]
+    fn a_fault_names_no_cause_it_cant_explain() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.faults = available(vec![fault(4, "delay 300ms", "api", None)]);
+        let mut report = diagnose(&inputs);
+        report.warnings.push(WtfFinding {
+            id: "unschedulable".to_string(),
+            title: "api can't be placed".to_string(),
+            details: Vec::new(),
+            suggestion: String::new(),
+            correlated_events: Vec::new(),
+            affected_resource: "app.api/default".to_string(),
+            cause: None,
+            strands: Vec::new(),
+        });
+
+        super::super::causes::relate_to_faults(&inputs, &mut report);
+
+        let unschedulable = finding_on(&report, "unschedulable", "app.api/default").unwrap();
+        assert!(unschedulable.cause.is_none());
+    }
+
+    /// #2847: 38% of the window's periods throttled is a warning that
+    /// names the window and the limit, from the stored counters.
+    #[test]
+    fn an_app_throttled_in_38_percent_of_its_periods_is_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.cpu_throttling = available(vec![
+            throttling("web", "web-0", 1000, 500),
+            throttling("web", "web-1", 1000, 260),
+        ]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "cpu-throttling", "app.web/default").expect("finding");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|item| item.id == "cpu-throttling")
+        );
+        assert_eq!(
+            finding.title,
+            "web throttled 38% of periods in the last 10 m; CPU limit 250m"
+        );
+        assert!(finding.details[0].starts_with("instance web-0 on node-1: 50% of 1000 periods"));
+        assert!(finding.suggestion.contains("raise its CPU limit"));
+        assert!(finding.suggestion.contains("add replicas"));
+        assert!(
+            finding
+                .suggestion
+                .contains("relish metrics web --name process_cpu_throttled_percent")
+        );
+    }
+
+    #[test]
+    fn an_app_throttled_in_half_its_periods_is_critical() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.cpu_throttling = available(vec![throttling("web", "web-0", 1000, 500)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(
+            report
+                .critical
+                .iter()
+                .any(|item| item.id == "cpu-throttling")
+        );
+    }
+
+    /// Under the warning share, or with too few periods to judge, there's
+    /// no finding.
+    #[test]
+    fn light_or_brief_throttling_is_no_finding() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.cpu_throttling = available(vec![
+            throttling("web", "web-0", 1000, 240),
+            throttling("batch", "batch-0", 50, 50),
+        ]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_none());
+        assert!(finding_on(&report, "cpu-throttling", "app.batch/default").is_none());
+        assert!(report.ok.iter().any(|ok| ok.id == "cpu-throttling"));
+    }
+
+    /// A CPU stress fault explains the throttling it causes.
+    #[test]
+    fn a_cpu_stress_fault_is_the_cause_of_the_throttling() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.faults = available(vec![fault(8, "cpu 90%", "api", None)]);
+        inputs.applications.cpu_throttling = available(vec![throttling("api", "api-0", 1000, 700)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "cpu-throttling", "app.api/default").unwrap();
+        assert_eq!(finding.cause.as_ref().unwrap().id, "fault-on-app");
     }
 
     const DAY: u64 = 24 * 60 * 60;
@@ -3571,8 +4059,14 @@ pub(super) mod tests {
             id: 3,
             fault_type: "drop 100%".to_string(),
             target: "api".to_string(),
+            target_app: None,
+            namespace: None,
+            source_app: None,
             injected_by: "operator".to_string(),
             remaining_seconds: 10,
+            started_at: None,
+            duration_seconds: None,
+            reason: None,
         }]);
         inputs.applications.alerts = available(vec![AlertObservation {
             app: Some("api".to_string()),
@@ -3587,12 +4081,7 @@ pub(super) mod tests {
             total_bytes: 100,
             used_percent: 96.0,
         }]);
-        inputs.applications.cpu_throttling = available(vec![CpuThrottleObservation {
-            app: "api".to_string(),
-            namespace: "default".to_string(),
-            throttled_seconds_delta: 1.25,
-            window_seconds: 60,
-        }]);
+        inputs.applications.cpu_throttling = available(vec![throttling("api", "api-0", 1000, 300)]);
         inputs.cluster.certificates = available(vec![CertificateObservation {
             certificate_kind: "node".to_string(),
             identity: "node-1".to_string(),

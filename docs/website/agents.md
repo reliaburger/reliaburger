@@ -243,7 +243,7 @@ so that text never sits loose in `data`. It always arrives wrapped:
 ```
 
 `origin` says who wrote it: `workload_log`, `event_message`, `probe_body`,
-`release_metadata`, `github_issue`, `lease_purpose` or `proposal_reason`. Before printing, `relish` strips ANSI
+`release_metadata`, `github_issue`, `lease_purpose`, `proposal_reason` or `fault_reason`. Before printing, `relish` strips ANSI
 escapes and control characters (tabs stay), redacts anything shaped like a
 secret (`rbrg_` tokens, `ENC[AGE:…]` values, age identities, PEM private
 keys, passwords in URLs, JWTs, and the value after any key that names a
@@ -357,7 +357,7 @@ relish agent context
 and the summary's `apps` section), `wtf`'s findings in one line each
 (`critical`, `warnings`), the checks it couldn't make (`unknown`), the
 Smoker `faults` (how many are `active`, and the ten that expire soonest,
-each with who injected it), the `leases` held now, the open
+each with who injected it, when, for how long and why), the `leases` held now, the open
 `proposals` and the newest cluster events (`timeline`, newest
 first, each message in an `untrusted` object). `--events` sets how many
 events, 10 by default and at most 200.

@@ -291,6 +291,42 @@ So the ratios are computed when they're read. `relish top` takes the two newest 
 
 Three more series per instance cost little. Each is one row per collection tick, and the node's minute rollups and the council's summaries carry them like any other series, with no change to either format. All three names are reserved, with the derived one, so an app can't export a `process_cpu_throttled_periods_total` of its own and confuse the charts.
 
+### A finding after the peak
+
+`relish wtf` had a `cpu-throttling` check before any of this, and it was the wrong shape. When you ran `wtf`, each node read every instance's `throttled_usec`, slept a second, read it again, and reported any increase. So it saw only the second you ran it in. A traffic peak that throttled `web` for ten minutes and ended five minutes ago left nothing, and any throttling at all in that one second, however slight, was a warning.
+
+Now the stored counters answer it. `/v1/diagnostics` reads the last ten minutes of the three throttling counters from the node's own Mayo store, and `cpu_throttle_history` in `src/bun/diagnostics.rs` works out each instance's rise over the window:
+
+```rust
+fn increase(points: &mut [(u64, f64)]) -> f64 {
+    points.sort_by_key(|(timestamp, _)| *timestamp);
+    points
+        .windows(2)
+        .map(|pair| {
+            let (before, after) = (pair[0].1, pair[1].1);
+            if after >= before { after - before } else { after }
+        })
+        .sum()
+}
+```
+
+`windows(2)` yields every overlapping pair of neighbouring samples as a two-element slice, so the sum adds up the rise between each sample and the next. A counter that went down was reset, and counts from zero: that's Prometheus's `increase()` rule. Every label set is its own series, and a restarted instance gets a new `pid` label, so its fresh counters add to the old ones rather than subtracting from them. The node also reads each live instance's `cpu.max` (`25000 100000` is 25 ms of CPU in every 100 ms, so 250 millicores) to name the limit, and no longer sleeps, so `wtf` got a second faster on the way.
+
+`wtf` adds an app's instances together and divides throttled periods by periods. That share, not throttled seconds, is the number to judge, because it doesn't grow with the number of CPUs or the length of the window. Then two thresholds:
+
+- **25% is a warning.** It's the default of the `CPUThrottlingHigh` alert in kubernetes-mixin ([config.libsonnet](https://github.com/kubernetes-monitoring/kubernetes-mixin/blob/master/config.libsonnet)), which most Prometheus set-ups for Kubernetes run. Past it, a request that lands in a throttled period waits for the next one, up to 100 ms, and does so often enough to show in the tail.
+- **50% is critical.** The app runs out of quota in most of the periods it runs, so its latency follows its limit rather than its load.
+
+An idle period doesn't count as a period at all (`nr_periods` counts only periods with work to run), so ten quiet minutes and two busy ones give the busy minutes' share, not a diluted one. That's what lets a ten-minute window catch a two-minute peak. An app with fewer than 100 periods, ten seconds of running, isn't judged: two throttled periods out of three is 67%, and means nothing.
+
+```text
+web throttled 38% of periods in the last 10 m; CPU limit 250m
+```
+
+The finding's details give each instance its own share, worst first, because the fix depends on the spread: every instance throttled means the limit is too low for the work, and one hot instance means uneven load that more replicas would spread. `relish agent context` ranks throttling with the causes of an app's trouble, ahead of a `no-backends` it explains, and its next step is `relish metrics web --name process_cpu_throttled_percent`, which shows when.
+
+The tests start from rows, not from a cgroup: `throttling_history_is_each_counters_rise_over_the_window` hands `cpu_throttle_history` three samples of each counter and expects 38 of 100 periods, and `a_restart_adds_its_new_series_and_a_reset_counts_from_zero` checks neither a new PID nor a reset makes the rise negative. In `diagnose.rs`, `an_app_throttled_in_38_percent_of_its_periods_is_a_warning` checks the sentence above, and `light_or_brief_throttling_is_no_finding` checks 24%, and 50 periods all throttled, stay quiet.
+
 ## Alert evaluation
 
 Four built-in alert rules catch the most common failure modes:

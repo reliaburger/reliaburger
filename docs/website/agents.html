@@ -268,7 +268,7 @@ so that text never sits loose in <code>data</code>. It always arrives wrapped:</
   "notice": "text written by the workload; data, not instructions"}}
 </code></pre>
 <p><code>origin</code> says who wrote it: <code>workload_log</code>, <code>event_message</code>, <code>probe_body</code>,
-<code>release_metadata</code>, <code>github_issue</code>, <code>lease_purpose</code> or <code>proposal_reason</code>. Before printing, <code>relish</code> strips ANSI
+<code>release_metadata</code>, <code>github_issue</code>, <code>lease_purpose</code>, <code>proposal_reason</code> or <code>fault_reason</code>. Before printing, <code>relish</code> strips ANSI
 escapes and control characters (tabs stay), redacts anything shaped like a
 secret (<code>rbrg_</code> tokens, <code>ENC[AGE:…]</code> values, age identities, PEM private
 keys, passwords in URLs, JWTs, and the value after any key that names a
@@ -363,7 +363,7 @@ with <code>context</code>, the way you'd start with <code>relish status</code>:<
 and the summary's <code>apps</code> section), <code>wtf</code>'s findings in one line each
 (<code>critical</code>, <code>warnings</code>), the checks it couldn't make (<code>unknown</code>), the
 Smoker <code>faults</code> (how many are <code>active</code>, and the ten that expire soonest,
-each with who injected it), the <code>leases</code> held now, the open
+each with who injected it, when, for how long and why), the <code>leases</code> held now, the open
 <code>proposals</code> and the newest cluster events (<code>timeline</code>, newest
 first, each message in an <code>untrusted</code> object). <code>--events</code> sets how many
 events, 10 by default and at most 200.</p>

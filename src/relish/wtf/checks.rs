@@ -103,10 +103,12 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "faults",
-        findings: &["active-faults"],
+        findings: &["active-faults", "fault-on-app"],
         sources: &["faults"],
         tests: "Lists the Smoker faults every node reports as still active. Any active \
-                fault is a warning, because what you see may be a drill.",
+                fault is a warning, because what you see may be a drill, and each app a \
+                fault acts on, as its target or as the caller it's limited to, gets a \
+                warning of its own. With --app, only that app's faults count.",
         docs: "05_chaos.md#one-shot-faults",
         manual: "chaos",
     },
@@ -312,9 +314,9 @@ pub const CHECKS: &[CheckKind] = &[
         id: "cpu-throttling",
         findings: &["cpu-throttling"],
         sources: &["cpu_throttling"],
-        tests: "Reads how much throttled CPU time each app's cgroup gained over the \
-                observation window. Any at all is a warning: the app wants more CPU than \
-                its limit.",
+        tests: "Reads each instance's stored CPU throttling counters over the last 10 \
+                minutes and adds them up per app. Throttled in 25% of its periods is a \
+                warning, 50% critical: the app wants more CPU than its limit.",
         docs: "07_diagnostics.md#every-finding",
         manual: "diagnostics",
     },

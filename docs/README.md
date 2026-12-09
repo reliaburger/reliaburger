@@ -140,7 +140,9 @@ killed or frozen instances, and drained or failed nodes. Every fault has a
 duration and cleans up after itself. Injection needs `--acknowledge`, a
 Deployer credential and an operator opt-in on each node, and it's refused when
 it would take out every replica or put the council's quorum at risk.
-`relish test --chaos` runs scripted recovery scenarios.
+`relish wtf` puts an active fault on the findings of the app it affects, so
+a drill isn't mistaken for an outage. `relish test --chaos` runs scripted
+recovery scenarios.
 
 **Deploys and GitOps.** Health-gated rolling deploys with automatic rollback,
 blue-green switches and autoscaling on metrics. Point the cluster at a Git
