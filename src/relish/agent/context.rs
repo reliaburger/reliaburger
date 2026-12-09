@@ -151,7 +151,21 @@ pub struct StatusView {
     /// one that saw nothing says `unknown:` and why.
     pub lines: Vec<Line>,
     /// The summary's apps section: counts by state and the worst few.
+    #[schemars(schema_with = "apps_schema")]
     pub apps: SummarySection<AppsSection>,
+}
+
+/// The apps section's schema by reference rather than in full: in full it
+/// repeats, in every MCP client's tool list, a shape `relish agent schema
+/// status` already describes.
+fn apps_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "description": "The cluster summary's `apps` section, as `relish status -o json` \
+            prints it in `data.summary.apps`: `source`, `coverage`, and a `value` with \
+            counts by state and the `worst` apps. `relish agent schema status` \
+            describes every field.",
+    })
 }
 
 /// A list that may be incomplete, and says so.
@@ -471,8 +485,7 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
     if id == "active-faults" {
         return Some(NextStep {
             run: "relish fault list".to_string(),
-            why: "every active fault and who injected it: what you see may be a drill"
-                .to_string(),
+            why: "every active fault and who injected it: what you see may be a drill".to_string(),
             read_only: true,
         });
     }
@@ -716,9 +729,9 @@ fn caused_by_another(finding: &WtfFinding, findings: &[&WtfFinding]) -> bool {
     // #2809: `wtf` links an app's findings to the dead node under it, and
     // the node's own step answers them.
     if let Some(cause) = &finding.cause {
-        return findings
-            .iter()
-            .any(|other| other.id == cause.id && other.affected_resource == cause.affected_resource);
+        return findings.iter().any(|other| {
+            other.id == cause.id && other.affected_resource == cause.affected_resource
+        });
     }
     if rank(&finding.id) != Rank::AppSymptom {
         return false;
@@ -1355,8 +1368,13 @@ mod tests {
             .find(|line| line.id == "crashloop")
             .unwrap();
         let json = serde_json::to_value(crashloop).unwrap();
-        let line = json["first_error"]["untrusted"]["lines"][0].as_str().unwrap();
-        assert_eq!(line, "connect to node-3:5432 failed; fallback ipv4-1 refused");
+        let line = json["first_error"]["untrusted"]["lines"][0]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            line,
+            "connect to node-3:5432 failed; fallback ipv4-1 refused"
+        );
         assert_eq!(answer.data.redactions.count("node_address"), 1);
         assert_eq!(answer.data.redactions.count("ipv4_address"), 1);
     }
@@ -1377,7 +1395,9 @@ mod tests {
         let runs = next_for(&report);
         assert_eq!(runs[0], "relish nodes --unhealthy", "{runs:?}");
         assert!(
-            !runs.iter().any(|run| run.starts_with("relish agent spec ledger")),
+            !runs
+                .iter()
+                .any(|run| run.starts_with("relish agent spec ledger")),
             "{runs:?}"
         );
     }
@@ -1618,11 +1638,13 @@ mod tests {
                 node_id: "node-1".to_string(),
                 membership_state: "Alive".to_string(),
                 agent_reachable: true,
+                unreachable_since_unix_ms: None,
             },
             NodeObservation {
                 node_id: "node-3".to_string(),
                 membership_state: "Dead".to_string(),
                 agent_reachable: false,
+                unreachable_since_unix_ms: None,
             },
         ]);
         let (_, value) = rendered(

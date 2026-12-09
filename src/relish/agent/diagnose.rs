@@ -1195,7 +1195,12 @@ mod tests {
         let findings = &answer.data.findings;
         assert_eq!(findings[0].id, "node-dead");
         assert_eq!(findings[0].strands, ["app.api/default"]);
-        assert_eq!(findings[0].next[0].run, "relish agent explain node-dead");
+        // The node's own step is the node list (#2828), never `explain`.
+        assert_eq!(findings[0].next[0].run, "relish nodes --unhealthy");
+        assert_eq!(
+            findings[0].next.last().unwrap().run,
+            "relish agent explain node-dead"
+        );
         for symptom in &findings[1..] {
             let cause = symptom.cause.as_ref().unwrap();
             assert_eq!(cause.affected_resource, "node.node-3", "{}", symptom.id);
