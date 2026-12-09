@@ -53,10 +53,6 @@
       "name": "version"
     },
     {
-      "description": "The JSON Schema of the envelope and of each command's data",
-      "name": "schema"
-    },
-    {
       "description": "This binary's source: version, commit, digest, file count, and the commit every node runs",
       "name": "source_version"
     },
@@ -77,15 +73,19 @@
       "name": "logs"
     },
     {
-      "description": "Up to ten sections that mention every word, best first, each with a short excerpt and the `show` command that prints it",
+      "description": "An app's declared and running spec, env values and secrets redacted",
+      "name": "spec"
+    },
+    {
+      "description": "Up to ten sections that mention every word, best first, with excerpts",
       "name": "manual_search"
     },
     {
-      "description": "One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#relish-path-can-a-reach-b`",
+      "description": "One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#SECTION`",
       "name": "manual_show"
     },
     {
-      "description": "The first call: `relish status`'s screen and summary, findings, unknowns, active faults and the newest events, in one bounded answer",
+      "description": "The first call: the cluster's status, findings, unknowns, faults, leases, proposals and newest events",
       "name": "context"
     },
     {

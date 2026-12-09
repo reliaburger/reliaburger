@@ -174,6 +174,8 @@ fn the_exclusions_are_the_commands_that_write_build_or_reach_past_the_cluster() 
     assert_eq!(
         excluded,
         [
+            // Not unsafe, but redundant: every output schema already is it.
+            "schema",
             "source extract",
             "patch",
             "upgrade-check",
@@ -450,7 +452,6 @@ fn each_tool_advertises_its_own_default_budget() {
         let schema = Value::Object((*spec.tool.input_schema).clone());
         let expected = match spec.command.as_str() {
             "guide" => 81920,
-            "schema" => 40960,
             _ => 24576,
         };
         assert_eq!(
@@ -520,11 +521,13 @@ fn model_facing_bytes(tools: &[Tool]) -> usize {
 }
 
 /// The 14 tools cost a small model about 3,000 tokens on every turn
-/// (#1687): 11,369 bytes before the first trim, 9,872 after. A new tool or
-/// a longer description has to fit under this, or raise it deliberately.
-/// Raised from 10 KiB for `report` (#2794), whose form fields are about
-/// 2 KiB: an MCP-only agent couldn't draft a report at all without it.
-const MODEL_FACING_CEILING: usize = 12 * 1024;
+/// (#1687): 11,369 bytes before the first trim, 9,872 after. `report`
+/// (#2794) added about 2 KiB of form fields and `spec` (#2792) another 300
+/// bytes; the second trim, after the agent benchmark (#1679), brought all
+/// 15 back under 10 KiB: `max_bytes` described once in the instructions,
+/// `schema` no longer a tool and shorter descriptions. A new tool or a
+/// longer description has to fit under this, or raise it deliberately.
+const MODEL_FACING_CEILING: usize = 10 * 1024;
 
 /// The whole `tools/list` answer, output schemas and annotations included:
 /// 88,998 bytes before the first trim. Most of it is the output schemas,
@@ -554,31 +557,41 @@ fn the_tool_list_a_model_reads_stays_under_its_ceiling() {
     );
 }
 
-/// Every tool that takes `max_bytes` says what it does in a few words: the
-/// schema's `default`, `minimum` and `maximum` carry the numbers, so the
-/// description doesn't repeat the CLI's own defaults, which `relish mcp`
-/// doesn't use.
+/// `max_bytes` is described once, in the server's instructions, not in
+/// every tool's input schema: the schema's `default`, `minimum` and
+/// `maximum` carry the numbers, and the name says the rest.
 #[test]
-fn the_budget_argument_is_described_once_briefly_and_without_the_cli_defaults() {
+fn the_budget_argument_is_described_once_in_the_instructions() {
     let server = Server::new(&Selection::default()).unwrap();
     for tool in server.tools() {
         let Some(property) = tool.input_schema["properties"].get("max_bytes") else {
             continue;
         };
-        let description = property["description"].as_str().unwrap();
-        assert!(description.len() <= 80, "{}: {description}", tool.name);
-        assert!(
-            !description.contains("24576"),
-            "{}: {description}",
-            tool.name
-        );
-        assert!(
-            description.contains("truncated"),
-            "{}: {description}",
-            tool.name
-        );
+        assert!(property.get("description").is_none(), "{}", tool.name);
         assert_eq!(property["default"], tools::DEFAULT_MAX_BYTES);
+        assert_eq!(property["minimum"], crate::relish::agent::MIN_MAX_BYTES);
+        assert_eq!(property["maximum"], tools::MAX_BYTES_CEILING);
     }
+    assert!(INSTRUCTIONS.contains(tools::BUDGET_DESCRIPTION));
+    assert!(PROPOSE_INSTRUCTIONS.contains(tools::BUDGET_DESCRIPTION));
+}
+
+/// #2792: a read-only agent can read an app's spec, so it never reaches
+/// for `relish exec APP -- env`.
+#[test]
+fn the_spec_tool_is_offered_read_only() {
+    let tools = real_tools();
+    let spec = find(&tools, "spec");
+    let annotations = spec.tool.annotations.as_ref().unwrap();
+    assert_eq!(annotations.read_only_hint, Some(true));
+    assert!(!spec.returns_workload_text);
+    let schema = Value::Object((*spec.tool.input_schema).clone());
+    assert_eq!(schema["required"], json!(["app"]));
+    assert_eq!(schema["properties"]["namespace"]["default"], "default");
+    assert!(
+        !names(&tools).contains(&"schema".to_string()),
+        "tools/list already holds every schema"
+    );
 }
 
 /// Through MCP the guide's budget is 8 KiB, a tenth of the chapter, so the
@@ -795,21 +808,19 @@ async fn tools_call_answers_with_the_commands_envelope() {
     let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(&text, structured);
 
+    // #2796: the guide's section by the name of the command it explains.
     let answer = client
-        .call(
-            "schema",
-            json!({"command": "source-grep", "max_bytes": 65536}),
-        )
+        .call("guide", json!({"section": "report", "max_bytes": 65536}))
         .await;
-    let commands = &answer["result"]["structuredContent"]["data"]["commands"];
-    assert_eq!(commands.as_array().unwrap().len(), 1, "{answer}");
-    assert_eq!(commands[0]["command"], "source grep");
+    let sections = &answer["result"]["structuredContent"]["data"]["sections"];
+    assert_eq!(sections.as_array().unwrap().len(), 1, "{answer}");
+    assert_eq!(sections[0]["heading"], "Drafting a bug report");
 }
 
 #[tokio::test]
 async fn tools_call_honours_the_byte_budget() {
     let (mut client, _) = Client::initialised(default_server()).await;
-    let answer = client.call("schema", json!({"max_bytes": 2048})).await;
+    let answer = client.call("guide", json!({"max_bytes": 2048})).await;
     let text = answer["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.len() <= 2048, "{} bytes", text.len());
 }
@@ -1263,7 +1274,7 @@ async fn a_token_the_cluster_still_accepts_is_kept() {
     );
 }
 
-/// #1763 review: `version`, `guide`, `schema`, `explain` and the manual
+/// #1763 review: `version`, `guide`, `explain` and the manual
 /// read only this binary, so they answer with the cluster down and no
 /// token stored, and make none.
 #[tokio::test]
@@ -1281,7 +1292,6 @@ async fn offline_tools_answer_with_the_cluster_down_and_no_token_stored() {
     let calls = [
         ("version", json!({})),
         ("guide", json!({})),
-        ("schema", json!({"command": "version"})),
         ("explain", json!({"id": "crashloop"})),
         ("manual_search", json!({"words": ["token"]})),
     ];
@@ -1701,7 +1711,6 @@ fn max_bytes_zero_keeps_each_commands_own_default() {
             .clone()
     };
     assert_eq!(default_of("guide")["default"], 80 * 1024);
-    assert_eq!(default_of("schema")["default"], 40 * 1024);
     assert_eq!(default_of("context")["default"], 24 * 1024);
     assert_eq!(default_of("guide")["maximum"], 131072);
 }
@@ -1770,8 +1779,8 @@ fn the_max_bytes_flag_takes_the_floor_to_the_ceiling() {
 #[tokio::test]
 async fn a_tool_answers_within_the_servers_budget_over_the_wire() {
     let (mut client, _) = Client::initialised(default_server()).await;
-    // `schema` with no command describes every command: far more than 8 KiB.
-    let answer = client.call("schema", json!({})).await;
+    // Every `fn ` in the source: far more than 8 KiB.
+    let answer = client.call("source_grep", json!({"pattern": "fn "})).await;
     let text = answer["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.len() <= 8192, "{} bytes", text.len());
     assert_eq!(answer["result"]["structuredContent"]["truncated"], true);

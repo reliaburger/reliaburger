@@ -371,6 +371,7 @@ back:
 ```sh
 relish agent explain --restart web-0
 relish agent explain --placement web-1 --namespace payments
+relish agent explain --placement reports
 relish agent explain --refusal web
 relish agent explain --rules
 ```
@@ -378,7 +379,10 @@ relish agent explain --rules
 Each answer gives the rule, what it means, the evidence, the line of code
 that decides it and what happened on the same node in the two minutes before.
 A decision the records no longer hold comes back with `not_found`, saying how
-far back the records reach: unknown, not "it didn't happen".
+far back the records reach: unknown, not "it didn't happen". `--placement`
+given an app, `reports`, answers for every replica: each one's newest
+placement, how many the scheduler wants and has placed now, and why the rest
+have no node.
 
 | Rule | Means |
 |------|-------|

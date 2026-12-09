@@ -772,6 +772,11 @@ enum Command {
         /// List every instance of every app, one row each.
         #[arg(long, conflicts_with = "name")]
         instances: bool,
+        /// Show NAME's spec as the cluster runs it, with env values and
+        /// secrets left out, instead of its instances. A read-only token
+        /// may.
+        #[arg(long, requires = "name", conflicts_with_all = ["unhealthy", "node"])]
+        spec: bool,
     },
     /// Stream logs from an app or job.
     Logs(Box<LogsOptions>),
@@ -831,6 +836,9 @@ enum Command {
     /// whatever its exit code, and false, with `error.code` and an exit of
     /// 2 to 5, when relish couldn't run it. `-i` and `-t` don't go with
     /// `-o json`. `relish manual deploy-an-app` has the rest.
+    ///
+    /// To read an app's configuration without exec, use
+    /// `relish apps NAME --spec` or `relish agent spec NAME`.
     Exec {
         /// Send your stdin to the command.
         #[arg(short = 'i', long)]
@@ -2833,6 +2841,7 @@ async fn main() -> ExitCode {
             unhealthy,
             ref node,
             instances,
+            spec,
         } => {
             reliaburger::relish::apps_cmd::run(
                 reliaburger::relish::apps_cmd::AppsArgs {
@@ -2841,6 +2850,7 @@ async fn main() -> ExitCode {
                     unhealthy,
                     node: node.clone(),
                     instances,
+                    spec,
                 },
                 cli.output,
             )
