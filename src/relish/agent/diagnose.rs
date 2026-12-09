@@ -351,7 +351,7 @@ pub fn diagnosis(
 }
 
 /// The read-only command a node's trouble starts from.
-const NODES_STEP: &str = "relish nodes --unhealthy";
+pub(crate) const NODES_STEP: &str = "relish nodes --unhealthy";
 
 /// The read-only command a fault on an app starts from (#2842).
 const FAULTS_STEP: &str = "relish fault list";
@@ -437,21 +437,22 @@ fn reshape(
     // `explain` comes last, for a suspected Reliaburger bug (#2828). None
     // leads into the source, whose pointer stays in `source` (#1687).
     let mut next = Vec::new();
-    // #2809: a finding with a cause looks at the cause first.
-    if let Some(cause) = &finding.cause {
-        next.push(NextStep {
+    // #2809: a finding with a cause looks at the cause first; otherwise the
+    // command that usually finishes the job for it leads (#2828).
+    match &finding.cause {
+        Some(cause) => next.push(NextStep {
             run: cause_step(cause).to_string(),
             why: format!(
                 "the cause: {} ({}); this finding follows from it",
                 cause.affected_resource, cause.id
             ),
             read_only: true,
-        });
+        }),
+        None => next.extend(super::context::finding_step(
+            &finding.id,
+            &finding.affected_resource,
+        )),
     }
-    next.extend(super::context::finding_step(
-        &finding.id,
-        &finding.affected_resource,
-    ));
     if let (Some((name, _)), None) = (app, scope) {
         next.push(NextStep {
             run: format!("relish agent diagnose --app {}", super::shell_quote(name)),
@@ -1208,7 +1209,12 @@ mod tests {
         let findings = &answer.data.findings;
         assert_eq!(findings[0].id, "node-dead");
         assert_eq!(findings[0].strands, ["app.api/default"]);
-        assert_eq!(findings[0].next[0].run, "relish nodes");
+        // The node's own step is the node list (#2828), never `explain`.
+        assert_eq!(findings[0].next[0].run, "relish nodes --unhealthy");
+        assert_eq!(
+            findings[0].next.last().unwrap().run,
+            "relish agent explain node-dead"
+        );
         for symptom in &findings[1..] {
             let cause = symptom.cause.as_ref().unwrap();
             assert_eq!(cause.affected_resource, "node.node-3", "{}", symptom.id);

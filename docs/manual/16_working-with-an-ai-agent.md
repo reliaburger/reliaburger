@@ -395,9 +395,8 @@ commands, the likeliest to finish the job first). An app's log line, or an
 event message quoting one, travels only inside `untrusted`; where `wtf`'s own
 sentence quoted it, `diagnose` says `<the app's log line, in events as
 untrusted text>` instead. The `suggestion` can name commands that change the
-cluster, such as `relish rollback` or `relish scale`: those are for you to
-run. An agent asks with `relish agent propose scale`, which refuses what
-`relish scale` does.
+cluster, such as `relish rollback`: those are for you to run; an agent
+proposes them with `relish agent propose`.
 
 `diagnose` exits `0` whatever it finds.
 

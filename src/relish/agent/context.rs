@@ -151,7 +151,21 @@ pub struct StatusView {
     /// one that saw nothing says `unknown:` and why.
     pub lines: Vec<Line>,
     /// The summary's apps section: counts by state and the worst few.
+    #[schemars(schema_with = "apps_schema")]
     pub apps: SummarySection<AppsSection>,
+}
+
+/// The apps section's schema by reference rather than in full: in full it
+/// repeats, in every MCP client's tool list, a shape `relish agent schema
+/// status` already describes.
+fn apps_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "description": "The cluster summary's `apps` section, as `relish status -o json` \
+            prints it in `data.summary.apps`: `source`, `coverage`, and a `value` with \
+            counts by state and the `worst` apps. `relish agent schema status` \
+            describes every field.",
+    })
 }
 
 /// A list that may be incomplete, and says so.
@@ -386,25 +400,25 @@ pub fn context(
     limit: usize,
     nodes: NodeAddresses,
 ) -> Answer<ContextData> {
-    let lines = |findings: &[&WtfFinding]| -> Vec<FindingLine> {
-        findings
-            .iter()
-            .map(|finding| finding_line(inputs, finding))
-            .collect()
-    };
+    // The first error lines and the events' messages share one redactor,
+    // so an address gets the same alias in both.
     let mut redactor = Redactor::new(nodes);
     let mut timeline = timeline(events, limit);
     for entry in &mut timeline.items {
         entry.message.redact_addresses(&mut redactor);
     }
-    let mut critical = lines(&by_rank(&report.critical));
-    let mut warnings = lines(&by_rank(&report.warnings));
-    // A crash loop's first error line is the app's own text too (#2810).
-    for line in critical.iter_mut().chain(warnings.iter_mut()) {
-        if let Some(first_error) = &mut line.first_error {
-            first_error.redact_addresses(&mut redactor);
-        }
-    }
+    let (critical, warnings) = {
+        let mut lines = |findings: &[&WtfFinding]| -> Vec<FindingLine> {
+            findings
+                .iter()
+                .map(|finding| finding_line(inputs, finding, &mut redactor))
+                .collect()
+        };
+        (
+            lines(&by_rank(&report.critical)),
+            lines(&by_rank(&report.warnings)),
+        )
+    };
     let data = ContextData {
         cluster: ClusterHeader::of(report, None),
         status: status_view(report, summary),
@@ -428,7 +442,7 @@ pub fn context(
 
 /// `finding` in one line, with its nodes and, for a crash loop, the app's
 /// first error line.
-fn finding_line(inputs: &WtfInputs, finding: &WtfFinding) -> FindingLine {
+fn finding_line(inputs: &WtfInputs, finding: &WtfFinding, redactor: &mut Redactor) -> FindingLine {
     let app = app_of(&finding.affected_resource);
     // `wtf` puts the app's first error line in the finding's events as a
     // `log` event; it's the app's own text, so it travels as untrusted.
@@ -442,10 +456,14 @@ fn finding_line(inputs: &WtfInputs, finding: &WtfFinding) -> FindingLine {
                 [event.message.as_str()],
                 FIRST_ERROR_BYTES_MAX,
             );
-            match app {
+            let mut line = match app {
                 Some((name, namespace)) => line.for_app(name, namespace),
                 None => line,
-            }
+            };
+            // The app's own line can name an address, like any log line
+            // (#2810).
+            line.redact_addresses(redactor);
+            line
         });
     FindingLine {
         id: finding.id.clone(),
@@ -500,7 +518,7 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
     }
     if matches!(id, "node-dead" | "unreachable-nodes") {
         return Some(NextStep {
-            run: "relish nodes".to_string(),
+            run: super::diagnose::NODES_STEP.to_string(),
             why: "every node's state and address: whether it's dead, suspect or cut off"
                 .to_string(),
             read_only: true,
@@ -713,6 +731,15 @@ fn rank(id: &str) -> Rank {
     }
 }
 
+/// The rank `finding` sorts by: an app finding another one causes, such
+/// as an app stranded on a dead node (#2809), ranks after its cause.
+fn finding_rank(finding: &WtfFinding) -> Rank {
+    match (&finding.cause, rank(&finding.id)) {
+        (Some(_), Rank::AppCause | Rank::AppSymptom) => Rank::Other,
+        (_, rank) => rank,
+    }
+}
+
 /// Every finding, the ones about why an app fails first and advice last;
 /// critical before warning within a rank.
 fn ranked_findings(report: &WtfReport) -> Vec<&WtfFinding> {
@@ -722,21 +749,29 @@ fn ranked_findings(report: &WtfReport) -> Vec<&WtfFinding> {
         .chain(report.warnings.iter())
         .collect();
     // A stable sort keeps critical before warning within a rank.
-    findings.sort_by_key(|finding| rank(&finding.id));
+    findings.sort_by_key(|finding| finding_rank(finding));
     findings
 }
 
 /// `findings` in rank order, keeping wtf's order within a rank.
 fn by_rank(findings: &[WtfFinding]) -> Vec<&WtfFinding> {
     let mut findings: Vec<&WtfFinding> = findings.iter().collect();
-    findings.sort_by_key(|finding| rank(&finding.id));
+    findings.sort_by_key(|finding| finding_rank(finding));
     findings
 }
 
-/// Whether `finding` is a symptom of another finding about the same app,
-/// such as no backends because the app can't be placed: the cause's step
-/// answers both.
+/// Whether another finding causes `finding`: the dead node `wtf` names as
+/// its `cause`, or, for a symptom such as no backends, a cause about the
+/// same app, such as one that can't be placed. The cause's step answers
+/// both.
 fn caused_by_another(finding: &WtfFinding, findings: &[&WtfFinding]) -> bool {
+    // #2809: `wtf` links an app's findings to the dead node under it, and
+    // the node's own step answers them.
+    if let Some(cause) = &finding.cause {
+        return findings.iter().any(|other| {
+            other.id == cause.id && other.affected_resource == cause.affected_resource
+        });
+    }
     if rank(&finding.id) != Rank::AppSymptom {
         return false;
     }
@@ -1388,6 +1423,71 @@ mod tests {
         assert_eq!(runs, vec!["relish agent timeline --since 30m"]);
     }
 
+    /// The first error line is the app's own text, so an address in it is
+    /// replaced like one in a log line: a node's by its name, any other by
+    /// an alias shared with the events (#2810, #2828).
+    #[test]
+    fn an_address_in_the_first_error_line_is_redacted() {
+        let mut inputs = inputs();
+        inputs.applications.recent_logs = available(vec![LogObservation {
+            app: "web".to_string(),
+            namespace: "default".to_string(),
+            timestamp: NOW - 290,
+            is_error: true,
+            line: "connect to 10.0.0.3:5432 failed; fallback 192.168.1.7 refused".to_string(),
+        }]);
+        let report = wtf::diagnose(&inputs);
+        let answer = context(
+            &inputs,
+            &report,
+            Ok(summary()),
+            Ok(events(0)),
+            Ok(leases()),
+            Ok(ProposalListing::default()),
+            DEFAULT_EVENTS,
+            NodeAddresses::from_pairs([("node-3".to_string(), "10.0.0.3:9443".to_string())]),
+        );
+        let crashloop = answer
+            .data
+            .critical
+            .iter()
+            .find(|line| line.id == "crashloop")
+            .unwrap();
+        let json = serde_json::to_value(crashloop).unwrap();
+        let line = json["first_error"]["untrusted"]["lines"][0]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            line,
+            "connect to node-3:5432 failed; fallback ipv4-1 refused"
+        );
+        assert_eq!(answer.data.redactions.count("node_address"), 1);
+        assert_eq!(answer.data.redactions.count("ipv4_address"), 1);
+    }
+
+    /// An app stranded on a dead node names the node as its `cause` (#2809),
+    /// and `next` starts from the node, not from the app's own symptom.
+    #[test]
+    fn a_finding_caused_by_a_dead_node_defers_to_the_node() {
+        let mut report = wtf::diagnose(&inputs());
+        let mut stranded = finding("unschedulable", "app.ledger/default");
+        stranded.cause = Some(crate::relish::wtf::WtfCause {
+            id: "node-dead".to_string(),
+            affected_resource: "node.node-3".to_string(),
+            relation: crate::relish::wtf::CauseRelation::Pinned,
+        });
+        report.critical = vec![stranded, finding("node-dead", "node.node-3")];
+        report.warnings = Vec::new();
+        let runs = next_for(&report);
+        assert_eq!(runs[0], "relish nodes --unhealthy", "{runs:?}");
+        assert!(
+            !runs
+                .iter()
+                .any(|run| run.starts_with("relish agent spec ledger")),
+            "{runs:?}"
+        );
+    }
+
     /// The lines keep `wtf`'s severities, but within each, an app's
     /// failure comes before advice.
     #[test]
@@ -1608,7 +1708,7 @@ mod tests {
         );
         assert_eq!(
             step("node-dead", "node.node-3").as_deref(),
-            Some("relish nodes")
+            Some("relish nodes --unhealthy")
         );
         assert_eq!(step("registry-needs-mtls", "registry"), None);
     }
@@ -1649,7 +1749,10 @@ mod tests {
             .clone();
         assert_eq!(dead["nodes"], serde_json::json!(["node-3"]));
         let runs = runs(&value);
-        assert!(runs.contains(&"relish nodes".to_string()), "{runs:?}");
+        assert!(
+            runs.contains(&"relish nodes --unhealthy".to_string()),
+            "{runs:?}"
+        );
         assert!(
             !runs.iter().any(|run| run.contains("explain node-dead")),
             "{runs:?}"

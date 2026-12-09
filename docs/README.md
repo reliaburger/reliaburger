@@ -1152,9 +1152,10 @@ envelope. The lists live in `relish apps` (one row per app, problems first;
 findings with their nodes and a crash loop's first error line, unknowns, the
 soonest faults with who injected them, leases, proposals, the newest events,
 and a `next` that names the command that usually finishes the job),
-`diagnose` (`wtf`'s findings with their evidence and pointers into the
-manual and the source; a finding that follows from another, such as an app
-pinned to a dead node, names it as its `cause`), `explain`
+`diagnose` (`wtf`'s findings
+with their evidence and pointers into the manual and the source; a finding
+that follows from another, such as an app pinned to a dead node, names it as
+its `cause`), `explain`
 (what a finding id means and the constants and code that decide it, or why the
 cluster restarted an instance, placed it or refused a deploy: the rule, the
 evidence and the code; `--placement APP` answers for every replica, placed or
