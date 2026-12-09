@@ -327,6 +327,8 @@ A node that didn't answer is named, and a token that may not read the audit
 log gets the rest of the timeline with the audit source marked unknown. `-o
 json` prints the same data `relish agent timeline` returns.
 
+An app's spec (`relish history`, `GET /v1/apps/{app}/{namespace}/spec`) shows plain env config such as `POOL_SIZE = "5"` and hides secret-looking values, saying why in `reasons`; `[security] spec_redaction = "all"` hides every value (see `security`).
+
 ### Decisions and their rules
 
 Some entries are decisions, with a `rule` and the evidence it compared. The

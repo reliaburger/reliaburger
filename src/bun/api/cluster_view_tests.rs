@@ -133,6 +133,7 @@ struct Setup {
     tokens: Vec<crate::sesame::types::ApiToken>,
     council: Option<Arc<crate::council::CouncilNode>>,
     service_token: Option<String>,
+    spec_redaction: crate::bun::spec_read::SpecRedaction,
 }
 
 impl Setup {
@@ -145,6 +146,7 @@ impl Setup {
             tokens: Vec::new(),
             council: None,
             service_token: None,
+            spec_redaction: crate::bun::spec_read::SpecRedaction::Secrets,
         }
     }
 
@@ -156,7 +158,7 @@ impl Setup {
             *store.write().await = self.tokens;
             Some(store)
         };
-        router(
+        router_with_upgrade(
             self.cmd_tx,
             None,
             None,
@@ -169,8 +171,28 @@ impl Setup {
             None,
             self.members,
             None,
+            None,
             9117,
             self.events,
+            None,
+            None,
+            "default".to_string(),
+            None,
+            crate::bun::build_runner::BuildSettings::with_timeout(900),
+            crate::cluster::ClusterHttp::plaintext(),
+            5050,
+            "http",
+            256 * 1024 * 1024,
+            false,
+            crate::bun::capabilities::StaticCapabilities {
+                spec_redaction: self.spec_redaction,
+                ..Default::default()
+            },
+            crate::bun::readiness::ReadinessTracker::new(),
+            None,
+            None,
+            None,
+            None,
         )
     }
 }
@@ -243,7 +265,7 @@ async fn deploy_history_merges_every_members_record_with_its_node() {
 fn history_entry_with_secrets() -> DeployHistoryEntry {
     let spec: crate::config::app::AppSpec = toml::from_str(
         "image = \"web:v1\"\n\
-         [env]\nDB_PASSWORD = \"hunter2\"\n\
+         [env]\nDB_PASSWORD = \"hunter2\"\nPOOL_SIZE = \"5\"\n\
          [[config_file]]\npath = \"/etc/app.conf\"\ncontent = \"api_key=abc123\"\n",
     )
     .unwrap();
@@ -284,6 +306,45 @@ async fn deploy_history_leaves_out_env_values_and_config_content() {
     let spec = view.history[0].row.spec.as_ref().unwrap();
     assert_eq!(spec.image.as_deref(), Some("web:v1"));
     assert!(spec.env.contains_key("DB_PASSWORD"));
+    // Plain config is shown (#2857).
+    assert_eq!(
+        spec.env.get("POOL_SIZE"),
+        Some(&crate::config::EnvValue::Plain("5".into()))
+    );
+}
+
+/// `[security] spec_redaction = "all"` hides plain config in the history's
+/// specs too (#2857).
+#[tokio::test]
+async fn strict_spec_redaction_hides_plain_config_in_deploy_history() {
+    let reader = crate::sesame::token::create_token(
+        "reader",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    setup.history = vec![history_entry_with_secrets()];
+    setup.tokens = vec![reader.token.clone()];
+    setup.spec_redaction = crate::bun::spec_read::SpecRedaction::All;
+    let app = setup.router().await;
+
+    let (status, body) = get(
+        app,
+        "/v1/deploys/history/web?namespace=default",
+        Some(&reader.plaintext),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let view: ClusterDeployHistory = serde_json::from_slice(&body).unwrap();
+    let spec = view.history[0].row.spec.as_ref().unwrap();
+    assert_eq!(
+        spec.env.get("POOL_SIZE"),
+        Some(&crate::config::EnvValue::Plain(
+            crate::redact::REDACTED.into()
+        ))
+    );
 }
 
 /// A rollback picks its target from every node's history, read over this

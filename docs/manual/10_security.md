@@ -154,12 +154,26 @@ relish token revoke ci-deploy
 | `read-only` | status, logs, metrics and diagnostics (the default role) |
 
 No token reads an app's secrets back. The app's spec
-(`/v1/apps/{app}/{namespace}/spec`), the specs in its deploy history
-(`relish history`, `/v1/deploys/history/{app}`) and the dashboard's env page
-all show `[redacted]` for every env value, plain or encrypted, and for each
-inline config file's content, whatever the role. A `PROVIDER[...]` reference
-stays, because it names where the secret lives, not the secret. Only the
-nodes themselves read history whole, for a rollback.
+(`/v1/apps/{app}/{namespace}/spec`) and the specs in its deploy history
+(`relish history`, `/v1/deploys/history/{app}`) show `[redacted]`, whatever
+the role, for each encrypted env value, each env value whose name names a
+secret (one ending in `PASSWORD`, `TOKEN`, `SECRET`, `API_KEY` and the
+like), each env value holding something shaped like a credential (a token,
+a JWT, a URL's password) and each inline config file's content. Plain
+config, such as `POOL_SIZE = "5"`, is shown, because that's what you need
+to diagnose an app. The answer's `reasons` says why each field went. The
+rules recognise shapes and names, so a secret stored as plain text under a
+bland name gets through: encrypt it, or set
+
+```toml
+[security]
+spec_redaction = "all"   # default "secrets"
+```
+
+on every node to hide every env value. The dashboard's env page hides every
+value either way. A `PROVIDER[...]` reference stays, because it names where
+the secret lives, not the secret. Only the nodes themselves read history
+whole, for a rollback.
 
 `--apps` and `--namespaces` narrow a token to those apps and namespaces. In the
 image registry that means repositories named `<namespace>/<app>` inside the

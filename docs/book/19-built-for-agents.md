@@ -945,6 +945,69 @@ binary the way an agent's tool runner does, with stdin closed and no `TERM`,
 checking for one line of JSON, an empty stderr and the right exit code,
 including for usage errors and a refused endpoint.
 
+### Redacting too much is a bug too
+
+The spec read (`GET /v1/apps/{app}/{namespace}/spec`, chapter 18) first hid
+every env value, on the argument that no pattern can tell a password from a
+feature flag. The benchmark against Kubernetes
+([#1679](https://github.com/reliaburger/reliaburger/issues/1679)) showed the
+cost. Its "slow under load" scenario sets `POOL_SIZE = "5"` on an app that
+needs fifty connections. On Kubernetes, `kubectl get deploy -o yaml` shows
+the value and the agent finds the bottleneck. On Reliaburger the agent read
+`POOL_SIZE = "[redacted]"` and had to guess
+([#2857](https://github.com/reliaburger/reliaburger/issues/2857)). A rule
+that hides the evidence an operator needs isn't safe, just unhelpful in a
+different way.
+
+So the spec read now hides what this module can say is secret, and shows the
+rest. `why_secret` in `src/bun/spec_read.rs` decides each value:
+
+```rust
+fn why_secret(key: &str, value: &EnvValue, mode: SpecRedaction) -> Option<RedactionReason> {
+    let text = match value {
+        EnvValue::Provider(_) => return None,
+        EnvValue::Encrypted(_) => return Some(RedactionReason::Encrypted),
+        EnvValue::Plain(text) => text,
+    };
+    if is_secret_key(key) {
+        Some(RedactionReason::SecretName)
+    } else if redact_secrets(text) != *text {
+        Some(RedactionReason::Credential)
+    } else if mode == SpecRedaction::All {
+        Some(RedactionReason::Strict)
+    } else {
+        None
+    }
+}
+```
+
+There's no new list of secret names. `is_secret_key` is the rule the
+diagnostics redaction already uses, so `DB_PASSWORD`, `API_TOKEN` and
+`AWS_SECRET_ACCESS_KEY` go, and `MAX_TOKENS` stays. A credential under a
+bland name, such as `DATABASE_URL = "postgres://app:hunter2@db/app"` or a
+JWT in `AUTH`, goes because `redact_secrets` would change it. The whole
+value goes, not just the part the rules recognised: an env value is one
+setting, and what's left of it is rarely worth the risk.
+
+`match` with an early `return` in two arms is a common Rust shape for "deal
+with the easy cases, then bind what's left": the third arm's `text` is a
+`&String` borrowed from inside the enum, and it lives on past the `match`.
+`Option<RedactionReason>` replaces a `bool`, so the caller learns *why*. The
+answer gains a `reasons` map next to `redacted`, keyed by the same paths,
+and serde writes each reason in `snake_case`: `encrypted`, `secret_name`,
+`credential`, `config_file` or `strict`. We kept `redacted` as the list it
+was rather than turning it into a list of objects, so a client that only
+counts or prints the paths didn't have to change.
+
+What does this give up? A secret stored as plain text under a bland name,
+with no shape the rules know, is now shown. That's the same gap the log
+redaction has, and the answer is the same: encrypt it (`relish secret
+encrypt`) or take it from a provider. For an operator who'd rather not rely
+on the rules at all, `[security] spec_redaction = "all"` brings back the
+old behaviour; its values report the reason `strict`. The setting is read
+where the answer is made, which for the spec read is the leader, so it
+belongs on every node. The dashboard's env page still hides every value.
+
 ## What's going on here?
 
 With the contract in place, we can follow the loop. A person who lands on a broken cluster runs `relish status`, then `relish

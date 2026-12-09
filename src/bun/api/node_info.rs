@@ -735,7 +735,11 @@ pub(super) async fn app_spec_handler(
             Ok(Some(spec)) => {
                 let mut desired = crate::council::types::DesiredState::default();
                 desired.apps.insert(id.clone(), spec);
-                match crate::bun::spec_read::app_spec_view(&desired, &id) {
+                match crate::bun::spec_read::app_spec_view(
+                    &desired,
+                    &id,
+                    state.static_capabilities.spec_redaction,
+                ) {
                     Some(view) => Json(view).into_response(),
                     None => not_found(),
                 }
@@ -745,8 +749,9 @@ pub(super) async fn app_spec_handler(
         };
     };
     if confirmed_lease_leader(council).await {
+        let mode = state.static_capabilities.spec_redaction;
         return match council
-            .read_desired(|desired| crate::bun::spec_read::app_spec_view(desired, &id))
+            .read_desired(|desired| crate::bun::spec_read::app_spec_view(desired, &id, mode))
             .await
         {
             Some(view) => Json(view).into_response(),

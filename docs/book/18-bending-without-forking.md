@@ -3818,7 +3818,7 @@ which image, how much memory. The first contract had no read for that
 
 The spec is also where secrets live, and the answer goes to any token whose
 scope covers the app. So the view redacts on the way out, the same way for
-everyone: every env value, plain or encrypted, in the app and in each init
+everyone: every secret-looking env value in the app and in each init
 container and sidecar; every inline config file; and anything the
 redaction rules recognise in a command, argument or script. A
 `PROVIDER[...]` reference stays, because it names where a secret lives, not
@@ -3826,15 +3826,19 @@ the secret. We considered showing plain values to admins and decided
 against it: one rule is easier to trust than a rule per role, and an admin
 who wants the values has the manifest.
 
-`EnvValue` makes the env rule short:
+At first "secret-looking" meant every env value, plain or encrypted. The
+agent benchmark showed that hid the `POOL_SIZE` an operator needs, so since
+#2857 a plain value is shown unless its name or its shape says secret
+(chapter 19 has the rule, and the `[security] spec_redaction = "all"`
+setting that restores the old one). The env loop asks one function and
+writes through the map:
 
 ```rust
 for (key, value) in env.iter_mut() {
-    if matches!(value, EnvValue::Provider(_)) {
-        continue;
+    if let Some(reason) = why_secret(key, value, mode) {
+        *value = EnvValue::Plain(REDACTED.to_string());
+        redactions.hide(format!("{prefix}.{key}"), reason);
     }
-    *value = EnvValue::Plain(REDACTED.to_string());
-    redacted.push(format!("{prefix}.{key}"));
 }
 ```
 
@@ -3851,9 +3855,9 @@ pass such secrets through env.
 `iter_mut` on a `BTreeMap` yields each key by shared reference and each
 value by mutable reference, so the loop rewrites values in place while the
 keys, which decide the map's order, stay untouchable. `*value = ...` writes
-through the reference, much as `*p = x` does in C. `matches!` is a `match`
-that answers `true` or `false`, for when you only need to know which
-variant you have.
+through the reference, much as `*p = x` does in C. `if let Some(reason) =
+...` runs its block only when the function found a reason, binding it for
+the block's use.
 
 A redacted view invites one mistake: a controller reads the spec, changes
 the image, and applies the whole thing back, writing the text `[redacted]`

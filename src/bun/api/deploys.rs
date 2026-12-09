@@ -386,7 +386,12 @@ pub(super) async fn deploys_history_handler(
     if !whole {
         for entry in &mut view.history {
             if let Some(spec) = entry.row.spec.as_mut() {
-                **spec = crate::bun::spec_read::redact_spec(spec, "spec", &mut Vec::new());
+                **spec = crate::bun::spec_read::redact_spec(
+                    spec,
+                    "spec",
+                    state.static_capabilities.spec_redaction,
+                    &mut crate::bun::spec_read::Redactions::default(),
+                );
             }
         }
     }
