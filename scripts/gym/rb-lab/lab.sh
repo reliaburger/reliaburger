@@ -184,7 +184,10 @@ command_create() {
     done
     for vm in "${VMS[@]}"; do run "$LIMACTL" start --tty=false --timeout 20m "$vm"; done
     for vm in "${VMS[@]}"; do
-        on "$vm" "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq $PACKAGES >/dev/null"
+        # Unattended upgrades take dpkg's lock at random, and setup's own
+        # package check then fails a reset (seen 9 December 2026).
+        on "$vm" "systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; \
+            export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq $PACKAGES >/dev/null"
     done
     write_ssh_wrapper
     say "created ${VMS[*]}; reset builds a cluster, whose API is then at https://127.0.0.1:$API_PORT"
