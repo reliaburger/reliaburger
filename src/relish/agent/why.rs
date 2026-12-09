@@ -979,7 +979,7 @@ mod tests {
             .with("kept", 2)
             .with(
                 "default__web-1",
-                "node-2: 0 of its replicas there, score 72 (bin-pack 60, labels 100, image 0, \
+                "node-2: 0 of its replicas there, score 72 (fit 60, labels 100, image 0, \
                  uptime 100); 3 nodes passed the filter; runner-up node-3 (1 of its replicas \
                  there, score 70)",
             );
@@ -1107,7 +1107,7 @@ mod tests {
             .with("kept", 0)
             .with(
                 "default__reports-0",
-                "node-1: 0 of its replicas there, score 61 (bin-pack 40, labels 100, image 0, \
+                "node-1: 0 of its replicas there, score 61 (fit 40, labels 100, image 0, \
                  uptime 100); 1 nodes passed the filter; no runner-up",
             );
         let short = crate::bun::decisions::Decision::new("placement.short")
