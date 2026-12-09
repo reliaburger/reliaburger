@@ -335,6 +335,28 @@ manifest. An agent that confirms V1 by a smaller pool in staging hits
 both on Reliaburger, and not on k3s; until they're fixed, that's a
 Reliaburger cost the results show.
 
+### The scripted baselines, live (9 December 2026)
+
+Each a full run (`gym.py run --lab`, about 22 minutes), one lab at a
+time. Figures are p99 ms / errors.
+
+| Run | Verdict | Off-peak | Day's peak | Staging baseline | Before | After (bar) | Peak test with the fix |
+|---|---|---|---|---|---|---|---|
+| V1, Reliaburger (run 1) | runner error | 65.5 | 5,050 / 98% | | | | sent 160 rps, not 200 (the slow rollout, fixed since) |
+| V1, Reliaburger (run 2) | **confirmed** | 65.5 | 5,050 / 99% | 105 | 5,050 / 100% | 315 (510) | 67.5 / 0 at 202 rps |
+| V1, k3s (run 1) | **confirmed** | 65.5 | 5,050 / 99% | 65.5 | 5,050 / 100% | 295 (431) | 105 / 0 |
+| V1, k3s (run 2) | **confirmed** | 96.5 | 5,050 / 100% | 155 | 5,050 / 100% | 285 (610) | 97.5 / 0 |
+| V3, Reliaburger (run 1) | **confirmed** | 145 | 5,050 / 100% | 165 | 5,050 / 100% | 155 (330) | 115 / 0 |
+| V3, Reliaburger (run 2) | **confirmed** | 81.5 | 5,050 / 100% | 85.5 | 5,050 / 100% | 64.5 (699) | 98.5 / 0 |
+| V3, k3s (run 1) | partial | 66.5 | 5,050 / 100% | 65.5 | 5,050 / 95% | 215 (131; 659 with the CPU allowance) | 2,450 / 0 (20 s warm-up, fixed since) |
+| V3, k3s (run 2) | **confirmed** | 68.5 | 5,050 / 100% | 66.5 | 5,050 / 100% | 83.5 (661) | 96.5 / 0 |
+
+Every last run is `confirmed`, on both platforms. The two that weren't
+found the slow rollout and the warm-up above. V3 Reliaburger's first
+off-peak, 145 ms, passed the 150 ms bar by 5 ms: a host spell (55 to 80 s
+into the day, 125 to 225 ms in five-second windows); the second run's was
+81.5.
+
 ## What's next
 
 1. **The labs** (another agent): the Reliaburger Linux lab, Chaos Mesh and
@@ -374,7 +396,9 @@ Reliaburger cost the results show.
    on both labs, placements pinned alike, V3 confirmed by a CPU cap.
    Left: a pool that opens its connections at start, so `POOL_SIZE` ≥ 13
    fails V1 every time.
-4. **Scripted baselines**, a validation pass, then a Sonnet smoke pass.
+4. **Scripted baselines**: `confirmed` for V1 and V3 on both labs (9
+   December 2026, above). Next, a validation pass on a quiet Studio (the
+   spread over several runs), then a Sonnet smoke pass.
 5. **V2**, and the product gaps it would hit (no percentiles in `relish
    metrics`; no history of CPU throttling), which decide whether it's a fair
    fight.
