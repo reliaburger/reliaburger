@@ -46,7 +46,12 @@ const SHOW_LINES: usize = 40;
 /// one that read this as the way forward spent its whole window paging
 /// through the source (#1687).
 pub(crate) const CODE_STEP_WHY: &str =
-    "optional: the code that decides it, only if you think relish got this wrong";
+    "only if you suspect Reliaburger itself is wrong: the code that decides it";
+
+/// Why a finding's `explain` step is there: a small model runs every step
+/// it's given, so the step says when it's worth it (#2828).
+pub(crate) const EXPLAIN_STEP_WHY: &str =
+    "only if you suspect Reliaburger itself is wrong: what this finding means and its thresholds";
 
 /// What replaces an app's log line where `wtf` quoted it inside our own words.
 pub const LOG_LINE_PLACEHOLDER: &str = "<the app's log line, in events as untrusted text>";
@@ -346,7 +351,7 @@ pub fn diagnosis(
 }
 
 /// The read-only command a node's trouble starts from.
-const NODES_STEP: &str = "relish nodes --unhealthy";
+pub(crate) const NODES_STEP: &str = "relish nodes --unhealthy";
 
 /// #2809: when findings follow from another, the answer's first next step
 /// is the cause: the finding that causes the most others.
@@ -413,26 +418,27 @@ fn reshape(
         .collect();
     let source = bundle.and_then(|bundle| decided_in(bundle, &finding.id));
     let manual = bundle.and_then(|bundle| manual_pointer(bundle, &finding.id));
-    // The finding names the fault. The steps here say more about it; none
+    // The finding names the fault. The first step is the command that
+    // usually finishes the job for it, as in `relish agent context`;
+    // `explain` comes last, for a suspected Reliaburger bug (#2828). None
     // leads into the source, whose pointer stays in `source` (#1687).
     let mut next = Vec::new();
-    // #2809: a finding with a cause looks at the cause first.
-    if let Some(cause) = &finding.cause {
-        next.push(NextStep {
+    // #2809: a finding with a cause looks at the cause first; otherwise the
+    // command that usually finishes the job for it leads (#2828).
+    match &finding.cause {
+        Some(cause) => next.push(NextStep {
             run: NODES_STEP.to_string(),
             why: format!(
                 "the cause: {} ({}); this finding follows from it",
                 cause.affected_resource, cause.id
             ),
             read_only: true,
-        });
+        }),
+        None => next.extend(super::context::finding_step(
+            &finding.id,
+            &finding.affected_resource,
+        )),
     }
-    next.push(NextStep {
-        run: format!("relish agent explain {}", super::shell_quote(&finding.id)),
-        why: "what this finding means and its thresholds, if the title and details aren't enough"
-            .to_string(),
-        read_only: true,
-    });
     if let (Some((name, _)), None) = (app, scope) {
         next.push(NextStep {
             run: format!("relish agent diagnose --app {}", super::shell_quote(name)),
@@ -440,6 +446,11 @@ fn reshape(
             read_only: true,
         });
     }
+    next.push(NextStep {
+        run: format!("relish agent explain {}", super::shell_quote(&finding.id)),
+        why: EXPLAIN_STEP_WHY.to_string(),
+        read_only: true,
+    });
     Finding {
         id: finding.id.clone(),
         severity,
@@ -1115,7 +1126,7 @@ mod tests {
         assert_eq!(crashloop["manual"], Value::Null);
         assert_eq!(
             crashloop["next"][0]["run"],
-            "relish agent explain crashloop"
+            "relish agent logs web --tail 20"
         );
     }
 
@@ -1127,8 +1138,21 @@ mod tests {
             .iter()
             .map(|step| step.run.as_str())
             .collect();
-        assert_eq!(next, ["relish agent explain crashloop"]);
+        assert_eq!(
+            next,
+            [
+                "relish agent logs web --tail 20",
+                "relish agent explain crashloop"
+            ]
+        );
         assert_eq!(answer.data.cluster.app.as_deref(), Some("web"));
+        let explain = answer.data.findings[0].next.last().unwrap();
+        assert!(
+            explain
+                .why
+                .starts_with("only if you suspect Reliaburger itself is wrong"),
+            "{explain:?}"
+        );
     }
 
     /// A finding about `resource`, caused by `cause` when one is given.
@@ -1171,7 +1195,12 @@ mod tests {
         let findings = &answer.data.findings;
         assert_eq!(findings[0].id, "node-dead");
         assert_eq!(findings[0].strands, ["app.api/default"]);
-        assert_eq!(findings[0].next[0].run, "relish agent explain node-dead");
+        // The node's own step is the node list (#2828), never `explain`.
+        assert_eq!(findings[0].next[0].run, "relish nodes --unhealthy");
+        assert_eq!(
+            findings[0].next.last().unwrap().run,
+            "relish agent explain node-dead"
+        );
         for symptom in &findings[1..] {
             let cause = symptom.cause.as_ref().unwrap();
             assert_eq!(cause.affected_resource, "node.node-3", "{}", symptom.id);
@@ -1271,7 +1300,11 @@ mod tests {
             "relish agent source show docs/manual/07_diagnostics.md:3-11"
         );
         assert!(next[1].run.contains(DECIDING_FILE), "{}", next[1].run);
-        assert!(next[1].why.starts_with("optional"), "{}", next[1].why);
+        assert!(
+            next[1].why.starts_with("only if you suspect"),
+            "{}",
+            next[1].why
+        );
     }
 
     #[test]

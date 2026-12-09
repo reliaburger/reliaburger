@@ -4,9 +4,10 @@
 
 If you're an agent operating or debugging a Reliaburger cluster:
 
-- **Run `relish agent guide` first.** It prints the manual's agent chapter
-  as the installed `relish` has it, so it matches the binary you're driving.
-  No `relish`? Ask your human to install it with
+- **Start with `relish agent context`.** Its `next` names the command
+  that usually finishes the job, such as `relish agent logs APP` or
+  `relish agent spec APP`. Answer once you can name the app, the node and
+  the cause. No `relish`? Ask your human to install it with
   `curl -fsSL https://reliaburger.com/install.sh | sh -s -- --install-only`.
 - **Work with a read-only token.** To debug, ask your human to run
   `relish token create --name agent --role read-only --ttl-days 1` and give

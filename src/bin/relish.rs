@@ -4800,8 +4800,9 @@ mod tests {
         "os",
     ];
 
-    /// `deploys` is closest to `deploy`, a write. (`apps` was, before it became
-    /// a command of its own, #1093.)
+    /// `deploys` is closest to `deploy`, a write, and `depoly` to `deploy`
+    /// too. (`apps` was, before it became a command of its own, #1093.)
+    /// `deploys` now gets the read-only command for what it meant (#2828).
     #[test]
     fn a_word_closest_to_a_write_never_suggests_a_mutating_command() {
         for line in ["deploys", "deploys show", "-o json deploys"] {
@@ -4809,11 +4810,54 @@ mod tests {
             for mutating in MUTATING {
                 assert!(!text.contains(&format!("'{mutating}'")), "{line}: {text}");
             }
+            assert!(text.contains("`relish timeline`"), "{line}: {text}");
+            assert_eq!(
+                lead.as_deref(),
+                Some("did you mean relish timeline (what changed, deploys included)?")
+            );
+        }
+        let (text, lead) = answer_unknown("depoly");
+        assert!(!text.contains("'deploy'"), "{text}");
+        assert_eq!(lead.as_deref(), Some("start with relish status;"));
+    }
+
+    /// The commands a small model invented in the agent benchmark (#1679)
+    /// each get the exact command that does what it meant (#2828). clap
+    /// sent `faults` to `audit` and `versions` to `verify`.
+    #[test]
+    fn a_guessed_command_gets_the_exact_command() {
+        for (line, run) in [
+            (
+                "get app reports -n default -o yaml",
+                "relish agent spec reports",
+            ),
+            ("get app web", "relish agent spec web"),
+            ("app show billing", "relish apps billing"),
+            ("node gym-1", "relish nodes"),
+            ("versions", "relish nodes"),
+            ("faults", "relish fault list"),
+            (
+                "explain --placement ledger",
+                "relish agent explain --placement ledger",
+            ),
+            ("explain node-dead", "relish agent explain node-dead"),
+            ("agent apps", "relish apps -o json"),
+            ("agent apps web", "relish apps web -o json"),
+            ("agent nodes", "relish nodes -o json"),
+            ("agent status", "relish agent context"),
+            ("agent deploys web", "relish agent timeline --app web"),
+        ] {
+            let (text, lead) = answer_unknown(line);
+            let lead = lead.unwrap_or_else(|| panic!("{line}: {text}"));
             assert!(
-                text.contains("`relish status` is the place to start"),
+                lead.starts_with(&format!("did you mean {run} (")),
+                "{line}: {lead}"
+            );
+            assert!(text.contains(&format!("`{run}`")), "{line}: {text}");
+            assert!(
+                !text.contains("'audit'") && !text.contains("'verify'"),
                 "{line}: {text}"
             );
-            assert_eq!(lead.as_deref(), Some("start with relish status;"));
         }
     }
 
@@ -4841,7 +4885,10 @@ mod tests {
     fn an_unknown_agent_command_gets_a_usage_envelope_with_a_read_only_hint() {
         use reliaburger::relish::agent::usage_failure;
         for (line, lead) in [
-            ("agent apps", "start with relish agent context;"),
+            (
+                "agent apps",
+                "did you mean relish apps -o json (every app)?",
+            ),
             ("agent contxt", "did you mean relish agent context?"),
             ("-o json agent contxt", "did you mean relish agent context?"),
             ("agent reprt", "start with relish agent context;"),

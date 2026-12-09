@@ -4,7 +4,7 @@ expression: "artefact(paths::SKILL)"
 ---
 ---
 name: reliaburger
-description: "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is an orchestrator. Its CLI is `relish`."
+description: "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is an orchestrator. Its CLI is `relish`. Start with `relish agent context` (the MCP tool `context`); for an app, `relish agent logs APP` and `relish agent spec APP` usually finish the job. Answer once you can name the app, the node and the cause."
 license: Apache-2.0
 ---
 

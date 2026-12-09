@@ -1146,9 +1146,11 @@ envelope. The lists live in `relish apps` (one row per app, problems first;
 `relish agent` is the family for LLM agents: every command prints one
 `relish.agent/v1` JSON envelope within a byte budget, never prompts, and exits
 `0` whenever it answered. It has `guide` (the manual's agent chapter),
-`version`, `schema`, `context` (the first call: `relish status`'s screen and
-summary, findings, unknowns, the soonest faults with who injected them,
-leases, proposals and the newest events), `diagnose` (`wtf`'s findings
+`version`, `schema`, `context` (the first call: `relish status`'s screen,
+findings with their nodes and a crash loop's first error line, unknowns, the
+soonest faults with who injected them, leases, proposals, the newest events,
+and a `next` that names the command that usually finishes the job),
+`diagnose` (`wtf`'s findings
 with their evidence and pointers into the manual and the source; a finding
 that follows from another, such as an app pinned to a dead node, names it as
 its `cause`), `explain`

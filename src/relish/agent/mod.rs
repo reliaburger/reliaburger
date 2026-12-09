@@ -84,17 +84,18 @@ pub enum AgentCommand {
     },
     /// The source this binary was built from: search it, read it, extract it.
     Source(source::SourceOptions),
-    /// An app's recent log lines, newest kept, each wrapped as untrusted.
+    /// An app's newest log lines, as untrusted text: usually why it fails.
     Logs(logs::LogsArgs),
-    /// An app's declared and running spec, env values and secrets redacted.
+    /// An app's settings, labels and resources, declared and running,
+    /// secrets redacted.
     Spec(spec::SpecArgs),
     /// The manual compiled into this binary: search it, show a section.
     Manual {
         #[command(subcommand)]
         command: manual::ManualCommand,
     },
-    /// The first call: the cluster's status, findings, unknowns, faults,
-    /// leases, proposals and newest events.
+    /// Start here: the cluster's status and findings, each with its nodes,
+    /// first error line and the command that answers it.
     Context(context::ContextArgs),
     /// Every finding with its evidence, read-only next steps, and pointers
     /// into the manual and the source.
