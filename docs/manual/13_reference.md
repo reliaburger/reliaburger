@@ -51,7 +51,7 @@ Reading the cluster:
 | `upgrade status` | `scope` (`cluster` or `node`) and the run record as the node keeps it, under `state` |
 | `verify` | the `verdict` (`verified`, `mismatch`, `unknown`), the `reasons`, each node's and `relish`'s `sha256`, `published_sha256`, `hash` and `signature` checks, the `metadata` sources and the `trusted_keys` |
 | `secret pubkey` | `public_key`, and the `namespace` it belongs to |
-| `exec` | `exit_code` and the command's `output`, an `untrusted` object; relish still exits with that code. Always the one-shot exec: `-i` and `-t` are refused |
+| `exec` | `instance` and `node` it ran on, `exit_code` and the command's `output`, an `untrusted` object; relish still exits with that code. Always the one-shot exec: `-i` and `-t` are refused |
 | `port-forward` | once it listens: `local_address`, `namespace`, `app`, `instance`, `node` and `port`; then it serves until stopped |
 
 Changing it:
@@ -527,7 +527,7 @@ a session without a terminal with Ctrl-C. With `-o json` it prints at most
 |---|---|
 | `-i`, `--interactive` | Send your stdin to the command; its end is the command's end of input |
 | `-t`, `--tty` | Give the command a terminal of your terminal's size; with `-i`, your terminal goes raw for the session. Needs stdin to be a terminal |
-| `--instance NAME` | Run in this instance, by its full id (`default__web-1`). Without it: an instance on the node you're connected to, or else on the lowest-named node with one |
+| `--instance NAME` | Run in this instance: its id (`default__web-0`), `web-0` or just `0`. Without it: an instance on the node you're connected to, or else on the lowest-named node with one. Either way relish names the instance and node, on stderr (`exec: default__web-0 on node-1`) or in `-o json` |
 | `--namespace NS` | The app's namespace (default `default`) |
 
 With `-o json` or `-o yaml`, every `relish exec` outcome is an agent
@@ -669,7 +669,7 @@ See [observability](04_observability.md).
 
 - `relish tui`: Launch the interactive terminal UI
 - `relish dashboard`: Open a read-only web dashboard through the current authenticated context
-- `relish top`: Show every workload on every node, with its latest CPU and memory
+- `relish top`: Show every workload on every node, with its latest CPU, memory and CPU throttling
 - `relish metrics <APP>`: Show an app's own Prometheus metrics, scraped by the nodes running it
 - `relish logs <NAME>`: Stream logs from an app or job
 - `relish logs-export --dest <DEST>`: Copy a node's Parquet log files here, or have it ship them to object storage

@@ -1,0 +1,10 @@
+---
+source: src/relish/fault.rs
+expression: "render_fault_list(&[explained(summary(2, \"node-1\", \"checkout\")),\nsummary(3, \"node-2\", \"web\"),])"
+---
+ID     TYPE                   NODE            NAMESPACE    TARGET                 INSTANCE        STARTED (UTC)        DURATION  REMAINING  INJECTED BY
+2      delay 200ms            node-1          shop         checkout               -               2026-12-08 09:30:00  1h30m     3000s      ops
+       reason: game day: does checkout ride out a slow cache?
+3      kill                   node-2          default      web                    -               -                    -         0s         ops
+
+2 active fault(s)

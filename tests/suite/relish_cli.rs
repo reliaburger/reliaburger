@@ -1981,7 +1981,7 @@ async fn exec_failures_under_output_json_are_agent_envelopes() {
             "{}",
             "not_found",
             5,
-            "no running instance of default/web was found on a reachable node",
+            "no running instance of default/web on any reachable node",
         ),
         (
             true,

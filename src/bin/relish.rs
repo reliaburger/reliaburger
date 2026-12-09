@@ -518,8 +518,9 @@ struct FaultNodePressureArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -544,8 +545,9 @@ struct FaultNodeKillArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -567,8 +569,9 @@ struct FaultNodeDrainArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -795,7 +798,7 @@ enum Command {
         /// SQL query against the `logs` table.
         sql: String,
     },
-    /// Show every workload on every node, with its latest CPU and memory.
+    /// Show every workload on every node, with its latest CPU, memory and CPU throttling.
     Top,
     /// Show an app's own Prometheus metrics, scraped by the nodes running it.
     ///
@@ -836,8 +839,9 @@ enum Command {
         /// Ctrl-C and Ctrl-D reach the command. Needs stdin to be a terminal.
         #[arg(short = 't', long)]
         tty: bool,
-        /// Run in this instance, by its full id (`default__web-1`, as
-        /// `relish inspect APP` lists them), instead of any running one.
+        /// Run in this instance instead of any running one: its full id
+        /// (`default__web-1`, as `relish apps APP` lists them), `web-1`, or
+        /// just `1`.
         #[arg(long)]
         instance: Option<String>,
         /// App name.

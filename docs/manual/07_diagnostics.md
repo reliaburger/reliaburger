@@ -400,6 +400,11 @@ network namespace. Each step is labelled `observed`, `inferred` or
 `unavailable`; incomplete evidence can't turn green. It isn't request tracing:
 it follows one connection's route, not a request through your services.
 
+The probe runs on the node you're connected to when that node runs the source
+app, and otherwise on the lowest-named node that does; the first line of the
+answer (`source_node` with `-o json`) names it. To see the path from one
+node's instance, point `relish` at that node with `--endpoint`.
+
 Right after `relish apply`, a destination may not have a healthy backend in
 the source node's view yet. `path` waits up to 30 s for one and says so on
 stderr, then reports whatever it finds. A destination that has no instances

@@ -3724,8 +3724,7 @@ async fn wtf_and_path_reach_every_node_through_the_entry_node() {
     let cluster_ports = lease_cluster_ports();
     let base = cluster_ports.base;
     let nodes = start_spread_web_cluster("wt", base, &shutdown).await;
-    // Enter through the middle node, so the path's source (the lowest-named
-    // node running `web`) is somewhere else.
+    // Enter through the middle node, which isn't the lowest-named one.
     let entry = &nodes[1];
     // wtf reads the council from the leader, which it finds through the
     // entry node's view; wait until every node knows the full council.
@@ -3818,8 +3817,12 @@ async fn wtf_and_path_reach_every_node_through_the_entry_node() {
         &entry.client,
     )
     .await
-    .expect("path probe runs on the source node through the relay");
-    assert_eq!(result.source_node, nodes[0].name);
+    .expect("path probe runs on a source node");
+    // The entry node runs `web` too, so the probe runs there, not on the
+    // lowest-named node (#2682). A probe relayed to a node without the
+    // source is `path_probes_from_the_node_relish_is_connected_to_when_it_has_an_instance`
+    // in `src/bun/api/cluster_routing_tests.rs`.
+    assert_eq!(result.source_node, entry.name);
 
     shutdown.cancel();
     for node in &nodes {

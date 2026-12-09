@@ -14,7 +14,7 @@ expression: envelope
   },
   "error": {
     "code": "not_found",
-    "message": "API error (status 404): no running instance of default/web was found on a reachable node",
+    "message": "API error (status 404): no running instance of default/web on any reachable node; `relish apps web --namespace default` shows where it's placed and why",
     "endpoint": null,
     "status": 404,
     "hint": "relish apps web lists its instances and their states"

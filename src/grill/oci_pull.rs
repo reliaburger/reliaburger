@@ -473,7 +473,7 @@ pub(crate) const LAYER_TOTAL_FLOOR: Duration = Duration::from_secs(360);
 
 /// Bytes gathered before each write to the upload file, so a large layer
 /// costs one blocking write per megabyte rather than one per network read.
-const LAYER_WRITE_BATCH: usize = 1 << 20;
+pub(crate) const LAYER_WRITE_BATCH: usize = 1 << 20;
 
 /// Why a layer could not be pulled into the blob store.
 #[derive(Debug, thiserror::Error)]

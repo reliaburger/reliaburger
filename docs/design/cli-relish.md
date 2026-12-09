@@ -1138,8 +1138,11 @@ time-filtered record.
 
 **`relish path <app> --to <app|host> [--count N]`**
 
-End-to-end connectivity diagnosis. Relish finds a running source instance and
-calls `POST /v1/path` on that node. Bun runs only fixed probe scripts; request
+End-to-end connectivity diagnosis. Relish finds a node with a running source
+instance, by the rule `relish exec` and `relish port-forward` share (the node
+it's connected to when that node runs one, and otherwise the lowest-named node
+that does; `relish::node_choice`, #2682), and calls `POST /v1/path` on that
+node. Bun runs only fixed probe scripts; request
 values become positional arguments and never shell syntax. The source image
 must provide a POSIX `sh`, `nslookup` and `nc` for every observation to run.
 The response (schema version 2) contains five steps:
@@ -1367,11 +1370,19 @@ word a flag is still relish's (`relish exec web -i cat`); after `--`, or
 after that first word, everything belongs to the command. `--namespace`
 scopes the lookup.
 
-**Which instance.** `--instance NAME` names one. Without it, relish uses the
+**Which instance.** `--instance NAME` names one: its id, the id without its
+namespace (`web-0`) or the ordinal (`0`), matched by port-forward's
+`names_instance`. Without it, relish uses the
 node it's connected to when that node runs a running instance of the app,
-and otherwise the lowest-named node that does; that node picks any running
-instance of its own (#2682). The request carries the name either way, so the
-node runs it in exactly that instance or answers `404`.
+and otherwise the lowest-named node that does, and takes the lowest running
+instance id there (#2682). The request carries the name either way, so the
+node runs it in exactly that instance or answers `404`. A session prints
+`exec: INSTANCE on NODE` to stderr before it opens, so the line never lands in
+the command's stdout or in the raw-mode terminal; `-o json` carries `instance`
+and `node` in `data`. The node's name comes from the entry node's
+`GET /v1/version` (`node`), or from the node list for another node. When no
+reachable node runs a match, relish answers `404` itself, saying so and
+pointing at `relish apps APP --namespace NS`.
 
 **One-shot (`-o json`, and agents).** `POST /v1/exec/{app}/{namespace}` with
 `{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`

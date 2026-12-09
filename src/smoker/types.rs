@@ -462,13 +462,19 @@ pub struct FaultRule {
     pub target_node: Option<String>,
     /// When this fault was activated (monotonic clock, nanoseconds).
     pub activated_at_ns: u64,
+    /// When this fault was activated, in Unix seconds (wall clock). The
+    /// monotonic `activated_at_ns` counts from boot, so it can't be shown
+    /// to a person; this can.
+    #[serde(default)]
+    pub started_at_unix_secs: u64,
     /// When this fault expires (monotonic clock, nanoseconds).
     pub expires_at_ns: u64,
     /// Duration in nanoseconds (for display and audit).
     pub duration_ns: u64,
     /// Who injected this fault.
     pub injected_by: String,
-    /// Human-readable reason (from --reason flag).
+    /// Human-readable reason (from --reason flag), at most
+    /// [`MAX_FAULT_REASON_CHARS`] characters.
     pub reason: Option<String>,
     /// Runtime-only reversal state, captured when the fault is applied so
     /// clear/expiry can undo a persistent effect. Never serialised.
@@ -480,6 +486,24 @@ pub struct FaultRule {
 /// bounded experiment, not a permanent config change; clamping here guarantees
 /// even an absurd `--duration` still expires.
 pub const MAX_FAULT_DURATION_NS: u64 = 24 * 3600 * 1_000_000_000;
+
+/// The longest `--reason` a fault takes, in characters (#2843). A reason is
+/// a sentence for the person who finds the fault later; it rides in the
+/// fault list, the audit record and, for a node fault, the council's
+/// reservation, so it stays short.
+pub const MAX_FAULT_REASON_CHARS: usize = 256;
+
+/// Check a fault's reason against [`MAX_FAULT_REASON_CHARS`]. No reason is
+/// fine.
+pub fn check_fault_reason(reason: Option<&str>) -> Result<(), String> {
+    match reason {
+        Some(reason) if reason.chars().count() > MAX_FAULT_REASON_CHARS => Err(format!(
+            "a fault's reason is at most {MAX_FAULT_REASON_CHARS} characters, this one has {}",
+            reason.chars().count()
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// How long a kill stays on its node's fault list, counting the replicas it
 /// killed as out of service (#2151). Smoker answers a kill once the signal is
@@ -531,6 +555,7 @@ impl FaultRule {
             task_index: None,
             target_node: None,
             activated_at_ns: now_ns,
+            started_at_unix_secs: unix_now_secs(),
             expires_at_ns: now_ns.saturating_add(duration_ns),
             duration_ns,
             injected_by,
@@ -562,6 +587,14 @@ impl FaultRule {
     pub fn is_expired(&self) -> bool {
         monotonic_now_ns() >= self.expires_at_ns
     }
+}
+
+/// The wall clock in Unix seconds; zero if the clock reads before 1970.
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
 }
 
 /// Current monotonic clock in nanoseconds.
@@ -841,6 +874,19 @@ pub struct FaultSummary {
     pub target_node: Option<String>,
     /// Seconds remaining before auto-expiry.
     pub remaining_secs: u64,
+    /// When the fault started, in Unix seconds. Read from the fault's own
+    /// record, so it's there however long ago the `fault.injected` event
+    /// left the events ring. `None` from a node that doesn't report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_unix_secs: Option<u64>,
+    /// How long the fault was asked to run, in seconds (after the 24-hour
+    /// cap). Zero for a kill, which is instantaneous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    /// Why it was injected: the `--reason`, or a scenario step's
+    /// description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Who injected it.
     pub injected_by: String,
     /// Node that holds the fault. Set by cluster-wide listings and by a
@@ -864,6 +910,10 @@ impl From<&FaultRule> for FaultSummary {
             task_index: rule.task_index,
             target_node: rule.target_node.clone(),
             remaining_secs: rule.remaining().as_secs(),
+            started_at_unix_secs: (rule.started_at_unix_secs > 0)
+                .then_some(rule.started_at_unix_secs),
+            duration_secs: Some(Duration::from_nanos(rule.duration_ns).as_secs()),
+            reason: rule.reason.clone(),
             injected_by: rule.injected_by.clone(),
             node: None,
             routed: Vec::new(),
@@ -878,6 +928,52 @@ impl From<&FaultRule> for FaultSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_records_its_start_duration_and_reason() {
+        let before = unix_now_secs();
+        let mut rule = FaultRule::new(
+            FaultId(7),
+            FaultType::DnsNxdomain,
+            "web".to_string(),
+            Duration::from_secs(1800),
+            "alice".to_string(),
+        );
+        rule.namespace = Some("shop".to_string());
+        rule.reason = Some("game day: checkout without DNS".to_string());
+        let after = unix_now_secs();
+
+        let summary = FaultSummary::from(&rule);
+        let started = summary.started_at_unix_secs.expect("a start time");
+        assert!((before..=after).contains(&started), "{started}");
+        assert_eq!(summary.duration_secs, Some(1800));
+        assert_eq!(
+            summary.reason.as_deref(),
+            Some("game day: checkout without DNS")
+        );
+        assert_eq!(summary.namespace.as_deref(), Some("shop"));
+    }
+
+    #[test]
+    fn a_fault_summary_from_a_node_without_the_new_fields_still_reads() {
+        let summary: FaultSummary = serde_json::from_str(
+            r#"{"id":1,"fault_type":"kill","target_service":"web","target_instance":null,
+                "target_node":null,"remaining_secs":3,"injected_by":"ops"}"#,
+        )
+        .unwrap();
+        assert_eq!(summary.started_at_unix_secs, None);
+        assert_eq!(summary.duration_secs, None);
+        assert_eq!(summary.reason, None);
+    }
+
+    #[test]
+    fn a_fault_reason_is_capped_in_characters() {
+        assert!(check_fault_reason(None).is_ok());
+        let longest = "é".repeat(MAX_FAULT_REASON_CHARS);
+        assert!(check_fault_reason(Some(&longest)).is_ok());
+        let error = check_fault_reason(Some(&format!("{longest}x"))).unwrap_err();
+        assert!(error.contains("at most 256 characters"), "{error}");
+    }
 
     #[test]
     fn fault_id_display() {
