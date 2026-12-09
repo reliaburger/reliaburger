@@ -72,6 +72,10 @@ STATE=$GYM_RB_HOME/instance-$INSTANCE
 HOME_DIR=$STATE/home
 RELISH=${GYM_RB_RELISH:-$GYM_RB_HOME/bin/relish}
 LINUX_BINARIES=${GYM_RB_LINUX_BINARIES:-}
+# gym-shop's archive (../k8s/versions.env), pushed into Pickle at every reset
+# when it's there, through node 1's loopback registry listener.
+SHOP_TAR=${GYM_SHOP_IMAGE_TAR:-$HOME/github/rb-wt/gym-shop/gym-shop.tar}
+PICKLE_PORT=5050
 # What a node needs from the distribution (src/relish/quickstart/server.rs,
 # PACKAGES), installed once at create so a reset never waits on apt.
 PACKAGES="runc uidmap iptables iproute2 btrfs-progs nftables curl"
@@ -300,9 +304,31 @@ command_reset_nodes() {
     wait_for_council "$nodes"
     # setup proves the cluster with a hello app; a run starts from nothing.
     admin delete hello
+    push_shop_image
     if [ -z "$DRY_RUN" ]; then
         say "reliaburger $RELIABURGER_VERSION on $nodes node(s) in $(( $(date +%s) - started )) s; API at https://127.0.0.1:$API_PORT"
     fi
+}
+
+# Push gym-shop into the new cluster's registry from node 1, as admin, with
+# push_image.py (the node has python3 and no registry client). Apps then name
+# it by its bare name, which Pickle binds to the pushed digest.
+push_shop_image() {
+    local vm=${VMS[0]} token
+    if [ ! -s "$SHOP_TAR" ] && [ -z "$DRY_RUN" ]; then
+        say "no gym-shop archive at $SHOP_TAR: the shop scenarios can't run on this cluster"
+        return 0
+    fi
+    run "$LIMACTL" copy "$SHOP_TAR" "$vm:/tmp/gym-shop.tar"
+    run "$LIMACTL" copy "$here/push_image.py" "$vm:/tmp/push_image.py"
+    if [ -n "$DRY_RUN" ]; then
+        token='<admin token>'
+    else
+        # shellcheck source=/dev/null
+        token=$(set -a; . "$STATE/lab.env"; printf '%s' "$RELIABURGER_TOKEN")
+    fi
+    on "$vm" "REGISTRY_TOKEN='$token' python3 /tmp/push_image.py /tmp/gym-shop.tar \
+        http://127.0.0.1:$PICKLE_PORT $GYM_SHOP_IMAGE && rm -f /tmp/gym-shop.tar /tmp/push_image.py"
 }
 
 command_status() {

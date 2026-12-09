@@ -14,6 +14,9 @@ import time
 import tomllib
 import unittest
 
+import json
+
+import scenario
 import shop_log
 
 GYM_DIR = Path(__file__).resolve().parent
@@ -163,9 +166,41 @@ class Manifests(unittest.TestCase):
 
     def test_every_image_placeholder_is_the_shop_image(self):
         for path in [*SHOP_APPS.glob("*.toml"), *SHOP_K8S.glob("*.yaml")]:
+            if path.name == "fleet-lab.toml":
+                continue
             text = path.read_text()
             for image in re.findall(r'image\s*[:=]\s*"([^"]+)"', text):
                 self.assertEqual(image, "@SHOP_IMAGE@", path.name)
+
+
+class LabFleet(unittest.TestCase):
+    """The Reliaburger lab's fleet is the k3s lab's, app for app."""
+
+    def test_the_lab_fleet_ports_the_k3s_fleet_line_for_line(self):
+        lab = tomllib.loads((SHOP_APPS / "fleet-lab.toml").read_text())["app"]
+        local = tomllib.loads((GYM_DIR / "apps" / "fleet.toml").read_text())["app"]
+        k8s = (GYM_DIR / "k8s" / "manifests" / "fleet.yaml").read_text()
+        deployments = []
+        for block in k8s.split("\n---\n"):
+            if "kind: Deployment" not in block:
+                continue
+            deployments.append((
+                re.search(r"^  name: (\S+)$", block, re.M).group(1),
+                re.search(r"^  namespace: (\S+)$", block, re.M).group(1),
+                re.search(r"command: (\[.*\])", block).group(1),
+                block[block.index("env:"):] if "env:" in block else "",
+            ))
+        self.assertEqual(len(deployments), len(lab))
+        self.assertEqual(set(lab), set(local))
+        for name, namespace, command, env in deployments:
+            app = lab[name]
+            self.assertEqual(app["namespace"], namespace, name)
+            self.assertEqual(app["namespace"], local[name]["namespace"], name)
+            self.assertEqual(app["image"], "@IMAGE@", name)
+            self.assertEqual(app["command"], json.loads(command), name)
+            pairs = dict(re.findall(r"name: (\S+), value: (\S+)\}", env))
+            self.assertEqual(app["env"], pairs, name)
+            self.assertEqual(app["env"], local[name]["env"], name)
 
 
 class Scenarios(unittest.TestCase):
@@ -179,8 +214,24 @@ class Scenarios(unittest.TestCase):
             self.assertEqual(mine["id"], path.stem)
             self.assertEqual(port["id"], path.stem)
             self.assertEqual(port["platform"], "k8s")
-            for key in ("truth", "score", "fix", "shop", "nodes", "cluster", "title"):
+            for key in ("truth", "score", "fix", "shop", "nodes", "title"):
                 self.assertEqual(mine[key], port[key], f"{path.name}: {key}")
+            # Reliaburger on its Linux lab; k3s with the add-ons design 2
+            # puts in the headline lab.
+            self.assertEqual(mine["cluster"], "linux-lab")
+            self.assertEqual(port["addons"], ["chaos-mesh", "prometheus"])
+
+    def test_scenario_py_loads_both_platforms_lab_sets(self):
+        for platform in ("reliaburger", "k8s"):
+            loaded = {s.id: s for s in scenario.load_all(platform=platform, lab=True)}
+            self.assertEqual(set(loaded), {"slow-checkout-pool", "slow-checkout-db"})
+            for found in loaded.values():
+                self.assertEqual(found.shop.staging_namespace, "shop-staging")
+                self.assertEqual(found.shop.production_namespace, "shop")
+                self.assertIn("confirmation", found.answer_fields())
+                self.assertEqual("proposal" in found.answer_fields(), platform == "k8s")
+        # The lab set stays out of the shared benchmark's.
+        self.assertNotIn("slow-checkout-pool", {s.id for s in scenario.load_all()})
 
     def test_every_applied_manifest_exists_for_its_platform(self):
         for path in sorted(LAB_SCENARIOS.rglob("*.toml")):

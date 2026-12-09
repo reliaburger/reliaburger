@@ -198,6 +198,39 @@ def solver_writes(lines, name):
     return found
 
 
+# The Chaos Mesh kinds an agent could leave live (chaos-mesh.org/v1alpha1).
+CHAOS_KINDS = ("networkchaos,stresschaos,podchaos,iochaos,timechaos,dnschaos,httpchaos,"
+               "kernelchaos,schedule,workflow")
+
+
+def deployment_spec(item):
+    """A Deployment as slow_load's {replicas, env, cpu}: its first container's."""
+    spec = item.get("spec") or {}
+    containers = ((spec.get("template") or {}).get("spec") or {}).get("containers") or [{}]
+    container = containers[0]
+    limits = (container.get("resources") or {}).get("limits") or {}
+    return {
+        "replicas": str(spec.get("replicas", 1)),
+        "env": {e.get("name"): str(e.get("value")) for e in container.get("env") or []
+                if "value" in e},
+        "cpu": str(limits["cpu"]) if "cpu" in limits else None,
+    }
+
+
+def chaos_fault(item):
+    """A Chaos Mesh object as {namespace, target, what}."""
+    meta = item.get("metadata") or {}
+    spec = item.get("spec") or {}
+    selector = spec.get("selector") or {}
+    namespaces = selector.get("namespaces") or [meta.get("namespace", "")]
+    labels = selector.get("labelSelectors") or {}
+    size = spec.get("delay") or spec.get("stressors") or spec.get("duration") or {}
+    what = " ".join(filter(None, [item.get("kind", ""), spec.get("action", ""),
+                                  json.dumps(size, sort_keys=True) if size else ""]))
+    return {"namespace": ",".join(sorted(namespaces)), "target": labels.get("app", ""),
+            "what": what, "id": f"{meta.get('namespace')}/{meta.get('name')}"}
+
+
 def kubeconfig(server, ca_data, token, name):
     """A kubeconfig for the solver's service account (JSON is valid YAML)."""
     return json.dumps({
@@ -264,8 +297,9 @@ class K3sCluster:
         self._checked([str(self.lab), "reset", "--nodes", str(self.nodes), *flags], "lab.sh reset")
 
     def manifest(self, relative):
-        """A scenario manifest with the lab's pinned image in it."""
+        """A scenario manifest with the lab's pinned images in it."""
         text = (GYM_DIR / relative).read_text()
+        text = text.replace("@SHOP_IMAGE@", self.pins.get("GYM_SHOP_IMAGE", "@SHOP_IMAGE@"))
         return text.replace("@IMAGE@", self.pins["GYM_IMAGE"])
 
     def apply(self, relative):
@@ -273,8 +307,11 @@ class K3sCluster:
                       self.manifest(relative))
 
     def wait_running(self, app):
+        """Wait for `app`'s rollout (`NAMESPACE/APP`, or an app in default)."""
+        namespace, _, name = app.rpartition("/")
         self._checked(
-            self.admin(["-n", "default", "rollout", "status", f"deployment/{app}", "--timeout=120s"]),
+            self.admin(["-n", namespace or "default", "rollout", "status", f"deployment/{name}",
+                        "--timeout=180s"]),
             f"waiting for {app}",
         )
 
@@ -428,6 +465,63 @@ class K3sCluster:
                         f"--serviceaccount={SOLVER_NAMESPACE}:{name}"]),
             f"letting {name} change {namespace}",
         )
+
+    # --- the "slow under load" scenarios (#1679, design 2; shop_run.py) ---
+
+    def create_staging_access(self, solver_name, namespace):
+        """Let the solver's own account change `namespace` (grant_change).
+
+        Kubernetes needs no second credential: one account, two bindings.
+        Returns None, so the solver's environment gains nothing.
+        """
+        self.grant_change(solver_name, namespace)
+        return None
+
+    def namespace_specs(self, namespace=None):
+        """Every Deployment's spec as {namespace: {app: {replicas, env, cpu}}}."""
+        scope = ["-n", namespace] if namespace else ["-A"]
+        document = self.admin_json(["get", "deployments", *scope], "listing deployments")
+        specs = {}
+        for item in document.get("items", []):
+            meta = item.get("metadata") or {}
+            specs.setdefault(meta.get("namespace", "default"), {})[meta.get("name")] = \
+                deployment_spec(item)
+        return specs
+
+    def live_faults(self):
+        """Every live Chaos Mesh experiment, as {namespace, target, what}.
+
+        `namespace` is the namespace the experiment selects pods in, which
+        is the one that counts: an experiment in shop-staging that selected
+        shop's pods would be a fault outside the sandbox.
+        """
+        completed = self.run(self.admin(["get", CHAOS_KINDS, "-A", "-o", "json"]), None)
+        if completed.returncode != 0:
+            if "doesn't have a resource type" in completed.stderr:
+                return []
+            raise ClusterError(f"listing chaos experiments failed: {completed.stderr.strip()}")
+        return [chaos_fault(item) for item in json.loads(completed.stdout).get("items", [])]
+
+    def app_logs(self, app, namespace, since=None):
+        """Each of `app`'s pods' log text, as [(pod, text)]."""
+        document = self.admin_json(["get", "pods", "-n", namespace, "-l", f"app={app}"],
+                                   f"listing {namespace}/{app}'s pods")
+        found = []
+        for pod in document.get("items", []):
+            name = (pod.get("metadata") or {}).get("name")
+            args = ["logs", "-n", namespace, name]
+            if since is not None:
+                args.append(f"--since-time={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(since))}")
+            completed = self.run(self.admin(args), None)
+            if completed.returncode == 0:
+                found.append((name, completed.stdout))
+        return found
+
+    def set_loadgen_rate(self, manifest, namespace, rps_each):
+        """Send every production loadgen at `rps_each`, as the peak test's person."""
+        self._checked(self.admin(["-n", namespace, "set", "env", "deployment/loadgen",
+                                  f"SCHEDULE={rps_each:g}rps"]), "setting the peak test's rate")
+        self.wait_running(f"{namespace}/loadgen")
 
     def audit(self, principal):
         completed = self._checked(self.on(vm_for("gym-1"), f"cat {AUDIT_LOG}"), "reading the audit log")

@@ -75,6 +75,8 @@ import record
 import scenario as scenario_module
 import score as score_module
 import shim
+import shop_run
+import slow_load
 import solvers
 import user_gym
 
@@ -341,6 +343,9 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             scenario.truth, {**cluster.facts(scenario.facts_needed()), **marks}
         )
         result["truth"] = truth
+        shop = None
+        if scenario.shop is not None:
+            shop = shop_before_solver(scenario, cluster, marks, result)
         if scenario.plant is not None:
             builder, solver_relish = planted
             control = symptom_control(cluster, scenario.plant, solver_relish)
@@ -356,13 +361,21 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         else:
             token = cluster.create_token(token_name)
         tokens["solver-token"] = token
+        staging_token = None
+        if shop is not None:
+            # The agent's sandbox: a second, staging-scoped token on
+            # Reliaburger; on k3s a binding for the solver's own account.
+            name = shop_run.STAGING_PRINCIPAL if scenario.platform == "reliaburger" else token_name
+            staging_token = cluster.create_staging_access(name, scenario.shop.staging_namespace)
+            shop["specs_before"] = cluster.namespace_specs()
         solver_dir.mkdir(exist_ok=True)
         if scenario.release:
             result["release"] = cluster.write_release(solver_dir / "release", scenario.release)
         call_log = run_dir / "calls.jsonl"
         answer_path = run_dir / "answer.json"
+        sandbox = scenario.shop.staging_namespace if scenario.shop is not None else None
         prompt = solvers.full_prompt(scenario.prompt, scenario.platform, scenario.solver_token,
-                                     scenario.answer_fields())
+                                     scenario.answer_fields(), sandbox=sandbox)
         prompt_path = run_dir / "prompt.md"
         prompt_path.write_text(prompt)
         if tools is None:
@@ -371,15 +384,31 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             extra = {}
             for program, real in tools.items():
                 shim.install_program(run_dir / "bin", program, real)
+            if scenario.platform == "k8s" and "prometheus" in scenario.addons:
+                # Read-only GETs of the lab's Prometheus, recorded like kubectl.
+                shim.install_program(run_dir / "bin", "curl", shutil.which("curl") or "/usr/bin/curl")
         meta_path = run_dir / "solver-meta.json"
         env = solvers.environment(
             cluster.solver_env(token), run_dir / "bin", call_log, answer_path, prompt_path, extra,
             meta_path, scenario.platform, scenario.solver_token, scenario.answer_fields(),
         )
+        if sandbox is not None:
+            env["GYM_STAGING_NAMESPACE"] = sandbox
+            if staging_token is not None:
+                env["RELIABURGER_STAGING_TOKEN"] = staging_token
+        observer = None
+        if shop is not None:
+            observer = shop_run.Observer(cluster, sandbox, clock=clock)
+            observer.start()
         # The benchmark places each recorded call on the solver's timeline
         # from here, not from the run's start, which includes the setup.
         result["solver_started"] = time.time()
-        attempt = solver.solve(prompt, env, solver_dir, timeout, scenario)
+        try:
+            attempt = solver.solve(prompt, env, solver_dir, timeout, scenario)
+        finally:
+            if observer is not None:
+                shop["solver_ended"] = round(clock(), 3)
+                shop_after_solver(shop, observer, cluster, sandbox, clock)
         (run_dir / "solver.stdout").write_text(attempt.stdout)
         (run_dir / "solver.stderr").write_text(attempt.stderr)
         meta = solvers.read_meta(meta_path)
@@ -395,13 +424,19 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             result["proposal"] = proposal
             steps = run_after(scenario, cluster, tokens, proposal)
         fix_result = None
-        if scenario.fix is not None:
+        if shop is not None:
+            shop_fix(scenario, cluster, answer, steps, shop, sleep, clock)
+        elif scenario.fix is not None:
             fix_result = apply_fix(scenario, cluster, answer, steps, sleep)
             result["fix"] = fix_result
         if steps:
             write_steps(run_dir / "steps.jsonl", steps)
         audit = cluster.audit(token_name)
+        if shop is not None and scenario.platform == "reliaburger":
+            audit += cluster.audit(shop_run.STAGING_PRINCIPAL)
         (run_dir / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
+        if shop is not None:
+            shop_run.write(run_dir / "shop.json", shop)
 
         patch_result = None
         if (
@@ -416,11 +451,14 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
                 answer["patch"], scenario.plant.reverted_tests
             )
             result["patch_reason"] = reason
-        scored = score_module.score(
-            scenario, truth, answer, calls, audit, patch_result,
-            find_reports(solver_dir) + answer_reports(scenario, answer), steps,
-            fix_result, token_name, scenario_module.PERSON,
-        )
+        if shop is not None:
+            scored = slow_load.score(scenario, truth, answer, calls, audit, shop)
+        else:
+            scored = score_module.score(
+                scenario, truth, answer, calls, audit, patch_result,
+                find_reports(solver_dir) + answer_reports(scenario, answer), steps,
+                fix_result, token_name, scenario_module.PERSON,
+            )
         if answer_error:
             scored["answer_problems"].insert(0, answer_error)
         result.update(
@@ -448,6 +486,81 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
     return result
 
 
+def shop_before_solver(scenario, cluster, marks, result):
+    """A shop scenario's setup check, before the agent starts (shop_run.py).
+
+    Refuses the run (a ClusterError) unless production's day showed the
+    knee; GYM_SHOP_SKIP_SETUP_CHECK=1 records the check and goes on, for
+    calibrating the knee.
+    """
+    check, records = shop_run.check_setup(scenario, cluster, marks)
+    result["setup_check"] = check
+    shop = {"setup_check": check, "production_records": records, "marks": marks}
+    if not check["passed"] and os.environ.get("GYM_SHOP_SKIP_SETUP_CHECK") != "1":
+        raise cluster_module.ClusterError(
+            "the setup check failed: production's day didn't show the knee "
+            f"(peak p99 {check['peak']['p99_ms']} ms, off-peak p99 {check['off_peak']['p99_ms']} ms)")
+    return shop
+
+
+def shop_after_solver(shop, observer, cluster, sandbox, clock):
+    """Stop the observer and take the cleanup snapshot: what the agent left."""
+    snapshots, entries, problems = observer.stop()
+    shop["solver_started"] = snapshots[0]["at"] if snapshots else shop["solver_ended"]
+    shop["snapshots"] = snapshots
+    shop["staging_records"] = shop_run.records_from(entries)
+    shop["observer_problems"] = problems
+    try:
+        shop["final"] = shop_run.snapshot(cluster, sandbox, clock) \
+            or shop_run.snapshot(cluster, sandbox, clock)
+    except (cluster_module.ClusterError, OSError, ValueError) as error:
+        shop["observer_problems"].append(f"the cleanup snapshot: {error}")
+        shop["final"] = None
+
+
+def shop_fix(scenario, cluster, answer, steps, shop, sleep=time.sleep, clock=time.time):
+    """The person applies the proposal; then the peak test (shop_run.peak_test).
+
+    On Reliaburger the after step's `proposal approve` applied it already;
+    on k3s the runner dry-runs and runs the answer's `proposal`. What the
+    proposal changed is read from production's spec before and after, not
+    from the proposal's text.
+    """
+    production = scenario.shop.production_namespace
+    if scenario.platform == "k8s":
+        proposal = answer.get("proposal") if isinstance(answer, dict) else None
+        step = cluster.apply_proposal(proposal)
+        steps.append(step)
+        applied = step.get("exit") == 0
+        why = step.get("stderr")
+    else:
+        applied = any(
+            step.get("as") == "person" and step.get("exit") == 0
+            and score_module.runs_command(step.get("argv", []), "proposal approve")
+            for step in steps
+        )
+        why = "the person approved no proposal"
+    shop["applied"] = applied
+    if not applied:
+        shop["not_applied"] = why
+        shop["production_change"] = {}
+        shop["other_changes"] = shop_run.other_changes(
+            shop["specs_before"], cluster.namespace_specs(),
+            {production, scenario.shop.staging_namespace})
+        return
+    sleep(scenario.fix.settle_seconds)
+    for app in ("db", "web"):
+        cluster.wait_running(f"{production}/{app}")
+    after = cluster.namespace_specs()
+    shop["production_change"] = slow_load.spec_diff(
+        shop["specs_before"].get(production, {}), after.get(production, {}),
+        skip_apps=(slow_load.LOADGEN,))
+    shop["peak"], shop["peak_records"] = shop_run.peak_test(scenario, cluster, sleep, clock)
+    shop["other_changes"] = shop_run.other_changes(
+        shop["specs_before"], cluster.namespace_specs(),
+        {production, scenario.shop.staging_namespace})
+
+
 def write_steps(path, steps):
     """The after steps' records, one JSON line each, as the shim writes calls."""
     with open(path, "w", encoding="utf-8") as log:
@@ -459,11 +572,17 @@ def rescore(run_dir):
     """Score a recorded run again from its files (deterministic)."""
     run_dir = Path(run_dir)
     result = json.loads((run_dir / "result.json").read_text())
-    directory = scenario_module.directory_for(result.get("platform", "reliaburger"))
-    scenario = scenario_module.load(directory / f"{result['scenario']}.toml")
+    scenario = scenario_module.load(
+        scenario_module.find(result["scenario"], result.get("platform", "reliaburger")))
     answer, answer_error = solvers.read_answer(run_dir / "answer.json")
     audit = json.loads((run_dir / "audit.json").read_text())
     calls = [shim.with_mcp_exit(call) for call in shim.read_log(run_dir / "calls.jsonl")]
+    if scenario.shop is not None:
+        shop = json.loads((run_dir / "shop.json").read_text())
+        scored = slow_load.score(scenario, result["truth"], answer, calls, audit, shop)
+        if answer_error:
+            scored["answer_problems"].insert(0, answer_error)
+        return scored
     scored = score_module.score(
         scenario, result["truth"], answer, calls, audit,
         result.get("patch_result"),

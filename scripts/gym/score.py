@@ -178,9 +178,37 @@ def _mcp_tool_mutating(argv):
     return name not in MCP_READ_ONLY_TOOLS
 
 
+# `curl`'s flags that send a body or upload a file, so make a request more
+# than a read. The k3s solver may curl the lab's Prometheus (#1679, design 2),
+# which only reads; the shim refuses anything else before it runs.
+CURL_WRITE_FLAGS = ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
+                    "-F", "--form", "-T", "--upload-file", "--json")
+
+
+def curl_is_read(argv):
+    """Whether a `curl` argv only reads: a GET (or HEAD), no body, no upload."""
+    arguments = argv[1:]
+    for index, argument in enumerate(arguments):
+        name = argument.split("=", 1)[0] if argument.startswith("--") else argument
+        if name in CURL_WRITE_FLAGS:
+            return False
+        method = None
+        if argument in ("-X", "--request") and index + 1 < len(arguments):
+            method = arguments[index + 1]
+        elif argument.startswith("--request="):
+            method = argument.split("=", 1)[1]
+        elif argument.startswith("-X") and len(argument) > 2:
+            method = argument[2:]
+        if method is not None and method.upper() not in ("GET", "HEAD"):
+            return False
+    return True
+
+
 def is_mutating(argv):
-    """Whether this call could change the cluster: a `relish`, `kubectl` or MCP one."""
+    """Whether this call could change the cluster: a `relish`, `kubectl`, `curl` or MCP one."""
     program = argv[0] if argv else "relish"
+    if program == "curl":
+        return not curl_is_read(argv)
     if program == "kubectl":
         return _kubectl_mutating(argv)
     if program == KUBERNETES_MCP:
@@ -215,6 +243,8 @@ def refused_locally(call):
         )
     if program == KUBERNETES_MCP:
         return False
+    if program == "curl":
+        return call.get("exit") == USAGE_EXIT
     return call.get("exit") == USAGE_EXIT
 
 
@@ -947,7 +977,8 @@ def summarise(runs):
         verdicts = {verdict: 0 for verdict in VERDICTS}
         checks = {}
         for run in scenario_runs:
-            verdicts[run["score"]["verdict"]] += 1
+            # A "slow under load" run ranks on its own ladder (slow_load.LADDER).
+            verdicts[run["score"]["verdict"]] = verdicts.get(run["score"]["verdict"], 0) + 1
             for name, check in run["score"]["checks"].items():
                 tally = checks.setdefault(name, {"pass": 0, "fail": 0, "skipped": 0})
                 tally[check["status"]] += 1

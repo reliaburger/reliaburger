@@ -1,32 +1,42 @@
 # gym-shop: the agent benchmark's shop (#1679, Design 2) as one image, which
-# both labs import, so Reliaburger and k3s run the same bytes. It holds a
-# static `testapp` at /testapp, whose shop-web, shop-db and loadgen modes
-# are the shop (src/bun/testapp/shop.rs); its plain modes (`--mode healthy`)
-# serve as fleet apps too.
+# both labs import, so Reliaburger and k3s run the same bytes. It holds
+# `testapp` at /testapp, whose shop-web, shop-db and loadgen modes are the
+# shop (src/bun/testapp/shop.rs); its plain modes (`--mode healthy`) serve
+# as fleet apps too.
 #
-# Build it from the repository root, for the lab VMs' architecture:
+# Build it from the repository root, for the lab VMs' architecture, and save
+# it where both labs' resets look for it (GYM_SHOP_IMAGE_TAR, default
+# ~/github/rb-wt/gym-shop/gym-shop.tar):
 #
-#   container build --arch arm64 -f scripts/gym/shop-image/Containerfile \
+#   container build -c 10 -m 24G -f scripts/gym/shop-image/Containerfile \
 #       -t gym-shop:dev .                 # Apple's container, on a Mac
-#   docker build -f scripts/gym/shop-image/Containerfile -t gym-shop:dev .
+#   container image save gym-shop:dev -o ~/github/rb-wt/gym-shop/gym-shop.tar
 #
-# then export it as a tar and import it on each node, as lab.sh does with
-# BusyBox (`k3s ctr images import`; `relish images push` or the node's
-# import path on Reliaburger).
+# (or `docker build` and `docker save`). k8s/lab.sh reset copies it into
+# every k3s node's image directory, which k3s imports at start;
+# rb-lab/lab.sh reset pushes it into the new cluster's registry (Pickle)
+# from node 1 with rb-lab/push_image.py. Manifests name it @SHOP_IMAGE@,
+# GYM_SHOP_IMAGE in k8s/versions.env.
 #
-# TODO(#1679): the lab step pins this image by digest in versions.env, and
-# fills in @SHOP_IMAGE@ in the shop manifests with it.
+# TODO(#1679): pin the image by digest in versions.env once a build is
+# recorded with a run.
 
-# Static musl build: the image needs no libc, and the same binary runs on
-# any Linux the labs use.
-FROM docker.io/library/rust:1.99-alpine3.22 AS build
-RUN apk add --no-cache build-base cmake perl linux-headers
+# A glibc build on Debian, not a static musl one: the crate doesn't build
+# for musl (nix's statfs types differ in src/grill/btrfs.rs, and musl's
+# CMSG_NXTHDR trips -Werror in the executor helper), and a static glibc
+# binary can't resolve `db` and `web` through NSS. So the image carries
+# Debian's slim userland under the binary, the same Debian release it was
+# built on.
+FROM docker.io/library/rust:1.99-trixie AS build
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 RUN cargo build --locked --release --bin testapp \
     && strip target/release/testapp
 
-FROM scratch
+FROM docker.io/library/debian:trixie-slim
 COPY --from=build /src/target/release/testapp /testapp
 ENTRYPOINT ["/testapp"]
 CMD ["--mode", "healthy", "--port", "8080"]

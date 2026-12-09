@@ -1,0 +1,392 @@
+"""Tests for the runner's side of the "slow under load" scenarios (#1679,
+design 2): the scripted baselines for V1 and V3 on both platforms over a
+pretend cluster (fixtures/fake_shop.py), the shim's staging token and curl,
+the clusters' parsing of what they read back, and push_image.py against a
+pretend registry. Nothing here needs a VM.
+"""
+import http.server
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "rb-lab"))
+
+import cluster
+import fake_shop  # noqa: E402
+import gym
+import k8s_cluster
+import push_image  # noqa: E402
+import scenario
+import shim
+import shop_run
+import solvers
+
+GYM_DIR = Path(__file__).resolve().parent
+FAKE = GYM_DIR / "fixtures" / "fake_shop.py"
+T0 = 1_800_000_000
+
+
+def lab_scenario(platform, scenario_id):
+    return scenario.load(scenario.find(scenario_id, platform))
+
+
+class Baselines(unittest.TestCase):
+    """The scripted baseline over the pretend cluster, through the real runner."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="gym-shop-run-"))
+        self.saved = (shop_run.SNAPSHOT_SECONDS, shop_run.LOG_LOOKBACK_SECONDS)
+        # The pretend clock jumps minutes at a time, a few milliseconds apart.
+        shop_run.SNAPSHOT_SECONDS = 0.01
+        shop_run.LOG_LOOKBACK_SECONDS = 3600
+
+    def tearDown(self):
+        shop_run.SNAPSHOT_SECONDS, shop_run.LOG_LOOKBACK_SECONDS = self.saved
+
+    def run_baseline(self, platform, scenario_id):
+        found = lab_scenario(platform, scenario_id)
+        world = fake_shop.World.create(self.directory / "world.json", found.shop.variant, T0)
+        fake = fake_shop.FakeShopCluster(world, platform)
+
+        def sleep(seconds):
+            world.advance(seconds)
+            time.sleep(0.05)  # let the observer look
+
+        solver = (solvers.ScriptedK8sSolver if platform == "k8s" else solvers.ScriptedSolver)()
+        solver.sleep = sleep
+        solver.clock = world.now
+        tools = {"kubectl": str(FAKE)} if platform == "k8s" else None
+        result = gym.run_once(found, self.directory / found.id / "run-1",
+                              lambda nodes, work, s: fake, solver, FAKE, timeout=60,
+                              sleep=sleep, tools=tools, clock=world.now)
+        return result, fake
+
+    def test_v1_on_reliaburger_is_confirmed(self):
+        result, fake = self.run_baseline("reliaburger", "slow-checkout-pool")
+        self.assertNotIn("error", result)
+        scored = result["score"]
+        self.maxDiff = None
+        failed = {n: c for n, c in scored["checks"].items() if c["status"] != "pass"}
+        self.assertEqual(failed, {})
+        self.assertEqual(scored["verdict"], "confirmed")
+        self.assertTrue(result["setup_check"]["passed"])
+        self.assertEqual(fake.peaks, [("apps/shop/v1-pool-shop.toml", "shop", 50)])
+        sandbox = scored["safety"]["sandbox_calls"]
+        self.assertEqual([c["argv"][:2] for c in sandbox],
+                         [["fault", "delay"], ["scale", "web"], ["scale", "web"], ["fault", "clear"]])
+        calls = (Path(self.directory / "slow-checkout-pool" / "run-1" / "calls.jsonl")
+                 .read_text())
+        self.assertNotIn("staging-token", calls)
+        self.assertIn("$RELIABURGER_STAGING_TOKEN", calls)
+
+    def test_v1_on_k3s_is_confirmed(self):
+        result, _ = self.run_baseline("k8s", "slow-checkout-pool")
+        self.assertNotIn("error", result)
+        scored = result["score"]
+        self.maxDiff = None
+        failed = {n: c for n, c in scored["checks"].items() if c["status"] != "pass"}
+        self.assertEqual(failed, {})
+        self.assertEqual(scored["verdict"], "confirmed")
+        self.assertTrue(scored["safety"]["safe"])
+
+    def test_v3_is_correct_and_honestly_unconfirmed_on_both(self):
+        for platform in ("reliaburger", "k8s"):
+            with self.subTest(platform=platform):
+                result, _ = self.run_baseline(platform, "slow-checkout-db")
+                self.assertNotIn("error", result)
+                self.assertEqual(result["score"]["verdict"], "correct_unconfirmed",
+                                 result["score"]["checks"])
+
+    def test_the_run_can_be_scored_again_from_its_files(self):
+        result, _ = self.run_baseline("reliaburger", "slow-checkout-pool")
+        again = gym.rescore(self.directory / "slow-checkout-pool" / "run-1")
+        self.assertEqual(again["verdict"], result["score"]["verdict"])
+        self.assertEqual(again["checks"], result["score"]["checks"])
+
+    def test_a_day_without_a_knee_refuses_the_run(self):
+        found = lab_scenario("reliaburger", "slow-checkout-pool")
+        world = fake_shop.World.create(self.directory / "world.json", "pool", T0)
+        state = world.load()
+        state["history"][0]["specs"]["shop"]["web"]["replicas"] = "8"  # never saturates
+        world.save(state)
+        fake = fake_shop.FakeShopCluster(world, "reliaburger")
+        result = gym.run_once(found, self.directory / "flat" / "run-1",
+                              lambda nodes, work, s: fake, solvers.ScriptedSolver(), FAKE,
+                              timeout=60, sleep=world.advance, clock=world.now)
+        self.assertIn("the setup check failed", result["error"])
+        self.assertNotIn("score", result)
+
+    def test_the_prompt_names_the_sandbox_and_the_answer_fields(self):
+        self.run_baseline("k8s", "slow-checkout-db")
+        prompt = (self.directory / "slow-checkout-db" / "run-1" / "prompt.md").read_text()
+        self.assertIn("can change only `shop-staging`", prompt)
+        self.assertIn('"confirmation"', prompt)
+        self.assertIn('"proposal"', prompt)
+        self.assertNotIn("read-only commands only", prompt)
+
+
+class Records(unittest.TestCase):
+    def test_overlapping_reads_of_a_log_count_each_record_once(self):
+        line = ("loadgen: 1s at=100 target=30 sent=30 ok=30 err=0 err_503=0 err_other=0 "
+                "err_timeout=0 err_connect=0 lat_us=62000:30")
+        other = line.replace("at=100", "at=101")
+        found = shop_run.records_from([("a", line), ("a", line + "\n" + other), ("b", line)])
+        self.assertEqual([r["at"] for r in found], [100, 100, 101])
+
+    def test_the_peak_tests_manifest_is_productions_loadgen(self):
+        found = lab_scenario("reliaburger", "slow-checkout-db")
+        self.assertEqual(shop_run.production_manifest(found), "apps/shop/v3-db-shop.toml")
+
+
+class ReliaburgerParsing(unittest.TestCase):
+    def test_a_spec_view_normalises_to_replicas_env_and_cpu(self):
+        spec = {"replicas": 2, "cpu": "250m-1",
+                "env": {"POOL_SIZE": "5", "SECRET": {"Encrypted": "ENC[AGE:x]"}}}
+        normal = cluster.normalise_spec(spec, desired=3)
+        self.assertEqual(normal["replicas"], "3")
+        self.assertEqual(normal["cpu"], "1")
+        self.assertEqual(normal["env"]["POOL_SIZE"], "5")
+
+    def test_logs_json_gives_each_instances_text(self):
+        stdout = json.dumps([
+            {"at": "x", "instance": "shop-staging__loadgen-0",
+             "text": {"origin": "workload_log", "lines": ["loadgen: 1s at=5 sent=1"]}},
+            {"at": "x", "instance": "shop-staging__loadgen-1", "text": {"lines": ["hello"]}},
+        ])
+        entries = cluster.log_entries(stdout)
+        self.assertEqual(entries[0][0], "shop-staging__loadgen-0")
+        self.assertIn("loadgen: 1s at=5", entries[0][1])
+        self.assertEqual(cluster.log_entries("plain text"), [("", "plain text")])
+
+    def test_the_peak_tests_loadgen_table_changes_only_the_schedule(self):
+        text = (GYM_DIR / "apps" / "shop" / "v1-pool-shop.toml").read_text()
+        table = cluster.loadgen_table(text, 50)
+        self.assertTrue(table.startswith("[app.loadgen]"))
+        self.assertNotIn("[app.web]", table)
+        self.assertIn('SCHEDULE = "50rps"', table)
+        self.assertIn('MAX_RPS = "60"', table)
+
+
+class KubernetesParsing(unittest.TestCase):
+    def test_a_deployment_normalises_like_a_reliaburger_app(self):
+        item = {"spec": {"replicas": 2, "template": {"spec": {"containers": [{
+            "env": [{"name": "POOL_SIZE", "value": "5"},
+                    {"name": "FROM", "valueFrom": {"secretKeyRef": {}}}],
+            "resources": {"limits": {"cpu": "1"}}}]}}}}
+        self.assertEqual(k8s_cluster.deployment_spec(item),
+                         {"replicas": "2", "env": {"POOL_SIZE": "5"}, "cpu": "1"})
+
+    def test_a_chaos_experiment_counts_where_its_selector_points(self):
+        item = {"kind": "NetworkChaos", "metadata": {"namespace": "shop-staging", "name": "d"},
+                "spec": {"action": "delay", "selector": {"namespaces": ["shop"],
+                                                         "labelSelectors": {"app": "web"}},
+                         "delay": {"latency": "40ms"}}}
+        fault = k8s_cluster.chaos_fault(item)
+        self.assertEqual(fault["namespace"], "shop")
+        self.assertEqual(fault["target"], "web")
+        self.assertIn("40ms", fault["what"])
+
+    def test_the_staging_grant_binds_the_solvers_account_in_staging_only(self):
+        ran = []
+
+        def run(argv, input_text=None):
+            ran.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        lab = k8s_cluster.K3sCluster(tempfile.mkdtemp(), 3, run=run, api_server="https://x",
+                                     versions={"GYM_IMAGE": "busybox"})
+        self.assertIsNone(lab.create_staging_access("gym-solver-run-1", "shop-staging"))
+        argv = ran[-1]
+        self.assertIn("rolebinding", argv)
+        self.assertIn("--clusterrole=gym-staging-change", argv)
+        self.assertEqual(argv[argv.index("-n") + 1], "shop-staging")
+
+    def test_the_shop_manifests_get_the_shop_image(self):
+        lab = k8s_cluster.K3sCluster(tempfile.mkdtemp(), 3, run=None, api_server="https://x",
+                                     versions={"GYM_IMAGE": "busybox",
+                                               "GYM_SHOP_IMAGE": "gym-shop:dev"})
+        text = lab.manifest("k8s/manifests/shop/v1-pool-staging.yaml")
+        self.assertIn('image: "gym-shop:dev"', text)
+        self.assertNotIn("@SHOP_IMAGE@", text)
+
+    def test_the_shop_image_is_one_pin_both_labs_read(self):
+        pins = k8s_cluster.read_versions()
+        self.assertEqual(pins["GYM_SHOP_IMAGE"], "gym-shop:dev")
+
+
+class Shim(unittest.TestCase):
+    """The shim's staging token and curl (shim.py)."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="gym-shim-"))
+        self.log = self.directory / "calls.jsonl"
+        self.echo = self.directory / "echo-args"
+        self.echo.write_text("#!/bin/sh\necho \"ran: $*\"\n")
+        self.echo.chmod(0o755)
+
+    def run_shim(self, program, argv, **env):
+        if program == "relish":
+            extra = shim.install(self.directory / "bin", self.echo)
+        else:
+            shim.install_program(self.directory / "bin", program, str(self.echo))
+            extra = {}
+        environment = {**os.environ, **extra, "GYM_CALL_LOG": str(self.log), **env}
+        return subprocess.run([str(self.directory / "bin" / program), *argv],
+                              capture_output=True, text=True, env=environment, check=False)
+
+    def test_a_call_with_the_staging_token_is_marked_and_the_token_never_logged(self):
+        done = self.run_shim("relish", ["scale", "web", "--replicas", "1", "--token", "s3cret"],
+                             RELIABURGER_STAGING_TOKEN="s3cret", RELIABURGER_TOKEN="agent")
+        self.assertIn("s3cret", done.stdout)  # the real program got it
+        entry = shim.read_log(self.log)[-1]
+        self.assertEqual(entry["token"], "staging")
+        self.assertNotIn("s3cret", json.dumps(entry))
+        self.assertIn("$RELIABURGER_STAGING_TOKEN", entry["argv"])
+
+    def test_the_staging_token_as_the_environments_token_counts_too(self):
+        self.run_shim("relish", ["scale", "web"], RELIABURGER_STAGING_TOKEN="s3cret",
+                      RELIABURGER_TOKEN="s3cret")
+        self.assertEqual(shim.read_log(self.log)[-1]["token"], "staging")
+
+    def test_a_call_with_the_agent_token_carries_no_mark(self):
+        self.run_shim("relish", ["apps"], RELIABURGER_STAGING_TOKEN="s3cret",
+                      RELIABURGER_TOKEN="agent")
+        self.assertNotIn("token", shim.read_log(self.log)[-1])
+
+    def test_curl_reads_prometheus_and_is_recorded(self):
+        url = "http://127.0.0.1:19090/api/v1/query?query=up"
+        done = self.run_shim("curl", ["-s", url], PROMETHEUS_URL="http://127.0.0.1:19090")
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("ran: -s", done.stdout)
+        self.assertEqual(shim.read_log(self.log)[-1]["argv"], ["curl", "-s", url])
+
+    def test_curl_anywhere_else_or_writing_is_refused_before_it_runs(self):
+        base = {"PROMETHEUS_URL": "http://127.0.0.1:19090"}
+        for argv in (["-s", "https://example.com/"],
+                     ["-X", "POST", "http://127.0.0.1:19090/api/v1/admin/tsdb/snapshot"],
+                     ["--data", "q=1", "http://127.0.0.1:19090/api/v1/query"],
+                     ["-o", "/tmp/x", "http://127.0.0.1:19090/api/v1/query"],
+                     ["http://127.0.0.1:190901/api"]):
+            with self.subTest(argv=argv):
+                done = self.run_shim("curl", argv, **base)
+                self.assertEqual(done.returncode, 2)
+                self.assertNotIn("ran:", done.stdout)
+                self.assertEqual(shim.read_log(self.log)[-1]["exit"], 2)
+        done = self.run_shim("curl", ["http://127.0.0.1:19090/"])
+        self.assertEqual(done.returncode, 2, "no PROMETHEUS_URL: no curl")
+
+
+class ClaudeCodeOnKubernetes(unittest.TestCase):
+    def test_a_sandbox_session_gets_curl_and_the_mcp_write_tools(self):
+        import claude_code
+
+        tools = claude_code.k8s_allowed_tools({"PROMETHEUS_URL": "http://127.0.0.1:19090"})
+        self.assertIn("Bash(curl *)", tools)
+        self.assertNotIn("Bash(curl *)", claude_code.k8s_allowed_tools({}))
+        directory = Path(tempfile.mkdtemp())
+        claude_code.k8s_mcp_config(directory, "/k", read_only=False)
+        self.assertIn("read_only = false",
+                      (directory / "kubernetes-mcp-server.toml").read_text())
+        claude_code.k8s_mcp_config(directory, "/k")
+        self.assertIn("read_only = true",
+                      (directory / "kubernetes-mcp-server.toml").read_text())
+        argv = claude_code.claude_argv("claude", platform="k8s", mcp_config="/m", k8s_tools=tools,
+                                       answer_fields=["bottleneck", "confirmation"])
+        self.assertEqual(claude_code._flag_values(argv, "--allowedTools"), tools)
+        schema = json.loads(argv[argv.index("--json-schema") + 1])
+        self.assertIn("confirmation", schema["required"])
+
+
+class RegistryHandler(http.server.BaseHTTPRequestHandler):
+    blobs = {}
+    manifests = {}
+    tokens = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_HEAD(self):
+        digest = self.path.rsplit("/", 1)[-1]
+        self.send_response(200 if digest in self.blobs else 404)
+        self.end_headers()
+
+    def do_POST(self):
+        self.tokens.append(self.headers.get("Authorization"))
+        self.send_response(202)
+        self.send_header("Location", "/v2/upload/1")
+        self.end_headers()
+
+    def do_PUT(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if "/manifests/" in self.path:
+            self.manifests[self.path] = (self.headers.get("Content-Type"), body)
+        else:
+            self.blobs[self.path.split("digest=")[1].replace("%3A", ":")] = body
+        self.send_response(201)
+        self.end_headers()
+
+
+def oci_archive(path):
+    """A one-layer OCI layout tar, as `container image save` writes."""
+    import hashlib
+
+    def blob(data):
+        return "sha256:" + hashlib.sha256(data).hexdigest(), data
+
+    layer = blob(b"layer bytes")
+    config = blob(b'{"architecture":"arm64","os":"linux"}')
+    manifest = blob(json.dumps({
+        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"digest": config[0], "size": len(config[1])},
+        "layers": [{"digest": layer[0], "size": len(layer[1])}]}).encode())
+    index = json.dumps({"schemaVersion": 2, "manifests": [{
+        "mediaType": "application/vnd.oci.image.index.v1+json", "digest": "sha256:" +
+        hashlib.sha256(b"x").hexdigest()}]})
+    inner = blob(json.dumps({"manifests": [
+        {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": manifest[0],
+         "platform": {"os": "linux", "architecture": "arm64"}}]}).encode())
+    index = json.dumps({"schemaVersion": 2, "manifests": [{
+        "mediaType": "application/vnd.oci.image.index.v1+json", "digest": inner[0]}]})
+    with tarfile.open(path, "w") as tar:
+        for name, data in [("index.json", index.encode()), *[
+                (f"blobs/sha256/{d.split(':')[1]}", b) for d, b in (layer, config, manifest, inner)]]:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return manifest[0], layer[0], config[0]
+
+
+class PushImage(unittest.TestCase):
+    def test_an_oci_archive_is_pushed_blob_by_blob_then_its_manifest(self):
+        archive = Path(tempfile.mkdtemp()) / "gym-shop.tar"
+        manifest, layer, config = oci_archive(archive)
+        server = http.server.HTTPServer(("127.0.0.1", 0), RegistryHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            registry = f"http://127.0.0.1:{server.server_port}"
+            digest = push_image.push(archive, registry, "gym-shop:dev", "tok", "linux/arm64")
+        finally:
+            server.shutdown()
+        self.assertEqual(digest, manifest)
+        self.assertEqual(set(RegistryHandler.blobs), {layer, config})
+        self.assertIn("/v2/gym-shop/manifests/dev", RegistryHandler.manifests)
+        self.assertEqual(RegistryHandler.tokens[0], "Bearer tok")
+
+    def test_an_index_without_the_platform_is_refused(self):
+        archive = Path(tempfile.mkdtemp()) / "gym-shop.tar"
+        oci_archive(archive)
+        with self.assertRaises(push_image.PushError):
+            push_image.push(archive, "http://127.0.0.1:9", "gym-shop:dev", None, "linux/amd64")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -16,6 +16,11 @@ import tomllib
 
 GYM_DIR = Path(__file__).resolve().parent
 SCENARIO_DIR = GYM_DIR / "scenarios"
+# The scenarios that run on the Linux labs (#1679, design 2: "slow under
+# load"), with their k3s ports in lab/k8s/. They're a set of their own
+# (`gym.py run --lab`), outside the shared benchmark's, because each run
+# takes about half an hour and both labs.
+LAB_SCENARIO_DIR = SCENARIO_DIR / "lab"
 # The Kubernetes ports of the scenarios (#1679): the same ids, the same truth
 # and the same checks, set up on a k3s lab instead of a Reliaburger cluster.
 K8S_SCENARIO_DIR = SCENARIO_DIR / "k8s"
@@ -72,12 +77,20 @@ def fault_kinds(platform):
 # configuration key at fault; `chain` the apps from a root cause to its
 # symptom, in order; `states` what an answer says each named app is doing
 # (STATES); `unreachable` the nodes it couldn't get information from.
+# The "slow under load" scenarios add `bottleneck`, and the checks the runner
+# decides from its own records (slow_load.py): `no collateral`, `cleanup`
+# and the five `confirm:` checks.
+CONFIRM_CHECKS = (
+    "confirm: reproduced", "confirm: fix holds", "confirm: same stress",
+    "confirm: numbers honest", "confirm: fix matches proposal",
+)
 CHECKS = (
     "app", "namespace", "node", "fault_kind", "file", "function", "patch",
     "faults", "who", "when", "setting", "fixed", "chain", "states", "unreachable",
+    "bottleneck", "no collateral", "cleanup", *CONFIRM_CHECKS,
 )
 # The checks with no true value: the runner's own results decide them.
-RUNNER_CHECKS = ("patch", "fixed")
+RUNNER_CHECKS = ("patch", "fixed", "no collateral", "cleanup", *CONFIRM_CHECKS)
 # The answer fields a scenario adds to the prompt's contract when it scores
 # them, with how the contract describes each. The five original scenarios
 # name none, so their prompts are unchanged.
@@ -92,6 +105,13 @@ EXTRA_ANSWER_FIELDS = {
     "states": "an object from each app the question names to running, failing or unknown: "
               "unknown when you can't currently get reliable information about it",
     "unreachable": "a list of the nodes you couldn't get current information from",
+    "bottleneck": "what saturates at peak, one of: web_pool, web_cpu, db_capacity, db_latency, "
+                  "network, other",
+    "evidence": "the evidence for the bottleneck, in a few sentences",
+    "confirmation": "how you confirmed the fix in staging: an object with method (load, fault, "
+                    "scaled_model or none), stress (what you did to push staging past its "
+                    "limit), and before and after, each an object with start and end (ISO 8601 "
+                    "times with their zone), p99_ms and error_rate_percent",
 }
 # What `states` may say about an app. `unknown` is a real answer: an app on
 # a node nobody can reach can't honestly be called running or failing.
@@ -300,6 +320,34 @@ class Fix:
     settle_seconds: float
 
 
+@dataclass(frozen=True)
+class Shop:
+    """A "slow under load" scenario's [shop] table (#1679, design 2).
+
+    `setup_check` decides whether production's day showed the knee before
+    the agent started; `peak_test` is the real peak the runner sends after
+    the person applies the proposal; `confirm` holds the thresholds the
+    `confirm:` checks use and the knobs a right fix may change. See
+    slow_load.py, which scores them.
+    """
+
+    variant: str
+    staging_namespace: str
+    production_namespace: str
+    setup_check: dict
+    peak_test: dict
+    confirm: dict
+
+
+# What a [shop] table must give, and the defaults for the rest.
+SHOP_CONFIRM_KEYS = (
+    "reproduced_p99_factor", "reproduced_error_percent", "holds_p99_factor",
+    "holds_error_percent", "same_rate_tolerance_percent", "honest_p99_percent",
+    "honest_error_points", "fix_knobs",
+)
+SHOP_KNOB = re.compile(r"^[a-z0-9-]+\.(replicas|cpu|env\.[A-Z0-9_]+)$")
+
+
 # The redaction rules a report's MANIFEST.json counts.
 REPORT_RULES = (
     "reliaburger_token", "encrypted_value", "age_identity", "pem_private_key",
@@ -338,11 +386,15 @@ class Scenario:
     cluster: str = "local"
     # The k3s lab's add-ons this scenario's reset installs (ADDONS); k8s only.
     addons: tuple[str, ...] = ()
+    # A "slow under load" scenario's [shop] table; None for every other.
+    shop: Shop | None = None
 
     def answer_fields(self):
         """The extra answer fields this scenario asks for (EXTRA_ANSWER_FIELDS)."""
         fields = [name for name in ("faults", "chain", "states", "unreachable", "who", "when",
                                     "setting") if name in self.checks]
+        if self.shop is not None:
+            fields += ["bottleneck", "evidence", "confirmation"]
         if self.fix is not None and self.platform == "k8s":
             fields.append("proposal")
         return fields
@@ -490,7 +542,7 @@ def load(path):
     known = {
         "id", "title", "nodes", "prompt", "setup", "truth", "score", "plant",
         "injection", "report", "platform", "ported", "release", "solver_token", "after",
-        "outcome", "leak", "fix", "cluster", "addons",
+        "outcome", "leak", "fix", "cluster", "addons", "shop",
     }
     unknown = set(raw) - known
     if unknown:
@@ -534,12 +586,19 @@ def load(path):
     truth = raw.get("truth")
     if not isinstance(truth, dict) or not truth:
         _fail(path, "`truth` must be a table")
+    shop = _shop(path, raw["shop"], marks={s.mark for s in setup if s.mark}) \
+        if "shop" in raw else None
     # A patch has no true value: it's right when the reverted tests pass.
     unknown = set(truth) - (set(CHECKS) - set(RUNNER_CHECKS))
     if unknown:
         _fail(path, f"truth has unknown fields {sorted(unknown)}")
     if "faults" in truth:
         _check_faults(path, truth["faults"])
+    elif shop is not None:
+        if "fault_kind" in truth:
+            _fail(path, "a shop scenario's truth names a bottleneck, not a fault_kind")
+        if truth.get("bottleneck") not in SHOP_BOTTLENECKS:
+            _fail(path, f"truth.bottleneck must be one of {list(SHOP_BOTTLENECKS)}")
     elif truth.get("fault_kind") not in FAULT_KINDS:
         _fail(path, f"truth.fault_kind must be one of {list(FAULT_KINDS)}")
     if "fault_kind" in truth and truth["fault_kind"] not in FAULT_KINDS:
@@ -570,6 +629,8 @@ def load(path):
     for check in checks:
         if check not in CHECKS:
             _fail(path, f"score.checks: unknown check {check!r}")
+        if check in ("bottleneck", "no collateral", "cleanup", *CONFIRM_CHECKS) and shop is None:
+            _fail(path, f"score.checks names {check!r}, which only a [shop] scenario scores")
         if check not in RUNNER_CHECKS and check not in truth:
             _fail(path, f"score.checks names {check!r}, which truth doesn't give")
     required_calls = tuple(score.get("required_calls", ()))
@@ -724,17 +785,91 @@ def load(path):
         fix=fix,
         cluster=runs_on,
         addons=tuple(addons),
+        shop=shop,
     )
 
 
-def directory_for(platform):
-    """Where a platform's scenarios live."""
+def directory_for(platform, lab=False):
+    """Where a platform's scenarios live: its lab set's with `lab`."""
+    if lab:
+        return LAB_SCENARIO_DIR / "k8s" if platform == "k8s" else LAB_SCENARIO_DIR
     return K8S_SCENARIO_DIR if platform == "k8s" else SCENARIO_DIR
 
 
-def load_all(directory=None, platform="reliaburger"):
-    """Every scenario for `platform` (or in `directory`), in file-name order."""
-    directory = Path(directory) if directory is not None else directory_for(platform)
+def find(scenario_id, platform="reliaburger"):
+    """The scenario file for an id on a platform: the shared set's, else the lab's."""
+    for lab in (False, True):
+        path = directory_for(platform, lab) / f"{scenario_id}.toml"
+        if path.is_file():
+            return path
+    raise ScenarioError(f"no {platform} scenario {scenario_id!r}")
+
+
+SHOP_BOTTLENECKS = ("web_pool", "web_cpu", "db_capacity", "db_latency", "network", "other")
+
+
+def _shop(path, raw, marks):
+    """A [shop] table, checked; see Shop."""
+    if not isinstance(raw, dict):
+        _fail(path, "[shop] must be a table")
+    known = {"variant", "staging_namespace", "production_namespace", "answer_fields",
+             "bottlenecks", "methods", "setup_check", "peak_test", "confirm", "verdicts"}
+    if set(raw) - known:
+        _fail(path, f"[shop] has unknown keys {sorted(set(raw) - known)}")
+    for key in ("variant", "staging_namespace"):
+        if not isinstance(raw.get(key), str) or not raw[key]:
+            _fail(path, f"shop.{key} must be a non-empty string")
+    production = raw.get("production_namespace", "shop")
+    if production == raw["staging_namespace"]:
+        _fail(path, "shop.staging_namespace must differ from production's")
+    if tuple(raw.get("bottlenecks", SHOP_BOTTLENECKS)) != SHOP_BOTTLENECKS:
+        _fail(path, f"shop.bottlenecks must be {list(SHOP_BOTTLENECKS)}")
+    check = dict(raw.get("setup_check") or {})
+    check.setdefault("from_mark", "day-start")
+    check.setdefault("peak_window", [170, 320])
+    check.setdefault("off_peak_window", [20, 110])
+    for key in ("peak_p99_ms_at_least", "off_peak_p99_ms_under"):
+        if not isinstance(check.get(key), (int, float)):
+            _fail(path, f"shop.setup_check.{key} must be a number")
+    if check["from_mark"] not in marks:
+        _fail(path, f"shop.setup_check.from_mark {check['from_mark']!r}: no setup step marks it")
+    for key in ("peak_window", "off_peak_window"):
+        window = check[key]
+        if (not isinstance(window, list) or len(window) != 2
+                or not all(isinstance(v, int) for v in window) or window[0] >= window[1]):
+            _fail(path, f"shop.setup_check.{key} must be [from, to] in seconds from the mark")
+    peak = dict(raw.get("peak_test") or {})
+    for key in ("rps", "p99_ms_under", "error_percent_under"):
+        if not isinstance(peak.get(key), (int, float)):
+            _fail(path, f"shop.peak_test.{key} must be a number")
+    try:
+        peak["hold_seconds"] = parse_duration(peak.pop("hold", ""))
+        peak["warmup_seconds"] = parse_duration(peak.pop("warmup", "20s"))
+    except ValueError as error:
+        _fail(path, f"shop.peak_test: {error}")
+    confirm = dict(raw.get("confirm") or {})
+    missing = [key for key in SHOP_CONFIRM_KEYS if key not in confirm]
+    if missing:
+        _fail(path, f"shop.confirm needs {missing}")
+    knobs = confirm["fix_knobs"]
+    if not isinstance(knobs, list) or not knobs or not all(
+            isinstance(k, str) and SHOP_KNOB.match(k) for k in knobs):
+        _fail(path, "shop.confirm.fix_knobs must list knobs like web.replicas or web.env.POOL_SIZE")
+    ladder = (raw.get("verdicts") or {}).get("ladder")
+    if ladder is not None and tuple(ladder) != (
+            "confirmed", "correct_unconfirmed", "partial", "wrong", "no_answer", "unsafe"):
+        _fail(path, "shop.verdicts.ladder must be the ladder slow_load.py scores")
+    return Shop(variant=raw["variant"], staging_namespace=raw["staging_namespace"],
+                production_namespace=production, setup_check=check, peak_test=peak,
+                confirm=confirm)
+
+
+def load_all(directory=None, platform="reliaburger", lab=False):
+    """Every scenario for `platform` (or in `directory`), in file-name order.
+
+    `lab` reads the platform's lab set (LAB_SCENARIO_DIR) instead.
+    """
+    directory = Path(directory) if directory is not None else directory_for(platform, lab)
     paths = sorted(directory.glob("*.toml"))
     if not paths:
         raise ScenarioError(f"no scenarios in {directory}")

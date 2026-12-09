@@ -107,7 +107,9 @@ class LinuxLabCluster(LocalCluster):
         self.endpoint = lab_endpoint()
         self.ca_cert = None
         pins = versions or k8s_cluster.read_versions()
-        self.substitutions = {"@IMAGE@": pins["GYM_IMAGE"]}
+        # gym-shop by the bare name the lab's reset pushed it into Pickle as.
+        self.substitutions = {"@IMAGE@": pins["GYM_IMAGE"],
+                              "@SHOP_IMAGE@": pins.get("GYM_SHOP_IMAGE", "@SHOP_IMAGE@")}
 
     def start(self):
         (self.work_dir / "home").mkdir(parents=True, exist_ok=True)

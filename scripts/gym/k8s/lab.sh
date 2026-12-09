@@ -73,6 +73,8 @@ SERVER=$PREFIX-1
 VMS=("$PREFIX-1" "$PREFIX-2" "$PREFIX-3")
 API_PORT=$((16443 + INSTANCE - 1))
 PROMETHEUS_PORT=$((19090 + INSTANCE - 1))
+# gym-shop's archive (versions.env), loaded at every reset when it's there.
+SHOP_TAR=${GYM_SHOP_IMAGE_TAR:-$HOME/github/rb-wt/gym-shop/gym-shop.tar}
 CHAOS_MESH_CHART=chaos-mesh-$CHAOS_MESH_VERSION.tgz
 PROMETHEUS_CHART=prometheus-$PROMETHEUS_CHART_VERSION.tgz
 # The add-ons' images, which the charts' values above name.
@@ -287,6 +289,18 @@ keep_binary() {
     on "$1" "test -x /opt/gym/k3s || install -m 0755 /usr/local/bin/k3s /opt/gym/k3s"
 }
 
+# gym-shop into a node's image directory, so k3s imports it at start with the
+# rest. A reset without the archive leaves it out, and says so.
+shop_image_in() {
+    if [ ! -s "$SHOP_TAR" ] && [ -z "$DRY_RUN" ]; then
+        say "no gym-shop archive at $SHOP_TAR: the shop scenarios can't run on this reset"
+        on "$1" "rm -f /opt/gym/images/gym-shop.tar"
+        return 0
+    fi
+    run "$LIMACTL" copy "$SHOP_TAR" "$1:/tmp/gym-shop.tar"
+    on "$1" "install -m 0644 /tmp/gym-shop.tar /opt/gym/images/gym-shop.tar && rm -f /tmp/gym-shop.tar"
+}
+
 images_in() {
     local addons=""
     [ -z "$WANT_ADDONS" ] || addons=" && cp /opt/gym/addons/addon-images.tar /var/lib/rancher/k3s/agent/images/"
@@ -346,6 +360,7 @@ command_reset_nodes() {
     for vm in "${VMS[@]}"; do keep_binary "$vm"; uninstall "$vm"; done
     server_ip=$(address_of "$SERVER")
     iface=$(interface_of "$SERVER")
+    shop_image_in "$SERVER"
     images_in "$SERVER"
     on "$SERVER" "INSTALL_K3S_SKIP_DOWNLOAD=true INSTALL_K3S_VERSION='$K3S_VERSION' \
         K3S_TOKEN=\$(cat /etc/gym/token 2>/dev/null || echo gym-lab) \
@@ -362,6 +377,7 @@ command_reset_nodes() {
         vm=$PREFIX-$i
         ip=$(address_of "$vm")
         iface=$(interface_of "$vm")
+        shop_image_in "$vm"
         images_in "$vm"
         on "$vm" "INSTALL_K3S_SKIP_DOWNLOAD=true INSTALL_K3S_VERSION='$K3S_VERSION' \
             K3S_URL=https://$server_ip:6443 K3S_TOKEN='$(capture '<token>' "$LIMACTL" shell "$SERVER" sudo cat /etc/gym/token 2>/dev/null || echo gym-lab)' \
