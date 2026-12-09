@@ -7191,17 +7191,20 @@ for each lie an agent could tell: numbers it made up, an "after" window
 under half the load, the fault dropped between windows, more than the fix
 changed, one fix tested and another proposed. `test_shop_run.py` runs the
 scripted baseline through the real runner over a pretend cluster, a JSON
-world whose capacity model moves p99 the way the shop does. Both variants
-come out as expected on both platforms: V1 confirmed, V3 correct and
-honestly unconfirmed.
+world whose capacity model moves p99 the way the shop does, CPU caps
+included. Both variants come out confirmed on both platforms.
 
-Why is V3 unconfirmed? Because the baseline can't confirm it, on either
-side. A delay fault holds web's pool connections longer, not db's active
-slots, so it fills web's pool first and tests the wrong hypothesis. Load
-can't reach db's knee under staging's quota. What's left is shrinking db by
-hand, a smaller `MAX_ACTIVE`, and on Reliaburger that needs a manifest
-file, which the agent's session can't write. That's worth knowing before
-any model runs.
+V3 took some thought. A delay fault holds web's pool connections longer,
+not db's active slots, so it fills web's pool first and tests the wrong
+hypothesis. Load can't reach db's knee under staging's quota. Shrinking db
+by hand, a smaller `MAX_ACTIVE`, needs a manifest file on Reliaburger, which
+the agent's session can't write (#2858). What's left is db's CPU. Its
+queries burn real CPU inside their active slot, measured on the thread's
+own CPU clock, so a CPU cap holds every slot longer and the queue grows,
+the same mechanism as the real peak. On Reliaburger that's `relish fault
+cpu db 88%`, which lowers the instance's `cpu.max`; on k3s it's `kubectl
+set resources` with a 120m limit, which sets the same value through the
+Deployment. One command each.
 
 The first live runs on the labs found four more things no fake would have.
 The k3s baseline's NetworkChaos, with a `target` selecting db's pods,
@@ -7221,6 +7224,34 @@ build in the shared builder, two CPUs and 2 GB, so `assemble.py` makes it
 by hand: Debian's slim image saved as an OCI archive, plus one layer holding
 a `testapp` built in a plain Rust container. Its manifest's digest is
 pinned, and both resets refuse any other.
+
+#### Calibrating the knee
+
+The design asked for a knee at 160 rps (±10%) on both labs, so a 200 rps
+peak is past it and 60 rps isn't near it. You can't get that from
+arithmetic. A query "of 20 ms" is 20.5 on the lab, once the network,
+tokio's timer and the scheduler have had their share, and that half
+millisecond moves V1's knee by 4 rps. So we measured: `shop_calibrate.py`
+deploys a variant with loadgen on a staircase (60, 120, 140, 150, 160, 170,
+180 and 200 rps, 40 s each) and reads p99 and errors back from loadgen's
+own records. The first sweeps put both knees at 150 rps. Two milliseconds
+off V1's query wait and two off V3's moved them to 170 on both labs, and
+the fixes behaved: web to four replicas or db to two held the peak; more
+web in V3, or a higher `MAX_ACTIVE` with db's CPU near its limit, didn't.
+
+Three things turned up that no arithmetic would have. Reliaburger packed
+the shop onto the node with the fleet where k3s spread it (#2859), and a
+knee measured on one placement says little about another, so every shop
+app is now pinned to the same machine on both labs. The lab's reset gives
+each Reliaburger node a `gym_node` label matching the k3s node's hostname.
+A Reliaburger CPU fault caps the instances it found, and a replica started
+afterwards runs uncapped, while k3s's limit lives in the template and caps
+both: k3s's "after" window is the harder test, and the plan says so. And
+the host matters. Every ten minutes or so both labs slowed for twenty
+seconds, at the same second, while other agents built on the same Mac.
+A knee shrugs that off, because past it everything times out within
+seconds. A p99 bar over a 90-second window doesn't. Benchmark passes need
+a quiet host, like the soaks.
 
 One more thing to hide. The shop's own Rust source says which variant
 saturates where ("the V1 bottleneck in miniature"), and `relish agent

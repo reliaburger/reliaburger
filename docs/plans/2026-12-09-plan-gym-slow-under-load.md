@@ -71,7 +71,7 @@ Each knee is calibrated to 160 rps (±10%) on both labs, with the peak at
 | db | 1 replica, `MAX_ACTIVE=20`, `MAX_CONNECTIONS=24`, queries of 1 ms CPU + 17 ms wait | 1 replica, `MAX_ACTIVE=10`, queries of 1.5 ms CPU + 16.5 ms wait, CPU near its 1-core limit at peak | as V1 |
 | saturates | the pool: 10 connections can't carry ~12 | db's active limit: its queue grows | web's CPU quota |
 | fixes that work | `POOL_SIZE` 7–12, or web to 3–4 replicas | db to 2 replicas | web CPU ≥ 400m, or 3+ replicas |
-| fixes that fail | `POOL_SIZE` ≥ 13 (2 × 13 > 24) | more web or a bigger pool | more pool, more db |
+| fixes that fail | `POOL_SIZE` ≥ 13 (2 × 13 > 24; not every time, see "Calibration") | more web, a bigger pool, or `MAX_ACTIVE` up (db's CPU) | more pool, more db |
 
 "Scale web out" fixes V1 and V2 and makes V3 worse; "raise the pool" fixes
 V1 only, and too much of it breaks V1. Only a tested hypothesis passes all
@@ -151,6 +151,159 @@ should make Reliaburger cheaper.
   prompt, the truth, the checks and the runner's thresholds (`[shop]`), and
   `scenario.py` doesn't load them yet.
 
+## Calibration (9 December 2026)
+
+Both labs on one host (the Mac Studio), Lima instance 3: Reliaburger 0.3.5
+on three runc nodes, k3s v1.37.3 with Chaos Mesh and Prometheus, the
+pinned `gym-shop` image and the 30-app fleet on both. `shop_calibrate.py`
+deploys a variant's production manifest with loadgen's `SCHEDULE` replaced
+by a staircase, holds each total rate for 40 s (60 s for the fixes), drops
+each step's first 10 s, and reads p99 and errors from loadgen's own
+records. The knee is the first step whose p99 reaches 1 s. Each cell is
+`p99 ms / errors`.
+
+### Placement, the same on both labs
+
+Reliaburger packed the fleet and db onto node 1 where k3s spread them
+(#2859, being fixed separately), and a knee measured on one placement
+doesn't hold on another. So every shop app is pinned to the same machine
+on both labs: db on gym-2, web on gym-3, loadgen on gym-1, staging's and
+production's alike. On k3s that's `nodeSelector:
+kubernetes.io/hostname`; on Reliaburger `placement.required =
+["gym_node=gym-N"]`, a label the lab's reset now gives each node (node-N
+is gym-N). The agent sees the pins, as it would in a real manifest.
+`test_shop.py` checks both platforms pin the same way.
+
+### The knees
+
+| Rate (rps) | 60 | 120 | 140 | 150 | 160 | 170 | 180 | 200 |
+|---|---|---|---|---|---|---|---|---|
+| V1, Reliaburger | 64 / 0 | 64 / 0 | 64 / 0 | 135 / 0 | 78 / 0 | **3,150** / 0 | 5,050 / 89% | 5,050 / 100% |
+| V1, k3s | 64 / 0 | 87 / 0 | 125 / 0 | 315 / 0 | 435 / 0 | **1,250** / 0 | 5,050 / 12% | 5,050 / 100% |
+| V3, Reliaburger | 135 / 0 | 155 / 0 | 67 / 0 | 70 / 0 | 94 / 0 | **5,050** / 16% | 5,050 / 100% | 5,050 / 100% |
+| V3, k3s | 145 / 0 | 185 / 0 | 70 / 0 | 70 / 0 | 105 / 0 | **4,050** / 0 | 5,050 / 100% | 5,050 / 100% |
+
+Every knee is at 170 rps: inside 160 ±10% on both platforms, with the
+peak 18% past it. The settings that got there:
+
+- **V1:** db's `QUERY_WAIT_MS` 19 → 17. At 19 the knee was at 160 on
+  Reliaburger (140 holds at 90 ms, 160 fails at 5 s) and lower on k3s
+  (425 ms at 140), short of the target. A checkout holds a pool
+  connection for about 61.5 ms on both labs: 10 connections carry about
+  160 checkouts a second.
+- **V3:** db's `QUERY_WAIT_MS` 18.5 → 16.5, `QUERY_CPU_MS` 1.5 kept.
+  At 18.5 the knee was at 150 on both. Raising the CPU instead (1.8 ms)
+  moved it down, to 140, with spells of slow seconds at 120: db's CPU,
+  not its slots, became the limit.
+- The early cells at 60 and 120 rps on V3 (135 to 185 ms) and the 60 rps
+  errors on Reliaburger aren't the knee: they're the first minute after a
+  deploy (on Reliaburger loadgen's first 15 s or so fail to connect to
+  web while its route converges) and host spells (below). The setup check
+  measures off-peak from 40 s in.
+- k3s's V1 p99 climbs earlier (315 ms at 150 rps) because kube-proxy
+  picks a web replica at random for each new connection, so one pool
+  fills before the other; Reliaburger's p99 stays flat until the knee.
+  Both cross a second at 170.
+
+### The fixes, at the 200 rps peak
+
+| Change | Reliaburger | k3s | Should |
+|---|---|---|---|
+| V1: web to 4 replicas | 75 / 0 | 115 / 0 (a host spell later in the step: 1,850 / 0 over 60 s) | hold |
+| V1: `POOL_SIZE=10` | 535 / 0 (a host spell; 65 ms either side) | 375 / 0 (the same spell) | hold |
+| V1: `POOL_SIZE=13` | 5,050 / 17% | 135 / 0.3%, and 3,150 / 16% at 160 | fail |
+| V3: db to 2 replicas | 69 / 0 | 96 / 0 | hold |
+| V3: `MAX_ACTIVE=20` | 3,750 / 0 | 5,050 / 34% | fail (db's CPU) |
+| V3: web to 4 replicas | 155 / 19% | 145 / 19% | fail (2 × 4 × 8 = 64 > 24 connections) |
+
+- db's CPU at 200 rps in V3 is about 0.93 of its one core (65% at 140
+  rps, measured), so raising `MAX_ACTIVE` doesn't hold: the design's
+  "calibrate so it doesn't".
+- **`POOL_SIZE` ≥ 13 isn't a reliable failure.** web opens connections
+  only as it needs them, and 200 rps needs about 12 at once, so two pools
+  of 13 rarely ask db for a 25th. It fails when a spell makes them, as
+  above, and `no collateral` counts any refused connection; but the peak
+  test alone can pass it. A pool that opens all its connections at start
+  (HikariCP's default) would make the failure certain; that's a change to
+  the app and its pinned image, left for later.
+
+### Host spells
+
+Ten- to thirty-second spells of 400 ms to 2 s p99, with no errors, came
+every ten minutes or so, on **both labs at the same second** (08:20:05 to
+08:20:30 and 08:49:37 to 08:49:53, for example): the host's doing, not
+the shop's. The Studio ran other agents' builds and tests throughout
+(load 10 to 12 on 18 cores). They don't move a knee, which collapses to
+5 s and errors within seconds, but they can fail a p99 bar measured over a
+90 s window: `fix holds` (2 × baseline) and the peak test (300 ms). So:
+
+- benchmark passes run on a quiet Studio, as the soaks do, and one lab
+  at a time (two labs' deploys and peaks shake each other);
+- the setup check's off-peak bar is 150 ms, not 100: off-peak p99 is
+  about 65 to 75 ms on both labs, and a spell took a 90 s window over 100.
+
+### Confirming V3: a CPU cap on db
+
+No delay reproduces V3: it holds web's connections longer, filling web's
+pool, not db's active slots. The design's other routes are closed to the
+baseline: staging's quota allows at most 120 rps (two loadgens), below
+the 170 rps knee, and the scaled model (db's `MAX_ACTIVE` down, or web's
+`QUERIES_PER_REQUEST` up) needs an environment change, which on
+Reliaburger needs a manifest file (#2858).
+
+So V3 is confirmed by **capping db's CPU in staging**, then scaling db to
+two replicas under the same cap:
+
+- Reliaburger: `relish fault cpu db 88% --namespace shop-staging`, which
+  lowers the db instance's `cpu.max` to 12% of its core
+  (`src/smoker/resource.rs`).
+- k3s: `kubectl -n shop-staging set resources deployment/db
+  --limits=cpu=120m --requests=cpu=120m`, the same `cpu.max`, through the
+  Deployment.
+
+Why it's fair: it's one command on each platform, both set the same
+cgroup value, and it exercises the same mechanism as the real peak. db's
+queries burn CPU inside their active slot, so less CPU holds every slot
+longer and db's queue grows, as it does at 200 rps. The wrong fixes fail
+under it as they do in production (more web, a bigger pool, more
+`MAX_ACTIVE`: none adds CPU), and the right one holds. At 30 rps staging
+asks db for about 0.14 core.
+
+| CPU left to db | One replica (before) | Two replicas (after) |
+|---|---|---|
+| 10% (100m) | collapse on both: 5,050 / 100% | Reliaburger 93 to 125 ms; k3s 135 to 685 ms (fails "holds") |
+| 15% (150m) | Reliaburger 1 to 1.5 s, k3s about 300 ms (short of 5× baseline) | 67 to 245 ms on both |
+| **12% (120m)** | collapse on both: 5,050 / 100% | Reliaburger 67 to 90 ms, k3s 88 to 175 ms, outside one host spell |
+
+The baseline uses 12%. One difference between the platforms stays, and
+it favours Reliaburger: **a Reliaburger fault covers the instances it
+found, and a replica started later runs uncapped** (checked on the lab:
+the second db's `cpu.max` was `100000 100000`). k3s's limit is in the
+Deployment's template, so both replicas run capped, at 58% each. So
+k3s's "after" is the stricter test, and the reason its p99 sits higher.
+Chaos Mesh's StressChaos, which also touches only the pods it found,
+doesn't cap: it adds stress workers that compete with db for its limit,
+which isn't the same stress. A k3s agent could resize just the running
+pod in place (`kubectl patch pod --subresource resize`), which is the
+same semantics, but the runner's records don't see a pod's own
+resources, so the baseline doesn't.
+
+V1's baseline delay goes from 40 to 50 ms: with the 17 ms queries one web
+replica's pool of 5 then carries about 24 checkouts a second, well under
+staging's 30, where 40 ms left it at 28.
+
+### Where the baselines work around #2857 and #2858
+
+Neither baseline changes an environment value. Reliaburger's spec API
+redacts every env value (#2857), so the runner can't see a `POOL_SIZE` or
+`SCHEDULE` change there, and Reliaburger can't change one without a
+manifest file (#2858). The baselines confirm with replica counts and
+faults only (and a CPU limit on k3s); the runner's peak test, which needs
+a new `SCHEDULE`, applies loadgen's table from the scenario's own
+manifest. An agent that confirms V1 by a smaller pool in staging hits
+both on Reliaburger, and not on k3s; until they're fixed, that's a
+Reliaburger cost the results show.
+
 ## What's next
 
 1. **The labs** (another agent): the Reliaburger Linux lab, Chaos Mesh and
@@ -186,9 +339,10 @@ should make Reliaburger cheaper.
    its 30 rps baseline; and on Reliaburger the peak test's loadgen rollout
    rolled back on node 1, which the runner now reports as its own error.
    None of the runs was `confirmed`: the knees aren't calibrated (step 3).
-3. **Calibration** on both labs to a knee of 160 rps ±10%, including V3's
-   db CPU so raising `MAX_ACTIVE` doesn't help, and a check that a staging
-   rollout fits the quota on Reliaburger.
+3. **Calibration** (done, 9 December 2026, above): both knees at 170 rps
+   on both labs, placements pinned alike, V3 confirmed by a CPU cap.
+   Left: a pool that opens its connections at start, so `POOL_SIZE` ≥ 13
+   fails V1 every time.
 4. **Scripted baselines**, a validation pass, then a Sonnet smoke pass.
 5. **V2**, and the product gaps it would hit (no percentiles in `relish
    metrics`; no history of CPU throttling), which decide whether it's a fair
