@@ -239,7 +239,7 @@ open_fault_policy() {
     on "$1" "f=/etc/reliaburger/node.toml; \
         awk '/^\\[/ { skip = (\$0 ~ /^\\[testing[].]/) } !skip' \$f > \$f.gym && \
         printf '\\n%s\\n' '$TESTING_POLICY' >> \$f.gym && cat \$f.gym > \$f && rm -f \$f.gym && \
-        systemctl restart reliaburger.service"
+        { systemctl restart reliaburger.service || { sleep 3; systemctl restart reliaburger.service; }; }"
 }
 
 wait_for_council() {

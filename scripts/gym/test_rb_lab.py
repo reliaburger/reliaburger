@@ -80,7 +80,8 @@ class LabScript(unittest.TestCase):
         steps = dry_run("reset", "--nodes", "3").stdout
         self.assertEqual(steps.count('allowed_operations = ["inject_workload_faults"]'), 3)
         self.assertNotIn("alter_node_state", steps)
-        self.assertEqual(steps.count("systemctl restart reliaburger.service"), 3)
+        # Each node restarts once, and once more only if the first try failed.
+        self.assertEqual(steps.count("{ systemctl restart reliaburger.service ||"), 3)
         # Setup's own default policy table is replaced, not duplicated.
         self.assertIn("awk '/^\\[/ { skip = ($0 ~ /^\\[testing[].]/) } !skip'", steps)
         self.assertLess(steps.index("restart reliaburger"), steps.index("wait for 3/3 voters"))

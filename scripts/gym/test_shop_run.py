@@ -377,6 +377,36 @@ def oci_archive(path):
     return manifest[0], layer[0], config[0]
 
 
+class LabResets(unittest.TestCase):
+    """Both labs load gym-shop at reset (dry runs: no VM)."""
+
+    def dry_run(self, lab, home_variable, *args):
+        inherited = {key: value for key, value in os.environ.items()
+                     if key not in ("GYM_INSTANCE", "GYM_LAB_PREFIX", "GYM_RB_LAB_PREFIX")}
+        return subprocess.run(
+            [str(GYM_DIR / lab), *args], capture_output=True, text=True, check=False,
+            env={**inherited, "GYM_LAB_DRY_RUN": "1", home_variable: tempfile.mkdtemp(),
+                 "GYM_SHOP_IMAGE_TAR": "/tmp/gym-shop.tar"})
+
+    def test_the_reliaburger_reset_pushes_the_image_into_pickle_from_node_one(self):
+        shown = self.dry_run("rb-lab/lab.sh", "GYM_RB_HOME", "reset", "--nodes", "3")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        steps = shown.stdout
+        self.assertIn("copy /tmp/gym-shop.tar gymrb-1:/tmp/gym-shop.tar", steps)
+        self.assertIn("push_image.py --ca-cert /tmp/gym-ca.pem /tmp/gym-shop.tar "
+                      "https://127.0.0.1:5050 gym-shop:dev", " ".join(steps.split()))
+        # After the cluster is up and setup's hello app is gone.
+        self.assertLess(steps.index("delete hello"), steps.index("push_image.py"))
+
+    def test_the_k3s_reset_puts_the_image_beside_the_others_on_every_node(self):
+        shown = self.dry_run("k8s/lab.sh", "GYM_K8S_HOME", "reset", "--nodes", "3")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        steps = shown.stdout
+        for vm in ("gymk8s-1", "gymk8s-2", "gymk8s-3"):
+            self.assertIn(f"copy /tmp/gym-shop.tar {vm}:/tmp/gym-shop.tar", steps)
+        self.assertEqual(steps.count("/opt/gym/images/gym-shop.tar"), 3)
+
+
 class AssembleImage(unittest.TestCase):
     def test_the_image_is_the_base_plus_one_layer_with_testapp(self):
         sys.path.insert(0, str(GYM_DIR / "shop-image"))
