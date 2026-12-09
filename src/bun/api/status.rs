@@ -342,7 +342,8 @@ pub(super) async fn top_handler(
 }
 
 /// The CPU and memory samples since `since` in this node's metrics store,
-/// newest per instance. The store's read guard is held only to copy a
+/// newest per instance, and the throttled percent over the newest interval
+/// of its CPU period counters. The store's read guard is held only to copy a
 /// snapshot, in one statement, not through the query (#2530): `relish top`
 /// used to hold it through its query, and the collector's write and every
 /// read queued behind that write waited for it. Missing samples give an
@@ -351,12 +352,20 @@ pub(super) async fn latest_local_usage(
     mayo: &tokio::sync::RwLock<crate::mayo::store::MayoStore>,
     since: u64,
 ) -> std::collections::HashMap<(String, u32), crate::bun::top::Usage> {
-    use crate::bun::top::{CPU_METRIC, MEMORY_METRIC};
+    use crate::bun::top::{CPU_METRIC, MEMORY_METRIC, PERIODS_METRIC, THROTTLED_PERIODS_METRIC};
     let Ok(snapshot) = mayo.read().await.snapshot_since(since).await else {
         return std::collections::HashMap::new();
     };
     match snapshot
-        .query_names_since(&[CPU_METRIC, MEMORY_METRIC], since)
+        .query_names_since(
+            &[
+                CPU_METRIC,
+                MEMORY_METRIC,
+                PERIODS_METRIC,
+                THROTTLED_PERIODS_METRIC,
+            ],
+            since,
+        )
         .await
     {
         Ok(samples) => crate::bun::top::latest_usage(&samples),

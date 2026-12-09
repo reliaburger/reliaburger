@@ -266,7 +266,7 @@ CPU is the wrong signal for an inference server, which keeps its GPU busy whenev
 
 **Init containers:** Apps support init containers via an `[[app.web.init]]` block that runs before the main container starts, meant for database migrations, config generation, or dependency checks. Each init container runs its own `image` (or the app's, when it names none), trust-checked and pinned to a digest like the app's, with the app's environment (secrets decrypted) and the app's volume and config-file mounts.
 
-**Placement constraints:** Nodes carry labels (configured in `node.toml`). Apps can use `required` labels (hard constraints) and `preferred` labels (soft constraints) to control placement.
+**Placement constraints:** Nodes carry labels (configured in `node.toml`). Apps can use `required` labels (hard constraints) and `preferred` labels (soft constraints) to control placement. Among the nodes that qualify, an app's replicas go to the nodes running fewest of them, and then by default to the emptiest node, as Kubernetes does; `strategy = "pack"` prefers the fullest instead (0.3.6, [#2859](https://github.com/reliaburger/reliaburger/issues/2859)).
 
 ```toml
 [app.web]
@@ -933,7 +933,7 @@ Relish is the CLI and interactive terminal UI for Reliaburger. Running `relish` 
 | `relish metrics <app>` | An app's own Prometheus metrics, scraped by its nodes | (none — requires Prometheus) |
 | `relish dashboard` | Read-only web dashboard through your authenticated CLI | `kubectl proxy` + a dashboard install |
 | `relish wtf` | Automated health check | (none — requires runbooks + Prometheus alerts) |
-| `relish exec` | Run a command once inside a running container and exit with its code (interactive exec is planned) | `kubectl exec` |
+| `relish exec` | Run a command inside a running container, streaming its output, and exit with its code; `-it` for a shell with a terminal | `kubectl exec` |
 | `relish exec --debug` *(planned)* | Debug container (separate identity) | `kubectl debug` |
 | `relish resolve <name>` | Query eBPF service map | `kubectl get endpoints` + `nslookup` |
 | `relish firewall <app>` *(planned)* | Show effective firewall rules | `kubectl get networkpolicy` + CNI tools |
@@ -1012,7 +1012,7 @@ A release `relish` embeds the build, test and read set (the manifest and lockfil
 | Command | Purpose |
 |---------|---------|
 | `relish agent guide` | How to use `relish` as an agent: the manual's agent chapter, as sections |
-| `relish agent context` | The first call: `relish status`'s screen and summary, findings, unknowns, active faults, newest events |
+| `relish agent context` | The first call: `relish status`'s screen, findings (each with its nodes and, for a crash loop, the app's first error line), unknowns, active faults, newest events, and `next` naming the command that usually finishes the job |
 | `relish agent diagnose` / `explain` | Every finding with its evidence; what a finding means, its thresholds and the line of code that decides it; from 0.2.8, why the cluster restarted, placed or refused something |
 | `relish agent timeline` | What changed in a window, newest first, with the rule and evidence of each recorded decision |
 | `relish agent logs` / `manual` | An app's newest log lines in a window, wrapped as untrusted; search and show the compiled-in manual |

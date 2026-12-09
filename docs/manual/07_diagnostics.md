@@ -20,7 +20,9 @@ You only need to reach one node. `wtf`, `inspect`, `path`, `test`, `exec` and
 from a laptop whose VMs sit behind Lima's private network. The relay forwards
 only the handful of read-only diagnostic calls these commands make, plus two
 `POST`s: the path probe (`POST /v1/path`) and `relish exec` into an instance
-on another node (`POST /v1/exec/<app>/<namespace>`). Each target repeats every
+on another node (`POST /v1/exec/<app>/<namespace>`). An exec session (`relish
+exec` at a terminal) is a WebSocket, which the relay passes through as it is
+(`GET /v1/ws/exec/<app>/<namespace>`). Each target repeats every
 authentication and authorisation check, so an exec through the relay needs
 the same Deployer role and `exec` permission as one sent straight to the
 node. The relay builds the target's path one segment at a time and refuses a
@@ -206,6 +208,39 @@ host binary, or no room. `relish apps` prints the same reason, and `wtf`
 reports it as an `unschedulable` warning with that reason (see
 `deploy-an-app`).
 
+A replica placed on a node gossip calls suspect or dead is a different
+matter: it may still be running there, and nobody can see it. That's typical
+of a network partition, and of an app pinned to the node with a required
+label, which the scheduler keeps where it is because no other node may take
+it. While such replicas make up what an app is missing, the app is
+`unknown`, not `down`, and isn't counted as unschedulable. `relish status`
+names where they were last seen on its `apps` line, `relish apps` prints the
+same as the reason, and `wtf` reports a `replicas-unknown` warning instead of
+`unschedulable`:
+
+```text
+apps     3: 2 running, 1 unknown; ledger: 1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node unreachable)
+```
+
+The time is when the node you asked first saw `gym-3` stop being alive. Look
+at the node and the network to it, not at the app's labels or capacity.
+`unschedulable` is kept for a real shortfall: replicas that have no node at
+all.
+
+`relish inspect` and the Brioche dashboard read it the same way. `inspect`
+counts such replicas as unknown and names their last-known node instead of
+printing `Unplaced:` for them (`-o json` lists them under `unseen`):
+
+```text
+App: ledger (namespace default)
+  Replicas:  1 desired, 0 running, 1 unknown
+  Placed:    gym-3 1
+  Unknown:   1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node unreachable)
+```
+
+The dashboard's app table and the app's page show `unknown` with the same
+line under it, not `down`.
+
 An app whose current spec failed to roll out on a node is marked
 `RolloutFailed`: the leader holds its other nodes on the previous version and
 won't try the failed spec again. `wtf` reports it as a `rollout-failed`
@@ -218,6 +253,48 @@ with the reason, such as `binary not found: /usr/local/bin/ghost-server`.
 `relish apps NAME` prints it under the instance table, and `wtf` reports a critical
 `launch-failed` finding naming each instance, its node and the reason, in place
 of a generic under-replication (see `deploy-an-app`).
+
+When a node dies, an app pinned to it has nowhere to go, so it also reports
+`replicas-unknown` while its replicas may still run there (`unschedulable`
+or `under-replicated` for a real shortfall) and, if it serves traffic,
+`no-backends`. `wtf` ties them to the node: the `node-dead` finding gets a
+`strands app api/default (pinned to it)` line for each such app, and each of
+the app's findings ends with `caused by node node-3, which is dead: ...`, its
+next step starts with the node, and it sorts after every finding of its
+severity that has no cause. `replicas-unknown` already names the node and
+what to do, so it gains only the `cause`. `--short` adds a `caused by:`
+line, and `--output json` carries `cause` and `strands` (see
+`working-with-an-ai-agent`). The ids don't change. A `cause` looks like
+`{"id": "node-dead", "affected_resource": "node.node-3", "relation":
+"pinned"}`, and `relation` is one of `pinned` (no live node has the app's
+required labels), `no_other_placement` (no other node can take it, for room
+or another reason), `volume_home` (the node holds its volume) or
+`awaiting_replacement` (the scheduler will move it soon). `relish agent
+diagnose` gives each such finding `relish nodes --unhealthy` as its first
+next step, and starts its answer's `next` with the node that causes the most.
+
+A Smoker fault is linked the same way. An app a fault acts on, as its target
+or as the caller a `delay` or `partition` is limited to with `--from`, gets a
+`fault-on-app` warning: "calls from web to api are delayed 300 ms by fault 4,
+injected by dana at 2026-12-09T07:00:00Z, for 30 m (20 m left)". The
+cluster-wide `active-faults` warning lists every fault with its namespace,
+start and duration, and names the apps in `strands`. An app finding the fault
+explains (a crash loop or missing replicas after a `kill`, throttling under
+a `cpu` fault, an alert under any of them) ends with `caused by a fault: ...`
+and carries a `cause` with `"id": "fault-on-app"` and `"relation":
+"fault"`; `relish agent diagnose` gives it `relish fault list` as its first
+step. A fault doesn't explain an app that can't be placed or launched, so
+those keep no cause. `relish wtf --app web` keeps the faults on web and its
+calls, and none of the others.
+
+`cpu-throttling` reads each instance's stored CPU throttling counters over
+the last 10 minutes, so it shows after the peak: "web throttled 38% of
+periods in the last 10 m; CPU limit 250m", a warning from 25% of periods
+and critical from 50% (why those numbers: `observability`). It and
+`fault-on-app` are why an app misbehaves, so `relish agent context` ranks
+them with the other causes, ahead of `no-backends` or an alert on the same
+app, and points `next` at `relish metrics web --name
+process_cpu_throttled_percent` or `relish fault list`.
 
 ### Every finding
 
@@ -242,7 +319,8 @@ means, the numbers that decide it and the line of code that does (see
 | `no-leader` | critical | The council has no leader. After 60 s, service calls and ingress routes with no instance on the same node fail ([why](03_networking.md#when-the-council-has-no-leader)) |
 | `quorum-loss` | critical | Fewer than a majority of council members answer. After 60 s without a leader, service calls and ingress routes with no instance on the same node fail ([why](03_networking.md#when-the-council-has-no-leader)) |
 | `council-member-down` | warning | A council member is missing, quorum holds |
-| `active-faults` | warning | Smoker faults are active |
+| `active-faults` | warning | Smoker faults are active; `strands` names the apps they act on |
+| `fault-on-app` | warning | A Smoker fault acts on this app or its calls: what, who, when and for how long |
 | `disk-high` | warning, critical | A filesystem is 85% full (critical at 95%) |
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
 | `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
@@ -271,12 +349,13 @@ means, the numbers that decide it and the line of code that does (see
 | `sidecar-refused` | warning | An app runs without a sidecar the node refused to start again |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
 | `volume-home-away` | critical | An app waits for the node holding its volume |
+| `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |
 | `under-replicated` | warning | An app runs fewer replicas than it wants |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |
-| `cpu-throttling` | warning | An app was CPU throttled |
+| `cpu-throttling` | warning, critical | An app ran out of CPU quota in 25% of its periods in the last 10 minutes (critical at 50%) |
 
 ## `relish timeline`: what changed, and why did it do that?
 
@@ -305,6 +384,8 @@ A node that didn't answer is named, and a token that may not read the audit
 log gets the rest of the timeline with the audit source marked unknown. `-o
 json` prints the same data `relish agent timeline` returns.
 
+An app's spec (`relish history`, `GET /v1/apps/{app}/{namespace}/spec`) shows plain env config such as `POOL_SIZE = "5"` and hides secret-looking values, saying why in `reasons`; `[security] spec_redaction = "all"` hides every value (see `security`).
+
 ### Decisions and their rules
 
 Some entries are decisions, with a `rule` and the evidence it compared. The
@@ -316,6 +397,7 @@ back:
 ```sh
 relish agent explain --restart web-0
 relish agent explain --placement web-1 --namespace payments
+relish agent explain --placement reports
 relish agent explain --refusal web
 relish agent explain --rules
 ```
@@ -323,7 +405,10 @@ relish agent explain --rules
 Each answer gives the rule, what it means, the evidence, the line of code
 that decides it and what happened on the same node in the two minutes before.
 A decision the records no longer hold comes back with `not_found`, saying how
-far back the records reach: unknown, not "it didn't happen".
+far back the records reach: unknown, not "it didn't happen". `--placement`
+given an app, `reports`, answers for every replica: each one's newest
+placement, how many the scheduler wants and has placed now, and why the rest
+have no node.
 
 | Rule | Means |
 |------|-------|
@@ -360,6 +445,11 @@ experiments active on the path, and a TCP connect from inside the source's
 network namespace. Each step is labelled `observed`, `inferred` or
 `unavailable`; incomplete evidence can't turn green. It isn't request tracing:
 it follows one connection's route, not a request through your services.
+
+The probe runs on the node you're connected to when that node runs the source
+app, and otherwise on the lowest-named node that does; the first line of the
+answer (`source_node` with `-o json`) names it. To see the path from one
+node's instance, point `relish` at that node with `--endpoint`.
 
 Right after `relish apply`, a destination may not have a healthy backend in
 the source node's view yet. `path` waits up to 30 s for one and says so on
@@ -530,6 +620,10 @@ and each cause has its own fix:
   `RELIABURGER_*` variables from another cluster are still exported. The
   error names them; `unset` them, or check with `relish wtf`
   ([variables and the saved context](10_security.md#variables-and-the-saved-context)).
+- A 503 "can't verify credentials while partitioned from the council" is
+  not a token problem: that node is cut off from the council and doesn't
+  know tokens created since. Look for the partition with
+  `relish council status` and `relish fault list`, or ask another node.
 - "the relish context for … can't be used: its CA certificate … is gone"
   means `context.json` still points at a cluster whose directory was
   deleted. Remove `~/.reliaburger/context.json` if that cluster is gone,

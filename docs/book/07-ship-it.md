@@ -835,6 +835,67 @@ async fn manual_apply_and_gitops_converge_identically() {
 
 The first time we ran it, it failed — and it failed for a *real* reason. Manual apply keyed an app on its declared namespace (`prod/web`), but the GitOps path hardcoded `default` when it built the app's identity. Same config, two different `AppId`s, two different rooms. The shared write function fixed the manual side; the GitOps translation had to learn to read the app's own namespace instead of assuming `default`. That's the whole point of an acceptance test written against the property you care about: it doesn't care *how* the paths differ, only *that* they agree, so it catches drift you didn't think to look for.
 
+## Three more doors to the same path
+
+The agent benchmark (#1679) watched an agent try to fix a slow app by raising one setting, `POOL_SIZE`, from 5 to 12. On Kubernetes that's `kubectl set env deploy/web POOL_SIZE=12`. On Reliaburger it was "write the whole manifest out, edit one line, apply it", and an agent session often can't write files at all. So 0.3.6 added `relish set env` and `relish apply -f -` (#2858). `relish scale` already existed (#2176).
+
+The tempting way to build `set env` is in `relish`: fetch the app's spec, change the map, send the result to `/v1/apply`. It doesn't work, and the reason is a good one. The spec route redacts every env value before it answers (#2400), because env is where secrets live, so the spec `relish` would fetch says `DB_PASSWORD = "[redacted]"`. Send that back and apply refuses it, because `[redacted]` is a placeholder, not a password; with a looser check, it would have replaced the password. It also has a lost-update window as wide as the network: someone else's apply can land between the fetch and the send, and ours would quietly undo it. Apply has no per-app generation or ETag to guard against that; the only generations it checks are the policies' and the leases'.
+
+So the change happens on the leader, the way `relish scale` already did it. `POST /v1/env/{app}/{namespace}` carries the change, not the spec: `{"set": {"POOL_SIZE": "12"}, "unset": ["DEBUG"]}`. The leader reads the spec it holds, secrets still in it as ciphertext, makes the change, and hands a one-app `Config` to `cluster_apply`, the function `/v1/apply` calls. Validation, policies, owners, agent leases, the Raft write and the rolling deploy are all the apply's. There's no second deploy path to drift. The read and the write happen inside one request on the one node that writes, so the window shrinks from a network round trip to the time between the leader's read and its Raft write. It's narrower, not closed.
+
+Scale and env needed the same thirty lines around that: the role check, the token's scope, the `[permission]` block, forwarding a follower's request to the leader, refusing an app another controller owns or GitOps manages, and ending the progress stream if the token is revoked. Copying them would have been the first step towards two paths that disagree, so they live in one generic function:
+
+```rust
+pub(super) struct StoredSpecChange<R> {
+    pub(super) verb: &'static str,
+    pub(super) action: crate::config::PermissionAction,
+    pub(super) body_shape: &'static str,
+    pub(super) standalone: &'static str,
+    pub(super) build: BuildChangedConfig<R>,
+}
+
+pub(super) type BuildChangedConfig<R> =
+    fn(&DesiredState, &AppId, R) -> Result<Config, (StatusCode, String)>;
+
+pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
+    state: ApiState,
+    caller: SpecChangeCaller,
+    app: String,
+    namespace: String,
+    force: bool,
+    body: String,
+    change: StoredSpecChange<R>,
+) -> Response
+```
+
+Two bits of Rust are worth a look. `StoredSpecChange<R>` is generic over `R`, the request body's type: `ScaleRequest` for a scale, `EnvRequest` for env. The bound `R: serde::de::DeserializeOwned` says "serde can build an `R` from bytes it doesn't have to keep borrowing", which is what `serde_json::from_str(&body)` needs. The compiler writes one copy of the function per `R` (monomorphisation), so there's no runtime dispatch, much like a C++ template and unlike a Go interface.
+
+`build` is a function pointer, `fn(...) -> ...`, which is C's `Config (*build)(...)` with the types checked. The `type` alias gives it a name, the way a C `typedef` would; clippy asks for one when a type gets this long to read. Scale passes a closure, `|desired, app_id, request: ScaleRequest| scaled_config(desired, app_id, request.replicas, request.current_replicas)`. A closure that captures nothing from its surroundings coerces to a plain `fn` pointer, so the struct doesn't need a second type parameter for it. If a closure did capture something, the compiler would refuse the coercion, and we'd reach for `impl Fn` instead.
+
+The audit record had one choice to make. The layer records every successful `POST /v1/env/...` as `app.env_changed`, and `env_config` adds the details with `audit::annotate`, just as a scale adds its old and new counts. A scale's details are harmless numbers. An env change's values may be a password someone typed on the command line, so the record names only the keys: `env_set = "DB_PASSWORD,POOL_SIZE"`, `env_unset = "DEBUG"`. `relish set env`'s own output and its `-o json` answer do the same. A test sets `DB_PASSWORD=hunter2` and checks that neither the response nor the serialised audit record contains `hunter2`. Encrypted values don't need anything special: the body's `set` map is a `BTreeMap<String, EnvValue>`, and `EnvValue`'s `Deserialize` already reads `ENC[AGE:...]` as ciphertext, so the value goes into the spec the way a manifest's would.
+
+The permission is `deploy`, not `scale`. A scale changes how many instances run the same spec; new env means new instances running a new spec, which is what a `[permission]` block's `deploy` grants. The route's row in `authz::ROUTE_MATRIX` says `App(DEPLOY)`, and the permission tests, which drive one request per row in that table, picked it up with no new test.
+
+`relish apply -f -` was the small one. `ManifestSource` gained a `Stdin` variant, and `-` parses to it. The read is bounded like a download, at 1 MiB, and refuses an empty pipe: an agent that runs `relish apply -f -` with nothing on standard input should hear that, not get an apply of no apps. The reader is generic too:
+
+```rust
+async fn read_stdin<R>(input: R, limit: usize) -> Result<String, RelishError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+```
+
+`AsyncRead` is tokio's trait for "something you can read from without blocking a thread". `Unpin` says the reader can be moved in memory while a read is in flight, so the function doesn't have to pin it first; a byte slice and tokio's `Stdin` both qualify. That lets the unit test pass `"[app.web]...".as_bytes()` instead of the real standard input. `take(limit + 1)` reads one byte past the limit, which is how the function tells a manifest of exactly 1 MiB from a bigger one. A suite test runs the real binary twice, once with `-f app.toml` and once with the same text piped into `-f -`, and checks that the two `--dry-run -o json` plans are identical.
+
+The first version had a hole, which the security review found before it merged. "Through the apply's path" turned out to mean "through `cluster_apply`", and `cluster_apply` isn't the whole of the apply. Two checks live in `apply_handler`, in front of it. One is `authorize_workload`: an app that runs on the host (an `exec` or `script` app, a host-path volume, a runtime knob) needs the `host-exec` permission as well as `deploy`. The other refuses the `[redacted]` placeholder as a value. `set env` skipped both. So a deployer allowed to deploy but not to run host code could set `LD_PRELOAD=/tmp/x.so` on a process app, and ProcessGrill hands an app's env to the host process as it is. That's host code execution with one command. And an agent that read `DB_PASSWORD = "[redacted]"` from a spec could send it straight back and replace the real password.
+
+The fix runs both checks on the spec the change produces, in `change_stored_spec`, before `cluster_apply` sees it: the placeholder check for every change, and `authorize_workload` for a change that, like env, decides what code runs (`StoredSpecChange::judge_as_workload`). A scale doesn't, since it runs more of the same thing. The tests that caught nothing the first time were all about what `set env` does; the ones added after the review are about what a caller is allowed to do through it: a deployer without `host-exec` on a process app, the placeholder, an agent token, an app-scoped token, a lease, a policy denial and the event stream. Each one ran red before its fix. The lesson is an old one with a new shape: when you reuse a path, check where its checks actually live. A function that's called "apply" from two places may hold only half of what "apply" means.
+
+The review also made `--unset` forgiving. Unsetting a key that isn't set used to be a 404, which made a retry after a lost answer fail. Now it succeeds and changes nothing, as `kubectl set env X-` does. And it put numbers on the edges: a key is at most 256 bytes, a value at most 128 KiB (Linux refuses a longer `KEY=VALUE` string at `execve` anyway), a change at most 100 keys, and no NUL anywhere.
+
+Doing the change on the leader narrows the lost-update window; it doesn't close it. Another apply can still commit between the leader's read and its write, and `relish scale` has the same gap. Closing it needs a per-app generation that an apply can be conditional on, which is a format change, so it's a 0.4.0 follow-up.
+
+We left one piece for later: a proposal kind, `relish agent propose set-env`, so that an agent token can propose an env change for a person to approve. It lives in the agent commands, which another change was rewriting at the time.
+
 ## Why "applied" must mean "all of it applied"
 
 GitOps has a second failure mode that's subtler and nastier. A sync isn't one write; it's a batch. A single commit might add a namespace, update a permission, and create three apps. What happens if the second write fails?

@@ -851,6 +851,79 @@ async fn refused_requests_never_write_a_token_plaintext() {
     shutdown.cancel();
 }
 
+/// A node with no Raft seat whose last copy of the leader's view is a
+/// minute old: out of touch with the council (#2822).
+async fn out_of_touch_council() -> Arc<crate::council::CouncilNode> {
+    use crate::council::CouncilNode;
+    use crate::council::log_store::MemLogStore;
+    use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    use crate::council::state_machine::CouncilStateMachine;
+    use crate::council::types::CouncilConfig;
+
+    let node = CouncilNode::new(
+        9,
+        CouncilConfig::default(),
+        InMemoryRaftNetworkFactory::new(9, InMemoryRaftRouter::new()),
+        MemLogStore::new(),
+        CouncilStateMachine::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    node.backdate_leader_view(std::time::Duration::from_secs(60));
+    assert!(node.out_of_touch_for().is_some());
+    Arc::new(node)
+}
+
+/// #2822: a token a node out of touch can't check gets a 503, and that
+/// refusal is audited and rate-limited like a 401, so guessing tokens at a
+/// cut-off node isn't a quiet way in. The record keeps how long the node
+/// had been silent; the caller's answer doesn't.
+#[tokio::test]
+async fn an_unverifiable_token_on_a_node_out_of_touch_is_audited() {
+    let (token, _) = named_user_token("alice", ApiRole::Deployer);
+    let audit = audited();
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        Some(Arc::clone(&audit.events)),
+        Some(out_of_touch_council().await),
+    )
+    .await;
+    let unknown = format!("rbrg_{}", "ab".repeat(32));
+
+    let (status, body) = call(&app, "POST", "/v1/delete/web/b", &unknown, "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body, crate::sesame::auth::OUT_OF_TOUCH_MESSAGE);
+    let records = audit.records("api.refused").await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    let refusal = &records[0];
+    assert_eq!(refusal.principal, "anonymous");
+    assert_eq!(detail(refusal, "reason"), Some("unverifiable"));
+    assert_eq!(
+        detail(refusal, "route"),
+        Some("POST /v1/delete/{app}/{namespace}")
+    );
+    let silence: u64 = detail(refusal, "council_silence_seconds")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(silence >= 60, "{silence}");
+
+    for _ in 0..30 {
+        let (status, _) = call(&app, "POST", "/v1/delete/web/b", &unknown, "").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(
+        audit.records("api.refused").await.len(),
+        crate::bun::audit::refusals::REFUSALS_PER_WINDOW as usize
+    );
+    shutdown.cancel();
+}
+
 #[test]
 fn a_suppressed_refusal_summary_says_how_many_and_from_whom() {
     use crate::bun::audit::refusals::{RefusalSource, SuppressedRefusals};

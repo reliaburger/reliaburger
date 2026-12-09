@@ -211,7 +211,9 @@ pub fn section_lines(summary: &ClusterSummary) -> Vec<Line> {
         section_line("logs", &summary.logs, summary.scoped, |logs| {
             logs_line(logs, now)
         }),
-        section_line("faults", &summary.faults, summary.scoped, faults_line),
+        section_line("faults", &summary.faults, summary.scoped, |faults| {
+            faults_line(faults, now / 1000)
+        }),
         section_line("alerts", &summary.alerts, summary.scoped, alerts_line),
         section_line("certs", &summary.certs, summary.scoped, |certs| {
             certs_line(certs, now / 1000)
@@ -504,6 +506,15 @@ pub(crate) fn apps_line(apps: &crate::bun::summary::AppsSection) -> Line {
     if apps.unschedulable > 0 {
         let _ = write!(text, " ({} unschedulable)", apps.unschedulable);
     }
+    // Where an app's replicas were last seen, when nobody can see them
+    // now: a node problem, not a scheduling one (#2826).
+    for app in apps.worst.iter().filter(|app| !app.unseen.is_empty()) {
+        let _ = write!(
+            text,
+            "; {}",
+            crate::bun::summary::describe_unseen(&app.app, &app.namespace, &app.unseen)
+        );
+    }
     let troubled = apps.degraded + apps.down + apps.unknown + apps.unschedulable;
     if troubled > 0 {
         flagged("apps", text, Mark::Problem, Some(APPS_HINT))
@@ -567,7 +578,9 @@ fn logs_line(logs: &crate::bun::summary::LogsSection, now_ms: u64) -> Line {
     quiet("logs", text)
 }
 
-fn faults_line(faults: &crate::bun::summary::FaultsSection) -> Line {
+/// The faults, the soonest to expire first: what, on what, when it
+/// started, for how long, and why (#2843).
+fn faults_line(faults: &crate::bun::summary::FaultsSection, now_seconds: u64) -> Line {
     let Some(first) = faults.soonest.first() else {
         return quiet("faults", "none active");
     };
@@ -575,12 +588,21 @@ fn faults_line(faults: &crate::bun::summary::FaultsSection) -> Line {
         Some(namespace) => format!("{} ({namespace})", first.target),
         None => first.target.clone(),
     };
-    let mut text = format!(
-        "{} active: {} on {target}, {} left",
-        faults.active,
-        first.kind,
-        span(first.remaining_seconds * 1000)
-    );
+    let mut text = format!("{} active: {} on {target}", faults.active, first.kind);
+    if let Some(started) = first.started_at_unix_secs {
+        let _ = write!(
+            text,
+            ", started {} ago",
+            span(now_seconds.saturating_sub(started) * 1000)
+        );
+    }
+    if let Some(duration) = first.duration_secs.filter(|duration| *duration > 0) {
+        let _ = write!(text, " for {}", span(duration * 1000));
+    }
+    let _ = write!(text, ", {} left", span(first.remaining_seconds * 1000));
+    if let Some(reason) = first.reason.as_deref().filter(|reason| !reason.is_empty()) {
+        let _ = write!(text, " (\"{reason}\")");
+    }
     if faults.active > 1 {
         let _ = write!(text, ", and {} more", faults.active - 1);
     }

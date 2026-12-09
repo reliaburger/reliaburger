@@ -496,6 +496,31 @@ pub struct SecuritySection {
 
     /// API token defaults (`[security.tokens]`).
     pub tokens: TokensSection,
+
+    /// What an app's spec read (`GET /v1/apps/{app}/{namespace}/spec`,
+    /// `relish agent spec`, `relish apps NAME --spec`) and its deploy
+    /// history leave out (#2857): `"secrets"` (the default) hides only what
+    /// looks secret, `"all"` hides every env value. The strictest setting
+    /// among the nodes an answer passes through wins (the leader and the
+    /// node asked, for the spec read; every node that answered, for the
+    /// history), so setting it on every node makes it hold cluster-wide.
+    pub spec_redaction: SpecRedaction,
+}
+
+/// How much of an app's env the spec read hides (`[security]
+/// spec_redaction`).
+///
+/// Ordered loosest first, so `max` picks the stricter of two.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecRedaction {
+    /// Hide encrypted values, values under a name that names a secret
+    /// (`DB_PASSWORD`, `API_TOKEN`) and values that look like a credential;
+    /// show plain config such as `POOL_SIZE = "5"`.
+    #[default]
+    Secrets,
+    /// Hide every env value except a `PROVIDER[...]` reference.
+    All,
 }
 
 // Written by hand rather than derived: a derived `Default` would give
@@ -513,6 +538,7 @@ impl Default for SecuritySection {
             allow_insecure_cluster: false,
             leaf_lifetime_override_secs: None,
             tokens: TokensSection::default(),
+            spec_redaction: SpecRedaction::default(),
         }
     }
 }
@@ -676,6 +702,18 @@ pub struct NodeSection {
     /// node.toml leaves the default out.
     #[serde(skip_serializing_if = "is_default_loop_stall_snapshot_ms")]
     pub loop_stall_snapshot_ms: u64,
+    /// Whether Bun locks its own code pages in memory at startup, so the
+    /// kernel can't page them out under memory pressure and stall the agent
+    /// loop (#2726). Default true. It pins the code Bun has run, about
+    /// 100 MB on a busy node, which the kernel can't reclaim; a small node
+    /// may turn it off and accept slow turns under pressure instead (#2757).
+    /// A written node.toml leaves the default out.
+    #[serde(skip_serializing_if = "is_true")]
+    pub lock_code_in_memory: bool,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 const DEFAULT_LOOP_STALL_SNAPSHOT_MS: u64 = 750;
@@ -690,6 +728,7 @@ impl Default for NodeSection {
             name: None,
             labels: BTreeMap::new(),
             loop_stall_snapshot_ms: DEFAULT_LOOP_STALL_SNAPSHOT_MS,
+            lock_code_in_memory: true,
         }
     }
 }
@@ -1472,6 +1511,10 @@ pub struct AlertsSection {
     pub evaluation_interval_secs: u64,
     /// Webhook destinations for alert notifications.
     pub destinations: Vec<AlertDestination>,
+    /// `[alerts.thresholds]`: the percentages at which the built-in rules
+    /// fire (#2757). A written node.toml leaves the defaults out.
+    #[serde(skip_serializing_if = "AlertThresholds::is_default")]
+    pub thresholds: AlertThresholds,
 }
 
 impl Default for AlertsSection {
@@ -1479,7 +1522,84 @@ impl Default for AlertsSection {
         Self {
             evaluation_interval_secs: 30,
             destinations: vec![],
+            thresholds: AlertThresholds::default(),
         }
+    }
+}
+
+/// The thresholds of the four built-in alert rules, each a percentage of
+/// the node's capacity (`[alerts.thresholds]`, #2757).
+///
+/// The defaults suit a node with a few gigabytes to spare. A fleet of small
+/// nodes, where Bun's locked code alone is a few percent of memory, can
+/// raise `memory_high`, and `oom_risk` with it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlertThresholds {
+    /// `cpu_throttle` (critical): node CPU usage above this for 5 minutes.
+    /// Default 90.
+    pub cpu_throttle: f64,
+    /// `oom_risk` (critical): node memory usage above this for 2 minutes.
+    /// Default 95.
+    pub oom_risk: f64,
+    /// `memory_high` (warning): node memory usage above this for 10
+    /// minutes. Default 85; at most `oom_risk`.
+    pub memory_high: f64,
+    /// `disk_high` (warning): node disk usage above this for 5 minutes.
+    /// Default 80.
+    pub disk_high: f64,
+}
+
+impl Default for AlertThresholds {
+    fn default() -> Self {
+        Self {
+            cpu_throttle: 90.0,
+            oom_risk: 95.0,
+            memory_high: 85.0,
+            disk_high: 80.0,
+        }
+    }
+}
+
+impl AlertThresholds {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Refuse a threshold that isn't a percentage in (0, 100], and a
+    /// `memory_high` warning above the `oom_risk` critical on the same
+    /// metric: the warning would fire after the critical it warns of.
+    pub fn validate(&self) -> Result<(), super::error::ConfigError> {
+        let refuse = |field: &str, reason: String| super::error::ConfigError::Validation {
+            field: format!("thresholds.{field}"),
+            context: "alerts".to_string(),
+            reason,
+        };
+        for (field, value) in [
+            ("cpu_throttle", self.cpu_throttle),
+            ("oom_risk", self.oom_risk),
+            ("memory_high", self.memory_high),
+            ("disk_high", self.disk_high),
+        ] {
+            // Written this way round, NaN fails too.
+            if !(value > 0.0 && value <= 100.0) {
+                return Err(refuse(
+                    field,
+                    format!("must be a percentage above 0 and at most 100, got {value}"),
+                ));
+            }
+        }
+        if self.memory_high > self.oom_risk {
+            return Err(refuse(
+                "memory_high",
+                format!(
+                    "{} is above oom_risk ({}); the warning would fire after the critical \
+                     alert on the same metric, so raise oom_risk with it",
+                    self.memory_high, self.oom_risk
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1496,7 +1616,7 @@ impl AlertsSection {
                 reason: "must be greater than zero".to_string(),
             });
         }
-        Ok(())
+        self.thresholds.validate()
     }
 }
 
@@ -2219,6 +2339,105 @@ mod tests {
     }
 
     #[test]
+    fn the_code_lock_defaults_on_and_node_toml_can_turn_it_off() {
+        let config = NodeConfig::parse("").unwrap();
+        assert!(config.node.lock_code_in_memory);
+        // The default stays out of a written node.toml.
+        let written = toml::to_string(&config).unwrap();
+        assert!(!written.contains("lock_code_in_memory"), "{written}");
+
+        let off = NodeConfig::parse("[node]\nlock_code_in_memory = false\n").unwrap();
+        assert!(!off.node.lock_code_in_memory);
+        let written = toml::to_string(&off).unwrap();
+        assert!(written.contains("lock_code_in_memory = false"), "{written}");
+        assert_eq!(NodeConfig::parse(&written).unwrap(), off);
+    }
+
+    #[test]
+    fn alert_thresholds_default_to_the_builtin_rules_and_stay_out_of_a_written_config() {
+        let config = NodeConfig::parse("").unwrap();
+        assert_eq!(
+            config.alerts.thresholds,
+            AlertThresholds {
+                cpu_throttle: 90.0,
+                oom_risk: 95.0,
+                memory_high: 85.0,
+                disk_high: 80.0,
+            }
+        );
+        config.alerts.validate().unwrap();
+        let written = toml::to_string(&config).unwrap();
+        assert!(!written.contains("thresholds"), "{written}");
+    }
+
+    #[test]
+    fn alert_thresholds_parse_from_integers_and_decimals() {
+        let config =
+            NodeConfig::parse("[alerts.thresholds]\nmemory_high = 90\noom_risk = 97.5\n").unwrap();
+        assert_eq!(
+            config.alerts.thresholds,
+            AlertThresholds {
+                memory_high: 90.0,
+                oom_risk: 97.5,
+                ..AlertThresholds::default()
+            }
+        );
+        config.alerts.validate().unwrap();
+        config.validate().unwrap();
+        // A changed threshold is written back and reads the same.
+        let written = toml::to_string(&config).unwrap();
+        assert_eq!(NodeConfig::parse(&written).unwrap(), config);
+    }
+
+    #[test]
+    fn an_unknown_alert_threshold_is_refused() {
+        let error = NodeConfig::parse("[alerts.thresholds]\nmemory_hi = 90\n").unwrap_err();
+        assert!(error.to_string().contains("memory_hi"), "{error}");
+    }
+
+    #[test]
+    fn an_alert_threshold_outside_0_to_100_is_refused() {
+        for field in ["cpu_throttle", "oom_risk", "memory_high", "disk_high"] {
+            for value in ["0", "-5", "100.5", "nan", "inf"] {
+                let config =
+                    NodeConfig::parse(&format!("[alerts.thresholds]\n{field} = {value}\n"))
+                        .unwrap();
+                let error = config.alerts.validate().unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("thresholds.{field}")) && error.contains("at most 100"),
+                    "{field} = {value}: {error}"
+                );
+                // The whole-config check refuses it too.
+                assert!(config.validate().is_err(), "{field} = {value}");
+            }
+        }
+        // 100 itself is allowed: the rule then never fires.
+        let config = NodeConfig::parse("[alerts.thresholds]\ndisk_high = 100\n").unwrap();
+        config.alerts.validate().unwrap();
+    }
+
+    #[test]
+    fn a_memory_warning_above_the_memory_critical_is_refused() {
+        let config = NodeConfig::parse("[alerts.thresholds]\nmemory_high = 96\n").unwrap();
+        let error = config.alerts.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("thresholds.memory_high") && error.contains("oom_risk (95)"),
+            "{error}"
+        );
+        // Equal is allowed, and raising oom_risk with it fixes it.
+        NodeConfig::parse("[alerts.thresholds]\nmemory_high = 95\n")
+            .unwrap()
+            .alerts
+            .validate()
+            .unwrap();
+        NodeConfig::parse("[alerts.thresholds]\nmemory_high = 96\noom_risk = 98\n")
+            .unwrap()
+            .alerts
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
     fn alerts_default_interval_validates() {
         assert!(AlertsSection::default().validate().is_ok());
     }
@@ -2228,7 +2447,7 @@ mod tests {
         // OBS4: a zero interval would panic tokio's interval timer at startup.
         let section = AlertsSection {
             evaluation_interval_secs: 0,
-            destinations: vec![],
+            ..AlertsSection::default()
         };
         assert!(section.validate().is_err());
     }

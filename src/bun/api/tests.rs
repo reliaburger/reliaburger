@@ -1195,6 +1195,110 @@ async fn a_clear_answers_within_its_budget_when_the_agent_is_busy() {
     );
 }
 
+/// A fault's start time and reason come from its own record, so they're
+/// still listed once its `fault.injected` event has left the events ring
+/// (#2843).
+#[tokio::test]
+async fn a_fault_keeps_its_start_and_reason_after_the_events_ring_wraps() {
+    let (token, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Deployer);
+    let events = Arc::new(RwLock::new(crate::bun::events::EventStore::new()));
+    let (app, shutdown) = setup_with_auth_readiness_leases_and_events(
+        vec![token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        workload_fault_static_capabilities(),
+        None,
+        Some(Arc::clone(&events)),
+    )
+    .await;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(
+        post_status(
+            app.clone(),
+            "/v1/fault",
+            &plaintext,
+            &workload_fault_body(true, "alice")
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    {
+        let mut ring = events.write().await;
+        for index in 0..crate::bun::events::EVENT_BUFFER_CAP + 1 {
+            ring.record(
+                before,
+                crate::bun::events::EventKind::Restart,
+                crate::bun::events::EventSeverity::Info,
+                None,
+                None,
+                None,
+                format!("busy node event {index}"),
+            );
+        }
+    }
+    let ring = events
+        .read()
+        .await
+        .recent(crate::bun::events::EVENT_BUFFER_CAP, None, None);
+    assert!(
+        ring.iter()
+            .all(|event| event.action.as_deref() != Some("fault.injected")),
+        "the ring has wrapped past the injection"
+    );
+
+    let (status, body) = get_authenticated(app, "/v1/fault", &plaintext).await;
+    assert_eq!(status, StatusCode::OK);
+    let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(faults.len(), 1);
+    let started = faults[0].started_at_unix_secs.expect("a start time");
+    assert!(started >= before, "{started} < {before}");
+    assert_eq!(faults[0].duration_secs, Some(30));
+    assert_eq!(
+        faults[0].reason.as_deref(),
+        Some("fault authorisation test")
+    );
+    assert_eq!(faults[0].namespace.as_deref(), Some("default"));
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_fault_reason_over_the_cap_is_refused() {
+    let (token, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Deployer);
+    let (app, shutdown) = setup_with_auth_readiness_and_leases(
+        vec![token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        workload_fault_static_capabilities(),
+        None,
+    )
+    .await;
+    let mut request: crate::smoker::types::FaultRequest =
+        serde_json::from_str(&workload_fault_body(true, "alice")).unwrap();
+    request.reason = Some("x".repeat(crate::smoker::types::MAX_FAULT_REASON_CHARS + 1));
+    let (status, body) = post_authenticated(
+        app.clone(),
+        "/v1/fault",
+        &plaintext,
+        &serde_json::to_string(&request).unwrap(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        String::from_utf8_lossy(&body).contains("at most 256 characters"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let (_, body) = get_authenticated(app, "/v1/fault", &plaintext).await;
+    let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_slice(&body).unwrap();
+    assert!(faults.is_empty(), "nothing was injected");
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn injected_and_cleared_faults_emit_authenticated_structured_audit_events() {
     let (token, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Deployer);
@@ -7687,6 +7791,56 @@ async fn a_member_back_from_down_counts_as_newly_joined() {
     );
 }
 
+/// #2826: a member is unreachable from the first refresh that finds it
+/// suspect; going on to dead doesn't restart the clock, being reaped keeps
+/// it, and coming back alive clears it.
+#[tokio::test]
+async fn a_member_is_unreachable_since_it_was_first_seen_not_alive() {
+    use crate::mustard::state::NodeState::{Alive, Dead, Suspect};
+    let known = KnownMembers::default();
+    let start = std::time::Instant::now();
+    let at = |seconds| start + std::time::Duration::from_secs(seconds);
+    let none = Default::default();
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Alive)],
+            &none,
+            at(0),
+        )
+        .await;
+    assert!(known.unreachable_since().await.is_empty());
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Suspect)],
+            &none,
+            at(10),
+        )
+        .await;
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Dead)],
+            &none,
+            at(20),
+        )
+        .await;
+    // Gossip reaps it: it's remembered as dead, still since the suspicion.
+    known
+        .refresh(vec![roster_member("w1", Alive)], &none, at(80))
+        .await;
+    assert_eq!(
+        known.unreachable_since().await,
+        [(crate::meat::NodeId::new("w2"), at(10))]
+    );
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Alive)],
+            &none,
+            at(90),
+        )
+        .await;
+    assert!(known.unreachable_since().await.is_empty());
+}
+
 /// #1499: `relish logs-export` copies a node's archive to the operator's
 /// machine through these two routes. The listing names each Parquet file
 /// with its size and SHA-256, the file route serves those exact bytes, and
@@ -9372,6 +9526,48 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
     assert_eq!(homes(&retired)[0].1, ["node-1".to_string()]);
 }
 
+/// #2835: `ledger` is pinned to node-3, which gossip calls dead. Its
+/// replica may still run there, so the dashboard calls it unknown and
+/// names the node it was last on, as the summary does, not down.
+#[test]
+fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
+    let ledger = crate::bun::diagnostics::DesiredAppEvidence {
+        owner: None,
+        app: "ledger".into(),
+        namespace: "default".into(),
+        desired_replicas: 1,
+        scheduled_replicas: 0,
+        placements: std::collections::BTreeMap::from([("node-3".to_string(), 1)]),
+        service_port: None,
+        blocked: None,
+        volume_home_away: None,
+        unschedulable: Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        }),
+        rollout_failed: None,
+        volume_homes: Vec::new(),
+    };
+    let unreachable =
+        std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
+    let rows = statuses_to_dashboard_apps(&[], std::slice::from_ref(&ledger), &unreachable);
+    assert_eq!(rows[0].state, "unknown");
+    assert_eq!(
+        rows[0].unseen,
+        [crate::bun::summary::UnseenReplicas {
+            node: "node-3".to_string(),
+            replicas: 1,
+            since_unix_ms: Some(1_800_000_000_000),
+        }]
+    );
+
+    // Placed on a node that's alive and not running there, it's down.
+    let rows = statuses_to_dashboard_apps(&[], &[ledger], &Default::default());
+    assert_eq!(rows[0].state, "down");
+    assert!(rows[0].unseen.is_empty());
+}
+
 #[test]
 fn dashboard_states_come_from_the_shared_app_rollup() {
     let mut running: InstanceStatus = serde_json::from_value(serde_json::json!({
@@ -9412,7 +9608,11 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             volume_homes: Vec::new(),
         },
     ];
-    let rows = statuses_to_dashboard_apps(&[running.clone(), failed.clone()], &desired);
+    let rows = statuses_to_dashboard_apps(
+        &[running.clone(), failed.clone()],
+        &desired,
+        &Default::default(),
+    );
     let web = rows.iter().find(|row| row.name == "web").unwrap();
     assert_eq!((web.instances_running, web.instances_desired), (1, 3));
     assert_eq!(web.state, "degraded", "the word relish apps and status use");
@@ -9428,7 +9628,11 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     second.id = "web-2".into();
     let mut third = running.clone();
     third.id = "web-3".into();
-    let rows = statuses_to_dashboard_apps(&[running.clone(), second, third, failed], &desired);
+    let rows = statuses_to_dashboard_apps(
+        &[running.clone(), second, third, failed],
+        &desired,
+        &Default::default(),
+    );
     assert_eq!(
         rows.iter().find(|row| row.name == "web").unwrap().state,
         "running"
@@ -9437,7 +9641,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     // An app that wants no replicas is stopped.
     let mut stopped = desired.clone();
     stopped[1].desired_replicas = 0;
-    let rows = statuses_to_dashboard_apps(&[running.clone()], &stopped);
+    let rows = statuses_to_dashboard_apps(&[running.clone()], &stopped, &Default::default());
     assert_eq!(
         rows.iter().find(|row| row.name == "pending").unwrap().state,
         "stopped"
@@ -9451,14 +9655,14 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
         current: 1,
         limit: 1,
     });
-    let rows = statuses_to_dashboard_apps(&[running.clone()], &quota_blocked);
+    let rows = statuses_to_dashboard_apps(&[running.clone()], &quota_blocked, &Default::default());
     assert_eq!(
         rows.iter().find(|row| row.name == "pending").unwrap().state,
         "down"
     );
 
     running.state = "stopped".into();
-    let rows = statuses_to_dashboard_apps(&[running], &desired);
+    let rows = statuses_to_dashboard_apps(&[running], &desired, &Default::default());
     assert_eq!(
         rows.iter()
             .find(|row| row.name == "web")
@@ -9587,7 +9791,117 @@ async fn exec_nonexistent_app_returns_404() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // A standalone node is the whole cluster, but it still says where it
+    // looked rather than that the app doesn't exist (#2764).
+    assert_eq!(
+        body["error"],
+        "no running instance of app \"nope\" in namespace \"default\" on this node"
+    );
     shutdown.cancel();
+}
+
+/// Places `app` in the default namespace on `nodes`, ordinal by ordinal.
+async fn place(council: &crate::council::CouncilNode, app: &str, nodes: &[&str]) {
+    use crate::meat::{AppId, NodeId, Placement, Resources, SchedulingDecision};
+    let decision = SchedulingDecision {
+        app_id: AppId::new(app, "default"),
+        placements: nodes
+            .iter()
+            .zip(0u32..)
+            .map(|(node, ordinal)| Placement {
+                node_id: NodeId::new(*node),
+                resources: Resources::new(100, 64, 0),
+                ordinal,
+            })
+            .collect(),
+    };
+    assert!(!matches!(
+        write_admission_fixture(
+            council,
+            crate::council::RaftRequest::SchedulingDecision(decision)
+        )
+        .await
+        .unwrap(),
+        crate::council::CouncilResponse::Refused { .. }
+    ));
+}
+
+/// The `error` a node's exec of `app` answers, which must be a 404.
+async fn exec_refusal(node: &ConsoleNode, app: &str, body: &str) -> String {
+    let (status, answer) = post_authenticated(
+        node.app.clone(),
+        &format!("/v1/exec/{app}/default"),
+        &node.admin,
+        body,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer:?}");
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    answer["error"].as_str().unwrap().to_string()
+}
+
+/// #2764: a node runs an exec only in its own instances. Asked about an
+/// app that runs elsewhere, it used to answer `app "api" not found in
+/// namespace "default"`, which reads as if the cluster doesn't know the
+/// app. It now names itself, and the nodes the cluster placed the app on,
+/// from the desired state it already holds.
+#[tokio::test]
+async fn exec_in_an_app_placed_elsewhere_names_this_node_and_where_it_is() {
+    let council = seeded_council("exec-elsewhere").await;
+    place(&council, "api", &["node-3", "node-2"]).await;
+    place(&council, "idle", &["node-1"]).await;
+    for request in [
+        crate::council::RaftRequest::AppSpec {
+            app_id: crate::meat::AppId::new("paused", "default"),
+            spec: Box::new(toml::from_str("image = \"t:v1\"").unwrap()),
+        },
+        crate::council::RaftRequest::AppStop {
+            app_id: crate::meat::AppId::new("paused", "default"),
+        },
+    ] {
+        assert!(!matches!(
+            council.write(request).await.unwrap(),
+            crate::council::CouncilResponse::Refused { .. }
+        ));
+    }
+    let node = console_node_on(council, "node-1", 9117).await;
+
+    assert_eq!(
+        exec_refusal(&node, "api", r#"{"command":["true"]}"#).await,
+        "no running instance of app \"api\" in namespace \"default\" on node \"node-1\"; \
+         it's placed on node-2 and node-3 (relish exec finds the node for you)"
+    );
+    // A named instance narrows it to the node its ordinal is placed on.
+    assert_eq!(
+        exec_refusal(
+            &node,
+            "api",
+            r#"{"command":["true"],"instance":"default__api-1"}"#
+        )
+        .await,
+        "no running instance \"default__api-1\" of app \"api\" in namespace \"default\" \
+         on node \"node-1\"; it's placed on node-2 (relish exec finds the node for you)"
+    );
+    // Placed here, but not running: the answer is the app's state.
+    assert_eq!(
+        exec_refusal(&node, "idle", r#"{"command":["true"]}"#).await,
+        "no running instance of app \"idle\" in namespace \"default\" on node \"node-1\"; \
+         it's placed on this node but isn't running (relish status shows why)"
+    );
+    // Stopped with `relish stop`: placed nowhere, on purpose.
+    assert_eq!(
+        exec_refusal(&node, "paused", r#"{"command":["true"]}"#).await,
+        "no running instance of app \"paused\" in namespace \"default\" on node \"node-1\"; \
+         it's stopped (relish apply starts it again)"
+    );
+    // Nothing placed anywhere: the node says only what it knows.
+    assert_eq!(
+        exec_refusal(&node, "ghost", r#"{"command":["true"]}"#).await,
+        "no running instance of app \"ghost\" in namespace \"default\" on node \"node-1\""
+    );
 }
 
 /// An exec router whose agent answers each exec with the next of `answers`.
@@ -9723,6 +10037,7 @@ async fn nodes_endpoint_advertises_only_resolved_peer_api_addresses() {
                 ["one", "guessed", "unknown"]
                     .into_iter()
                     .map(|id| super::super::agent::NodeStatus {
+                        unreachable_since_unix_ms: None,
                         node_id: id.to_string(),
                         address: "127.0.0.1:7946".to_string(),
                         api_address: None,
@@ -10831,6 +11146,67 @@ async fn the_chart_endpoint_draws_a_histogram_as_mean_latency() {
     let chart: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(chart["timestamps"], serde_json::json!([now - 10]));
     assert_eq!(chart["series"][0]["values"], serde_json::json!([0.05]));
+    shutdown.cancel();
+}
+
+/// #2847: the dashboard's throttling chart is computed at query time from
+/// the two stored period counters: 100 x rate(throttled) / rate(periods).
+#[tokio::test]
+async fn the_chart_endpoint_draws_one_counter_as_a_percent_of_another() {
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let (app, shutdown, _dir) = test_setup_with_timed_metrics(&[
+        (
+            "process_cpu_periods_total",
+            "default/web",
+            "web-0",
+            now - 20,
+            1000.0,
+        ),
+        (
+            "process_cpu_periods_total",
+            "default/web",
+            "web-0",
+            now - 10,
+            1100.0,
+        ),
+        (
+            "process_cpu_throttled_periods_total",
+            "default/web",
+            "web-0",
+            now - 20,
+            300.0,
+        ),
+        (
+            "process_cpu_throttled_periods_total",
+            "default/web",
+            "web-0",
+            now - 10,
+            338.0,
+        ),
+    ])
+    .await;
+    let (status, body) = get(
+        app.clone(),
+        "/v1/metrics/app/web/default/chart?name=process_cpu_throttled_periods_total\
+         &kind=percent&over=process_cpu_periods_total",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let chart: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        chart["timestamps"],
+        serde_json::json!([now - 10]),
+        "{chart}"
+    );
+    assert_eq!(chart["series"][0]["values"], serde_json::json!([38.0]));
+
+    // A percent of nothing is a bad request, not an empty chart.
+    let (status, _) = get(
+        app,
+        "/v1/metrics/app/web/default/chart?name=process_cpu_throttled_periods_total&kind=percent",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     shutdown.cancel();
 }
 
@@ -13221,6 +13597,106 @@ async fn a_follower_passes_on_its_leaders_spec_read_404() {
         reply.contains(r#"no app \"web\" in namespace \"default\""#),
         "{reply}"
     );
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #2857: strictest wins. A follower set to `spec_redaction = "all"`
+/// passing on a leader's answer made in the default mode hides the plain
+/// config the leader showed, and says which mode it applied.
+#[tokio::test]
+async fn a_strict_follower_hides_plain_config_its_lenient_leader_showed() {
+    let config = crate::config::Config::parse(
+        "[app.web]\nimage = 'web:v1'\n[app.web.env]\nPOOL_SIZE = '5'\nDB_PASSWORD = 'hunter2'\n",
+    )
+    .unwrap();
+    let id = crate::meat::AppId::new("web", "default");
+    let mut desired = crate::council::types::DesiredState::default();
+    desired.apps.insert(id.clone(), config.app["web"].clone());
+    let lenient = crate::bun::spec_read::app_spec_view(
+        &desired,
+        &id,
+        crate::bun::spec_read::SpecRedaction::Secrets,
+    )
+    .unwrap();
+    assert_eq!(
+        lenient.spec.env["POOL_SIZE"],
+        crate::config::EnvValue::Plain("5".into())
+    );
+    let leader = Router::new().route(
+        "/v1/apps/{app}/{namespace}/spec",
+        axum::routing::get(move || {
+            let lenient = lenient.clone();
+            async move { Json(lenient) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, leader).await.unwrap() });
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let nodes = three_council_nodes().await;
+    let (commands, _receiver) = mpsc::channel(4);
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = vec![admin];
+    let follower = router_with_upgrade(
+        commands,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(nodes[1].clone()),
+        Some(store),
+        Some("internal".into()),
+        None,
+        None,
+        None,
+        None,
+        port,
+        None,
+        None,
+        None,
+        "default".to_string(),
+        None,
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        crate::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        crate::bun::capabilities::StaticCapabilities {
+            spec_redaction: crate::bun::spec_read::SpecRedaction::All,
+            ..Default::default()
+        },
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/apps/web/default/spec",
+        &admin_key,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let view: crate::bun::spec_read::AppSpecView = serde_json::from_str(&reply).unwrap();
+    assert_eq!(view.mode, crate::bun::spec_read::SpecRedaction::All);
+    assert_eq!(
+        view.spec.env["POOL_SIZE"],
+        crate::config::EnvValue::Plain(crate::redact::REDACTED.into())
+    );
+    assert_eq!(
+        view.reasons["spec.env.POOL_SIZE"],
+        crate::bun::spec_read::RedactionReason::Strict
+    );
+    assert!(!reply.contains("hunter2"), "{reply}");
     for node in nodes {
         node.shutdown().await.unwrap();
     }

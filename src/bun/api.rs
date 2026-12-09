@@ -49,6 +49,8 @@ pub(crate) mod audit;
 mod ca;
 mod deploys;
 mod discovery;
+mod env;
+mod exec_session;
 mod export;
 mod faults;
 mod gitops;
@@ -91,6 +93,8 @@ use deploys::{
     deploys_operations_handler, rollback_handler,
 };
 use discovery::{resolve_all_handler, resolve_handler, routes_handler};
+use env::env_handler;
+use exec_session::ws_exec_handler;
 use export::cluster_export_handler;
 pub use faults::ClusterFaultList;
 use faults::{
@@ -284,6 +288,10 @@ struct KnownMember {
     /// When this node first heard of it, or heard of it again after it was
     /// down: when it joined, as far as this node knows (#2536).
     joined: std::time::Instant,
+    /// When this node first saw it stop being alive (suspect, dead or
+    /// left); `None` while it's alive. What ran on it is unknown since
+    /// then (#2826).
+    unreachable_since: Option<std::time::Instant>,
 }
 
 impl KnownMembers {
@@ -329,10 +337,22 @@ impl KnownMembers {
             let joined = before
                 .filter(|known| !known.member.state.is_down())
                 .map_or(now, |known| known.joined);
+            // The first refresh that finds it no longer alive starts the
+            // clock; a later suspect-to-dead step doesn't restart it.
+            let unreachable_since = if member.state == NodeState::Alive {
+                None
+            } else {
+                Some(
+                    before
+                        .and_then(|known| known.unreachable_since)
+                        .unwrap_or(now),
+                )
+            };
             next.push(KnownMember {
                 member: member.clone(),
                 last_heard,
                 joined,
+                unreachable_since,
             });
         }
         for known in &previous {
@@ -348,6 +368,7 @@ impl KnownMembers {
             if known.member.state != NodeState::Left {
                 known.member.state = NodeState::Dead;
             }
+            known.unreachable_since.get_or_insert(now);
             next.push(known);
         }
         next.retain(|known| {
@@ -377,6 +398,17 @@ impl KnownMembers {
             .iter()
             .filter(|known| !known.member.state.is_down())
             .map(|known| (known.member.info.node_id.clone(), known.joined))
+            .collect()
+    }
+
+    /// Members that aren't alive (suspect, dead or left), each with when
+    /// this node first saw it stop being alive (#2826).
+    pub async fn unreachable_since(&self) -> Vec<(crate::meat::NodeId, std::time::Instant)> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .filter_map(|known| Some((known.member.info.node_id.clone(), known.unreachable_since?)))
             .collect()
     }
 
@@ -519,6 +551,9 @@ pub struct ApiState {
     /// Which refused requests the audit log records one by one, and how
     /// many it has suppressed per source (#798).
     pub refusals: Arc<tokio::sync::Mutex<crate::bun::audit::refusals::RefusalLimiter>>,
+    /// One permit per streaming exec session this node may run at once
+    /// (#710).
+    pub exec_sessions: Arc<tokio::sync::Semaphore>,
 }
 
 /// Build the API router.
@@ -659,6 +694,7 @@ pub fn router_with_upgrade(
         refusals: Arc::new(tokio::sync::Mutex::new(
             crate::bun::audit::refusals::RefusalLimiter::new(),
         )),
+        exec_sessions: Arc::new(tokio::sync::Semaphore::new(exec_session::MAX_EXEC_SESSIONS)),
     };
 
     spawn_node_fault_reaper(state.clone());
@@ -672,6 +708,9 @@ pub fn router_with_upgrade(
     .with_last_used(token_last_used);
     if let Some(verifier) = jwt_verifier {
         auth_state = auth_state.with_jwt_verifier(verifier);
+    }
+    if let Some(council) = &state.council {
+        auth_state = auth_state.with_council(Arc::clone(council));
     }
 
     // Public routes need no token: liveness, static assets, the JWKS
@@ -761,6 +800,7 @@ pub fn router_with_upgrade(
         .route("/v1/delete/{app}/{namespace}", post(delete_handler))
         .route("/v1/release/{app}/{namespace}", post(release_handler))
         .route("/v1/scale/{app}/{namespace}", post(scale_handler))
+        .route("/v1/env/{app}/{namespace}", post(env_handler))
         .route("/v1/logs/{app}/{namespace}", get(logs_handler))
         .route(
             "/v1/logs/entries/{app}/{namespace}",
@@ -771,6 +811,7 @@ pub fn router_with_upgrade(
             get(logs_cross_node_handler),
         )
         .route("/v1/exec/{app}/{namespace}", post(exec_handler))
+        .route("/v1/ws/exec/{app}/{namespace}", get(ws_exec_handler))
         .route(
             "/v1/port-forward/{app}/{namespace}",
             get(port_forward_target_handler),
@@ -1571,6 +1612,8 @@ async fn gather_statuses(state: &ApiState) -> Vec<InstanceStatus> {
 
 #[cfg(test)]
 mod audit_tests;
+#[cfg(test)]
+mod exec_session_tests;
 
 #[cfg(test)]
 mod late_publication_tests;
@@ -1580,6 +1623,8 @@ mod permission_tests;
 
 #[cfg(test)]
 mod contract_tests;
+#[cfg(test)]
+mod env_tests;
 #[cfg(test)]
 mod lease_tests;
 #[cfg(test)]

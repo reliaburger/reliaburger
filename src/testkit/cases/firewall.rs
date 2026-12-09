@@ -482,7 +482,8 @@ mod tests {
                 "/v1/exec/{app}/{namespace}",
                 post(
                     |Path((app, namespace)): Path<(String, String)>| async move {
-                        let error = format!("app {app:?} not found in namespace {namespace:?}");
+                        let error =
+                            crate::bun::no_running_instance(&app, &namespace, None, Some("one"));
                         (
                             StatusCode::NOT_FOUND,
                             axum::Json(serde_json::json!({ "error": error })),

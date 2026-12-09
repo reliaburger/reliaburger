@@ -146,6 +146,14 @@ impl Grill for HostContainers {
         self.runtime.exec(instance, command).await
     }
 
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &reliaburger::grill::exec_stream::AttachRequest,
+    ) -> Result<reliaburger::grill::exec_stream::ExecSession, GrillError> {
+        self.runtime.attach(instance, request).await
+    }
+
     async fn follow_logs(
         &self,
         instance: &InstanceId,

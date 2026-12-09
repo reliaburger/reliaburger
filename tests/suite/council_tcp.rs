@@ -1710,10 +1710,14 @@ async fn a_lagging_voter_that_lost_every_voter_it_knows_waits_for_one_to_return(
 }
 
 /// #2370: openraft sends up to 300 entries per AppendEntries, and nothing
-/// bounded their bytes. A learner 80 entries of 1 MiB behind was sent one
-/// frame over the receiver's 64 MiB limit, which it dropped; the leader saw
-/// an unreachable peer and sent the same batch again for ever. Bounded log
-/// reads carry it across a few MiB at a time.
+/// bounded their bytes. A learner 320 entries of 256 KiB behind was sent
+/// one frame over the receiver's 64 MiB limit, which it dropped; the leader
+/// saw an unreachable peer and sent the same batch again for ever. Bounded
+/// log reads carry it across a few MiB at a time.
+///
+/// #2783: a batch that can't cross in openraft's 150 ms deadline (a slow
+/// link, or the coverage build encoding megabytes of JSON) asks for fewer
+/// entries. Entries of 256 KiB, not 1 MiB, leave that room to shrink.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_learner_far_behind_on_large_entries_catches_up_over_tcp() {
     let shutdown = CancellationToken::new();
@@ -1732,13 +1736,13 @@ async fn a_learner_far_behind_on_large_entries_catches_up_over_tcp() {
     }
     assert!(leader.0.is_leader().await, "node 1 never led");
 
-    let mib = 1024 * 1024;
-    for index in 0..80 {
+    let entry_bytes = 256 * 1024;
+    for index in 0..320 {
         leader
             .0
             .write(reliaburger::council::types::RaftRequest::ConfigSet {
                 key: format!("large-{index}"),
-                value: "x".repeat(mib),
+                value: "x".repeat(entry_bytes),
             })
             .await
             .unwrap();
@@ -1752,27 +1756,32 @@ async fn a_learner_far_behind_on_large_entries_catches_up_over_tcp() {
     .await
     .expect("adding the learner timed out")
     .unwrap();
-    let caught_up = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let applied = learner.0.metrics().borrow().last_applied.map(|l| l.index);
-            if applied >= target {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    // A learner that can't catch up makes no progress at all: #2370's
+    // oversized frame, or #2783's batch that never fit its deadline. A slow
+    // build (the coverage run) only makes slow progress. So fail on a stall,
+    // not on the total time.
+    let stall_limit = Duration::from_secs(20);
+    let mut applied = None;
+    let mut last_progress = tokio::time::Instant::now();
+    while applied < target {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now_applied = learner.0.metrics().borrow().last_applied.map(|l| l.index);
+        if now_applied > applied {
+            applied = now_applied;
+            last_progress = tokio::time::Instant::now();
         }
-    })
-    .await;
-    assert!(
-        caught_up.is_ok(),
-        "the learner never caught up with 80 MiB of entries"
-    );
+        assert!(
+            last_progress.elapsed() < stall_limit,
+            "the learner stopped at entry {applied:?} of {target:?} for {stall_limit:?}"
+        );
+    }
     assert!(
         learner
             .0
             .desired_state()
             .await
             .config
-            .contains_key("large-79")
+            .contains_key("large-319")
     );
 
     shutdown_all(&shutdown, [leader, learner]).await;

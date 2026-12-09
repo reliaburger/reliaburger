@@ -237,8 +237,11 @@ relish port-forward shop/api :80           # any free local port; it prints whic
 
 The target is `<namespace>/<app>[:instance]`. Name the instance by its id
 (`shop__api-1`), by its id without the namespace (`api-1`), or by its
-ordinal (`1`). Leave it out and you get the running instance with the
-lowest id, so the same command reaches the same instance every time. Leave
+ordinal (`1`). Leave it out and relish picks a node: the one you're
+connected to when it runs an instance of the app, and otherwise the
+lowest-named node that does. On that node you get the running instance with
+the lowest id, so the same command reaches the same instance every time. It
+prints the instance and the node it reached. Leave
 the namespace out and relish looks in `--namespace`, which is `default`
 unless you set it, so `relish port-forward api 8080:80` doesn't find an app
 in `shop`. The ports are

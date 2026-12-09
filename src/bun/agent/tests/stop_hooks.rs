@@ -774,7 +774,9 @@ async fn a_kill_never_answered_ends_the_stop_unconfirmed_within_its_bound() {
 /// #1902 review: the grace runs from the first ask, not from the answer.
 /// A stop answered near the end of its grace waits out only what's left
 /// of it before the kill, so the whole stop stays within grace plus
-/// confirmation, which `stop_completion_bound` relies on.
+/// confirmation, which `stop_completion_bound` relies on. The clock is
+/// paused, as for the node-shutdown tests, so the bound measures the stop's
+/// own waits, not a loaded host's (#2801).
 #[tokio::test]
 async fn a_stop_answered_late_in_the_grace_still_kills_within_grace_and_confirmation() {
     let id = InstanceId("default__stalled-4".into());
@@ -785,8 +787,10 @@ async fn a_stop_answered_late_in_the_grace_still_kills_within_grace_and_confirma
     grill.set_unanswered_times(crate::grill::mock::MockCall::Stop, &id, 8);
     let grace = Duration::from_secs(1);
     let confirmation = Duration::from_millis(300);
+    // From here on, sleeps and timeouts advance virtual time only.
+    tokio::time::pause();
 
-    let begun = Instant::now();
+    let begun = tokio::time::Instant::now();
     let stop = InstanceStop::for_policy(None, grace);
     stop_runtime_instance(&grill, &id, &stop, confirmation)
         .await

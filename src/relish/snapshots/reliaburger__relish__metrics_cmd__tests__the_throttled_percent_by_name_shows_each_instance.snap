@@ -1,0 +1,8 @@
+---
+source: src/relish/metrics_cmd.rs
+expression: "render_detail(\"default\", \"web\", series::CPU_THROTTLED_PERCENT, \"15m\",\nMetricType::Ratio, &instances)"
+---
+default/web process_cpu_throttled_percent (ratio, last 15m)
+INSTANCE        NODE    SERIES    PERCENT    RATE/S  TREND
+default__web-0  node-a       1      30.0%         -  ▁
+default__web-1  node-b       1      10.0%         -  ▁

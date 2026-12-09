@@ -184,6 +184,94 @@ fn an_apply_fills_in_policy_defaults_creates_and_changes_apps() {
     insta::assert_snapshot!(proposal.summary.join("\n"));
 }
 
+/// #2857: a proposal's diff hides a plain secret, such as a
+/// `DB_PASSWORD` written in the clear, by the spec read's rule, and shows
+/// plain config.
+#[test]
+fn the_diff_hides_a_plain_secret_and_shows_plain_config() {
+    let before = spec("image = \"web:v1\"\n[env]\nDB_PASSWORD = \"hunter2\"\nPOOL_SIZE = \"5\"\n");
+    let after = spec("image = \"web:v1\"\n[env]\nDB_PASSWORD = \"hunter3\"\nPOOL_SIZE = \"50\"\n");
+    let change = AppChange {
+        app: crate::meat::types::AppId::new("web", "default"),
+        before: AppRevision::new(Some(before), false),
+        after: AppRevision::new(Some(after), false),
+    };
+    let diff = field_diff(&[change], crate::bun::spec_read::SpecRedaction::Secrets);
+    let field = |name: &str| {
+        diff.iter()
+            .find(|change| change.field.starts_with(name))
+            .unwrap()
+    };
+    assert_eq!(field("env.DB_PASSWORD").from.as_deref(), Some("(secret)"));
+    assert_eq!(field("env.DB_PASSWORD").to.as_deref(), Some("(secret)"));
+    assert_eq!(field("env.POOL_SIZE").to.as_deref(), Some("50"));
+}
+
+fn diff_between(
+    before: &str,
+    after: &str,
+    mode: crate::bun::spec_read::SpecRedaction,
+) -> Vec<FieldChange> {
+    let change = AppChange {
+        app: crate::meat::types::AppId::new("web", "default"),
+        before: AppRevision::new(Some(spec(before)), false),
+        after: AppRevision::new(Some(spec(after)), false),
+    };
+    field_diff(&[change], mode)
+}
+
+/// #2861: a secret inside a sidecar's or an init container's env, or in a
+/// config file, is hidden in a proposal's diff. Those fields are arrays,
+/// which the diff shows whole, so the diff is taken over the redacted
+/// specs, by the spec read's rule.
+#[test]
+fn the_diff_hides_secrets_in_sidecars_init_containers_and_config_files() {
+    let secrets = crate::bun::spec_read::SpecRedaction::Secrets;
+    let cases = [
+        (
+            "image = \"web:v1\"\n[[init]]\nimage = \"m:v1\"\nenv = { MYSQL_PWD = \"hunter2\", STEPS = \"3\" }\n",
+            "image = \"web:v1\"\n[[init]]\nimage = \"m:v1\"\nenv = { MYSQL_PWD = \"hunter3\", STEPS = \"4\" }\n",
+        ),
+        (
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"p\"\nimage = \"p:v1\"\nenv = { DB_PASS = \"hunter2\" }\n",
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"p\"\nimage = \"p:v1\"\nenv = { DB_PASS = \"hunter3\" }\n",
+        ),
+        (
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"p\"\nimage = \"p:v1\"\nenv = { GITHUB = \"ghp_hunter2hunter2hunter2hunter2x\" }\n",
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"p\"\nimage = \"p:v1\"\nenv = { GITHUB = \"ghp_hunter3hunter3hunter3hunter3x\" }\n",
+        ),
+        (
+            "image = \"web:v1\"\n[[config_file]]\npath = \"/etc/a.conf\"\ncontent = \"level hunter2\"\n",
+            "image = \"web:v1\"\n[[config_file]]\npath = \"/etc/a.conf\"\ncontent = \"level hunter3\"\n",
+        ),
+    ];
+    for (before, after) in cases {
+        let diff = diff_between(before, after, secrets);
+        assert!(!diff.is_empty(), "the change is still listed: {before}");
+        let text = format!("{diff:?}");
+        assert!(
+            !text.contains("hunter2") && !text.contains("hunter3"),
+            "{text}"
+        );
+    }
+    // Plain config in an init container is still shown.
+    let diff = diff_between(cases[0].0, cases[0].1, secrets);
+    assert!(format!("{diff:?}").contains("STEPS"), "{diff:?}");
+}
+
+/// #2861: in strict mode a proposal's diff hides plain env values too.
+#[test]
+fn the_diff_follows_strict_mode() {
+    let before = "image = \"web:v1\"\n[env]\nPOOL_SIZE = \"5\"\n";
+    let after = "image = \"web:v1\"\n[env]\nPOOL_SIZE = \"50\"\n";
+    let strict = diff_between(before, after, crate::bun::spec_read::SpecRedaction::All);
+    let pool = strict.iter().find(|c| c.field == "env.POOL_SIZE").unwrap();
+    assert_eq!(pool.to.as_deref(), Some("(secret)"));
+    let lenient = diff_between(before, after, crate::bun::spec_read::SpecRedaction::Secrets);
+    let pool = lenient.iter().find(|c| c.field == "env.POOL_SIZE").unwrap();
+    assert_eq!(pool.to.as_deref(), Some("50"));
+}
+
 #[test]
 fn the_refusals_name_their_rule() {
     let mut state = desired();
@@ -513,6 +601,7 @@ fn clearing_a_fault_names_it_and_changes_no_spec() {
     let context = BuildContext {
         history_target: None,
         fault: Some(fault()),
+        ..Default::default()
     };
     let mut proposal =
         build_with_context(&desired(), &clear, &holmes(), NOW, as_declared, &context).unwrap();

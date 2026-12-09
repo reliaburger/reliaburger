@@ -1054,6 +1054,7 @@ fn import_pod_template(
             app.placement = Some(PlacementSpec {
                 required: labels,
                 preferred: Vec::new(),
+                strategy: Default::default(),
             });
         }
     }

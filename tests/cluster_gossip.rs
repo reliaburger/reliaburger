@@ -1635,22 +1635,21 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
         "traffic did not start flowing"
     );
 
-    // Every node also polls the leader for its placements, the way Bun's
-    // placement reconciler does: through the cluster client, whose pool
-    // keeps the connection, and the leaf it handshook with, across the
-    // node's renewal (#2713). Unlike the app traffic above, these
-    // connections outlive the rotation.
+    // Every node also polls the leader for its placements through Bun's
+    // cluster client, whose pool keeps connections, and the leaf each one
+    // handshook with, between requests (#2713). Unlike the app traffic
+    // above, these connections can outlive a renewal. Each round sends a
+    // few requests at once, as a follower relaying several callers' requests
+    // does, so the pool holds several connections.
     let finalised_at = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let contacts: Vec<Arc<std::sync::Mutex<LeaderContact>>> = (0..3)
         .map(|_| Arc::new(std::sync::Mutex::new(LeaderContact::default())))
         .collect();
     for index in 0..3 {
-        let client = reliaburger::sesame::mtls::build_live_cluster_http_client(
-            &nodes[index].2,
-            CrlHandle::default(),
-            Some("renewal-test-token"),
-        )
-        .unwrap();
+        let http =
+            reliaburger::cluster::ClusterHttp::live(nodes[index].2.clone(), CrlHandle::default())
+                .unwrap()
+                .with_bearer(Some("renewal-test-token".into()));
         let url = format!(
             "https://{}/v1/placements/{}",
             members[leader].address, names[index]
@@ -1665,23 +1664,28 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
                     _ = stop.cancelled() => return,
                     _ = ticker.tick() => {}
                 }
-                let answer = match client.get(&url).send().await {
-                    Ok(response) if response.status().is_success() => Ok(()),
-                    Ok(response) => Err(format!("status {}", response.status())),
-                    Err(error) => Err(format!("{error:?}")),
-                };
-                let mut contact = contact.lock().unwrap();
-                match answer {
-                    Ok(()) => {
-                        contact.run = 0;
-                        if finalised.load(Ordering::SeqCst) {
-                            contact.ok_since_finalise += 1;
-                        }
+                let answers = futures_util::future::join_all((0..4).map(|_| async {
+                    match http.get(&url).send().await {
+                        Ok(response) if response.status().is_success() => Ok(()),
+                        Ok(response) => Err(format!("status {}", response.status())),
+                        Err(error) => Err(format!("{error:?}")),
                     }
-                    Err(error) => {
-                        contact.run += 1;
-                        contact.longest_run = contact.longest_run.max(contact.run);
-                        contact.failures.push(error);
+                }))
+                .await;
+                let mut contact = contact.lock().unwrap();
+                for answer in answers {
+                    match answer {
+                        Ok(()) => {
+                            contact.run = 0;
+                            if finalised.load(Ordering::SeqCst) {
+                                contact.ok_since_finalise += 1;
+                            }
+                        }
+                        Err(error) => {
+                            contact.run += 1;
+                            contact.longest_run = contact.longest_run.max(contact.run);
+                            contact.failures.push(error);
+                        }
                     }
                 }
             }
@@ -1855,13 +1859,13 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
         }
     }
 
-    // Every node kept in touch with the leader: a connection whose leaf
-    // came from the retired CA is closed and replaced at its next poll, so
-    // no node goes more than a poll or two without an answer.
+    // Every node kept in touch with the leader, and no poll was refused: the
+    // cluster client starts a new pool when its node renews, so no request
+    // goes out on a connection whose leaf came from the retired CA.
     for (index, contact) in contacts.iter().enumerate() {
         let contact = contact.lock().unwrap();
         assert!(
-            contact.ok_since_finalise > 0 && contact.longest_run <= 2,
+            contact.ok_since_finalise > 0 && contact.failures.is_empty(),
             "{} lost the leader during the rotation: {} answers since finalise, \
              longest failing run {}, failures {:?}",
             names[index],

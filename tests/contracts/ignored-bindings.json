@@ -97,6 +97,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_a_cpu_limited_container_counts_throttled_periods",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_a_cpu_limited_container_counts_throttled_periods"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_a_hostname_change_leaves_live_containers_under_control",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_a_hostname_change_leaves_live_containers_under_control"
@@ -1693,6 +1699,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+    "binary": "reliaburger::placement",
+    "test": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "partition_isolates_a_node_for_real",
     "binary": "reliaburger::placement",
     "test": "partition_isolates_a_node_for_real"
@@ -1705,9 +1717,21 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings",
+    "binary": "reliaburger::placement",
+    "test": "wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "losing_the_leader_node_places_only_its_replica_on_the_survivors",
     "binary": "reliaburger::placement",
     "test": "losing_the_leader_node_places_only_its_replica_on_the_survivors"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "request_less_apps_spread_over_the_cluster",
+    "binary": "reliaburger::placement",
+    "test": "request_less_apps_spread_over_the_cluster"
   },
   {
     "source": "tests/placement.rs",
@@ -1798,6 +1822,12 @@
     "function": "rolling_back_through_a_node_that_never_ran_the_app_keeps_its_scale",
     "binary": "reliaburger::placement",
     "test": "rolling_back_through_a_node_that_never_ran_the_app_keeps_its_scale"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "set_env_through_a_follower_rolls_out_a_new_spec_into_history",
+    "binary": "reliaburger::placement",
+    "test": "set_env_through_a_follower_rolls_out_a_new_spec_into_history"
   },
   {
     "source": "tests/placement.rs",
@@ -2356,5 +2386,35 @@
     "function": "gitops_demo_syncs_a_repository_and_leaves_applied_apps_alone",
     "binary": "reliaburger::demos",
     "test": "gitops_demo_syncs_a_repository_and_leaves_applied_apps_alone"
+  },
+  {
+    "source": "tests/runc_exec.rs",
+    "function": "runc_exec_with_tty_reports_a_terminal",
+    "binary": "reliaburger::runc_exec",
+    "test": "runc_exec_with_tty_reports_a_terminal"
+  },
+  {
+    "source": "tests/runc_exec.rs",
+    "function": "runc_exec_resize_reaches_the_container",
+    "binary": "reliaburger::runc_exec",
+    "test": "runc_exec_resize_reaches_the_container"
+  },
+  {
+    "source": "tests/runc_exec.rs",
+    "function": "runc_exec_pipes_stdin_and_passes_the_exit_code",
+    "binary": "reliaburger::runc_exec",
+    "test": "runc_exec_pipes_stdin_and_passes_the_exit_code"
+  },
+  {
+    "source": "tests/runc_exec.rs",
+    "function": "closing_a_runc_session_kills_the_command",
+    "binary": "reliaburger::runc_exec",
+    "test": "closing_a_runc_session_kills_the_command"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "exec_attach_through_the_relay_reaches_another_node",
+    "binary": "reliaburger::placement",
+    "test": "exec_attach_through_the_relay_reaches_another_node"
   }
 ]

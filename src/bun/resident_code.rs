@@ -22,6 +22,10 @@
 //! as root on a node, which has the capability, so the limit doesn't apply.
 //! Run unprivileged, the lock fails; Bun says so once and carries on with
 //! its code pageable, as before.
+//!
+//! The lock pins about 100 MB on a busy 2 GB node, which the kernel can't
+//! reclaim. A small node can turn it off with `[node] lock_code_in_memory =
+//! false` and accept slow turns under memory pressure instead (#2757).
 
 /// One line of `/proc/<pid>/maps`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,21 +199,73 @@ fn lock_on_fault(_mapping: &Mapping) -> Result<(), LockError> {
     Err(LockError::Unsupported)
 }
 
-/// Lock Bun's code at startup, and say once on stderr what happened. A
-/// failure never stops Bun: its code just stays pageable.
-pub fn keep_code_resident() {
-    if !cfg!(target_os = "linux") {
-        return;
+/// Whether the node config at `config` wants Bun's code locked:
+/// `[node] lock_code_in_memory`, true unless it says otherwise (#2757). With
+/// no config, or one that can't be read or parsed, the default holds; Bun
+/// refuses a bad config with its real error moments later.
+pub fn wanted_by(config: Option<&std::path::Path>) -> bool {
+    config
+        .and_then(|path| crate::config::node::NodeConfig::from_file(path).ok())
+        .map(|config| config.node.lock_code_in_memory)
+        .unwrap_or(true)
+}
+
+/// What became of the lock at startup.
+#[derive(Debug)]
+pub enum Residency {
+    /// `[node] lock_code_in_memory = false`: no lock was attempted.
+    TurnedOff,
+    /// This platform has no `mlock2`; nothing was attempted or said.
+    Unsupported,
+    /// The code is locked.
+    Locked(LockedCode),
+    /// The lock was refused; the code stays pageable.
+    Failed(LockError),
+}
+
+impl Residency {
+    /// The line Bun writes about it at startup, if any.
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Self::TurnedOff => Some(
+                "bun: not locking its code in memory: [node] lock_code_in_memory = false; \
+                 under memory pressure the kernel can page it out, which can stall the agent loop"
+                    .to_string(),
+            ),
+            Self::Unsupported => None,
+            Self::Locked(locked) => Some(format!(
+                "bun: keeping its code resident: {} mapping(s), {} MiB, locked as each page is first used",
+                locked.mappings,
+                locked.bytes / (1024 * 1024)
+            )),
+            Self::Failed(error) => Some(format!(
+                "bun: warning: its code can be paged out under memory pressure, which can stall the agent loop: {error}"
+            )),
+        }
     }
-    match lock_code() {
-        Ok(locked) => crate::diag!(
-            "bun: keeping its code resident: {} mapping(s), {} MiB, locked as each page is first used",
-            locked.mappings,
-            locked.bytes / (1024 * 1024)
-        ),
-        Err(error) => crate::diag!(
-            "bun: warning: its code can be paged out under memory pressure, which can stall the agent loop: {error}"
-        ),
+}
+
+/// Decide whether to lock, and call `lock` only if so: never when `wanted`
+/// is false, and never off Linux.
+pub fn decide(wanted: bool, lock: impl FnOnce() -> Result<LockedCode, LockError>) -> Residency {
+    if !wanted {
+        return Residency::TurnedOff;
+    }
+    if !cfg!(target_os = "linux") {
+        return Residency::Unsupported;
+    }
+    match lock() {
+        Ok(locked) => Residency::Locked(locked),
+        Err(error) => Residency::Failed(error),
+    }
+}
+
+/// Lock Bun's code at startup unless `wanted` is false, and say once on
+/// stderr what happened. A failure never stops Bun: its code just stays
+/// pageable.
+pub fn keep_code_resident(wanted: bool) {
+    if let Some(message) = decide(wanted, lock_code).message() {
+        crate::diag!("{message}");
     }
 }
 
@@ -234,6 +290,62 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn turned_off_no_lock_is_attempted_and_bun_says_so_once() {
+        let residency = decide(false, || panic!("no lock may be attempted"));
+        assert!(matches!(residency, Residency::TurnedOff));
+        let message = residency.message().unwrap();
+        assert!(
+            message.contains("[node] lock_code_in_memory = false"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn wanted_the_lock_is_attempted_on_linux_only() {
+        let mut attempted = false;
+        let residency = decide(true, || {
+            attempted = true;
+            Ok(LockedCode {
+                mappings: 2,
+                bytes: 80 * 1024 * 1024,
+            })
+        });
+        assert_eq!(attempted, cfg!(target_os = "linux"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                residency.message().unwrap(),
+                "bun: keeping its code resident: 2 mapping(s), 80 MiB, locked as each page is first used"
+            );
+        } else {
+            assert!(matches!(residency, Residency::Unsupported));
+            assert!(residency.message().is_none());
+        }
+    }
+
+    #[test]
+    fn the_node_config_decides_whether_the_lock_is_wanted() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        assert!(wanted_by(None));
+        assert!(wanted_by(Some(&write("empty.toml", ""))));
+        assert!(!wanted_by(Some(&write(
+            "off.toml",
+            "[node]\nlock_code_in_memory = false\n"
+        ))));
+        assert!(wanted_by(Some(&write(
+            "on.toml",
+            "[node]\nlock_code_in_memory = true\n"
+        ))));
+        // A config Bun will refuse anyway doesn't turn the lock off.
+        assert!(wanted_by(Some(&write("bad.toml", "[node\n"))));
+        assert!(wanted_by(Some(&dir.path().join("absent.toml"))));
     }
 
     const MAPS: &str = "\

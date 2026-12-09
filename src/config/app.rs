@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::meat::types::PlacementStrategy;
+
 use super::types::{
     ConfigFileSpec, EnvValue, MAX_REPLICAS, PidsLimit, Replicas, ResourceRange, VolumeSpec,
 };
@@ -485,6 +487,10 @@ pub struct PlacementSpec {
     /// Soft constraints — scheduler prefers matching nodes.
     #[serde(default)]
     pub preferred: Vec<String>,
+    /// Emptiest node first (`"spread"`, the default) or fullest first
+    /// (`"pack"`), among nodes running as few of the app's replicas (#2859).
+    #[serde(default, skip_serializing_if = "PlacementStrategy::is_spread")]
+    pub strategy: PlacementStrategy,
 }
 
 /// Deploy strategy configuration.
@@ -1100,6 +1106,25 @@ mod tests {
         let p = app.placement.unwrap();
         assert_eq!(p.required, vec!["region=us-east", "zone=a"]);
         assert_eq!(p.preferred, vec!["ssd=true"]);
+        assert_eq!(p.strategy, PlacementStrategy::Spread);
+    }
+
+    /// #2859: spread is the default; `strategy = "pack"` opts an app into
+    /// bin-packing, and anything else is refused.
+    #[test]
+    fn placement_strategy_defaults_to_spread_and_takes_pack() {
+        let pack = parse_app("image = \"a:1\"\n[placement]\nstrategy = \"pack\"\n");
+        assert_eq!(pack.placement.unwrap().strategy, PlacementStrategy::Pack);
+
+        let refused: Result<AppSpec, _> =
+            toml::from_str("image = \"a:1\"\n[placement]\nstrategy = \"fill\"\n");
+        assert!(refused.is_err());
+
+        // The default isn't written, so a spec that never set it encodes
+        // as it did before.
+        let spread = parse_app("image = \"a:1\"\n[placement]\nstrategy = \"spread\"\n");
+        let json = serde_json::to_string(&spread.placement).unwrap();
+        assert!(!json.contains("strategy"), "{json}");
     }
 
     #[test]

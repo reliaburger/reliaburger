@@ -1406,6 +1406,27 @@ byte 7, stall after byte 12, ignore the range, answer 503. The retry count
 shows up in the progress line, so a flaky download now reads `resumed at 113.1
 MiB (retry 2)` instead of `[FAIL]`.
 
+That server later caught a bug in the retry itself (#2789). Under the coverage
+build on CI, the test that cuts every connection at byte 7 published a file
+whose last eight bytes read `zstuvwxy` instead of `stuvwxyz`, and the digest
+check had passed. The cause was in how Tokio writes files. Most operating
+systems have no asynchronous file API that Tokio can use, so
+`tokio::fs::File::write_all` copies the bytes into a buffer, hands the real
+write to a blocking-pool thread, and returns `Ok` straight away. The file's
+next operation waits for that write. Dropping the file doesn't: the write
+finishes in the background whenever its thread gets to it. Our attempt wrote
+seven bytes, hit the cut connection and returned its error, dropping the file
+with the write still queued. The next attempt opened the file for appending
+and wrote its one byte, and on a busy machine that byte could land first. The
+running hash had seen the bytes in stream order, so it matched, while the file
+on disk had them in another. Now `attempt` calls `output.flush().await` on every
+exit, success or failure, before it returns, and Tokio's `flush` waits for the
+queued write. A test reads the partial file immediately after a failed attempt,
+with no `.await` in between to let a queued write finish; it found the bytes
+missing in 42 of 50 runs before the fix. In C or Go, `write(2)` has finished
+with your buffer when it returns. Tokio's `write_all` hasn't, so an async file
+needs a `flush` before you trust what's on disk.
+
 The other half of the fix was downloading less. The candidate's `relish` for
 macOS weighed 178 MB, and we assumed debug info. Wrong: since Rust 1.77 a
 release build already strips it. The binary itself told us where the bytes
@@ -2173,7 +2194,7 @@ special runs once per soak.
 
 The checker fails a tier when a `relish wtf` warning outlasts ten minutes past the last settle. Candidate 6's 8 h jobs final failed that way on two warnings at once. One was a real bug (#1110, in Chapter 7). The other was Mayo's `cpu_throttle` alert, which fires once a guest's CPU stays above 90% for five minutes. The jobs soak drives 2-vCPU guests at the job target rate on purpose, so the alert fired nearly all run long, in passing runs too. It failed this one only because fourteen minutes went by without a settle to reset the clock (#1112).
 
-The alert said "the load is the load", which tells us nothing about the candidate, and whether it failed a tier came down to timing. So the checker now records `cpu_throttle` as an `info` finding instead of gating on it. `memory_high` stays gated, because a Bun that grows past 70% of its guest is the leak the soak exists to catch. The same fix caught a second bug: every cluster-wide alert shared one key, `warning|alerts-firing|cluster`, so an alert that had just started firing inherited the age of an older one. The key now ends in the rule's name, taken from the alert's title, so each alert keeps its own clock.
+The alert said "the load is the load", which tells us nothing about the candidate, and whether it failed a tier came down to timing. So the checker now records `cpu_throttle` as an `info` finding instead of gating on it. `memory_high` stays gated, because a Bun that grows past 70% of its guest (85% from 0.3.6, Chapter 6) is the leak the soak exists to catch. The same fix caught a second bug: every cluster-wide alert shared one key, `warning|alerts-firing|cluster`, so an alert that had just started firing inherited the age of an older one. The key now ends in the rule's name, taken from the alert's title, so each alert keeps its own clock.
 
 ### Following the appliance to Ubuntu 26.04
 

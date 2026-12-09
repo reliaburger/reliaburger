@@ -161,6 +161,7 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
         }
         Ok(_) => {
             let status = NodeStatus {
+                unreachable_since_unix_ms: None,
                 node_id: local_node_id,
                 address: client.base_url().to_string(),
                 api_address: None,
@@ -180,6 +181,7 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
         }
         Err(_error) => {
             let status = NodeStatus {
+                unreachable_since_unix_ms: None,
                 node_id: local_node_id,
                 address: client.base_url().to_string(),
                 api_address: None,
@@ -315,7 +317,10 @@ async fn collect_node(endpoint: &NodeEndpoint) -> NodeCollection {
     };
     let (health, diagnostics, events, deploys, alerts, faults, instances, version, council) = tokio::join!(
         bounded("health", client.health()),
-        bounded("diagnostics", client.diagnostics(1)),
+        bounded(
+            "diagnostics",
+            client.diagnostics(crate::bun::diagnostics::CPU_THROTTLE_WINDOW_SECONDS)
+        ),
         bounded("events", client.node_events(EVENT_LIMIT)),
         bounded("deploy operations", client.deploy_operations()),
         bounded("alerts", client.alerts()),
@@ -414,6 +419,7 @@ fn collect_node_evidence(
         return Evidence::available(
             observed_at,
             vec![NodeObservation {
+                unreachable_since_unix_ms: None,
                 node_id: endpoints[0].status.node_id.clone(),
                 membership_state: "alive".to_string(),
                 agent_reachable: collected[0].reachable,
@@ -429,6 +435,7 @@ fn collect_node_evidence(
         membership
             .iter()
             .map(|node| NodeObservation {
+                unreachable_since_unix_ms: node.unreachable_since_unix_ms,
                 node_id: node.node_id.clone(),
                 membership_state: node.state.clone(),
                 agent_reachable: health.get(node.node_id.as_str()).copied().unwrap_or(false),
@@ -752,7 +759,7 @@ fn collect_replicas(
                 unanswered: unanswered.clone(),
                 blocked: desired.blocked.as_ref().map(ToString::to_string),
                 volume_home_away: desired.volume_home_away.clone(),
-                unschedulable: desired.unschedulable.as_ref().map(ToString::to_string),
+                unschedulable: desired.unschedulable,
                 rollout_failed: desired.rollout_failed.clone(),
                 launch_failures,
                 refused_sidecars,
@@ -774,18 +781,40 @@ fn collect_faults(
                     || fault.target_service.clone(),
                     |target| format!("node {target}"),
                 );
+                let target_app = (fault.target_node.is_none() && !fault.target_service.is_empty())
+                    .then(|| fault.target_service.clone());
                 FaultObservation {
                     id: fault.id,
                     fault_type: fault.fault_type.clone(),
                     target: format!("{target} (reported by {})", node.node_id),
+                    source_app: target_app
+                        .as_ref()
+                        .and_then(|_| source_app_of(&fault.fault_type)),
+                    target_app,
+                    namespace: fault.namespace.clone(),
                     injected_by: fault.injected_by.clone(),
                     remaining_seconds: fault.remaining_secs,
+                    started_at: fault.started_at_unix_secs,
+                    duration_seconds: fault.duration_secs,
+                    reason: fault.reason.clone(),
                 }
             })),
             Err(error) => builder.unavailable(format!("node {}: {error}", node.node_id)),
         }
     }
     builder.finish(observed_at)
+}
+
+/// The caller a delay or partition is limited to (`--from`), read from
+/// the fault type Smoker shows: `delay 300ms from web`, `partition from
+/// web`. `None` when every caller is affected, or for any other fault.
+fn source_app_of(fault_type: &str) -> Option<String> {
+    let kind = fault_type.split_whitespace().next()?;
+    if !matches!(kind, "delay" | "partition") {
+        return None;
+    }
+    let (_, source) = fault_type.rsplit_once(" from ")?;
+    Some(source.trim().to_string()).filter(|source| !source.is_empty())
 }
 
 fn collect_alerts(
@@ -888,8 +917,13 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
             CpuThrottleObservation {
                 app: item.app.clone(),
                 namespace: item.namespace.clone(),
-                throttled_seconds_delta: item.throttled_seconds_delta,
+                instance: item.instance.clone(),
+                node: node.node_id.clone(),
+                periods: item.periods,
+                throttled_periods: item.throttled_periods,
+                throttled_seconds: item.throttled_seconds,
                 window_seconds: item.window_seconds,
+                cpu_limit_millicores: item.cpu_limit_millicores,
             }
         });
         append_diagnostic_source(
@@ -1317,6 +1351,7 @@ mod tests {
 
     fn node(address: &str) -> NodeStatus {
         NodeStatus {
+            unreachable_since_unix_ms: None,
             node_id: "node-1".to_string(),
             address: address.to_string(),
             api_address: None,
@@ -1432,8 +1467,11 @@ mod tests {
                     app: "api".to_string(),
                     namespace: "default".to_string(),
                     instance: "default__api-0".to_string(),
-                    throttled_seconds_delta: 0.5,
-                    window_seconds: 1,
+                    periods: 100,
+                    throttled_periods: 38,
+                    throttled_seconds: 0.5,
+                    window_seconds: 600,
+                    cpu_limit_millicores: Some(250),
                 }],
             },
             certificates: DiagnosticSource::Degraded {
@@ -1502,11 +1540,84 @@ mod tests {
             evidence.disks.value().unwrap()[0].storage_domains,
             ["images", "logs"]
         );
+        // #2847: each instance's stored throttling reaches wtf, with the
+        // node that runs it.
+        let throttling = &evidence.cpu_throttling.value().unwrap()[0];
         assert_eq!(
-            evidence.cpu_throttling.value().unwrap()[0].throttled_seconds_delta,
-            0.5
+            (throttling.periods, throttling.throttled_periods),
+            (100, 38)
         );
+        assert_eq!(throttling.node, "node-1");
+        assert_eq!(throttling.cpu_limit_millicores, Some(250));
         assert!(matches!(evidence.certificates, Evidence::Degraded { .. }));
+    }
+
+    /// #2841, #2843: a fault reaches wtf with its app, namespace, caller,
+    /// start, duration and reason; a node fault names no app.
+    #[test]
+    fn a_fault_carries_its_app_caller_start_duration_and_reason() {
+        let fault = |id: u64, service: &str, node: Option<&str>, kind: &str| {
+            crate::smoker::types::FaultSummary {
+                id,
+                fault_type: kind.to_string(),
+                target_service: service.to_string(),
+                namespace: node.is_none().then(|| "shop".to_string()),
+                target_instance: None,
+                task_index: None,
+                target_node: node.map(str::to_string),
+                remaining_secs: 600,
+                started_at_unix_secs: Some(1_000),
+                duration_secs: Some(1_800),
+                reason: Some("game day".to_string()),
+                injected_by: "dana".to_string(),
+                node: None,
+                routed: Vec::new(),
+            }
+        };
+        let collected = vec![NodeCollection {
+            node_id: "node-1".to_string(),
+            reachable: true,
+            diagnostics: Err("unused".to_string()),
+            events: Ok(Vec::new()),
+            deploys: Err("unused".to_string()),
+            alerts: Err("unused".to_string()),
+            faults: Ok(vec![
+                fault(4, "api", None, "delay 300ms from web"),
+                fault(5, "", Some("node-2"), "node-drain"),
+            ]),
+            instances: Err("unused".to_string()),
+            version: Err("unused".into()),
+            council: Err("unused".into()),
+        }];
+
+        let faults = collect_faults(&collected, 10);
+        let faults = faults.value().unwrap();
+
+        assert_eq!(faults[0].target_app.as_deref(), Some("api"));
+        assert_eq!(faults[0].source_app.as_deref(), Some("web"));
+        assert_eq!(faults[0].namespace.as_deref(), Some("shop"));
+        assert_eq!(faults[0].started_at, Some(1_000));
+        assert_eq!(faults[0].duration_seconds, Some(1_800));
+        assert_eq!(faults[0].reason.as_deref(), Some("game day"));
+        assert_eq!(faults[1].target_app, None);
+        assert_eq!(faults[1].source_app, None);
+    }
+
+    #[test]
+    fn only_a_delay_or_partition_names_its_caller() {
+        assert_eq!(
+            source_app_of("delay 300ms from web").as_deref(),
+            Some("web")
+        );
+        assert_eq!(
+            source_app_of("delay 300ms +/-50ms from web").as_deref(),
+            Some("web")
+        );
+        assert_eq!(source_app_of("partition from web").as_deref(), Some("web"));
+        assert_eq!(source_app_of("partition (all callers)"), None);
+        assert_eq!(source_app_of("delay 300ms"), None);
+        assert_eq!(source_app_of("council-partition from node-1,node-2"), None);
+        assert_eq!(source_app_of("kill"), None);
     }
 
     #[test]
@@ -1791,6 +1902,7 @@ mod tests {
                     "/v1/cluster/nodes",
                     get(move || async move {
                         Json(vec![NodeStatus {
+                            unreachable_since_unix_ms: None,
                             node_id: "node-a".into(),
                             address: address.to_string(),
                             api_address: Some(address),
@@ -1840,6 +1952,7 @@ mod tests {
             os_update: Default::default(),
             platform: None,
             compatibility: None,
+            node: None,
         };
         let collected = [
             ("node-1", Ok(answered)),

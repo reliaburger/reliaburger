@@ -11,6 +11,14 @@
 //! them apart: an agent may run the plain CLI and read the same stderr. A
 //! typo of a mutating command (`relish aply`) therefore gets no suggestion,
 //! just the pointer to `--help`.
+//!
+//! Agents also guess commands from kubectl (`relish get app web`) or by
+//! mirroring one family in the other (`relish agent apps`). clap's closest
+//! name was wrong for two of those: `faults` got `audit` and `versions` got
+//! `verify` (#2828). Those guesses get the exact command that does what was
+//! meant, worked out from the words typed. They're suggestions, not
+//! aliases: a second vocabulary would have to be documented, and `-n` or
+//! `-o yaml` would then have to mean what kubectl means.
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 
@@ -57,6 +65,7 @@ pub const READ_ONLY_AGENT_COMMANDS: &[&str] = &[
     "manual",
     "schema",
     "source",
+    "spec",
     "timeline",
     "upgrade-check",
     "verify",
@@ -116,6 +125,17 @@ pub fn keep_read_only_suggestions(error: &mut clap::Error, args: &[String]) -> O
         _ => return None,
     };
     let level = level_of(args, &unknown);
+    if let Some(exact) = exact_command(level, &unknown, &words_after(args, &unknown)) {
+        error.remove(ContextKind::SuggestedSubcommand);
+        add_tip(
+            error,
+            &format!(
+                "relish has no `{unknown}` here: `{}` {}",
+                exact.run, exact.does
+            ),
+        );
+        return Some(format!("did you mean {} ({})?", exact.run, exact.does));
+    }
     let parent = parent_command(args, &unknown);
     let suggested: Vec<String> = match error.get(ContextKind::SuggestedSubcommand) {
         Some(ContextValue::Strings(names)) => names.clone(),
@@ -148,6 +168,132 @@ pub fn keep_read_only_suggestions(error: &mut clap::Error, args: &[String]) -> O
         ContextValue::Strings(kept),
     );
     Some(format!("did you mean {lead}?"))
+}
+
+/// The command that does what a guessed one meant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Exact {
+    /// The command line, with the name typed when there was one.
+    run: String,
+    /// What it shows.
+    does: &'static str,
+}
+
+/// Nouns kubectl takes after `get` or `describe` that mean an app here.
+const APP_NOUNS: &[&str] = &[
+    "app",
+    "apps",
+    "deploy",
+    "deploys",
+    "deployment",
+    "deployments",
+    "pod",
+    "pods",
+    "service",
+    "services",
+    "svc",
+];
+
+/// Verbs agents put between a noun and its name, as in `app show web`.
+const VERBS: &[&str] = &["show", "get", "describe", "info", "status", "inspect"];
+
+/// The exact command for a guess agents make, if `unknown` is one. `after`
+/// is the command line after the unknown word.
+fn exact_command(level: Level, unknown: &str, after: &[&str]) -> Option<Exact> {
+    let words: Vec<&str> = after
+        .iter()
+        .copied()
+        .filter(|word| !word.starts_with('-'))
+        .collect();
+    // The first word that isn't a verb: the name in `app show web`.
+    let name = |words: &[&str]| -> Option<String> {
+        words
+            .iter()
+            .find(|word| !VERBS.contains(word))
+            .map(|word| crate::relish::agent::shell_quote(word))
+    };
+    let exact = |run: String, does: &'static str| Some(Exact { run, does });
+    match (level, unknown) {
+        (Level::Top, "get" | "describe") => match words.split_first() {
+            Some((noun, rest)) if APP_NOUNS.contains(noun) => match name(rest) {
+                Some(app) => exact(format!("relish agent spec {app}"), "the app's settings"),
+                None => exact("relish apps".to_string(), "every app"),
+            },
+            Some((&("node" | "nodes"), _)) => exact("relish nodes".to_string(), "every node"),
+            Some((&("event" | "events"), _)) => {
+                exact("relish events".to_string(), "the cluster's events")
+            }
+            _ => exact("relish apps".to_string(), "every app"),
+        },
+        (Level::Top, "app") => match name(&words) {
+            Some(app) => exact(format!("relish apps {app}"), "its instances"),
+            None => exact("relish apps".to_string(), "every app"),
+        },
+        (Level::Top, "node") => exact("relish nodes".to_string(), "every node"),
+        (Level::Top, "versions" | "version") => exact(
+            "relish nodes".to_string(),
+            "each node with the version it runs",
+        ),
+        (Level::Top, "faults") => exact("relish fault list".to_string(), "the active faults"),
+        (Level::Top, "deploys" | "deployments") => match name(&words) {
+            Some(app) => exact(format!("relish history {app}"), "its deploys"),
+            None => exact(
+                "relish timeline".to_string(),
+                "what changed, deploys included",
+            ),
+        },
+        (Level::Top, "explain" | "diagnose" | "context" | "spec") => {
+            let mut run = vec![format!("relish agent {unknown}")];
+            run.extend(
+                after
+                    .iter()
+                    .map(|word| crate::relish::agent::shell_quote(word)),
+            );
+            exact(run.join(" "), "an agent command")
+        }
+        (Level::Agent, "apps" | "app") => match name(&words) {
+            Some(app) => exact(format!("relish apps {app} -o json"), "its instances"),
+            None => exact("relish apps -o json".to_string(), "every app"),
+        },
+        (Level::Agent, "nodes" | "node") => exact("relish nodes -o json".to_string(), "every node"),
+        (Level::Agent, "status") => exact(
+            "relish agent context".to_string(),
+            "the cluster's status and findings",
+        ),
+        (Level::Agent, "deploys" | "deployments" | "history" | "events") => match name(&words) {
+            Some(app) => exact(
+                format!("relish agent timeline --app {app}"),
+                "what changed it, deploys included",
+            ),
+            None => exact(
+                "relish agent timeline".to_string(),
+                "what changed, deploys included",
+            ),
+        },
+        (Level::Agent, "faults" | "fault") => {
+            exact("relish fault list -o json".to_string(), "the active faults")
+        }
+        (Level::Agent, "get" | "describe" | "config" | "env") => match name(&words) {
+            Some(app) => exact(format!("relish agent spec {app}"), "the app's settings"),
+            None => exact("relish agent spec APP".to_string(), "an app's settings"),
+        },
+        (Level::Agent, "versions") => exact(
+            "relish agent version".to_string(),
+            "this binary's version; `relish nodes` has each node's",
+        ),
+        _ => None,
+    }
+}
+
+/// The arguments after the unknown word, flags included.
+fn words_after<'a>(args: &'a [String], unknown: &str) -> Vec<&'a str> {
+    let words = positional_words(args);
+    let level_index = words.iter().position(|word| *word == unknown);
+    let Some(position) = level_index.and_then(|_| args.iter().position(|arg| arg == unknown))
+    else {
+        return Vec::new();
+    };
+    args[position + 1..].iter().map(String::as_str).collect()
 }
 
 /// Add a "tip:" line to the error, after any clap already gave.
@@ -230,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_word_closest_to_a_mutating_command_suggests_where_to_start() {
-        let (text, lead) = answer(&["relish", "app"]);
+        let (text, lead) = answer(&["relish", "appy"]);
         assert!(!text.contains("'apply'"), "{text}");
         assert!(
             text.contains("`relish status` is the place to start"),
@@ -273,6 +419,45 @@ mod tests {
         let (text, lead) = answer(&["relish", "council", "recovr"]);
         assert!(!text.contains("'recover'"), "{text}");
         assert_eq!(lead, None);
+    }
+
+    /// What each guess the agent benchmark saw (#2828) is answered with.
+    #[test]
+    fn snapshot_of_the_exact_commands_for_guesses() {
+        let guesses: &[(Level, &str, &[&str])] = &[
+            (
+                Level::Top,
+                "get",
+                &["app", "reports", "-n", "default", "-o", "yaml"],
+            ),
+            (Level::Top, "get", &["nodes"]),
+            (Level::Top, "describe", &["pod", "web-0"]),
+            (Level::Top, "app", &["show", "billing"]),
+            (Level::Top, "node", &["gym-1"]),
+            (Level::Top, "versions", &[]),
+            (Level::Top, "faults", &[]),
+            (Level::Top, "deploys", &["web"]),
+            (Level::Top, "explain", &["--placement", "ledger"]),
+            (Level::Agent, "apps", &[]),
+            (Level::Agent, "apps", &["web"]),
+            (Level::Agent, "nodes", &[]),
+            (Level::Agent, "status", &[]),
+            (Level::Agent, "deploys", &["web"]),
+            (Level::Agent, "faults", &[]),
+            (Level::Agent, "get", &["web"]),
+            (Level::Agent, "versions", &[]),
+            (Level::Nested, "faults", &[]),
+        ];
+        let table: Vec<String> = guesses
+            .iter()
+            .map(|(level, unknown, after)| {
+                let answer = exact_command(*level, unknown, after)
+                    .map(|exact| format!("{} ({})", exact.run, exact.does))
+                    .unwrap_or_else(|| "none".to_string());
+                format!("{level:?} {unknown} {}: {answer}", after.join(" "))
+            })
+            .collect();
+        insta::assert_snapshot!(table.join("\n"));
     }
 
     #[test]

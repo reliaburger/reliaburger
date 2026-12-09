@@ -209,6 +209,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/delete/{app}/{namespace}", Deployer, App(DEPLOY)),
     gated(Post, "/v1/release/{app}/{namespace}", Deployer, App(DEPLOY)),
     gated(Post, "/v1/scale/{app}/{namespace}", Deployer, App(SCALE)),
+    // New env means new instances: a deploy (#2858).
+    gated(Post, "/v1/env/{app}/{namespace}", Deployer, App(DEPLOY)),
     gated(Get, "/v1/logs/{app}/{namespace}", AnyToken, App(LOGS)),
     gated(
         Get,
@@ -218,6 +220,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     ),
     gated(Get, "/v1/logs/query/{app}/{namespace}", AnyToken, App(LOGS)),
     gated(Post, "/v1/exec/{app}/{namespace}", Deployer, App(EXEC)),
+    // A streaming exec session (#710) is checked exactly like a one-shot.
+    gated(Get, "/v1/ws/exec/{app}/{namespace}", Deployer, App(EXEC)),
     // A tunnel into one instance's port is an operator's way in, like exec.
     gated(
         Get,
@@ -828,6 +832,8 @@ mod tests {
         include_str!("api/ca.rs"),
         include_str!("api/deploys.rs"),
         include_str!("api/discovery.rs"),
+        include_str!("api/env.rs"),
+        include_str!("api/exec_session.rs"),
         include_str!("api/export.rs"),
         include_str!("api/faults.rs"),
         include_str!("api/gitops.rs"),

@@ -1919,31 +1919,59 @@ async fn slow_producer_release_does_not_stall_the_agent_loop() {
     agent.cluster = clustered.cluster.take();
     agent.kill_and_wait_for_exit(&id).await.unwrap();
     let confirmation = serde_json::json!({"node_id": "test", "execution": execution}).to_string();
-    // An overloaded or partitioned leader answers slowly.
-    let (client, task) = crate::cluster::producer::test_delayed_fixture(
+    // An overloaded or partitioned leader answers slowly: here, not until
+    // the test opens the gate, so "waited for the leader" is a hang, not a
+    // matter of how long a loaded host takes (#2801).
+    let (gate, gated) = tokio::sync::watch::channel(false);
+    let (client, task) = crate::cluster::producer::test_gated_fixture(
         axum::http::StatusCode::OK,
         confirmation,
-        std::time::Duration::from_secs(3),
+        gated,
     )
     .await;
     agent.set_producer_release_client(client);
+    // The client gives up on the leader after 10 s, and the agent after its
+    // 1 s producer-release wait: "pending" in well under 10 s is the agent
+    // giving up first.
     let started = std::time::Instant::now();
-    assert!(agent.finish_retire_bookkeeping(&id).await.is_err());
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        agent.finish_retire_bookkeeping(&id),
+    )
+    .await
+    .expect("one retirement held the agent loop until the leader answered");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
+        matches!(first, Err(BunError::ProducerReleasePending { .. })),
+        "the first retirement must stop waiting and leave the request pending: {first:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
         "one retirement held the agent loop for {:?}",
         started.elapsed()
     );
+    // A retry only collects a finished answer. One that waited again would
+    // wait the whole producer-release wait (1 s), however fast the host.
     let retry = std::time::Instant::now();
-    assert!(agent.finish_retire_bookkeeping(&id).await.is_err());
+    let retried = agent.finish_retire_bookkeeping(&id).await;
     assert!(
-        retry.elapsed() < std::time::Duration::from_millis(500),
-        "a retry waited for the leader again"
+        matches!(retried, Err(BunError::ProducerReleasePending { .. })),
+        "{retried:?}"
+    );
+    assert!(
+        retry.elapsed() < std::time::Duration::from_secs(1),
+        "a retry waited for the leader again: {:?}",
+        retry.elapsed()
     );
     assert!(allocator.is_allocated(host_port).await);
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    // The confirmation that arrived in the background completes retirement.
-    agent.finish_retire_bookkeeping(&id).await.unwrap();
+    gate.send_replace(true);
+    // The confirmation that arrives in the background completes retirement.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while agent.finish_retire_bookkeeping(&id).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the leader's confirmation never completed the retirement");
     assert!(!allocator.is_allocated(host_port).await);
     task.abort();
     let _ = task.await;
@@ -2472,7 +2500,9 @@ async fn standalone_release_persists_permission_before_runtime_acknowledgement()
     });
     tokio::select! {
         result = &mut task => panic!("standalone retirement returned before authorised release: {:?}", result.unwrap().1),
-        result = tokio::time::timeout(std::time::Duration::from_secs(2), grill.wait_for_network_release()) => result.unwrap(),
+        // Generous: the release is blocked, so the task can't finish first
+        // however long fsyncs take on a loaded host (#2801).
+        result = tokio::time::timeout(std::time::Duration::from_secs(30), grill.wait_for_network_release()) => result.unwrap(),
     }
     let checkpoint: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.join("discovery.json")).unwrap()).unwrap();
@@ -2498,7 +2528,7 @@ async fn standalone_release_persists_permission_before_runtime_acknowledgement()
         Some(reference.clone())
     );
     grill.resume_network_release();
-    let (agent, result) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+    let (agent, result) = tokio::time::timeout(std::time::Duration::from_secs(30), task)
         .await
         .unwrap()
         .unwrap();
@@ -3666,6 +3696,7 @@ fn test_agent_with_grill() -> (
 async fn cluster_nodes_list_down_members_gossip_no_longer_publishes() {
     let (agent, _, _) = test_cluster_fault_agent().await;
     let status = |name: &str, state: &str| NodeStatus {
+        unreachable_since_unix_ms: None,
         node_id: name.to_string(),
         address: "127.0.0.1:7946".to_string(),
         api_address: None,
@@ -3703,6 +3734,7 @@ async fn cluster_nodes_prefer_gossips_live_entry_over_a_remembered_one() {
         cluster.membership_rx = membership_rx;
     }
     let remembered = NodeStatus {
+        unreachable_since_unix_ms: None,
         node_id: "back".to_string(),
         address: "127.0.0.1:7946".to_string(),
         api_address: None,
@@ -5476,28 +5508,30 @@ async fn slow_health_probe_does_not_block_status_or_shutdown() {
     let volumes = tempfile::tempdir().unwrap();
     agent.set_volumes_dir(volumes.path().to_path_buf());
     let task = tokio::spawn(async move { agent.run().await });
+    // The probe's own timeout is far past the bounds below, so a loop that
+    // waited for the probe fails them however slow the host is (#2801).
     let config = Config::parse(&format!(
         r#"[app.web]
 image = "test:v1"
 port = {port}
 [app.web.health]
 path = "/health"
-timeout = 3
+timeout = 60
 interval = 1
 "#
     ))
     .unwrap();
     send_deploy(&tx, config).await;
-    tokio::time::timeout(std::time::Duration::from_secs(3), started_rx)
+    tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
         .await
         .unwrap()
         .unwrap();
     let (response, received) = tokio::sync::oneshot::channel();
     tx.send(AgentCommand::Status { response }).await.unwrap();
-    let status = tokio::time::timeout(std::time::Duration::from_millis(500), received).await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), received).await;
     shutdown.cancel();
     let mut task = task;
-    let stopped = tokio::time::timeout(std::time::Duration::from_millis(500), &mut task).await;
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), &mut task).await;
     task.abort();
     server.abort();
     assert!(
@@ -5955,20 +5989,21 @@ async fn slow_deploy_does_not_block_the_command_loop() {
     .unwrap();
 
     tokio::time::timeout(
-        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(30),
         grill_handle.wait_for_creates(1),
     )
     .await
     .expect("deploy never entered create");
 
-    // A Status command must round-trip well before the 3s pull finishes.
-    // If the loop were blocked inside create() this would not be answered
-    // until the pull completed, blowing the 500ms timeout.
+    // A Status command must round-trip while create() is still held. If
+    // the loop were blocked inside create() this would never be answered:
+    // the barrier opens only after the check, so the bound only has to
+    // outlast a loaded host, not race a pull (#2801).
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
     tx.send(AgentCommand::Status { response: resp_tx })
         .await
         .unwrap();
-    let answered = tokio::time::timeout(std::time::Duration::from_millis(500), resp_rx).await;
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(10), resp_rx).await;
     assert!(
         answered.is_ok(),
         "status was not answered while a slow deploy was in flight — the deploy blocked the loop"
@@ -6244,7 +6279,7 @@ async fn deploy_operations_track_live_phase_conflicts_and_disconnected_clients()
         event => panic!("first event was not acceptance: {event:?}"),
     };
     tokio::time::timeout(
-        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(30),
         grill_handle.wait_for_creates(1),
     )
     .await
@@ -6290,7 +6325,7 @@ async fn deploy_operations_track_live_phase_conflicts_and_disconnected_clients()
     // Losing the SSE consumer must not lose the operation outcome.
     drop(event_rx);
     grill_handle.release_creates(1);
-    let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let (snapshot_tx, snapshot_rx) = oneshot::channel();
             tx.send(AgentCommand::DeployOperations {
@@ -6357,9 +6392,10 @@ async fn concurrent_deploys_interleave() {
     .unwrap();
 
     // If deploys were serial, the first blocked create would prevent the
-    // second from reaching this barrier.
+    // second from ever reaching this barrier, so the bound only has to
+    // outlast a loaded host (#2801).
     tokio::time::timeout(
-        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(30),
         grill_handle.wait_for_creates(2),
     )
     .await
@@ -7760,30 +7796,50 @@ async fn retirement_releases_ownership_only_after_the_process_exits() {
 
 /// Two stubborn stops overlap: together they cost one grace, not two.
 /// Each stubborn stop waits out its whole grace before the kill, so serial
-/// stops take at least two graces, and anything under two proves they
-/// overlapped. A 1.8 bound failed overlapping stops at 3.6 to 3.9 s on a
-/// loaded 4-vCPU host (#1723).
+/// stops are never both `Stopping` at once: the second is signalled only
+/// after the first is gone. Seeing both waiting out their graces together,
+/// before either stop is answered, proves they overlapped. That is the
+/// order of events, not their timing: bounds on the total time failed
+/// overlapping stops at 3.6 to 3.9 s on a loaded 4-vCPU host (#1723, #2801).
 #[tokio::test]
 async fn concurrent_sigterm_ignoring_stops_overlap() {
     let (tx, shutdown, handle, grill, volumes) = stubborn_agent();
     deploy_stubborn(&tx, volumes.path(), &["first", "second"]).await;
+    let ids = ["first", "second"].map(|app| InstanceId(format!("default__{app}-0")));
 
-    let started = Instant::now();
-    let first = send_stop(&tx, "first");
-    let second = send_stop(&tx, "second");
+    let mut first = send_stop(&tx, "first");
+    let mut second = send_stop(&tx, "second");
+    let both_stopping = async {
+        loop {
+            let mut stopping = 0;
+            for id in &ids {
+                if grill.state(id).await.ok() == Some(ContainerState::Stopping) {
+                    stopping += 1;
+                }
+            }
+            if stopping == ids.len() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = both_stopping => {}
+        answer = &mut first => panic!("the first stop finished before the second began: {answer:?}"),
+        answer = &mut second => panic!("the second stop finished before the first began: {answer:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+            panic!("the two stops were never both waiting out their graces")
+        }
+    }
     for stopped in [first, second] {
-        tokio::time::timeout(std::time::Duration::from_secs(15), stopped)
+        tokio::time::timeout(std::time::Duration::from_secs(30), stopped)
             .await
             .expect("stop never finished")
             .unwrap()
             .unwrap();
     }
-    let elapsed = started.elapsed();
 
-    assert!(
-        elapsed < STUBBORN_GRACE * 2,
-        "stops serialised: {elapsed:?} for two {STUBBORN_GRACE:?} graces"
-    );
     for app in ["first", "second"] {
         let id = InstanceId(format!("default__{app}-0"));
         assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Stopped);
@@ -10427,6 +10483,7 @@ fn tail_lines_no_trailing_newline() {
 #[test]
 fn node_status_serialisation_round_trip() {
     let status = NodeStatus {
+        unreachable_since_unix_ms: None,
         node_id: "node-1".to_string(),
         address: "192.168.1.1:9116".to_string(),
         api_address: None,
@@ -15286,7 +15343,7 @@ async fn identity_rotation_does_not_wait_for_the_leader() {
     agent.supervisor.get_instance_mut(&id).unwrap().identity = None;
     agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        agent.check_identity_rotation();
+        agent.check_identity_rotation(None);
     })
     .await
     .expect("the rotation tick waited for the leader");
@@ -15318,7 +15375,7 @@ async fn expired_identity_is_renewed_once_the_signer_answers_again() {
 
     // While the outage lasts, every tick tries again and fails.
     for _ in 0..2 {
-        agent.check_identity_rotation();
+        agent.check_identity_rotation(None);
         assert_eq!(
             agent.identity_signings.len(),
             1,
@@ -15335,7 +15392,7 @@ async fn expired_identity_is_renewed_once_the_signer_answers_again() {
     }
 
     // The signer is back: the next tick's signing comes back signed.
-    agent.check_identity_rotation();
+    agent.check_identity_rotation(None);
     assert_eq!(agent.identity_signings.len(), 1);
     agent.abandon_identity_signings();
     let issued = write_test_identity(volumes.path(), "scratch");
@@ -15400,13 +15457,339 @@ async fn missing_identity_is_retried_before_the_first_healthy_probe() {
     assert!(instance.identity.is_none());
 
     agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
-    agent.check_identity_rotation();
+    agent.check_identity_rotation(None);
     assert_eq!(
         agent.identity_signings.len(),
         1,
         "the rotation tick didn't retry the identity of a replica awaiting its first healthy probe"
     );
     agent.abandon_identity_signings();
+}
+
+/// #2758: once a Workload CA rotation is finalised, a running workload's
+/// `ca.pem` must stop naming the retired CA. Its certificate was issued
+/// while both CAs were trusted and isn't due for 30 minutes, so the
+/// rotation tick used to leave the old bundle in place until then. Now an
+/// identity whose bundle isn't the council's current one is renewed at
+/// once, and one whose bundle matches is left alone.
+#[tokio::test]
+async fn identity_whose_ca_bundle_the_council_no_longer_trusts_is_renewed() {
+    let mut agent = follower_agent(false).await;
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = agent.supervisor.list_instances()[0].id.clone();
+    // Issued during the rotation: fresh, and trusting both Workload CAs.
+    let mut issued = write_test_identity(volumes.path(), &id.0);
+    let retiring = crate::sesame::ca::generate_ca_hierarchy("default", b"retiring-ikm-32-bytes")
+        .unwrap()
+        .workload
+        .ca
+        .certificate_der;
+    let current = issued.ca_chain_pem.clone();
+    issued.ca_chain_pem = format!(
+        "{}{current}",
+        crate::sesame::cert::der_to_pem(&retiring, "CERTIFICATE")
+    );
+    let during_rotation = issued.ca_chain_pem.clone();
+    // Issued a few minutes ago, so a mismatch may renew it, and no spread:
+    // its turn comes at once.
+    issued.issued_at = SystemTime::now() - std::time::Duration::from_secs(180);
+    agent.supervisor.get_instance_mut(&id).unwrap().identity = Some(issued);
+    agent.bundle_renewals = super::identity::BundleRenewals::new(std::time::Duration::ZERO);
+    assert_eq!(
+        crate::sesame::identity::rotation_state(
+            agent
+                .supervisor
+                .get_instance(&id)
+                .unwrap()
+                .identity
+                .as_ref()
+                .unwrap(),
+            SystemTime::now()
+        ),
+        crate::sesame::identity::RotationState::Valid
+    );
+
+    // The rotation is still running: the bundle matches, nothing to do.
+    agent.check_identity_rotation(Some(&during_rotation));
+    assert!(
+        agent.identity_signings.is_empty(),
+        "an identity with the current bundle was renewed"
+    );
+
+    // Finalised: the council trusts only the new CA and the root.
+    agent.check_identity_rotation(Some(&current));
+    assert_eq!(
+        agent.identity_signings.len(),
+        1,
+        "an identity naming the retired Workload CA wasn't renewed"
+    );
+    agent.abandon_identity_signings();
+
+    // The renewal didn't land (the signer is down, or this node's view
+    // never caught up), so the bundle still doesn't match. The next ticks
+    // don't sign again: one renewal per mismatch every few minutes, not one
+    // per tick.
+    for _ in 0..5 {
+        agent.check_identity_rotation(Some(&current));
+        assert!(
+            agent.identity_signings.is_empty(),
+            "a mismatch that stayed renewed the identity on every tick"
+        );
+    }
+
+    // With no trust set to judge by (no council state yet), nothing changes.
+    agent.check_identity_rotation(None);
+    assert!(agent.identity_signings.is_empty());
+}
+
+/// #2758: an identity issued within the last minute isn't renewed for a
+/// mismatch. It was issued against a state this node's view hasn't caught
+/// up with yet, or it is the renewal for this very mismatch.
+#[tokio::test]
+async fn a_bundle_mismatch_waits_until_the_identity_is_a_minute_old() {
+    let mut renewals = super::identity::BundleRenewals::new(std::time::Duration::ZERO);
+    let instance = InstanceId("default__web-0".into());
+    let wall = SystemTime::now();
+    let now = tokio::time::Instant::now();
+    assert!(!renewals.due(
+        &instance,
+        wall - std::time::Duration::from_secs(10),
+        wall,
+        now
+    ));
+    assert!(renewals.due(
+        &instance,
+        wall - std::time::Duration::from_secs(10),
+        wall + std::time::Duration::from_secs(60),
+        now + std::time::Duration::from_secs(50)
+    ));
+}
+
+/// #2758: the renewals a begin or finalise sets off are spread over a
+/// minute, each instance at its own offset, and a mismatch that persists
+/// is renewed again only after five minutes.
+#[tokio::test]
+async fn bundle_renewals_are_spread_over_a_minute_and_retried_after_five() {
+    let spread = super::identity::BUNDLE_RENEWAL_SPREAD;
+    let mut renewals = super::identity::BundleRenewals::new(spread);
+    let wall = SystemTime::now();
+    let issued = wall - std::time::Duration::from_secs(600);
+    let start = tokio::time::Instant::now();
+    let instances: Vec<InstanceId> = (0..20)
+        .map(|index| InstanceId(format!("default__web-{index}")))
+        .collect();
+    // Each instance's turn: the first tick, a second apart, that renews it.
+    let mut turns = Vec::new();
+    for instance in &instances {
+        let mut tick = 0;
+        while !renewals.due(
+            instance,
+            issued,
+            wall,
+            start + std::time::Duration::from_secs(tick),
+        ) {
+            tick += 1;
+            assert!(
+                tick <= spread.as_secs(),
+                "{} never got its turn",
+                instance.0
+            );
+        }
+        turns.push(tick);
+    }
+    let distinct: std::collections::BTreeSet<_> = turns.iter().collect();
+    assert!(
+        distinct.len() > 5,
+        "twenty instances' renewals bunched into {} seconds: {turns:?}",
+        distinct.len()
+    );
+
+    // Still mismatched after its renewal: not again before five minutes.
+    let first = &instances[0];
+    let renewed_at = start + std::time::Duration::from_secs(turns[0]);
+    let retry = super::identity::BUNDLE_RENEWAL_RETRY;
+    assert!(!renewals.due(first, issued, wall, renewed_at + retry / 2));
+    assert!(renewals.due(first, issued, wall, renewed_at + retry));
+
+    // Once its bundle matches it's forgotten; a later mismatch starts over.
+    renewals.settle(first);
+    renewals.retain(|instance| instance != &instances[1]);
+    let later = renewed_at + retry * 2;
+    let _ = renewals.due(first, issued, wall, later);
+    assert!(renewals.due(first, issued, wall, later + spread));
+}
+
+/// A single-node council that leads and signs workload CSRs itself: a
+/// wrapping key, and a security state seeded with `hierarchy`.
+async fn signing_leader_council(
+    hierarchy: &crate::sesame::ca::CaHierarchy,
+    ikm: [u8; 32],
+) -> Arc<CouncilNode> {
+    use crate::council::log_store::MemLogStore;
+    use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    use crate::council::state_machine::CouncilStateMachine;
+    use crate::council::types::{CouncilConfig, RaftRequest};
+
+    let router = InMemoryRaftRouter::new();
+    let node = Arc::new(
+        CouncilNode::new(
+            1,
+            CouncilConfig {
+                heartbeat_interval_ms: 50,
+                election_timeout_min_ms: 150,
+                election_timeout_max_ms: 300,
+                ..Default::default()
+            },
+            InMemoryRaftNetworkFactory::new(1, router.clone()),
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            Some(ikm),
+        )
+        .await
+        .unwrap(),
+    );
+    router.register(1, &node).await;
+    node.initialize(std::collections::BTreeMap::from([(
+        1,
+        CouncilNodeInfo::new("127.0.0.1:9000".parse().unwrap(), "node-1".to_string()),
+    )]))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !node.is_leader().await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    node.write(RaftRequest::SecurityStateInit(Box::new(
+        crate::sesame::types::SecurityState {
+            certificate_authorities: vec![
+                crate::sesame::types::CertificateAuthority {
+                    private_key_wrapped: None,
+                    ..hierarchy.root.ca.clone()
+                },
+                hierarchy.node.ca.clone(),
+                hierarchy.workload.ca.clone(),
+                hierarchy.ingress.ca.clone(),
+            ],
+            next_serial: 10,
+            oidc_signing_config: Some(
+                crate::sesame::oidc::generate_oidc_keypair("https://test.reliaburger.dev", &ikm)
+                    .unwrap(),
+            ),
+            ..Default::default()
+        },
+    )))
+    .await
+    .unwrap();
+    node
+}
+
+/// Have the leader sign a fresh identity for `id` through the agent's own
+/// signing path, and return its `ca.pem`.
+async fn sign_through_the_agent(agent: &mut BunAgent<MockGrill>, id: &InstanceId) -> String {
+    agent.begin_identity_provision("web", "default", id, None);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    agent
+        .supervisor
+        .get_instance(id)
+        .unwrap()
+        .identity
+        .as_ref()
+        .expect("the leader didn't sign the identity")
+        .ca_chain_pem
+        .clone()
+}
+
+/// #2758: the bundle Bun compares a workload's `ca.pem` with must be the
+/// one the leader actually gives a workload it signs for, before a Workload
+/// CA rotation, after its begin and after its finalise. If they ever
+/// differed, every identity would look out of date on every tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_trust_bundle_bun_compares_with_is_the_one_the_leader_signs_with() {
+    use crate::council::types::RaftRequest;
+    use crate::sesame::types::{CaRole, CertificateAuthority, SerialNumber};
+
+    let ikm = [7u8; 32];
+    let hierarchy = crate::sesame::ca::generate_ca_hierarchy("default", &ikm).unwrap();
+    let council = signing_leader_council(&hierarchy, ikm).await;
+    let mut agent = agent_with_council(council.clone());
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = agent.supervisor.list_instances()[0].id.clone();
+
+    let before = sign_through_the_agent(&mut agent, &id).await;
+    assert_eq!(
+        agent.workload_trust_bundle().await.as_deref(),
+        Some(before.as_str())
+    );
+
+    // Begin: a new Workload CA signs, and both are trusted.
+    let successor = crate::sesame::ca::generate_intermediate_ca(
+        CaRole::Workload,
+        "default",
+        SerialNumber(500),
+        hierarchy.root.ca.serial,
+        &hierarchy.root.signing_keypair,
+        &hierarchy.root.certificate_params,
+        &ikm,
+    )
+    .unwrap();
+    council
+        .write(RaftRequest::CaRotationBegin {
+            role: CaRole::Workload,
+            ca: Box::new(CertificateAuthority {
+                generation: 1,
+                ..successor.ca.clone()
+            }),
+        })
+        .await
+        .unwrap();
+    let during = sign_through_the_agent(&mut agent, &id).await;
+    assert_ne!(during, before, "begin didn't change the bundle");
+    assert_eq!(
+        agent.workload_trust_bundle().await.as_deref(),
+        Some(during.as_str())
+    );
+
+    // Finalise, once the retiring CA's leaves have run out.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2 * 3600);
+    let finalised = council
+        .write(RaftRequest::CaRotationFinalize {
+            role: CaRole::Workload,
+            now_unix_ms: later
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !matches!(
+            finalised,
+            crate::council::types::CouncilResponse::Refused { .. }
+        ),
+        "{finalised:?}"
+    );
+    let after = sign_through_the_agent(&mut agent, &id).await;
+    assert_ne!(after, during, "finalise didn't change the bundle");
+    assert_eq!(
+        agent.workload_trust_bundle().await.as_deref(),
+        Some(after.as_str())
+    );
+    council.shutdown().await.unwrap();
 }
 
 /// A deploy and the rotation tick asking for the same instance share one

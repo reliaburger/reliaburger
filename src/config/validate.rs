@@ -1126,6 +1126,7 @@ impl NodeConfig {
             });
         }
         self.node.validate()?;
+        self.alerts.validate()?;
         self.images.trust_policy.validate()?;
         // Storage paths must be absolute
         let paths = [

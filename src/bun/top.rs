@@ -1,4 +1,5 @@
-//! `relish top`: every workload in the cluster with its latest CPU and memory.
+//! `relish top`: every workload in the cluster with its latest CPU and memory,
+//! and how much of the time it ran into its CPU limit.
 //!
 //! Each node already samples `process_cpu_percent` and `process_memory_bytes`
 //! for its own instances into its own Mayo store, labelled with the app and
@@ -17,6 +18,10 @@ use super::agent::InstanceStatus;
 pub const CPU_METRIC: &str = "process_cpu_percent";
 /// Metric holding a process's resident memory, in bytes.
 pub const MEMORY_METRIC: &str = "process_memory_bytes";
+/// Counter of an instance's CFS periods, for the throttled column.
+pub const PERIODS_METRIC: &str = crate::mayo::collector::CPU_PERIODS_METRIC;
+/// Counter of an instance's throttled CFS periods.
+pub const THROTTLED_PERIODS_METRIC: &str = crate::mayo::collector::CPU_THROTTLED_PERIODS_METRIC;
 
 /// How far back a node looks for a workload's latest sample.
 pub const USAGE_WINDOW_SECS: u64 = 120;
@@ -33,6 +38,10 @@ pub struct TopRow {
     pub cpu_percent: Option<f64>,
     /// Latest resident memory in bytes; `None` before the first sample.
     pub memory_bytes: Option<u64>,
+    /// Percent of the instance's CFS periods throttled between its two
+    /// newest samples; `None` without two samples or without a cgroup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_throttled_percent: Option<f64>,
     /// For a job row: how many of its tasks run on this node now. A job
     /// row stands for every running attempt of one definition and profile
     /// on the node, never one row per task.
@@ -56,11 +65,65 @@ pub struct Usage {
     pub cpu_percent: Option<f64>,
     /// Latest `process_memory_bytes`.
     pub memory_bytes: Option<u64>,
+    /// Percent of CFS periods throttled between the two newest samples of
+    /// the period counters.
+    pub cpu_throttled_percent: Option<f64>,
+}
+
+/// A counter's two newest samples, newest first, by timestamp.
+#[derive(Debug, Clone, Copy, Default)]
+struct NewestTwo {
+    newest: Option<(u64, f64)>,
+    before: Option<(u64, f64)>,
+}
+
+impl NewestTwo {
+    fn offer(&mut self, timestamp: u64, value: f64) {
+        match self.newest {
+            Some((at, _)) if timestamp == at => {}
+            Some((at, _)) if timestamp < at => {
+                if self
+                    .before
+                    .is_none_or(|(before_at, _)| timestamp > before_at)
+                {
+                    self.before = Some((timestamp, value));
+                }
+            }
+            _ => {
+                self.before = self.newest;
+                self.newest = Some((timestamp, value));
+            }
+        }
+    }
+
+    /// The increase between the two samples, if both are there and the
+    /// counter didn't reset between them.
+    fn increase(&self) -> Option<(u64, u64, f64)> {
+        let ((at, value), (before_at, before)) = (self.newest?, self.before?);
+        (value >= before).then_some((before_at, at, value - before))
+    }
+}
+
+/// Percent of periods throttled between the two newest samples of both
+/// counters, when they cover the same interval. No periods in it means no
+/// throttling.
+fn throttled_percent(periods: &NewestTwo, throttled: &NewestTwo) -> Option<f64> {
+    let (periods_from, periods_to, periods) = periods.increase()?;
+    let (throttled_from, throttled_to, throttled) = throttled.increase()?;
+    if (periods_from, periods_to) != (throttled_from, throttled_to) {
+        return None;
+    }
+    if periods == 0.0 {
+        return Some(0.0);
+    }
+    Some((throttled / periods * 100.0).min(100.0))
 }
 
 /// Reduce `(timestamp, metric, labels JSON, value)` rows to the latest sample
-/// of each metric per `(app label, pid)`.
+/// of each metric per `(app label, pid)`, and the throttled percent over the
+/// newest interval of the period counters.
 pub fn latest_usage(rows: &[(u64, String, String, f64)]) -> HashMap<(String, u32), Usage> {
+    let mut counters: HashMap<(String, u32), (NewestTwo, NewestTwo)> = HashMap::new();
     let mut latest: HashMap<(String, u32), (u64, u64, Usage)> = HashMap::new();
     for (timestamp, metric, labels, value) in rows {
         let Ok(labels) = serde_json::from_str::<BTreeMap<String, String>>(labels) else {
@@ -72,6 +135,16 @@ pub fn latest_usage(rows: &[(u64, String, String, f64)]) -> HashMap<(String, u32
         ) else {
             continue;
         };
+        if metric == PERIODS_METRIC || metric == THROTTLED_PERIODS_METRIC {
+            let (periods, throttled) = counters.entry((app.clone(), pid)).or_default();
+            let counter = if metric == PERIODS_METRIC {
+                periods
+            } else {
+                throttled
+            };
+            counter.offer(*timestamp, *value);
+            continue;
+        }
         let entry = latest.entry((app.clone(), pid)).or_default();
         let (cpu_at, memory_at, usage) = entry;
         match metric.as_str() {
@@ -85,6 +158,10 @@ pub fn latest_usage(rows: &[(u64, String, String, f64)]) -> HashMap<(String, u32
             }
             _ => {}
         }
+    }
+    for (key, (periods, throttled)) in counters {
+        let usage = &mut latest.entry(key).or_default().2;
+        usage.cpu_throttled_percent = throttled_percent(&periods, &throttled);
     }
     latest
         .into_iter()
@@ -113,6 +190,7 @@ pub fn node_rows(
                 instance,
                 cpu_percent: sample.cpu_percent,
                 memory_bytes: sample.memory_bytes,
+                cpu_throttled_percent: sample.cpu_throttled_percent,
                 tasks: None,
             }
         })
@@ -169,6 +247,7 @@ pub fn add_job_rows(
             },
             cpu_percent: sample.cpu_percent,
             memory_bytes: sample.memory_bytes,
+            cpu_throttled_percent: None,
             tasks: Some(tasks),
         });
     }
@@ -226,9 +305,71 @@ mod tests {
             Usage {
                 cpu_percent: Some(40.0),
                 memory_bytes: Some(2048),
+                cpu_throttled_percent: None,
             }
         );
         assert_eq!(usage.len(), 1);
+    }
+
+    fn counter(timestamp: u64, metric: &str, value: f64) -> (u64, String, String, f64) {
+        (
+            timestamp,
+            metric.to_string(),
+            labels("default/web", 7),
+            value,
+        )
+    }
+
+    /// #2847: throttled % is the share of CFS periods throttled between the
+    /// two newest samples of the period counters, not since the start.
+    #[test]
+    fn throttled_percent_is_the_share_of_periods_throttled_between_the_last_two_samples() {
+        let usage = latest_usage(&[
+            counter(10, PERIODS_METRIC, 1000.0),
+            counter(10, THROTTLED_PERIODS_METRIC, 900.0),
+            counter(20, PERIODS_METRIC, 1100.0),
+            counter(20, THROTTLED_PERIODS_METRIC, 900.0),
+            counter(30, PERIODS_METRIC, 1200.0),
+            counter(30, THROTTLED_PERIODS_METRIC, 925.0),
+        ]);
+        let usage = usage[&("default/web".to_string(), 7)];
+        assert_eq!(usage.cpu_throttled_percent, Some(25.0));
+    }
+
+    /// One sample has no interval; a group that ran no periods (idle, or
+    /// with no CPU limit) was throttled in none of them.
+    #[test]
+    fn throttled_percent_needs_two_samples_and_reads_zero_without_periods() {
+        let one = latest_usage(&[
+            counter(10, PERIODS_METRIC, 100.0),
+            counter(10, THROTTLED_PERIODS_METRIC, 10.0),
+        ]);
+        assert_eq!(
+            one[&("default/web".to_string(), 7)].cpu_throttled_percent,
+            None
+        );
+        let idle = latest_usage(&[
+            counter(10, PERIODS_METRIC, 0.0),
+            counter(10, THROTTLED_PERIODS_METRIC, 0.0),
+            counter(20, PERIODS_METRIC, 0.0),
+            counter(20, THROTTLED_PERIODS_METRIC, 0.0),
+        ]);
+        assert_eq!(
+            idle[&("default/web".to_string(), 7)].cpu_throttled_percent,
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn rows_carry_their_throttled_percent() {
+        let usage = latest_usage(&[
+            counter(10, PERIODS_METRIC, 0.0),
+            counter(10, THROTTLED_PERIODS_METRIC, 0.0),
+            counter(20, PERIODS_METRIC, 100.0),
+            counter(20, THROTTLED_PERIODS_METRIC, 40.0),
+        ]);
+        let rows = node_rows("node-2", vec![status("default__web-0", Some(7))], &usage);
+        assert_eq!(rows[0].cpu_throttled_percent, Some(40.0));
     }
 
     fn job(definition: &str, profile: &str) -> crate::mayo::job_metrics::JobLabels {

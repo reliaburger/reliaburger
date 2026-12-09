@@ -128,7 +128,13 @@ mod tests {
         })
     }
 
-    async fn completion_case(state: &'static str) -> Result<(), String> {
+    /// A deadline for a case that must pass: its requests cross HTTP, which
+    /// a loaded host can slow past a sub-second budget (#2801).
+    const PASSING_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// Run the completion case against a mock that reports the job `state`,
+    /// on a case deadline of `timeout`.
+    async fn completion_case(state: &'static str, timeout: Duration) -> Result<(), String> {
         let router = axum::Router::new()
             .route(
                 "/v1/apply",
@@ -149,7 +155,6 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let timeout = Duration::from_millis(150);
         let context = TestContext {
             client: crate::relish::client::BunClient::new_with_token(
                 &format!("http://{address}"),
@@ -166,7 +171,7 @@ mod tests {
             peer: None,
         };
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            timeout + Duration::from_secs(30),
             job_runs_to_completion_and_reports_exit(context),
         )
         .await
@@ -178,18 +183,26 @@ mod tests {
 
     #[tokio::test]
     async fn completion_case_requires_an_observed_zero_exit() {
+        // The two that must fail keep short deadlines: failing sooner on a
+        // slow host doesn't change their verdict.
         assert!(
-            completion_case("running").await.is_err(),
+            completion_case("running", Duration::from_millis(150))
+                .await
+                .is_err(),
             "an unfinished run passed the catalogue"
         );
         assert!(
-            completion_case("failed").await.is_err(),
+            completion_case("failed", Duration::from_millis(150))
+                .await
+                .is_err(),
             "failed job passed the catalogue"
         );
-        completion_case("stopped").await.unwrap();
+        completion_case("stopped", PASSING_DEADLINE).await.unwrap();
     }
 
-    async fn logs_case(publish_after: usize) -> Result<(), String> {
+    /// Run the logs case against a mock that publishes the job's output
+    /// from its `publish_after`th read, on a case deadline of `timeout`.
+    async fn logs_case(publish_after: usize, timeout: Duration) -> Result<(), String> {
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -241,7 +254,6 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let timeout = Duration::from_millis(350);
         let context = TestContext {
             client: crate::relish::client::BunClient::new_with_token(
                 &format!("http://{address}"),
@@ -258,7 +270,7 @@ mod tests {
             peer: None,
         };
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            timeout + Duration::from_secs(30),
             job_logs_are_retrievable_after_completion(context),
         )
         .await
@@ -270,11 +282,17 @@ mod tests {
 
     #[tokio::test]
     async fn logs_case_waits_for_publication_after_job_exit() {
-        logs_case(1).await.unwrap();
+        logs_case(1, PASSING_DEADLINE).await.unwrap();
     }
 
     #[tokio::test]
     async fn logs_case_keeps_missing_output_as_failure_at_its_deadline() {
-        assert!(logs_case(usize::MAX).await.is_err());
+        // Missing output fails at the deadline, so a short one keeps the
+        // test quick.
+        assert!(
+            logs_case(usize::MAX, Duration::from_millis(350))
+                .await
+                .is_err()
+        );
     }
 }

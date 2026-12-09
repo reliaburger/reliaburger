@@ -94,6 +94,9 @@ pub struct BuildContext {
     pub history_target: Option<AppSpec>,
     /// For a `clear_fault`, the fault, as the nodes listed it.
     pub fault: Option<FaultTarget>,
+    /// The building node's `[security] spec_redaction`: what the diff
+    /// hides (#2861).
+    pub spec_redaction: crate::bun::spec_read::SpecRedaction,
 }
 
 /// The longest idempotency key, in bytes.
@@ -129,6 +132,7 @@ pub fn build_with_history(
     let context = BuildContext {
         history_target: history_target.cloned(),
         fault: None,
+        spec_redaction: Default::default(),
     };
     build_with_context(desired, request, author, now_unix_ms, fill, &context)
 }
@@ -216,7 +220,7 @@ pub fn build_with_context(
     }
     let reversibility = reversibility_of(kind, &changes);
     let blast_radius = blast_radius(desired, &changes);
-    let diff = field_diff(&changes);
+    let diff = field_diff(&changes, context.spec_redaction);
     let summary = summary(kind, &changes, &blast_radius, reversibility);
     let undo = UndoPlan {
         command: None,
@@ -745,9 +749,16 @@ pub fn blast_radius(desired: &DesiredState, changes: &[AppChange]) -> BlastRadiu
     radius
 }
 
-/// The field-by-field diff, through `relish diff`'s flattening, with every
-/// value redacted and a secret's shown as `(secret)`.
-fn field_diff(changes: &[AppChange]) -> Vec<FieldChange> {
+/// The field-by-field diff, through `relish diff`'s flattening. The paths
+/// that changed come from the specs as they are; the values shown come
+/// from the same specs redacted by the spec read's rule under `mode`
+/// (#2861), so a secret in an env, a sidecar, an init container, a config
+/// file or a command never reaches the diff. A field whose value that rule
+/// hid reads `(secret)`.
+fn field_diff(
+    changes: &[AppChange],
+    mode: crate::bun::spec_read::SpecRedaction,
+) -> Vec<FieldChange> {
     let mut diff = Vec::new();
     for change in changes {
         let app = change.app.to_string();
@@ -766,22 +777,20 @@ fn field_diff(changes: &[AppChange]) -> Vec<FieldChange> {
                 to: None,
             }),
             (Some(old), Some(new)) => {
+                let old_shown = RedactedSpec::new(old, mode);
+                let new_shown = RedactedSpec::new(new, mode);
                 for field in crate::relish::diff::diff_app_specs(old, new) {
-                    let secret = secret_field(old, &field.path) || secret_field(new, &field.path);
-                    let shown = |value: Option<String>| {
-                        value.map(|value| {
-                            if secret {
-                                "(secret)".to_string()
-                            } else {
-                                crate::redact::redact_secrets(&value)
-                            }
-                        })
-                    };
                     diff.push(FieldChange {
                         app: app.clone(),
+                        from: field
+                            .old
+                            .as_ref()
+                            .and_then(|_| old_shown.value(&field.path)),
+                        to: field
+                            .new
+                            .as_ref()
+                            .and_then(|_| new_shown.value(&field.path)),
                         field: field.path,
-                        from: shown(field.old),
-                        to: shown(field.new),
                     });
                 }
             }
@@ -799,15 +808,39 @@ fn field_diff(changes: &[AppChange]) -> Vec<FieldChange> {
     diff
 }
 
-/// Whether `path` is an environment variable whose value is a secret.
-fn secret_field(spec: &AppSpec, path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("env.") else {
-        return false;
-    };
-    let key = rest.split('.').next().unwrap_or(rest);
-    spec.env
-        .get(key)
-        .is_some_and(|value| !matches!(value, crate::config::types::EnvValue::Plain(_)))
+/// One spec redacted by the spec read's rule, flattened the way `relish
+/// diff` flattens it, with the fields the rule hid.
+struct RedactedSpec {
+    flat: std::collections::BTreeMap<String, String>,
+    hidden: BTreeSet<String>,
+}
+
+impl RedactedSpec {
+    fn new(spec: &AppSpec, mode: crate::bun::spec_read::SpecRedaction) -> Self {
+        let mut redactions = crate::bun::spec_read::Redactions::default();
+        let redacted = crate::bun::spec_read::redact_spec(spec, "spec", mode, &mut redactions);
+        let hidden = redactions
+            .paths
+            .iter()
+            .filter_map(|path| path.strip_prefix("spec.").map(str::to_string))
+            .collect();
+        Self {
+            flat: crate::relish::diff::flatten_spec(&redacted),
+            hidden,
+        }
+    }
+
+    /// The value shown for `path`: `(secret)` when the rule hid it,
+    /// otherwise the redacted spec's value with any secret the text rules
+    /// still recognise taken out.
+    fn value(&self, path: &str) -> Option<String> {
+        if self.hidden.contains(path) {
+            return Some("(secret)".to_string());
+        }
+        self.flat
+            .get(path)
+            .map(|value| crate::redact::redact_secrets(value))
+    }
 }
 
 /// How a summary names each end of a change between two specs, `before`

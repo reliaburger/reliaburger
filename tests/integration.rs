@@ -999,6 +999,100 @@ async fn kill_fault_actually_kills_the_instance() {
     );
 }
 
+/// #2841, #2842, #2843: a fault on an app is on that app's own `wtf`
+/// findings, scoped or not, with who injected it and when, and a scoped
+/// diagnosis of another app leaves it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wtf_puts_a_kill_on_the_app_it_hit_and_only_there() {
+    use reliaburger::relish::wtf;
+    use reliaburger::smoker::types::{FaultRequest, FaultType};
+
+    let harness = TestHarness::start().await;
+    // Two replicas, so the replica-minimum rail lets one be killed.
+    let config = Config::parse(
+        r#"
+        [app.victim]
+        script = "exec sleep 600"
+        replicas = 2
+
+        [app.bystander]
+        script = "exec sleep 600"
+    "#,
+    )
+    .unwrap();
+    harness.client.apply(&config).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let running = harness
+            .client
+            .status()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|status| status.pid.is_some())
+            .count();
+        if running == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "three instances never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let fault = FaultRequest {
+        workload: Default::default(),
+        task_index: None,
+        fault_type: FaultType::Kill { count: 1 },
+        target_service: "victim".into(),
+        namespace: None,
+        target_instance: None,
+        target_node: None,
+        duration: Duration::from_secs(5),
+        injected_by: "test".into(),
+        reason: Some("wtf link test".into()),
+        include_leader: false,
+        override_safety: false,
+        acknowledged: true,
+    };
+    let injected = harness.client.inject_fault(&fault).await.unwrap();
+
+    // A kill stays listed for ten seconds, long enough to ask twice.
+    let inputs = wtf::collect(&harness.client, Some("victim")).await.unwrap();
+    let observed = inputs.cluster.faults.value().expect("fault evidence");
+    assert_eq!(observed[0].reason.as_deref(), Some("wtf link test"));
+    assert!(observed[0].started_at.is_some(), "{observed:?}");
+    let report = wtf::diagnose(&inputs);
+    let on_app = report
+        .warnings
+        .iter()
+        .find(|finding| finding.id == "fault-on-app")
+        .unwrap_or_else(|| panic!("no fault-on-app finding: {report:#?}"));
+    assert_eq!(on_app.affected_resource, "app.victim/default");
+    assert!(
+        on_app.title.starts_with(&format!(
+            "victim's instances were killed by fault {}, injected by ",
+            injected.id
+        )),
+        "{}",
+        on_app.title
+    );
+
+    let elsewhere = wtf::diagnose(
+        &wtf::collect(&harness.client, Some("bystander"))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        elsewhere
+            .warnings
+            .iter()
+            .all(|finding| finding.id != "active-faults" && finding.id != "fault-on-app"),
+        "{elsewhere:#?}"
+    );
+}
+
 /// L14: eBPF-only network faults are rejected honestly when eBPF isn't
 /// loaded, instead of being recorded as active while injecting nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -848,6 +848,57 @@ The `Ok(())` pattern matters. `changed()` returns an error once the sender is go
 
 The tick stays for what the replica doesn't announce. A node with no Raft seat reads the leader's view, and the CRL and trust set still ride the same tick. With the fix, the same timing shows a fresh token accepted on both followers within milliseconds of the leader. It closes the revoke gap on every other node too. A revoked token used to keep working on them for up to five seconds after `relish token revoke` said it was gone.
 
+### Cut off, not invalid
+
+The refresh fixed the healthy followers. It couldn't fix the partitioned one, and the 0.3.6 benchmark pass showed what that costs (#2822). The gym cuts one voter off from the council with Smoker's council partition, then creates the solver's token. Raft traffic to the cut-off node is blocked, but its API still answers. So `relish agent context`, which asks every node directly with the solver's token, got `401 invalid token` from that node, thirteen times over. No relay was involved: the 401 came from the cut-off node itself, because its token list stopped at the moment of the cut. A 401 says "your credential is wrong". The credential was fine; the node just couldn't know about it.
+
+We didn't make the node ask the leader about tokens it doesn't know. It can't reach the leader, which is the whole problem, and a round trip on every unknown bearer would hand anyone with a bad token a cheap way to make the API do work. The node already knows when it has lost touch, so it says that instead. `authenticate` used to return `(StatusCode, String)` straight away, which threw away *why* it refused. Now it keeps the reason in a small enum until the middleware decides what to answer:
+
+```rust
+enum TokenRefusal {
+    Invalid,  // not shaped like a token, or a reserved name
+    Unknown,  // shaped like one, and not in this node's list
+    Expired,
+    Rotated,
+}
+```
+
+Only `Unknown` depends on the list being current. A malformed bearer, an expired token and a rotated-out secret get the same 401 whatever the council does, so they keep it. For `Unknown`, the middleware asks the node's council seat:
+
+```rust
+fn refuse_token(state: &AuthState, refusal: TokenRefusal) -> Response {
+    if refusal == TokenRefusal::Unknown
+        && let Some(council) = &state.council
+        && let Some(silent_for) = council.out_of_touch_for()
+    {
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE, OUT_OF_TOUCH_MESSAGE).into_response();
+        response.extensions_mut().insert(RefusalReason::Unverifiable);
+        response.extensions_mut().insert(CouncilSilence(silent_for));
+        return response;
+    }
+    refusal.response().into_response()
+}
+```
+
+That's the let chain again, three conditions deep. The second binds `council` and the third uses it, and the body runs only if all three hold. The function is synchronous: `out_of_touch_for` reads only `watch` channels, so an unknown bearer never waits on a lock.
+
+The message is a fixed string. An early version said how many seconds the node had been cut off, and a security review pointed out that this told an unauthenticated caller the partition's timing. The duration goes into the response's *extensions* instead: a typed map on every axum request and response, keyed by type, which middleware uses to pass values along without touching the body or the headers. The audit layer, which sits outside the auth layer, reads both values back. Before this change it recorded only 401s and 403s, so the first version's 503 left no record and slipped past the refusal limiter. Spraying guessed tokens at a cut-off node would have gone unaudited exactly when the cluster was degraded. Now `RefusalReason::is_refusal` counts the 503 when it carries `Unverifiable`, and the record says `unverifiable` with a `council_silence_seconds` detail. A 503 from a handler, such as a leader that can't prove it leads, carries no such marker and isn't counted as a refusal.
+
+What does "out of touch" mean? For a follower or learner, it means no AppendEntries from a leader for two election timeouts, four seconds by default. Heartbeats are AppendEntries, and they come every 150 ms, so a healthy follower never gets close. The transport already noted the first AppendEntries for the return hold (Chapter 2), as a `watch::Sender<bool>`. Now it also keeps the time of the latest one:
+
+```rust
+self.latest.send_if_modified(|latest| {
+    *latest = Instant::now();
+    false
+});
+```
+
+Returning `false` from `send_if_modified` stores the new value without waking anyone. Nothing waits on this time; the middleware reads it only when it has to refuse a token. So twenty heartbeats a second cost twenty stores and no wake-ups. The check takes no lock the state machine holds. Whether the node's tokens come from its own replica is read from the replica's published token list, the same `watch` the refresh waits on, so an unknown bearer never queues behind a long apply or a snapshot write. A leader is out of touch when its quorum hasn't answered for the same window (openraft's `millis_since_quorum_ack`). A node with no Raft seat gets its tokens from the leader's view, so it's out of touch once that copy is more than 15 seconds old, three missed fetches.
+
+None of this accepts anything new. A token the list doesn't hold is refused either way; only the status and the reason change. What we kept, and want to be honest about, is the other side. A token the cut-off node's list *does* hold still works there, with no staleness bound. So a token revoked after the cut keeps working on that node until it rejoins. Refusing every token on a partitioned node would close that gap. It would also turn a network fault into an outage of every read on that node, which is when an operator most needs to read it.
+
+`a_partitioned_node_says_it_cant_verify_a_token_created_since_the_cut` in `tests/suite/api_tokens.rs` is the gym scenario in miniature. It cuts the follower off with the in-memory router's `partition`, waits until the node says it's out of touch, creates a token on the leader, and checks for a 503 naming the partition from the follower, a 200 from the leader, and a 200 on the follower for the admin token it already held. We ran it before the middleware asked the council, and it failed with the 401 the gym saw. `an_invalid_token_is_still_a_401_where_the_node_can_tell` keeps us from overcorrecting: an unknown token on a node that's in touch, and a malformed one on a node that isn't, both stay 401. In `src/council/node.rs`, `a_follower_cut_off_from_the_council_says_it_is_out_of_touch` checks the signal on its own: the cut-off follower reports its silence once the window passes, and the leader, still answered by the third voter, doesn't. In `src/bun/api/audit_tests.rs`, `an_unverifiable_token_on_a_node_out_of_touch_is_audited` backdates a seatless node's leader view by a minute, then checks that the 503 writes an `unverifiable` record with the silence in it, and that a burst of thirty is limited like a burst of 401s. One older test changed its expectation: a revoked token on a lagging learner, two seconds after the cut, is now refused with 503 rather than 401. It's still refused. That node revoked the token itself, so it does know the token is gone, and a 401 would be more precise. A local list of tokens revoked through each node would fix that. We didn't add one, since the answer is still a refusal, and the message doesn't promise that a retry will work.
+
 ### A default lifetime, except for Admins
 
 Until now a token without `--ttl-days` lived forever, and forever is the default people actually get. Deployer and ReadOnly tokens now get 90 days unless you pass `--ttl-days` or, deliberately, `--no-expiry`. The leader reads the default from its own `[security.tokens] default_ttl`, whichever node you asked.
@@ -1930,6 +1981,29 @@ The cluster root stays fixed across a `replace`. Its fingerprint names the clust
 
 Can you see the gap in the workload story? The new Workload CA signs from the moment the rotation begins, but a peer only trusts it after its own next rotation, up to thirty minutes later. Nodes have the same gap, measured in seconds (the refresh interval). Closing it means trusting a new CA before anything signs with it, and that belongs to the operator-facing rotation flow, where the council can wait until every node has acknowledged the new set.
 
+The gap had a twin at the other end, and the 8-hour soak rehearsal found it ([#2758](https://github.com/reliaburger/reliaburger/issues/2758)). The soak finalises its Workload CA rotation once the hour of the retiring CA's last leaves is up, then reads every workload's `ca.pem`. Twenty of 321 reads still named the retired CA, on all three nodes, check after check. Those workloads had renewed a few minutes before the finalise, while both CAs were trusted, so their bundles held both and weren't due again for half an hour. A retired CA that a workload still trusts is exactly what finalise is meant to end.
+
+Both ends have the same cause: a workload's trust only changes when its leaf does. So Bun now treats a changed trust set as a reason to renew. On every health tick it builds the bundle a workload issued now would get, from its view of the council's security state:
+
+```rust
+pub(super) async fn workload_trust_bundle(&self) -> Option<String> {
+    let council = self.cluster.as_ref()?.council.as_ref()?;
+    let state = council.security_state().await;
+    let bundle = crate::sesame::trust::workload_ca_bundle(&state);
+    (!bundle.is_empty()).then(|| crate::sesame::identity::ca_bundle_pem(&bundle))
+}
+```
+
+The `?` after `as_ref()` works on `Option` the way it does on `Result`: if there's no cluster, or no council, the function returns `None` there and then. `bool::then` turns `true` into `Some(...)` of the closure's value and `false` into `None`, so an empty bundle (a council not seeded yet) means "nothing to judge by". `check_identity_rotation` then renews any identity that isn't due yet but whose `ca.pem` differs from that bundle, through the same signing path as an ordinary rotation. Comparing the PEM text is enough, because the leader builds each workload's bundle with the same function, in the same order.
+
+That closes the gap at begin too: every workload soon holds a leaf from the new CA and trusts both. It isn't free. Each signing costs the leader a confirmed read of its state, a Raft write to allocate the serial and an ECDSA signature, and a rotation asks for one per running instance on every node at once. Done naively, all of them land in the same tick, every identity in the cluster ends up issued in the same second, and the half-hourly rotations after that stay in lockstep. Worse, a node whose view of the security state stopped refreshing, or whose identity files couldn't be written, would see the mismatch on every tick and re-sign every instance every second, for ever.
+
+So a `BundleRenewals` map on the agent decides when a mismatched identity's turn comes. The first time it sees the mismatch, it gives the instance an offset into a one-minute window, from a hash of the instance id, so the same instance gets the same slot on every tick and different instances spread across the minute. An identity younger than a minute waits: it was issued against a state this node hasn't caught up with yet, or it is the renewal for this very mismatch. And after a renewal, the same instance isn't renewed for a mismatch again for five minutes. A stuck view then costs one signing per instance every five minutes, not every second. Once the bundle matches, the instance is forgotten.
+
+The hash comes from `std::collections::hash_map::DefaultHasher::new()`. A `HashMap` normally seeds its hasher randomly per map, to resist collision attacks, but `DefaultHasher::new()` uses fixed keys, so the same id hashes to the same offset for the life of the process, which is all we need.
+
+The agent's tests cover each part. `identity_whose_ca_bundle_the_council_no_longer_trusts_is_renewed` gives an identity a two-CA bundle, and checks that a tick renews it only once the council's bundle has dropped the retiring CA, and only once while the mismatch lasts. `bundle_renewals_are_spread_over_a_minute_and_retried_after_five` checks the spread and the retry, and `a_bundle_mismatch_waits_until_the_identity_is_a_minute_old` the age rule. The test the whole fix leans on is `the_trust_bundle_bun_compares_with_is_the_one_the_leader_signs_with`. It has a real leader sign an identity through the agent's own signing path before a Workload CA rotation, after its begin and after its finalise, and checks the bundle Bun compares with is the one the leader handed out each time. If those two ever drifted apart, every identity would look out of date on every tick.
+
 ### The tests
 
 `tests/suite/ca_trust_rotation.rs` runs real TLS handshakes over an in-memory pipe, through the same live builders Bun uses:
@@ -2078,7 +2152,54 @@ We first tried 421 Misdirected Request ("this connection can't answer that, anot
 
 The middleware reads both things it needs, whether the node is retired and the trust set, from one `read_desired` call, then checks the signatures after the read has returned, so it doesn't hold the state machine's lock while it verifies them.
 
-`a_connection_pooled_before_a_renewal_is_replaced_once_its_node_ca_is_retired` in `tests/suite/node_renewal.rs` reproduces this below the cluster: the real API router behind `serve_router_over_tls`, a node's pooled cluster client, a renewal, and a finalise. Before the fix, every poll after finalise answered 403. The cluster test now polls the leader from every node through Bun's pooled client throughout the rotation, and fails if any node goes more than two polls without an answer.
+`a_connection_pooled_before_a_renewal_is_replaced_once_its_node_ca_is_retired` in `tests/suite/node_renewal.rs` reproduces this below the cluster: the real API router behind `serve_router_over_tls`, a node's pooled cluster client, a renewal, and a finalise. Before the fix, every poll after finalise answered 403.
+
+### One connection is never just one
+
+That fix held through the fast soak passes. The 8-hour rehearsal found what it missed. The soak's job checker asks about six job runs at once, and it asks the first node, a follower, which forwards each request to the leader. The soak finalised a Node CA rotation 22 seconds after starting it, and before its next check, all six of those requests came back 403. Every node logged 403s from the leader in the second of the finalise. The checker doesn't retry a 403, since a refusal is an answer, so the run failed.
+
+Can you see why? A pool doesn't hold one connection per peer. It holds one per request that was in flight at the same time, because HTTP/1.1 sends one request at a time on a connection. Six concurrent forwards meant six pooled connections to the leader, every one of them opened before the follower renewed. `Connection: close` retires a connection only after it has refused a request, so after finalise each of the six refused exactly one: all six of the follower's next requests. The follower relayed each 403, faithfully, to its caller. Placement polls go through the same pool, one every two seconds, so in a quieter moment they use up the stale connections first. That's most likely how the fast passes got away with it.
+
+So the client had to stop sending requests with the old leaf after all. `reqwest` still has no call that empties a pool, but it doesn't need one: a new `Client` comes with a new, empty pool. `ClusterHttp`, the bundle of scheme, client and service token that every node-to-node call goes through, now has a constructor that follows the node's live identity:
+
+```rust
+#[derive(Clone)]
+enum Clients {
+    /// One client for the life of the value.
+    Fixed(Client),
+    /// A client rebuilt from the live identity each time its leaf changes.
+    Live(Arc<LiveClient>),
+}
+
+struct LiveClient {
+    identity: LiveNodeIdentity,
+    crl: CrlHandle,
+    built: Mutex<(SerialNumber, Client)>,
+}
+
+impl LiveClient {
+    fn client(&self) -> Client {
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        let serial = self.identity.snapshot().serial;
+        if built.0 != serial {
+            match build_live_cluster_http_client(&self.identity, self.crl.clone(), None) {
+                Ok(client) => built.1 = client,
+                Err(error) => diag!("cluster http: kept the previous client after a leaf renewal: {error}"),
+            }
+            built.0 = serial;
+        }
+        built.1.clone()
+    }
+}
+```
+
+`LiveClient` remembers which leaf, by serial, it built its client for. When a renewal has moved the identity on, the next caller builds a new client and swaps it in. `ClusterHttp::client()` used to return `&Client`, a borrow of the one client it held, and now it returns a `Client` by value. That's cheap: a `reqwest::Client` is a handle around an `Arc`, so cloning one copies a pointer and bumps a count, and every clone shares the same pool. It also means the old pool doesn't vanish under a request using it. A request in flight holds its own clone, and the old pool, with its stale connections, is freed when the last clone is dropped.
+
+The serial is read after the lock is taken, not before. Read before, a caller that saw the old serial could wait for the lock while another caller built the new client, then find the serials differ and build again, throwing away a pool already in use. Two smaller Rust points. The lock is a `std::sync::Mutex`, not tokio's, because `client()` is a plain synchronous function and the lock is never held across an `.await`. And `lock()` returns a `Result`: if a thread panicked while holding a standard mutex, the mutex is *poisoned*, and `lock()` returns `Err(PoisonError)`. A pair of a serial and a client can't be left half-written, so `PoisonError::into_inner` takes the guard anyway instead of passing the panic on.
+
+The catch is that a caller has to ask for the client per request. The placement reconciler used to take one at startup and keep it for its whole life, along with its pool, so its retirer now borrows the `ClusterHttp` instead. Bun's cluster client and its registry forwarder, which had been sending the `registry leader refused proposal: 403` lines in the same second, both use `ClusterHttp::live`. The server's 403 with `Connection: close` stays, as the backstop for a client we haven't thought of.
+
+`no_request_is_refused_after_finalise_when_the_pool_outlived_a_renewal` in `tests/suite/node_renewal.rs` sends six polls at once before the renewal, after it and after finalise, through a live `ClusterHttp` and through a client built once, the way Bun's was. The live one must get six 200s every time. The one built once must get at least one 403 after finalise; if it didn't, the test's setup would have left no stale connection behind, and the first assertion would prove nothing. The cluster test now polls the leader from every node through `ClusterHttp::live`, four requests at a time, throughout the rotation, and fails if a single poll is refused.
 
 Four things went into the Raft log, the snapshot and a node-to-node body (`PendingIntermediate`, `trust_generation`, two `RaftRequest` variants and the acknowledgement), so the protocol and state generations in `src/compatibility.rs` went up by one each.
 

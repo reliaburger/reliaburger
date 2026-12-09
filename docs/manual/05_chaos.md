@@ -23,6 +23,9 @@ relish fault node-pressure node-03 --cpu 80% --memory 90% --acknowledge
 
 Workload faults take `--namespace` (default `default`), `--instance` to hit
 one instance, `--duration` and `--reason`, which is recorded with the fault.
+Every fault command takes `--reason`, up to 256 characters. Give one: whoever
+finds the fault later, an on-call engineer or an agent, reads it in
+`relish fault list` and in the audit log.
 
 On runc a pause freezes every process in the container. Kill signals the
 instance's pid, as `relish apps NAME` shows it.
@@ -89,6 +92,40 @@ Every fault has a duration (default 10 minutes) and cleans up after itself:
 relish fault list
 relish fault clear          # or: relish fault clear <id>
 ```
+
+`relish fault list` shows each fault's node, namespace, target, when it
+started (UTC), how long it was asked to run, how long it has left and who
+injected it, with its reason on the line below. A kill shows `-` for its
+duration: it's instantaneous, and stays listed for ten seconds only so the
+replica rail counts it. The start time and the reason live in the fault's own
+record, not in the events ring, so a fault injected hours ago on a busy node
+still shows them. With `-o json` the same facts are fields:
+`started_at_unix_secs`, `duration_secs`, `reason` and `namespace`, each left
+out when there's nothing to say (a node fault has no namespace).
+
+The other places a fault shows say the same. `relish status`, the TUI and the
+dashboard's `faults` line name the soonest to expire, when it started, for how
+long and why:
+
+```text
+faults   1 active: delay 300ms from web on api (shop), started 10 m ago for 30 m, 20 m left ("game day")
+```
+
+`relish wtf` puts a fault on the app it affects, not only in its
+cluster-wide `active-faults` warning. Each app a fault acts on, as its target
+or as the caller `--from` limits it to, gets a `fault-on-app` warning that
+says what it does, who injected it, when and for how long:
+
+```text
+calls from web to api are delayed 300 ms by fault 4, injected by dana at 2026-12-09T07:00:00Z, for 30 m (20 m left)
+```
+
+An app finding the fault explains, such as a crash loop after a `kill` or the
+throttling a `cpu` fault causes, names the fault as its `cause` and says so
+in its details. `relish wtf --app web` keeps the faults on web and on its
+calls, and leaves the others out. The reason isn't in these sentences: it's
+the injector's own words, so `relish agent context` carries it wrapped as
+untrusted text (see `working-with-an-ai-agent`).
 
 `drop` and `partition` need the Linux eBPF connect hook. `delay` needs runc
 containers: it adds a `tc` netem qdisc to each caller container's own `eth0`,
