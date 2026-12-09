@@ -230,6 +230,38 @@ peak 18% past it. The settings that got there:
   The image is rebuilt and re-pinned; "The eager pool" below has the
   re-run.
 
+### The eager pool (9 December 2026, afternoon)
+
+web now keeps its whole pool open (`Web::keep_pool_full`), and the image
+is rebuilt and re-pinned (`sha256:f4555697…`). The re-run, one lab at a
+time, 60 s a step; the last column is db's refused connections over the
+sweep, from its summary lines:
+
+| Change | Reliaburger: 160 / 200 rps | k3s: 160 / 200 rps | db refused |
+|---|---|---|---|
+| V1 as shipped | **1,950** / 0 at 160 (the knee), 5,050 / 100% at 200 | **2,550** / 0 at 160, 5,050 / 100% at 200 | 0 / 0 |
+| V1 `POOL_SIZE=10` | 65.5 / 0, 67.5 / 0 | 64.5 / 0, 65.5 / 0 | 0 / 0 |
+| V1 `POOL_SIZE=13` | 64.5 / 0, 64.5 / 0 | 63.5 / 0, 63.5 / 0 | **292 / 181** |
+| V3 as shipped | 555 / 0, 5,050 / 100%; knee at 170 | collapsed at 150 after a host spell at 120 rps (75 s in), so not a platform result | 0 / 0 |
+
+- **`POOL_SIZE=13` now fails every time, through db's limit.** Each web
+  opens its 13 at start, db takes 24 and refuses the rest, and web retries
+  every second: 292 refusals in a five-minute sweep on Reliaburger, 181 on
+  k3s, whatever the load. Checkouts don't fail, because 200 rps needs
+  about six connections per web and each holds at least 11. So the run
+  fails `no collateral` (db refused connections during the peak test),
+  not `fixed`. That's how a real Postgres behaves when two pools ask for
+  more than `max_connections`: the app limps on, and everything else that
+  needs a connection is refused.
+- **V1's knee moved from 170 to 160 rps** on both labs (p99 1.95 s and
+  2.55 s at 160), still inside 160 ±10%; 150 holds on both (64.5 and 315
+  ms). A pool whose connections are all open and all recycled on the same
+  30 s clock has a little less to give than one opened as needed.
+- V3 holds 150 on Reliaburger (81.5 ms) and reaches 555 ms at 160, so its
+  knee is 160 to 170. The k3s sweep collapsed at 150 right after a host
+  spell, and a collapsed shop doesn't recover within the sweep; the
+  morning's k3s V3 sweep (knee 170) stands until a quiet re-run.
+
 ### Host spells
 
 Ten- to thirty-second spells of 400 ms to 2 s p99, with no errors, came
