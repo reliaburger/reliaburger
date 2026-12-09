@@ -75,7 +75,8 @@ pub const RULES: &[DecisionRule] = &[
         kind: DecisionKind::Placement,
         meaning: "the scheduler filtered the nodes that can run the app, then picked the one \
                   running the fewest of its replicas and, among those, the highest score: \
-                  bin-packing 50, preferred labels 20, image already cached 15, uptime 5",
+                  fit 50 (the emptiest node under the default `spread` strategy, the fullest \
+                  under `pack`), preferred labels 20, image already cached 15, uptime 5",
         evidence: &[
             (
                 "<instance>",

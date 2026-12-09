@@ -14,7 +14,9 @@ use super::filter::{
     WorkloadRequirements, filter_nodes, host_port_free, passes_filter, unplaced_reason,
 };
 use super::score::score_nodes;
-use super::types::{AppId, Placement, Resources, SchedulingDecision, UnplacedReason};
+use super::types::{
+    AppId, Placement, PlacementStrategy, Resources, SchedulingDecision, UnplacedReason,
+};
 
 /// Scheduling errors.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize, serde::Deserialize)]
@@ -71,12 +73,13 @@ impl std::fmt::Display for ReplicaChoice {
         let score = &self.score;
         write!(
             f,
-            "{}: {} of its replicas there, score {} (bin-pack {}, labels {}, image {}, uptime {}); \
+            "{}: {} of its replicas there, score {} ({} {}, labels {}, image {}, uptime {}); \
              {} nodes passed the filter",
             self.node,
             self.replicas_there,
             score.total(),
-            score.bin_pack,
+            score.strategy,
+            score.fit,
             score.preferred,
             score.image,
             score.stability,
@@ -210,9 +213,16 @@ impl Scheduler {
             .map(|p| parse_label_list(&p.preferred))
             .unwrap_or_default();
         let image = spec.image.as_deref();
+        let strategy = spec
+            .placement
+            .as_ref()
+            .map(|p| p.strategy)
+            .unwrap_or_default();
 
         match spec.replicas {
-            Replicas::Fixed(n) => self.schedule_fixed(app_id, n, &requirements, &preferred, image),
+            Replicas::Fixed(n) => {
+                self.schedule_fixed(app_id, n, &requirements, &preferred, image, strategy)
+            }
             Replicas::DaemonSet => self.schedule_daemon(app_id, &requirements),
         }
     }
@@ -225,6 +235,7 @@ impl Scheduler {
         requirements: &WorkloadRequirements,
         preferred_labels: &BTreeMap<String, String>,
         image: Option<&str>,
+        strategy: PlacementStrategy,
     ) -> Placed {
         // The count is user input, so nothing is sized from it: the vectors
         // grow with what's placed, never with what was asked for (#2368).
@@ -244,6 +255,7 @@ impl Scheduler {
                 preferred_labels,
                 &self.cluster,
                 image,
+                strategy,
             );
 
             // Phase 3: Select (fewest replicas, highest score, deterministic
@@ -270,6 +282,7 @@ impl Scheduler {
                     preferred_labels,
                     &self.cluster,
                     image,
+                    strategy,
                 ),
                 candidates: candidates.len(),
                 runner_up: scored
@@ -993,6 +1006,7 @@ mod tests {
         spec.placement = Some(PlacementSpec {
             required: vec!["gpu=a100".to_string()],
             preferred: vec![],
+            strategy: Default::default(),
         });
 
         let app = AppId::new("ml", "prod");
@@ -1036,6 +1050,7 @@ mod tests {
         spec.placement = Some(PlacementSpec {
             required: vec![],
             preferred: vec!["zone=us-east".to_string()],
+            strategy: Default::default(),
         });
 
         let app = AppId::new("web", "prod");
@@ -1067,8 +1082,9 @@ mod tests {
         assert!(matches!(result, Err(ScheduleError::NoEligibleNodes { .. })));
     }
 
+    /// With the pack opt-in, a new app goes to the fuller node.
     #[test]
-    fn schedule_bin_packs_onto_fuller_node() {
+    fn schedule_with_pack_bin_packs_onto_fuller_node() {
         let mut cluster = ClusterStateCache::new();
         // "full" already has 800m allocated — will be preferred for packing
         let mut full = node_state("full", 2000, 4096, BTreeMap::new());
@@ -1084,6 +1100,11 @@ mod tests {
             request: 200,
             limit: 400,
         });
+        spec.placement = Some(PlacementSpec {
+            required: vec![],
+            preferred: vec![],
+            strategy: PlacementStrategy::Pack,
+        });
 
         let app = AppId::new("web", "prod");
         let decision = scheduler.schedule_app(&app, &spec).unwrap();
@@ -1092,6 +1113,228 @@ mod tests {
             decision.placements[0].node_id,
             NodeId::new("full"),
             "should bin-pack onto the fuller node"
+        );
+    }
+
+    /// #2859: by default a new app goes to the emptier node.
+    #[test]
+    fn schedule_spreads_onto_emptier_node_by_default() {
+        let mut cluster = ClusterStateCache::new();
+        let mut full = node_state("a-full", 2000, 4096, BTreeMap::new());
+        full.allocated = Resources::new(800, 0, 0);
+        cluster.set_node(full);
+        cluster.set_node(node_state("b-empty", 2000, 4096, BTreeMap::new()));
+        let mut spec = default_spec();
+        spec.cpu = Some(ResourceRange {
+            request: 200,
+            limit: 400,
+        });
+
+        let decision = Scheduler::new(cluster)
+            .schedule_app(&AppId::new("web", "prod"), &spec)
+            .unwrap();
+
+        assert_eq!(decision.placements[0].node_id, NodeId::new("b-empty"));
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// Three equal, empty nodes of 4 cores and 8 GiB, like the lab #2859
+    /// measured on.
+    fn three_empty_lab_nodes() -> ClusterStateCache {
+        let mut cluster = ClusterStateCache::new();
+        for name in ["n1", "n2", "n3"] {
+            cluster.set_node(node_state(name, 4000, 8 * GIB, BTreeMap::new()));
+        }
+        cluster
+    }
+
+    /// Place `count` one-replica apps named `{prefix}{i}`, each with `spec`,
+    /// and count them per node.
+    fn place_one_replica_apps(
+        scheduler: &mut Scheduler,
+        prefix: &str,
+        count: usize,
+        spec: &AppSpec,
+    ) -> BTreeMap<String, u32> {
+        let mut per_node = BTreeMap::new();
+        for i in 0..count {
+            let app = AppId::new(&format!("{prefix}{i}"), "shop");
+            let decision = scheduler.schedule_app(&app, spec).unwrap();
+            *per_node
+                .entry(decision.placements[0].node_id.to_string())
+                .or_default() += 1;
+        }
+        per_node
+    }
+
+    /// #2859: twelve apps that request nothing went to one node, because
+    /// a zero request never made it fuller. Scored as a nominal request,
+    /// they spread.
+    #[test]
+    fn request_less_apps_spread_over_equal_nodes() {
+        let mut scheduler = Scheduler::new(three_empty_lab_nodes());
+        let fleet = default_spec();
+
+        let per_node = place_one_replica_apps(&mut scheduler, "fleet", 12, &fleet);
+
+        assert_eq!(per_node.len(), 3, "{per_node:?}");
+        assert!(per_node.values().all(|&n| n <= 5), "{per_node:?}");
+    }
+
+    /// #2859: the database that followed the fleet went to the node the
+    /// fleet had piled onto. It goes to one of the emptiest.
+    #[test]
+    fn a_database_after_the_fleet_goes_to_an_emptiest_node() {
+        let mut scheduler = Scheduler::new(three_empty_lab_nodes());
+        let per_node = place_one_replica_apps(&mut scheduler, "fleet", 12, &default_spec());
+        let mut db = default_spec();
+        db.cpu = Some(ResourceRange {
+            request: 500,
+            limit: 1000,
+        });
+
+        let decision = scheduler
+            .schedule_app(&AppId::new("db", "shop"), &db)
+            .unwrap();
+
+        let count = |node: &str| per_node.get(node).copied().unwrap_or(0);
+        let fewest = ["n1", "n2", "n3"].map(count).into_iter().min();
+        let chosen = decision.placements[0].node_id.to_string();
+        assert_eq!(
+            Some(count(&chosen)),
+            fewest,
+            "db on {chosen}, fleet {per_node:?}"
+        );
+    }
+
+    /// #2859: apps that state their requests spread too.
+    #[test]
+    fn apps_with_requests_spread_by_default() {
+        let mut scheduler = Scheduler::new(three_empty_lab_nodes());
+        let mut spec = default_spec();
+        spec.cpu = Some(ResourceRange {
+            request: 100,
+            limit: 200,
+        });
+        spec.memory = Some(ResourceRange {
+            request: 128 * 1024 * 1024,
+            limit: 256 * 1024 * 1024,
+        });
+
+        let per_node = place_one_replica_apps(&mut scheduler, "app", 9, &spec);
+
+        assert_eq!(
+            per_node.values().copied().collect::<Vec<_>>(),
+            [3, 3, 3],
+            "{per_node:?}"
+        );
+    }
+
+    /// With the pack opt-in the same nine apps share one node, as every app
+    /// did before #2859.
+    #[test]
+    fn apps_that_opt_into_pack_share_a_node() {
+        let mut scheduler = Scheduler::new(three_empty_lab_nodes());
+        let mut spec = default_spec();
+        spec.cpu = Some(ResourceRange {
+            request: 100,
+            limit: 200,
+        });
+        spec.placement = Some(PlacementSpec {
+            required: vec![],
+            preferred: vec![],
+            strategy: PlacementStrategy::Pack,
+        });
+
+        let per_node = place_one_replica_apps(&mut scheduler, "app", 9, &spec);
+
+        assert_eq!(per_node.len(), 1, "{per_node:?}");
+    }
+
+    /// Packing different apps never stacks one app's replicas: the replica
+    /// count is the first sort key whatever the strategy.
+    #[test]
+    fn one_apps_replicas_spread_under_either_strategy() {
+        for strategy in [PlacementStrategy::Spread, PlacementStrategy::Pack] {
+            let mut cluster = three_empty_lab_nodes();
+            let mut busy = node_state("n1", 4000, 8 * GIB, BTreeMap::new());
+            busy.allocated = Resources::new(3000, 6 * GIB, 0);
+            cluster.set_node(busy);
+            let mut spec = default_spec();
+            spec.replicas = Replicas::Fixed(3);
+            spec.placement = Some(PlacementSpec {
+                required: vec![],
+                preferred: vec![],
+                strategy,
+            });
+
+            let decision = Scheduler::new(cluster)
+                .schedule_app(&AppId::new("web", "prod"), &spec)
+                .unwrap();
+
+            let nodes: HashSet<_> = decision.placements.iter().map(|p| &p.node_id).collect();
+            assert_eq!(nodes.len(), 3, "{strategy}: {:?}", decision.placements);
+        }
+    }
+
+    /// The leader's pass reserves what is already committed before it
+    /// places anything. Committed instances that request nothing still
+    /// count towards spread, so a new app avoids the node holding them.
+    #[test]
+    fn committed_request_less_instances_count_towards_spread() {
+        let mut cluster = three_empty_lab_nodes();
+        for ordinal in 0..4 {
+            cluster.reserve_committed_instance(
+                &NodeId::new("n1"),
+                &AppId::new("fleet", "shop"),
+                ordinal,
+                Resources::default(),
+            );
+        }
+        cluster.reserve_committed_instance(
+            &NodeId::new("n2"),
+            &AppId::new("other", "shop"),
+            0,
+            Resources::default(),
+        );
+
+        let decision = Scheduler::new(cluster)
+            .schedule_app(&AppId::new("db", "shop"), &default_spec())
+            .unwrap();
+
+        assert_eq!(decision.placements[0].node_id, NodeId::new("n3"));
+    }
+
+    /// Nominal requests are for scoring only. A request-less app still
+    /// fits a node with no room left, as it did before #2859, and its
+    /// placement reserves nothing.
+    #[test]
+    fn a_request_less_app_is_admitted_onto_a_full_node() {
+        let mut cluster = ClusterStateCache::new();
+        let mut full = node_state("full", 4000, 8 * GIB, BTreeMap::new());
+        full.allocated = full.allocatable;
+        cluster.set_node(full);
+        let mut scheduler = Scheduler::new(cluster);
+
+        for i in 0..50 {
+            let app = AppId::new(&format!("tiny{i}"), "shop");
+            let decision = scheduler.schedule_app(&app, &default_spec()).unwrap();
+            assert_eq!(decision.placements[0].resources, Resources::default());
+        }
+
+        let node = scheduler.cluster.get_node(&NodeId::new("full")).unwrap();
+        assert_eq!(node.allocated, node.allocatable);
+        let mut spec = default_spec();
+        spec.cpu = Some(ResourceRange {
+            request: 1,
+            limit: 1,
+        });
+        assert!(
+            scheduler
+                .schedule_app(&AppId::new("small", "shop"), &spec)
+                .is_err(),
+            "a real request still finds no room"
         );
     }
 

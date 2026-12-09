@@ -8196,8 +8196,16 @@ image = "web:v1"
         assert!(nodes_of(&decisions[0]).is_empty(), "{decisions:?}");
     }
 
+    /// A one-replica app with a managed volume. It packs, so in
+    /// [`stopped_and_applied_again`] its score prefers `busy`, and only its
+    /// volume takes it back `home` (#2859).
     fn app_with_volume(cpu_request: u64) -> AppSpec {
         let mut spec = app_spec(cpu_request, 1);
+        spec.placement = Some(crate::config::app::PlacementSpec {
+            required: Vec::new(),
+            preferred: Vec::new(),
+            strategy: crate::meat::types::PlacementStrategy::Pack,
+        });
         spec.volumes.push(crate::config::types::VolumeSpec {
             path: "/data".into(),
             source: None,
@@ -8206,8 +8214,7 @@ image = "web:v1"
         spec
     }
 
-    /// Two nodes where the scheduler, left to itself, prefers `busy`: it
-    /// bin-packs onto the fuller node. The volume app last ran on `home`.
+    /// Plan one pass over the `alive` nodes, with no quotas.
     fn provenance_of(
         cache: &mut ClusterStateCache,
         desired: &DesiredState,
@@ -8598,10 +8605,17 @@ image = "web:v1"
         assert!(decisions.is_empty(), "{decisions:?}");
     }
 
-    /// Without a managed volume there's nothing to go back for.
+    /// Without a managed volume there's nothing to go back for. The app
+    /// packs, so its score prefers `busy` over its old node (#2859).
     #[test]
     fn an_app_without_a_volume_is_placed_by_score_after_a_stop() {
-        let (desired, mut cache) = stopped_and_applied_again(app_spec(100, 1));
+        let mut spec = app_spec(100, 1);
+        spec.placement = Some(crate::config::app::PlacementSpec {
+            required: Vec::new(),
+            preferred: Vec::new(),
+            strategy: crate::meat::types::PlacementStrategy::Pack,
+        });
+        let (desired, mut cache) = stopped_and_applied_again(spec);
         let alive = HashSet::from([NodeId::new("busy"), NodeId::new("home")]);
 
         let decisions =
@@ -9247,7 +9261,7 @@ image = "web:v1"
         assert!(["n1", "n2"].contains(&nodes[2]), "{nodes:?}");
     }
 
-    /// A survivor's load outside this app, so the bin-packer prefers it.
+    /// A survivor's load outside this app, so the score ranks it apart.
     fn busier_node(name: &str, used_cpu: u64) -> SchedulerNodeState {
         let mut node = sched_node(name, 4000, BTreeMap::new());
         node.allocated = Resources::new(used_cpu, 0, 0);
@@ -9265,7 +9279,9 @@ image = "web:v1"
 
     /// #346: a node running two of four replicas dies. Both survivors run
     /// the app and one is busier, so the bin-packer used to put both
-    /// replacements there: three on one node, one on the other.
+    /// replacements there: three on one node, one on the other. Spreading
+    /// (#2859) would put both on the emptier one for the same reason, were
+    /// the replica count not the first sort key.
     #[test]
     fn replacements_spread_over_the_survivors_with_fewest_replicas() {
         let app = AppId::new("frontend", "default");
@@ -9287,7 +9303,11 @@ image = "web:v1"
             plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
 
         let nodes = nodes_of(&decisions[0]);
-        assert_eq!(nodes[..2], ["n2", "n3"], "survivors keep their replicas");
+        let ordinals = ordinals_of(&decisions[0]);
+        assert!(
+            ordinals.contains(&(2, "n2")) && ordinals.contains(&(3, "n3")),
+            "survivors keep their replicas: {ordinals:?}"
+        );
         assert_eq!(
             per_node(&decisions[0]),
             BTreeMap::from([("n2", 2), ("n3", 2)]),
@@ -11266,8 +11286,8 @@ mod revalidation_in_place {
         spec
     }
 
-    /// `home` runs one 600m replica of `app`; `busy` is fuller, so the
-    /// bin-packing scheduler would pick it for anything placed afresh.
+    /// `home` runs one 600m replica of `app`; `busy` has more room left, so
+    /// spread, the default, would pick it for anything placed afresh.
     fn running_on_home(app: &AppId, home_cpu: u64) -> ClusterStateCache {
         let mut home = node("home", home_cpu, "east");
         home.allocated = Resources::new(600, 0, 0);

@@ -283,12 +283,14 @@ The scheduler turns "I want 3 replicas of web app" into "put them on nodes 2, 5,
 
 | Dimension | Weight | What it measures |
 |-----------|--------|-----------------|
-| Bin-packing | 50 | Prefer fuller nodes (maximise density, leave empty nodes for big workloads) |
+| Fit | 50 | Prefer emptier nodes (spread, the default), or fuller ones for an app with `strategy = "pack"` |
 | Preferred labels | 20 | Soft constraints (zone preference, SSD preference) |
 | Image locality | 15 | Prefer nodes with cached images (nodes don't report them yet, so 0) |
 | Stability | 5 | Prefer longer-running nodes (full marks at 24 hours) |
 
-Among nodes running the same number of the app's replicas, bin-packing is the dominant factor. If two nodes have the same labels and the same replica count, the fuller one wins. This might seem counterintuitive, but it's deliberate. By packing workloads onto fewer nodes, you leave other nodes empty and available for large workloads that need a lot of resources. Kubernetes does the opposite by default (LeastRequested), which fragments your cluster and leaves no node with enough free capacity for big jobs.
+Among nodes running the same number of the app's replicas, fit is the dominant factor. If two nodes have the same labels and the same replica count, the emptier one wins, as with Kubernetes' default `LeastAllocated` scoring. An app with no CPU or memory request is scored as if it asked for 100m and 200 MiB, so it spreads too.
+
+This used to say the opposite. Until 0.3.6 the fuller node won, deliberately: packing workloads onto fewer nodes leaves the others empty for large workloads, and we said Kubernetes' default fragments the cluster. Then the "slow under load" benchmark put a whole fleet of request-less apps and their database on one node of three while k3s spread the same workload, and the packed node starved the app under test (#2859). Requests too often understate real use for packing to be the safe default. The maintainer decided on 9 December 2026: "Spread by default". An app that wants packing sets `strategy = "pack"` under `[app.NAME.placement]`; chapter 2 has the code.
 
 Ties are broken by NodeId, ascending. Fully deterministic. Same inputs, same output, every time.
 

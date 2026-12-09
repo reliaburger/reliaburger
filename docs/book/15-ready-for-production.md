@@ -5398,6 +5398,13 @@ exec in rbtest-…-06-peer/fw-allowed failed: API error (status 404):
 {"error":"app \"fw-allowed\" not found in namespace \"rbtest-…-06-peer\""}
 ```
 
+(A note from 9 December 2026: that packing is no longer the default. 0.3.6
+places a new app on the emptiest node and lets an app opt into packing with
+`strategy = "pack"`, after a benchmark against k3s found the same pile-up on
+one node ([#2859](https://github.com/reliaburger/reliaburger/issues/2859);
+chapter 2 has the story). Callers now land on any node; the
+fix below never depended on where.)
+
 It looked like read-your-writes: the wait for `fw-allowed` had seen it
 running cluster-wide 210 ms earlier, and then a node claimed not to know it.
 But the wait reads every node's `/v1/status`, and the exec asked one. The
@@ -6009,8 +6016,8 @@ fifteen cases timed out "still waiting for identity-app to reach 1 running
 replica(s) cluster-wide; last saw 0 instance(s)". The apply had committed. The
 leader had placed the apps. No instance ever appeared.
 
-The placement part is ordinary. Our scheduler bin-packs, so every test workload
-went to the fullest node, which was now node 3 (node 2 during one pulse, after
+The placement part is ordinary. Our scheduler bin-packed then (it spreads by
+default since 0.3.6, #2859), so every test workload went to the fullest node, which was now node 3 (node 2 during one pulse, after
 a power-off shuffled things around). Node 3's journal (BST, an hour ahead of
 the UTC above) had the rest:
 

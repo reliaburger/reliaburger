@@ -1724,6 +1724,7 @@ async fn three_enrolled_oci_nodes_preserve_ownership_through_upgrade_and_rollbac
     app.app.get_mut(&name).unwrap().placement = Some(reliaburger::config::app::PlacementSpec {
         required: vec!["fixture=rolling-0".into()],
         preferred: vec![],
+        strategy: Default::default(),
     });
     nodes[0].client.apply(&app).await.unwrap();
     for node in &nodes {

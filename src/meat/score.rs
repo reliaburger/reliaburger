@@ -3,15 +3,16 @@
 /// Ranks candidate nodes. Spread comes first: a node running fewer replicas
 /// of the app always outranks one running more. Among nodes that run the
 /// same number, a weighted score on a 0–90 scale decides (higher is better):
-/// - Bin-packing (50): prefer nodes fuller in CPU and memory, evenly, to
-///   maximise density
+/// - Fit (50): by default prefer the node emptiest in CPU and memory after
+///   placement (spread); an app with `strategy = "pack"` prefers the fullest
+///   (#2859). Both prefer an even node over a lopsided one.
 /// - Preferred labels (20): prefer nodes matching soft constraints
 /// - Image locality (15): prefer nodes with cached images
 /// - Stability (5): prefer longer-running nodes
 use std::collections::BTreeMap;
 
-use super::cluster_state::ClusterStateCache;
-use super::types::{AppId, NodeId, Resources};
+use super::cluster_state::{ClusterStateCache, scoring_request};
+use super::types::{AppId, NodeId, PlacementStrategy, Resources};
 
 /// Score weights.
 ///
@@ -22,7 +23,7 @@ use super::types::{AppId, NodeId, Resources};
 /// could stack its replicas on the busier survivor (#346). Replicas exist to
 /// survive a node failure, so the replica count is the first sort key and no
 /// weighting can outvote it.
-const WEIGHT_BIN_PACK: u32 = 50;
+const WEIGHT_FIT: u32 = 50;
 const WEIGHT_PREFERRED: u32 = 20;
 const WEIGHT_IMAGE: u32 = 15;
 const WEIGHT_STABILITY: u32 = 5;
@@ -37,12 +38,20 @@ pub fn score_nodes(
     preferred_labels: &BTreeMap<String, String>,
     cluster: &ClusterStateCache,
     image: Option<&str>,
+    strategy: PlacementStrategy,
 ) -> Vec<(NodeId, u32)> {
     let mut scored: Vec<(NodeId, u32, u32)> = candidates
         .iter()
         .filter_map(|node_id| {
             let replicas = cluster.get_node(node_id)?.replicas_of(app_id);
-            let score = compute_score(node_id, resources, preferred_labels, cluster, image);
+            let score = compute_score(
+                node_id,
+                resources,
+                preferred_labels,
+                cluster,
+                image,
+                strategy,
+            );
             Some((node_id.clone(), replicas, score))
         })
         .collect();
@@ -58,8 +67,11 @@ pub fn score_nodes(
 /// weight. `relish agent explain --placement` shows them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScoreParts {
-    /// How full the node is after placement, evenly (weight 50).
-    pub bin_pack: u32,
+    /// The strategy `fit` was scored for.
+    pub strategy: PlacementStrategy,
+    /// How well the node suits the strategy after placement: emptier
+    /// scores higher under spread, fuller under pack (weight 50).
+    pub fit: u32,
     /// The share of preferred labels it carries; 100 with none asked for
     /// (weight 20).
     pub preferred: u32,
@@ -72,7 +84,7 @@ pub struct ScoreParts {
 impl ScoreParts {
     /// The weighted total `score_nodes` sorts by, 0-90.
     pub fn total(&self) -> u32 {
-        (self.bin_pack * WEIGHT_BIN_PACK
+        (self.fit * WEIGHT_FIT
             + self.preferred * WEIGHT_PREFERRED
             + self.image * WEIGHT_IMAGE
             + self.stability * WEIGHT_STABILITY)
@@ -87,8 +99,17 @@ fn compute_score(
     preferred_labels: &BTreeMap<String, String>,
     cluster: &ClusterStateCache,
     image: Option<&str>,
+    strategy: PlacementStrategy,
 ) -> u32 {
-    score_parts(node_id, resources, preferred_labels, cluster, image).total()
+    score_parts(
+        node_id,
+        resources,
+        preferred_labels,
+        cluster,
+        image,
+        strategy,
+    )
+    .total()
 }
 
 /// The parts of a node's score; all zero for a node the cache doesn't have.
@@ -98,13 +119,14 @@ pub fn score_parts(
     preferred_labels: &BTreeMap<String, String>,
     cluster: &ClusterStateCache,
     image: Option<&str>,
+    strategy: PlacementStrategy,
 ) -> ScoreParts {
     let node = match cluster.get_node(node_id) {
         Some(n) => n,
         None => return ScoreParts::default(),
     };
 
-    let bin_pack = bin_packing_score(node, resources);
+    let fit = fit_score(node, cluster.nominal_topup(node_id), resources, strategy);
 
     // Preferred labels: proportion of preferred labels that match.
     let preferred = if preferred_labels.is_empty() {
@@ -132,45 +154,59 @@ pub fn score_parts(
     };
 
     ScoreParts {
-        bin_pack,
+        strategy,
+        fit,
         preferred,
         image: image_locality,
         stability,
     }
 }
 
-/// Bin-packing (D30): prefer the node that is fuller in both CPU and memory
-/// after placement, 0-100.
+/// How well a node suits `strategy` once the app lands there, 0-100.
 ///
-/// The score is the average of the two utilisations, less a tenth of the gap
-/// between them. Filling one dimension and leaving the other empty strands
-/// the empty one, since nothing can use memory without CPU to run on, so a
-/// lopsided node scores lower than a balanced one at the same average. A
-/// node that reports none of a resource is scored on the other alone, and
-/// one that reports neither gets a neutral 50.
+/// It starts from how full the node is in both CPU and memory after
+/// placement (D30): the average of the two utilisations, which spread
+/// subtracts from 100 (Kubernetes' `LeastAllocated`) and pack keeps (its
+/// `MostAllocated`). Either way it then loses a tenth of the gap between
+/// the two. Filling one dimension and leaving the other empty strands the
+/// empty one, since nothing can use memory without CPU to run on, so a
+/// lopsided node scores lower than a balanced one. A node that reports none
+/// of a resource is scored on the other alone, and one that reports neither
+/// gets a neutral 50.
+///
+/// Requests are counted as [`scoring_request`] counts them, on the node
+/// (`topup` is what its own request-less instances add) and for the app, so
+/// apps that state no requests still spread (#2859).
 ///
 /// Integer percentages keep the score deterministic on every platform: a
 /// float could round differently and break ties another way.
-fn bin_packing_score(
+fn fit_score(
     node: &super::cluster_state::SchedulerNodeState,
+    topup: Resources,
     resources: &Resources,
+    strategy: PlacementStrategy,
 ) -> u32 {
+    let allocated = node.allocated.saturating_add(&topup);
+    let request = scoring_request(resources);
     let cpu = utilisation_after(
-        node.allocated.cpu_millicores,
-        resources.cpu_millicores,
+        allocated.cpu_millicores,
+        request.cpu_millicores,
         node.allocatable.cpu_millicores,
     );
     let memory = utilisation_after(
-        node.allocated.memory_bytes,
-        resources.memory_bytes,
+        allocated.memory_bytes,
+        request.memory_bytes,
         node.allocatable.memory_bytes,
     );
+    let fullness = |used: u64| match strategy {
+        PlacementStrategy::Spread => 100 - used,
+        PlacementStrategy::Pack => used,
+    };
     let score = match (cpu, memory) {
         (Some(cpu), Some(memory)) => {
-            let average = (cpu + memory) / 2;
-            average.saturating_sub(cpu.abs_diff(memory) / 10)
+            fullness((cpu + memory) / 2).saturating_sub(cpu.abs_diff(memory) / 10)
         }
-        (Some(only), None) | (None, Some(only)) => only,
+        (Some(only), None) | (None, Some(only)) => fullness(only),
         (None, None) => 50,
     };
     // At most 100, so the conversion can't fail.
@@ -224,8 +260,9 @@ mod tests {
             .collect()
     }
 
+    /// With the pack opt-in, the fuller node wins.
     #[test]
-    fn bin_packing_prefers_fuller_nodes() {
+    fn pack_prefers_fuller_nodes() {
         let mut cluster = ClusterStateCache::new();
         // "full" has 800/1000 CPU used — will be 90% after placing 100m
         cluster.set_node(node_state("full", 1000, 800, BTreeMap::new()));
@@ -236,9 +273,17 @@ mod tests {
         let app = AppId::new("web", "prod");
         let res = Resources::new(100, 100, 0);
 
-        let scored = score_nodes(&candidates, &app, &res, &BTreeMap::new(), &cluster, None);
+        let scored = score_nodes(
+            &candidates,
+            &app,
+            &res,
+            &BTreeMap::new(),
+            &cluster,
+            None,
+            PlacementStrategy::Pack,
+        );
 
-        // "full" should score higher due to bin-packing preference
+        // "full" scores higher: pack prefers the fuller node
         assert_eq!(scored[0].0, NodeId::new("full"));
         assert!(scored[0].1 > scored[1].1);
     }
@@ -254,7 +299,9 @@ mod tests {
             cached in proptest::bool::ANY,
             labelled in proptest::bool::ANY,
             request in 0u64..2_000,
+            pack in proptest::bool::ANY,
         ) {
+            let strategy = if pack { PlacementStrategy::Pack } else { PlacementStrategy::Spread };
             let node_labels = if labelled { labels(&[("zone", "a")]) } else { BTreeMap::new() };
             let mut node = node_state("n", cpu_alloc, cpu_used, node_labels);
             node.uptime_secs = uptime;
@@ -273,8 +320,16 @@ mod tests {
                 &preferred,
                 &cluster,
                 Some("web:v1"),
+                strategy,
             );
-            let parts = score_parts(&id, &resources, &preferred, &cluster, Some("web:v1"));
+            let parts = score_parts(
+                &id,
+                &resources,
+                &preferred,
+                &cluster,
+                Some("web:v1"),
+                strategy,
+            );
             proptest::prop_assert_eq!(scored[0].1, parts.total());
             proptest::prop_assert!(parts.total() <= 90);
         }
@@ -291,8 +346,9 @@ mod tests {
     }
 
     /// D30: a cache asks for little CPU and a lot of memory. CPU alone
-    /// can't tell the two nodes apart, so the memory-full one must win on
-    /// memory, not lose the tiebreak to the emptier one.
+    /// can't tell the two nodes apart, so with the pack opt-in the
+    /// memory-full one must win on memory, not lose the tiebreak to the
+    /// emptier one.
     #[test]
     fn memory_heavy_app_packs_onto_the_memory_full_node() {
         let mut cluster = ClusterStateCache::new();
@@ -303,7 +359,15 @@ mod tests {
         let app = AppId::new("cache", "prod");
         let res = Resources::new(100, GIB, 0);
 
-        let scored = score_nodes(&candidates, &app, &res, &BTreeMap::new(), &cluster, None);
+        let scored = score_nodes(
+            &candidates,
+            &app,
+            &res,
+            &BTreeMap::new(),
+            &cluster,
+            None,
+            PlacementStrategy::Pack,
+        );
 
         assert_eq!(scored[0].0, NodeId::new("b-full"), "{scored:?}");
     }
@@ -321,7 +385,15 @@ mod tests {
         let app = AppId::new("api", "prod");
         let res = Resources::new(100, GIB * 8 / 10, 0);
 
-        let scored = score_nodes(&candidates, &app, &res, &BTreeMap::new(), &cluster, None);
+        let scored = score_nodes(
+            &candidates,
+            &app,
+            &res,
+            &BTreeMap::new(),
+            &cluster,
+            None,
+            PlacementStrategy::Spread,
+        );
 
         assert_eq!(scored[0].0, NodeId::new("b-balanced"), "{scored:?}");
     }
@@ -342,7 +414,15 @@ mod tests {
         let res = Resources::new(100, 100, 0);
         let preferred = labels(&[("zone", "us-east")]);
 
-        let scored = score_nodes(&candidates, &app, &res, &preferred, &cluster, None);
+        let scored = score_nodes(
+            &candidates,
+            &app,
+            &res,
+            &preferred,
+            &cluster,
+            None,
+            PlacementStrategy::Spread,
+        );
 
         // "match" should score higher
         assert_eq!(scored[0].0, NodeId::new("match"));
@@ -363,7 +443,15 @@ mod tests {
         let candidates = vec![NodeId::new("has-app"), NodeId::new("no-app")];
         let res = Resources::new(100, 100, 0);
 
-        let scored = score_nodes(&candidates, &app, &res, &BTreeMap::new(), &cluster, None);
+        let scored = score_nodes(
+            &candidates,
+            &app,
+            &res,
+            &BTreeMap::new(),
+            &cluster,
+            None,
+            PlacementStrategy::Spread,
+        );
 
         assert_eq!(scored[0].0, NodeId::new("no-app"));
     }
@@ -393,6 +481,7 @@ mod tests {
             &labels(&[("zone", "a")]),
             &cluster,
             Some("web:v1"),
+            PlacementStrategy::Spread,
         );
 
         assert_eq!(scored[0].0, NodeId::new("idle"));
@@ -418,7 +507,15 @@ mod tests {
         let app = AppId::new("web", "prod");
         let res = Resources::new(100, 100, 0);
 
-        let scored = score_nodes(&candidates, &app, &res, &BTreeMap::new(), &cluster, None);
+        let scored = score_nodes(
+            &candidates,
+            &app,
+            &res,
+            &BTreeMap::new(),
+            &cluster,
+            None,
+            PlacementStrategy::Spread,
+        );
 
         // All same score — should be sorted by node ID ascending
         assert_eq!(scored[0].0, NodeId::new("a-node"));
@@ -441,7 +538,15 @@ mod tests {
         let app = AppId::new("web", "prod");
         let res = Resources::new(100, 100, 0);
 
-        let scored = score_nodes(&candidates, &app, &res, &BTreeMap::new(), &cluster, None);
+        let scored = score_nodes(
+            &candidates,
+            &app,
+            &res,
+            &BTreeMap::new(),
+            &cluster,
+            None,
+            PlacementStrategy::Spread,
+        );
 
         assert_eq!(scored[0].0, NodeId::new("veteran"));
         assert!(scored[0].1 > scored[1].1);
@@ -467,6 +572,7 @@ mod tests {
             &BTreeMap::new(),
             &cluster,
             Some("myapp:v1"),
+            PlacementStrategy::Spread,
         );
 
         assert_eq!(scored[0].0, NodeId::new("has-image"));
@@ -487,9 +593,93 @@ mod tests {
         let res = Resources::new(100, 100, 0);
 
         // No image specified — image locality should not affect score
-        let scored = score_nodes(&candidates, &app, &res, &BTreeMap::new(), &cluster, None);
+        let scored = score_nodes(
+            &candidates,
+            &app,
+            &res,
+            &BTreeMap::new(),
+            &cluster,
+            None,
+            PlacementStrategy::Spread,
+        );
 
         // Scores should be equal (tiebreak by node ID)
         assert_eq!(scored[0].1, scored[1].1);
+    }
+
+    /// #2859: by default the emptier node wins, as Kubernetes'
+    /// `LeastAllocated` scores it.
+    #[test]
+    fn spread_prefers_emptier_nodes_by_default() {
+        let mut cluster = ClusterStateCache::new();
+        cluster.set_node(node_state("full", 1000, 800, BTreeMap::new()));
+        cluster.set_node(node_state("empty", 1000, 0, BTreeMap::new()));
+
+        let candidates = vec![NodeId::new("full"), NodeId::new("empty")];
+        let app = AppId::new("web", "prod");
+        let res = Resources::new(100, 100, 0);
+
+        let scored = score_nodes(
+            &candidates,
+            &app,
+            &res,
+            &BTreeMap::new(),
+            &cluster,
+            None,
+            PlacementStrategy::default(),
+        );
+
+        assert_eq!(scored[0].0, NodeId::new("empty"), "{scored:?}");
+        assert!(scored[0].1 > scored[1].1, "{scored:?}");
+    }
+
+    /// #2859: the memory-heavy app of the D30 test goes to the node with
+    /// memory to spare when it spreads.
+    #[test]
+    fn memory_heavy_app_spreads_onto_the_memory_empty_node() {
+        let mut cluster = ClusterStateCache::new();
+        cluster.set_node(loaded("a-full", 300, 6 * GIB));
+        cluster.set_node(loaded("b-empty", 300, GIB));
+
+        let candidates = vec![NodeId::new("a-full"), NodeId::new("b-empty")];
+        let app = AppId::new("cache", "prod");
+        let res = Resources::new(100, GIB, 0);
+
+        let scored = score_nodes(
+            &candidates,
+            &app,
+            &res,
+            &BTreeMap::new(),
+            &cluster,
+            None,
+            PlacementStrategy::Spread,
+        );
+
+        assert_eq!(scored[0].0, NodeId::new("b-empty"), "{scored:?}");
+    }
+
+    /// #2859: an app with no CPU or memory request scores as if it asked
+    /// for Kubernetes' nominal 100m and 200 MiB, so it still tells an empty
+    /// node from a loaded one.
+    #[test]
+    fn a_request_less_app_scores_as_a_nominal_request() {
+        let mut cluster = ClusterStateCache::new();
+        cluster.set_node(loaded("a-loaded", 500, 4 * GIB));
+        cluster.set_node(loaded("b-empty", 0, 0));
+        let a = NodeId::new("a-loaded");
+        let b = NodeId::new("b-empty");
+        let none = Resources::default();
+
+        let parts = |node: &NodeId, strategy| {
+            score_parts(node, &none, &BTreeMap::new(), &cluster, None, strategy)
+        };
+
+        // 100m of 1000m is 10%, 200 MiB of 8 GiB is 2%: 6% on average, and a
+        // gap of 8 costs nothing after the integer division by ten.
+        assert_eq!(parts(&b, PlacementStrategy::Pack).fit, 6);
+        assert_eq!(parts(&b, PlacementStrategy::Spread).fit, 94);
+        assert!(
+            parts(&b, PlacementStrategy::Spread).fit > parts(&a, PlacementStrategy::Spread).fit
+        );
     }
 }

@@ -372,6 +372,12 @@ pub struct Compatibility {
 /// only, the summary crosses the wire only as JSON that ignores unknown
 /// fields and defaults missing ones, and the `FaultRequest` in the council's
 /// node-fault reservation is unchanged.
+/// `PlacementSpec` (an app's `[placement]`, inside every `AppSpec` in council
+/// state and on `POST /v1/apply`) takes an optional `strategy`, `"spread"`
+/// or `"pack"` (#2859). It's written only when it's `"pack"`, so a spec that
+/// doesn't set it encodes as before; `PlacementSpec` refuses unknown fields,
+/// so an older node can't read one that does, and this release's state bump
+/// already keeps an older node out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
