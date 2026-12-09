@@ -1,0 +1,22 @@
+---
+source: src/relish/exec_answer.rs
+expression: envelope
+---
+{
+  "schema": "relish.agent/v1",
+  "command": "exec",
+  "ok": false,
+  "relish": {
+    "version": "0.3.6",
+    "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    "dirty": null,
+    "source_digest": null
+  },
+  "error": {
+    "code": "forbidden",
+    "message": "API error (status 403): insufficient permissions: requires deployer role",
+    "endpoint": null,
+    "status": 403,
+    "hint": "relish exec takes a Deployer token, with `exec` permission on the app when the token has a permission block"
+  }
+}

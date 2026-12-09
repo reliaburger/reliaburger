@@ -2046,6 +2046,14 @@ mod tests {
 
     /// A half-sent frame leaves its connection unusable, so an abandoned
     /// append must not put it back in the pool: the next append dials anew.
+    ///
+    /// The deadline is long enough that encoding 8 MiB, slow in a test
+    /// build on a loaded or slow core, can't use it up before the dial;
+    /// that left no connection at all. And the peer counts a connection
+    /// only when its accept loop gets to it, which can be after the
+    /// append has given up (the kernel completes the handshake by
+    /// itself), so the test waits for the count rather than reading it
+    /// once. A pooled, reused connection would never reach two.
     #[tokio::test]
     async fn an_abandoned_append_is_not_pooled_and_the_next_one_redials() {
         let (address, accepted) = deaf_peer().await;
@@ -2054,10 +2062,21 @@ mod tests {
             let sent = append(
                 &mut network,
                 entries_of(4, 2 * 1024 * 1024),
-                Duration::from_secs(1),
+                Duration::from_secs(4),
             );
             assert_eq!(entries_hint(sent.await), 2);
         }
+        let both_accepted = tokio::time::timeout(Duration::from_secs(10), async {
+            while accepted.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            both_accepted.is_ok(),
+            "the second append must dial a connection of its own, got {}",
+            accepted.load(Ordering::SeqCst)
+        );
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 

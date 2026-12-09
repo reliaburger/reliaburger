@@ -906,9 +906,18 @@ pub struct ExecOptions {
 /// `relish exec -it web -- sh` is a shell (#710). Relish exits with the
 /// command's own exit code (D34).
 ///
+/// Either way it runs in one instance on one node (#2682): the node relish
+/// is connected to when it runs one, and otherwise the lowest-named node
+/// that does. A person sees `exec: INSTANCE on NODE` on stderr before the
+/// command starts.
+///
 /// `-o json` stays one-shot: no stdin and no terminal, and it prints
-/// `{app, namespace, command, exit_code, output}` once the command has
-/// exited; relish still exits with the command's exit code.
+/// `{app, namespace, command, instance, node, exit_code, output}` once the
+/// command has exited; relish still exits with the command's exit code.
+///
+/// Under `-o json` and `-o yaml` every outcome is the agent envelope
+/// (#2815): that report is `data`, and a command that couldn't run is
+/// `ok: false` with an `error.code`, exiting with the envelope's code.
 pub async fn exec(
     app: &str,
     command: &[String],
@@ -920,15 +929,12 @@ pub async fn exec(
     if output == OutputFormat::Human {
         return exec_streaming(app, namespace, command, options, &client).await;
     }
-    if options.stdin || options.tty {
-        return Err(RelishError::InvalidFlag {
-            flag: if options.tty { "tty" } else { "interactive" }.to_string(),
-            reason: "a session streams to the terminal, so it can't be combined with \
-                     -o json or -o yaml; drop -i and -t for a one-shot answer"
-                .to_string(),
-        });
+    if let Some(refusal) =
+        super::exec_answer::session_refusal(app, namespace, options.stdin, options.tty, output)
+    {
+        return super::exec_answer::print_failure(refusal, output);
     }
-    exec_with_client(
+    let answer = exec_with_client(
         app,
         namespace,
         command,
@@ -936,7 +942,14 @@ pub async fn exec(
         output,
         &client,
     )
-    .await
+    .await;
+    match answer {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => super::exec_answer::print_failure(
+            super::exec_answer::failure(error, app, namespace),
+            output,
+        ),
+    }
 }
 
 /// `relish exec` for a person: a streaming session (#710).
@@ -955,15 +968,21 @@ async fn exec_streaming(
         });
     }
     let target =
-        super::path_cmd::find_exec_client(client, app, namespace, options.instance.as_deref())
+        super::node_choice::exec_client(client, app, namespace, options.instance.as_deref())
             .await?;
+    // Before the session puts the terminal in raw mode, and on stderr, so
+    // the command's own stdout stays clean.
+    eprintln!("{}", exec_banner(&target.instance, &target.node));
     let parameters = crate::bun::exec_wire::SessionParameters {
         command: command.to_vec(),
         stdin: options.stdin,
         terminal: options.tty.then(super::exec_session::local_terminal_size),
-        instance: options.instance.clone(),
+        instance: Some(target.instance.clone()),
     };
-    let socket = target.exec_session(app, namespace, &parameters).await?;
+    let socket = target
+        .client
+        .exec_session(app, namespace, &parameters)
+        .await?;
     let outcome = super::exec_session::run(socket, options.stdin, options.tty).await?;
     if outcome == super::exec_session::SessionOutcome::Exited(None) {
         eprintln!("relish: the command was killed by a signal");
@@ -984,23 +1003,43 @@ async fn exec_with_client(
 ) -> Result<super::CommandOutcome, RelishError> {
     // The entry node only runs its own instances; exec on the node that
     // runs this app (through the entry node's relay on a laptop cluster).
-    let target = super::path_cmd::find_exec_client(client, app, namespace, instance).await?;
+    let target = super::node_choice::exec_client(client, app, namespace, instance).await?;
     let answer = target
-        .exec_in(app, namespace, command, instance, None)
+        .client
+        .exec_in(app, namespace, command, Some(&target.instance), None)
         .await?;
-    print_output(
-        &ExecReport::new(app, namespace, command, answer.exit_code, &answer.output),
+    super::exec_answer::print(
+        &super::exec_answer::answered(
+            ExecReport::new(
+                app,
+                namespace,
+                command,
+                &target.instance,
+                &target.node,
+                answer.exit_code,
+                &answer.output,
+            ),
+            super::agent::envelope::BuildInfo::current(),
+        ),
         output,
     )?;
     Ok(exec_outcome(answer.exit_code))
 }
 
-/// What a `relish exec` ran and what it printed.
-#[derive(Debug, serde::Serialize)]
-struct ExecReport<'a> {
+/// What a `relish exec` ran and what it printed: `data` in its envelope.
+/// `exit_code` is the command's own exit code; any code means it ran.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub struct ExecReport<'a> {
+    /// The app the command ran in.
     app: &'a str,
+    /// The app's namespace.
     namespace: &'a str,
+    /// The command and its arguments.
     command: &'a [String],
+    /// The instance the command ran in.
+    instance: &'a str,
+    /// The node that instance runs on.
+    node: &'a str,
     exit_code: i32,
     /// stdout and stderr, as the instance wrote them.
     #[serde(skip)]
@@ -1011,10 +1050,12 @@ struct ExecReport<'a> {
 }
 
 impl<'a> ExecReport<'a> {
-    fn new(
+    pub(crate) fn new(
         app: &'a str,
         namespace: &'a str,
         command: &'a [String],
+        instance: &'a str,
+        node: &'a str,
         exit_code: i32,
         output: &'a str,
     ) -> Self {
@@ -1022,6 +1063,8 @@ impl<'a> ExecReport<'a> {
             app,
             namespace,
             command,
+            instance,
+            node,
             exit_code,
             output,
             wrapped: workload_output(output).for_app(app, namespace),
@@ -1033,6 +1076,12 @@ impl std::fmt::Display for ExecReport<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.output)
     }
+}
+
+/// The line `relish exec` writes to stderr, before the command starts, to
+/// say where it runs (#2682).
+fn exec_banner(instance: &str, node: &str) -> String {
+    format!("exec: {instance} on {node}")
 }
 
 /// The outcome that makes relish exit with a remote command's exit code.
@@ -2793,8 +2842,9 @@ pub fn export_k8s(file: &Path, strict: bool, output: OutputFormat) -> Result<(),
 }
 
 /// Show every workload in the cluster with its node, state and latest CPU and
-/// memory. The figures are the last samples the node's metrics collector took
-/// (every few seconds), not a live meter; `-` means no sample yet.
+/// memory, and the percent of its CPU periods throttled. The figures are the
+/// last samples the node's metrics collector took (every few seconds), not a
+/// live meter; `-` means no sample yet.
 pub async fn top(output: OutputFormat) -> Result<(), RelishError> {
     let client = BunClient::default_local();
     let top = client.cluster_top().await?;
@@ -2836,8 +2886,8 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
         return "no workloads running\n".to_string();
     }
     let mut output = format!(
-        "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10}\n",
-        "NODE", "APP", "NAMESPACE", "STATE", "PID", "RESTARTS", "CPU", "MEMORY"
+        "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10} {:>9}\n",
+        "NODE", "APP", "NAMESPACE", "STATE", "PID", "RESTARTS", "CPU", "MEMORY", "THROTTLED"
     );
     for row in rows {
         // A job row stands for many tasks, so it shows their count, not a PID.
@@ -2852,9 +2902,13 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
             .memory_bytes
             .map(format_memory)
             .unwrap_or_else(|| "-".to_string());
+        let throttled = row
+            .cpu_throttled_percent
+            .map(|share| format!("{share:.1}%"))
+            .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(
             output,
-            "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10}",
+            "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10} {:>9}",
             row.node,
             row.instance.app_name,
             row.instance.namespace,
@@ -2862,7 +2916,8 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
             pid,
             row.instance.restart_count,
             cpu,
-            memory
+            memory,
+            throttled
         );
     }
     output
@@ -5634,6 +5689,7 @@ mod tests {
             },
             cpu_percent: cpu,
             memory_bytes: memory,
+            cpu_throttled_percent: None,
             tasks: None,
         }
     }
@@ -5685,6 +5741,30 @@ mod tests {
             ),
             top_row("rb-3", "default__podinfo-0", None, None, None),
         ]));
+    }
+
+    /// #2847: a CPU-limited instance shows the share of its CFS periods
+    /// throttled; one without a cgroup reading shows `-`.
+    #[test]
+    fn top_shows_how_throttled_each_instance_is() {
+        let mut capped = top_row(
+            "rb-1",
+            "default__podinfo-0",
+            Some(2311),
+            Some(25.0),
+            Some(24_117_248),
+        );
+        capped.cpu_throttled_percent = Some(38.2);
+        let mut unlimited = top_row(
+            "rb-2",
+            "default__podinfo-1",
+            Some(2290),
+            Some(3.0),
+            Some(900),
+        );
+        unlimited.cpu_throttled_percent = Some(0.0);
+        let unmeasured = top_row("rb-3", "default__podinfo-2", Some(17), Some(1.0), Some(900));
+        insta::assert_snapshot!(render_top(&[capped, unlimited, unmeasured]));
     }
 
     #[test]
@@ -7651,6 +7731,8 @@ mod json_shapes {
             "web",
             "default",
             &command,
+            "default__web-0",
+            "node-1",
             0,
             "\x1b]0;title\x07HOME=/\nAPI_TOKEN=rbrg_0123abcd\n",
         ));
@@ -7674,6 +7756,29 @@ mod json_shapes {
         );
     }
 
+    /// `-o json` names the instance and node the command ran in, as the
+    /// line on stderr does for a person (#2682).
+    #[test]
+    fn exec_names_the_instance_and_node_it_ran_on() {
+        let command = ["hostname".to_string()];
+        let exec = json(&ExecReport::new(
+            "web",
+            "default",
+            &command,
+            "default__web-1",
+            "node-2",
+            0,
+            "web-1\n",
+        ));
+        let exec: serde_json::Value = serde_json::from_str(&exec).unwrap();
+        assert_eq!(exec["instance"], "default__web-1");
+        assert_eq!(exec["node"], "node-2");
+        assert_eq!(
+            exec_banner("default__web-1", "node-2"),
+            "exec: default__web-1 on node-2"
+        );
+    }
+
     #[test]
     fn exec_as_json_carries_the_exit_code_and_output() {
         let command = ["cat".to_string(), "/ready".to_string()];
@@ -7681,6 +7786,8 @@ mod json_shapes {
             "web",
             "default",
             &command,
+            "default__web-1",
+            "node-2",
             1,
             "cat: /ready: No such file or directory\n",
         )));

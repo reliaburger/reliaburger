@@ -1396,6 +1396,36 @@ mod tests {
         binary_dir: PathBuf,
     }
 
+    /// The fixture's fetch: short backoffs, so a retry comes quickly, but
+    /// budgets of seconds, so a fetch that should succeed does on a loaded
+    /// host (#2801).
+    const PATIENT_FETCH: FetchRetry = FetchRetry {
+        budget: std::time::Duration::from_secs(20),
+        initial_backoff: std::time::Duration::from_millis(10),
+        max_backoff: std::time::Duration::from_millis(50),
+        response_timeout: std::time::Duration::from_secs(10),
+        attempt_timeout: std::time::Duration::from_secs(20),
+        ceiling: std::time::Duration::from_secs(30),
+    };
+
+    /// Same retry behaviour with test-sized budgets, for the tests about a
+    /// fetch giving up.
+    const IMPATIENT_FETCH: FetchRetry = FetchRetry {
+        budget: std::time::Duration::from_millis(300),
+        initial_backoff: std::time::Duration::from_millis(10),
+        max_backoff: std::time::Duration::from_millis(50),
+        response_timeout: std::time::Duration::from_millis(200),
+        attempt_timeout: std::time::Duration::from_millis(500),
+        ceiling: std::time::Duration::from_secs(1),
+    };
+
+    /// [`fixture`] with [`IMPATIENT_FETCH`].
+    fn impatient_fixture() -> Fixture {
+        let mut fixture = fixture();
+        fixture.manager.fetch_retry = IMPATIENT_FETCH;
+        fixture
+    }
+
     /// A manager over a temp binary dir + data dir, with throwaway keys and
     /// a fake "running" binary installed as bun-v0.1.0 (symlinked).
     fn fixture() -> Fixture {
@@ -1438,15 +1468,7 @@ mod tests {
             ],
         )
         .unwrap();
-        // Same retry behaviour, a test-sized budget.
-        manager.fetch_retry = FetchRetry {
-            budget: std::time::Duration::from_millis(300),
-            initial_backoff: std::time::Duration::from_millis(10),
-            max_backoff: std::time::Duration::from_millis(50),
-            response_timeout: std::time::Duration::from_millis(200),
-            attempt_timeout: std::time::Duration::from_millis(500),
-            ceiling: std::time::Duration::from_secs(1),
-        };
+        manager.fetch_retry = PATIENT_FETCH;
 
         Fixture {
             _dir: dir,
@@ -1509,24 +1531,43 @@ mod tests {
         }]
     }
 
+    /// The CPU time the calling thread has used so far. It doesn't grow
+    /// while a loaded host leaves the thread waiting for a core, so it
+    /// measures the work the thread did, not how long it took.
+    fn thread_cpu_time() -> std::time::Duration {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `CLOCK_THREAD_CPUTIME_ID` is a valid clock on Linux and
+        // macOS, and `time` is a valid, exclusively borrowed out-pointer
+        // for the duration of the call.
+        let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        assert_eq!(status, 0, "clock_gettime failed");
+        std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+
     /// #783: verifying and staging a release-sized binary took seconds of
     /// synchronous hashing and disk work on a Tokio worker. The council's
     /// Raft core on that worker missed its heartbeats, and the node being
     /// upgraded called an election just before it exec'd, deposing a healthy
-    /// leader. On a one-thread runtime any work done in place stops every
-    /// other task, so a ticker beside `prepare` shows whether it was.
+    /// leader. On a one-thread runtime the test's own thread is the
+    /// runtime's only worker, so the CPU time that thread spends polling
+    /// `prepare` is the work `prepare` did on the runtime.
+    ///
+    /// The bound is one SHA-256 pass over the binary, timed on the same
+    /// thread: hashing, verifying or copying the bytes in place would cost
+    /// that much on any host, however slow or loaded. A wall-clock ticker
+    /// used to judge this, and a loaded host's scheduling delays alone
+    /// pushed it past its bound (#1078, #2801).
     #[tokio::test(flavor = "current_thread")]
     async fn preparing_a_large_binary_leaves_the_runtime_free() {
         use std::time::Duration;
         use tokio_util::sync::CancellationToken;
         let fixture = fixture();
         let mut binary = binary_reporting(Some("v0.2.0"), b"large");
-        // Build and sign the candidate on a thread of its own. That's
-        // seconds of CPU, and done on the runtime's thread it made the
-        // scheduler rank that thread below fresher ones for a while
-        // afterwards: on a host with hundreds of runnable threads it then
-        // waited up to 378 ms for a core, runnable but running nothing,
-        // and the ticker blamed `prepare` (#1078).
+        // Build and sign the candidate on a thread of its own, so its CPU
+        // time isn't counted below.
         let directive = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
@@ -1536,7 +1577,15 @@ mod tests {
                 .join()
                 .unwrap()
         });
+        let one_pass = {
+            let before = thread_cpu_time();
+            std::hint::black_box(sha256_hex(std::hint::black_box(&binary)));
+            thread_cpu_time().saturating_sub(before)
+        };
+        drop(binary);
 
+        // A hang guard for waits that cost no CPU, such as a blocking
+        // fsync in place: far above scheduling noise on a loaded host.
         let stop = CancellationToken::new();
         let ticker = tokio::spawn({
             let stop = stop.clone();
@@ -1556,19 +1605,34 @@ mod tests {
         // miss anything `prepare` blocked on before its first `.await`.
         tokio::task::yield_now().await;
         let started = std::time::Instant::now();
-        let prepared = fixture
-            .manager
-            .prepare(&directive, vec![], MembershipAtStart::HadPeers)
-            .await;
+        // Count only the CPU time spent inside `prepare`'s own polls: the
+        // runtime's timer and I/O driver, and the ticker beside it, use
+        // the same thread.
+        let mut preparing = std::pin::pin!(fixture.manager.prepare(
+            &directive,
+            vec![],
+            MembershipAtStart::HadPeers
+        ));
+        let mut on_runtime = Duration::ZERO;
+        let prepared = std::future::poll_fn(|context| {
+            let before = thread_cpu_time();
+            let poll = preparing.as_mut().poll(context);
+            on_runtime += thread_cpu_time().saturating_sub(before);
+            poll
+        })
+        .await;
         let took = started.elapsed();
         stop.cancel();
         let longest = ticker.await.unwrap();
 
         assert!(prepared.unwrap().is_some());
-        // Raft's shortest election timeout is a second; a quarter of that is
-        // far above scheduling noise and far below the stall this caught.
         assert!(
-            longest < Duration::from_millis(250),
+            on_runtime < one_pass / 2,
+            "prepare used {on_runtime:?} of the runtime's CPU in its {took:?}; \
+             one SHA-256 pass over the binary takes {one_pass:?}"
+        );
+        assert!(
+            longest < Duration::from_secs(1),
             "prepare held the runtime for {longest:?} of its {took:?}"
         );
     }
@@ -2592,7 +2656,7 @@ mod tests {
     /// are checked on every path.
     #[tokio::test]
     async fn a_pickle_binary_fetch_follows_the_cluster_scheme() {
-        let fixture = fixture();
+        let fixture = impatient_fixture();
         let directive = UpgradeDirective {
             upgrade_id: "u1".to_string(),
             target_version: v("0.2.0"),
@@ -2854,7 +2918,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_registry_down_for_the_whole_budget_is_a_transient_failure() {
-        let fixture = fixture();
+        let fixture = impatient_fixture();
         let binary = compatible_binary(b"registry never comes back");
         let (registry, requests) =
             flaky_registry(vec![RegistryAnswer::Hangup; 1000], binary.clone()).await;
@@ -2882,7 +2946,7 @@ mod tests {
     #[tokio::test]
     async fn a_hanging_registry_is_a_transient_failure_within_the_ceiling() {
         for answer in [RegistryAnswer::Silent, RegistryAnswer::StallMidBody] {
-            let fixture = fixture();
+            let fixture = impatient_fixture();
             let binary = compatible_binary(b"a registry that hangs");
             let (registry, requests) = flaky_registry(vec![answer; 1000], binary.clone()).await;
             let directive = pickle_directive(&fixture, &binary, &registry);
@@ -2899,8 +2963,9 @@ mod tests {
                 matches!(error, UpgradeError::FetchUnavailable { .. }),
                 "{error}"
             );
-            // The test ceiling is 1 s; allow scheduling slack, not a hang.
-            assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+            // The ceiling is 1 s and the registry holds on for 600 s: 10 s
+            // is slack for a loaded host, not a hang (#2801).
+            assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
             assert!(requests.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         }
     }

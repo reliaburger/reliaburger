@@ -3,7 +3,6 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use crate::bun::agent::NodeStatus;
 use crate::onion::trace::{TraceEvidence, TraceRequest, TraceResult, TraceVerdict};
 
 use super::client::BunClient;
@@ -133,119 +132,21 @@ fn awaiting_backends(result: &TraceResult) -> bool {
     service_step_failed && !dns_failed
 }
 
-/// The node to exec on, for `relish exec` (#2682): the node `entry` names
-/// itself, when it runs a matching instance, and otherwise the
-/// lowest-named node that does. A matching instance is a running one of
-/// `namespace/app`, and the one called `instance` when that's given.
-///
-/// Sending `relish exec` to a node's own endpoint used to run the command
-/// on the lowest-named node with an instance, whichever node was asked.
-pub(crate) async fn find_exec_client(
-    entry: &BunClient,
-    app: &str,
-    namespace: &str,
-    instance: Option<&str>,
-) -> Result<BunClient, RelishError> {
-    let matches = |instances: &[crate::bun::agent::InstanceStatus]| {
-        instances.iter().any(|candidate| {
-            candidate.app_name == app
-                && candidate.namespace == namespace
-                && candidate.state == "running"
-                && instance.is_none_or(|wanted| candidate.id == wanted)
-        })
-    };
-    if let Ok(Ok(local)) = tokio::time::timeout(DISCOVERY_TIMEOUT, entry.status()).await
-        && matches(&local)
-    {
-        return Ok(entry.clone());
-    }
-    let nodes = tokio::time::timeout(DISCOVERY_TIMEOUT, entry.nodes())
-        .await
-        .map_err(|_| RelishError::RequestTimeout)??;
-    let candidates = nodes
-        .into_iter()
-        .filter(|node| node.state == "alive")
-        .filter_map(|node| node_candidate(entry, node))
-        .collect::<Vec<_>>();
-    let statuses = futures_util::future::join_all(candidates.into_iter().map(
-        |(node_id, client)| async move {
-            let result = tokio::time::timeout(DISCOVERY_TIMEOUT, client.status()).await;
-            (node_id, client, result)
-        },
-    ))
-    .await;
-    statuses
-        .into_iter()
-        .filter_map(|(node_id, client, result)| match result {
-            Ok(Ok(instances)) if matches(&instances) => Some((node_id, client)),
-            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => None,
-        })
-        .min_by(|left, right| left.0.cmp(&right.0))
-        .map(|(_, client)| client)
-        .ok_or_else(|| RelishError::ApiError {
-            status: 404,
-            body: match instance {
-                Some(instance) => format!(
-                    "no running instance {instance} of {namespace}/{app} was found on a reachable node"
-                ),
-                None => format!(
-                    "no running instance of {namespace}/{app} was found on a reachable node"
-                ),
-            },
-        })
-}
-
-pub(crate) async fn find_source_client(
+/// The client for a node that runs `namespace/app`: the node `entry` names
+/// itself when it runs one, and otherwise the lowest-named node that does
+/// (#2682). The probe's answer names the node in `source_node`.
+async fn find_source_client(
     entry: &BunClient,
     app: &str,
     namespace: &str,
 ) -> Result<BunClient, RelishError> {
-    let nodes = tokio::time::timeout(DISCOVERY_TIMEOUT, entry.nodes())
-        .await
-        .map_err(|_| RelishError::RequestTimeout)??;
-    let candidates = if nodes.is_empty() {
-        vec![("local".to_string(), entry.clone())]
-    } else {
-        nodes
-            .into_iter()
-            .filter(|node| node.state == "alive")
-            .filter_map(|node| node_candidate(entry, node))
-            .collect::<Vec<_>>()
-    };
-    let statuses = futures_util::future::join_all(candidates.into_iter().map(
-        |(node_id, client)| async move {
-            let result = tokio::time::timeout(DISCOVERY_TIMEOUT, client.status()).await;
-            (node_id, client, result)
-        },
-    ))
-    .await;
-    statuses
-        .into_iter()
-        .filter_map(|(node_id, client, result)| match result {
-            Ok(Ok(instances))
-                if instances.iter().any(|instance| {
-                    instance.app_name == app
-                        && instance.namespace == namespace
-                        && instance.state == "running"
-                }) =>
-            {
-                Some((node_id, client))
-            }
-            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => None,
-        })
-        .min_by(|left, right| left.0.cmp(&right.0))
-        .map(|(_, client)| client)
+    super::node_choice::choose_node(entry, app, namespace, |_| true)
+        .await?
+        .map(|chosen| chosen.client)
         .ok_or_else(|| RelishError::ApiError {
             status: 404,
             body: format!("no running instance of {namespace}/{app} was found on a reachable node"),
         })
-}
-
-fn node_candidate(entry: &BunClient, node: NodeStatus) -> Option<(String, BunClient)> {
-    let node_id = node.node_id.clone();
-    super::wtf::node_client(entry, &node)
-        .ok()
-        .map(|client| (node_id, client))
 }
 
 fn outcome(verdict: &TraceVerdict) -> CommandOutcome {

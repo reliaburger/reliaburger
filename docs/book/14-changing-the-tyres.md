@@ -2001,6 +2001,43 @@ In November it failed a third way: it didn't finish. Inside a `make ci` on a Mac
 
 `upgrade::compatibility`'s `a_slow_probe_launch_leaves_the_runtime_free` is the same ticker test, around a launch made slow on purpose. It can't rely on Gatekeeper being slow (CI's Linux has no Gatekeeper at all), and a script that sleeps doesn't help: `spawn` returns as soon as exec succeeds, before the script's first line runs. Instead the test gives the command a `pre_exec` hook, which runs in the forked child just before exec, that sleeps for a second. The parent's `spawn` waits that second on any host. Before the change the ticker saw a 1.0 s gap; now it sees milliseconds. The first draft of the test passed against the old code, though. On a one-thread runtime the ticker doesn't start until the test yields, and the old launch blocked before its first `.await`, so the ticker missed it entirely. A `tokio::task::yield_now().await` before the launch lets it take its first reading.
 
+### Measuring the work, not the gap
+
+In December a sweep of tests that bet on wall-clock speed ([#2801](https://github.com/reliaburger/reliaburger/issues/2801)) listed both ticker tests again, as tests a busy enough host can fail with nothing wrong. The October measurements had already shown why: across a 378 ms gap, the runtime thread used under 0.3 ms of CPU. A ticker measures how long the thread went without running, and a loaded host can make that long without `prepare` doing anything. So we stopped asking the clock.
+
+On a one-thread runtime, the test's own thread is the runtime's only worker, so the work `prepare` does in place is CPU time spent by that thread. `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` reads a thread's CPU time on Linux and macOS, and unlike the wall clock it doesn't grow while the thread waits for a core:
+
+```rust
+fn thread_cpu_time() -> std::time::Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `CLOCK_THREAD_CPUTIME_ID` is a valid clock on Linux and
+    // macOS, and `time` is a valid, exclusively borrowed out-pointer
+    // for the duration of the call.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(status, 0, "clock_gettime failed");
+    std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+```
+
+`clock_gettime` is a C function, so calling it is `unsafe`: it writes through a pointer, and the compiler can't check what's at the other end. `&mut time` coerces to the `*mut timespec` the binding asks for, and the `// SAFETY:` comment is our side of the bargain.
+
+The runtime's timer and I/O driver, and the ticker beside `prepare`, run on that thread too, so the test counts only the time spent inside `prepare`'s own polls. It wraps the future in `std::future::poll_fn`, whose closure runs each time the runtime polls, and reads the clock either side of each `poll`:
+
+```rust
+let mut on_runtime = Duration::ZERO;
+let prepared = std::future::poll_fn(|context| {
+    let before = thread_cpu_time();
+    let poll = preparing.as_mut().poll(context);
+    on_runtime += thread_cpu_time().saturating_sub(before);
+    poll
+})
+.await;
+```
+
+`preparing` is the `prepare` future pinned with `std::pin::pin!`. A future that refers to itself mustn't move once polled, so `poll` takes it as `Pin<&mut Self>`, and `as_mut()` re-borrows the pin for each call. Before that, the test times one SHA-256 pass over the 96 MB candidate on the same thread, and it asserts that `prepare`'s polls used less than half of that. On the MacBook the polls came to about 3 ms against a pass of 45 to 85 ms, and a hash of 96 MB added in place, as a deliberate regression, failed the check. Hashing the bytes, checking a signature over them or copying them in place costs at least one such pass on any host, loaded or not, and coverage instrumentation slows the pass and `prepare` alike. The ticker stays, with a one-second bound, to catch waits that cost no CPU, such as an `fsync` made in place.
+
+The probe test lost its clock altogether. Its `pre_exec` hook no longer sleeps. It writes a byte to one end of a Unix socket pair, then waits up to 30 seconds for a byte back, and a task on the runtime reads the first byte and answers. A launch made off the runtime gets its answer at once. A launch made on the runtime's thread would leave that thread inside `spawn`, waiting for an exec that waits for an answer only that thread could send, so the child gives up and the query fails. `write` and `poll` are async-signal-safe, so the forked child may call them. The verdict now depends on which thread can run, not on how fast it runs.
+
 ## A binary too big to hold
 
 The 0.2.0 soak upgraded a three-node cluster of 2 GiB Lima VMs to a 114 MB signed build. Seven seconds after `relish upgrade start`, the kernel killed Bun on node 1: `Out of memory: Killed process 141380 (bun) ... anon-rss:1084604kB` ([#892](https://github.com/reliaburger/reliaburger/issues/892)). The harness had run `relish` on node 1, so the binary went into node 1's registry, and node 1 was the first node the leader told to upgrade. Then it fetched the binary from itself.

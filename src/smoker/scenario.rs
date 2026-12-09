@@ -92,6 +92,9 @@ pub fn step_to_fault_request(
     step: &ScenarioStep,
     speed_multiplier: f64,
 ) -> Result<FaultRequest, RelishError> {
+    // The description is the fault's reason, so it shares the reason's cap.
+    super::types::check_fault_reason(Some(&step.description))
+        .map_err(|error| RelishError::Scenario(format!("the step's description: {error}")))?;
     let fault = step.fault.as_str();
     let source_app = step.from.clone();
     if source_app.is_some() && !matches!(fault, "delay" | "partition") {
@@ -201,8 +204,8 @@ pub fn step_to_fault_request(
     })
 }
 
-/// Format a duration for display.
-fn format_duration(d: Duration) -> String {
+/// Format a duration for display: `30s`, `2m5s`, `1h1m`.
+pub fn format_duration(d: Duration) -> String {
     let secs = d.as_secs();
     if secs >= 3600 {
         format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
@@ -327,6 +330,17 @@ mod tests {
         let error = build_timeline(&scenario, 1.0).unwrap_err().to_string();
         assert!(error.contains("step 3"), "{error}");
         assert!(error.contains("Memory pressure"), "{error}");
+        assert!(error.contains("nothing was injected"), "{error}");
+    }
+
+    /// A step's description becomes the fault's reason, so one longer than
+    /// a reason may be fails the whole scenario before any step runs (#2843).
+    #[test]
+    fn a_step_description_longer_than_a_fault_reason_is_refused() {
+        let mut scenario = sample_scenario();
+        scenario.steps[1].description = "x".repeat(super::super::types::MAX_FAULT_REASON_CHARS + 1);
+        let error = build_timeline(&scenario, 1.0).unwrap_err().to_string();
+        assert!(error.contains("at most 256 characters"), "{error}");
         assert!(error.contains("nothing was injected"), "{error}");
     }
 

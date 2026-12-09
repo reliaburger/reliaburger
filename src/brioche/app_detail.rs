@@ -155,7 +155,7 @@ const RUNTIME_METRIC_PREFIXES: [&str; 3] = ["go_", "process_", "promhttp_"];
 
 /// The charts on an app's page.
 ///
-/// CPU and memory always, one line per instance. When the app's own
+/// CPU, memory and CPU throttling always, one line per instance. When the app's own
 /// metrics were scraped (`scraped_names`), also a requests-per-second chart
 /// from its request counter and a latency chart from its duration
 /// histogram, when it has them.
@@ -179,6 +179,18 @@ pub fn app_charts(app: &str, namespace: &str, scraped_names: &[String]) -> Vec<C
             "gauge",
             "Memory Usage",
             ChartUnit::Bytes,
+        ),
+        // The share of each instance's CFS periods that ran out of CPU
+        // quota, from the two stored counters (#2847). Empty for an
+        // instance without a cgroup.
+        chart(
+            crate::mayo::collector::CPU_THROTTLED_PERIODS_METRIC,
+            &format!(
+                "percent&over={}",
+                crate::mayo::collector::CPU_PERIODS_METRIC
+            ),
+            "CPU Throttled",
+            ChartUnit::Percent,
         ),
     ];
     if let Some(counter) = request_counter(scraped_names) {
@@ -488,6 +500,8 @@ mod tests {
             vec![
                 "/v1/metrics/app/web/default/chart?name=process_cpu_percent&kind=gauge",
                 "/v1/metrics/app/web/default/chart?name=process_memory_bytes&kind=gauge",
+                "/v1/metrics/app/web/default/chart?name=process_cpu_throttled_periods_total\
+                 &kind=percent&over=process_cpu_periods_total",
             ]
         );
     }
@@ -511,15 +525,21 @@ mod tests {
         let titles: Vec<&str> = charts.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(
             titles,
-            vec!["CPU Usage", "Memory Usage", "Requests/s", "Mean Latency"]
+            vec![
+                "CPU Usage",
+                "Memory Usage",
+                "CPU Throttled",
+                "Requests/s",
+                "Mean Latency"
+            ]
         );
         assert!(
-            charts[2]
+            charts[3]
                 .endpoint
                 .ends_with("name=http_requests_total&kind=rate")
         );
         assert!(
-            charts[3]
+            charts[4]
                 .endpoint
                 .ends_with("name=http_request_duration_seconds&kind=mean")
         );
@@ -529,6 +549,7 @@ mod tests {
             vec![
                 ChartUnit::Percent,
                 ChartUnit::Bytes,
+                ChartUnit::Percent,
                 ChartUnit::RequestsPerSecond,
                 ChartUnit::Seconds
             ]
@@ -562,11 +583,11 @@ mod tests {
             ]),
         );
         assert!(
-            charts[2]
+            charts[3]
                 .endpoint
                 .contains("name=jobs_done_total&kind=rate")
         );
-        assert_eq!(charts.len(), 3, "no histogram, no latency chart");
+        assert_eq!(charts.len(), 4, "no histogram, no latency chart");
     }
 
     #[test]
@@ -576,7 +597,7 @@ mod tests {
             "default",
             &names(&["go_goroutines", "process_cpu_seconds_total", "up"]),
         );
-        assert_eq!(charts.len(), 2);
+        assert_eq!(charts.len(), 3);
     }
 
     #[test]

@@ -1010,6 +1010,9 @@ pub(super) fn collected_capability_node_id(
 /// loop is busy — hence direct manager access, not an AgentCommand.
 pub(super) async fn version_handler(State(state): State<ApiState>) -> impl IntoResponse {
     let mut version = version_body(&state).await;
+    // Which node answered, so `relish` can say which node it acted on when
+    // it acts on the one it's connected to (#2682).
+    version["node"] = serde_json::json!(super::local_node_name(&state));
     // The appliance OS (W6): what's running and the update in progress, so
     // the OS rollout can tell a node that updated from one that fell back.
     if let Some(slot) = crate::os::slot::installed() {

@@ -397,6 +397,11 @@ network namespace. Each step is labelled `observed`, `inferred` or
 `unavailable`; incomplete evidence can't turn green. It isn't request tracing:
 it follows one connection's route, not a request through your services.
 
+The probe runs on the node you're connected to when that node runs the source
+app, and otherwise on the lowest-named node that does; the first line of the
+answer (`source_node` with `-o json`) names it. To see the path from one
+node's instance, point `relish` at that node with `--endpoint`.
+
 Right after `relish apply`, a destination may not have a healthy backend in
 the source node's view yet. `path` waits up to 30 s for one and says so on
 stderr, then reports whatever it finds. A destination that has no instances
@@ -566,6 +571,10 @@ and each cause has its own fix:
   `RELIABURGER_*` variables from another cluster are still exported. The
   error names them; `unset` them, or check with `relish wtf`
   ([variables and the saved context](10_security.md#variables-and-the-saved-context)).
+- A 503 "can't verify credentials while partitioned from the council" is
+  not a token problem: that node is cut off from the council and doesn't
+  know tokens created since. Look for the partition with
+  `relish council status` and `relish fault list`, or ask another node.
 - "the relish context for … can't be used: its CA certificate … is gone"
   means `context.json` still points at a cluster whose directory was
   deleted. Remove `~/.reliaburger/context.json` if that cluster is gone,
