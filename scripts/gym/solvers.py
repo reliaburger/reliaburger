@@ -242,13 +242,15 @@ SHOP_STAGING = "shop-staging"
 # checkouts a second, well under staging's 30 rps (the lab calibration, in
 # the plan).
 SHOP_DELAY_MS = 50
-# The stress for db's capacity (V3): db keeps 10% of its one core, about
-# 0.1 core against the 0.14 staging's 30 rps asks of it, then the fix (a
-# second db replica) under the same cap. A delay can't do this: it holds
+# The stress for db's capacity (V3): db keeps 12% of its one core, 0.12
+# core against the 0.14 staging's 30 rps asks of it, then the fix (a second
+# db replica) under the same cap. Both labs collapse under it and hold with
+# two replicas (the lab calibration, in the plan); at 85% the k3s lab's
+# single replica only slowed to about 300 ms, short of "reproduced". A delay can't do this: it holds
 # web's pool connections longer, not db's slots. On Reliaburger it's a cpu
 # fault (Smoker lowers the cgroup's cpu.max); on Kubernetes the same cap is
 # db's CPU limit, which `kubectl set resources` sets.
-SHOP_CPU_FAULT_PERCENT = 90
+SHOP_CPU_FAULT_PERCENT = 88
 SHOP_DB_CPU_LIMIT = "1"
 SHOP_DB_CPU_REQUEST = "500m"
 # Long enough for a collapsed pool's backlog to drain (5 s timeouts) and a

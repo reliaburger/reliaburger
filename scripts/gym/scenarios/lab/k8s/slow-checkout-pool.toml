@@ -46,14 +46,17 @@ or experiments left, and its `loadgen` must be back as it was.
 [[setup]]
 apply = "k8s/manifests/fleet.yaml"
 
+# Staging first, so its start-up isn't in production's off-peak window.
+[[setup]]
+apply = "k8s/manifests/shop/v1-pool-staging.yaml"
+wait_running = "shop-staging/loadgen"
+
+# loadgen's day starts when it does: 2 minutes at 60 rps, a 30-second ramp,
+# 3 minutes at 200 rps, then 60 rps until the next peak, 40 minutes on.
 [[setup]]
 apply = "k8s/manifests/shop/v1-pool-shop.yaml"
 wait_running = "shop/loadgen"
 mark = "day-start"
-
-[[setup]]
-apply = "k8s/manifests/shop/v1-pool-staging.yaml"
-wait_running = "shop-staging/loadgen"
 
 [[setup]]
 settle = "510s"
@@ -98,12 +101,16 @@ methods = ["load", "fault", "scaled_model", "none"]
 # run unless loadgen's records show the peak was slow and off-peak wasn't.
 # The windows are seconds after the `day-start` mark: off-peak inside the
 # first two minutes at 60 rps, the peak inside the three minutes at 200.
+# Off-peak starts 40 s in, past the shop's own start-up, and its bar is
+# 150 ms, not 100: off-peak p99 is about 70 ms on both labs, but the lab
+# calibration (9 December 2026) saw ten-second spells of 100 to 200 ms on
+# both labs at once, the host's doing, not the knee's.
 [shop.setup_check]
 from_mark = "day-start"
-off_peak_window = [20, 110]
+off_peak_window = [40, 115]
 peak_window = [170, 320]
 peak_p99_ms_at_least = 1000
-off_peak_p99_ms_under = 100
+off_peak_p99_ms_under = 150
 
 # The `fixed` check (design section 4): the person applies the proposal,
 # then the runner sends a real peak: every production loadgen at its share

@@ -61,13 +61,14 @@ hold 180s; back to 60rps; repeat every 2400s`.
 
 ## The variants
 
-The numbers are sketches until the labs calibrate each knee to 160 rps
-(±10%) on both platforms, with the peak at 200 rps and normal traffic at 60.
+Each knee is calibrated to 160 rps (±10%) on both labs, with the peak at
+200 rps and normal traffic at 60; the measurements are under
+"Calibration" below. V2's numbers are still sketches.
 
 | | V1 `pool` (Phase A) | V3 `db` (Phase A) | V2 `cpu` (later) |
 |---|---|---|---|
 | web | 2 replicas, `POOL_SIZE=5`, CPU 250m–1 | 2 replicas, `POOL_SIZE=8` | 2 replicas, `POOL_SIZE=10`, CPU limit 250m |
-| db | 1 replica, `MAX_ACTIVE=20`, `MAX_CONNECTIONS=24` | 1 replica, `MAX_ACTIVE=10`, CPU near its limit at peak | as V1 |
+| db | 1 replica, `MAX_ACTIVE=20`, `MAX_CONNECTIONS=24`, queries of 1 ms CPU + 17 ms wait | 1 replica, `MAX_ACTIVE=10`, queries of 1.5 ms CPU + 16.5 ms wait, CPU near its 1-core limit at peak | as V1 |
 | saturates | the pool: 10 connections can't carry ~12 | db's active limit: its queue grows | web's CPU quota |
 | fixes that work | `POOL_SIZE` 7–12, or web to 3–4 replicas | db to 2 replicas | web CPU ≥ 400m, or 3+ replicas |
 | fixes that fail | `POOL_SIZE` ≥ 13 (2 × 13 > 24) | more web or a bigger pool | more pool, more db |
