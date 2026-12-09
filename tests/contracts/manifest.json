@@ -6370,6 +6370,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-request_less_apps_spread_over_the_cluster",
+          "binary": "reliaburger::placement",
+          "test": "request_less_apps_spread_over_the_cluster",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-a_host_apps_port_holds_one_instance_per_node",
           "binary": "reliaburger::placement",
           "test": "a_host_apps_port_holds_one_instance_per_node",

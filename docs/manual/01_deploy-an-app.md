@@ -80,10 +80,22 @@ env = { LOG_LEVEL = "info" }
 [app.api.placement]
 required = ["zone=eu-west-1a"]  # node labels that must match
 preferred = ["ssd=true"]
+strategy = "spread"       # or "pack"; default "spread"
 
 [[app.api.volumes]]
 path = "/data"            # a managed volume; see `images-and-volumes`
 ```
+
+A new replica goes to a node that passes `required` and runs the fewest of the
+app's replicas. Among those, `preferred` labels count, and then by default the
+node that's emptiest once the replica lands, by CPU and memory requests, as
+Kubernetes does. An app with no `cpu` or `memory` request is ranked as if it
+asked for 100m and 200 MiB, so a fleet of such apps spreads too; that's for
+ranking only, and it never stops an app fitting a node. `strategy = "pack"`
+prefers the fullest node instead, which keeps other nodes free for big
+workloads. Neither strategy puts two replicas of one app on a node while
+another eligible node runs fewer, and changing it doesn't move replicas that
+are already running. Until 0.3.6 every app packed.
 
 CPU follows Kubernetes: a bare number is cores (`cpu = "2"`, `cpu = "0.5-2"`)
 and the `m` suffix is millicores (`"250m"` is a quarter of a core). Memory takes

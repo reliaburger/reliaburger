@@ -5957,3 +5957,76 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
         }
     }
 }
+
+/// #2859: one-replica apps that state no CPU or memory request went to the
+/// same node, because a zero request never made it look fuller. Placement
+/// prefers the emptiest node and scores such apps at a nominal request, so
+/// six of them spread over three equal nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn request_less_apps_spread_over_the_cluster() {
+    const APPS: [&str; 6] = ["fleet0", "fleet1", "fleet2", "fleet3", "fleet4", "fleet5"];
+    let shutdown = CancellationToken::new();
+
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("s1", base, vec![], &shutdown).await;
+    let n2 = start_node("s2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("s3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await; // let reports land
+
+    let toml: String = APPS
+        .iter()
+        .map(|app| format!("[app.{app}]\nscript = \"exec sleep 600\"\n"))
+        .collect();
+    let config = reliaburger::config::Config::parse(&toml).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut last_apply: Option<tokio::time::Instant> = None;
+    let mut placed: Vec<Vec<String>> = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        placed.clear();
+        for app in APPS {
+            placed.push(nodes_with_live(&nodes, app).await);
+        }
+        if placed.iter().all(|live| live.len() == 1) {
+            break;
+        }
+        if last_apply.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+            let _ = tokio::time::timeout(Duration::from_secs(15), n1.client.apply(&config)).await;
+            last_apply = Some(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        placed.iter().all(|live| live.len() == 1),
+        "every app should run one instance: {placed:?}"
+    );
+
+    let mut per_node: std::collections::BTreeMap<&str, usize> = Default::default();
+    for live in &placed {
+        *per_node.entry(live[0].as_str()).or_default() += 1;
+    }
+    assert_eq!(
+        per_node.len(),
+        3,
+        "six apps should use all three nodes: {per_node:?}"
+    );
+    assert!(
+        per_node.values().all(|&n| n <= 3),
+        "no node should take more than half: {per_node:?}"
+    );
+
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}

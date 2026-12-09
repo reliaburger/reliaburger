@@ -9,7 +9,7 @@ design doc under `docs/design/`.
 | **Grill** | Workload runtime (runc containers, ProcessGrill for plain processes) |
 | **Mustard** | SWIM gossip protocol for cluster membership |
 | **Council** | Raft consensus for leader election and state |
-| **Meat** | Bin-packing scheduler with labels, quotas, daemon mode |
+| **Meat** | Scheduler: spreads by default, packs on request; labels, quotas, daemon mode |
 | **Onion** | Userspace `.internal` DNS + eBPF connection steering |
 | **Wrapper** | Ingress proxy (host/path routing, rate limiting, TLS) |
 | **Sesame** | PKI, mTLS, API auth, secret encryption, Raft encryption |
