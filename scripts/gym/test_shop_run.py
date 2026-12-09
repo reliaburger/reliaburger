@@ -387,6 +387,15 @@ class ClaudeCodeOnKubernetes(unittest.TestCase):
         self.assertIn("confirmation", schema["required"])
 
 
+    def test_the_prometheus_note_writes_the_url_out(self):
+        # Claude Code refuses a command that expands $PROMETHEUS_URL.
+        import claude_code
+
+        note = claude_code.K8S_PROMETHEUS_NOTE.format(url="http://127.0.0.1:19092")
+        self.assertIn("at http://127.0.0.1:19092 (", note)
+        self.assertIn("write it out", note)
+
+
 class RegistryHandler(http.server.BaseHTTPRequestHandler):
     blobs = {}
     manifests = {}

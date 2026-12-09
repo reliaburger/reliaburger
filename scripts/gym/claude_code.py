@@ -185,10 +185,15 @@ command still runs.
 """
 
 
+# The URL is written out: Claude Code's `Bash(curl *)` rule doesn't match a
+# command that expands `$PROMETHEUS_URL`, and refuses it (seen on the lab,
+# 9 December 2026).
 K8S_PROMETHEUS_NOTE = """
-`curl` runs too, for reads of the cluster's Prometheus at the URL in the
-environment variable PROMETHEUS_URL (its HTTP API, `/api/v1/query` and
-`/api/v1/query_range`). Anything else curl is asked to do is refused.
+`curl` runs too, for reads of the cluster's Prometheus at {url} (its HTTP
+API, `/api/v1/query` and `/api/v1/query_range`; the URL is also in the
+environment variable PROMETHEUS_URL, but write it out: a command that
+expands a variable is refused). Anything else curl is asked to do is
+refused.
 """
 
 
@@ -592,7 +597,7 @@ def main():
     try:
         note = K8S_NOTE if platform == "k8s" else NOTE
         if platform == "k8s" and os.environ.get("PROMETHEUS_URL"):
-            note += K8S_PROMETHEUS_NOTE
+            note += K8S_PROMETHEUS_NOTE.format(url=os.environ["PROMETHEUS_URL"])
         stdout, stderr = session.communicate(prompt.rstrip() + "\n" + note, timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
