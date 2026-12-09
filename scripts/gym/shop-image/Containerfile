@@ -18,6 +18,11 @@
 # from node 1 with rb-lab/push_image.py. Manifests name it @SHOP_IMAGE@,
 # GYM_SHOP_IMAGE in k8s/versions.env.
 #
+# When the host's builder is busy or too small to build the crate,
+# assemble.py makes the same image without one: build `testapp` in a
+# `rust:1.99-trixie` container with the checkout mounted, save
+# debian:trixie-slim as an OCI archive, and add the binary as a layer.
+#
 # TODO(#1679): pin the image by digest in versions.env once a build is
 # recorded with a run.
 

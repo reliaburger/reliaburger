@@ -5,10 +5,12 @@
 
 The Reliaburger lab (lab.sh reset) runs this on node 1 to put gym-shop, the
 benchmark's shop image (#1679, design 2), into the cluster's own registry,
-Pickle, at `http://127.0.0.1:5050`: the node's loopback listener, the way
-an operator on the node would push. Pickle speaks the standard registry API
-and takes an API token as a bearer token, read from REGISTRY_TOKEN, so no
-docker, skopeo or crane is needed on the node.
+Pickle, at `https://127.0.0.1:5050`, the way an operator on the node would
+push. Pickle speaks the standard registry API and takes an API token as a
+bearer token, read from REGISTRY_TOKEN, so no docker, skopeo or crane is
+needed on the node. Its TLS certificate is the node's, which names the node
+and not 127.0.0.1: `--ca-cert` checks the chain against the cluster's CAs and
+leaves the name alone.
 
 ARCHIVE is an OCI image layout as a tar (`container image save`, `docker
 save` from Docker 25 on, `skopeo copy ... oci-archive:`). An index with
@@ -78,16 +80,32 @@ def choose_manifest(archive, wanted):
     return body, media_type
 
 
+# The TLS context every request uses; set by `main` from --ca-cert.
+CONTEXT = None
+
+
+def tls_context(ca_cert):
+    """A context that checks the registry's chain against `ca_cert`, not its name."""
+    import ssl
+
+    context = ssl.create_default_context(cafile=ca_cert)
+    context.check_hostname = False
+    return context
+
+
 def request(method, url, token, data=None, headers=None):
     headers = dict(headers or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
         with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method,
-                                                           headers=headers), timeout=300) as reply:
-            return reply.status, dict(reply.headers), reply.read()
+                                                           headers=headers), timeout=300,
+                                    context=CONTEXT) as reply:
+            # The headers as they came: their names are case-insensitive
+            # (Pickle sends `location`), which a dict's keys aren't.
+            return reply.status, reply.headers, reply.read()
     except urllib.error.HTTPError as error:
-        return error.code, dict(error.headers), error.read()
+        return error.code, error.headers, error.read()
 
 
 def push_blob(registry, repository, digest, data, token):
@@ -100,7 +118,7 @@ def push_blob(registry, repository, digest, data, token):
         raise PushError(f"starting the upload of {digest}: {status} {body[:200]!r}")
     location = urllib.parse.urljoin(f"{registry}/", headers.get("Location", ""))
     separator = "&" if "?" in location else "?"
-    status, _, body = request("PUT", f"{location}{separator}digest={urllib.parse.quote(digest)}",
+    status, _, body = request("PUT", f"{location}{separator}digest={urllib.parse.quote(digest, safe=":")}",
                               token, data=data,
                               headers={"Content-Type": "application/octet-stream"})
     if status not in (201, 204):
@@ -132,7 +150,11 @@ def main(argv=None):
     parser.add_argument("registry", help="e.g. http://127.0.0.1:5050")
     parser.add_argument("reference", help="NAME:TAG")
     parser.add_argument("--platform", default=machine_platform())
+    parser.add_argument("--ca-cert", help="the CAs an https registry's chain must lead to")
     args = parser.parse_args(argv)
+    global CONTEXT
+    if args.ca_cert:
+        CONTEXT = tls_context(args.ca_cert)
     try:
         digest = push(args.archive, args.registry.rstrip("/"), args.reference,
                       os.environ.get("REGISTRY_TOKEN"), args.platform)

@@ -322,7 +322,8 @@ class RegistryHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.tokens.append(self.headers.get("Authorization"))
         self.send_response(202)
-        self.send_header("Location", "/v2/upload/1")
+        # Lower case, as Pickle sends it: header names aren't case-sensitive.
+        self.send_header("location", "/v2/upload/1")
         self.end_headers()
 
     def do_PUT(self):
@@ -343,7 +344,8 @@ def oci_archive(path):
         return "sha256:" + hashlib.sha256(data).hexdigest(), data
 
     layer = blob(b"layer bytes")
-    config = blob(b'{"architecture":"arm64","os":"linux"}')
+    config = blob(json.dumps({"architecture": "arm64", "os": "linux", "rootfs": {
+        "type": "layers", "diff_ids": [layer[0]]}}).encode())
     manifest = blob(json.dumps({
         "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
         "config": {"digest": config[0], "size": len(config[1])},
@@ -363,6 +365,32 @@ def oci_archive(path):
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
     return manifest[0], layer[0], config[0]
+
+
+class AssembleImage(unittest.TestCase):
+    def test_the_image_is_the_base_plus_one_layer_with_testapp(self):
+        sys.path.insert(0, str(GYM_DIR / "shop-image"))
+        import assemble
+
+        directory = Path(tempfile.mkdtemp())
+        oci_archive(directory / "base.tar")
+        (directory / "testapp").write_bytes(b"\x7fELF pretend")
+        assemble.assemble(directory / "base.tar", directory / "testapp", directory / "out.tar",
+                          "docker.io/library/gym-shop:dev")
+        archive = push_image.Archive(directory / "out.tar")
+        index = json.loads(archive.read("index.json"))
+        self.assertEqual(index["manifests"][0]["annotations"]["io.containerd.image.name"],
+                         "docker.io/library/gym-shop:dev")
+        body, _ = push_image.choose_manifest(archive, "linux/arm64")
+        manifest = json.loads(body)
+        self.assertEqual(len(manifest["layers"]), 2)
+        config = json.loads(archive.blob(manifest["config"]["digest"]))
+        self.assertEqual(config["config"]["Entrypoint"], ["/testapp"])
+        self.assertEqual(len(config["rootfs"]["diff_ids"]), 2)
+        layer = archive.blob(manifest["layers"][-1]["digest"])
+        with tarfile.open(fileobj=io.BytesIO(layer)) as tar:
+            member = tar.getmember("testapp")
+            self.assertEqual(member.mode, 0o755)
 
 
 class PushImage(unittest.TestCase):

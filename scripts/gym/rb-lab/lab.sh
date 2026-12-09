@@ -338,8 +338,12 @@ push_shop_image() {
         # shellcheck source=/dev/null
         token=$(set -a; . "$STATE/lab.env"; printf '%s' "$RELIABURGER_TOKEN")
     fi
-    on "$vm" "REGISTRY_TOKEN='$token' python3 /tmp/push_image.py /tmp/gym-shop.tar \
-        http://127.0.0.1:$PICKLE_PORT $GYM_SHOP_IMAGE && rm -f /tmp/gym-shop.tar /tmp/push_image.py"
+    # The registry serves the node's certificate: check its chain against
+    # the node's own copies of the cluster's CAs.
+    on "$vm" "cat /etc/reliaburger/identity/root-ca.crt /etc/reliaburger/identity/node-ca.crt \
+        > /tmp/gym-ca.pem && REGISTRY_TOKEN='$token' python3 /tmp/push_image.py \
+        --ca-cert /tmp/gym-ca.pem /tmp/gym-shop.tar https://127.0.0.1:$PICKLE_PORT $GYM_SHOP_IMAGE \
+        && rm -f /tmp/gym-shop.tar /tmp/push_image.py /tmp/gym-ca.pem"
 }
 
 command_status() {
