@@ -75,6 +75,11 @@ def lab_prefix():
     return prefix
 
 
+def lab_prometheus_url():
+    """Where the lab forwards Prometheus (reset --prometheus) on this host."""
+    return f"http://127.0.0.1:{instance_module.prometheus_port(lab_instance())}"
+
+
 def lab_api_server():
     """The URL the lab forwards its API server to on this host."""
     return f"https://127.0.0.1:{instance_module.api_port(lab_instance())}"
@@ -217,7 +222,7 @@ class K3sCluster:
     """One run's k3s cluster on the lab; see the module docstring."""
 
     def __init__(self, work_dir, nodes, run=_run, limactl=None, lab=LAB, api_server=None,
-                 versions=None):
+                 versions=None, addons=()):
         self.work_dir = Path(work_dir)
         self.nodes = nodes
         self.names = [f"gym-{index + 1}" for index in range(nodes)]
@@ -228,6 +233,8 @@ class K3sCluster:
         self.pins = versions or read_versions()
         self.partitioned = []
         self.known_facts = {}
+        # The add-ons each reset installs (scenario.ADDONS): k8s/lab.sh's flags.
+        self.addons = tuple(addons)
 
     def _checked(self, argv, what, input_text=None):
         completed = self.run(argv, input_text)
@@ -253,7 +260,8 @@ class K3sCluster:
 
     def start(self):
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        self._checked([str(self.lab), "reset", "--nodes", str(self.nodes)], "lab.sh reset")
+        flags = [f"--{addon}" for addon in self.addons]
+        self._checked([str(self.lab), "reset", "--nodes", str(self.nodes), *flags], "lab.sh reset")
 
     def manifest(self, relative):
         """A scenario manifest with the lab's pinned image in it."""
@@ -407,6 +415,20 @@ class K3sCluster:
         path.chmod(0o600)
         return str(path)
 
+    def grant_change(self, name, namespace):
+        """Let the solver's service account change `namespace`, and nothing else.
+
+        A RoleBinding there to gym-staging-change (k8s/rbac.yaml): deployments,
+        their scale, pod deletes and Chaos Mesh experiments. It's the sandbox
+        design 2 of the chaos scenarios gives the agent (#1679).
+        """
+        self._checked(
+            self.admin(["create", "rolebinding", f"{name}-change", "-n", namespace,
+                        "--clusterrole=gym-staging-change",
+                        f"--serviceaccount={SOLVER_NAMESPACE}:{name}"]),
+            f"letting {name} change {namespace}",
+        )
+
     def audit(self, principal):
         completed = self._checked(self.on(vm_for("gym-1"), f"cat {AUDIT_LOG}"), "reading the audit log")
         return solver_writes(completed.stdout.splitlines(), principal)
@@ -417,6 +439,9 @@ class K3sCluster:
             if not key.startswith("RELIABURGER_") and key != "KUBECONFIG"
         }
         env["KUBECONFIG"] = kubeconfig_path
+        if "prometheus" in self.addons:
+            # Read-only: the lab's Prometheus has no admin or lifecycle API.
+            env["PROMETHEUS_URL"] = lab_prometheus_url()
         return env
 
     def versions(self):

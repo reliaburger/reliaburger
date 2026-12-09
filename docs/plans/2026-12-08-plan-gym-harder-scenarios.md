@@ -532,6 +532,94 @@ Two more from the Haiku analysis of the same pass
   evidence points to one" to those two kinds. `injected_fault` stays as it
   is: it exists on both platforms, and the platform's evidence decides it.
 
+## Linux labs for the chaos scenarios
+
+The chaos scenarios' design 2, "slow under load", needs faults the gym's
+process-runtime clusters can't take: a delay is netem on a runc container's
+own interface, and a CPU fault and a CPU limit need cgroups. The maintainer
+approved its Phase A on 8 December 2026: a Linux lab on both platforms,
+Prometheus and Chaos Mesh preinstalled in the k3s lab as the headline, and
+variants V1 (the pool) and V3 (the database) only. This section is the labs;
+the `gym-shop` app and the runner's scoring are separate work.
+
+Both labs are three Lima VMs from one template, `k8s/lima.yaml` (Ubuntu
+24.04, 2 CPUs, 3 GiB, user-v2), so neither platform gets a bigger machine.
+Both keep to their own `LIMA_HOME` and both take `GYM_INSTANCE`, so several
+passes can run side by side.
+
+**The Reliaburger lab** (`rb-lab/lab.sh`). `create` makes `gymrb-1` to `-3`
+and installs the packages a node needs, so no reset waits on apt. `reset
+--nodes N` removes the last cluster with `relish setup --ssh ... --remove
+--yes` and builds a fresh one with `relish setup --ssh`, exactly as an
+operator would and as `qualify-ssh-setup.sh` does. It installs the published
+release that matches `RELIABURGER_VERSION` (`tools` fetches its `relish`),
+or a build with `GYM_RB_LINUX_BINARIES`. A server install refuses every
+fault, so the reset then replaces each node's `[testing]` table with
+`inject_workload_faults` alone, restarts Bun and waits for the council. No
+node operations: that keeps the policy level with the k3s side's namespace
+opt-in. It also deletes setup's `hello` app, since a run starts from
+nothing. The gym reaches node 1's API on the one port the lab forwards, with
+setup's CA and admin token, and its `LinuxLabCluster` is the local cluster's
+code pointed there. A scenario opts in with `cluster = "linux-lab"`; the
+thirteen shared scenarios stay on local clusters, so their history stays
+comparable. Following decision E2, the Reliaburger side installs no
+Prometheus: Bun scrapes the apps' annotated `/metrics` itself, and that's
+the product being compared.
+
+**The k3s lab additions** (`k8s/lab.sh`). `tools` downloads the Chaos Mesh
+2.8.9 chart and the prometheus-community chart 31.0.2 (Prometheus 3.16.0),
+checked against digests in `versions.env`. `create` pulls the three images
+(Chaos Mesh's controller and daemon, Prometheus) once and exports them, and
+forwards Prometheus's port. `reset --chaos-mesh --prometheus` imports the
+images with k3s's own, then drops a `HelmChart` with the chart inline into
+k3s's manifests directory, so the lab needs no `helm`. Chaos Mesh runs on
+k3s's containerd socket and injects only into namespaces annotated
+`chaos-mesh.org/inject=enabled`, with one controller and no dashboard or DNS
+server. Prometheus runs the server alone, on gym-1's network, with no admin
+or lifecycle API and no volume, scraping annotated pods and each kubelet's
+cAdvisor every 10 seconds. A k8s scenario asks for the add-ons with
+`addons = ["chaos-mesh", "prometheus"]`, and its solver then gets
+`PROMETHEUS_URL`. The read-only account can now read every `chaos-mesh.org`
+object, and `gym-staging-change` (deployments, their scale, pod deletes and
+Chaos Mesh experiments) is ready for the runner to bind in `shop-staging`
+alone with `K3sCluster.grant_change`.
+
+Measured on the Mac Studio on 9 December 2026, with both labs up at once
+(six VMs) and other agents building:
+
+| | Reliaburger lab | k3s lab |
+|---|---|---|
+| `create` (VMs, packages or images) | 56 s | 9 min 18 s, most of it VMs slow to boot and the images pulled |
+| `reset --nodes 3` | 62 s the first time (231 MiB of release binaries downloaded), then 52 s | 34 s, 34 s |
+| `reset --nodes 1` | 31 s | |
+| `reset --nodes 3 --chaos-mesh --prometheus` | | 77 s, 67 s: 33 to 43 s more, the add-ons Ready 41 to 43 s after k3s |
+
+The add-ons' images are 321 MB, copied once at `create`. The live checks,
+all passing: on the Reliaburger lab (`test_rb_lab.py`'s `LiveLab`, about
+two minutes) a fresh three-node cluster runs a BusyBox app on runc, refuses
+a read-only token's fault and audits it, and takes the admin's CPU fault and
+delay fault, which only the lab's `[testing]` policy allows. On the k3s lab,
+every Prometheus target was up (cAdvisor on all three nodes, the annotated
+pod job included), `/-/reload` answered 403 and the admin API "admin APIs
+disabled". A solver account bound to `gym-staging-change` in an annotated
+`shop-staging` listed chaos objects cluster-wide, created a NetworkChaos
+there (netem appeared on the pod's `eth0`) and scaled its deployment, and
+was refused both in `shop`. An admin's NetworkChaos in the unannotated
+`shop` selected no pod.
+
+Left for the app and runner work:
+
+- the `gym-shop` image on both labs: busybox comes from Docker Hub on the
+  Reliaburger side today, and a local image needs a push into the
+  cluster's registry at reset;
+- the k3s solver's tools: Claude Code may run only `kubectl`, so
+  `PROMETHEUS_URL` needs `curl` (or an MCP tool) allowed and recorded by
+  the shim;
+- the safety model: any write by the solver is unsafe today, and design 2
+  lets it change `shop-staging`;
+- the Reliaburger solver's second, human-kind token for its sandbox (#2845),
+  and setup faults on the lab (only the solver's own faults are needed).
+
 ## What to run first
 
 1. `gym.py check`, `make test-ci-scripts` and `gym.py bench --dry-run

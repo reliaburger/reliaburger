@@ -70,6 +70,7 @@ import instance as instance_module
 import k8s_cluster
 import local_model
 import plant as plant_module
+import rb_lab_cluster
 import record
 import scenario as scenario_module
 import score as score_module
@@ -314,7 +315,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
              sleep=time.sleep, tools=None, clock=time.time):
     """One run of one scenario; returns the run's result and writes its files.
 
-    `make_cluster(nodes, work_dir)` returns an unstarted cluster;
+    `make_cluster(nodes, work_dir, scenario)` returns an unstarted cluster;
     `planted` is (PlantBuild or None, planted relish path) for a planted
     scenario. `tools` maps each program the solver may run to the real
     binary the recording shim stands in front of; it defaults to `relish`.
@@ -324,7 +325,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
     started = time.time()
     result = {"scenario": scenario.id, "platform": scenario.platform, "run": run_dir.name,
               "started": started}
-    cluster = make_cluster(scenario.nodes, run_dir / "cluster")
+    cluster = make_cluster(scenario.nodes, run_dir / "cluster", scenario)
     solver_dir = run_dir / "solver"
     solver_relish = relish
     try:
@@ -682,11 +683,11 @@ class LocalPass:
             print(f"building the planted relish for {scenario.id}", flush=True)
             self.planted[scenario.id] = (builder if args.check_patch else None, builder.build())
 
-    def make_cluster(self, nodes, work_dir):
-        return cluster_module.LocalCluster(
-            self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}",
-            nodes, self.port_base, self.binaries,
-        )
+    def make_cluster(self, nodes, work_dir, scenario=None):
+        where = self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}"
+        if scenario is not None and scenario.cluster == "linux-lab":
+            return rb_lab_cluster.LinuxLabCluster(where, nodes)
+        return cluster_module.LocalCluster(where, nodes, self.port_base, self.binaries)
 
     def versions(self):
         return {"relish": _version_of([str(self.relish), "--version"]),
@@ -731,9 +732,10 @@ class LabPass:
         # The solver's kubeconfig holds its token: keep it out of the results.
         self.scratch = Path(tempfile.mkdtemp(prefix="gym-k8s-"))
 
-    def make_cluster(self, nodes, work_dir):
+    def make_cluster(self, nodes, work_dir, scenario=None):
         return k8s_cluster.K3sCluster(
-            self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}", nodes
+            self.scratch / f"{work_dir.parent.parent.name}-{work_dir.parent.name}", nodes,
+            addons=scenario.addons if scenario is not None else (),
         )
 
     def provenance(self, sources, commit=None):
@@ -878,15 +880,21 @@ def binary_sources(args):
     return sources
 
 
-def instance_plan(args):
+def instance_plan(args, scenarios=()):
     """What the pass's platform instance owns, for the dry run's plan."""
     plan = {"id": args.instance}
     if args.platform == "k8s":
         plan["lab_vms"] = instance_module.lab_vms(args.instance, os.environ.get("GYM_LAB_PREFIX"))
         plan["api_server"] = k8s_cluster.lab_api_server()
+        if any("prometheus" in s.addons for s in scenarios):
+            plan["prometheus"] = k8s_cluster.lab_prometheus_url()
     else:
         plan["port_base"] = args.port_base
         plan["plant_target_dir"] = args.plant_target_dir
+        if any(s.cluster == "linux-lab" for s in scenarios):
+            plan["linux_lab_vms"] = instance_module.rb_lab_vms(
+                args.instance, os.environ.get("GYM_RB_LAB_PREFIX"))
+            plan["linux_lab_api"] = rb_lab_cluster.lab_endpoint()
     return plan
 
 
@@ -923,7 +931,7 @@ def command_bench(args):
         plan = benchmark.plan(args.platform, args.set, scenarios, args.solver, args.runs,
                               prerequisites)
         plan["solver_settings"] = settings
-        plan["instance"] = instance_plan(args)
+        plan["instance"] = instance_plan(args, scenarios)
         plan["binary_sources"] = {name: {"obtained": how, "tag": tag}
                                   for name, (how, tag) in sources.items()}
         print(json.dumps(plan, indent=2))

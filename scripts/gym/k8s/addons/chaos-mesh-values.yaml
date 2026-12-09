@@ -1,0 +1,23 @@
+# Chaos Mesh's chart values on the k3s lab (lab.sh reset --chaos-mesh).
+# Design 2 of the chaos scenarios (#1679): the k3s side can run the same
+# faults as Reliaburger's Smoker, opted in per namespace by the person.
+#
+# - k3s's own containerd, at the socket the Chaos Mesh docs name for k3s
+#   (https://chaos-mesh.org/docs/production-installation-using-helm/).
+# - Faults only in namespaces annotated chaos-mesh.org/inject=enabled
+#   (https://chaos-mesh.org/docs/configure-enabled-namespace), the
+#   counterpart of Reliaburger's [testing] opt-in.
+# - No dashboard and no DNS server: the agent gets the API, as on
+#   Reliaburger, and DNS faults aren't in the benchmark.
+# - One controller, not three: the lab's VMs have 3 GiB each.
+controllerManager:
+  replicaCount: 1
+  enableFilterNamespace: true
+chaosDaemon:
+  runtime: containerd
+  socketPath: /run/k3s/containerd/containerd.sock
+dashboard:
+  create: false
+dnsServer:
+  create: false
+enableProfiling: false

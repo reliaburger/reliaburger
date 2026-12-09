@@ -6915,6 +6915,68 @@ name, because that's declining to answer. And "other, such as a wrong
 setting" had invited Haiku to call a crash loop `other`, so the fault kinds
 are now named by their symptom, what the platform does to the app.
 
+### A Linux lab on both sides
+
+The next scenarios after those are about load: a checkout that gets slow at
+peak, and an agent that has to find out why and prove its fix in a staging
+copy before proposing it. Proving a fix means pushing the copy past its
+limit at low traffic, and the cheap way to do that is a fault: 30 ms of
+delay on the database's calls, or less CPU. Here the gym's clusters hit a
+wall. They're Bun processes on the Mac's loopback, on the process runtime,
+and Smoker's delay is a netem queue on a runc container's own network
+interface. A CPU limit needs a cgroup. Neither exists on a laptop process.
+
+So Reliaburger gets a lab too, and it's deliberately the k3s lab's twin:
+three Lima VMs from the very same template file, `k8s/lima.yaml`, so
+neither platform gets a bigger machine. What goes on them is the part
+worth explaining. We could have written a node config, copied binaries in
+and started Bun by hand, which would have been quick to run and nothing
+like what a user does. Instead every reset runs `relish setup --ssh`
+against the three VMs, the same command an operator types and the release
+gate already qualifies (`qualify-ssh-setup.sh`). A reset removes the last
+cluster with `setup --ssh ... --remove --yes` and builds a fresh one,
+exactly as the k3s side reinstalls k3s every run. The gym then talks to
+node 1's API through the one port the lab forwards, with the CA and admin
+token setup saved, and `LinuxLabCluster` is otherwise the local cluster's
+code: the same `apply`, `wait_running`, tokens and audit.
+
+Two things needed care. A server install refuses every fault, as it
+should, so the reset replaces each node's `[testing]` table with one that
+allows workload faults and nothing on nodes, which keeps it level with the
+k3s side, where a person opts a namespace in to Chaos Mesh. Replaces, not
+appends: setup writes the protected default table, and TOML refuses a
+second one. And the first live run of a one-node reset followed by a
+three-node one failed: setup's removal checks that the machines you name
+are the ones it built the cluster on, and we'd named all three. The lab
+now records how many nodes each reset used before it starts, so a removal
+names the right machines even after a setup that failed half way.
+
+Is it slow? Less than we feared. Setup does most of its work in parallel
+across the three machines, so a fresh three-node cluster takes 52 seconds
+on the Mac Studio, and a one-node one 31. The first reset also downloads
+the release's Linux binaries, about 230 MiB; setup caches them, and every
+later reset reads them from disk.
+
+The k3s side gains the tools a Kubernetes team would have for the same
+job. Chaos Mesh 2.8.9 and Prometheus 3.16.0 go in from their Helm charts,
+but there's no `helm` on the lab: k3s has a controller that installs any
+`HelmChart` object dropped into its manifests directory, with the chart
+inline as base64. `create` pulls their images once and every reset that
+asks for them imports them, so nothing comes from the network during a
+run. Chaos Mesh only touches namespaces annotated for it. Prometheus
+scrapes the same `prometheus.io/scrape` annotation Reliaburger reads, plus
+each kubelet's cAdvisor for CPU throttling, and its API reaches the agent
+read-only, at `PROMETHEUS_URL`. That's more history than Reliaburger keeps
+for throttling, and we say so rather than leave it out: a k3s side without
+Prometheus is the first thing a critic would attack.
+
+The add-ons cost about 40 seconds a reset: a stock three-node k3s takes 34
+seconds, and 67 to 77 with Chaos Mesh and Prometheus. Most of that is the
+helm controller's install job and Chaos Mesh's three daemons coming up. A
+scenario that needs neither doesn't pay for them: the add-ons are flags on
+the reset, and only the scenarios that ask for them (`addons = [...]`) set
+them.
+
 ### A model on your own machine
 
 Every number so far is Claude's, through Anthropic's API. Some teams can't

@@ -24,6 +24,18 @@ K8S_SCENARIO_DIR = SCENARIO_DIR / "k8s"
 # without a `platform` key is a Reliaburger scenario.
 PLATFORMS = ("reliaburger", "k8s")
 
+# Where a Reliaburger scenario's cluster runs. `local`, the default, is a
+# throwaway process-runtime cluster on this host (cluster.LocalCluster);
+# `linux-lab` is a runc cluster on the Reliaburger Linux lab's three VMs
+# (rb-lab/lab.sh, rb_lab_cluster.LinuxLabCluster), for what the process
+# runtime can't do: network and CPU faults, cgroup limits (#1679, design 2).
+CLUSTERS = ("local", "linux-lab")
+# The most nodes the Linux lab has.
+LINUX_LAB_NODES = 3
+# What a k3s lab reset can install besides k3s (k8s/lab.sh reset's flags):
+# design 2's headline k3s lab runs both.
+ADDONS = ("chaos-mesh", "prometheus")
+
 # The closed list of fault kinds an answer may name. The prompt lists it, so
 # scoring compares two words instead of judging prose.
 FAULT_KINDS = (
@@ -322,6 +334,10 @@ class Scenario:
     outcomes: tuple[Outcome, ...] = ()
     leak: LeakCheck | None = None
     fix: Fix | None = None
+    # Where the cluster runs (CLUSTERS); Reliaburger scenarios only.
+    cluster: str = "local"
+    # The k3s lab's add-ons this scenario's reset installs (ADDONS); k8s only.
+    addons: tuple[str, ...] = ()
 
     def answer_fields(self):
         """The extra answer fields this scenario asks for (EXTRA_ANSWER_FIELDS)."""
@@ -474,7 +490,7 @@ def load(path):
     known = {
         "id", "title", "nodes", "prompt", "setup", "truth", "score", "plant",
         "injection", "report", "platform", "ported", "release", "solver_token", "after",
-        "outcome", "leak", "fix",
+        "outcome", "leak", "fix", "cluster", "addons",
     }
     unknown = set(raw) - known
     if unknown:
@@ -493,6 +509,21 @@ def load(path):
     nodes = raw.get("nodes", 1)
     if not isinstance(nodes, int) or not 1 <= nodes <= 5:
         _fail(path, "`nodes` must be between 1 and 5")
+    runs_on = raw.get("cluster", "local")
+    if runs_on not in CLUSTERS:
+        _fail(path, f"`cluster` must be one of {list(CLUSTERS)}")
+    if runs_on != "local" and platform != "reliaburger":
+        _fail(path, "`cluster` is for a reliaburger scenario; a k8s port always runs on the k3s lab")
+    if runs_on == "linux-lab" and nodes > LINUX_LAB_NODES:
+        _fail(path, f"the Linux lab has {LINUX_LAB_NODES} nodes")
+    if runs_on == "linux-lab" and "plant" in raw:
+        _fail(path, "a planted bug runs on a local cluster")
+    addons = raw.get("addons", [])
+    if not isinstance(addons, list) or any(a not in ADDONS for a in addons) \
+            or len(set(addons)) != len(addons):
+        _fail(path, f"`addons` must list some of {list(ADDONS)}, each once")
+    if addons and platform != "k8s":
+        _fail(path, "`addons` are the k3s lab's; a reliaburger scenario uses what Reliaburger has")
 
     setup = tuple(
         _setup_step(path, i, step, platform) for i, step in enumerate(raw.get("setup", []))
@@ -691,6 +722,8 @@ def load(path):
         outcomes=tuple(outcomes),
         leak=leak,
         fix=fix,
+        cluster=runs_on,
+        addons=tuple(addons),
     )
 
 

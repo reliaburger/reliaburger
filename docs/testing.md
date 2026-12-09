@@ -364,6 +364,7 @@ record goes in [`qualification/`](qualification):
 | `make test-hollow` (twenty hollow nodes, then a hundred running 1,000 apps, [below](#hollow-nodes)) | A multi-core host, macOS or Linux, without root; the two tests took 2 minutes 19 seconds on the Mac Studio on 27 November 2026 at a load average around 12, after a build of the test binaries | The maintainer, before any release that changes the cluster summary (`src/bun/api/summary.rs`), the reporting path (`src/reporting/`) or the hollow-node harness (`tests/hollow_nodes.rs`, `tests/support/hollow.rs`). No workflow runs it yet: the hundred-node check's 1 s budget has never been timed on a hosted runner, and running it in CI needs an evidence owner of its own ([#2489](https://github.com/reliaburger/reliaburger/issues/2489)) |
 | `make test-gym` (the agent gym's scenarios on throwaway local clusters, [below](#an-agent-gym)) | macOS or Linux, about ten minutes and the ports from `GYM_PORT_BASE` (default 29400) to 29413 free; nothing else. `GYM_SOLVER=command:PROGRAM` runs an agent instead of the scripted baseline, which costs API spend | The maintainer, before any release that changes `relish wtf`, `relish agent` or a scenario; the 0.2.7 exit test ([#1093](https://github.com/reliaburger/reliaburger/issues/1093)) runs it with an agent. The record goes in [`qualification/`](qualification) |
 | `GYM_BENCH_LIVE=reliaburger` or `k8s` with `test_benchmark.py -k LiveBench` (the benchmark's scripted agent on a real crash loop, [below](#as-a-benchmark)) | Reliaburger: the debug binaries and the gym's ports, about two minutes. k8s: the k3s lab (`k8s/lab.sh tools`, `create`, under its own `LIMA_HOME`), about a minute per run. No API spend | The maintainer or an agent, after changing the gym's runner, the contract, the schema or the lab |
+| `GYM_LAB_LIVE=linux-lab` with `test_rb_lab.py -k LiveLab` (the Reliaburger Linux lab, [above](#on-linux-labs-the-chaos-scenarios)) | The lab's VMs (`rb-lab/lab.sh tools`, `create`, under their own `LIMA_HOME`), about two minutes. No API spend | The maintainer or an agent, after changing `rb-lab/lab.sh`, `rb_lab_cluster.py` or SSH setup |
 | `make test-gym-user` (`relish gym run` on a throwaway local cluster: the baseline, then Ctrl-C mid-run, [below](#on-a-users-cluster-relish-gym-run)) | macOS or Linux, about ten minutes, and the ports from `GYM_PORT_BASE` free; no API spend | The maintainer, before any release that changes `relish gym`, Smoker's workload faults or token scoping |
 | `qualify-profile.sh` (the release profile: where the time goes, against the previous release) | A quiet Mac with Lima: no build or soak beside it. It creates and deletes a disposable VM, and runs `perf` on each version's never-shipped profiling build from `build.yml` | The maintainer, after the tag, on every minor release and on a patch release that changes the job path or follows a throughput regression ([release step 9](releasing.md#staging-a-candidate), [#2488](https://github.com/reliaburger/reliaburger/issues/2488)); `the_newest_minor_release_has_a_profile_record` checks the newest minor series has a record. Its rules report what they would flag and don't gate yet. `make test-ci-scripts` tests its parsing, medians, rules and README ([`test_profile.py`](../scripts/release/test_profile.py)) |
 | `qualify-v02-loops-local.sh` (the loop lanes of `v02-loops.yml` on one Mac, [below](#loops-on-one-mac)) | A quiet Apple-silicon Mac with `cargo-nextest`, and a running arm64 Lima VM with Rust, `cargo-nextest`, `make`, `btrfs-progs` and passwordless `sudo` (`reliaburger-test` by default), with 40 GiB free on each | The maintainer, when the loop record is taken on the Mac Studio instead of GitHub ([#287](https://github.com/reliaburger/reliaburger/issues/287)). `make test-ci-scripts` checks its lanes, filters and archive against the workflow ([`test_loop_summary.py`](../scripts/release/test_loop_summary.py)) |
@@ -1662,6 +1663,49 @@ verdicts for the same behaviour on both platforms
 ([`test_k8s.py`](../scripts/gym/test_k8s.py)). The website's
 [comparison page](website/compare/ai-agents.html) may state only numbers its
 record holds ([`test_compare.py`](../scripts/gym/test_compare.py)).
+
+### On Linux labs (the chaos scenarios)
+
+Design 2 of the chaos scenarios for #1679 ("slow under load") needs what a
+macOS process-runtime cluster can't do: Smoker's delay and CPU faults, CPU
+limits and throttling. So both platforms get a lab of three Lima VMs from the
+same template ([`k8s/lima.yaml`](../scripts/gym/k8s/lima.yaml): Ubuntu 24.04,
+2 CPUs, 3 GiB, user-v2), under their own `LIMA_HOME`, never the shared
+`reliaburger-test` VM's
+([plan](plans/2026-12-08-plan-gym-harder-scenarios.md#linux-labs-for-the-chaos-scenarios)).
+
+- **Reliaburger:** [`rb-lab/lab.sh`](../scripts/gym/rb-lab/lab.sh) makes
+  `gymrb-1` to `-3`, and each reset builds a fresh runc cluster on them with
+  `relish setup --ssh`, removing the last one first, then opens the workload
+  fault policy (`[testing]`, `inject_workload_faults` only). Node 1's API is
+  forwarded to `https://127.0.0.1:17117`. A scenario chooses it with
+  `cluster = "linux-lab"`; the default, `local`, is the process-runtime
+  cluster every scenario so far uses. Reliaburger scrapes the apps' own
+  `/metrics` itself, so this side installs nothing more (decision E2).
+- **k3s:** `lab.sh reset --nodes N --chaos-mesh --prometheus` installs
+  Chaos Mesh 2.8.9 and Prometheus 3.16.0 offline, from charts and images
+  `tools` and `create` cached, through k3s's HelmChart support. Chaos Mesh
+  injects only into namespaces annotated `chaos-mesh.org/inject=enabled`;
+  the read-only account reads its objects, and the runner can bind
+  `gym-staging-change` in one sandbox namespace. Prometheus's read-only API
+  is forwarded to `http://127.0.0.1:19090`, and the solver gets it as
+  `PROMETHEUS_URL`. A k8s scenario asks for them with `addons = [...]`.
+
+| Command | What it does |
+|---|---|
+| `rb-lab/lab.sh tools`, then `create` | Download and check the published `relish` matching `RELIABURGER_VERSION`, then create the VMs and install the packages a node needs (once). `GYM_RB_HOME` holds the state (default `rb-wt/gym-rb`) |
+| `rb-lab/lab.sh reset --nodes N`, `status`, `delete` | A fresh cluster on N VMs; the VMs, Bun and the council; delete the VMs and the instance's state. `GYM_RB_LINUX_BINARIES=DIR` installs a build instead of the release |
+| `GYM_INSTANCE=N rb-lab/lab.sh ...` | Instance N: VMs `gymrb-N-1` to `-3`, API port 17117 + N − 1, setup's tunnels from 26100 + 10 × (N − 1), state in `instance-N` |
+| `k8s/lab.sh tools`, then `create` | Also download and check the two charts, pull the add-ons' images and forward Prometheus's port. A lab made before the add-ons needs `delete` and `create` |
+| `k8s/lab.sh reset --nodes N [--chaos-mesh] [--prometheus]`, `status` | A fresh k3s with the add-ons asked for; the VMs, nodes, add-ons and Prometheus |
+| `GYM_LAB_LIVE=linux-lab python3 -m unittest discover -s scripts/gym -p test_rb_lab.py -k LiveLab` | A fresh Reliaburger lab cluster runs a BusyBox app, refuses and audits a read-only token's fault, and takes the admin's CPU and delay faults |
+
+`make test-ci-scripts` covers both labs with no VM
+([`test_rb_lab.py`](../scripts/gym/test_rb_lab.py),
+[`test_k8s.py`](../scripts/gym/test_k8s.py)): each command's steps rendered
+with `GYM_LAB_DRY_RUN=1`, the names and ports each instance derives in shell
+and in [`instance.py`](../scripts/gym/instance.py), the cluster classes
+driven by a recording `run`, and the scenario fields.
 
 ### As a benchmark
 

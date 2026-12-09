@@ -125,7 +125,7 @@ class Session(unittest.TestCase):
         with mock.patch.dict(os.environ, settings):
             result = gym.run_once(
                 SCENARIOS[scenario], self.directory / scenario / "run-1",
-                lambda nodes, work_dir: fake, solver, relish, None, timeout=60,
+                lambda nodes, work_dir, scenario=None: fake, solver, relish, None, timeout=60,
                 sleep=lambda seconds: None,
             )
         return result, ollama
@@ -484,7 +484,7 @@ class LlamaCpp(unittest.TestCase):
             os.environ.pop("GYM_LOCAL_MODEL", None)
             result = gym.run_once(
                 SCENARIOS[scenario], self.directory / scenario / "run-1",
-                lambda nodes, work_dir: fake, solver, relish, None, timeout=60,
+                lambda nodes, work_dir, scenario=None: fake, solver, relish, None, timeout=60,
                 sleep=lambda seconds: None,
             )
         return result, server
@@ -667,7 +667,7 @@ class Kubernetes(unittest.TestCase):
         run_dir = self.directory / backend / "run-1"
         with mock.patch.dict(os.environ, {**settings, "FAKE_MCP_ARGV": str(self.mcp_argv), **env}):
             result = gym.run_once(
-                K8S["crash-loop"], run_dir, lambda nodes, work: fake, solver, None, None,
+                K8S["crash-loop"], run_dir, lambda nodes, work, scenario=None: fake, solver, None, None,
                 timeout=60, sleep=lambda seconds: None,
                 tools={"kubectl": str(self.kubectl), "kubernetes-mcp-server": str(self.mcp_server)},
             )

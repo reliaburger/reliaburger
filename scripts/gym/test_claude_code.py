@@ -47,7 +47,7 @@ class Wrapper(unittest.TestCase):
         with mock.patch.dict(os.environ, settings):
             return gym.run_once(
                 SCENARIOS["crash-loop"], self.directory / "crash-loop" / "run-1",
-                lambda nodes, work_dir: fake, solver, relish, None, timeout=60,
+                lambda nodes, work_dir, scenario=None: fake, solver, relish, None, timeout=60,
                 sleep=lambda seconds: None,
             )
 
