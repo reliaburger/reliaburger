@@ -518,8 +518,9 @@ struct FaultNodePressureArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -544,8 +545,9 @@ struct FaultNodeKillArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -567,8 +569,9 @@ struct FaultNodeDrainArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -800,7 +803,7 @@ enum Command {
         /// SQL query against the `logs` table.
         sql: String,
     },
-    /// Show every workload on every node, with its latest CPU and memory.
+    /// Show every workload on every node, with its latest CPU, memory and CPU throttling.
     Top,
     /// Show an app's own Prometheus metrics, scraped by the nodes running it.
     ///
@@ -829,7 +832,10 @@ enum Command {
     ///
     /// With `-o json` the command runs once, without stdin or a terminal,
     /// for at most five minutes, and its output (up to 1 MiB) comes back
-    /// when it exits. `relish manual deploy-an-app` has the rest.
+    /// when it exits, in the agent envelope: `ok` is true when it ran,
+    /// whatever its exit code, and false, with `error.code` and an exit of
+    /// 2 to 5, when relish couldn't run it. `-i` and `-t` don't go with
+    /// `-o json`. `relish manual deploy-an-app` has the rest.
     ///
     /// To read an app's configuration without exec, use
     /// `relish apps NAME --spec` or `relish agent spec NAME`.
@@ -841,8 +847,9 @@ enum Command {
         /// Ctrl-C and Ctrl-D reach the command. Needs stdin to be a terminal.
         #[arg(short = 't', long)]
         tty: bool,
-        /// Run in this instance, by its full id (`default__web-1`, as
-        /// `relish inspect APP` lists them), instead of any running one.
+        /// Run in this instance instead of any running one: its full id
+        /// (`default__web-1`, as `relish apps APP` lists them), `web-1`, or
+        /// just `1`.
         #[arg(long)]
         instance: Option<String>,
         /// App name.

@@ -21,9 +21,6 @@ use super::client::BunClient;
 use super::output::print_output;
 use super::{CommandOutcome, OutputFormat, RelishError};
 
-/// How long finding the instance may take before the command gives up.
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// How often the command checks that its instance still runs.
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -127,57 +124,26 @@ pub struct Located {
 /// Find the instance to forward to, and ask its node whether `port` can be
 /// reached.
 ///
-/// With an instance named, the node that runs it. Without, the running
-/// instance with the lowest id across the cluster, on the lowest-named node
-/// that has it, so the same command reaches the same instance every time.
-/// The tunnel then goes to that node, not to whichever node answered first.
+/// The node is the one `entry` reaches when it runs a matching instance, and
+/// otherwise the lowest-named node that does (#2682); a matching instance is
+/// the one named, or any running one. On that node, the instance with the
+/// lowest id, so the same command reaches the same instance every time. The
+/// tunnel then goes to that node, not to whichever node answered first.
 pub async fn locate(
     entry: &BunClient,
     spec: &ForwardTargetSpec,
     port: u16,
 ) -> Result<Located, RelishError> {
-    let nodes = tokio::time::timeout(DISCOVERY_TIMEOUT, entry.nodes())
-        .await
-        .map_err(|_| RelishError::RequestTimeout)??;
-    let candidates: Vec<(String, BunClient)> = if nodes.is_empty() {
-        vec![("local".to_string(), entry.clone())]
-    } else {
-        nodes
-            .into_iter()
-            .filter(|node| node.state == "alive")
-            .filter_map(|node| {
-                super::wtf::node_client(entry, &node)
-                    .ok()
-                    .map(|client| (node.node_id, client))
-            })
-            .collect()
-    };
-    let statuses =
-        futures_util::future::join_all(candidates.into_iter().map(|(node, client)| async move {
-            let result = tokio::time::timeout(DISCOVERY_TIMEOUT, client.status()).await;
-            (node, client, result)
-        }))
-        .await;
-    let mut running: Vec<(String, String, BunClient)> = Vec::new();
-    for (node, client, result) in statuses {
-        let Ok(Ok(instances)) = result else { continue };
-        for instance in instances {
-            let wanted = spec.instance.as_deref().is_none_or(|wanted| {
-                names_instance(&instance.id, &spec.app, &spec.namespace, wanted)
-            });
-            if instance.app_name == spec.app
-                && instance.namespace == spec.namespace
-                && instance.state == "running"
-                && wanted
-            {
-                running.push((instance.id, node.clone(), client.clone()));
-            }
-        }
-    }
-    let Some((instance, node, client)) = running
-        .into_iter()
-        .min_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)))
-    else {
+    let chosen = super::node_choice::choose_node(entry, &spec.app, &spec.namespace, |instance| {
+        spec.instance
+            .as_deref()
+            .is_none_or(|wanted| names_instance(&instance.id, &spec.app, &spec.namespace, wanted))
+    })
+    .await?;
+    let Some((instance, node, client)) = chosen.and_then(|chosen| {
+        let instance = chosen.instances.into_iter().next()?;
+        Some((instance, chosen.node, chosen.client))
+    }) else {
         let what = match &spec.instance {
             Some(instance) => format!(
                 "instance {instance:?} of {}/{} isn't running on any reachable node",

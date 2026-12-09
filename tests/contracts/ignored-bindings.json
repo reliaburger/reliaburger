@@ -97,6 +97,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_a_cpu_limited_container_counts_throttled_periods",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_a_cpu_limited_container_counts_throttled_periods"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_a_hostname_change_leaves_live_containers_under_control",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_a_hostname_change_leaves_live_containers_under_control"
@@ -1690,6 +1696,12 @@
     "function": "fault_injection_rejected_when_quorum_at_risk",
     "binary": "reliaburger::placement",
     "test": "fault_injection_rejected_when_quorum_at_risk"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+    "binary": "reliaburger::placement",
+    "test": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable"
   },
   {
     "source": "tests/placement.rs",
