@@ -8,13 +8,17 @@
 //!
 //! The spec is where an app's secrets live, so the answer leaves them out,
 //! in the app and in each init container and sidecar. An env value goes
-//! when it's encrypted, when its name names a secret (`DB_PASSWORD`,
-//! `API_TOKEN`, by the rule the log redactor uses) or when the redaction
-//! rules recognise a credential in it (a token, a JWT, a URL's password,
-//! `password=…`). Plain config such as `POOL_SIZE = "5"` stays, because
-//! it's what you need to see to diagnose an app (#2857). `[security]
-//! spec_redaction = "all"` hides every env value instead. A provider
-//! reference always stays: it names where a secret lives, not the secret.
+//! when it's encrypted, when its name names a secret
+//! ([`crate::redact::is_secret_env_name`]: `DB_PASS`, `APP_KEY`,
+//! `BASIC_AUTH`) or when it looks like a credential
+//! ([`crate::redact::looks_like_credential`]: a vendor token, a JWT, a URL's
+//! password, a long random string). Plain config such as `POOL_SIZE = "5"`
+//! stays, because it's what you need to see to diagnose an app (#2857).
+//! `[security] spec_redaction = "all"` hides every env value instead, and
+//! the strictest mode of the nodes an answer passes through wins. A
+//! provider reference always stays: it names where a secret lives, not the
+//! secret. The dashboard's env page and a proposal's diff use the same
+//! rule, [`why_secret`].
 //! Every config file's inline content goes. The commands, arguments and
 //! scripts keep their words, with anything the redaction rules recognise as
 //! a secret taken out. The answer lists every field it redacted, and why.
@@ -27,7 +31,9 @@ pub use crate::config::node::SpecRedaction;
 use crate::config::{AppSpec, EnvValue};
 use crate::council::types::DesiredState;
 use crate::meat::types::AppId;
-use crate::redact::{REDACTED, is_secret_key, redact_secrets};
+use crate::redact::{
+    REDACTED, is_secret_env_name, is_secret_key, looks_like_credential, redact_secrets,
+};
 
 /// What `GET /v1/apps/{app}/{namespace}/spec` answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,6 +63,10 @@ pub struct AppSpecView {
     /// Why each path in `redacted` was left out, keyed by the same path.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reasons: BTreeMap<String, RedactionReason>,
+    /// The strictest `[security] spec_redaction` of the nodes this answer
+    /// passed through, which is the one it was redacted with.
+    #[serde(default)]
+    pub mode: SpecRedaction,
 }
 
 /// Why the spec read left a field out.
@@ -88,7 +98,12 @@ pub struct Redactions {
 }
 
 impl Redactions {
+    /// Record `path` as hidden for `reason`. A path already recorded, when
+    /// an answer is redacted a second time, keeps its first reason.
     fn hide(&mut self, path: String, reason: RedactionReason) {
+        if self.reasons.contains_key(&path) {
+            return;
+        }
         self.reasons.insert(path.clone(), reason);
         self.paths.push(path);
     }
@@ -118,7 +133,32 @@ pub fn app_spec_view(
         declared,
         redacted: redactions.paths,
         reasons: redactions.reasons,
+        mode,
     })
+}
+
+/// `view`, an answer another node redacted, redacted again with the
+/// stricter of its mode and `mode`, so a node passing an answer on never
+/// shows more than its own setting allows. Fields already redacted keep
+/// their paths and reasons; anything newly hidden is added after them.
+pub fn reredact(view: AppSpecView, mode: SpecRedaction) -> AppSpecView {
+    let mode = view.mode.max(mode);
+    let mut redactions = Redactions {
+        paths: view.redacted,
+        reasons: view.reasons,
+    };
+    let spec = redact_spec(&view.spec, "spec", mode, &mut redactions);
+    let declared = view
+        .declared
+        .map(|declared| redact_spec(&declared, "declared", mode, &mut redactions));
+    AppSpecView {
+        spec,
+        declared,
+        redacted: redactions.paths,
+        reasons: redactions.reasons,
+        mode,
+        ..view
+    }
 }
 
 /// `spec` with its secrets left out as `mode` says, each redacted field's
@@ -197,17 +237,21 @@ fn redact_env(
 }
 
 /// Why the env value `key = value` must be hidden, or `None` to show it.
-/// The most telling reason wins: `strict` is only for a value nothing but
-/// the setting would hide.
-fn why_secret(key: &str, value: &EnvValue, mode: SpecRedaction) -> Option<RedactionReason> {
+/// The one rule every place that shows an app's env uses: the spec read,
+/// the deploy history, the dashboard's env page and a proposal's diff. The
+/// most telling reason wins: `strict` is only for a value nothing but the
+/// setting would hide. A value that already reads `[redacted]` has nothing
+/// left to hide.
+pub fn why_secret(key: &str, value: &EnvValue, mode: SpecRedaction) -> Option<RedactionReason> {
     let text = match value {
         EnvValue::Provider(_) => return None,
         EnvValue::Encrypted(_) => return Some(RedactionReason::Encrypted),
+        EnvValue::Plain(text) if text == REDACTED => return None,
         EnvValue::Plain(text) => text,
     };
-    if is_secret_key(key) {
+    if is_secret_env_name(key) {
         Some(RedactionReason::SecretName)
-    } else if redact_secrets(text) != *text {
+    } else if looks_like_credential(text) {
         // The whole value goes, not just the part the rules recognise: an
         // env value is a single setting, and its remainder (a username, a
         // JVM flag's neighbour) is rarely worth the risk.
@@ -231,10 +275,10 @@ fn redact_words(words: &mut [String], prefix: &str, redactions: &mut Redactions)
     for (index, word) in words.iter_mut().enumerate() {
         let path = format!("{prefix}.{index}");
         let names_secret = names_a_secret(word);
-        if after_secret_flag {
+        if after_secret_flag && word != REDACTED {
             *word = REDACTED.to_string();
             redactions.hide(path, RedactionReason::SecretName);
-        } else {
+        } else if !after_secret_flag {
             redact_text(word, &path, redactions);
         }
         after_secret_flag = names_secret;
@@ -329,7 +373,7 @@ mod tests {
         let (desired, id) = desired_with(&format!(
             "[app.web]\nimage = 'web:v1'\n\
              [app.web.env]\nDATABASE_URL = 'postgres://app:hunter2@db/app'\n\
-             AUTH = 'Bearer {jwt}'\nJOIN = '{token}'\n\
+             UPSTREAM_HEADER = 'Bearer {jwt}'\nJOIN = '{token}'\n\
              JAVA_OPTS = '-Xmx512m -Ddb.password=hunter3'\nDB_HOST = 'db.internal'\n"
         ));
         let view = app_spec_view(&desired, &id, SpecRedaction::Secrets).unwrap();
@@ -337,7 +381,7 @@ mod tests {
         for secret in ["hunter2", "hunter3", jwt, token.as_str()] {
             assert!(!json.contains(secret), "{secret} leaked: {json}");
         }
-        for key in ["DATABASE_URL", "AUTH", "JOIN", "JAVA_OPTS"] {
+        for key in ["DATABASE_URL", "UPSTREAM_HEADER", "JOIN", "JAVA_OPTS"] {
             let path = format!("spec.env.{key}");
             assert_eq!(
                 view.spec.env[key],
@@ -354,6 +398,269 @@ mod tests {
             view.spec.env["DB_HOST"],
             EnvValue::Plain("db.internal".into())
         );
+    }
+
+    /// Every name and value the security review of #2860 found leaking,
+    /// each with the reason it must be hidden by, and the plain config
+    /// that must stay shown.
+    #[test]
+    fn the_review_table_of_secret_names_and_values() {
+        use RedactionReason::{Credential, SecretName};
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----";
+        let service_account = "eyJ0eXBlIjoic2VydmljZV9hY2NvdW50IiwicHJvamVjdF9pZCI6Inh5eiJ9Cg==";
+        let cases: Vec<(&str, String, Option<RedactionReason>)> = vec![
+            // Names.
+            ("SECRET_KEY_BASE", "x1".into(), Some(SecretName)),
+            ("DB_PASS", "x1".into(), Some(SecretName)),
+            ("REDIS_PASS", "x1".into(), Some(SecretName)),
+            ("PGPASS", "x1".into(), Some(SecretName)),
+            ("MYSQL_PWD", "x1".into(), Some(SecretName)),
+            ("ADMIN_PW", "x1".into(), Some(SecretName)),
+            ("APP_KEY", "base64:abc".into(), Some(SecretName)),
+            ("ENCRYPTION_KEY", "x1".into(), Some(SecretName)),
+            ("SIGNING_KEY", "x1".into(), Some(SecretName)),
+            ("JWT_KEY", "x1".into(), Some(SecretName)),
+            ("HMAC_KEY", "x1".into(), Some(SecretName)),
+            ("MASTER_KEY", "x1".into(), Some(SecretName)),
+            ("LICENSE_KEY", "x1".into(), Some(SecretName)),
+            ("DD_APP_KEY", "x1".into(), Some(SecretName)),
+            ("TLS_KEY", pem.into(), Some(SecretName)),
+            ("GCP_CREDENTIALS", "user:pass".into(), Some(SecretName)),
+            ("BASIC_AUTH", "dXNlcjpwYXNz".into(), Some(SecretName)),
+            ("REGISTRY_AUTH", "dXNlcjpwYXNz".into(), Some(SecretName)),
+            ("APP_SECRETS", "x1".into(), Some(SecretName)),
+            ("ADMIN_PASSWORDS", "x1".into(), Some(SecretName)),
+            ("SENTRY_DSN", "x1".into(), Some(SecretName)),
+            ("ALERT_WEBHOOK", "x1".into(), Some(SecretName)),
+            ("HASH_SALT", "x1".into(), Some(SecretName)),
+            ("HASH_PEPPER", "x1".into(), Some(SecretName)),
+            ("REQUEST_SIGNATURE", "x1".into(), Some(SecretName)),
+            ("URL_SIG", "x1".into(), Some(SecretName)),
+            ("SESSION_COOKIE", "x1".into(), Some(SecretName)),
+            ("DB_CONN_STR", "x1".into(), Some(SecretName)),
+            ("DB_CONNECTION_STRING", "x1".into(), Some(SecretName)),
+            ("PRIVATE_PEM", "x1".into(), Some(SecretName)),
+            ("apiKey", "x1".into(), Some(SecretName)),
+            // Values under bland names.
+            ("GH", format!("ghp_{}", "a1B2".repeat(9)), Some(Credential)),
+            ("GH2", format!("gho_{}", "a1B2".repeat(9)), Some(Credential)),
+            (
+                "GH_PAT_VALUE",
+                format!("github_pat_{}", "a1B2".repeat(9)),
+                Some(Credential),
+            ),
+            (
+                "GL",
+                format!("glpat-{}", "a1B2".repeat(5)),
+                Some(Credential),
+            ),
+            (
+                "SLACK",
+                "xoxb-1234567890-abcdefghij".into(),
+                Some(Credential),
+            ),
+            (
+                "SLACK_USER",
+                "xoxp-1234567890-abcdefghij".into(),
+                Some(Credential),
+            ),
+            (
+                "STRIPE",
+                format!("sk_live_{}", "a1B2".repeat(6)),
+                Some(Credential),
+            ),
+            (
+                "STRIPE_RESTRICTED",
+                format!("rk_live_{}", "a1B2".repeat(6)),
+                Some(Credential),
+            ),
+            (
+                "GOOGLE",
+                format!("AIza{}", "a1B2_".repeat(7)),
+                Some(Credential),
+            ),
+            ("NPM", format!("npm_{}", "a1B2".repeat(9)), Some(Credential)),
+            (
+                "SLACK_HOOK_URL",
+                "https://hooks.slack.com/services/T0/B0/XYZ".into(),
+                Some(Credential),
+            ),
+            (
+                "DISCORD_URL",
+                "https://discord.com/api/webhooks/1/abc".into(),
+                Some(Credential),
+            ),
+            (
+                "DOCKER_CONFIG",
+                r#"{"auths":{"r.io":{"auth":"dXNlcjpw"}}}"#.into(),
+                Some(Credential),
+            ),
+            (
+                "GOOGLE_APPLICATION",
+                service_account.into(),
+                Some(Credential),
+            ),
+            (
+                "SQLSERVER",
+                "Server=db;User Id=sa;Pwd=hunter2;".into(),
+                Some(Credential),
+            ),
+            (
+                "AZURE_STORAGE",
+                "DefaultEndpointsProtocol=https;AccountName=a;AccountKey=abc==".into(),
+                Some(Credential),
+            ),
+            (
+                "BLOB_URL",
+                "https://a.blob.core.windows.net/c?sv=2020&sig=abc%3D".into(),
+                Some(Credential),
+            ),
+            (
+                "S3_URL",
+                "https://b.s3.amazonaws.com/k?X-Amz-Signature=abc123".into(),
+                Some(Credential),
+            ),
+            (
+                "FTP_URL",
+                "ftp://host/path?pass=hunter2".into(),
+                Some(Credential),
+            ),
+            (
+                "API_URL",
+                "https://host/path?password=hunter2".into(),
+                Some(Credential),
+            ),
+            (
+                "SETTINGS_JSON",
+                r#"{"user":"u","pass":"hunter2"}"#.into(),
+                Some(Credential),
+            ),
+            (
+                "RANDOM_THING",
+                "Zx8Qp2Lm7Rt4Vw9Ks3Hd6Ny1".into(),
+                Some(Credential),
+            ),
+            (
+                "SOME_HEX",
+                "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".into(),
+                Some(Credential),
+            ),
+            ("TLS", pem.into(), Some(Credential)),
+            // Plain config stays.
+            ("POOL_SIZE", "5".into(), None),
+            ("LOG_LEVEL", "debug".into(), None),
+            ("MAX_CONNECTIONS", "20".into(), None),
+            ("PORT", "8080".into(), None),
+            ("DB_HOST", "db-primary-01.eu-west-1.internal".into(), None),
+            ("AWS_ACCESS_KEY_ID", "x1".into(), None),
+            ("SSH_KEY_FILE", "/etc/ssh/id".into(), None),
+            ("TLS_KEY_PATH", "/etc/tls/key.pem".into(), None),
+            ("MAX_TOKENS", "4096".into(), None),
+            ("DATA_DIR", "/var/lib/reliaburger/data/volumes".into(), None),
+            (
+                "REQUEST_ID",
+                "123e4567-e89b-12d3-a456-426614174000".into(),
+                None,
+            ),
+            ("FEATURE_FLAGS", "search,checkout,new-ui".into(), None),
+        ];
+        for (key, value, expected) in &cases {
+            let found = why_secret(key, &EnvValue::Plain(value.clone()), SpecRedaction::Secrets);
+            assert_eq!(found, *expected, "{key} = {value:?}");
+        }
+    }
+
+    #[test]
+    fn credentials_in_sidecar_and_init_env_are_redacted_in_secrets_mode() {
+        let (desired, id) = desired_with(
+            "[app.web]\nimage = 'web:v1'\n\
+             [[app.web.init]]\nimage = 'migrate:v1'\nenv = { MYSQL_PWD = 'hunter2', STEPS = '3' }\n\
+             [[app.web.sidecar]]\nname = 'proxy'\nimage = 'proxy:v1'\n\
+             env = { UPSTREAM = 'https://u:hunter3@up', WORKERS = '4' }\n",
+        );
+        let view = app_spec_view(&desired, &id, SpecRedaction::Secrets).unwrap();
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(
+            !json.contains("hunter2") && !json.contains("hunter3"),
+            "{json}"
+        );
+        assert_eq!(view.spec.init[0].env["STEPS"], EnvValue::Plain("3".into()));
+        assert_eq!(
+            view.spec.sidecar[0].env["WORKERS"],
+            EnvValue::Plain("4".into())
+        );
+        assert_eq!(
+            reason(&view, "spec.init.0.env.MYSQL_PWD"),
+            Some(RedactionReason::SecretName)
+        );
+        assert_eq!(
+            reason(&view, "spec.sidecar.proxy.env.UPSTREAM"),
+            Some(RedactionReason::Credential)
+        );
+    }
+
+    #[test]
+    fn re_redacting_a_view_takes_the_stricter_mode_and_names_each_path_once() {
+        let (desired, id) = desired_with(
+            "[app.web]\nimage = 'web:v1'\ncommand = ['serve', '--password', 'hunter2']\n\
+             [app.web.env]\nPOOL_SIZE = '5'\nDB_PASSWORD = 'hunter2'\n",
+        );
+        let lenient = app_spec_view(&desired, &id, SpecRedaction::Secrets).unwrap();
+        assert_eq!(lenient.mode, SpecRedaction::Secrets);
+        // A node in strict mode passing the lenient answer on.
+        let strict = reredact(lenient.clone(), SpecRedaction::All);
+        assert_eq!(strict.mode, SpecRedaction::All);
+        assert_eq!(
+            strict.spec.env["POOL_SIZE"],
+            EnvValue::Plain(REDACTED.into())
+        );
+        assert_eq!(
+            strict.redacted,
+            [
+                "spec.env.DB_PASSWORD",
+                "spec.command.2",
+                "spec.env.POOL_SIZE"
+            ]
+        );
+        assert_eq!(
+            reason(&strict, "spec.env.POOL_SIZE"),
+            Some(RedactionReason::Strict)
+        );
+        // A lenient node never loosens a strict answer.
+        let strict_first = app_spec_view(&desired, &id, SpecRedaction::All).unwrap();
+        let passed_on = reredact(strict_first.clone(), SpecRedaction::Secrets);
+        assert_eq!(passed_on, strict_first);
+        // And re-redacting with the same mode changes nothing.
+        assert_eq!(reredact(lenient.clone(), SpecRedaction::Secrets), lenient);
+    }
+
+    proptest::proptest! {
+        /// Whatever a value is, if the shared redaction rules recognise a
+        /// secret in it, the view never carries it.
+        #[test]
+        fn a_value_the_rules_recognise_never_reaches_the_view(
+            prefix in "[a-z ]{0,8}",
+            secret in proptest::prop_oneof![
+                "rbrg_[A-Za-z0-9]{8,40}",
+                "https://[a-z]{1,8}:[a-z0-9]{1,12}@[a-z]{1,8}\\.com",
+                "password=[a-z0-9]{1,12}",
+                "eyJ[A-Za-z0-9]{4,10}\\.[A-Za-z0-9]{4,10}\\.[A-Za-z0-9]{0,10}",
+                "token: [a-z0-9]{1,12}",
+            ],
+            suffix in "[a-z ]{0,8}",
+        ) {
+            let value = format!("{prefix}{secret}{suffix}");
+            proptest::prop_assume!(crate::redact::redact_secrets(&value) != value);
+            let mut desired = DesiredState::default();
+            let id = AppId::new("web", "default");
+            let mut spec: AppSpec = toml::from_str("image = 'web:v1'").unwrap();
+            spec.env.insert("VALUE".into(), EnvValue::Plain(value.clone()));
+            desired.apps.insert(id.clone(), spec);
+            let view = app_spec_view(&desired, &id, SpecRedaction::Secrets).unwrap();
+            let json = serde_json::to_string(&view).unwrap();
+            let escaped = serde_json::to_string(&value).unwrap();
+            proptest::prop_assert!(!json.contains(escaped.trim_matches('"')), "{json}");
+        }
     }
 
     #[test]

@@ -211,7 +211,8 @@ any other answers 403, and an app the cluster doesn't have answers 404.
           "VAULT": "PROVIDER[vault:kv/pg]"}, "namespace": "pg", "owner": "db-failover"},
  "declared": {"image": "postgres:17", "…": "…"},
  "redacted": ["spec.env.PGPASSWORD", "declared.env.PGPASSWORD"],
- "reasons": {"declared.env.PGPASSWORD": "secret_name", "spec.env.PGPASSWORD": "secret_name"}}
+ "reasons": {"declared.env.PGPASSWORD": "secret_name", "spec.env.PGPASSWORD": "secret_name"},
+ "mode": "secrets"}
 ```
 
 | Field | Means |
@@ -223,18 +224,21 @@ any other answers 403, and an app the cluster doesn't have answers 404.
 | `declared` | The spec as it was applied, when it differs from `spec`; absent otherwise |
 | `redacted` | Each field whose value the answer leaves out, as a dotted path |
 | `reasons` | Why each `redacted` path went, keyed by the path: `encrypted`, `secret_name`, `credential`, `config_file` or `strict` |
+| `mode` | The `[security] spec_redaction` the answer applied, the strictest of the nodes it passed through: `secrets` or `all` |
 
 The spec is where an app's secrets live, so the answer leaves them out, for
 every token, admins included:
 
 - in the app, its init containers and its sidecars, an env value reads
   `"[redacted]"` when it's encrypted (`encrypted`), when its name names a
-  secret, such as `DB_PASSWORD` or `API_TOKEN` (`secret_name`), or when it
-  holds a token, a JWT, a private key or a URL's password (`credential`).
+  secret, such as `DB_PASS`, `APP_KEY` or `BASIC_AUTH` (`secret_name`), or
+  when it holds a vendor token, a JWT, a private key, a URL's password or
+  a long random string (`credential`); `security` lists the rule in full.
   Plain config such as `POOL_SIZE = "5"` is shown. With `[security]
-  spec_redaction = "all"` on the nodes, every env value reads
-  `"[redacted]"` (`strict`). A `PROVIDER[...]` reference always stays, as it
-  names where a secret lives, not the secret;
+  spec_redaction = "all"` on any node the answer passes through, every env
+  value reads `"[redacted]"` (`strict`), and `mode` says which setting the
+  answer applied. A `PROVIDER[...]` reference always stays, as it names
+  where a secret lives, not the secret;
 - every config file's inline `content` reads `"[redacted]"`;
 - commands, arguments, scripts and `pre_stop` keep their words, with any
   token, key or URL password the redaction rules recognise taken out. A

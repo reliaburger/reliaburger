@@ -782,7 +782,13 @@ pub(super) async fn app_spec_handler(
     )
     .await
     {
-        Ok(LeaderAnswer::Found(view)) => Json(view).into_response(),
+        // The leader redacted with its own setting; this node's may be
+        // stricter, and the stricter one wins (#2857).
+        Ok(LeaderAnswer::Found(view)) => Json(crate::bun::spec_read::reredact(
+            view,
+            state.static_capabilities.spec_redaction,
+        ))
+        .into_response(),
         // A leader that doesn't know the route at all (an older release
         // during a rolling upgrade) answers an empty 404. Pass the 404 on,
         // saying why, rather than claim the app doesn't exist (#2302).

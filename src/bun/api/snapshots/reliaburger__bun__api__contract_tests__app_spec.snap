@@ -40,5 +40,6 @@ expression: view
   "reasons": {
     "declared.env.PGPASSWORD": "secret_name",
     "spec.env.PGPASSWORD": "secret_name"
-  }
+  },
+  "mode": "secrets"
 }

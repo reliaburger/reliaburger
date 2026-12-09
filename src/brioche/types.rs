@@ -22,9 +22,10 @@ use super::units::ChartUnit;
 /// An environment variable value safe for UI display.
 ///
 /// Encrypted values are replaced with `"[encrypted]"` so the raw
-/// ciphertext never leaves the server, and plain values with
-/// `"[redacted]"`: the dashboard is a read-only session, which may not read
-/// what a read-only token can't read from the spec route (#2400).
+/// ciphertext never leaves the server. A plain value is shown or replaced
+/// with `"[redacted]"` by the spec route's rule,
+/// [`crate::bun::spec_read::why_secret`] (#2400, #2857), so the dashboard,
+/// a read-only session, shows what a read-only token reads there and no more.
 #[derive(Debug, Clone, Serialize)]
 pub struct SafeEnvValue {
     pub key: String,
@@ -32,19 +33,24 @@ pub struct SafeEnvValue {
     pub encrypted: bool,
 }
 
-/// Convert an app's env map into a safe representation.
-pub fn safe_env(env: &BTreeMap<String, EnvValue>) -> Vec<SafeEnvValue> {
+/// Convert an app's env map into a safe representation, hiding what
+/// `mode` (`[security] spec_redaction`) says to hide.
+pub fn safe_env(
+    env: &BTreeMap<String, EnvValue>,
+    mode: crate::bun::spec_read::SpecRedaction,
+) -> Vec<SafeEnvValue> {
     env.iter()
         .map(|(k, v)| SafeEnvValue {
             key: k.clone(),
             value: match v {
-                // A provider reference names where the secret lives, not
-                // the secret, so it's safe to show.
-                // No pattern tells a password from a feature flag, so
-                // every plain value goes, as on the spec route (#1322).
-                EnvValue::Plain(_) => crate::redact::REDACTED.to_string(),
-                EnvValue::Provider(reference) => reference.as_str().to_string(),
                 EnvValue::Encrypted(_) => "[encrypted]".to_string(),
+                _ if crate::bun::spec_read::why_secret(k, v, mode).is_some() => {
+                    crate::redact::REDACTED.to_string()
+                }
+                // A provider reference names where the secret lives, not
+                // the secret, so it's safe to show, like plain config.
+                EnvValue::Provider(reference) => reference.as_str().to_string(),
+                EnvValue::Plain(value) => value.clone(),
             },
             encrypted: v.is_encrypted(),
         })
@@ -117,7 +123,7 @@ mod tests {
             EnvValue::Encrypted("ENC[AGE:abc123]".to_string()),
         );
 
-        let safe = safe_env(&env);
+        let safe = safe_env(&env, crate::bun::spec_read::SpecRedaction::Secrets);
         assert_eq!(safe.len(), 2);
 
         let plain = safe.iter().find(|e| e.key == "PLAIN").unwrap();
@@ -128,19 +134,25 @@ mod tests {
         assert!(secret.encrypted);
     }
 
-    /// The dashboard is a read-only session, and a read-only token reading
-    /// an app's spec gets no env value back (#1322), because no pattern can
-    /// tell a password from a feature flag. The env page follows the same
-    /// rule (#2400). A provider reference names where a secret lives, so it
-    /// stays.
+    /// The dashboard is a read-only session, so its env page hides what
+    /// the spec route hides, by the same rule (#2400, #2857): secrets go,
+    /// plain config stays, and strict mode hides every plain value. A
+    /// provider reference names where a secret lives, so it stays.
     #[test]
-    fn safe_env_leaves_out_plain_values_and_keeps_provider_references() {
-        let env: BTreeMap<String, EnvValue> =
-            toml::from_str("DB_PASSWORD = 'hunter2'\nFROM_VAULT = 'PROVIDER[vault:kv/db]'\n")
-                .unwrap();
+    fn safe_env_hides_secrets_shows_plain_config_and_keeps_provider_references() {
+        let env: BTreeMap<String, EnvValue> = toml::from_str(
+            "DB_PASSWORD = 'hunter2'\nPOOL_SIZE = '5'\nFROM_VAULT = 'PROVIDER[vault:kv/db]'\n",
+        )
+        .unwrap();
+        let strict = safe_env(&env, crate::bun::spec_read::SpecRedaction::All);
+        let pool = strict.iter().find(|e| e.key == "POOL_SIZE").unwrap();
+        assert_eq!(pool.value, crate::redact::REDACTED);
+        let pool = safe_env(&env, crate::bun::spec_read::SpecRedaction::Secrets);
+        let pool = pool.iter().find(|e| e.key == "POOL_SIZE").unwrap();
+        assert_eq!(pool.value, "5");
         assert!(env["FROM_VAULT"].is_provider());
 
-        let safe = safe_env(&env);
+        let safe = safe_env(&env, crate::bun::spec_read::SpecRedaction::Secrets);
         let json = serde_json::to_string(&safe).unwrap();
         assert!(!json.contains("hunter2"), "{json}");
         let password = safe.iter().find(|e| e.key == "DB_PASSWORD").unwrap();
@@ -161,7 +173,7 @@ mod tests {
             EnvValue::Plain("debug".to_string()),
         );
 
-        let safe = safe_env(&env);
+        let safe = safe_env(&env, crate::bun::spec_read::SpecRedaction::Secrets);
         let json = serde_json::to_string(&safe).unwrap();
         assert!(!json.contains("ENC[AGE:"));
     }

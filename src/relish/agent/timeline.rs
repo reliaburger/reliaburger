@@ -992,6 +992,7 @@ mod tests {
                     namespace: "default".to_string(),
                     history,
                     warnings: Vec::new(),
+                    spec_redaction: Default::default(),
                 })
             }),
         }

@@ -799,15 +799,18 @@ fn field_diff(changes: &[AppChange]) -> Vec<FieldChange> {
     diff
 }
 
-/// Whether `path` is an environment variable whose value is a secret.
+/// Whether `path` is an environment variable whose value is a secret, by
+/// the rule the spec read uses ([`crate::bun::spec_read::why_secret`],
+/// #2857): encrypted, named like a secret or shaped like a credential.
 fn secret_field(spec: &AppSpec, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("env.") else {
         return false;
     };
     let key = rest.split('.').next().unwrap_or(rest);
-    spec.env
-        .get(key)
-        .is_some_and(|value| !matches!(value, crate::config::types::EnvValue::Plain(_)))
+    spec.env.get(key).is_some_and(|value| {
+        crate::bun::spec_read::why_secret(key, value, crate::bun::spec_read::SpecRedaction::Secrets)
+            .is_some()
+    })
 }
 
 /// How a summary names each end of a change between two specs, `before`

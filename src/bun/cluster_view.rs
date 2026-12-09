@@ -39,6 +39,12 @@ pub struct ClusterDeployHistory {
     /// One line per member whose share is missing.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// The strictest `[security] spec_redaction` among the nodes that
+    /// answered (#2857). A node collecting history redacts every entry's
+    /// spec with it, so one node in strict mode hides plain config in the
+    /// whole answer.
+    #[serde(default)]
+    pub spec_redaction: crate::config::node::SpecRedaction,
 }
 
 /// `GET /v1/events`: the newest events across every node, oldest first.

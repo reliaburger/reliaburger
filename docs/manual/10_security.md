@@ -153,27 +153,44 @@ relish token revoke ci-deploy
 | `deployer` | apply, deploy, stop and roll back workloads, inject workload faults |
 | `read-only` | status, logs, metrics and diagnostics (the default role) |
 
-No token reads an app's secrets back. The app's spec
-(`/v1/apps/{app}/{namespace}/spec`) and the specs in its deploy history
-(`relish history`, `/v1/deploys/history/{app}`) show `[redacted]`, whatever
-the role, for each encrypted env value, each env value whose name names a
-secret (one ending in `PASSWORD`, `TOKEN`, `SECRET`, `API_KEY` and the
-like), each env value holding something shaped like a credential (a token,
-a JWT, a URL's password) and each inline config file's content. Plain
-config, such as `POOL_SIZE = "5"`, is shown, because that's what you need
-to diagnose an app. The answer's `reasons` says why each field went. The
-rules recognise shapes and names, so a secret stored as plain text under a
-bland name gets through: encrypt it, or set
+Secret values are never shown, by name or by shape, whatever the role;
+plain configuration is. The app's spec (`/v1/apps/{app}/{namespace}/spec`),
+the specs in its deploy history (`relish history`,
+`/v1/deploys/history/{app}`), the dashboard's env page and a proposal's diff
+all use one rule. An env value reads `[redacted]` when it's:
+
+- encrypted (`ENC[AGE:...]`);
+- under a name that names a secret: one containing `pass`, `secret`,
+  `credential`, `auth`, `dsn`, `webhook`, `salt`, `pepper`, `signature`,
+  `cookie`, `session`, `private` or a connection string, or with a word
+  `pw`, `pwd`, `sig` or one ending in `key` (`APP_KEY`, `apiKey`), unless
+  `id`, `file` or `path` follows it (`AWS_ACCESS_KEY_ID`);
+- shaped like a credential: a vendor token (`ghp_`, `glpat-`, `xoxb-`,
+  `sk_live_`, `AIza`, `npm_`, `AKIA`), a JWT, a private key, a URL password,
+  a Slack or Discord webhook, `Pwd=`, `AccountKey=`, `sig=`,
+  `X-Amz-Signature=`, or one long random-looking token.
+
+Inline config file content always reads `[redacted]`. Plain config, such as
+`POOL_SIZE = "5"`, is shown, because that's what you need to diagnose an
+app. The rule leans towards hiding: `SESSION_TIMEOUT` is hidden too. The
+answer's `reasons` says why each field went. A secret kept as plain text
+under a bland name, in no shape the rules know, gets through: encrypt it,
+take it from a provider, or set
 
 ```toml
 [security]
 spec_redaction = "all"   # default "secrets"
 ```
 
-on every node to hide every env value. The dashboard's env page hides every
-value either way. A `PROVIDER[...]` reference stays, because it names where
-the secret lives, not the secret. Only the nodes themselves read history
-whole, for a rollback.
+to hide every env value. A proposal's diff always uses the default rule,
+and the dashboard uses the setting of the node serving it. Elsewhere the
+strictest setting wins: a node in `"all"`
+hides plain values in any answer it passes on (a follower forwarding the
+leader's spec, a node merging every node's history), and the leader's
+setting applies to every spec read. Set it on every node to make it hold
+cluster-wide. A `PROVIDER[...]` reference stays, because it names where the
+secret lives, not the secret. Only the nodes themselves read history whole,
+for a rollback.
 
 `--apps` and `--namespaces` narrow a token to those apps and namespaces. In the
 image registry that means repositories named `<namespace>/<app>` inside the

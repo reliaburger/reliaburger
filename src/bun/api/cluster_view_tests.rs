@@ -231,6 +231,7 @@ fn history_peer(entries: Vec<DeployHistoryEntry>) -> Router {
                         entries,
                     )]),
                     warnings: Vec::new(),
+                    spec_redaction: Default::default(),
                 }))
             }
         }),
@@ -344,6 +345,189 @@ async fn strict_spec_redaction_hides_plain_config_in_deploy_history() {
         Some(&crate::config::EnvValue::Plain(
             crate::redact::REDACTED.into()
         ))
+    );
+}
+
+/// #2857: strictest wins. A node in the default mode collecting history
+/// from a peer set to `all` hides plain config in every entry, its own
+/// included.
+#[tokio::test]
+async fn a_strict_peer_makes_the_whole_history_strict() {
+    let mut peer = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    peer.spec_redaction = crate::bun::spec_read::SpecRedaction::All;
+    let peer = serve_peer(peer.router().await).await;
+
+    let reader = crate::sesame::token::create_token(
+        "reader",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    setup.history = vec![history_entry_with_secrets()];
+    setup.tokens = vec![reader.token.clone()];
+    setup.members = Some(members(&[("peer", peer)]));
+    let app = setup.router().await;
+
+    let (status, body) = get(
+        app,
+        "/v1/deploys/history/web?namespace=default",
+        Some(&reader.plaintext),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let view: ClusterDeployHistory = serde_json::from_slice(&body).unwrap();
+    assert!(view.warnings.is_empty(), "{:?}", view.warnings);
+    assert_eq!(
+        view.spec_redaction,
+        crate::bun::spec_read::SpecRedaction::All
+    );
+    let spec = view.history[0].row.spec.as_ref().unwrap();
+    assert_eq!(
+        spec.env.get("POOL_SIZE"),
+        Some(&crate::config::EnvValue::Plain(
+            crate::redact::REDACTED.into()
+        ))
+    );
+}
+
+/// An agent loop that answers only `AppConfig`, with `spec` for every app.
+fn spec_agent(spec: crate::config::app::AppSpec) -> mpsc::Sender<AgentCommand> {
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(command) = cmd_rx.recv().await {
+            if let AgentCommand::AppConfig { response, .. } = command {
+                let _ = response.send(Some(spec.clone()));
+            }
+        }
+    });
+    cmd_tx
+}
+
+fn spec_with_plain_config() -> crate::config::app::AppSpec {
+    toml::from_str(
+        "image = \"web:v1\"\n[env]\nPOOL_SIZE = \"5\"\nDB_PASSWORD = \"hunter2\"\n\
+         GH = \"ghp_abcdefghijklmnopqrstuvwxyz0123\"\n",
+    )
+    .unwrap()
+}
+
+async fn get_with_cookie(app: Router, uri: &str, cookie: &str) -> (StatusCode, Vec<u8>) {
+    let request = axum::http::Request::builder()
+        .uri(uri)
+        .header("cookie", cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, body.to_vec())
+}
+
+/// #2857: a node with no council answers the spec read from its own
+/// agent, and its strict setting still hides every plain value.
+#[tokio::test]
+async fn a_node_without_a_council_reads_a_spec_in_strict_mode() {
+    let reader = crate::sesame::token::create_token(
+        "reader",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    let mut setup = Setup::new(spec_agent(spec_with_plain_config()));
+    setup.tokens = vec![reader.token.clone()];
+    setup.spec_redaction = crate::bun::spec_read::SpecRedaction::All;
+    let app = setup.router().await;
+
+    let (status, body) = get(app, "/v1/apps/web/default/spec", Some(&reader.plaintext)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let view: crate::bun::spec_read::AppSpecView = serde_json::from_slice(&body).unwrap();
+    assert_eq!(view.mode, crate::bun::spec_read::SpecRedaction::All);
+    for key in ["POOL_SIZE", "DB_PASSWORD", "GH"] {
+        assert_eq!(
+            view.spec.env[key],
+            crate::config::EnvValue::Plain(crate::redact::REDACTED.into()),
+            "{key}"
+        );
+    }
+}
+
+/// #2857: an agent's token and a browser session read the same spec, with
+/// the same values hidden: neither kind of caller gets a looser rule.
+#[tokio::test]
+async fn an_agent_token_and_a_browser_session_read_the_same_redaction() {
+    let mut agent = crate::sesame::token::create_token(
+        "agent",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    agent.token.kind = crate::sesame::types::TokenKind::Agent;
+    let human = crate::sesame::token::create_token(
+        "alice",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    let mut setup = Setup::new(spec_agent(spec_with_plain_config()));
+    setup.tokens = vec![agent.token.clone(), human.token.clone()];
+    let app = setup.router().await;
+
+    let (status, by_agent) = get(
+        app.clone(),
+        "/v1/apps/web/default/spec",
+        Some(&agent.plaintext),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&by_agent)
+    );
+
+    let login = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/ui/session")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={}", human.plaintext)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .expect("login set a session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let (status, by_session) = get_with_cookie(app, "/v1/apps/web/default/spec", &cookie).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&by_session)
+    );
+
+    assert_eq!(by_agent, by_session);
+    let view: crate::bun::spec_read::AppSpecView = serde_json::from_slice(&by_agent).unwrap();
+    assert_eq!(
+        view.spec.env["POOL_SIZE"],
+        crate::config::EnvValue::Plain("5".into())
+    );
+    let body = String::from_utf8(by_agent).unwrap();
+    assert!(
+        !body.contains("hunter2") && !body.contains("ghp_abc"),
+        "{body}"
     );
 }
 

@@ -417,7 +417,7 @@ pub(super) async fn app_detail_handler(
             .apps
             .iter()
             .find(|(id, _)| id.name == app && id.namespace == namespace)
-            .map(|(_, spec)| safe_env(&spec.env))
+            .map(|(_, spec)| safe_env(&spec.env, state.static_capabilities.spec_redaction))
             .unwrap_or_default()
     } else {
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -437,7 +437,7 @@ pub(super) async fn app_detail_handler(
         })
         .await;
         match result {
-            Ok(Ok(Some(spec))) => safe_env(&spec.env),
+            Ok(Ok(Some(spec))) => safe_env(&spec.env, state.static_capabilities.spec_redaction),
             Ok(Ok(None)) => Vec::new(),
             Ok(Err(error)) => return unavailable_response(error.to_string()),
             Err(_) => return unavailable_response("app configuration query timed out".to_string()),
@@ -736,7 +736,11 @@ pub(super) async fn app_env_handler(
     })
     .await
     {
-        Ok(Some(spec)) => Json(safe_env(&spec.env)).into_response(),
+        Ok(Some(spec)) => Json(safe_env(
+            &spec.env,
+            state.static_capabilities.spec_redaction,
+        ))
+        .into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "app not found"})),

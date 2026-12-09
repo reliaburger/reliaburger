@@ -319,6 +319,7 @@ pub(super) async fn cluster_deploy_history(
     };
     let mut answers = vec![(local_node_name(state), local)];
     let mut warnings = Vec::new();
+    let mut spec_redaction = state.static_capabilities.spec_redaction;
     if !local_only {
         let namespace_value: String =
             url::form_urlencoded::byte_serialize(namespace.as_bytes()).collect();
@@ -341,6 +342,7 @@ pub(super) async fn cluster_deploy_history(
                 ),
             };
         answers.extend(peers.into_iter().map(|(node, view)| {
+            spec_redaction = spec_redaction.max(view.spec_redaction);
             let entries = view.history.into_iter().map(|entry| entry.row).collect();
             (node, entries)
         }));
@@ -351,6 +353,7 @@ pub(super) async fn cluster_deploy_history(
         namespace: namespace.to_string(),
         history: crate::bun::cluster_view::merge_deploy_history(answers),
         warnings,
+        spec_redaction,
     }
 }
 
@@ -386,10 +389,11 @@ pub(super) async fn deploys_history_handler(
     if !whole {
         for entry in &mut view.history {
             if let Some(spec) = entry.row.spec.as_mut() {
+                // The strictest setting of every node that answered.
                 **spec = crate::bun::spec_read::redact_spec(
                     spec,
                     "spec",
-                    state.static_capabilities.spec_redaction,
+                    view.spec_redaction,
                     &mut crate::bun::spec_read::Redactions::default(),
                 );
             }

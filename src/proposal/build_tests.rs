@@ -184,6 +184,29 @@ fn an_apply_fills_in_policy_defaults_creates_and_changes_apps() {
     insta::assert_snapshot!(proposal.summary.join("\n"));
 }
 
+/// #2857: a proposal's diff hides a plain secret, such as a
+/// `DB_PASSWORD` written in the clear, by the spec read's rule, and shows
+/// plain config.
+#[test]
+fn the_diff_hides_a_plain_secret_and_shows_plain_config() {
+    let before = spec("image = \"web:v1\"\n[env]\nDB_PASSWORD = \"hunter2\"\nPOOL_SIZE = \"5\"\n");
+    let after = spec("image = \"web:v1\"\n[env]\nDB_PASSWORD = \"hunter3\"\nPOOL_SIZE = \"50\"\n");
+    let change = AppChange {
+        app: crate::meat::types::AppId::new("web", "default"),
+        before: AppRevision::new(Some(before), false),
+        after: AppRevision::new(Some(after), false),
+    };
+    let diff = field_diff(&[change]);
+    let field = |name: &str| {
+        diff.iter()
+            .find(|change| change.field.starts_with(name))
+            .unwrap()
+    };
+    assert_eq!(field("env.DB_PASSWORD").from.as_deref(), Some("(secret)"));
+    assert_eq!(field("env.DB_PASSWORD").to.as_deref(), Some("(secret)"));
+    assert_eq!(field("env.POOL_SIZE").to.as_deref(), Some("50"));
+}
+
 #[test]
 fn the_refusals_name_their_rule() {
     let mut state = desired();
