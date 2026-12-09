@@ -74,16 +74,16 @@ pub enum ConfigError {
         ceiling: f64,
     },
     #[error("SCHEDULE: {0}")]
-    Schedule(#[from] schedule::ScheduleError),
+    Schedule(schedule::ScheduleError),
 }
 
 /// Why a shop mode stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum ShopError {
-    #[error("{0}")]
+    #[error(transparent)]
     Config(#[from] ConfigError),
-    #[error("failed to listen on port {port}: {source}")]
-    Bind { port: u16, source: std::io::Error },
+    #[error("failed to listen on port {port}: {reason}")]
+    Bind { port: u16, reason: String },
 }
 
 /// The environment a shop mode reads its settings from.
@@ -214,7 +214,10 @@ where
 async fn bind(port: u16) -> Result<TcpListener, ShopError> {
     TcpListener::bind(("0.0.0.0", port))
         .await
-        .map_err(|source| ShopError::Bind { port, source })
+        .map_err(|error| ShopError::Bind {
+            port,
+            reason: error.to_string(),
+        })
 }
 
 /// Run `role` on `port` with settings from `env` until `shutdown` is
