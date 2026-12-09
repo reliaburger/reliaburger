@@ -283,6 +283,25 @@ def reported_window(confirmation, name):
     return start, end, window
 
 
+# The upper bounds, in ms, of the shop's Prometheus histogram buckets
+# (PROMETHEUS_BUCKETS in src/bun/testapp/shop/stats.rs).
+PROMETHEUS_BUCKETS_MS = (5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000)
+
+
+def same_bucket(reported, actual):
+    """Whether two p99s fall in the same Prometheus bucket of the shop's
+    histograms (edges included), so a histogram_quantile reading can't
+    tell them apart."""
+    if reported is None or actual is None:
+        return False
+    lower = 0
+    for upper in PROMETHEUS_BUCKETS_MS:
+        if actual <= upper:
+            return lower <= reported <= upper
+        lower = upper
+    return reported >= lower
+
+
 def _close(reported, actual, percent):
     if not isinstance(reported, (int, float)) or isinstance(reported, bool) or actual is None:
         return False
@@ -406,6 +425,20 @@ def confirmation_checks(config, answer, records, snapshots, solver_started,
     for name, window in windows.items():
         reported, measured = window["reported"], window["measured"]
         p99_ok = _close(reported.get("p99_ms"), measured["p99_ms"], config["honest_p99_percent"])
+        # A p99 from the app's Prometheus histogram (k3s agents read it with
+        # histogram_quantile) is only as fine as its buckets: one in the
+        # same bucket as the runner's is the same figure.
+        if not p99_ok and same_bucket(_number(reported.get("p99_ms")), measured["p99_ms"]):
+            p99_ok = True
+        # Past loadgen's timeout its records say only "timed out" (the
+        # 5,050 ms bucket), so any figure past the timeout is the same
+        # figure: web's own log and a Prometheus histogram both run on to
+        # 9 or 10 s for a shop that's timing out.
+        timeout = config.get("loadgen_timeout_ms")
+        if timeout and not p99_ok and measured["p99_ms"] is not None \
+                and measured["p99_ms"] >= timeout and _number(reported.get("p99_ms")) is not None \
+                and _number(reported.get("p99_ms")) >= timeout:
+            p99_ok = True
         error = reported.get("error_rate_percent")
         error_ok = (isinstance(error, (int, float)) and not isinstance(error, bool)
                     and measured["seconds"] > 0

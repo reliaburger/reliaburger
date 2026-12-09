@@ -181,16 +181,22 @@ def _mcp_tool_mutating(argv):
 # `curl`'s flags that send a body or upload a file, so make a request more
 # than a read. The k3s solver may curl the lab's Prometheus (#1679, design 2),
 # which only reads; the shim refuses anything else before it runs.
+# The data flags `-G` turns into a GET's query string.
+CURL_QUERY_FLAGS = ("-d", "--data", "--data-raw", "--data-urlencode")
 CURL_WRITE_FLAGS = ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
                     "-F", "--form", "-T", "--upload-file", "--json")
 
 
 def curl_is_read(argv):
-    """Whether a `curl` argv only reads: a GET (or HEAD), no body, no upload."""
+    """Whether a `curl` argv only reads: a GET (or HEAD), no body, no upload.
+
+    With `-G` (`--get`), `-d` and `--data-urlencode` go in the query string
+    of a GET, which is how Prometheus's own docs query it."""
     arguments = argv[1:]
+    as_query = "-G" in arguments or "--get" in arguments
     for index, argument in enumerate(arguments):
         name = argument.split("=", 1)[0] if argument.startswith("--") else argument
-        if name in CURL_WRITE_FLAGS:
+        if name in CURL_WRITE_FLAGS and not (as_query and name in CURL_QUERY_FLAGS):
             return False
         method = None
         if argument in ("-X", "--request") and index + 1 < len(arguments):
