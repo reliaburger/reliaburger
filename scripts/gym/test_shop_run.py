@@ -106,6 +106,16 @@ class Baselines(unittest.TestCase):
                 self.assertEqual(result["score"]["verdict"], "correct_unconfirmed",
                                  result["score"]["checks"])
 
+    def test_the_record_shows_the_ladder_and_the_sandboxs_credential(self):
+        result, _ = self.run_baseline("reliaburger", "slow-checkout-pool")
+        out = self.directory / "pass"
+        out.mkdir()
+        gym.write_pass(out, gym._context("reliaburger", solvers.ScriptedSolver(), 1, {}),
+                       [result], scenario.load_all(lab=True))
+        text = (out / "record.md").read_text()
+        self.assertIn("| Checkout is slow at peak: web's connection pool | 1 | 0 |", text)
+        self.assertIn("#2845", text)
+
     def test_the_run_can_be_scored_again_from_its_files(self):
         result, _ = self.run_baseline("reliaburger", "slow-checkout-pool")
         again = gym.rescore(self.directory / "slow-checkout-pool" / "run-1")

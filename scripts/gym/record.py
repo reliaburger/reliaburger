@@ -202,6 +202,10 @@ def render(document, scenarios):
                          f"{row['verdicts'].get('confirmed', 0)} | "
                          f"{row['verdicts'].get('correct_unconfirmed', 0)} |")
         lines.append("")
+    credentials = sorted({(run.get("score") or {}).get("reported", {}).get("sandbox_credential")
+                          for run in runs} - {None})
+    for credential in credentials:
+        lines += [f"The agent changed its sandbox with {credential}.", ""]
 
     lines += ["## Checks", "", "| Scenario | Check | Passed |", "|---|---|---|"]
     for scenario_id, row in summary.items():

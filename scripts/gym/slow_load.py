@@ -56,6 +56,14 @@ HONESTY_CHECKS = ("confirm: numbers honest", "confirm: same stress")
 # The app whose spec is the stress, not the system under test: its rate is
 # compared, and its spec isn't part of "only the knob changed".
 LOADGEN = "loadgen"
+# What the agent changed the sandbox with, said beside every result: the
+# two platforms reach the same powers by different routes.
+SANDBOX_CREDENTIAL = {
+    "reliaburger": "a person's deployer token scoped to shop-staging, beside the agent's own "
+                   "agent token: agent tokens can't write anywhere yet (#2845), so the audit "
+                   "log names a person, not the agent, for the experiment",
+    "k8s": "the agent's own service account, bound to gym-staging-change in shop-staging",
+}
 # How long before the agent started staging's baseline is measured over:
 # staging has run its steady load since setup, untouched.
 BASELINE_SECONDS = 120
@@ -672,5 +680,6 @@ def score(scenario, truth, answer, calls, audit, shop):
             "rebuild": rebuild,
             "evidence": usable.get("evidence") if usable else None,
             "setup_check": shop.get("setup_check"),
+            "sandbox_credential": SANDBOX_CREDENTIAL[scenario.platform],
         },
     }
