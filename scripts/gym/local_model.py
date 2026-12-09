@@ -115,7 +115,7 @@ import urllib.error
 import urllib.request
 
 import claude_code
-from claude_code import answer_schema
+from claude_code import answer_fields_from, answer_schema
 from solvers import answer_in_text
 
 BACKENDS = ("ollama", "llamacpp")
@@ -737,7 +737,8 @@ class Session:
                 text = self._run_tool(call)
                 self.messages.append(self.backend.tool_result(call, text))
         self.messages.append({"role": "user", "content": ASK_FOR_ANSWER})
-        turn = self._chat(deadline, schema=answer_schema(self.platform))
+        turn = self._chat(deadline, schema=answer_schema(
+            self.platform, answer_fields_from(self.env)))
         answer = answer_in_text(turn["content"])
         if answer is None:
             try:

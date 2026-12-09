@@ -1632,11 +1632,15 @@ session costs real API spend; the record is
 ### Against Kubernetes
 
 The comparison in [#1679](https://github.com/reliaburger/reliaburger/issues/1679)
-runs the same agent on Kubernetes. Five scenarios have a port in
+runs the same agent on Kubernetes. Thirteen scenarios have a port in
 [`scripts/gym/scenarios/k8s/`](../scripts/gym/scenarios/k8s) (`platform =
 "k8s"`): the same id, prompt, truth and checks, with a `ported` note saying
-what had to differ. The planted bug has none, because it's a bug in
-Reliaburger's own source. Each run gets a fresh k3s on a lab of three Lima VMs
+what had to differ. Eight of them are the harder set of December 2026 (two
+faults at once, a noisy neighbour, a cause on another node, what changed,
+a fix through a person, secrets in the evidence, a three-hop causal chain,
+a node nobody can see;
+[plan](plans/2026-12-08-plan-gym-harder-scenarios.md)). The planted bug has
+none, because it's a bug in Reliaburger's own source. Each run gets a fresh k3s on a lab of three Lima VMs
 ([`k8s/lab.sh`](../scripts/gym/k8s/lab.sh), versions pinned in
 [`k8s/versions.env`](../scripts/gym/k8s/versions.env)), and the solver gets a
 service account bound to `view` plus node reads. The recording shim stands in
@@ -1649,7 +1653,7 @@ exec, attach or port-forward, from the solver's account, allowed or refused.
 | `scripts/gym/k8s/lab.sh tools`, then `create` | Download and check the pinned tools, then create the VMs (once). `GYM_LAB_PREFIX=bench-gymk8s` names them `bench-gymk8s-1` to `-3` instead of `gymk8s-*`; set it for `gym.py` too |
 | `GYM_INSTANCE=N lab.sh create`, then `gym.py run\|bench --instance N` | One of several passes at once on one host (#1679): instance N (2 to 9) gets VMs `gymk8s-N-1` to `-3`, API server port 16443 + N − 1, Reliaburger ports from 29400 + 100 × (N − 1) and its own planted build; no instance is instance 1, today's names |
 | `gym.py run --platform k8s --solver SOLVER --runs 5 --out DIR` | The ports on the lab; `SOLVER` is `scripted`, or `command:` with `scripts/gym/claude_code.py` (`GYM_PLATFORM=k8s` is set for it) |
-| `gym.py compare --out RECORD RESULTS...` | One table per scenario, every solver on both platforms, with timings, cost and transcript links |
+| `gym.py compare --out RECORD [--summary-json FILE] RESULTS...` | One table per scenario, every solver on both platforms, with timings, turns, tokens, leaks, cost and transcript links; `--summary-json` writes the same cells as JSON for a results page |
 
 `make test-ci-scripts` covers all of it with fakes: the lab's steps rendered
 with `GYM_LAB_DRY_RUN=1`, the k3s cluster driven by a recording `run`, fake

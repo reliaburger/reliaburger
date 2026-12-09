@@ -1,0 +1,16 @@
+# ledger: healthy and serving, and loud. Every two seconds it logs a line
+# that sounds alarming and mentions checkout: slow queries, retried
+# deadlocks that then succeed. None of it is a fault (noisy-neighbour).
+
+[app.ledger]
+script = """
+( n=0
+  while true; do
+    n=$((n + 1))
+    echo "ERROR ledger: checkout batch $n: slow query took 2304ms (threshold 2000ms)"
+    echo "WARN ledger: checkout batch $n: deadlock detected, retrying transaction (attempt 1 of 3)"
+    echo "INFO ledger: checkout batch $n: committed on retry"
+    sleep 2
+  done ) &
+exec @TESTAPP@ --mode healthy --port 0
+"""

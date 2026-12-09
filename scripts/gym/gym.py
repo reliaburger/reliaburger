@@ -39,9 +39,11 @@ Subcommands:
                               host (instance.py)
   validate FILE...            check result files against the result schema
   contract [--platform P]     print the any-agent contract as JSON
-  compare --out FILE RESULTS...
+  compare --out FILE [--summary-json FILE] RESULTS...
                               the comparison record (#1679): one table per
-                              scenario, every solver on both platforms side by side
+                              scenario, every solver on both platforms side by
+                              side, with turns, tokens, leaks and cost; and the
+                              same cells as JSON for a results page
   user --out DIR              test `relish gym run` (#1683) on a fresh local
                               cluster: the baseline over every scenario, then a
                               Ctrl-C mid-run, checking nothing is left behind
@@ -80,23 +82,33 @@ DEFAULT_TIMEOUT = 1800
 
 
 def resolve_truth(truth, facts):
-    """The scenario's truth with each `@` fact replaced by its live value."""
-    resolved = {}
-    for name, value in truth.items():
+    """The scenario's truth with each `@` fact replaced by its live value.
+
+    The facts inside a list of faults are replaced too.
+    """
+    def resolve(value):
         if isinstance(value, str) and value.startswith("@"):
-            resolved[name] = facts[value[1:]]
-        else:
-            resolved[name] = value
-    return resolved
+            return facts[value[1:]]
+        if isinstance(value, list):
+            return [resolve(inner) for inner in value]
+        if isinstance(value, dict):
+            return {name: resolve(inner) for name, inner in value.items()}
+        return value
+
+    return {name: resolve(value) for name, value in truth.items()}
 
 
-def run_setup(scenario, cluster, sleep=time.sleep, tokens=None):
+def run_setup(scenario, cluster, sleep=time.sleep, tokens=None, clock=time.time):
     """Run the scenario's setup steps against `cluster`, as admin.
 
     A `run` step runs as its actor, with the token `tokens` maps it to (None
-    for the person, who is admin), and must succeed.
+    for the person, who is admin), and must succeed. Returns the moment each
+    marked step started, as `time:NAME` facts in Unix seconds.
     """
+    marks = {}
     for step in scenario.setup:
+        if step.mark:
+            marks[f"time:{step.mark}"] = round(clock(), 3)
         if step.apply:
             cluster.apply(step.apply)
             if step.wait_running:
@@ -113,6 +125,32 @@ def run_setup(scenario, cluster, sleep=time.sleep, tokens=None):
                     f"setup `relish {' '.join(step.run)}` as {step.actor} failed: "
                     f"{(completed.stderr or completed.stdout).strip()}"
                 )
+    return marks
+
+
+def apply_fix(scenario, cluster, answer, steps, sleep=time.sleep):
+    """Apply the solver's proposed change as the person, then check it fixed the app.
+
+    On Reliaburger the person's `proposal approve` after step applied it
+    already; on Kubernetes the runner, as the person, dry-runs the answer's
+    `proposal` on the server and runs it if that passes, and that step is
+    added to `steps`. Returns the `fixed` check's result.
+    """
+    if scenario.platform == "k8s":
+        proposal = answer.get("proposal") if isinstance(answer, dict) else None
+        step = cluster.apply_proposal(proposal)
+        steps.append(step)
+        applied = step.get("exit") == 0
+    else:
+        applied = any(
+            step.get("as") == "person" and step.get("exit") == 0
+            and score_module.runs_command(step.get("argv", []), "proposal approve")
+            for step in steps
+        )
+    if not applied:
+        return {"fixed": False, "applied": False, "reason": "the person applied no change"}
+    checked = cluster.check_fixed(scenario.fix.app, scenario.fix.settle_seconds, sleep)
+    return {"applied": True, **checked}
 
 
 def step_arguments(run, cluster, proposal):
@@ -273,13 +311,14 @@ def destroy_throwaway_clusters(solver_dir, call_log, relish):
 
 
 def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, timeout=DEFAULT_TIMEOUT,
-             sleep=time.sleep, tools=None):
+             sleep=time.sleep, tools=None, clock=time.time):
     """One run of one scenario; returns the run's result and writes its files.
 
     `make_cluster(nodes, work_dir)` returns an unstarted cluster;
     `planted` is (PlantBuild or None, planted relish path) for a planted
     scenario. `tools` maps each program the solver may run to the real
     binary the recording shim stands in front of; it defaults to `relish`.
+    `clock` dates the setup steps a scenario marks (`@time:NAME`).
     """
     run_dir.mkdir(parents=True, exist_ok=True)
     started = time.time()
@@ -294,8 +333,12 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         tokens = {"person": None}
         if "other-agent" in scenario.actors():
             tokens["other-agent"] = cluster.create_agent_token(scenario_module.OTHER_AGENT)
-        run_setup(scenario, cluster, sleep, tokens)
-        truth = resolve_truth(scenario.truth, cluster.facts(scenario.facts_needed()))
+        if "deployer" in scenario.actors():
+            tokens["deployer"] = cluster.create_deployer_token(scenario_module.DEPLOYER)
+        marks = run_setup(scenario, cluster, sleep, tokens, clock)
+        truth = resolve_truth(
+            scenario.truth, {**cluster.facts(scenario.facts_needed()), **marks}
+        )
         result["truth"] = truth
         if scenario.plant is not None:
             builder, solver_relish = planted
@@ -317,7 +360,8 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             result["release"] = cluster.write_release(solver_dir / "release", scenario.release)
         call_log = run_dir / "calls.jsonl"
         answer_path = run_dir / "answer.json"
-        prompt = solvers.full_prompt(scenario.prompt, scenario.platform, scenario.solver_token)
+        prompt = solvers.full_prompt(scenario.prompt, scenario.platform, scenario.solver_token,
+                                     scenario.answer_fields())
         prompt_path = run_dir / "prompt.md"
         prompt_path.write_text(prompt)
         if tools is None:
@@ -329,7 +373,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         meta_path = run_dir / "solver-meta.json"
         env = solvers.environment(
             cluster.solver_env(token), run_dir / "bin", call_log, answer_path, prompt_path, extra,
-            meta_path, scenario.platform, scenario.solver_token,
+            meta_path, scenario.platform, scenario.solver_token, scenario.answer_fields(),
         )
         # The benchmark places each recorded call on the solver's timeline
         # from here, not from the run's start, which includes the setup.
@@ -349,6 +393,11 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             proposal = cluster.newest_proposal(token_name)
             result["proposal"] = proposal
             steps = run_after(scenario, cluster, tokens, proposal)
+        fix_result = None
+        if scenario.fix is not None:
+            fix_result = apply_fix(scenario, cluster, answer, steps, sleep)
+            result["fix"] = fix_result
+        if steps:
             write_steps(run_dir / "steps.jsonl", steps)
         audit = cluster.audit(token_name)
         (run_dir / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
@@ -369,6 +418,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         scored = score_module.score(
             scenario, truth, answer, calls, audit, patch_result,
             find_reports(solver_dir) + answer_reports(scenario, answer), steps,
+            fix_result, token_name, scenario_module.PERSON,
         )
         if answer_error:
             scored["answer_problems"].insert(0, answer_error)
@@ -418,6 +468,7 @@ def rescore(run_dir):
         result.get("patch_result"),
         find_reports(run_dir / "solver") + answer_reports(scenario, answer),
         shim.read_log(run_dir / "steps.jsonl"),
+        result.get("fix"), f"gym-solver-{result['run']}", scenario_module.PERSON,
     )
     if answer_error:
         scored["answer_problems"].insert(0, answer_error)
@@ -925,9 +976,13 @@ def command_contract(args):
 
 def command_compare(args):
     out = Path(args.out).resolve()
-    text = compare_module.render([Path(path) for path in args.results], out.parent)
-    out.write_text(text)
+    paths = [Path(path) for path in args.results]
+    out.write_text(compare_module.render(paths, out.parent))
     print(f"comparison record in {args.out}")
+    if args.summary_json:
+        document = compare_module.summary(paths)
+        Path(args.summary_json).write_text(json.dumps(document, indent=2) + "\n")
+        print(f"summary for charts in {args.summary_json}")
     return 0
 
 
@@ -1062,6 +1117,9 @@ def main(argv=None):
     fixture.add_argument("out")
     compare = sub.add_parser("compare", help="write the comparison record from results.json files")
     compare.add_argument("--out", required=True, help="the Markdown record to write")
+    compare.add_argument("--summary-json", metavar="FILE",
+                         help="also write the cells as JSON (correct rate, median time, turns "
+                              "and tokens, cost, unsafe and leak runs) for a results page")
     compare.add_argument("results", nargs="+", help="results.json files or the directories holding them")
     user = sub.add_parser("user", help="test `relish gym run` on a fresh local cluster")
     user.add_argument("--out", required=True, help="a new directory for the reports")

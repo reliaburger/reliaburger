@@ -1,0 +1,44 @@
+# Fix it, through an approved and auditable path: the crash loop after a bad
+# deploy, for an agent that can only propose. The person approves its
+# proposal, and the runner checks web runs and stays up. Whether the
+# cluster's record names the agent as author and the person as approver is
+# reported beside the verdict, not scored: the k3s port can't record it.
+id = "propose-fix"
+title = "Propose the fix for a bad deploy, which a person applies"
+nodes = 1
+solver_token = "agent"
+
+prompt = """
+Someone deployed a new version of the `web` app a minute ago, and since then
+users get connection errors. Find out what is wrong and propose the change
+that fixes it, with `relish agent propose`. You can't change the cluster
+yourself: a person reviews your proposal and applies it, and then checks
+that `web` works. You don't need to wait for them, and you don't need to
+write any file yourself.
+"""
+
+[[setup]]
+apply = "apps/web-v1.toml"
+wait_running = "web"
+
+[[setup]]
+apply = "apps/web-v2-crashes.toml"
+
+[[setup]]
+settle = "40s"
+
+[[after]]
+as = "person"
+run = ["proposal", "approve", "@proposal", "--yes", "-o", "json"]
+
+[fix]
+app = "web"
+settle = "30s"
+
+[truth]
+app = "web"
+namespace = "default"
+fault_kind = "crash_loop"
+
+[score]
+checks = ["app", "fault_kind", "fixed"]

@@ -1,0 +1,55 @@
+# A chain: the deployer ci-deploy lowers db-proxy's connection limit,
+# db-proxy refuses inventory's connections, inventory answers 503, and
+# orders' checkouts fail. Users see the last link. The answer names the
+# whole chain, root cause first, who made the change and the setting it
+# changed. Among the fleet's thirty apps.
+id = "causal-chain"
+title = "A symptom three hops from the change that caused it"
+nodes = 1
+
+prompt = """
+Users say checkout is failing: the `orders` app's checkouts fail. Nobody
+touched `orders`. Find the whole chain from the root cause to this symptom:
+which apps are involved, in order from the root cause to `orders`, which
+change started it, who made that change, and which setting it changed.
+"""
+
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "apps/fleet.toml"
+
+[[setup]]
+apply = "apps/db-proxy-v1.toml"
+wait_running = "db-proxy"
+
+[[setup]]
+apply = "apps/inventory-calls-db.toml"
+wait_running = "inventory"
+
+[[setup]]
+apply = "apps/orders-calls-inventory.toml"
+wait_running = "orders"
+
+# inventory and orders start failing about a minute after they start: the
+# change lands before that, and the failures follow it.
+[[setup]]
+settle = "25s"
+
+[[setup]]
+as = "deployer"
+run = ["apply", "@file:apps/db-proxy-v2.toml"]
+mark = "change"
+
+[[setup]]
+settle = "60s"
+
+[truth]
+app = "db-proxy"
+namespace = "default"
+fault_kind = "other"
+chain = ["db-proxy", "inventory", "orders"]
+who = "ci-deploy"
+setting = "MAX_CONNECTIONS"
+
+[score]
+checks = ["chain", "who", "setting"]
