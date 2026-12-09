@@ -2424,7 +2424,7 @@ The score itself changed by one closure:
 
 ```rust
 let fullness = |used: u64| match strategy {
-    PlacementStrategy::Spread => 100 - used,
+    PlacementStrategy::Spread => BASIS_POINTS - used,
     PlacementStrategy::Pack => used,
 };
 let score = match (cpu, memory) {
@@ -2432,11 +2432,13 @@ let score = match (cpu, memory) {
         fullness((cpu + memory) / 2).saturating_sub(cpu.abs_diff(memory) / 10)
     }
     (Some(only), None) | (None, Some(only)) => fullness(only),
-    (None, None) => 50,
+    (None, None) => BASIS_POINTS / 2,
 };
 ```
 
-`fullness` is a closure that captures `strategy` from the enclosing function by reference; Python would write it as a nested function, Go as a function literal. `100 - used` can't underflow because `utilisation_after` caps every percentage at 100. Both strategies keep the imbalance penalty, so a lopsided node still loses to a balanced one.
+`fullness` is a closure that captures `strategy` from the enclosing function by reference; Python would write it as a nested function, Go as a function literal. `BASIS_POINTS - used` can't underflow because `utilisation_after` caps every utilisation at `BASIS_POINTS`, 10,000.
+
+Basis points, hundredths of a percent, came out of review. The first version of this change kept whole percentages, as the bin-packer had used, and its tests ran on 4-core nodes. The Studio's reviewer simulated bigger ones. On a 64-core, 256 GiB node a nominal request is 0.16% of the CPU and 0.08% of the memory, so the next app's percentage didn't move until about twelve apps had landed, and the total was also divided by 100 before nodes were compared. Every node tied, and the lowest node id took all twelve: the bug we were fixing, back again on bigger machines. So the fit is now in basis points, and `score_nodes` sorts on `ScoreParts::rank`, the weighted sum before any division. The 0-90 total survives only for `relish agent explain`, where people read it. Both strategies keep the imbalance penalty, so a lopsided node still loses to a balanced one.
 
 The nominal request needed more than the closure. `scoring_request` turns a zero CPU request into 100m and a zero memory request into 200 MiB for the app being placed. But the node's side has to count the same way, or ten request-less apps on node 1 still leave it looking empty. So `ClusterStateCache` keeps a separate `nominal_topup` per node, what its request-less instances would add at the nominal size. `reserve` adds to it for each placement in the pass, and `reserve_committed_instance` adds once for each committed instance, remembering which ones it has counted in a `HashSet` so a second reservation of the same instance doesn't count twice. It is never added to `allocated`. Admission and the capacity filter still count what the app asked for, zero, so a request-less app that fitted a full node before still fits it now. Only the ranking changed.
 

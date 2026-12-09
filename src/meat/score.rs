@@ -30,7 +30,9 @@ const WEIGHT_STABILITY: u32 = 5;
 
 /// Score all candidate nodes and return them best first: fewest replicas of
 /// `app_id`, then highest score, then lowest `NodeId` for a deterministic
-/// tiebreak.
+/// tiebreak. Each comes with its 0-90 total; the order compares the score
+/// at full resolution ([`ScoreParts::rank`]), so a difference smaller than
+/// one whole point still counts.
 pub fn score_nodes(
     candidates: &[NodeId],
     app_id: &AppId,
@@ -40,11 +42,11 @@ pub fn score_nodes(
     image: Option<&str>,
     strategy: PlacementStrategy,
 ) -> Vec<(NodeId, u32)> {
-    let mut scored: Vec<(NodeId, u32, u32)> = candidates
+    let mut scored: Vec<(NodeId, u32, ScoreParts)> = candidates
         .iter()
         .filter_map(|node_id| {
             let replicas = cluster.get_node(node_id)?.replicas_of(app_id);
-            let score = compute_score(
+            let parts = score_parts(
                 node_id,
                 resources,
                 preferred_labels,
@@ -52,14 +54,18 @@ pub fn score_nodes(
                 image,
                 strategy,
             );
-            Some((node_id.clone(), replicas, score))
+            Some((node_id.clone(), replicas, parts))
         })
         .collect();
 
-    scored.sort_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    scored.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then(b.2.rank().cmp(&a.2.rank()))
+            .then(a.0.cmp(&b.0))
+    });
     scored
         .into_iter()
-        .map(|(node_id, _, score)| (node_id, score))
+        .map(|(node_id, _, parts)| (node_id, parts.total()))
         .collect()
 }
 
@@ -70,8 +76,10 @@ pub struct ScoreParts {
     /// The strategy `fit` was scored for.
     pub strategy: PlacementStrategy,
     /// How well the node suits the strategy after placement: emptier
-    /// scores higher under spread, fuller under pack (weight 50).
-    pub fit: u32,
+    /// scores higher under spread, fuller under pack (weight 50). In basis
+    /// points, hundredths of a percent, 0-10,000; [`ScoreParts::fit`] gives
+    /// it as 0-100.
+    pub fit_basis_points: u32,
     /// The share of preferred labels it carries; 100 with none asked for
     /// (weight 20).
     pub preferred: u32,
@@ -82,34 +90,28 @@ pub struct ScoreParts {
 }
 
 impl ScoreParts {
-    /// The weighted total `score_nodes` sorts by, 0-90.
-    pub fn total(&self) -> u32 {
-        (self.fit * WEIGHT_FIT
-            + self.preferred * WEIGHT_PREFERRED
-            + self.image * WEIGHT_IMAGE
-            + self.stability * WEIGHT_STABILITY)
-            / 100
+    /// The fit as a whole number, 0-100, for display.
+    pub fn fit(&self) -> u32 {
+        self.fit_basis_points / 100
     }
-}
 
-/// Compute the weighted score for a single node.
-fn compute_score(
-    node_id: &NodeId,
-    resources: &Resources,
-    preferred_labels: &BTreeMap<String, String>,
-    cluster: &ClusterStateCache,
-    image: Option<&str>,
-    strategy: PlacementStrategy,
-) -> u32 {
-    score_parts(
-        node_id,
-        resources,
-        preferred_labels,
-        cluster,
-        image,
-        strategy,
-    )
-    .total()
+    /// The weighted sum `score_nodes` sorts by, 0-900,000: every part at
+    /// its weight, with the fit in basis points and the rest scaled to
+    /// match. Nothing is divided away, so on a 64-core node one request-less
+    /// app (0.16% of its CPU) still makes it rank lower (#2859).
+    pub fn rank(&self) -> u32 {
+        self.fit_basis_points * WEIGHT_FIT
+            + (self.preferred * WEIGHT_PREFERRED
+                + self.image * WEIGHT_IMAGE
+                + self.stability * WEIGHT_STABILITY)
+                * 100
+    }
+
+    /// The weighted total, 0-90, as `relish agent explain --placement`
+    /// shows it: [`ScoreParts::rank`] in whole points.
+    pub fn total(&self) -> u32 {
+        self.rank() / 10_000
+    }
 }
 
 /// The parts of a node's score; all zero for a node the cache doesn't have.
@@ -155,31 +157,35 @@ pub fn score_parts(
 
     ScoreParts {
         strategy,
-        fit,
+        fit_basis_points: fit,
         preferred,
         image: image_locality,
         stability,
     }
 }
 
-/// How well a node suits `strategy` once the app lands there, 0-100.
+/// How well a node suits `strategy` once the app lands there, in basis
+/// points (0-10,000).
 ///
 /// It starts from how full the node is in both CPU and memory after
 /// placement (D30): the average of the two utilisations, which spread
-/// subtracts from 100 (Kubernetes' `LeastAllocated`) and pack keeps (its
+/// subtracts from 10,000 (Kubernetes' `LeastAllocated`) and pack keeps (its
 /// `MostAllocated`). Either way it then loses a tenth of the gap between
 /// the two. Filling one dimension and leaving the other empty strands the
 /// empty one, since nothing can use memory without CPU to run on, so a
 /// lopsided node scores lower than a balanced one. A node that reports none
 /// of a resource is scored on the other alone, and one that reports neither
-/// gets a neutral 50.
+/// gets a neutral 5,000.
 ///
 /// Requests are counted as [`scoring_request`] counts them, on the node
 /// (`topup` is what its own request-less instances add) and for the app, so
 /// apps that state no requests still spread (#2859).
 ///
-/// Integer percentages keep the score deterministic on every platform: a
-/// float could round differently and break ties another way.
+/// Integer basis points keep the score deterministic on every platform: a
+/// float could round differently and break ties another way. Whole
+/// percentages, as the score used until the #2859 review, were too coarse:
+/// a request-less app is 0.16% of a 64-core node, so twelve of them didn't
+/// move its score and all went to the lowest node id.
 fn fit_score(
     node: &super::cluster_state::SchedulerNodeState,
     topup: Resources,
@@ -199,7 +205,7 @@ fn fit_score(
         node.allocatable.memory_bytes,
     );
     let fullness = |used: u64| match strategy {
-        PlacementStrategy::Spread => 100 - used,
+        PlacementStrategy::Spread => BASIS_POINTS - used,
         PlacementStrategy::Pack => used,
     };
     let score = match (cpu, memory) {
@@ -207,20 +213,23 @@ fn fit_score(
             fullness((cpu + memory) / 2).saturating_sub(cpu.abs_diff(memory) / 10)
         }
         (Some(only), None) | (None, Some(only)) => fullness(only),
-        (None, None) => 50,
+        (None, None) => BASIS_POINTS / 2,
     };
-    // At most 100, so the conversion can't fail.
-    u32::try_from(score).unwrap_or(100)
+    // At most 10,000, so the conversion can't fail.
+    u32::try_from(score).unwrap_or(10_000)
 }
 
-/// How full a resource is once `request` joins `allocated`, as a percentage
-/// of `allocatable` capped at 100. `None` when the node has none of it.
+/// A whole resource, in basis points.
+const BASIS_POINTS: u64 = 10_000;
+
+/// How full a resource is once `request` joins `allocated`, in basis points
+/// of `allocatable` capped at 10,000. `None` when the node has none of it.
 fn utilisation_after(allocated: u64, request: u64, allocatable: u64) -> Option<u64> {
     allocated
         .saturating_add(request)
-        .saturating_mul(100)
+        .saturating_mul(BASIS_POINTS)
         .checked_div(allocatable)
-        .map(|percent| percent.min(100))
+        .map(|used| used.min(BASIS_POINTS))
 }
 
 // ---------------------------------------------------------------------------
@@ -674,12 +683,13 @@ mod tests {
             score_parts(node, &none, &BTreeMap::new(), &cluster, None, strategy)
         };
 
-        // 100m of 1000m is 10%, 200 MiB of 8 GiB is 2%: 6% on average, and a
-        // gap of 8 costs nothing after the integer division by ten.
-        assert_eq!(parts(&b, PlacementStrategy::Pack).fit, 6);
-        assert_eq!(parts(&b, PlacementStrategy::Spread).fit, 94);
+        // 100m of 1000m is 1,000 basis points, 200 MiB of 8 GiB is 244: 622
+        // on average, less a tenth of the 756 gap.
+        assert_eq!(parts(&b, PlacementStrategy::Pack).fit_basis_points, 547);
+        assert_eq!(parts(&b, PlacementStrategy::Spread).fit_basis_points, 9303);
         assert!(
-            parts(&b, PlacementStrategy::Spread).fit > parts(&a, PlacementStrategy::Spread).fit
+            parts(&b, PlacementStrategy::Spread).rank()
+                > parts(&a, PlacementStrategy::Spread).rank()
         );
     }
 }

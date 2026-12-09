@@ -8196,16 +8196,8 @@ image = "web:v1"
         assert!(nodes_of(&decisions[0]).is_empty(), "{decisions:?}");
     }
 
-    /// A one-replica app with a managed volume. It packs, so in
-    /// [`stopped_and_applied_again`] its score prefers `busy`, and only its
-    /// volume takes it back `home` (#2859).
     fn app_with_volume(cpu_request: u64) -> AppSpec {
         let mut spec = app_spec(cpu_request, 1);
-        spec.placement = Some(crate::config::app::PlacementSpec {
-            required: Vec::new(),
-            preferred: Vec::new(),
-            strategy: crate::meat::types::PlacementStrategy::Pack,
-        });
         spec.volumes.push(crate::config::types::VolumeSpec {
             path: "/data".into(),
             source: None,
@@ -8366,11 +8358,16 @@ image = "web:v1"
         desired
             .last_placed_nodes
             .insert(app, vec![NodeId::new("home")]);
+        // `home`, where the app last ran, is the fuller node, so placement
+        // left to itself (spread, the default) would choose `busy`: only the
+        // volume brings the app back home (#2859).
         let mut cache = ClusterStateCache::new();
         let mut busy = sched_node("busy", 4000, BTreeMap::new());
-        busy.allocated = Resources::new(3000, 0, 0);
+        busy.allocated = Resources::new(2000, 0, 0);
         cache.set_node(busy);
-        cache.set_node(sched_node("home", 4000, BTreeMap::new()));
+        let mut home = sched_node("home", 4000, BTreeMap::new());
+        home.allocated = Resources::new(3000, 0, 0);
+        cache.set_node(home);
         (desired, cache)
     }
 
@@ -8605,17 +8602,10 @@ image = "web:v1"
         assert!(decisions.is_empty(), "{decisions:?}");
     }
 
-    /// Without a managed volume there's nothing to go back for. The app
-    /// packs, so its score prefers `busy` over its old node (#2859).
+    /// Without a managed volume there's nothing to go back for.
     #[test]
     fn an_app_without_a_volume_is_placed_by_score_after_a_stop() {
-        let mut spec = app_spec(100, 1);
-        spec.placement = Some(crate::config::app::PlacementSpec {
-            required: Vec::new(),
-            preferred: Vec::new(),
-            strategy: crate::meat::types::PlacementStrategy::Pack,
-        });
-        let (desired, mut cache) = stopped_and_applied_again(spec);
+        let (desired, mut cache) = stopped_and_applied_again(app_spec(100, 1));
         let alive = HashSet::from([NodeId::new("busy"), NodeId::new("home")]);
 
         let decisions =
@@ -9313,6 +9303,83 @@ image = "web:v1"
             BTreeMap::from([("n2", 2), ("n3", 2)]),
             "{nodes:?}"
         );
+    }
+
+    /// A one-replica app that states no CPU or memory request.
+    fn request_less_app() -> AppSpec {
+        let mut spec: AppSpec = toml::from_str(r#"image = "x:1""#).unwrap();
+        spec.replicas = Replicas::Fixed(1);
+        spec
+    }
+
+    /// #2859: request-less replicas already committed on `n1` count towards
+    /// spread in the leader's pass, before any report lists them, so a new
+    /// request-less app goes elsewhere.
+    #[test]
+    fn committed_request_less_placements_steer_a_new_app_away_in_the_pass() {
+        let mut desired = DesiredState::default();
+        for name in ["fleet0", "fleet1", "fleet2"] {
+            let app = AppId::new(name, "default");
+            desired.apps.insert(app.clone(), request_less_app());
+            desired.scheduling.insert(
+                app,
+                vec![crate::meat::types::Placement {
+                    node_id: NodeId::new("n1"),
+                    resources: Resources::default(),
+                    ordinal: 0,
+                }],
+            );
+        }
+        let db = AppId::new("db", "default");
+        desired.apps.insert(db.clone(), request_less_app());
+        let (mut cache, alive) = three_node_cache();
+
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        let placed: Vec<_> = decisions
+            .iter()
+            .filter(|d| d.app_id == db)
+            .flat_map(nodes_of)
+            .collect();
+        assert_eq!(placed.len(), 1, "{decisions:?}");
+        assert_ne!(placed[0], "n1", "{decisions:?}");
+        assert!(
+            decisions.iter().all(|d| d.app_id == db),
+            "the committed fleet stays put: {decisions:?}"
+        );
+    }
+
+    /// #2859: what a spreading pass placed, committed, is what the next pass
+    /// keeps. Spread mustn't keep finding a slightly emptier node.
+    #[test]
+    fn a_spread_pass_is_stable_once_committed() {
+        let mut desired = DesiredState::default();
+        for i in 0..6 {
+            desired.apps.insert(
+                AppId::new(format!("fleet{i}"), "default"),
+                request_less_app(),
+            );
+        }
+        let (mut cache, alive) = three_node_cache();
+
+        let first = plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        let mut per_node: BTreeMap<String, usize> = BTreeMap::new();
+        for decision in &first {
+            for node in nodes_of(decision) {
+                *per_node.entry(node.to_string()).or_default() += 1;
+            }
+            desired
+                .scheduling
+                .insert(decision.app_id.clone(), decision.placements.clone());
+        }
+        assert_eq!(per_node.len(), 3, "{per_node:?}");
+
+        let (mut cache, alive) = three_node_cache();
+        let second =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+        assert!(second.is_empty(), "{second:?}");
     }
 
     /// #346: the survivors' kept placements count towards spread even before

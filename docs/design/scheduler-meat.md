@@ -117,7 +117,7 @@ The filter checks every node against one `WorkloadRequirements` value built from
 - **Fit score (weight 50):** By default prefer nodes emptier in both CPU and memory after placing this workload, evenly (spread); an app with `strategy = "pack"` prefers fuller ones instead, to maximise density. A missing CPU or memory request counts as a nominal one for this score only (see Spread and Pack below).
 - **Preferred label score (weight 20):** Nodes matching `preferred` labels receive a bonus.
 - **Image locality score (weight 15):** Nodes that already have the required image cached score higher (full marks if the image is present, zero otherwise). The scoring is wired but inert: no node reports its cached images yet, so the leader passes an empty set for every node and every node scores 0 here (#1214).
-- **Node stability score (weight 5):** Prefer nodes the leader has known longer, full marks at 24h. Nodes don't report their uptime: the leader uses the time since its own gossip table first saw the node (`first_seen`), so the age restarts at zero for every node when the leader restarts or a new leader takes over, and council members can disagree. It only breaks ties worth 5 points.
+- **Node stability score (weight 5):** Prefer nodes the leader has known longer, full marks at 24h. Nodes don't report their uptime: the leader uses the time since its own gossip table first saw the node (`first_seen`), so the age restarts at zero for every node when the leader restarts or a new leader takes over, and council members can disagree. It only breaks ties worth 5 points. Under spread it pulls the other way for a node that just joined: a whole day's uptime is worth 5 points, as much as 10 points of fit (an empty node against one 10% fuller), so a fresh node takes less new work than its free room suggests until the leader has known it for a while.
 
 Replica spread was once a weight (60, scored on whether a node ran the App at all). That beat bin-packing only against a node with no replica: once every candidate ran one, the busier node took every replacement (#346). The replica count is now the first sort key, so no weight can outvote it.
 
@@ -681,7 +681,7 @@ let cpu = utilisation_after(allocated.cpu_millicores, request.cpu_millicores,
 let memory = utilisation_after(allocated.memory_bytes, request.memory_bytes,
                                node.allocatable.memory_bytes);
 let fullness = |used: u64| match strategy {
-    PlacementStrategy::Spread => 100 - used,
+    PlacementStrategy::Spread => BASIS_POINTS - used,
     PlacementStrategy::Pack => used,
 };
 let score = match (cpu, memory) {
@@ -689,11 +689,11 @@ let score = match (cpu, memory) {
         fullness((cpu + memory) / 2).saturating_sub(cpu.abs_diff(memory) / 10)
     }
     (Some(only), None) | (None, Some(only)) => fullness(only),
-    (None, None) => 50,
+    (None, None) => BASIS_POINTS / 2,
 };
 ```
 
-`utilisation_after` is the percentage of the allocatable resource in use once the request lands, capped at 100. Spread, the default, scores 100 less the average of CPU and memory utilisation, so the emptier node wins (Kubernetes' `LeastAllocated`). Pack, which an app chooses with `strategy = "pack"` under `[app.NAME.placement]`, scores the average itself, so the fuller node wins (`MostAllocated`). Either way the score loses a tenth of the gap between CPU and memory: an imbalance penalty discourages placing CPU-heavy workloads on memory-heavy nodes and vice versa, which would leave stranded resources. The 0-100 result is weighted 50 in the total. It works in integer percentages so the score, and so the tiebreak, is the same on every platform. Until 0.2.1 (D30) the score used CPU alone.
+`utilisation_after` is how much of the allocatable resource is in use once the request lands, in basis points (hundredths of a percent), capped at 10,000. Spread, the default, scores 10,000 less the average of CPU and memory utilisation, so the emptier node wins (Kubernetes' `LeastAllocated`). Pack, which an app chooses with `strategy = "pack"` under `[app.NAME.placement]`, scores the average itself, so the fuller node wins (`MostAllocated`). Either way the score loses a tenth of the gap between CPU and memory: an imbalance penalty discourages placing CPU-heavy workloads on memory-heavy nodes and vice versa, which would leave stranded resources. The result is weighted 50. Nodes are ranked on the full weighted sum (`ScoreParts::rank`, the fit in basis points and every other part scaled to match), and only `relish agent explain --placement` shows it rounded, as a 0-90 total with the fit as 0-100. Until the #2859 review the fit was a whole percentage and the total was divided by 100 before comparing. That threw away the effect of a small app on a big node: a request-less app is 0.16% of a 64-core node's CPU, so twelve of them on three such nodes tied every time and all went to the lowest node id (12/0/0; 6/3/3 on 18-core nodes). The score works in integers so it, and so the tiebreak, is the same on every platform. Until 0.2.1 (D30) the score used CPU alone.
 
 **Nominal requests.** An app that states no `cpu` or `memory` requests zero of it, and admission keeps counting zero: such an app fits any node that passes the filter, full or not. For the fit score only, a zero CPU request counts as 100m and a zero memory request as 200 MiB, Kubernetes' `DefaultMilliCPURequest` and `DefaultMemoryRequest` (`scoring_request` in `src/meat/cluster_state.rs`). The node side counts the same way: `ClusterStateCache` keeps a per-node `nominal_topup`, what its request-less instances would add at the nominal size, filled by `reserve` for this pass's placements and by `reserve_committed_instance` (once per committed instance) for what's already committed, and never added to `allocated`. Without it, a request-less app never made a node look busier, so every one went to the same node.
 

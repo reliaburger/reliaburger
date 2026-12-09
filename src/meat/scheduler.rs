@@ -79,7 +79,7 @@ impl std::fmt::Display for ReplicaChoice {
             self.replicas_there,
             score.total(),
             score.strategy,
-            score.fit,
+            score.fit(),
             score.preferred,
             score.image,
             score.stability,
@@ -1177,6 +1177,66 @@ mod tests {
         let fleet = default_spec();
 
         let per_node = place_one_replica_apps(&mut scheduler, "fleet", 12, &fleet);
+
+        assert_eq!(per_node.len(), 3, "{per_node:?}");
+        assert!(per_node.values().all(|&n| n <= 5), "{per_node:?}");
+    }
+
+    /// Three equal, empty nodes of `cores` and `memory_gib`.
+    fn three_empty_nodes(cores: u64, memory_gib: u64) -> ClusterStateCache {
+        let mut cluster = ClusterStateCache::new();
+        for name in ["n1", "n2", "n3"] {
+            cluster.set_node(node_state(
+                name,
+                cores * 1000,
+                memory_gib * GIB,
+                BTreeMap::new(),
+            ));
+        }
+        cluster
+    }
+
+    /// #2859 review: on a 64-core, 256 GiB node a nominal request is 0.16%
+    /// of the CPU, less than the whole percent the score used to round to,
+    /// so twelve request-less apps all tied and went to the lowest node id.
+    #[test]
+    fn request_less_apps_spread_over_big_nodes() {
+        let mut scheduler = Scheduler::new(three_empty_nodes(64, 256));
+
+        let per_node = place_one_replica_apps(&mut scheduler, "fleet", 12, &default_spec());
+
+        assert_eq!(per_node.len(), 3, "{per_node:?}");
+        assert!(per_node.values().all(|&n| n <= 5), "{per_node:?}");
+    }
+
+    /// The same on a mid-size node (a Mac Studio's 18 cores), where the
+    /// rounding let one node take every other app.
+    #[test]
+    fn request_less_apps_spread_over_mid_size_nodes() {
+        let mut scheduler = Scheduler::new(three_empty_nodes(18, 64));
+
+        let per_node = place_one_replica_apps(&mut scheduler, "fleet", 12, &default_spec());
+
+        assert_eq!(per_node.len(), 3, "{per_node:?}");
+        assert!(per_node.values().all(|&n| n <= 5), "{per_node:?}");
+    }
+
+    /// Small real requests are as far below a whole percent of a big node,
+    /// and must spread too.
+    #[test]
+    fn small_requests_spread_over_big_nodes() {
+        let mut scheduler = Scheduler::new(three_empty_nodes(64, 256));
+        let mut spec = default_spec();
+        spec.cpu = Some(ResourceRange {
+            request: 50,
+            limit: 100,
+        });
+        spec.memory = Some(ResourceRange {
+            request: 64 * 1024 * 1024,
+            limit: 128 * 1024 * 1024,
+        });
+
+        let per_node = place_one_replica_apps(&mut scheduler, "small", 12, &spec);
 
         assert_eq!(per_node.len(), 3, "{per_node:?}");
         assert!(per_node.values().all(|&n| n <= 5), "{per_node:?}");
