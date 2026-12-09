@@ -681,3 +681,42 @@ async fn no_value_reaches_the_event_stream() {
     assert!(events.contains("app.env_changed"), "{events}");
     assert!(!events.contains("hunter2"), "{events}");
 }
+
+/// An image app reaches the host too when it asks for a runtime knob or
+/// bind-mounts a host path, so its env change needs `host-exec` as its
+/// apply does (`needs_host_access` counts both), and nothing moves.
+#[tokio::test]
+async fn a_knob_or_host_path_app_needs_the_host_exec_permission() {
+    let cluster = cluster("env-host-knob-path").await;
+    let (status, body) = cluster
+        .post(
+            "/v1/apply",
+            &cluster.admin,
+            &format!(
+                "{ALICE_DEPLOYS}\
+                 [app.lb]\nimage = \"lb:1\"\nnamespace = \"shop\"\n\
+                 [app.lb.runtime]\ncapabilities = [\"IPC_OWNER\"]\n\
+                 [app.db]\nimage = \"db:1\"\nnamespace = \"shop\"\n\
+                 [[app.db.volumes]]\npath = \"/data\"\nsource = \"/srv/data\"\n"
+            ),
+        )
+        .await;
+    assert!(body.contains("committed"), "{status}: {body}");
+
+    for app in ["lb", "db"] {
+        let (status, body) = cluster
+            .set_env(
+                &cluster.deployer,
+                &format!("/v1/env/{app}/shop"),
+                r#"{"set":{"LD_PRELOAD":"/tmp/x.so"}}"#,
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{app}: {body}");
+        let desired = cluster.council.desired_state().await;
+        assert!(
+            desired.apps[&AppId::new(app, "shop")].env.is_empty(),
+            "{app}"
+        );
+    }
+    assert!(cluster.records("app.env_changed").await.is_empty());
+}
