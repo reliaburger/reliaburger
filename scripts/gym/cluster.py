@@ -527,7 +527,13 @@ def api_json(base, path, token, ca_cert=None, timeout=30):
     """GET a Bun API path as JSON, with `token` and, over HTTPS, `ca_cert`."""
     import ssl
 
-    context = ssl.create_default_context(cafile=str(ca_cert)) if ca_cert else None
+    context = None
+    if ca_cert:
+        context = ssl.create_default_context(cafile=str(ca_cert))
+        # The chain is checked against the cluster's CA; the name isn't. A
+        # node's certificate names the node, and a lab reaches it through a
+        # forwarded 127.0.0.1 port, as `relish` does with its context.
+        context.check_hostname = False
     request = urllib.request.Request(f"{base}{path}",
                                      headers={"Authorization": f"Bearer {token}"} if token else {})
     try:

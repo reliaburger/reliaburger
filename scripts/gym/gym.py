@@ -9,11 +9,13 @@ record reports distributions, never one pass or fail.
 Subcommands:
   check                       parse every scenario (both platforms) and check each
                               plant still applies
-  run [--platform reliaburger|k8s] [--scenario ID]... [--solver scripted|command:PROGRAM]
+  run [--platform reliaburger|k8s] [--lab] [--scenario ID]... [--solver scripted|command:PROGRAM]
       [--runs N] [--instance N] --out DIR
                               run scenarios on fresh local clusters, or on a fresh
                               k3s on the lab (scripts/gym/k8s/lab.sh) for k8s;
-                              writes DIR/results.json and DIR/record.md
+                              writes DIR/results.json and DIR/record.md;
+                              --lab runs the lab set (scenarios/lab/), the
+                              "slow under load" scenarios on the Linux labs
   score RUN_DIR               score one recorded run again, from its files
   rescore DIR [--suffix S]    score every run of a pass again; writes
                               DIR/results-S.json and DIR/record-S.md beside the
@@ -656,6 +658,8 @@ def command_check(_args):
     scenarios = [
         *scenario_module.load_all(),
         *scenario_module.load_all(platform="k8s"),
+        *scenario_module.load_all(lab=True),
+        *scenario_module.load_all(platform="k8s", lab=True),
     ]
     failed = False
     for scenario in scenarios:
@@ -882,8 +886,8 @@ def _pass_for(args, scenarios, out):
 
 def command_run(args):
     """`run`: scenarios on fresh local clusters, or with `--platform k8s` on the k3s lab."""
-    scenarios = _select(scenario_module.load_all(platform=args.platform), args.scenario,
-                        args.platform)
+    scenarios = _select(scenario_module.load_all(platform=args.platform, lab=args.lab),
+                        args.scenario, args.platform)
     solver = solvers.solver_from_spec(args.solver, args.platform)
     out = _new_out(args.out)
     where = _pass_for(args, scenarios, out)
@@ -1153,6 +1157,9 @@ def main(argv=None):
     run.add_argument("--platform", choices=scenario_module.PLATFORMS, default="reliaburger",
                      help="where the scenarios run (default reliaburger)")
     run.add_argument("--scenario", action="append", help="a scenario id (default: all)")
+    run.add_argument("--lab", action="store_true",
+                     help="run the lab set (scenarios/lab/, the \"slow under load\" scenarios "
+                          "on the Linux labs) instead of the shared one")
     run.add_argument("--solver", default="scripted", help="scripted, or command:PROGRAM ARGS")
     run.add_argument("--runs", type=int, default=1, help="runs per scenario")
     run.add_argument("--out", required=True, help="a new directory for the results")

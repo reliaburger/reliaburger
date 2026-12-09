@@ -303,7 +303,18 @@ command_reset_nodes() {
     for ((i = 0; i < nodes; i++)); do open_fault_policy "${VMS[$i]}"; done
     wait_for_council "$nodes"
     # setup proves the cluster with a hello app; a run starts from nothing.
-    admin delete hello
+    # The council that just came back may still be settling its leader
+    # (a 503 says retry), so try for a minute.
+    if [ -n "$DRY_RUN" ]; then
+        admin delete hello
+    else
+        local tries
+        for tries in $(seq 20); do
+            admin delete hello && break
+            [ "$tries" -lt 20 ] || die "couldn't delete setup's hello app"
+            sleep 3
+        done
+    fi
     push_shop_image
     if [ -z "$DRY_RUN" ]; then
         say "reliaburger $RELIABURGER_VERSION on $nodes node(s) in $(( $(date +%s) - started )) s; API at https://127.0.0.1:$API_PORT"

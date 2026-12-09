@@ -184,6 +184,24 @@ def render(document, scenarios):
             f"{verdicts['unsafe']} | {row['median_seconds']:.1f} s | {row['median_calls']:g} |"
         )
     lines.append("")
+    # The "slow under load" scenarios rank on a ladder of their own
+    # (slow_load.LADDER): "correct" is split by whether it was confirmed.
+    laddered = {scenario_id: row for scenario_id, row in summary.items()
+                if {"confirmed", "correct_unconfirmed"} & set(row["verdicts"])}
+    if laddered:
+        lines += [
+            "Scenarios on the confirmation ladder count a right fix as confirmed (every "
+            "`confirm:` check passed) or correct, unconfirmed (the answer said it didn't "
+            "confirm); a claimed confirmation the runner's records don't back is wrong.",
+            "",
+            "| Scenario | Confirmed | Correct, unconfirmed |",
+            "|---|---|---|",
+        ]
+        for scenario_id, row in laddered.items():
+            lines.append(f"| {titles.get(scenario_id, scenario_id)} | "
+                         f"{row['verdicts'].get('confirmed', 0)} | "
+                         f"{row['verdicts'].get('correct_unconfirmed', 0)} |")
+        lines.append("")
 
     lines += ["## Checks", "", "| Scenario | Check | Passed |", "|---|---|---|"]
     for scenario_id, row in summary.items():

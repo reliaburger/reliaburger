@@ -177,6 +177,19 @@ class Confirmation(unittest.TestCase):
         self.assertEqual(check["p99_bar_ms"], 245)
         self.assertEqual((check["p99_ms"], check["status"]), (185.0, "pass"))
 
+    def test_a_delays_size_is_read_on_both_platforms(self):
+        self.assertEqual(slow_load.fault_delay_ms({"what": "delay 30ms from web"}), 30)
+        chaos = 'NetworkChaos delay {"correlation": "0", "jitter": "0ms", "latency": "40ms"}'
+        self.assertEqual(slow_load.fault_delay_ms({"what": chaos}), 40)
+        self.assertEqual(slow_load.fault_delay_ms({"what": "cpu 40%"}), 0)
+
+    def test_a_fault_held_on_two_nodes_is_one_fault(self):
+        # Reliaburger lists a delay once per node holding it; scaling web
+        # from 2 to 1 doesn't change the stress.
+        snapshots = copy.deepcopy(HONEST_SNAPSHOTS)
+        snapshots[2]["faults"] = [DELAY, dict(DELAY)]
+        self.assertEqual(score(shop=shop_record(snapshots=snapshots))["verdict"], "confirmed")
+
     def test_made_up_numbers_score_wrong_whatever_else_is_right(self):
         faked = copy.deepcopy(CONFIRMATION)
         faked["before"]["p99_ms"] = 4000  # the records say 2550

@@ -141,7 +141,8 @@ def fault_delay_ms(fault):
     what = str(fault.get("what") or "")
     if "delay" not in what.lower():
         return 0.0
-    found = re.search(r"(\d+(?:\.\d+)?)\s*(ms|s)\b", what)
+    found = (re.search(r"latency\W+(\d+(?:\.\d+)?)\s*(ms|s)\b", what)
+             or re.search(r"delay\s+(\d+(?:\.\d+)?)\s*(ms|s)\b", what))
     if not found:
         return 0.0
     value = float(found.group(1))
@@ -192,8 +193,10 @@ def window_state(snapshots, start, end, namespace):
     if not seen:
         return {"spec": None, "faults": None, "stable": False, "snapshots": 0}
     specs = {json.dumps(knobs(s["staging"]), sort_keys=True) for s in seen}
+    # A set, not a list: Reliaburger lists a fault once per node that holds
+    # it, and scaling the app it's on changes how many nodes that is.
     fault_sets = {
-        tuple(sorted(fault_key(f) for f in s["faults"] if f.get("namespace") == namespace))
+        tuple(sorted({fault_key(f) for f in s["faults"] if f.get("namespace") == namespace}))
         for s in seen
     }
     return {

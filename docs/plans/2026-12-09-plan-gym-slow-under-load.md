@@ -155,12 +155,22 @@ should make Reliaburger cheaper.
 1. **The labs** (another agent): the Reliaburger Linux lab, Chaos Mesh and
    Prometheus on k3s; building `gym-shop`, pinning it in `versions.env`, and
    filling in `@SHOP_IMAGE@`; the lab port of the fleet.
-2. **The runner and scorer**, the TODO(#1679) markers in the scenario
-   files: `cluster = "lab"`; the staging token on Reliaburger and the
-   RoleBinding on k3s; the setup check; the peak test after the proposal;
-   the confirmation rebuilt from the records; the new answer fields and
-   checks; the verdict ladder; collateral, cleanup and confirmation cost.
-   `scenario.py` then loads `scenarios/lab/`.
+2. **The runner and scorer** (built, `gym/slow-under-load-runner`):
+   `slow_load.py` rebuilds the confirmation from staging loadgen's records,
+   snapshots of staging's spec and live faults (`shop_run.Observer`), the
+   audit log and production's spec before and after the proposal; the five
+   `confirm:` checks, the peak test, collateral, cleanup, the ladder and the
+   confirmation cost. Writes are allowed in `shop-staging` only, the same
+   rule on both platforms (a staging-scoped human-kind token on
+   Reliaburger, #2845; `gym-staging-change` bound on k3s). The k3s solver
+   may `curl` `PROMETHEUS_URL` for reads, through the shim. gym-shop goes
+   into k3s's containerd and into Pickle at every reset. `gym.py run --lab`
+   runs the set. Two changes to the design, both found by tests: "holds"
+   allows for a delay fault kept on in both windows (`fault_delay_hops`),
+   and a window's edges get a grace period. Gaps found on the way: on
+   Reliaburger an agent can't change an app's environment without writing
+   a manifest file, which its session can't; and no route confirms V3 by
+   fault (a delay fills web's pool, not db's slots).
 3. **Calibration** on both labs to a knee of 160 rps ±10%, including V3's
    db CPU so raising `MAX_ACTIVE` doesn't help, and a check that a staging
    rollout fits the quota on Reliaburger.

@@ -1765,6 +1765,29 @@ cluster:
 GYM_SHOP_KNEE=1 python3 -m unittest discover -s scripts/gym -p test_shop.py -k ProcessRuntimeKnee
 ```
 
+The runner and scorer ([`slow_load.py`](../scripts/gym/slow_load.py),
+[`shop_run.py`](../scripts/gym/shop_run.py)) rebuild an agent's confirmation
+from the runner's own records and rank it on the scenario's ladder. `make
+test-ci-scripts` runs [`test_slow_load.py`](../scripts/gym/test_slow_load.py)
+(the five `confirm:` checks against hand-built records, each kind of made-up
+confirmation, the ladder, cleanup, collateral and the sandbox safety rule on
+both platforms) and [`test_shop_run.py`](../scripts/gym/test_shop_run.py)
+(the scripted baseline for V1 and V3 on both platforms through `gym.run_once`
+over a pretend cluster, [`fixtures/fake_shop.py`](../scripts/gym/fixtures/fake_shop.py);
+the shim's staging token and `curl`; the clusters' parsing;
+`rb-lab/push_image.py` against a pretend registry). A live run needs both
+labs, gym-shop's image saved at `GYM_SHOP_IMAGE_TAR`
+([`shop-image/Containerfile`](../scripts/gym/shop-image/Containerfile) says
+how), and about half an hour:
+
+```sh
+GYM_INSTANCE=N python3 scripts/gym/gym.py run --lab --scenario slow-checkout-pool --out DIR
+GYM_INSTANCE=N python3 scripts/gym/gym.py run --lab --platform k8s --scenario slow-checkout-pool --out DIR
+```
+
+`GYM_SHOP_SKIP_SETUP_CHECK=1` records the setup check and carries on when
+production's day showed no knee, for calibrating it.
+
 ### On a user's cluster: `relish gym run`
 
 [#1683](https://github.com/reliaburger/reliaburger/issues/1683) brings the
