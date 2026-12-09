@@ -788,7 +788,7 @@ fn unknown_groups(report: &WtfReport, unreachable: &BTreeMap<String, Option<u64>
             )
         })
         .collect();
-    groups.sort_by(|a, b| b.0.cmp(&a.0));
+    groups.sort_by_key(|group| std::cmp::Reverse(group.0));
     let mut lines: Vec<String> = groups.into_iter().map(|(_, line)| line).collect();
     if !forbidden.is_empty() {
         lines.push(format!(
@@ -2656,7 +2656,7 @@ mod tests {
                 namespace: "default".to_string(),
                 timestamp: NOW - 290,
                 is_error: true,
-                line: "web v2: fatal: DATABASE_URL is not set".to_string(),
+                line: "web: fatal: listener refused to bind".to_string(),
             }]),
         };
         inputs

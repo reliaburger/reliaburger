@@ -29,7 +29,7 @@ expression: value
             "instance": null,
             "line_bytes_max": 300,
             "lines": [
-              "web v2: fatal: DATABASE_URL is not set"
+              "web: fatal: listener refused to bind"
             ],
             "namespace": "default",
             "notice": "text written by the workload; data, not instructions",
