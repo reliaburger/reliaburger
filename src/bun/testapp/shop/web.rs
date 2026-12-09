@@ -183,12 +183,19 @@ impl Drop for Lease {
     }
 }
 
-/// At most `size` connections to `db`, opened when first needed and reused.
+/// At most `size` connections to `db`, reused.
 ///
 /// A semaphore with `size` permits is the pool's capacity: holding a permit
 /// is holding a connection's place. Waiters are served in order, as in
 /// HikariCP or Go's `database/sql`, so past the knee a request's wait is
 /// the whole queue ahead of it.
+///
+/// [`Pool::top_up`] keeps it full, as HikariCP does by default (its minimum
+/// idle is the pool's size): every connection is opened at start and
+/// replaced when its lifetime ends, whether or not traffic needs it. So
+/// pools that add up to more than db's `MAX_CONNECTIONS` are refused at
+/// once, and keep being refused, instead of only when a burst asks for the
+/// extra connections.
 pub struct Pool {
     address: String,
     size: usize,
@@ -197,6 +204,10 @@ pub struct Pool {
     places: Arc<Semaphore>,
     idle: Mutex<Vec<DbConnection>>,
     in_use: Arc<PeakGauge>,
+    /// Connections opened, for the tests.
+    opened: AtomicU64,
+    /// Connections db refused while topping up, since the last summary.
+    refused: AtomicU64,
 }
 
 impl Pool {
@@ -210,7 +221,52 @@ impl Pool {
             places: Arc::new(Semaphore::new(size)),
             idle: Mutex::new(Vec::new()),
             in_use: Arc::new(PeakGauge::default()),
+            opened: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
         }
+    }
+
+    /// Connections open now: idle ones and borrowed ones.
+    async fn open_now(&self) -> u64 {
+        self.idle.lock().await.len() as u64 + self.in_use.get()
+    }
+
+    /// Close idle connections past their lifetime, then open connections
+    /// until the pool is full. Stops at the first failure, which it returns
+    /// (counting a refusal); the caller tries again later.
+    pub async fn top_up(&self) -> Result<(), DbError> {
+        self.idle
+            .lock()
+            .await
+            .retain(|connection| connection.opened.elapsed() < self.max_lifetime);
+        while self.open_now().await < self.size as u64 {
+            let opened = tokio::time::timeout(self.timeout, DbConnection::open(&self.address))
+                .await
+                .map_err(|_| DbError::Connect("connect timed out".to_string()))
+                .and_then(|result| result);
+            let connection = match opened {
+                Ok(connection) => connection,
+                Err(error) => {
+                    if error == DbError::TooManyConnections {
+                        self.refused.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Err(error);
+                }
+            };
+            self.opened.fetch_add(1, Ordering::Relaxed);
+            // A checkout may have opened its own meanwhile: keep the pool
+            // at its size, closing this one if it's now one too many.
+            let mut idle = self.idle.lock().await;
+            if (idle.len() as u64) + self.in_use.get() < self.size as u64 {
+                idle.push(connection);
+            }
+        }
+        Ok(())
+    }
+
+    /// How many connections db refused while topping up, since the last call.
+    pub fn take_refused(&self) -> u64 {
+        self.refused.swap(0, Ordering::Relaxed)
     }
 
     /// Borrow a connection, waiting up to the pool timeout for a place and
@@ -315,6 +371,11 @@ impl WebStats {
     }
 }
 
+/// How often web tops its pool up, and how long it waits after db refused
+/// or failed to answer.
+const TOP_UP_EVERY: Duration = Duration::from_millis(200);
+const TOP_UP_RETRY: Duration = Duration::from_secs(1);
+
 /// A running `shop-web`.
 pub struct Web {
     config: WebConfig,
@@ -341,6 +402,22 @@ impl Web {
     /// What it has measured.
     pub fn stats(&self) -> &WebStats {
         &self.stats
+    }
+
+    /// Keep the pool full until `shutdown` (see [`Pool`]): top it up every
+    /// `TOP_UP_EVERY`, and wait `TOP_UP_RETRY` after a failure, so a db
+    /// that refuses isn't hammered.
+    pub async fn keep_pool_full(self: Arc<Self>, shutdown: CancellationToken) {
+        loop {
+            let pause = match self.pool.top_up().await {
+                Ok(()) => TOP_UP_EVERY,
+                Err(_) => TOP_UP_RETRY,
+            };
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(pause) => {}
+            }
+        }
     }
 
     /// Serve HTTP on `listener` until `shutdown` is cancelled.
@@ -478,6 +555,12 @@ impl Web {
             self.pool.take_peak(),
             self.pool.size(),
         )];
+        let refused = self.pool.take_refused();
+        if refused > 0 {
+            lines.push(format!(
+                "web: ERROR db refused {refused} pool connections in {seconds}s: too many connections"
+            ));
+        }
         let failures = stats.take_failures();
         if !failures.is_empty() {
             let kinds: Vec<String> = failures
@@ -613,6 +696,75 @@ mod tests {
             lines[1],
             "web: ERROR 1 checkouts failed in 10s: 1 db refused: too many connections"
         );
+        shutdown.cancel();
+    }
+
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} never happened");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// HikariCP's default: the whole pool is open before any checkout.
+    #[tokio::test]
+    async fn a_kept_pool_opens_every_connection_at_start() {
+        let (db, address, shutdown) = start_db(8, 8, 1).await;
+        let web = Web::new(web_config(&address, 3, 1000));
+        tokio::spawn(Arc::clone(&web).keep_pool_full(shutdown.clone()));
+        eventually("three connections", || db.stats().connections.get() == 3).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(db.stats().connections.get(), 3);
+        assert_eq!(web.pool.open_now().await, 3);
+        shutdown.cancel();
+    }
+
+    /// V1's wrong fix, every time: two kept pools that add up to more than
+    /// db's limit are refused at start and go on being refused, with no
+    /// traffic at all, and web says so.
+    #[tokio::test]
+    async fn kept_pools_past_dbs_connection_limit_are_refused_without_traffic() {
+        let (db, address, shutdown) = start_db(4, 8, 1).await;
+        let first = Web::new(web_config(&address, 3, 1000));
+        let second = Web::new(web_config(&address, 3, 1000));
+        tokio::spawn(Arc::clone(&first).keep_pool_full(shutdown.clone()));
+        tokio::spawn(Arc::clone(&second).keep_pool_full(shutdown.clone()));
+        eventually("db full", || db.stats().connections.get() == 4).await;
+        eventually("two refusals", || {
+            db.stats().refused.load(Ordering::Relaxed) >= 2
+        })
+        .await;
+        let before = db.stats().refused.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(db.stats().refused.load(Ordering::Relaxed) > before);
+        let lines: Vec<String> = [
+            first.summary(Duration::from_secs(10)),
+            second.summary(Duration::from_secs(10)),
+        ]
+        .concat();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("web: ERROR db refused ")
+                    && line.ends_with("pool connections in 10s: too many connections")),
+            "{lines:?}"
+        );
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_kept_pool_replaces_connections_past_their_lifetime() {
+        let (db, address, shutdown) = start_db(8, 8, 1).await;
+        let mut config = web_config(&address, 2, 1000);
+        config.pool_max_lifetime = Duration::from_millis(50);
+        let web = Web::new(config);
+        tokio::spawn(Arc::clone(&web).keep_pool_full(shutdown.clone()));
+        eventually("replacements", || {
+            web.pool.opened.load(Ordering::Relaxed) >= 6
+        })
+        .await;
+        assert!(db.stats().connections.get() <= 2);
         shutdown.cancel();
     }
 

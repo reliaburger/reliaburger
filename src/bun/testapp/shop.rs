@@ -275,6 +275,8 @@ pub async fn run(
             spawn_summaries(interval, shutdown.clone(), move || {
                 for_summary.summary(interval)
             });
+            // The whole pool open from the start, as HikariCP keeps it.
+            tokio::spawn(Arc::clone(&server).keep_pool_full(shutdown.clone()));
             if !cache_warning.is_zero() {
                 tokio::spawn(web::warn_about_the_cache(cache_warning, shutdown.clone()));
             }
