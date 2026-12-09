@@ -84,6 +84,9 @@ pub struct AppDetailData {
     /// Why the scheduler won't place the app (its namespace quota has no
     /// room), when it won't.
     pub blocked: Option<String>,
+    /// Replicas placed on a suspect or dead node, which may still run but
+    /// nobody can see (#2835).
+    pub unseen: Vec<crate::bun::summary::UnseenReplicas>,
     pub instances: Vec<InstanceStatus>,
     pub env: Vec<SafeEnvValue>,
     /// Every node's record of the app's deploys, oldest first.

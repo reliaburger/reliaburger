@@ -246,7 +246,8 @@ keys, passwords in URLs, JWTs, and the value after any key that names a
 secret, such as `password=`, `api_key:` or `"token":`), and cuts each line at `line_bytes_max` bytes, ending
 a cut line with `…[cut]`. `truncated` is `true` when a line was cut or the
 command left lines out. Redaction is a safety
-net, not a promise: read what you share before you post it anywhere.
+net, not a promise: read what you share before you post it anywhere. Agent
+answers alias IPs too (`observability`).
 
 A lease's purpose and a proposal's reason are another agent's words, and
 the audit records and events about them carry them too. `relish agent
@@ -375,18 +376,19 @@ relish agent diagnose --app web
 
 Each item in `findings` (critical first) has the `id`, `severity`, `title`,
 the `resource` it's about, `details`, a `suggestion` for a human, related
-`events`, and three pointers: `manual` (the section that covers it, with a
-`read` command that prints it), `source` (the file, line and function that
+`events`, a `cause` if another finding explains it, and three
+pointers: `manual` (the section that covers it, with a
+`read` command), `source` (the file, line and function that
 decide it, with a permalink when the build is clean) and `next` (read-only
 commands such as `relish agent explain crashloop`). An app's log line, or an
 event message quoting one, travels only inside `untrusted`; where `wtf`'s own
 sentence quoted it, `diagnose` says `<the app's log line, in events as
 untrusted text>` instead. The `suggestion` can name commands that change the
 cluster, such as `relish rollback` or `relish scale`: those are for you to
-run, not your agent. An agent asks for a scale with `relish agent propose
-scale`, which refuses the same things `relish scale` does.
+run. An agent asks with `relish agent propose scale`, which refuses what
+`relish scale` does.
 
-`diagnose` exits `0` whatever it finds; `relish wtf`'s exit codes don't apply.
+`diagnose` exits `0` whatever it finds.
 
 `explain crashloop` says what a finding means, reading only the binary: its
 `meaning`, `thresholds` (the constants the check compares against) and

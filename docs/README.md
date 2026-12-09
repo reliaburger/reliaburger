@@ -1149,7 +1149,9 @@ envelope. The lists live in `relish apps` (one row per app, problems first;
 `version`, `schema`, `context` (the first call: `relish status`'s screen and
 summary, findings, unknowns, the soonest faults with who injected them,
 leases, proposals and the newest events), `diagnose` (`wtf`'s findings
-with their evidence and pointers into the manual and the source), `explain`
+with their evidence and pointers into the manual and the source; a finding
+that follows from another, such as an app pinned to a dead node, names it as
+its `cause`), `explain`
 (what a finding id means and the constants and code that decide it, or why the
 cluster restarted an instance, placed it or refused a deploy: the rule, the
 evidence and the code; `--placement APP` answers for every replica, placed or
@@ -1159,7 +1161,9 @@ events, the audit log and deploys, also `relish timeline` for people), `source`
 (`version`, `tree`, `grep`, `show` and `extract` over the code this binary was
 built from, with a warning when a node runs another commit), `logs` (an app's
 newest lines in a time window, each wrapped as untrusted text, with a summary
-of what was left out), `manual` (`search` and `show` over this manual),
+of what was left out and what was redacted; IP addresses become aliases such
+as `ipv4-1`, or the node's name for a cluster node, as they do in `timeline`,
+`context` and `diagnose`), `manual` (`search` and `show` over this manual),
 `upgrade-check` (whether the cluster can take the latest release, with the
 reasons), `verify` (whether every node's `bun` and this `relish` are the
 published release, by SHA-256 and release signature, also as `relish verify`

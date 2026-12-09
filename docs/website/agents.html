@@ -272,7 +272,8 @@ keys, passwords in URLs, JWTs, and the value after any key that names a
 secret, such as <code>password=</code>, <code>api_key:</code> or <code>"token":</code>), and cuts each line at <code>line_bytes_max</code> bytes, ending
 a cut line with <code>…[cut]</code>. <code>truncated</code> is <code>true</code> when a line was cut or the
 command left lines out. Redaction is a safety
-net, not a promise: read what you share before you post it anywhere.</p>
+net, not a promise: read what you share before you post it anywhere. Agent
+answers alias IPs too (<code>observability</code>).</p>
 <p>A lease's purpose and a proposal's reason are another agent's words, and
 the audit records and events about them carry them too. <code>relish agent timeline</code>, <code>relish agent explain</code>, <code>relish events</code> and <code>relish audit</code> take
 them out of an entry's <code>details</code> (or a decision's <code>evidence</code>) and put them in
@@ -376,15 +377,17 @@ relish agent diagnose --app web
 </code></pre>
 <p>Each item in <code>findings</code> (critical first) has the <code>id</code>, <code>severity</code>, <code>title</code>,
 the <code>resource</code> it's about, <code>details</code>, a <code>suggestion</code> for a human, related
-<code>events</code>, and three pointers: <code>manual</code> (the section that covers it, with a
-<code>read</code> command that prints it), <code>source</code> (the file, line and function that
+<code>events</code>, a <code>cause</code> if another finding explains it, and three
+pointers: <code>manual</code> (the section that covers it, with a
+<code>read</code> command), <code>source</code> (the file, line and function that
 decide it, with a permalink when the build is clean) and <code>next</code> (read-only
 commands such as <code>relish agent explain crashloop</code>). An app's log line, or an
 event message quoting one, travels only inside <code>untrusted</code>; where <code>wtf</code>'s own
 sentence quoted it, <code>diagnose</code> says <code>&lt;the app's log line, in events as untrusted text&gt;</code> instead. The <code>suggestion</code> can name commands that change the
 cluster, such as <code>relish rollback</code> or <code>relish scale</code>: those are for you to
-run, not your agent. An agent asks for a scale with <code>relish agent propose scale</code>, which refuses the same things <code>relish scale</code> does.</p>
-<p><code>diagnose</code> exits <code>0</code> whatever it finds; <code>relish wtf</code>'s exit codes don't apply.</p>
+run. An agent asks with <code>relish agent propose scale</code>, which refuses what
+<code>relish scale</code> does.</p>
+<p><code>diagnose</code> exits <code>0</code> whatever it finds.</p>
 <p><code>explain crashloop</code> says what a finding means, reading only the binary: its
 <code>meaning</code>, <code>thresholds</code> (the constants the check compares against) and
 <code>decided_in</code>, the line that reports it. With no id it lists every finding.</p>

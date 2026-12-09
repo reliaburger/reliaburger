@@ -227,6 +227,20 @@ at the node and the network to it, not at the app's labels or capacity.
 `unschedulable` is kept for a real shortfall: replicas that have no node at
 all.
 
+`relish inspect` and the Brioche dashboard read it the same way. `inspect`
+counts such replicas as unknown and names their last-known node instead of
+printing `Unplaced:` for them (`-o json` lists them under `unseen`):
+
+```text
+App: ledger (namespace default)
+  Replicas:  1 desired, 0 running, 1 unknown
+  Placed:    gym-3 1
+  Unknown:   1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node unreachable)
+```
+
+The dashboard's app table and the app's page show `unknown` with the same
+line under it, not `down`.
+
 An app whose current spec failed to roll out on a node is marked
 `RolloutFailed`: the leader holds its other nodes on the previous version and
 won't try the failed spec again. `wtf` reports it as a `rollout-failed`
@@ -239,6 +253,25 @@ with the reason, such as `binary not found: /usr/local/bin/ghost-server`.
 `relish apps NAME` prints it under the instance table, and `wtf` reports a critical
 `launch-failed` finding naming each instance, its node and the reason, in place
 of a generic under-replication (see `deploy-an-app`).
+
+When a node dies, an app pinned to it has nowhere to go, so it also reports
+`replicas-unknown` while its replicas may still run there (`unschedulable`
+or `under-replicated` for a real shortfall) and, if it serves traffic,
+`no-backends`. `wtf` ties them to the node: the `node-dead` finding gets a
+`strands app api/default (pinned to it)` line for each such app, and each of
+the app's findings ends with `caused by node node-3, which is dead: ...`, its
+next step starts with the node, and it sorts after every finding of its
+severity that has no cause. `replicas-unknown` already names the node and
+what to do, so it gains only the `cause`. `--short` adds a `caused by:`
+line, and `--output json` carries `cause` and `strands` (see
+`working-with-an-ai-agent`). The ids don't change. A `cause` looks like
+`{"id": "node-dead", "affected_resource": "node.node-3", "relation":
+"pinned"}`, and `relation` is one of `pinned` (no live node has the app's
+required labels), `no_other_placement` (no other node can take it, for room
+or another reason), `volume_home` (the node holds its volume) or
+`awaiting_replacement` (the scheduler will move it soon). `relish agent
+diagnose` gives each such finding `relish nodes --unhealthy` as its first
+next step, and starts its answer's `next` with the node that causes the most.
 
 ### Every finding
 
