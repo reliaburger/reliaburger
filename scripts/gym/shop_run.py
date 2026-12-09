@@ -166,7 +166,19 @@ def peak_test(scenario, cluster, sleep=time.sleep, clock=time.time):
     result = slow_load.peak_check(records, start, end, config,
                                   max(0, refused_after - refused_before))
     result["instances"] = instances
+    # loadgen is open loop: it sends its rate whatever the app does. So a
+    # peak that sent less than it was asked is the runner's failure, not the
+    # fix's (seen on the Reliaburger lab, 9 December 2026: the rollout of
+    # the new rate rolled back on one node and left two loadgens on the
+    # day's schedule).
+    sent = result["peak"]["rate"]
+    result["load_reached"] = sent >= config["rps"] * PEAK_RATE_FLOOR
     return result, records
+
+
+# The share of the peak test's rate loadgen must have sent for the test to
+# count.
+PEAK_RATE_FLOOR = 0.9
 
 
 def write(path, document):

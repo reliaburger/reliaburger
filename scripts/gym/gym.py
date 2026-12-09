@@ -427,7 +427,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             steps = run_after(scenario, cluster, tokens, proposal)
         fix_result = None
         if shop is not None:
-            shop_fix(scenario, cluster, answer, steps, shop, sleep, clock)
+            shop_fix(scenario, cluster, answer, steps, shop, run_dir, sleep, clock)
         elif scenario.fix is not None:
             fix_result = apply_fix(scenario, cluster, answer, steps, sleep)
             result["fix"] = fix_result
@@ -520,7 +520,8 @@ def shop_after_solver(shop, observer, cluster, sandbox, clock):
         shop["final"] = None
 
 
-def shop_fix(scenario, cluster, answer, steps, shop, sleep=time.sleep, clock=time.time):
+def shop_fix(scenario, cluster, answer, steps, shop, run_dir, sleep=time.sleep,
+             clock=time.time):
     """The person applies the proposal; then the peak test (shop_run.peak_test).
 
     On Reliaburger the after step's `proposal approve` applied it already;
@@ -561,6 +562,12 @@ def shop_fix(scenario, cluster, answer, steps, shop, sleep=time.sleep, clock=tim
     shop["other_changes"] = shop_run.other_changes(
         shop["specs_before"], cluster.namespace_specs(),
         {production, scenario.shop.staging_namespace})
+    if not shop["peak"]["load_reached"]:
+        # The runner's failure, not the agent's: no score. The records stay.
+        shop_run.write(run_dir / "shop.json", shop)
+        raise cluster_module.ClusterError(
+            f"the peak test sent {shop['peak']['peak']['rate']} rps, not the "
+            f"{scenario.shop.peak_test['rps']} it asked loadgen for; see shop.json")
 
 
 def write_steps(path, steps):

@@ -122,6 +122,25 @@ class Baselines(unittest.TestCase):
         self.assertEqual(again["verdict"], result["score"]["verdict"])
         self.assertEqual(again["checks"], result["score"]["checks"])
 
+    def test_a_peak_test_that_didnt_reach_its_rate_is_the_runners_error(self):
+        found = lab_scenario("reliaburger", "slow-checkout-pool")
+        world = fake_shop.World.create(self.directory / "world.json", "pool", T0)
+        fake = fake_shop.FakeShopCluster(world, "reliaburger")
+        fake.set_loadgen_rate = lambda manifest, namespace, rps: None  # the rollout failed
+
+        def sleep(seconds):
+            world.advance(seconds)
+            time.sleep(0.05)
+
+        solver = solvers.ScriptedSolver()
+        solver.sleep, solver.clock = sleep, world.now
+        run_dir = self.directory / "short" / "run-1"
+        result = gym.run_once(found, run_dir, lambda nodes, work, s: fake, solver, FAKE,
+                              timeout=60, sleep=sleep, clock=world.now)
+        self.assertIn("the peak test sent 60.0 rps, not the 200", result["error"])
+        self.assertNotIn("score", result)
+        self.assertTrue((run_dir / "shop.json").is_file())
+
     def test_a_day_without_a_knee_refuses_the_run(self):
         found = lab_scenario("reliaburger", "slow-checkout-pool")
         world = fake_shop.World.create(self.directory / "world.json", "pool", T0)
