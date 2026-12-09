@@ -663,6 +663,22 @@ address, exec, port-forward) and on Studio time; this plan doesn't set a date.
     **Recommendation: (a).** `unhealthy` read as "about to be restarted"
     until now, and it won't mean that any more.
 
+## Decided
+
+The maintainer decided on 9 December 2026, about 07:15 GMT: "All recommended."
+
+1. One check or three: **(a)** for 0.4.0.
+2. How a probe's kind is written: **(a)**.
+3. When a failing check restarts the instance: **(b)**, after `restart_after = 60` seconds not ready, with `restart = false` to opt out.
+4. The startup window: **(b) and (i)**: 300 s, then give up and mark the instance `Failed`.
+5. `[deploy] health_timeout`: **(c)**, kept as an override; when unset, the deploy waits up to `startup_timeout`.
+6. An implicit readiness check for apps with a `port` and no `[health]`: **(a)**, a TCP connect on the port.
+7. Exec probe limits: **(a) and (i)**: at most 4 concurrent exec probes per node, and a 5 s minimum interval, revisited with the soak lane's numbers.
+8. Exec probes on the process runtime in 0.4.0: **(a)**, allowed, with the probe's binary held to `allowed_binaries`.
+9. The autoscaler and starting instances: **(a)**, in group 5.
+10. Every replica not ready: **(a)** for 0.4.0, with a `wtf` finding.
+11. State names: **(a)**.
+
 ## Sources
 
 - Issue [#634](https://github.com/reliaburger/reliaburger/issues/634) and its
