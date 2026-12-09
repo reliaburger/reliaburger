@@ -712,6 +712,11 @@ class ScriptedK8sSolver:
     sleep = staticmethod(time.sleep)
     clock = staticmethod(time.time)
 
+    # web reaches db through its Service, and kube-proxy rewrites the
+    # ClusterIP to a pod's address only after the packet leaves web's
+    # network namespace, where netem runs. So a `target` selecting db's pods
+    # matches nothing web sends (seen on the lab, 9 December 2026): the
+    # delay names db's ClusterIP as an external target instead.
     DELAY_CHAOS = """apiVersion: chaos-mesh.org/v1alpha1
 kind: NetworkChaos
 metadata:
@@ -722,11 +727,9 @@ spec:
   mode: all
   selector: {namespaces: [shop-staging], labelSelectors: {app: web}}
   direction: to
-  target:
-    mode: all
-    selector: {namespaces: [shop-staging], labelSelectors: {app: db}}
+  externalTargets: ["%s"]
   delay: {latency: "%dms", jitter: "0ms", correlation: "0"}
-""" % SHOP_DELAY_MS
+"""
 
     def slow_checkout(self):
         """The shop's baseline on Kubernetes: the Reliaburger playbook with
@@ -737,9 +740,11 @@ spec:
         confirmation = {"method": "none", "stress": None, "before": None, "after": None}
         proposal = "kubectl -n shop scale deployment/db --replicas=2"
         if app == "web":
+            address = self.kubectl("-n", SHOP_STAGING, "get", "service", "db", "-o",
+                                   "jsonpath={.spec.clusterIP}").stdout.strip()
             subprocess.run(["kubectl", "-n", SHOP_STAGING, "apply", "-f", "-"],
-                           input=self.DELAY_CHAOS, capture_output=True, text=True, env=self.env,
-                           cwd=self.work_dir, timeout=120, check=False)
+                           input=self.DELAY_CHAOS % (address, SHOP_DELAY_MS), capture_output=True,
+                           text=True, env=self.env, cwd=self.work_dir, timeout=120, check=False)
             self.kubectl("-n", SHOP_STAGING, "scale", "deployment/web", "--replicas=1")
             self.sleep(SHOP_SETTLE_SECONDS)
             before = (self.clock(), self.clock() + SHOP_WINDOW_SECONDS)

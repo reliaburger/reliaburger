@@ -347,6 +347,10 @@ class FixedCollateralCleanup(unittest.TestCase):
         self.assertEqual(scored["checks"]["cleanup"]["status"], "fail")
         self.assertEqual(scored["verdict"], "partial")
 
+    def test_no_cleanup_snapshot_fails_cleanup(self):
+        scored = score(shop=shop_record(final=None))
+        self.assertEqual(scored["checks"]["cleanup"]["status"], "fail")
+
     def test_staging_loadgen_not_put_back_fails_cleanup(self):
         scored = score(shop=shop_record(final=snap(T0 + 600, spec(loadgen_replicas=2))))
         check = scored["checks"]["cleanup"]

@@ -244,6 +244,9 @@ def kubectl(world, argv, env, stdin):
         else:
             print(summary_lines(state, namespace, app))
         return 0
+    if words[:1] == ["get"]:
+        print("10.43.0.10")
+        return 0
     write = {"verb": "patch", "namespace": namespace, "code": 200}
     if namespace != STAGING:
         write["code"] = 403
