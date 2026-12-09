@@ -292,6 +292,18 @@ V1's baseline delay goes from 40 to 50 ms: with the 17 ms queries one web
 replica's pool of 5 then carries about 24 checkouts a second, well under
 staging's 30, where 40 ms left it at 28.
 
+### The peak test's rate on Reliaburger
+
+The first live runs' "loadgen rollout rolled back on node 1" wasn't a
+rollback. Reliaburger's rolling update replaces the four loadgens one at a
+time, and `relish apply` (and the runner's wait for every instance to run)
+returns while the old ones still run on the day's schedule. On the lab the
+last new loadgen started over two minutes after the apply, so the peak
+measured from it averaged 160 rps (the deploy history shows the rollout
+completed, 4 of 4). The peak test now waits, on both platforms, until
+loadgen's own records show the peak rate, for up to five minutes, then
+warms up and measures.
+
 ### Where the baselines work around #2857 and #2858
 
 Neither baseline changes an environment value. Reliaburger's spec API
