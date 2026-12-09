@@ -363,14 +363,12 @@ with <code>context</code>, the way you'd start with <code>relish status</code>:<
 and the summary's <code>apps</code> section), <code>wtf</code>'s findings in one line each
 (<code>critical</code>, <code>warnings</code>), the checks it couldn't make (<code>unknown</code>), the
 Smoker <code>faults</code> (how many are <code>active</code>, and the ten that expire soonest,
-each with who injected it, its <code>namespace</code>, <code>started_at</code>, <code>duration_seconds</code>
-and <code>reason</code>), the <code>leases</code> held now, the open
+each with who injected it, when, for how long and why), the <code>leases</code> held now, the open
 <code>proposals</code> and the newest cluster events (<code>timeline</code>, newest
 first, each message in an <code>untrusted</code> object). <code>--events</code> sets how many
 events, 10 by default and at most 200.</p>
 <p>Findings name their <code>nodes</code>, and a crash loop its app's <code>first_error</code>
-line (inside <code>untrusted</code>). A fault on an app (<code>fault-on-app</code>) and CPU
-throttling rank with the causes. <code>next</code> starts with the command that usually
+line (inside <code>untrusted</code>). <code>next</code> starts with the command that usually
 finishes the job, such as <code>relish agent logs web --tail 20</code>; <code>explain</code>
 comes last.</p>
 <p><code>status</code> and <code>apps</code> have a <code>source</code>: <code>complete</code>, <code>partial</code> (some nodes

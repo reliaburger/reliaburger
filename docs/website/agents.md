@@ -357,15 +357,13 @@ relish agent context
 and the summary's `apps` section), `wtf`'s findings in one line each
 (`critical`, `warnings`), the checks it couldn't make (`unknown`), the
 Smoker `faults` (how many are `active`, and the ten that expire soonest,
-each with who injected it, its `namespace`, `started_at`, `duration_seconds`
-and `reason`), the `leases` held now, the open
+each with who injected it, when, for how long and why), the `leases` held now, the open
 `proposals` and the newest cluster events (`timeline`, newest
 first, each message in an `untrusted` object). `--events` sets how many
 events, 10 by default and at most 200.
 
 Findings name their `nodes`, and a crash loop its app's `first_error`
-line (inside `untrusted`). A fault on an app (`fault-on-app`) and CPU
-throttling rank with the causes. `next` starts with the command that usually
+line (inside `untrusted`). `next` starts with the command that usually
 finishes the job, such as `relish agent logs web --tail 20`; `explain`
 comes last.
 
