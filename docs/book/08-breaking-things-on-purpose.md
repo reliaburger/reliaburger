@@ -86,6 +86,42 @@ Each door leaves a mark in the audit log, too. A clear is someone's request, so 
 
 The registry is wrapped in `Arc<tokio::sync::Mutex<FaultRegistry>>` because the agent event loop and the expiry background task both need access. We use `tokio::sync::Mutex`, not `std::sync::Mutex`. In async code, a standard mutex can block the tokio runtime if the lock is held across an `.await` point. The tokio mutex yields instead.
 
+### When, and why?
+
+Picture an agent, or a person, coming to a cluster at three in the morning. Checkout is slow, and `relish fault list` shows a 200 ms delay on `checkout` with 47 minutes left. Is that tonight's game day, or something somebody forgot last Tuesday? For a long time the list couldn't say. It had the fault's id, type, target and remaining seconds, and the when and why lived only in the `fault.injected` event. The events ring keeps the last 1,024 events, and on a busy node a fault outlives its event within the hour.
+
+So the fault carries them itself. `FaultRule` already had `duration_ns` and the caller's `reason`; what it lacked was a start time anyone could read. `activated_at_ns` is the monotonic clock, which counts from boot (it has to, since the eBPF programs compare against `bpf_ktime_get_ns()`), and "41,023 seconds after boot" means nothing to a person. So `FaultRule::new` also reads the wall clock:
+
+```rust
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
+}
+```
+
+`SystemTime` is Rust's wall clock and `Instant` its monotonic one, and the type system keeps them apart: you can't subtract an `Instant` from a `SystemTime`. `duration_since` returns a `Result`, because a clock set before 1970 would make the answer negative, and a `Duration` can't be. We map that to zero. The monotonic clock still decides when the fault expires; the wall clock is only for showing.
+
+`FaultSummary`, what the list API returns, gains three fields:
+
+```rust
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub started_at_unix_secs: Option<u64>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub duration_secs: Option<u64>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub reason: Option<String>,
+```
+
+`#[serde(default)]` lets a summary without them still deserialise (to `None`), and `skip_serializing_if` leaves them out of the JSON rather than writing `null`. The summary already had the target's `namespace`, so the table now shows it too. In `From<&FaultRule>`, `(rule.started_at_unix_secs > 0).then_some(rule.started_at_unix_secs)` turns the zero a broken clock gives into `None`: `bool::then_some(value)` is `Some(value)` when the bool is true and `None` otherwise.
+
+Does that need a compatibility bump? The registry is in memory, never on disk and never in Raft, and `FaultSummary` crosses the wire only as the JSON of the fault list and of a routed injection, which ignores fields it doesn't know. The one fault type in Raft, the node-fault reservation, holds a `FaultRequest`, and that already had its `reason`. So no.
+
+The reason gets a cap, 256 characters, because it now rides in every fault listing, in the audit record and, for a node fault, in the council's reservation. `check_fault_reason` counts with `reason.chars().count()`, not `reason.len()`: `len()` is the length in bytes of the UTF-8 encoding, so "é" is two, and a byte cap would give someone writing in Polish or Japanese a shorter limit than someone writing in English. The CLI checks it while parsing (`#[arg(long, value_parser = parse_reason)]`, so clap reports a long reason the way it reports a malformed number), the API checks it before routing anything, and `apply_fault_locally` checks it again for a fault a peer forwarded. A scenario step's description becomes its fault's reason, so a scenario with a longer description is refused before its first step runs.
+
+`a_fault_keeps_its_start_and_reason_after_the_events_ring_wraps` is the test the whole change exists for. It injects a fault, records 1,025 more events so the injection falls off the ring, checks that it has, and then reads the fault list and finds the start time, duration, reason and namespace still there.
+
 ## Process faults: the easy ones
 
 The simplest faults are process signals.

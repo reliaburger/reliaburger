@@ -3696,6 +3696,7 @@ fn test_agent_with_grill() -> (
 async fn cluster_nodes_list_down_members_gossip_no_longer_publishes() {
     let (agent, _, _) = test_cluster_fault_agent().await;
     let status = |name: &str, state: &str| NodeStatus {
+        unreachable_since_unix_ms: None,
         node_id: name.to_string(),
         address: "127.0.0.1:7946".to_string(),
         api_address: None,
@@ -3733,6 +3734,7 @@ async fn cluster_nodes_prefer_gossips_live_entry_over_a_remembered_one() {
         cluster.membership_rx = membership_rx;
     }
     let remembered = NodeStatus {
+        unreachable_since_unix_ms: None,
         node_id: "back".to_string(),
         address: "127.0.0.1:7946".to_string(),
         api_address: None,
@@ -10481,6 +10483,7 @@ fn tail_lines_no_trailing_newline() {
 #[test]
 fn node_status_serialisation_round_trip() {
     let status = NodeStatus {
+        unreachable_since_unix_ms: None,
         node_id: "node-1".to_string(),
         address: "192.168.1.1:9116".to_string(),
         api_address: None,

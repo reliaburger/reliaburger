@@ -1195,6 +1195,110 @@ async fn a_clear_answers_within_its_budget_when_the_agent_is_busy() {
     );
 }
 
+/// A fault's start time and reason come from its own record, so they're
+/// still listed once its `fault.injected` event has left the events ring
+/// (#2843).
+#[tokio::test]
+async fn a_fault_keeps_its_start_and_reason_after_the_events_ring_wraps() {
+    let (token, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Deployer);
+    let events = Arc::new(RwLock::new(crate::bun::events::EventStore::new()));
+    let (app, shutdown) = setup_with_auth_readiness_leases_and_events(
+        vec![token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        workload_fault_static_capabilities(),
+        None,
+        Some(Arc::clone(&events)),
+    )
+    .await;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(
+        post_status(
+            app.clone(),
+            "/v1/fault",
+            &plaintext,
+            &workload_fault_body(true, "alice")
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    {
+        let mut ring = events.write().await;
+        for index in 0..crate::bun::events::EVENT_BUFFER_CAP + 1 {
+            ring.record(
+                before,
+                crate::bun::events::EventKind::Restart,
+                crate::bun::events::EventSeverity::Info,
+                None,
+                None,
+                None,
+                format!("busy node event {index}"),
+            );
+        }
+    }
+    let ring = events
+        .read()
+        .await
+        .recent(crate::bun::events::EVENT_BUFFER_CAP, None, None);
+    assert!(
+        ring.iter()
+            .all(|event| event.action.as_deref() != Some("fault.injected")),
+        "the ring has wrapped past the injection"
+    );
+
+    let (status, body) = get_authenticated(app, "/v1/fault", &plaintext).await;
+    assert_eq!(status, StatusCode::OK);
+    let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(faults.len(), 1);
+    let started = faults[0].started_at_unix_secs.expect("a start time");
+    assert!(started >= before, "{started} < {before}");
+    assert_eq!(faults[0].duration_secs, Some(30));
+    assert_eq!(
+        faults[0].reason.as_deref(),
+        Some("fault authorisation test")
+    );
+    assert_eq!(faults[0].namespace.as_deref(), Some("default"));
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_fault_reason_over_the_cap_is_refused() {
+    let (token, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Deployer);
+    let (app, shutdown) = setup_with_auth_readiness_and_leases(
+        vec![token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        workload_fault_static_capabilities(),
+        None,
+    )
+    .await;
+    let mut request: crate::smoker::types::FaultRequest =
+        serde_json::from_str(&workload_fault_body(true, "alice")).unwrap();
+    request.reason = Some("x".repeat(crate::smoker::types::MAX_FAULT_REASON_CHARS + 1));
+    let (status, body) = post_authenticated(
+        app.clone(),
+        "/v1/fault",
+        &plaintext,
+        &serde_json::to_string(&request).unwrap(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        String::from_utf8_lossy(&body).contains("at most 256 characters"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let (_, body) = get_authenticated(app, "/v1/fault", &plaintext).await;
+    let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_slice(&body).unwrap();
+    assert!(faults.is_empty(), "nothing was injected");
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn injected_and_cleared_faults_emit_authenticated_structured_audit_events() {
     let (token, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Deployer);
@@ -7687,6 +7791,56 @@ async fn a_member_back_from_down_counts_as_newly_joined() {
     );
 }
 
+/// #2826: a member is unreachable from the first refresh that finds it
+/// suspect; going on to dead doesn't restart the clock, being reaped keeps
+/// it, and coming back alive clears it.
+#[tokio::test]
+async fn a_member_is_unreachable_since_it_was_first_seen_not_alive() {
+    use crate::mustard::state::NodeState::{Alive, Dead, Suspect};
+    let known = KnownMembers::default();
+    let start = std::time::Instant::now();
+    let at = |seconds| start + std::time::Duration::from_secs(seconds);
+    let none = Default::default();
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Alive)],
+            &none,
+            at(0),
+        )
+        .await;
+    assert!(known.unreachable_since().await.is_empty());
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Suspect)],
+            &none,
+            at(10),
+        )
+        .await;
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Dead)],
+            &none,
+            at(20),
+        )
+        .await;
+    // Gossip reaps it: it's remembered as dead, still since the suspicion.
+    known
+        .refresh(vec![roster_member("w1", Alive)], &none, at(80))
+        .await;
+    assert_eq!(
+        known.unreachable_since().await,
+        [(crate::meat::NodeId::new("w2"), at(10))]
+    );
+    known
+        .refresh(
+            vec![roster_member("w1", Alive), roster_member("w2", Alive)],
+            &none,
+            at(90),
+        )
+        .await;
+    assert!(known.unreachable_since().await.is_empty());
+}
+
 /// #1499: `relish logs-export` copies a node's archive to the operator's
 /// machine through these two routes. The listing names each Parquet file
 /// with its size and SHA-256, the file route serves those exact bytes, and
@@ -9372,6 +9526,48 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
     assert_eq!(homes(&retired)[0].1, ["node-1".to_string()]);
 }
 
+/// #2835: `ledger` is pinned to node-3, which gossip calls dead. Its
+/// replica may still run there, so the dashboard calls it unknown and
+/// names the node it was last on, as the summary does, not down.
+#[test]
+fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
+    let ledger = crate::bun::diagnostics::DesiredAppEvidence {
+        owner: None,
+        app: "ledger".into(),
+        namespace: "default".into(),
+        desired_replicas: 1,
+        scheduled_replicas: 0,
+        placements: std::collections::BTreeMap::from([("node-3".to_string(), 1)]),
+        service_port: None,
+        blocked: None,
+        volume_home_away: None,
+        unschedulable: Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        }),
+        rollout_failed: None,
+        volume_homes: Vec::new(),
+    };
+    let unreachable =
+        std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
+    let rows = statuses_to_dashboard_apps(&[], std::slice::from_ref(&ledger), &unreachable);
+    assert_eq!(rows[0].state, "unknown");
+    assert_eq!(
+        rows[0].unseen,
+        [crate::bun::summary::UnseenReplicas {
+            node: "node-3".to_string(),
+            replicas: 1,
+            since_unix_ms: Some(1_800_000_000_000),
+        }]
+    );
+
+    // Placed on a node that's alive and not running there, it's down.
+    let rows = statuses_to_dashboard_apps(&[], &[ledger], &Default::default());
+    assert_eq!(rows[0].state, "down");
+    assert!(rows[0].unseen.is_empty());
+}
+
 #[test]
 fn dashboard_states_come_from_the_shared_app_rollup() {
     let mut running: InstanceStatus = serde_json::from_value(serde_json::json!({
@@ -9412,7 +9608,11 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             volume_homes: Vec::new(),
         },
     ];
-    let rows = statuses_to_dashboard_apps(&[running.clone(), failed.clone()], &desired);
+    let rows = statuses_to_dashboard_apps(
+        &[running.clone(), failed.clone()],
+        &desired,
+        &Default::default(),
+    );
     let web = rows.iter().find(|row| row.name == "web").unwrap();
     assert_eq!((web.instances_running, web.instances_desired), (1, 3));
     assert_eq!(web.state, "degraded", "the word relish apps and status use");
@@ -9428,7 +9628,11 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     second.id = "web-2".into();
     let mut third = running.clone();
     third.id = "web-3".into();
-    let rows = statuses_to_dashboard_apps(&[running.clone(), second, third, failed], &desired);
+    let rows = statuses_to_dashboard_apps(
+        &[running.clone(), second, third, failed],
+        &desired,
+        &Default::default(),
+    );
     assert_eq!(
         rows.iter().find(|row| row.name == "web").unwrap().state,
         "running"
@@ -9437,7 +9641,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     // An app that wants no replicas is stopped.
     let mut stopped = desired.clone();
     stopped[1].desired_replicas = 0;
-    let rows = statuses_to_dashboard_apps(&[running.clone()], &stopped);
+    let rows = statuses_to_dashboard_apps(&[running.clone()], &stopped, &Default::default());
     assert_eq!(
         rows.iter().find(|row| row.name == "pending").unwrap().state,
         "stopped"
@@ -9451,14 +9655,14 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
         current: 1,
         limit: 1,
     });
-    let rows = statuses_to_dashboard_apps(&[running.clone()], &quota_blocked);
+    let rows = statuses_to_dashboard_apps(&[running.clone()], &quota_blocked, &Default::default());
     assert_eq!(
         rows.iter().find(|row| row.name == "pending").unwrap().state,
         "down"
     );
 
     running.state = "stopped".into();
-    let rows = statuses_to_dashboard_apps(&[running], &desired);
+    let rows = statuses_to_dashboard_apps(&[running], &desired, &Default::default());
     assert_eq!(
         rows.iter()
             .find(|row| row.name == "web")
@@ -9833,6 +10037,7 @@ async fn nodes_endpoint_advertises_only_resolved_peer_api_addresses() {
                 ["one", "guessed", "unknown"]
                     .into_iter()
                     .map(|id| super::super::agent::NodeStatus {
+                        unreachable_since_unix_ms: None,
                         node_id: id.to_string(),
                         address: "127.0.0.1:7946".to_string(),
                         api_address: None,
@@ -10941,6 +11146,67 @@ async fn the_chart_endpoint_draws_a_histogram_as_mean_latency() {
     let chart: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(chart["timestamps"], serde_json::json!([now - 10]));
     assert_eq!(chart["series"][0]["values"], serde_json::json!([0.05]));
+    shutdown.cancel();
+}
+
+/// #2847: the dashboard's throttling chart is computed at query time from
+/// the two stored period counters: 100 x rate(throttled) / rate(periods).
+#[tokio::test]
+async fn the_chart_endpoint_draws_one_counter_as_a_percent_of_another() {
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let (app, shutdown, _dir) = test_setup_with_timed_metrics(&[
+        (
+            "process_cpu_periods_total",
+            "default/web",
+            "web-0",
+            now - 20,
+            1000.0,
+        ),
+        (
+            "process_cpu_periods_total",
+            "default/web",
+            "web-0",
+            now - 10,
+            1100.0,
+        ),
+        (
+            "process_cpu_throttled_periods_total",
+            "default/web",
+            "web-0",
+            now - 20,
+            300.0,
+        ),
+        (
+            "process_cpu_throttled_periods_total",
+            "default/web",
+            "web-0",
+            now - 10,
+            338.0,
+        ),
+    ])
+    .await;
+    let (status, body) = get(
+        app.clone(),
+        "/v1/metrics/app/web/default/chart?name=process_cpu_throttled_periods_total\
+         &kind=percent&over=process_cpu_periods_total",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let chart: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        chart["timestamps"],
+        serde_json::json!([now - 10]),
+        "{chart}"
+    );
+    assert_eq!(chart["series"][0]["values"], serde_json::json!([38.0]));
+
+    // A percent of nothing is a bad request, not an empty chart.
+    let (status, _) = get(
+        app,
+        "/v1/metrics/app/web/default/chart?name=process_cpu_throttled_periods_total&kind=percent",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     shutdown.cancel();
 }
 

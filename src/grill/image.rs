@@ -2789,8 +2789,17 @@ mod tests {
     }
 
     fn create_test_layer_with_dirs(path: &Path, dirs: &[&str], files: &[(&str, &[u8])]) {
+        create_test_layer_compressed(path, dirs, files, flate2::Compression::fast());
+    }
+
+    fn create_test_layer_compressed(
+        path: &Path,
+        dirs: &[&str],
+        files: &[(&str, &[u8])],
+        compression: flate2::Compression,
+    ) {
         let file = std::fs::File::create(path).unwrap();
-        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let encoder = flate2::write::GzEncoder::new(file, compression);
         let mut tar = tar::Builder::new(encoder);
 
         for dir in dirs {
@@ -2928,16 +2937,24 @@ mod tests {
         remaining: Arc<AtomicUsize>,
         delay: std::time::Duration,
         received: Arc<tokio::sync::Notify>,
-        /// Send the body in [`TRICKLE_PIECES`] pieces this far apart,
-        /// instead of the fault's status.
+        /// Send the body in pieces of [`LAYER_WRITE_BATCH`] bytes this far
+        /// apart, instead of the fault's status. The fixture pads the layer
+        /// so that it arrives in [`TRICKLE_PIECES`] pieces.
         trickle: Option<std::time::Duration>,
+        /// How many of the trickle's gaps the server has started waiting
+        /// out: the gap's timer is armed, so advancing the clock ends it.
+        gaps_started: Arc<AtomicUsize>,
         /// A disconnect sends a true prefix of the body, and the layer
         /// honours `Range: bytes=N-` requests, as a CDN-backed registry does.
         resumable: bool,
     }
 
-    /// How many pieces a trickled body arrives in.
-    const TRICKLE_PIECES: usize = 5;
+    /// How many pieces a trickled body arrives in. Each piece but the last
+    /// fills the puller's write batch, so the puller writes each one to its
+    /// upload file as it arrives: the test sees the piece was received.
+    const TRICKLE_PIECES: usize = 6;
+
+    use super::super::oci_pull::LAYER_WRITE_BATCH;
 
     fn registry_fault(
         layer: bool,
@@ -2958,6 +2975,7 @@ mod tests {
             delay: std::time::Duration::ZERO,
             received: Arc::new(tokio::sync::Notify::new()),
             trickle: None,
+            gaps_started: Arc::new(AtomicUsize::new(0)),
             resumable: false,
         }
     }
@@ -3068,17 +3086,23 @@ mod tests {
                     RegistryFaultTarget::Configuration => state.config.clone(),
                 };
                 let length = body.len();
-                let piece = length.div_ceil(TRICKLE_PIECES);
                 let pieces: Vec<axum::body::Bytes> = body
-                    .chunks(piece)
+                    .chunks(LAYER_WRITE_BATCH)
                     .map(axum::body::Bytes::copy_from_slice)
                     .collect();
+                let gaps_started = Arc::clone(&fault.gaps_started);
                 let stream = futures_util::stream::iter(pieces.into_iter().enumerate()).then(
-                    move |(index, piece)| async move {
-                        if index > 0 {
-                            tokio::time::sleep(gap).await;
+                    move |(index, piece)| {
+                        let gaps_started = Arc::clone(&gaps_started);
+                        async move {
+                            if index > 0 {
+                                // The sleep's timer is armed in this same poll.
+                                let sleep = tokio::time::sleep(gap);
+                                gaps_started.fetch_add(1, Ordering::SeqCst);
+                                sleep.await;
+                            }
+                            Ok::<_, std::io::Error>(piece)
                         }
-                        Ok::<_, std::io::Error>(piece)
                     },
                 );
                 return Response::builder()
@@ -3199,12 +3223,33 @@ mod tests {
     ) -> RegistryFixture {
         let dir = tempfile::tempdir().unwrap();
         let layer_path = dir.path().join("layer.tar.gz");
-        create_test_layer_with_dirs(
-            &layer_path,
-            &["bin/", "etc/"],
-            &[("bin/sh", b"fixture shell"), ("etc/os-release", b"fixture")],
-        );
+        let trickled = fault.as_ref().is_some_and(|fault| fault.trickle.is_some());
+        if trickled {
+            // Uncompressed padding, so that the layer arrives in
+            // TRICKLE_PIECES pieces of the puller's write batch, the last
+            // one about half full.
+            let padding = vec![0; (TRICKLE_PIECES - 1) * LAYER_WRITE_BATCH + LAYER_WRITE_BATCH / 2];
+            create_test_layer_compressed(
+                &layer_path,
+                &["bin/", "etc/"],
+                &[
+                    ("bin/sh", b"fixture shell"),
+                    ("etc/os-release", b"fixture"),
+                    ("padding", &padding),
+                ],
+                flate2::Compression::none(),
+            );
+        } else {
+            create_test_layer_with_dirs(
+                &layer_path,
+                &["bin/", "etc/"],
+                &[("bin/sh", b"fixture shell"), ("etc/os-release", b"fixture")],
+            );
+        }
         let mut layer = std::fs::read(layer_path).unwrap();
+        if trickled {
+            assert_eq!(layer.len().div_ceil(LAYER_WRITE_BATCH), TRICKLE_PIECES);
+        }
         let mut layer_media_type = "application/vnd.oci.image.layer.v1.tar+gzip";
         if matches!(integrity, Some(RegistryIntegrityCase::ZstdLayer)) {
             let mut tar = Vec::new();
@@ -4150,24 +4195,65 @@ mod tests {
 
     /// Let a trickled layer arrive one piece at a time, each gap inside the
     /// idle deadline but all of them past the old 120 s ceiling on a whole
-    /// attempt, then return to real time.
-    async fn trickle_past_the_old_attempt_ceiling(received: &tokio::sync::Notify) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), received.notified())
-            .await
-            .unwrap();
-        // One advance per piece, the first included: hyper may hold the
-        // first piece until the stream is polled again.
-        for _ in 0..TRICKLE_PIECES {
+    /// attempt. The paused clock moves on only once the puller has written
+    /// the last piece to its upload file and the server is waiting out the
+    /// next gap, so a slow host can't make a gap look longer to the puller
+    /// than it was (#2801).
+    async fn trickle_past_the_old_attempt_ceiling(fault: &RegistryFault, store_root: &Path) {
+        use super::super::oci_pull::LAYER_IDLE;
+        const OLD_ATTEMPT_CEILING: std::time::Duration = std::time::Duration::from_secs(120);
+        let gaps = TRICKLE_PIECES - 1;
+        assert!(TRICKLE_GAP < LAYER_IDLE);
+        assert!(TRICKLE_GAP * gaps as u32 > OLD_ATTEMPT_CEILING);
+        for gap in 1..=gaps {
+            let written = (gap * LAYER_WRITE_BATCH) as u64;
+            let hang_guard = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while fault.gaps_started.load(Ordering::SeqCst) < gap
+                || uploaded_bytes(store_root) < written
+            {
+                assert!(
+                    std::time::Instant::now() < hang_guard,
+                    "piece {gap} of {TRICKLE_PIECES} never reached the upload file: \
+                     {} bytes written, {} gaps started",
+                    uploaded_bytes(store_root),
+                    fault.gaps_started.load(Ordering::SeqCst)
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
             tokio::time::pause();
             tokio::time::advance(TRICKLE_GAP).await;
             tokio::time::resume();
-            // Real time for the piece to cross the socket before the next gap.
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 
+    /// The bytes in every blob store upload file under `root`.
+    fn uploaded_bytes(root: &Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return 0;
+        };
+        let mut total = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.file_name().is_some_and(|name| name == "uploads") {
+                total += std::fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|upload| upload.metadata().ok())
+                    .map(|metadata| metadata.len())
+                    .sum::<u64>();
+            } else {
+                total += uploaded_bytes(&path);
+            }
+        }
+        total
+    }
+
     /// 40 s between pieces: inside the 60 s idle deadline, and the five
-    /// advances take 200 s, past the 120 s a whole attempt used to get.
+    /// gaps take 200 s, past the 120 s a whole attempt used to get.
     const TRICKLE_GAP: std::time::Duration = std::time::Duration::from_secs(40);
 
     /// #2424: a slow layer that keeps arriving is not abandoned and
@@ -4176,13 +4262,13 @@ mod tests {
     async fn a_layer_that_keeps_arriving_past_the_attempt_deadline_is_not_abandoned() {
         let mut fault = registry_fault(true, StatusCode::OK, "UNUSED", 1);
         fault.trickle = Some(TRICKLE_GAP);
-        let received = fault.received.clone();
+        let probe = fault.clone();
         let fixture = start_registry_fixture_with_fault(Some(fault)).await;
         let directory = tempfile::tempdir().unwrap();
         let store = ImageStore::new(directory.path().to_path_buf());
         let reference = fixture.reference.clone();
         let pull = tokio::spawn(async move { store.pull_and_unpack(&reference).await });
-        trickle_past_the_old_attempt_ceiling(&received).await;
+        trickle_past_the_old_attempt_ceiling(&probe, directory.path()).await;
         let pulled = tokio::time::timeout(std::time::Duration::from_secs(30), pull)
             .await
             .expect("the pull never completed")
@@ -4201,7 +4287,7 @@ mod tests {
         use crate::pickle::upstream::UpstreamRegistry;
         let mut fault = registry_fault(true, StatusCode::OK, "UNUSED", 1);
         fault.trickle = Some(TRICKLE_GAP);
-        let received = fault.received.clone();
+        let probe = fault.clone();
         let fixture = start_registry_fixture_with_fault(Some(fault)).await;
         let upstream = crate::pickle::upstream::OciUpstream::insecure_http(Default::default());
         let reference = ImageReference::parse(&fixture.reference).unwrap();
@@ -4213,7 +4299,7 @@ mod tests {
             let layer = layer.clone();
             tokio::spawn(async move { upstream.store_blob(&reference, &layer, &store).await })
         };
-        trickle_past_the_old_attempt_ceiling(&received).await;
+        trickle_past_the_old_attempt_ceiling(&probe, directory.path()).await;
         tokio::time::timeout(std::time::Duration::from_secs(30), read)
             .await
             .expect("the read never completed")

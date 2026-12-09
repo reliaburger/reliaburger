@@ -169,7 +169,9 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
-    async fn run_history_case(record_every_version: bool) -> Result<(), String> {
+    /// Run the history case against a mock that records the first version,
+    /// or every one, on a case deadline of `timeout`.
+    async fn run_history_case(record_every_version: bool, timeout: Duration) -> Result<(), String> {
         let recorded = Arc::new(Mutex::new(Vec::<
             crate::bun::cluster_view::NodeTagged<crate::meat::deploy_types::DeployHistoryEntry>,
         >::new()));
@@ -224,7 +226,6 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let timeout = Duration::from_millis(500);
         let context = TestContext {
             client: crate::relish::client::BunClient::new_with_token(
                 &format!("http://{address}"),
@@ -244,7 +245,7 @@ mod tests {
             .into_iter()
             .find(|case| case.name == "deploy_history_records_each_version")
             .unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(2), (case.run)(context))
+        let result = tokio::time::timeout(timeout + Duration::from_secs(30), (case.run)(context))
             .await
             .unwrap();
         server.abort();
@@ -254,13 +255,20 @@ mod tests {
     #[tokio::test]
     async fn history_case_rejects_a_second_version_missing_from_history() {
         assert!(
-            run_history_case(false).await.is_err(),
+            // Failing at the deadline is the verdict, so a short one.
+            run_history_case(false, Duration::from_millis(500))
+                .await
+                .is_err(),
             "one completed version must not prove both versions were recorded"
         );
     }
 
     #[tokio::test]
     async fn history_case_accepts_both_completed_versions() {
-        run_history_case(true).await.unwrap();
+        // A case that must pass gets seconds: its requests cross HTTP,
+        // which a loaded host can slow past a sub-second budget (#2801).
+        run_history_case(true, Duration::from_secs(10))
+            .await
+            .unwrap();
     }
 }

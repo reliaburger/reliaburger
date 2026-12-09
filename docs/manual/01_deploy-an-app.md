@@ -563,11 +563,14 @@ The flags are `docker exec`'s and `kubectl exec`'s:
   interrupts what runs in the shell, not `relish`, and `exit` or Ctrl-D at an
   empty prompt ends the session. `relish` puts your terminal back however
   the session ends. `-t` needs your stdin to be a terminal.
-- `--instance` picks one instance by its full id, such as `default__web-1`
-  (see [instance names](#instance-names)). Unlike `relish port-forward`, it
-  doesn't take `web-1` or `1`. Without it, `relish exec` runs in an instance on the node you're connected
-  to when that node runs one, and otherwise on the lowest-named node that does,
-  so you don't need to know where the app runs.
+- `--instance` picks one instance by name (see [instance names](#instance-names)):
+  the whole id (`default__web-1`), the id without its namespace (`web-1`), or
+  just the ordinal (`1`), as `port-forward` takes them. Without it, `relish
+  exec` runs in an instance on the node you're connected to when that node
+  runs one, and otherwise on the lowest-named node that does, so you don't
+  need to know where the app runs. Either way it says where, on stderr, before
+  the command starts: `exec: default__web-1 on node-2`. Your stdout gets only
+  the command's output.
 
 `relish`'s own flags go before the app name. After it, `--` starts the
 command, and everything from there on is the command's. You can leave `--`
@@ -590,15 +593,22 @@ saying so.
 Output arrives while the command runs, so a session has no time limit of its
 own. Ask for `-o json` and you get the one-shot answer
 instead: the command runs once with no stdin and no terminal, for at most five
-minutes, and `relish` prints `{app, namespace, command, exit_code, output}`
-once it has exited. The output is at most 1 MiB, stdout first and then stderr;
-past that it's cut, and its last line reads `[output cut at 1 MiB]`. That's
-what an agent wants, so `-o json` with `-i` or `-t` is refused.
+minutes, and `relish` prints the agent envelope (`"command": "exec"`) once
+it has exited. A command that ran is an answer, whatever its exit code: `ok`
+is `true` and `data` is `{app, namespace, command, instance, node, exit_code,
+output}`, `instance` and `node` saying where it ran. When
+`relish` can't run it, `ok` is `false` and `error.code` says why:
+`not_found` (no running instance), `forbidden` (the token), `unreachable`,
+`usage` or `api` (the node couldn't start it). The output is at most 1 MiB,
+stdout first and then stderr; past that it's cut, and its last line reads
+`[output cut at 1 MiB]`. That's what an agent wants, so `-o json` with `-i`
+or `-t` is refused as a `usage` error, with the command to run instead in
+`hint`.
 
 When `relish exec` can't find a running instance on any node it reached, it
-says `no running instance of default/web was found on a reachable node`,
-whatever the reason: a typo, the wrong `--namespace`, a stopped app or a
-crashed one. `relish apps` (or `relish inspect web`) tells them apart. A
+says no running instance was found on any reachable node and points at
+`relish apps web --namespace default`, whatever the reason: a typo, the wrong `--namespace`, a stopped app or a crashed one.
+`relish apps` (or `relish inspect web`) tells them apart. A
 command that doesn't exist in the instance (`relish exec web
 nosuch`) prints `Error: No such file or directory (os error 2)` and exits
 `1`, which you can't tell from the command's own exit `1` by the code alone.

@@ -127,6 +127,13 @@ fn get_duration(d: &Option<String>) -> Result<Duration, RelishError> {
     }
 }
 
+/// Parse `--reason`, refusing one longer than a fault keeps
+/// ([`crate::smoker::types::MAX_FAULT_REASON_CHARS`]).
+pub fn parse_reason(reason: &str) -> Result<String, String> {
+    crate::smoker::types::check_fault_reason(Some(reason))?;
+    Ok(reason.to_string())
+}
+
 /// Flags shared by every fault subcommand for narrowing and annotating a
 /// fault. These were on `FaultRequest` all along but hardcoded `None`/`false`
 /// in the CLI; now they reach the wire.
@@ -143,8 +150,9 @@ pub struct FaultTargeting {
     /// Route the fault to a specific node (leader-mediated distribution).
     #[arg(long)]
     pub node: Option<String>,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = parse_reason)]
     pub reason: Option<String>,
     /// Override the node-percentage safety rail (the one rail designed to be
     /// overridable).
@@ -536,7 +544,8 @@ impl std::fmt::Display for FaultList {
     }
 }
 
-/// The `relish fault list` table.
+/// The `relish fault list` table. A fault's reason goes on its own line
+/// under the row, so a long one doesn't stretch every column.
 fn render_fault_list(faults: &[FaultSummary]) -> String {
     use std::fmt::Write as _;
 
@@ -544,8 +553,16 @@ fn render_fault_list(faults: &[FaultSummary]) -> String {
         return "No active faults\n".to_string();
     }
     let mut output = format!(
-        "{:<6} {:<22} {:<15} {:<22} {:<15} {:<10} INJECTED BY\n",
-        "ID", "TYPE", "NODE", "TARGET", "INSTANCE", "REMAINING"
+        "{:<6} {:<22} {:<15} {:<12} {:<22} {:<15} {:<20} {:<9} {:<10} INJECTED BY\n",
+        "ID",
+        "TYPE",
+        "NODE",
+        "NAMESPACE",
+        "TARGET",
+        "INSTANCE",
+        "STARTED (UTC)",
+        "DURATION",
+        "REMAINING"
     );
     for fault in faults {
         // Node faults have no service; their target is the node itself.
@@ -556,19 +573,37 @@ fn render_fault_list(faults: &[FaultSummary]) -> String {
         };
         let _ = writeln!(
             output,
-            "{:<6} {:<22} {:<15} {:<22} {:<15} {:<10} {}",
+            "{:<6} {:<22} {:<15} {:<12} {:<22} {:<15} {:<20} {:<9} {:<10} {}",
             fault.id,
             fault.fault_type,
             fault.node.as_deref().unwrap_or("-"),
+            fault.namespace.as_deref().unwrap_or("-"),
             target,
             match (&fault.target_instance, fault.task_index) {
                 (_, Some(index)) => format!("task {index}"),
                 (Some(instance), None) => instance.clone(),
                 (None, None) => "-".to_string(),
             },
+            fault
+                .started_at_unix_secs
+                .map_or_else(|| "-".to_string(), crate::relish::audit_cmd::format_time),
+            match fault.duration_secs {
+                // A kill is instantaneous: it asks for no duration.
+                None | Some(0) => "-".to_string(),
+                Some(secs) => crate::smoker::scenario::format_duration(Duration::from_secs(secs)),
+            },
             format!("{}s", fault.remaining_secs),
             fault.injected_by,
         );
+        if let Some(reason) = fault.reason.as_deref().filter(|reason| !reason.is_empty()) {
+            // One line per fault: a newline in the reason would start a
+            // row of its own.
+            let reason: String = reason
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let _ = writeln!(output, "       reason: {reason}");
+        }
     }
     let _ = writeln!(output, "\n{} active fault(s)", faults.len());
     output
@@ -758,7 +793,8 @@ struct StepResult {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 enum StepOutcome {
     /// The node activated it, as `relish fault list` would show it.
-    Injected { summary: FaultSummary },
+    // Boxed: a summary is far larger than the other variants.
+    Injected { summary: Box<FaultSummary> },
     /// The node refused it, or couldn't be asked.
     Failed { error: String },
 }
@@ -850,7 +886,9 @@ where
                         summary.id, summary.remaining_secs
                     );
                 }
-                StepOutcome::Injected { summary }
+                StepOutcome::Injected {
+                    summary: Box::new(summary),
+                }
             }
             Err(e) => {
                 if narrate {
@@ -945,10 +983,25 @@ mod tests {
             target_instance: None,
             target_node: Some(node.to_string()),
             remaining_secs: 0,
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
             injected_by: "ops".to_string(),
             node: Some(node.to_string()),
             routed: Vec::new(),
         }
+    }
+
+    /// `fault` with a start (2026-12-08 09:30:00 UTC), a duration and a
+    /// reason on two lines.
+    fn explained(mut fault: FaultSummary) -> FaultSummary {
+        fault.fault_type = "delay 200ms".to_string();
+        fault.namespace = Some("shop".to_string());
+        fault.started_at_unix_secs = Some(1_796_722_200);
+        fault.duration_secs = Some(5400);
+        fault.remaining_secs = 3000;
+        fault.reason = Some("game day:\ndoes checkout ride out a slow cache?".to_string());
+        fault
     }
 
     fn two_step_timeline() -> Vec<crate::smoker::scenario::TimelineEntry> {
@@ -1112,10 +1165,40 @@ mod tests {
     fn fault_list_shows_the_holding_node_and_the_target() {
         let mut node_fault = summary(4, "node-2", "");
         node_fault.fault_type = "node-kill".to_string();
+        node_fault.namespace = None;
         insta::assert_snapshot!(render_fault_list(&[
             summary(1, "node-1", "web"),
             node_fault
         ]));
+    }
+
+    /// A fault picked up later shows when it started, how long it was asked
+    /// to run, why, and in which namespace (#2843).
+    #[test]
+    fn fault_list_shows_when_and_why_a_fault_was_injected() {
+        insta::assert_snapshot!(render_fault_list(&[
+            explained(summary(2, "node-1", "checkout")),
+            summary(3, "node-2", "web"),
+        ]));
+    }
+
+    #[test]
+    fn fault_list_as_json_carries_the_start_duration_and_reason() {
+        let listing = crate::bun::api::ClusterFaultList {
+            faults: vec![explained(summary(2, "node-1", "checkout"))],
+            warnings: Vec::new(),
+        };
+        insta::assert_snapshot!(
+            crate::relish::output::format_output(&FaultList(listing), OutputFormat::Json).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_reason_longer_than_a_fault_keeps_is_refused() {
+        let longest = "x".repeat(crate::smoker::types::MAX_FAULT_REASON_CHARS);
+        assert_eq!(parse_reason(&longest).unwrap(), longest);
+        let error = parse_reason(&format!("{longest}x")).unwrap_err();
+        assert!(error.contains("at most 256 characters"), "{error}");
     }
 
     #[test]

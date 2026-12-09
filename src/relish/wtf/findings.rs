@@ -92,7 +92,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "node-dead",
         severities: CRITICAL,
-        meaning: "Mustard gossip marks the node dead or suspect: the cluster no longer counts it as alive",
+        meaning: "Mustard gossip marks the node dead or suspect: the cluster no longer counts it as alive. It names the apps it strands in `strands`, and their own findings name it as their `cause`",
         thresholds: &[],
     },
     FindingKind {
@@ -408,6 +408,12 @@ pub const FINDINGS: &[FindingKind] = &[
         id: "volume-home-away",
         severities: CRITICAL,
         meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "replicas-unknown",
+        severities: WARNING,
+        meaning: "an app's replicas are placed on a node gossip calls suspect or dead: they may still run, but nobody can see them",
         thresholds: &[],
     },
     FindingKind {

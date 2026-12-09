@@ -1151,8 +1151,11 @@ time-filtered record.
 
 **`relish path <app> --to <app|host> [--count N]`**
 
-End-to-end connectivity diagnosis. Relish finds a running source instance and
-calls `POST /v1/path` on that node. Bun runs only fixed probe scripts; request
+End-to-end connectivity diagnosis. Relish finds a node with a running source
+instance, by the rule `relish exec` and `relish port-forward` share (the node
+it's connected to when that node runs one, and otherwise the lowest-named node
+that does; `relish::node_choice`, #2682), and calls `POST /v1/path` on that
+node. Bun runs only fixed probe scripts; request
 values become positional arguments and never shell syntax. The source image
 must provide a POSIX `sh`, `nslookup` and `nc` for every observation to run.
 The response (schema version 2) contains five steps:
@@ -1242,6 +1245,38 @@ delta rather than ordinary CPU usage. JSON and YAML use a versioned report
 contract with separate `critical`, `warnings`, `unknown`, and `ok` lists.
 
 The key differentiator: `wtf` doesn't just enumerate problems. It correlates them with recent events, identifies likely root causes, and suggests specific remediation. For example, it links a crashlooping app to a recent deploy and shows the relevant log line, saving the operator from running `logs`, `events`, and `history` separately.
+
+Findings that share a cause say so rather than stand side by side (#2809).
+When a node is dead or suspect, every app finding that follows from it
+(`replicas-unknown`, `unschedulable`, `under-replicated`, `volume-home-away`,
+`no-backends` for an app with a placement on that node) keeps its id and
+gains a `cause`: the
+`node-dead` finding's id and resource, and a `relation` (`pinned` when the
+scheduler's reason is that no live node has the app's required labels,
+`no_other_placement` for any other reason, `volume_home`, or
+`awaiting_replacement` when the scheduler hasn't given up yet). Its details
+end with a sentence naming the node, and its suggestion starts with the
+node, except `replicas-unknown`'s (#2826), which name it already. The `node-dead` finding lists the apps in `strands`. Within each
+severity, a finding with a cause sorts after every finding without one, so
+the node outranks its symptoms. The pass (`src/relish/wtf/causes.rs`) runs
+after every check, over their findings, and reads the scheduler's
+`Unschedulable` value rather than its sentence. It sits outside
+`diagnose.rs` so each finding id stays in exactly one function there, which
+is how `relish agent explain` finds where an id is decided. `relish agent diagnose` carries `cause` and `strands` on each
+finding, gives a caused finding `relish nodes --unhealthy` as its first next
+step, and starts the answer's `next` with the node that causes the most.
+
+The agent answers that carry text an app wrote (`relish agent logs`,
+`timeline`, `context` and `diagnose`) replace its IP addresses after its
+secrets (#2810). One `Redactor` per answer maps each address to the name of
+the cluster node it belongs to (from `/v1/cluster/nodes`, gossip and API
+addresses; an address two nodes share isn't mapped) or to a per-answer alias,
+`ipv4-N` or `ipv6-N`. Loopback and unspecified addresses stay. Each answer
+reports a `redactions` map of rule to count: the secret rules, and
+`ipv4_address`, `ipv6_address` and `node_address`, as the report's manifest
+names them. The detector is the one `relish agent report` uses, so the
+two agree on what an address is. The human `relish logs` and `relish
+timeline` show addresses unchanged.
 
 `--app <app>` scopes the check to a single app for deeper, faster diagnosis. `--watch` runs continuously with 30-second refresh -- useful during deploys or incidents.
 
@@ -1349,11 +1384,19 @@ word a flag is still relish's (`relish exec web -i cat`); after `--`, or
 after that first word, everything belongs to the command. `--namespace`
 scopes the lookup.
 
-**Which instance.** `--instance NAME` names one. Without it, relish uses the
+**Which instance.** `--instance NAME` names one: its id, the id without its
+namespace (`web-0`) or the ordinal (`0`), matched by port-forward's
+`names_instance`. Without it, relish uses the
 node it's connected to when that node runs a running instance of the app,
-and otherwise the lowest-named node that does; that node picks any running
-instance of its own (#2682). The request carries the name either way, so the
-node runs it in exactly that instance or answers `404`.
+and otherwise the lowest-named node that does, and takes the lowest running
+instance id there (#2682). The request carries the name either way, so the
+node runs it in exactly that instance or answers `404`. A session prints
+`exec: INSTANCE on NODE` to stderr before it opens, so the line never lands in
+the command's stdout or in the raw-mode terminal; `-o json` carries `instance`
+and `node` in `data`. The node's name comes from the entry node's
+`GET /v1/version` (`node`), or from the node list for another node. When no
+reachable node runs a match, relish answers `404` itself, saying so and
+pointing at `relish apps APP --namespace NS`.
 
 **One-shot (`-o json`, and agents).** `POST /v1/exec/{app}/{namespace}` with
 `{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`

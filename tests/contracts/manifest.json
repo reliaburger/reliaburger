@@ -4300,6 +4300,19 @@
           ]
         },
         {
+          "id": "issue-2847-runc_a_cpu_limited_container_counts_throttled_periods",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_cpu_limited_container_counts_throttled_periods",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs",
+            "src/mayo/collector.rs",
+            "src/mayo/job_metrics.rs"
+          ]
+        },
+        {
           "id": "issue-2392-runc_exec_output_past_the_limit_is_cut_and_the_first_mebibyte_returned",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_exec_output_past_the_limit_is_cut_and_the_first_mebibyte_returned",
@@ -6302,6 +6315,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+          "binary": "reliaburger::placement",
+          "test": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-partition_isolates_a_node_for_real",
           "binary": "reliaburger::placement",
           "test": "partition_isolates_a_node_for_real",
@@ -6316,6 +6340,17 @@
           "id": "legacy-ci-reliaburger-placement-authenticated_node_kill_fails_and_restores_a_real_cluster_member",
           "binary": "reliaburger::placement",
           "test": "authenticated_node_kill_fails_and_restores_a_real_cluster_member",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings",
+          "binary": "reliaburger::placement",
+          "test": "wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings",
           "requires": [
             "cluster-tests"
           ],

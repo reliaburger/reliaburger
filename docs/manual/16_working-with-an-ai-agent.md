@@ -252,7 +252,8 @@ keys, passwords in URLs, JWTs, and the value after any key that names a
 secret, such as `password=`, `api_key:` or `"token":`), and cuts each line at `line_bytes_max` bytes, ending
 a cut line with `…[cut]`. `truncated` is `true` when a line was cut or the
 command left lines out. Redaction is a safety
-net, not a promise: read what you share before you post it anywhere.
+net, not a promise: read what you share before you post it anywhere. Agent
+answers alias IPs too (`observability`).
 
 A lease's purpose and a proposal's reason are another agent's words, and
 the audit records and events about them carry them too. `relish agent
@@ -266,9 +267,9 @@ The rest of `relish` keeps the same rule under `-o json` and `-o yaml`:
 `relish exec` and `relish batch logs` the `output` in an `untrusted` object,
 with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.
 
-Three commands outside `relish agent` answer in the envelope itself, and
-`relish agent schema` describes their `data` too: `relish status -o json`,
-`relish setup --ssh ... --remove -o json` and `relish apply --wait -o
+Four commands outside `relish agent` answer in the envelope, and `relish
+agent schema` describes their `data`: `relish status`, `relish exec`,
+`relish setup --ssh ... --remove` and `relish apply --wait`, with `-o
 json`. The last applies a file and returns
 once its apps run and pass their health checks. `ok` is `true` whenever the
 apply went through; `data.ready` says whether every app got there before
@@ -386,8 +387,9 @@ relish agent diagnose --app web
 
 Each item in `findings` (critical first) has the `id`, `severity`, `title`,
 the `resource` it's about, `details`, a `suggestion` for a human, related
-`events`, and three pointers: `manual` (the section that covers it, with a
-`read` command that prints it), `source` (the file, line and function that
+`events`, a `cause` if another finding explains it, and three
+pointers: `manual` (the section that covers it, with a
+`read` command), `source` (the file, line and function that
 decide it, with a permalink when the build is clean) and `next` (read-only
 commands, the likeliest to finish the job first). An app's log line, or an
 event message quoting one, travels only inside `untrusted`; where `wtf`'s own
@@ -396,7 +398,7 @@ untrusted text>` instead. The `suggestion` can name commands that change the
 cluster, such as `relish rollback`: those are for you to run; an agent
 proposes them with `relish agent propose`.
 
-`diagnose` exits `0` whatever it finds; `relish wtf`'s exit codes don't apply.
+`diagnose` exits `0` whatever it finds.
 
 `explain crashloop` says what a finding means, reading only the binary: its
 `meaning`, `thresholds` (the constants the check compares against) and

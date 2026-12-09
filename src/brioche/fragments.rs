@@ -21,9 +21,20 @@ pub fn render_apps_table_fragment(apps: &[DashboardApp]) -> String {
     );
     for app in apps {
         let dot = status_dot(&app.state);
+        // Where replicas nobody can see were last, under the state (#2835).
+        let unseen: String = app
+            .unseen
+            .iter()
+            .map(|replicas| {
+                format!(
+                    "<br><span class=\"unseen\">{}</span>",
+                    escape_html(&replicas.describe())
+                )
+            })
+            .collect();
         html.push_str(&format!(
             "<tr><td><a class=\"row-link\" href=\"/ui/app/{}/{}\">{}</a></td>\
-             <td>{}</td><td>{dot} {}</td><td>{}/{}</td></tr>\n",
+             <td>{}</td><td>{dot} {}{unseen}</td><td>{}/{}</td></tr>\n",
             escape_html(&app.name),
             escape_html(&app.namespace),
             escape_html(&app.name),
@@ -129,6 +140,7 @@ mod tests {
             instances_running: 2,
             instances_desired: 3,
             state: "running".to_string(),
+            unseen: Vec::new(),
         }];
         let html = render_apps_table_fragment(&apps);
         assert!(html.starts_with("<table"));
@@ -144,9 +156,36 @@ mod tests {
             instances_running: 1,
             instances_desired: 1,
             state: "running".to_string(),
+            unseen: Vec::new(),
         }];
         let html = render_apps_table_fragment(&apps);
         assert!(html.contains("/ui/app/api/prod"));
+    }
+
+    /// #2835: an app whose replicas sit on an unreachable node says where
+    /// they were last seen, beside its `unknown` state.
+    #[test]
+    fn fragment_apps_table_names_the_node_an_unknown_replica_was_last_on() {
+        let apps = vec![DashboardApp {
+            name: "ledger".to_string(),
+            namespace: "default".to_string(),
+            instances_running: 0,
+            instances_desired: 1,
+            state: "unknown".to_string(),
+            unseen: vec![crate::bun::summary::UnseenReplicas {
+                node: "gym-3".to_string(),
+                replicas: 1,
+                since_unix_ms: Some(1_800_000_000_000),
+            }],
+        }];
+        let html = render_apps_table_fragment(&apps);
+        assert!(
+            html.contains(
+                "<span class=\"unseen\">1 replica on gym-3, state unknown since \
+                 2027-01-15T08:00:00Z (node unreachable)</span>"
+            ),
+            "{html}"
+        );
     }
 
     #[test]

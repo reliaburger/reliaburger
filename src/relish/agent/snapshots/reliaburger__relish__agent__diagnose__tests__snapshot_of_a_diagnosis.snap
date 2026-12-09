@@ -13,6 +13,7 @@ expression: value
     },
     "findings": [
       {
+        "cause": null,
         "details": [
           "4 timestamped restarts in the last 15 minutes; first error: <the app's log line, in events as untrusted text>"
         ],
@@ -92,10 +93,12 @@ expression: value
           "path": "src/relish/wtf/diagnose.rs",
           "permalink": "https://github.com/reliaburger/reliaburger/blob/a1b2c3d4e5f60718293a4b5c6d7e8f9012345678/src/relish/wtf/diagnose.rs#L8"
         },
+        "strands": [],
         "suggestion": "the restart window follows deploy deploy-7 (v2); inspect it and run `relish rollback web` if it caused the failure",
         "title": "app web/default restarted repeatedly"
       },
       {
+        "cause": null,
         "details": [
           "88 of 100 bytes used; configured domains: images"
         ],
@@ -118,6 +121,7 @@ expression: value
           "path": "src/relish/wtf/diagnose.rs",
           "permalink": "https://github.com/reliaburger/reliaburger/blob/a1b2c3d4e5f60718293a4b5c6d7e8f9012345678/src/relish/wtf/diagnose.rs#L14"
         },
+        "strands": [],
         "suggestion": "node node-2 disk is at 88.0%; list images with `relish images`, delete tags you no longer need with `relish images delete <repository:tag>` (untagged images expire after [images] gc_retain_days), or lower log and metric retention in node.toml",
         "title": "node node-2 filesystem for images is 88.0% full"
       }
@@ -128,6 +132,9 @@ expression: value
         "id": "council"
       }
     ],
+    "redactions": {
+      "reliaburger_token": 1
+    },
     "summary": {
       "critical": 1,
       "ok": 1,

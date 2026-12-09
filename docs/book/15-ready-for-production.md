@@ -13258,12 +13258,15 @@ query string, which nobody typing at a shell has seen. One attribute fixes
 it: `#[arg(trailing_var_arg = true, required = true)]`, and clap refuses the
 line before anything is sent.
 
-Two more stayed as they were, because another change was already rewriting
-the code that picks the node: `--instance` takes only the full id
-(`default__web-1`), while `relish port-forward` also takes `web-1` and `1`;
-and when nothing matches, a typo, the wrong `--namespace`, a stopped app and
-a crashed one all get the same `no running instance of default/nope was found
-on a reachable node`. The manual says so, and points at `relish apps`.
+Two more waited for another change that was already rewriting the code that
+picks the node (Chapter 3, "The tunnel goes where the instance is"):
+`--instance` took only the full id (`default__web-1`), while `relish
+port-forward` also takes `web-1` and `1`; and when nothing matched, a typo,
+the wrong `--namespace`, a stopped app and a crashed one all got the same
+`no running instance of default/nope was found on a reachable node`. That
+change gave exec port-forward's `names_instance`, so `web-1` and `1` work
+too, and made the message point at `relish apps web --namespace default`,
+which tells those cases apart.
 
 The last rough edge only showed up because we drove `-it` from a
 pseudo-terminal we opened ourselves, as a CI job or `script` would. Nobody had

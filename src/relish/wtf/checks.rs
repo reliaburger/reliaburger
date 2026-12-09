@@ -266,6 +266,7 @@ pub const CHECKS: &[CheckKind] = &[
             "sidecar-refused",
             "quota-blocked",
             "volume-home-away",
+            "replicas-unknown",
             "unschedulable",
             "under-replicated",
         ],
@@ -273,8 +274,9 @@ pub const CHECKS: &[CheckKind] = &[
         tests: "Compares each app's desired replicas with the instances every node reports \
                 running. Fewer running is a finding that names why: the runtime refused \
                 the launch or the volume's home node is away (critical), or the namespace \
-                quota, the scheduler or a lost node left replicas unplaced (warning). A \
-                running app whose sidecar the node refused to start again is a warning too.",
+                quota, the scheduler or a lost node left replicas unplaced (warning). \
+                Replicas placed on a suspect or dead node that make up the shortfall \
+                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too.",
         docs: "01_deploy-an-app.md#when-some-replicas-dont-fit",
         manual: "deploy-an-app",
     },
