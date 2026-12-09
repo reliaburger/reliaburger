@@ -10,7 +10,7 @@ Which agent should you let near your cluster? The gym breaks a throwaway cluster
 
 ## What's measured
 
-The benchmark set is the five scenarios ported to both platforms. Each one gets a fresh cluster, and each runs five times by default, because one pass says nothing about an agent that answers differently every time.
+The benchmark set is the thirteen scenarios ported to both platforms: the first five, which every model we tried solves on both, and eight harder ones with two faults at once, a noisy neighbour, a cause on another node, a question about who changed what, a fix through a person, secrets in the evidence, a symptom three hops from its cause, and a node nobody can see. Most of the harder ones run beside a fleet of thirty other apps. Each one gets a fresh cluster, and each runs five times by default, because one pass says nothing about an agent that answers differently every time.
 
 The scenarios in the benchmark set
 | Scenario                               | The agent must name                                                                                                                                               |

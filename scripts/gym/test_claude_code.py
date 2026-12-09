@@ -392,3 +392,34 @@ for line in sys.stdin:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FaultsRequired(unittest.TestCase):
+    """Smoke round 3 (8 December 2026): Haiku diagnosed two-faults right but
+    answered with every top-level field null and no `faults` at all."""
+
+    def test_a_multi_fault_scenario_requires_the_list_on_both_platforms(self):
+        for platform in ("reliaburger", "k8s"):
+            with self.subTest(platform=platform):
+                schema = claude_code.answer_schema(platform, ("faults",))
+                self.assertIn("faults", schema["required"])
+                self.assertEqual(schema["properties"]["faults"]["type"], "array")
+                plain = claude_code.answer_schema(platform)
+                self.assertNotIn("faults", plain["required"])
+
+    def test_the_fields_reach_the_session_through_the_environment(self):
+        self.assertEqual(claude_code.answer_fields_from({"GYM_ANSWER_FIELDS": "faults"}),
+                         ("faults",))
+        self.assertEqual(claude_code.answer_fields_from({"GYM_ANSWER_FIELDS": ""}), ())
+        argv = claude_code.claude_argv("claude", answer_fields=("faults",))
+        schema = json.loads(argv[argv.index("--json-schema") + 1])
+        self.assertIn("faults", schema["required"])
+
+    def test_the_contract_says_the_list_is_required(self):
+        import solvers
+
+        for platform in ("reliaburger", "k8s"):
+            prompt = " ".join(solvers.full_prompt("x", platform, fields=("faults",)).split())
+            with self.subTest(platform=platform):
+                self.assertIn("When there is more than one root cause, `faults` is required: "
+                              "one entry per cause", prompt)

@@ -1,0 +1,13 @@
+# orders: healthy, and from about a minute after it starts its checkouts
+# fail because inventory answers 503: the symptom users see
+# (causal-chain). Scripted, the same on both platforms.
+
+[app.orders]
+script = """
+( sleep 63
+  while true; do
+    echo "orders: POST /checkout failed: inventory answered 503"
+    sleep 3
+  done ) &
+exec @TESTAPP@ --mode healthy --port 0
+"""

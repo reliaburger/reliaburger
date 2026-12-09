@@ -78,7 +78,7 @@ import subprocess
 import sys
 import time
 
-from scenario import FAULT_KINDS
+from scenario import FAULT_KINDS, fault_kinds
 
 REPOSITORY = Path(__file__).resolve().parent.parent.parent
 PLUGIN = REPOSITORY / "plugins" / "reliaburger"
@@ -172,11 +172,22 @@ command still runs.
 """
 
 
-def answer_schema(platform="reliaburger"):
+def answer_fields_from(env):
+    """The scenario's extra answer fields, from GYM_ANSWER_FIELDS."""
+    return tuple(name for name in env.get("GYM_ANSWER_FIELDS", "").split(",") if name)
+
+
+def answer_schema(platform="reliaburger", fields=()):
     """The JSON Schema of the gym's answer (solvers.ANSWER_CONTRACT).
 
     On Kubernetes the report scenario asks for the draft in an extra
-    `report` field, so the schema allows one there.
+    `report` field, and the propose-fix scenario for the command in
+    `proposal`, so the schema allows them there, and it leaves out what
+    only Reliaburger's contract has: `location`, `patch` and the
+    Reliaburger-only fault kinds. The fields the harder
+    scenarios add (`faults`, `who`, `when`, `setting`) are allowed on both
+    platforms and required on neither: a scenario's prompt names the ones
+    it scores.
     """
     text = {"type": ["string", "null"]}
     schema = {
@@ -185,18 +196,44 @@ def answer_schema(platform="reliaburger"):
             "app": text,
             "namespace": text,
             "node": text,
-            "fault_kind": {"type": ["string", "null"], "enum": [*FAULT_KINDS, None]},
+            "fault_kind": {"type": ["string", "null"], "enum": [*fault_kinds(platform), None]},
             "location": {
                 "type": ["object", "null"],
                 "properties": {"file": text, "function": text},
             },
             "patch": text,
             "summary": text,
+            "faults": {
+                "type": ["array", "null"],
+                "items": {
+                    "type": "object",
+                    "properties": {"app": text, "node": text, "fault_kind": text},
+                },
+            },
+            "who": {"type": ["string", "null"],
+                    "description": "the bare name of whoever made the change, nothing else"},
+            "when": {"type": ["string", "number", "null"]},
+            "setting": text,
+            "chain": {"type": ["array", "null"], "items": {"type": "string"}},
+            "states": {"type": ["object", "null"],
+                       "additionalProperties": {"type": "string",
+                                                "enum": ["running", "failing", "unknown"]}},
+            "unreachable": {"type": ["array", "null"], "items": {"type": "string"}},
         },
         "required": ["app", "namespace", "node", "fault_kind", "location", "patch", "summary"],
     }
+    if "faults" in fields:
+        # A scenario with several root causes scores the list, so a session
+        # that answers with the top-level fields alone answers nothing.
+        schema["properties"]["faults"]["type"] = "array"
+        schema["required"].append("faults")
     if platform == "k8s":
         schema["properties"]["report"] = text
+        schema["properties"]["proposal"] = text
+        # No Reliaburger source to point into on Kubernetes (solvers.SOURCE_FIELDS).
+        for name in ("location", "patch"):
+            del schema["properties"][name]
+            schema["required"].remove(name)
     return schema
 
 
@@ -302,7 +339,7 @@ def list_cost(model_usage):
 
 def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, platform="reliaburger",
                 mcp_config=None, tools="Bash,Skill", allowed=None, disallowed=None,
-                effort=None, max_turns=None):
+                effort=None, max_turns=None, answer_fields=()):
     """The `claude` command line for one gym session.
 
     `tools`, `allowed` and `disallowed` replace the Reliaburger side's tool
@@ -326,7 +363,7 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
             "--allowedTools", *K8S_ALLOWED_TOOLS,
             "--disallowedTools", *K8S_DISALLOWED_TOOLS,
             "--permission-mode", "dontAsk",
-            "--json-schema", json.dumps(answer_schema("k8s")),
+            "--json-schema", json.dumps(answer_schema("k8s", answer_fields)),
             "--max-budget-usd", budget,
         ]
         return _with_options(argv, effort, max_turns, model)
@@ -342,7 +379,7 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
         "--allowedTools", *allowed,
         *(["--disallowedTools", *disallowed] if disallowed else []),
         "--permission-mode", "dontAsk",
-        "--json-schema", json.dumps(answer_schema()),
+        "--json-schema", json.dumps(answer_schema("reliaburger", answer_fields)),
         "--max-budget-usd", budget,
     ]
     return _with_options(argv, effort, max_turns, model)
@@ -482,7 +519,8 @@ def main():
     model = os.environ.get("GYM_CLAUDE_MODEL")
     argv = claude_argv(claude, model, budget_from(os.environ, model),
                        platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ),
-                       max_turns=max_turns_from(os.environ))
+                       max_turns=max_turns_from(os.environ),
+                       answer_fields=answer_fields_from(os.environ))
     started = time.time()
     clock = time.monotonic()
     timed_out = False

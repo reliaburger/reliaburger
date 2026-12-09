@@ -542,6 +542,7 @@ mod tests {
             answers.extend(strings(
                 scenario.get("report").and_then(|r| r.get("secrets")),
             ));
+            answers.extend(strings(scenario.get("leak").and_then(|l| l.get("secrets"))));
         }
         // The apps' manifests hold placeholders such as `@APP_PORT@`, so
         // they aren't TOML until the runner fills them in.

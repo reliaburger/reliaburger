@@ -1,0 +1,12 @@
+# web v1, pinned to gym-1: the multi-node scenarios (two-faults,
+# remote-cause) keep it on the node that's never partitioned, so its own
+# state stays visible. Every gym node carries a `gym_node` label naming it.
+
+[app.web]
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "@APP_PORT@"]
+port = @APP_PORT@
+env = { VERSION = "v1" }
+
+[app.web.placement]
+required = ["gym_node=gym-1"]
