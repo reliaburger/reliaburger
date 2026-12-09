@@ -528,8 +528,12 @@ const MODEL_FACING_CEILING: usize = 12 * 1024;
 
 /// The whole `tools/list` answer, output schemas and annotations included:
 /// 88,998 bytes before the first trim. Most of it is the output schemas,
-/// which clients read and models mostly don't.
-const TOOLS_LIST_CEILING: usize = 96 * 1024;
+/// which clients read and models mostly don't. Raised from 96 KiB for
+/// `cause`/`strands` on `diagnose` and `context` findings (#2809) and the
+/// `redactions` map on four answers (#2810): about 3.7 KiB of output schema
+/// once the redaction summary was a flat map, and the train had left 247
+/// bytes.
+const TOOLS_LIST_CEILING: usize = 100 * 1024;
 
 #[test]
 fn the_tool_list_a_model_reads_stays_under_its_ceiling() {

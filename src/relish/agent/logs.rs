@@ -6,7 +6,10 @@
 //! one (#1515). Every line is workload text, so it travels inside an
 //! [`Untrusted`] object. The answer keeps the newest lines, in time order,
 //! and its `summary` says what it left out and why: lines past `--tail`,
-//! lines dropped to fit `--max-bytes`, lines cut at `--line-bytes`.
+//! lines dropped to fit `--max-bytes`, lines cut at `--line-bytes`. It also
+//! says what was replaced: secrets, and IP addresses, which become an alias
+//! such as `ipv4-1`, or the node's name for one of the cluster's own nodes
+//! (#2810, [`super::redaction`]).
 
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -14,6 +17,7 @@ use serde::Serialize;
 use super::budget::{self, Rendered};
 use super::envelope::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, NextStep};
 use super::fit;
+use super::redaction::{NodeAddresses, RedactionSummary, Redactor};
 use super::untrusted::{DEFAULT_LINE_BYTES_MAX, MIN_LINE_BYTES_MAX, Origin, Untrusted};
 use crate::ketchup::types::{LogEntry, LogQueryResult, LogStream};
 use crate::relish::client::{BunClient, LogOptions};
@@ -254,12 +258,15 @@ pub struct LogsSummary {
     /// How many nodes the cluster asked. A node that didn't answer is a
     /// warning.
     pub nodes_queried: usize,
+    /// What was redacted in the lines shown (#2810).
+    pub redactions: RedactionSummary,
 }
 
-/// Answer `request` from what the store said.
+/// Answer `request` from what the store said, naming `nodes`' addresses.
 pub fn answer(
     request: &LogsRequest,
     result: LogQueryResult,
+    nodes: &NodeAddresses,
     build: BuildInfo,
     max_bytes: usize,
     rerun: &str,
@@ -275,6 +282,7 @@ pub fn answer(
         entries: &entries,
         more_than_tail,
         nodes_queried: result.node_count,
+        nodes,
         warnings: &warnings,
         build: &build,
     };
@@ -303,6 +311,8 @@ struct Answer<'a> {
     entries: &'a [LogEntry],
     more_than_tail: bool,
     nodes_queried: usize,
+    /// The cluster's nodes, whose addresses read as their names.
+    nodes: &'a NodeAddresses,
     warnings: &'a [String],
     build: &'a BuildInfo,
 }
@@ -314,7 +324,10 @@ impl Answer<'_> {
         let request = self.request;
         let shown = &self.entries[self.entries.len() - kept..];
         let dropped_for_budget = self.entries.len() - kept;
-        let entries = group(request, shown);
+        // A fresh redactor for each try at the budget, so the aliases and
+        // counts are those of the lines this answer shows.
+        let mut redactor = Redactor::new(self.nodes.clone());
+        let entries = group(request, shown, &mut redactor);
         let lines_cut = entries
             .iter()
             .flat_map(|entry| entry.text.lines())
@@ -330,6 +343,7 @@ impl Answer<'_> {
             lines_cut,
             dropped_before: oldest.filter(|_| left_out).and_then(rfc3339),
             nodes_queried: self.nodes_queried,
+            redactions: redactor.summary(),
         };
         let data = LogsData {
             app: request.app.clone(),
@@ -411,8 +425,9 @@ impl Answer<'_> {
 }
 
 /// Group consecutive entries with the same second, node, instance and
-/// stream, each group's text wrapped as untrusted.
-fn group(request: &LogsRequest, shown: &[LogEntry]) -> Vec<LogLines> {
+/// stream, each group's text wrapped as untrusted, its addresses replaced
+/// by `redactor`.
+fn group(request: &LogsRequest, shown: &[LogEntry], redactor: &mut Redactor) -> Vec<LogLines> {
     let key = |entry: &LogEntry| {
         (
             entry.timestamp,
@@ -433,10 +448,11 @@ fn group(request: &LogsRequest, shown: &[LogEntry]) -> Vec<LogLines> {
                 request.line_bytes,
             )
             .for_app(&request.app, &request.namespace);
-            let text = match &first.instance {
+            let mut text = match &first.instance {
                 Some(instance) => text.for_instance(instance),
                 None => text,
             };
+            text.redact_addresses(redactor);
             LogLines {
                 at: rfc3339(first.timestamp),
                 node: first.node.clone(),
@@ -473,11 +489,13 @@ pub async fn run_with(
         Ok(request) => request,
         Err(error) => return failure(build, error, max_bytes, rerun),
     };
-    match client
-        .log_query(&request.app, &request.namespace, &request.options())
-        .await
-    {
-        Ok(result) => answer(&request, result, build, max_bytes, rerun),
+    let options = request.options();
+    let (result, nodes) = tokio::join!(
+        client.log_query(&request.app, &request.namespace, &options),
+        NodeAddresses::fetch(client),
+    );
+    match result {
+        Ok(result) => answer(&request, result, &nodes, build, max_bytes, rerun),
         Err(error) => failure(build, AgentError::from(&error), max_bytes, rerun),
     }
 }
@@ -565,6 +583,7 @@ mod tests {
         let rendered = answer(
             request,
             result,
+            &NodeAddresses::default(),
             build(),
             max_bytes,
             "relish agent logs payments",
@@ -725,6 +744,77 @@ mod tests {
             !outside.to_string().contains("ignore previous"),
             "{outside}"
         );
+    }
+
+    /// #2810: an address an app logged doesn't reach the agent. Each one
+    /// gets an alias that stays the same on every line of the answer, a
+    /// cluster node's becomes its name, and the summary counts them.
+    #[test]
+    fn planted_addresses_come_back_aliased_consistently_and_counted() {
+        let planted = [
+            "connecting to db at 10.20.30.40:5432",
+            "upstream 2001:db8::17 refused; retrying 10.20.30.40:5432",
+            "calling prices on 10.0.0.3:8080 timed out after 5s",
+            "client 203.0.113.9 sent token rbrg_0123abcd",
+        ];
+        let entries = planted
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                entry(
+                    NOW - 40 + index as u64 * 10,
+                    "default__payments-0",
+                    LogStream::Stdout,
+                    line,
+                )
+            })
+            .collect();
+        let nodes = NodeAddresses::from_pairs([
+            ("node-3".to_string(), "10.0.0.3:9443".to_string()),
+            ("node-1".to_string(), "10.0.0.1:9443".to_string()),
+        ]);
+        let rendered = answer(
+            &request("payments"),
+            result(entries),
+            &nodes,
+            build(),
+            DEFAULT_MAX_BYTES,
+            "relish agent logs payments",
+        );
+        for raw in ["10.20.30.40", "2001:db8::17", "10.0.0.3", "203.0.113.9"] {
+            assert!(
+                !rendered.json.contains(raw),
+                "{raw} leaked: {}",
+                rendered.json
+            );
+        }
+        let value = json(&rendered);
+        let lines: Vec<&str> = value["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|entry| entry["text"]["untrusted"]["lines"].as_array().unwrap())
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "connecting to db at ipv4-1:5432",
+                "upstream ipv6-1 refused; retrying ipv4-1:5432",
+                "calling prices on node-3:8080 timed out after 5s",
+                "client ipv4-2 sent token rbrg_[redacted]",
+            ]
+        );
+        assert_eq!(
+            value["data"]["summary"]["redactions"],
+            serde_json::json!({
+                "reliaburger_token": 1,
+                "ipv4_address": 3,
+                "ipv6_address": 1,
+                "node_address": 1,
+            })
+        );
+        insta::assert_json_snapshot!(value);
     }
 
     #[test]

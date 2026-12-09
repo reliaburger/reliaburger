@@ -1717,6 +1717,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings",
+    "binary": "reliaburger::placement",
+    "test": "wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "losing_the_leader_node_places_only_its_replica_on_the_survivors",
     "binary": "reliaburger::placement",
     "test": "losing_the_leader_node_places_only_its_replica_on_the_survivors"

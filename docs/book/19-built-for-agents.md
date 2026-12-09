@@ -1079,6 +1079,91 @@ an `untrusted` key, and checks none of them contains the injected text.
 `wtf` keeps its schema. The swap happens in `relish agent` only, so the human
 report and its JSON are unchanged.
 
+### One cause, not three problems
+
+The benchmark (more on it at the end of the chapter) found a trap only we
+had. Its `remote-cause` scenario pins an app to one node and kills that node.
+`wtf` then reported three findings: `node-dead` for the node, and
+`unschedulable` and `no-backends` for the app, which had nowhere else to go.
+All three were true. Agents, our own scripted baseline included, answered
+`unschedulable`, the symptom. On k3s a pod stays bound to its NotReady node
+for five minutes, so there's no second signal to chase. We'd built the
+distraction ourselves (#2809).
+
+We could have folded the app's findings into the node's and dropped them.
+That would break every agent and script that matches on `no-backends`, and
+it would hide a fact: the app *is* down. So the ids stay, and the findings
+say how they relate. `WtfFinding` gains two fields:
+
+```rust
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub cause: Option<WtfCause>,
+#[serde(default, skip_serializing_if = "Vec::is_empty")]
+pub strands: Vec<String>,
+```
+
+`cause` names the finding that explains this one (`node-dead` on
+`node.node-3`) and a `relation`: `pinned`, `no_other_placement`,
+`volume_home` or `awaiting_replacement`. `strands` goes on the node's finding
+and lists the apps it strands. The two `serde` attributes keep `wtf -o json`
+exactly as it was for every finding with no cause: `default` lets an old
+report parse, and `skip_serializing_if` leaves the field out when there's
+nothing to say.
+
+None of the checks changed. A pass after them, `relate_to_dead_nodes`, ties
+the findings together. It lives in a file of its own, `src/relish/wtf/causes.rs`,
+and the first draft didn't. `explain` finds where a finding is decided by
+searching `diagnose.rs` for its id in quotes (see "Where it's decided, found
+rather than written down" below), and a test insists each id sits in exactly
+one function there. A pass that names `"no-backends"` and `"node-dead"` beside
+their own checks broke that, so it moved out. To know whether an app is *pinned*, rather than short
+of room, it needs the scheduler's reason as the scheduler recorded it. The
+evidence used to carry it as a `String` (`"placed 0 of 1 replicas: no ready
+node has its required labels"`), and matching on that sentence would break
+the day someone rewords it. So `ReplicaObservation::unschedulable` now holds
+the scheduler's own `Unschedulable`, whose `reason` is an enum, and the check
+that prints it calls `to_string()`. A stringly-typed field had been hiding a
+decision we now needed to make.
+
+The function that finds the dead node under an app shows a lifetime
+parameter doing real work:
+
+```rust
+fn stranded_by<'a>(
+    app: &ReplicaObservation,
+    dead: &BTreeMap<&'a str, &str>,
+) -> Option<(&'a str, CauseRelation)> {
+```
+
+It returns a node name it borrowed from the map's keys, not from `app`. Without
+`'a`, the compiler would assume the returned `&str` might borrow from either
+argument and refuse to let the caller drop `app` first. Naming the lifetime
+says "the answer lives as long as the keys", which is as long as the
+cluster evidence. In C you'd keep that in your head; Rust writes it in the
+signature and checks it.
+
+A replica the scheduler can't move stays placed on its dead node (the
+orchestrator keeps it rather than retire a workload that might still run), so
+the placements still name the node. That's the evidence `stranded_by` reads.
+
+Ranking was the last piece. `wtf` sorts findings by id, and `"no-backends"`
+sorts before `"node-dead"`. The sort key now starts with whether the finding
+has a cause:
+
+```rust
+(left.cause.is_some(), &left.id, &left.affected_resource, &left.title)
+    .cmp(&(right.cause.is_some(), &right.id, &right.affected_resource, &right.title))
+```
+
+Tuples compare field by field, and `false` sorts before `true`, so every
+finding without a cause comes first. `diagnose` adds the rest an agent
+needs: each caused finding's first `next` step is `relish nodes --unhealthy`
+with the cause in its `why`, and the answer's own `next` starts with the node
+that causes the most findings. A test puts an app on a dead node and checks
+the node ranks first, names the app, and that the app's findings name the
+node; a cluster test in `tests/placement.rs` does the same with a real node
+killed through Smoker.
+
 ### A threshold that can't drift
 
 `explain crashloop` answers with what a crashloop is and the numbers that
@@ -1761,6 +1846,18 @@ of something gossip already knows, one that can disagree with it. Nothing in
 the scheduler changed. It still moves an unpinned app off a dead node, and
 still keeps a pinned one where it was.
 
+This landed beside the `cause` pass from "One cause, not three problems" above, and
+the two met in `remote-cause`'s exact shape: an app pinned to a dead node
+now reads as `replicas-unknown`, not `unschedulable`. So `replicas-unknown`
+joined the list of findings a dead node can cause, and gets its `cause` and
+a place in the node's `strands` like the others. It doesn't get the extra
+"caused by node ..." sentence or the rewritten suggestion, though: its own
+details already say the node is dead and the replica may still run there,
+and its suggestion already starts with the node. Saying it twice is noise,
+and `awaiting_replacement`'s "lost until the scheduler places them" would
+contradict "may still run". A small `ALREADY_NAME_THE_NODE` list in
+`causes.rs` holds that exception.
+
 The one new fact is the time. Gossip keeps an `Instant` for each member's
 last state change, but `Instant` is a monotonic clock with no meaning outside
 the process, as `relish apps`'s AGE column already taught us, and gossip
@@ -2421,6 +2518,74 @@ Each run then becomes one `Untrusted`, built with the constructor
 `Untrusted::with_line_bytes_max` so `--line-bytes` reaches the cap, which
 cleans, redacts and caps the run's lines as one text, so a private key logged over several lines is still one
 PEM block to the redaction rules.
+
+### Addresses, aliased per answer
+
+`relish agent logs` redacted tokens and passwords from the start. It didn't
+touch IP addresses, and the benchmark's `secrets-in-logs` scenario caught
+our own scripted baseline repeating a planted one in its answer (#2810).
+`relish agent report` already aliased addresses for a public issue, so the
+detector moved out of the report's scrubber into
+`src/relish/agent/redaction.rs`, and both now call it:
+
+```rust
+pub(crate) fn replace_ipv4(
+    text: &str,
+    mut replace: impl FnMut(&str, Ipv4Addr) -> String,
+) -> String
+```
+
+`impl FnMut(...)` takes any closure that may change what it captured.
+`FnMut` is the middle of Rust's three closure traits: `Fn` only reads its
+captures, `FnMut` may mutate them, and `FnOnce` may consume them, so it can
+run only once. Our closure hands out aliases, so it mutates a counter:
+
+```rust
+pub fn addresses(&mut self, text: &str) -> String {
+    let text = replace_ipv4(text, |_, address| self.replacement(IpAddr::V4(address)));
+    replace_ipv6(&text, |_, address| self.replacement(IpAddr::V6(address)))
+}
+```
+
+The closure borrows `self` mutably for as long as `replace_ipv4` runs. That's
+fine, because `text` is a separate borrow, not part of `self`; had we passed
+`&self.some_field` as the text, the compiler would have refused two borrows
+of `self`, one shared and one mutable, at once.
+
+One `Redactor` serves one answer, so `10.20.30.40` is `ipv4-1` on every line
+of it and the agent can still see that two lines are about the same host. The
+next call numbers them again. Could the aliases be stable across calls? Only
+by deriving them from the address, and the IPv4 space is small enough to
+reverse any such hash in seconds. Per answer is honest.
+
+The interesting decision was the cluster's own nodes. An agent diagnosing a
+timeout needs to know that `web` timed out calling `node-3`; an alias would
+hide exactly that. But the answer already carries node names in its `node`
+fields, so naming the node gives nothing away that wasn't there. So a node's
+address becomes its name, and any other address an alias. Two nodes behind
+one address (on different ports) get an alias, since naming either could be
+wrong. The node list comes from `client.nodes()`, joined with the logs
+query in one `tokio::join!` and bounded by a timeout; if it can't be read,
+every address is aliased, which leaks nothing.
+
+Order mattered in one place. `Untrusted` caps each line at `--line-bytes`,
+and an address cut at the cap (`10.20.30…[cut]`) no longer parses as one, so
+three of its four octets would slip through. So `Untrusted` now keeps the
+uncapped lines too, behind `#[serde(skip)]`, and `redact_addresses` replaces
+the addresses in those and caps again.
+
+Each answer says what it replaced, in a `redactions` map from rule to count:
+`reliaburger_token`, `ipv4_address`, `node_address` and so on, the names
+`relish agent report`'s manifest already used. The first draft had a field
+per kind, and every agent answer's output schema grew by a kilobyte for it;
+`relish mcp` lists those schemas in `tools/list`, which has a ceiling, so the
+struct became a newtype over a `BTreeMap` with `#[serde(transparent)]`, which
+serialises it as the bare map. `logs` has it in `summary`, and `timeline`,
+`context` and `diagnose` at the top of `data`.
+A rebuilt answer, trimmed to fit the byte budget, gets a fresh `Redactor`, so
+the counts are those of the lines it shows. `relish logs` and `relish
+timeline` for a person are unchanged: someone at a terminal wants the real
+address.
 
 ### Why not JSON Lines
 

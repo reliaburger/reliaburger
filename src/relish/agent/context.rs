@@ -8,7 +8,8 @@
 //! read; there's no LLM inside. Faults, alerts and apps come from the
 //! summary as counts and the worst few, so the answer is the same size on
 //! three nodes or three hundred. `relish agent diagnose` has the detail
-//! behind every finding.
+//! behind every finding. The events' messages can quote an app, so their IP
+//! addresses are replaced, as in `relish agent logs` (#2810).
 
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use super::budget::Rendered;
 use super::diagnose::{ClusterHeader, Summary, UnknownLine, unknown_lines};
 use super::envelope::{AgentError, BuildInfo, CommandName, NextStep};
 use super::lease::LeaseLine;
+use super::redaction::{NodeAddresses, RedactionSummary, Redactor};
 use super::source::{Answer, render_answer};
 use super::untrusted::{Origin, Untrusted};
 use crate::bun::cluster_view::ClusterEvents;
@@ -31,7 +33,9 @@ use crate::proposal::view::ProposalListing;
 use crate::relish::RelishError;
 use crate::relish::client::BunClient;
 use crate::relish::status_cmd::wtf_check;
-use crate::relish::wtf::{self, Evidence, FaultObservation, WtfFinding, WtfInputs, WtfReport};
+use crate::relish::wtf::{
+    self, Evidence, FaultObservation, WtfCause, WtfFinding, WtfInputs, WtfReport,
+};
 
 /// How many events `--events` asks for unless told otherwise.
 pub const DEFAULT_EVENTS: usize = 20;
@@ -101,6 +105,8 @@ pub struct ContextData {
     pub proposals: Section<ProposalLine>,
     /// The newest cluster events, newest first.
     pub timeline: Section<TimelineEntry>,
+    /// What was redacted in the events (#2810).
+    pub redactions: RedactionSummary,
 }
 
 /// `relish status`'s screen: the verdict, one line per section of the
@@ -249,6 +255,8 @@ pub struct FindingLine {
     pub title: String,
     /// What it's about.
     pub resource: String,
+    /// The finding causing this one; start there (#2809).
+    pub cause: Option<WtfCause>,
 }
 
 /// One cluster event.
@@ -273,12 +281,13 @@ pub struct TimelineEntry {
 /// Run `relish agent context`.
 pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered {
     let client = BunClient::local().await;
-    let (collected, summary, events, leases, proposals) = tokio::join!(
+    let (collected, summary, events, leases, proposals, nodes) = tokio::join!(
         wtf::collect(&client, None),
         tokio::time::timeout(SUMMARY_TIMEOUT, client.cluster_summary()),
         tokio::time::timeout(EVENTS_TIMEOUT, client.events(args.events)),
         tokio::time::timeout(EVENTS_TIMEOUT, client.leases()),
         tokio::time::timeout(EVENTS_TIMEOUT, client.proposals()),
+        NodeAddresses::fetch(&client),
     );
     let inputs = match collected {
         Ok(inputs) => inputs,
@@ -309,6 +318,7 @@ pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered 
             leases,
             proposals,
             args.events,
+            nodes,
         )),
         &[],
         max_bytes,
@@ -317,8 +327,12 @@ pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered 
 }
 
 /// The context of a cluster from what `wtf` collected and diagnosed, the
-/// cluster summary and the newest `limit` events. Pure, so the tests run
-/// it over fixtures.
+/// cluster summary and the newest `limit` events, `nodes`' addresses named
+/// in their messages. Pure, so the tests run it over fixtures.
+// For the Rust reader: clippy counts arguments, and past seven it asks for
+// a struct. Each of these is a separate source the caller fetched, and a
+// struct holding them would only be built here.
+#[allow(clippy::too_many_arguments)]
 pub fn context(
     inputs: &WtfInputs,
     report: &WtfReport,
@@ -327,6 +341,7 @@ pub fn context(
     leases: Result<LeaseListing, RelishError>,
     proposals: Result<ProposalListing, RelishError>,
     limit: usize,
+    nodes: NodeAddresses,
 ) -> Answer<ContextData> {
     let lines = |findings: &[WtfFinding]| -> Vec<FindingLine> {
         findings
@@ -335,9 +350,15 @@ pub fn context(
                 id: finding.id.clone(),
                 title: finding.title.clone(),
                 resource: finding.affected_resource.clone(),
+                cause: finding.cause.clone(),
             })
             .collect()
     };
+    let mut redactor = Redactor::new(nodes);
+    let mut timeline = timeline(events, limit);
+    for entry in &mut timeline.items {
+        entry.message.redact_addresses(&mut redactor);
+    }
     let data = ContextData {
         cluster: ClusterHeader::of(report, None),
         status: status_view(report, summary),
@@ -348,7 +369,8 @@ pub fn context(
         faults: FaultList::from_evidence(&inputs.cluster.faults),
         leases: lease_section(leases),
         proposals: proposal_section(proposals),
-        timeline: timeline(events, limit),
+        timeline,
+        redactions: redactor.summary(),
     };
     let mut next = vec![NextStep {
         run: "relish agent diagnose".to_string(),
@@ -904,6 +926,7 @@ mod tests {
             Ok(leases()),
             Ok(ProposalListing::default()),
             limit,
+            NodeAddresses::default(),
         );
         let rendered = render_answer(
             CommandName::Context,

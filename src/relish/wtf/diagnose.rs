@@ -59,6 +59,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_deploys(inputs, &mut report);
     check_alerts(inputs, &mut report);
     check_cpu_throttling(inputs, &mut report);
+    super::causes::relate_to_dead_nodes(inputs, &mut report);
     finish(&mut report);
     report
 }
@@ -110,6 +111,8 @@ pub fn check_environment(
             ),
             correlated_events: Vec::new(),
             affected_resource: "relish".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     finish(report);
@@ -131,12 +134,22 @@ fn finish(report: &mut WtfReport) {
     };
 }
 
+/// Causes before the findings they cause, then by id, resource and title.
+/// `false` sorts before `true`, so a finding with no cause comes first: a
+/// dead node ranks above the app pinned to it (#2809).
 fn finding_order(left: &WtfFinding, right: &WtfFinding) -> std::cmp::Ordering {
-    (&left.id, &left.affected_resource, &left.title).cmp(&(
-        &right.id,
-        &right.affected_resource,
-        &right.title,
-    ))
+    (
+        left.cause.is_some(),
+        &left.id,
+        &left.affected_resource,
+        &left.title,
+    )
+        .cmp(&(
+            right.cause.is_some(),
+            &right.id,
+            &right.affected_resource,
+            &right.title,
+        ))
 }
 
 fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
@@ -207,12 +220,11 @@ fn check_nodes(inputs: &WtfInputs, report: &mut WtfReport) {
                 suggestion: "check the node's bun agent and network: on the node, `systemctl status reliaburger` and `journalctl -u reliaburger`".to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: format!("node.{}", node.node_id),
+                cause: None,
+                strands: Vec::new(),
             });
         }
-        if matches!(
-            node.membership_state.to_ascii_lowercase().as_str(),
-            "dead" | "suspect"
-        ) {
+        if super::causes::is_dead(&node.membership_state) {
             problems += 1;
             report.critical.push(WtfFinding {
                 id: "node-dead".to_string(),
@@ -224,6 +236,8 @@ fn check_nodes(inputs: &WtfInputs, report: &mut WtfReport) {
                 ),
                 correlated_events: Vec::new(),
                 affected_resource: format!("node.{}", node.node_id),
+                cause: None,
+                strands: Vec::new(),
             });
         }
     }
@@ -346,6 +360,8 @@ fn check_builds(inputs: &WtfInputs, report: &mut WtfReport) {
             .to_string(),
         correlated_events: Vec::new(),
         affected_resource: "cluster".to_string(),
+        cause: None,
+        strands: Vec::new(),
     });
 }
 
@@ -367,6 +383,8 @@ fn check_os(inputs: &WtfInputs, report: &mut WtfReport) {
                     .to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: format!("node/{}", build.node_id),
+                cause: None,
+                strands: Vec::new(),
             });
         }
     }
@@ -399,6 +417,8 @@ fn check_os(inputs: &WtfInputs, report: &mut WtfReport) {
                     .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "cluster".to_string(),
+            cause: None,
+            strands: Vec::new(),
         }),
     }
 }
@@ -439,6 +459,8 @@ fn check_council(inputs: &WtfInputs, report: &mut WtfReport) {
                     .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     let quorum = council.member_count / 2 + 1;
@@ -454,6 +476,8 @@ fn check_council(inputs: &WtfInputs, report: &mut WtfReport) {
             suggestion: "restore failed council nodes or remove them from the council".to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     } else if council.reachable_members < council.member_count {
         // Quorum holds, but a lost member leaves the membership list, so the
@@ -478,6 +502,8 @@ fn check_council(inputs: &WtfInputs, report: &mut WtfReport) {
             suggestion: "bring the missing node back, or replace it: `relish nodes`, `relish local start <node>` on a laptop cluster".to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if healthy {
@@ -528,6 +554,8 @@ fn check_council_split(council: &CouncilObservation, report: &mut WtfReport) -> 
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !summary.fence_unpersisted.is_empty() {
@@ -544,6 +572,8 @@ fn check_council_split(council: &CouncilObservation, report: &mut WtfReport) -> 
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !replaced.is_empty() {
@@ -570,6 +600,8 @@ fn check_council_split(council: &CouncilObservation, report: &mut WtfReport) -> 
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if summary.epochs.len() > 1 {
@@ -589,6 +621,8 @@ fn check_council_split(council: &CouncilObservation, report: &mut WtfReport) -> 
             ),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !summary.lagging.is_empty() {
@@ -608,6 +642,8 @@ fn check_council_split(council: &CouncilObservation, report: &mut WtfReport) -> 
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if let Some(retired) = summary.retired_identities.filter(|r| r.nearly_full()) {
@@ -624,6 +660,8 @@ fn check_council_split(council: &CouncilObservation, report: &mut WtfReport) -> 
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if summary.leaders.len() > 1 {
@@ -637,6 +675,8 @@ fn check_council_split(council: &CouncilObservation, report: &mut WtfReport) -> 
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     healthy
@@ -749,6 +789,8 @@ fn check_crashloops(inputs: &WtfInputs, report: &mut WtfReport) {
             suggestion,
             correlated_events,
             affected_resource: app_resource(app, namespace),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !found {
@@ -840,6 +882,8 @@ fn check_services(inputs: &WtfInputs, report: &mut WtfReport) {
             suggestion,
             correlated_events: Vec::new(),
             affected_resource: app_resource(&service.app, &service.namespace),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !found {
@@ -921,6 +965,9 @@ fn replicas_unknown_finding(
         ),
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
+        // `causes::relate_to_dead_nodes` names the node as the cause.
+        cause: None,
+        strands: Vec::new(),
     }
 }
 
@@ -962,6 +1009,8 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                     .to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: app_resource(&app.app, &app.namespace),
+                cause: None,
+                strands: Vec::new(),
             });
         }
         let running: u32 = app.running.values().sum();
@@ -993,6 +1042,8 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                     .to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: app_resource(&app.app, &app.namespace),
+                cause: None,
+                strands: Vec::new(),
             });
             continue;
         }
@@ -1013,6 +1064,8 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                 ),
                 correlated_events: Vec::new(),
                 affected_resource: app_resource(&app.app, &app.namespace),
+                cause: None,
+                strands: Vec::new(),
             });
             continue;
         }
@@ -1039,20 +1092,22 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
         }
         // #702: the scheduler placed what fits and recorded why the rest
         // has no node. That's the finding, with the reason it gave.
-        if let Some(reason) = &app.unschedulable {
+        if let Some(short) = &app.unschedulable {
             report.warnings.push(WtfFinding {
                 id: "unschedulable".to_string(),
                 title: format!(
                     "app {}/{} is unschedulable: {running} of {} replicas running",
                     app.app, app.namespace, app.desired_replicas
                 ),
-                details: vec![reason.clone()],
+                details: vec![short.to_string()],
                 suggestion: "add nodes or free room on the ones there, relax the app's \
                              required labels, or allow its binary in [process_workloads]; \
                              the scheduler places the rest as soon as a node can take them"
                     .to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: app_resource(&app.app, &app.namespace),
+                cause: None,
+                strands: Vec::new(),
             });
             continue;
         }
@@ -1105,6 +1160,8 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             ),
             correlated_events: Vec::new(),
             affected_resource: app_resource(&app.app, &app.namespace),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !found {
@@ -1144,6 +1201,8 @@ fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
             ),
             correlated_events: Vec::new(),
             affected_resource: app_resource(&app.app, &app.namespace),
+            cause: None,
+            strands: Vec::new(),
         });
     }
 }
@@ -1170,6 +1229,8 @@ fn volume_home_away_finding(app: &ReplicaObservation, home: &str, running: u32) 
         ),
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
     }
 }
 
@@ -1232,6 +1293,8 @@ fn check_deploys(inputs: &WtfInputs, report: &mut WtfReport) {
                 message: format!("operation {} started", deploy.operation_id),
             }],
             affected_resource: app_resource(&deploy.app, &deploy.namespace),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !found {
@@ -1278,6 +1341,8 @@ fn check_faults(inputs: &WtfInputs, report: &mut WtfReport) {
         ),
         correlated_events: Vec::new(),
         affected_resource: "cluster".to_string(),
+        cause: None,
+        strands: Vec::new(),
     });
 }
 
@@ -1314,6 +1379,8 @@ fn check_alerts(inputs: &WtfInputs, report: &mut WtfReport) {
             suggestion: "inspect the alert's current metrics and recent events".to_string(),
             correlated_events: Vec::new(),
             affected_resource: resource,
+            cause: None,
+            strands: Vec::new(),
         });
     }
 }
@@ -1348,6 +1415,8 @@ fn check_disks(inputs: &WtfInputs, report: &mut WtfReport) {
             ),
             correlated_events: Vec::new(),
             affected_resource: format!("node.{}", disk.node_id),
+            cause: None,
+            strands: Vec::new(),
         };
         if disk.used_percent >= DISK_CRITICAL_PERCENT as f64 {
             report.critical.push(finding);
@@ -1393,6 +1462,8 @@ fn check_export_holds(inputs: &WtfInputs, report: &mut WtfReport) {
             ),
             correlated_events: Vec::new(),
             affected_resource: format!("node.{}", hold.node_id),
+            cause: None,
+            strands: Vec::new(),
         });
     }
 }
@@ -1437,6 +1508,8 @@ fn check_image_collection(inputs: &WtfInputs, report: &mut WtfReport) {
             ),
             correlated_events: Vec::new(),
             affected_resource: format!("node.{}", node.node_id),
+            cause: None,
+            strands: Vec::new(),
         });
     }
 }
@@ -1468,6 +1541,8 @@ fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
             ),
             correlated_events: Vec::new(),
             affected_resource: app_resource(&observation.app, &observation.namespace),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !found {
@@ -1511,6 +1586,8 @@ fn check_certificates(inputs: &WtfInputs, report: &mut WtfReport) {
                 ),
                 correlated_events: Vec::new(),
                 affected_resource: format!("identity.{}", certificate.identity),
+                cause: None,
+                strands: Vec::new(),
             });
             continue;
         }
@@ -1539,6 +1616,8 @@ fn check_certificates(inputs: &WtfInputs, report: &mut WtfReport) {
             ),
             correlated_events: Vec::new(),
             affected_resource: format!("identity.{}", certificate.identity),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !rotation_complete
@@ -1595,6 +1674,8 @@ fn check_tokens(inputs: &WtfInputs, report: &mut WtfReport) {
                 ),
                 correlated_events: Vec::new(),
                 affected_resource: resource,
+                cause: None,
+                strands: Vec::new(),
             }),
             Some(at) if at <= horizon => Some(WtfFinding {
                 id: "token-expiring".to_string(),
@@ -1610,6 +1691,8 @@ fn check_tokens(inputs: &WtfInputs, report: &mut WtfReport) {
                 ),
                 correlated_events: Vec::new(),
                 affected_resource: resource,
+                cause: None,
+                strands: Vec::new(),
             }),
             None if token.role == "admin" && now.saturating_sub(token.created_at) > admin_age => {
                 Some(WtfFinding {
@@ -1625,6 +1708,8 @@ fn check_tokens(inputs: &WtfInputs, report: &mut WtfReport) {
                     ),
                     correlated_events: Vec::new(),
                     affected_resource: resource,
+                    cause: None,
+                    strands: Vec::new(),
                 })
             }
             _ => None,
@@ -1674,6 +1759,8 @@ fn check_registry(inputs: &WtfInputs, report: &mut WtfReport) {
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "registry".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     // A plaintext cluster is plaintext on every node, so name the fix once
@@ -1697,6 +1784,8 @@ fn check_registry(inputs: &WtfInputs, report: &mut WtfReport) {
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "registry".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     // One node can't hold a second copy of anything, so on a one-node
@@ -1730,6 +1819,8 @@ fn check_registry(inputs: &WtfInputs, report: &mut WtfReport) {
             suggestion: "restore registry peer reachability and allow Pickle to heal under-replicated layers".to_string(),
             correlated_events: Vec::new(),
             affected_resource: format!("node.{}", registry.node_id),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if found {
@@ -1782,6 +1873,8 @@ fn check_isolation(inputs: &WtfInputs, report: &mut WtfReport) {
             suggestion: "run the node as rootful Linux runc with [ebpf] enabled = true (relish init writes it), or keep tenants on nodes that enforce isolation".to_string(),
             correlated_events: Vec::new(),
             affected_resource: format!("node.{}", node.node_id),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !found {
@@ -1811,6 +1904,8 @@ fn check_gitops(inputs: &WtfInputs, report: &mut WtfReport) {
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "gitops".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     for node in &gitops.differing_nodes {
@@ -1826,6 +1921,8 @@ fn check_gitops(inputs: &WtfInputs, report: &mut WtfReport) {
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: format!("node.{}", node.node_id),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     for node in &gitops.unreadable_nodes {
@@ -1841,6 +1938,8 @@ fn check_gitops(inputs: &WtfInputs, report: &mut WtfReport) {
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: format!("node.{}", node.node_id),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if gitops.warnings.is_empty()
@@ -1889,6 +1988,8 @@ fn check_backups(inputs: &WtfInputs, report: &mut WtfReport) {
                     .to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: format!("node.{}", node.node_id),
+                cause: None,
+                strands: Vec::new(),
             });
         }
     }
@@ -1928,6 +2029,8 @@ fn check_backups(inputs: &WtfInputs, report: &mut WtfReport) {
             suggestion: "give every council member the same [cluster.backup]".to_string(),
             correlated_events: Vec::new(),
             affected_resource: format!("node.{}", node.node_id),
+            cause: None,
+            strands: Vec::new(),
         });
     }
 
@@ -1941,6 +2044,8 @@ fn check_backups(inputs: &WtfInputs, report: &mut WtfReport) {
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "cluster".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
 
@@ -2024,6 +2129,8 @@ fn check_policies(inputs: &WtfInputs, report: &mut WtfReport) {
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "policies".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
         return;
     }
@@ -2070,6 +2177,8 @@ fn check_policies(inputs: &WtfInputs, report: &mut WtfReport) {
                 finding.workload.namespace,
                 finding.workload.name
             ),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     if !found {
@@ -2083,11 +2192,11 @@ fn check_policies(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
-fn app_matches(scope: Option<&str>, app: &str) -> bool {
+pub(super) fn app_matches(scope: Option<&str>, app: &str) -> bool {
     scope.is_none_or(|scope| scope == app)
 }
 
-fn app_resource(app: &str, namespace: &str) -> String {
+pub(super) fn app_resource(app: &str, namespace: &str) -> String {
     format!("app.{app}/{namespace}")
 }
 
@@ -2163,12 +2272,12 @@ pub(super) mod tests {
     use super::*;
     use crate::council::backup::{BackupProgress, BackupStatus};
     use crate::relish::wtf::{
-        AlertObservation, BackupObservation, CertificateObservation, CouncilObservation,
-        CpuThrottleObservation, DeployObservation, DiskObservation, ExportHoldObservation,
-        FaultObservation, GitOpsObservation, ImageCollectionObservation, IsolationObservation,
-        LaunchFailureObservation, LogObservation, NodeGitOpsDifference, NodeIsolation,
-        NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
-        ServiceObservation, TokenObservation,
+        AlertObservation, BackupObservation, CauseRelation, CertificateObservation,
+        CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
+        ExportHoldObservation, FaultObservation, GitOpsObservation, ImageCollectionObservation,
+        IsolationObservation, LaunchFailureObservation, LogObservation, NodeGitOpsDifference,
+        NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation,
+        RestartObservation, ServiceObservation, TokenObservation, WtfCause,
     };
 
     pub(in crate::relish::wtf) const NOW: u64 = 2_000_000;
@@ -4030,9 +4139,11 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
-            unschedulable: Some(format!(
-                "placed 0 of {desired_replicas} replicas: no ready node has its required labels"
-            )),
+            unschedulable: Some(crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted: desired_replicas,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            }),
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
@@ -4096,7 +4207,11 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
-            unschedulable: Some(reason.to_string()),
+            unschedulable: Some(crate::meat::types::Unschedulable {
+                placed: 1,
+                wanted: 3,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            }),
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
@@ -4121,6 +4236,199 @@ pub(super) mod tests {
                 .iter()
                 .any(|finding| finding.id == "under-replicated"),
             "the unschedulable finding replaces the generic one"
+        );
+    }
+
+    /// Three nodes with `node-3` dead, and `api` placed only on it, its
+    /// one replica not running. `unschedulable` is what the scheduler
+    /// recorded for it, if anything.
+    fn inputs_with_an_app_on_a_dead_node(
+        unschedulable: Option<crate::meat::types::Unschedulable>,
+    ) -> WtfInputs {
+        let mut inputs = healthy_inputs();
+        let node = |id: &str, state: &str, reachable| NodeObservation {
+            unreachable_since_unix_ms: None,
+            node_id: id.to_string(),
+            membership_state: state.to_string(),
+            agent_reachable: reachable,
+        };
+        inputs.cluster.nodes = available(vec![
+            node("node-1", "Alive", true),
+            node("node-2", "Alive", true),
+            node("node-3", "Dead", false),
+        ]);
+        inputs.applications.services = available(vec![ServiceObservation {
+            app: "api".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            healthy_backends: 0,
+            total_backends: 1,
+        }]);
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "api".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-3".to_string(), 1)]),
+            running: BTreeMap::new(),
+            unanswered: vec!["node-3".to_string()],
+            blocked: None,
+            volume_home_away: None,
+            unschedulable,
+            rollout_failed: None,
+            refused_sidecars: Vec::new(),
+            launch_failures: Vec::new(),
+        }]);
+        inputs
+    }
+
+    /// #2809: an app pinned to a node that died reported `unschedulable` and
+    /// `no-backends` beside the node's `node-dead`, as three problems, and
+    /// agents chased the symptom. They're one: the node ranks first and
+    /// names the app, and the app's findings keep their ids and name the
+    /// node as their cause. Since #2826 the app's replica there reads as
+    /// `replicas-unknown`, which already names the node, so it gains only
+    /// the `cause`.
+    #[test]
+    fn a_dead_node_ranks_first_and_names_the_app_pinned_to_it() {
+        let report = diagnose(&inputs_with_an_app_on_a_dead_node(Some(
+            crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted: 1,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            },
+        )));
+
+        let node = &report.critical[0];
+        assert_eq!(
+            (node.id.as_str(), node.affected_resource.as_str()),
+            ("node-dead", "node.node-3"),
+            "{:#?}",
+            report.critical
+        );
+        assert_eq!(node.strands, ["app.api/default"]);
+        assert!(
+            node.details.contains(
+                &"strands app api/default (pinned to it); its findings follow from this one"
+                    .to_string()
+            ),
+            "{:?}",
+            node.details
+        );
+        assert_eq!(node.cause, None);
+
+        let cause = Some(WtfCause {
+            id: "node-dead".to_string(),
+            affected_resource: "node.node-3".to_string(),
+            relation: CauseRelation::Pinned,
+        });
+        let no_backends = report
+            .critical
+            .iter()
+            .position(|finding| finding.id == "no-backends")
+            .expect("the symptom is still reported");
+        assert_eq!(
+            no_backends,
+            report.critical.len() - 1,
+            "a finding with a cause ranks below every finding without one: {:#?}",
+            report.critical
+        );
+        let backends = &report.critical[no_backends];
+        assert_eq!(backends.affected_resource, "app.api/default");
+        assert_eq!(backends.cause, cause);
+        assert_eq!(
+            backends.details.last().unwrap(),
+            "caused by node node-3, which is dead: no live node has the app's required \
+             labels, so it's pinned there and has nowhere else to go"
+        );
+        assert!(
+            backends.suggestion.starts_with("start with node node-3"),
+            "{}",
+            backends.suggestion
+        );
+        assert!(backends.strands.is_empty());
+
+        let unknown = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "replicas-unknown")
+            .expect("the unseen replica is reported");
+        assert_eq!(unknown.affected_resource, "app.api/default");
+        assert_eq!(unknown.cause, cause);
+        assert!(
+            unknown
+                .details
+                .iter()
+                .all(|line| !line.starts_with("caused by")),
+            "the finding names the node already: {:?}",
+            unknown.details
+        );
+        assert!(
+            unknown.suggestion.starts_with("look at node-3"),
+            "{}",
+            unknown.suggestion
+        );
+        assert!(unknown.strands.is_empty());
+        assert!(
+            report.warnings.iter().all(|finding| !matches!(
+                finding.id.as_str(),
+                "under-replicated" | "unschedulable"
+            )),
+            "{:#?}",
+            report.warnings
+        );
+    }
+
+    /// #2809: an app whose replica was on the dead node, and which the
+    /// scheduler can still move, waits for the replacement; the node is its
+    /// cause all the same. (#2826: the replica reads as unknown, not lost.)
+    #[test]
+    fn replicas_lost_with_a_dead_node_name_it_as_their_cause() {
+        let report = diagnose(&inputs_with_an_app_on_a_dead_node(None));
+
+        let under = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "replicas-unknown")
+            .expect("one replica is unseen");
+        let cause = under.cause.as_ref().expect("the dead node is the cause");
+        assert_eq!(cause.affected_resource, "node.node-3");
+        assert_eq!(cause.relation, CauseRelation::AwaitingReplacement);
+        let node = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "node-dead")
+            .unwrap();
+        assert_eq!(node.strands, ["app.api/default"]);
+    }
+
+    /// An app on live nodes has nothing to do with a dead one.
+    #[test]
+    fn an_app_on_live_nodes_has_no_cause_beside_a_dead_node() {
+        let mut inputs = inputs_with_an_app_on_a_dead_node(None);
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "api".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 2,
+            placed: BTreeMap::from([("node-1".to_string(), 2)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: vec!["node-3".to_string()],
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            refused_sidecars: Vec::new(),
+            launch_failures: Vec::new(),
+        }]);
+
+        let report = diagnose(&inputs);
+
+        assert!(
+            report
+                .critical
+                .iter()
+                .chain(&report.warnings)
+                .all(|finding| finding.cause.is_none() && finding.strands.is_empty()),
+            "{report:#?}"
         );
     }
 

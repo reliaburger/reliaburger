@@ -756,7 +756,7 @@ fn collect_replicas(
                 unanswered: unanswered.clone(),
                 blocked: desired.blocked.as_ref().map(ToString::to_string),
                 volume_home_away: desired.volume_home_away.clone(),
-                unschedulable: desired.unschedulable.as_ref().map(ToString::to_string),
+                unschedulable: desired.unschedulable,
                 rollout_failed: desired.rollout_failed.clone(),
                 launch_failures,
                 refused_sidecars,

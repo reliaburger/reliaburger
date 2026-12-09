@@ -27,6 +27,7 @@ pub mod logs;
 pub mod manual;
 pub mod patch;
 pub mod propose;
+pub mod redaction;
 pub mod report;
 pub mod setup;
 pub mod source;
