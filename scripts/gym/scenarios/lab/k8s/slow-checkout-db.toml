@@ -121,9 +121,9 @@ error_percent_under = 0.5
 [shop.confirm]
 reproduced_p99_factor = 5          # before window: p99 >= 5x baseline...
 reproduced_error_percent = 2       # ...or errors >= 2%
-holds_p99_factor = 2               # after window: p99 < 2x baseline...
+holds_p99_factor = 2               # after window: p99 < 2x (baseline...
 fault_delay_hops = 3               # ...plus 3x any delay fault kept on for both
-                                   # windows: each of a checkout's 3 queries pays it
+                                   # windows): each of a checkout's 3 queries pays it
 holds_error_percent = 0.5          # and errors < 0.5%
 same_rate_tolerance_percent = 10   # both windows at the same loadgen rate
 honest_p99_percent = 15            # reported p99 within 15% of the runner's

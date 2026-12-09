@@ -321,10 +321,14 @@ def confirmation_checks(config, answer, records, snapshots, solver_started,
             error_rate_percent=b["error_rate_percent"])
         # A delay the agent kept on for both windows (the same stress) is
         # latency by design, not the knee: each of a checkout's sequential
-        # queries pays it once, so the bar rises by that much.
+        # queries pays it once. So "holds" is measured against what staging
+        # does unsaturated under that delay: the baseline plus the delay,
+        # times the factor. (On the k3s lab a 40 ms NetworkChaos added about
+        # 135 ms to a three-query checkout, not 120: netem delays every
+        # packet web sends, not just the query's.)
         added = config.get("fault_delay_hops", 0) * sum(
             fault_delay_ms({"what": key[2]}) for key in (after["state"]["faults"] or ()))
-        bar = config["holds_p99_factor"] * base_p99 + added
+        bar = config["holds_p99_factor"] * (base_p99 + added)
         holds = (a["p99_ms"] is not None and a["seconds"] > 0 and a["p99_ms"] < bar
                  and a["error_rate_percent"] < config["holds_error_percent"])
         checks["confirm: fix holds"] = _check(

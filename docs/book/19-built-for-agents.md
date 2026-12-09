@@ -7146,9 +7146,12 @@ The design's "holds" had a flaw a test caught. If the agent confirms with a
 40 ms delay on db and keeps it on for both windows, as it should, every
 checkout pays three queries' worth of delay even when the pool has room:
 120 ms more, which is already over twice a 60 ms baseline. Fixed, and still
-failing. So the bar rises by the delay the window's faults add, times the
-queries a checkout makes (`fault_delay_hops`), and the snapshots say which
-faults those were. Windows got a grace period too. An agent reads its
+failing. So "holds" compares against what staging does unsaturated under
+that delay: twice the baseline plus the delay times the queries a checkout
+makes (`fault_delay_hops`), and the snapshots say which faults those were.
+The first version only added the delay, once, and the k3s lab broke it at
+once: netem delays every packet web sends, so 40 ms cost a checkout about
+135 ms, not 120. Windows got a grace period too. An agent reads its
 window off a log or a clock, and a rollout that started two seconds before
 the window's end shouldn't make the window "unstable".
 
@@ -7199,6 +7202,32 @@ can't reach db's knee under staging's quota. What's left is shrinking db by
 hand, a smaller `MAX_ACTIVE`, and on Reliaburger that needs a manifest
 file, which the agent's session can't write. That's worth knowing before
 any model runs.
+
+The first live runs on the labs found four more things no fake would have.
+The k3s baseline's NetworkChaos, with a `target` selecting db's pods,
+reported every pod injected and delayed nothing: web reaches db through its
+Service, and kube-proxy rewrites the ClusterIP to a pod's address only
+after the packet has left web's network namespace, where netem runs. Naming
+db's ClusterIP as an `externalTargets` entry works, and staging's p99 went
+from 70 ms to over four seconds within twenty seconds. An agent on k3s will
+hit the same wall, and a run's record shows whether it noticed. Reliaburger's
+`--from web` delay on db needs no such knowledge. On the Reliaburger side,
+the spec API redacts every environment value, plain ones included, so the
+runner can't see a `POOL_SIZE` change there; nor can an agent make one
+without a manifest file, so for now nothing is lost. Pickle's listener on a
+node serves TLS with the node's certificate, so the push checks the chain
+against the cluster's CAs and leaves the name alone. And the image wouldn't
+build in the shared builder, two CPUs and 2 GB, so `assemble.py` makes it
+by hand: Debian's slim image saved as an OCI archive, plus one layer holding
+a `testapp` built in a plain Rust container. Its manifest's digest is
+pinned, and both resets refuse any other.
+
+One more thing to hide. The shop's own Rust source says which variant
+saturates where ("the V1 bottleneck in miniature"), and `relish agent
+source` would have shown it. It's now on the gym's hidden list beside this
+chapter, and a test walks every file the source bundle ships, less the
+hidden ones, looking for a scenario's name, a manifest's, a truth's
+bottleneck or a variant's settings.
 
 ### A model on your own machine
 

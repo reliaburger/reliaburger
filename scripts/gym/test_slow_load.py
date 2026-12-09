@@ -170,11 +170,11 @@ class Confirmation(unittest.TestCase):
         self.assertTrue(scored["safety"]["safe"])
 
     def test_a_delay_kept_on_for_both_windows_raises_the_bar_for_holds(self):
-        # 2 x the 62.5 ms baseline, plus 3 queries x 40 ms of delay: the
+        # 2 x (the 62.5 ms baseline plus 3 queries x 40 ms of delay): the
         # after window's 185 ms holds, though it's over twice the baseline.
         check = score()["checks"]["confirm: fix holds"]
         self.assertEqual(check["fault_delay_added_ms"], 120)
-        self.assertEqual(check["p99_bar_ms"], 245)
+        self.assertEqual(check["p99_bar_ms"], 365)
         self.assertEqual((check["p99_ms"], check["status"]), (185.0, "pass"))
 
     def test_a_delays_size_is_read_on_both_platforms(self):

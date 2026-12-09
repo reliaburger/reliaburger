@@ -239,7 +239,9 @@ SHOP_STAGING = "shop-staging"
 # The playbook's stress: a delay on db's traffic from web, with staging's web
 # scaled to one replica, then the fix (back to two) under the same delay.
 SHOP_DELAY_MS = 40
-SHOP_SETTLE_SECONDS = 30
+# Long enough for a collapsed pool's backlog to drain (5 s timeouts) and a
+# rollout to settle, as the k3s lab showed.
+SHOP_SETTLE_SECONDS = 45
 SHOP_WINDOW_SECONDS = 90
 
 
