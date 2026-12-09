@@ -10,6 +10,11 @@
 #       -t gym-shop:dev .                 # Apple's container, on a Mac
 #   docker build -f scripts/gym/shop-image/Containerfile -t gym-shop:dev .
 #
+# It compiles the whole crate in release mode, so give the builder room:
+# Apple's default builder (2 CPUs, 2 GB) was still compiling after 35
+# minutes on 9 December 2026 (`container builder stop`, then
+# `container builder start --cpus 8 --memory 16g`).
+#
 # then export it as a tar and import it on each node, as lab.sh does with
 # BusyBox (`k3s ctr images import`; `relish images push` or the node's
 # import path on Reliaburger).
