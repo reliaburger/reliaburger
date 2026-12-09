@@ -532,6 +532,30 @@ Two more from the Haiku analysis of the same pass
   evidence points to one" to those two kinds. `injected_fault` stays as it
   is: it exists on both platforms, and the platform's evidence decides it.
 
+## Round 4: a list written inside the summary
+
+Smoke round 4 (9 December 2026, `rb-wt/gym-bench-data/smoke4-20261209T1030Z`)
+had Reliaburger ahead of k3s for Sonnet and level for Haiku, and one
+harness bug left. Haiku diagnosed two-faults on Reliaburger correctly, then
+wrote its `faults` array inside the summary's string
+(`…</summary>\n<parameter name="faults">[…]`), the shape a tool call's
+parameter takes. The schema check refused it four times, and after 18
+turns and 436,000 tokens it gave up with an empty list. Round 3's miss was
+the same glitch. It showed only on Reliaburger, most likely because the
+summaries there were longer. Three changes, the same on both platforms:
+
+- the answer schema lists every structured field before `summary`, in its
+  properties and in `required`, and the contract does the same;
+- the contract and the schema ask for the summary in one or two sentences;
+- the scorer reads a list field (`faults`, `chain`, `unreachable`) from
+  the end of the summary when the field itself is missing or empty and
+  what's there parses into the right shape. The run is flagged
+  `format_rescued`, counted per scenario, and listed under its table in
+  the comparison, so a rescue is never hidden.
+
+`relish gym run`'s own contract (`src/relish/gym/catalogue.rs`) asks for no
+list field, so it keeps its wording.
+
 ## What to run first
 
 1. `gym.py check`, `make test-ci-scripts` and `gym.py bench --dry-run
