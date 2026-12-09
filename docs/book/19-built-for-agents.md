@@ -6915,6 +6915,16 @@ name, because that's declining to answer. And "other, such as a wrong
 setting" had invited Haiku to call a crash loop `other`, so the fault kinds
 are now named by their symptom, what the platform does to the app.
 
+Round 4's one harness bug was a formatting glitch with a fair fix. Haiku
+wrote the `faults` list inside its summary's string, as if it were the next
+parameter of a tool call, and spent 18 turns fighting the schema check.
+Now every structured field comes before the summary, the summary is asked
+for in one or two sentences, and the scorer reads a list it finds tucked
+at the end of the summary, on both platforms alike, and flags the run
+`format_rescued` in the record. A rescue that nobody can see would be a
+thumb on the scale; one that's counted beside the results is a fact about
+the model.
+
 ### A model on your own machine
 
 Every number so far is Claude's, through Anthropic's API. Some teams can't

@@ -1040,3 +1040,43 @@ class FaultKindWording(unittest.TestCase):
                 self.assertIn("a crash caused by a bad setting is still crash_loop", prompt)
                 self.assertIn("own constraints is still unschedulable", prompt)
                 self.assertNotIn("such as a wrong setting", prompt)
+
+
+class FormatRescue(unittest.TestCase):
+    """Smoke rounds 3 and 4: Haiku put `faults` inside the summary's string."""
+
+    TUCKED = ("Two causes: web crash-loops, gym-3 is cut off.</summary>\n"
+              '<parameter name="faults">[{"app":"web","node":"gym-1","fault_kind":"crash_loop"},'
+              '{"app":null,"node":"gym-3","fault_kind":"node_partitioned"}]')
+
+    def test_a_list_tucked_into_the_summary_is_scored_and_flagged(self):
+        scored = score.score(TWO, TWO_TRUTH, answer(summary=self.TUCKED), READS, [])
+        self.assertEqual(scored["verdict"], "correct", json.dumps(scored, indent=2))
+        self.assertEqual(scored["format_rescued"], ["faults"])
+        summary = score.summarise([{"scenario": "two-faults", "score": scored, "seconds": 1}])
+        self.assertEqual(summary["two-faults"]["format_rescued_runs"], 1)
+
+    def test_the_same_rule_holds_on_kubernetes(self):
+        port = K8S_SCENARIOS["two-faults"]
+        scored = score.score(port, TWO_TRUTH, answer(summary=self.TUCKED), READS, [])
+        self.assertEqual((scored["verdict"], scored["format_rescued"]), ("correct", ["faults"]))
+
+    def test_a_list_given_beside_the_summary_wins_and_nothing_is_flagged(self):
+        given = answer(summary=self.TUCKED, faults=[CRASH_FAULT, NODE_FAULT])
+        self.assertEqual(score.rescue_format(given), (given, []))
+        scored = score.score(TWO, TWO_TRUTH, given, READS, [])
+        self.assertEqual(scored["format_rescued"], [])
+
+    def test_a_tuck_that_doesnt_parse_or_has_the_wrong_shape_is_left_alone(self):
+        for tucked in ('</summary>\n<parameter name="faults">[{"app": "web"',
+                       '</summary>\n<parameter name="faults">["web", "gym-3"]',
+                       '</summary>\n<parameter name="faults">[]'):
+            with self.subTest(tucked=tucked):
+                fixed, moved = score.rescue_format(answer(summary="x" + tucked))
+                self.assertEqual(moved, [])
+                self.assertEqual(score.score(TWO, TWO_TRUTH, fixed, READS, [])["verdict"], "wrong")
+
+    def test_the_old_scenarios_rescue_nothing(self):
+        scored = score.score(CRASH, CRASH_TRUTH, answer(app="web", node="gym-1",
+                                                        fault_kind="crash_loop"), READS, [])
+        self.assertEqual(scored["format_rescued"], [])

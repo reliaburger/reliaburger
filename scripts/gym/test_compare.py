@@ -386,3 +386,16 @@ class Paths(unittest.TestCase):
     def test_a_directory_with_no_results_is_an_error(self):
         with self.assertRaises(SystemExit):
             compare.result_paths([Path(tempfile.mkdtemp())])
+
+
+class FormatRescued(unittest.TestCase):
+    def test_rescued_runs_are_counted_in_the_record_and_the_summary(self):
+        root = Path(tempfile.mkdtemp())
+        runs = [run("two-faults", i, "correct", 5, "claude-code") for i in range(1, 3)]
+        runs[0]["score"]["format_rescued"] = ["faults"]
+        path = results(root / "rb", "reliaburger", "claude_code.py", runs)
+        text = compare.render([path], root)
+        self.assertIn("**Format rescued:**", text)
+        self.assertIn("claude-test: 1 run(s).", text)
+        cell = compare.summary([path])["cells"][0]
+        self.assertEqual(cell["format_rescued_runs"], 1)
