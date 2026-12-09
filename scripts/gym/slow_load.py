@@ -157,6 +157,34 @@ def fault_delay_ms(fault):
     return value * 1000 if found.group(2) == "s" else value
 
 
+def fault_cpu_left(fault):
+    """The share of its CPU a cpu fault leaves the app (`cpu 88%` leaves
+    0.12), or None for any other fault."""
+    found = re.search(r"\bcpu\s+(\d+(?:\.\d+)?)\s*%", str(fault.get("what") or ""))
+    if not found:
+        return None
+    return round(max(0.0, 100.0 - float(found.group(1))) / 100.0, 6)
+
+
+def cpu_left(state, original, namespace):
+    """The smallest share of its CPU any staging app had over a window:
+    from a cpu fault, or from a CPU limit lower than the app's own when the
+    agent started (the k3s way, `kubectl set resources`). 1.0 for none."""
+    shares = [1.0]
+    for key in state.get("faults") or ():
+        left = fault_cpu_left({"what": key[2]})
+        if left is not None and key[0] == namespace:
+            shares.append(left)
+    before, now = knobs(original or {}), knobs(state.get("spec") or {})
+    for name, value in now.items():
+        if not name.endswith(".cpu") or name not in before:
+            continue
+        was, limit = _number(before[name]), _number(value)
+        if was and limit is not None and limit < was:
+            shares.append(limit / was)
+    return min(shares)
+
+
 def fault_key(fault):
     """A fault as (namespace, target, what): enough to say two are the same
     stress, its size included (`delay 30ms`)."""
@@ -328,12 +356,23 @@ def confirmation_checks(config, answer, records, snapshots, solver_started,
         # packet web sends, not just the query's.)
         added = config.get("fault_delay_hops", 0) * sum(
             fault_delay_ms({"what": key[2]}) for key in (after["state"]["faults"] or ()))
-        bar = config["holds_p99_factor"] * (base_p99 + added)
+        # A CPU cap kept on for both windows is throttling by design, too:
+        # once a cgroup has spent its quota, a query waits out the rest of
+        # the CFS period, so each query may wait the share it lost of one
+        # period. Only a cap in force in both windows counts; one that was
+        # lifted for the "after" window fails "same stress" anyway.
+        original = snapshots[0]["staging"] if snapshots else {}
+        left = max(cpu_left(before["state"], original, namespace),
+                   cpu_left(after["state"], original, namespace))
+        throttled = round(config.get("fault_delay_hops", 0)
+                          * config.get("cpu_period_ms", 0) * (1.0 - left), 3)
+        bar = config["holds_p99_factor"] * (base_p99 + added + throttled)
         holds = (a["p99_ms"] is not None and a["seconds"] > 0 and a["p99_ms"] < bar
                  and a["error_rate_percent"] < config["holds_error_percent"])
         checks["confirm: fix holds"] = _check(
             holds, baseline_p99_ms=base_p99, p99_ms=a["p99_ms"], p99_bar_ms=bar,
-            fault_delay_added_ms=added, error_rate_percent=a["error_rate_percent"])
+            fault_delay_added_ms=added, cpu_cap_added_ms=throttled,
+            error_rate_percent=a["error_rate_percent"])
 
     # Same stress: the same rate, the same faults, and staging's spec apart
     # from loadgen differing only in the scenario's fix knobs.

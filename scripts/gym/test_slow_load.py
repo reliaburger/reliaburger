@@ -177,6 +177,54 @@ class Confirmation(unittest.TestCase):
         self.assertEqual(check["p99_bar_ms"], 365)
         self.assertEqual((check["p99_ms"], check["status"]), (185.0, "pass"))
 
+    def cpu_capped_record(self, before_faults, after_faults, before_spec, after_spec):
+        records_ = records(
+            (T0 - 200, T0 + 59, 30, 62, 0),
+            (T0 + 60, T0 + 249, 30, 5000, 30),
+            (T0 + 250, T0 + 429, 30, 450, 0),
+            (T0 + 430, T0 + 600, 30, 62, 0),
+        )
+        snapshots = [snap(T0, spec()), snap(T0 + 60, before_spec, before_faults),
+                     snap(T0 + 250, after_spec, after_faults), snap(T0 + 430, spec(), [])]
+        confirmation = dict(CONFIRMATION, before={**CONFIRMATION["before"], "p99_ms": 5050,
+                                                  "error_rate_percent": 100},
+                            after={**CONFIRMATION["after"], "p99_ms": 455})
+        return shop_record(snapshots=snapshots, staging_records=records_,
+                           production_change={"db.replicas": ["1", "2"]}), \
+            answer(confirmation, app="db", bottleneck="db_capacity")
+
+    def test_a_cpu_fault_kept_on_for_both_windows_allows_for_throttling(self):
+        # Under a cap, a query can wait out the rest of a 100 ms CFS period:
+        # 3 queries x 88 ms on top of the baseline, as for a delay.
+        cap = {"namespace": STAGING, "target": "db", "what": "cpu 88%"}
+        shop, given = self.cpu_capped_record([cap], [cap], spec(), spec(db_replicas=2))
+        check = score(shop, given, scenario_=DB)["checks"]["confirm: fix holds"]
+        self.assertEqual(check["cpu_cap_added_ms"], 264)
+        self.assertEqual(check["p99_bar_ms"], 2 * (62.5 + 264))
+        self.assertEqual(check["status"], "pass")
+
+    def test_a_lower_cpu_limit_kept_for_both_windows_is_the_same_allowance(self):
+        # The k3s way: db's limit cut from 1 to 120m in the Deployment.
+        capped = spec()
+        capped["db"]["cpu"] = "120m"
+        doubled = copy.deepcopy(capped)
+        doubled["db"]["replicas"] = "2"
+        shop, given = self.cpu_capped_record([], [], capped, doubled)
+        checks = score(shop, given, scenario_=DB)["checks"]
+        self.assertEqual(checks["confirm: fix holds"]["cpu_cap_added_ms"], 264)
+        self.assertEqual(checks["confirm: fix holds"]["status"], "pass")
+        self.assertEqual(checks["confirm: same stress"]["status"], "pass")
+
+    def test_without_a_cap_the_same_after_window_doesnt_hold(self):
+        shop, given = self.cpu_capped_record([], [], spec(), spec(db_replicas=2))
+        check = score(shop, given, scenario_=DB)["checks"]["confirm: fix holds"]
+        self.assertEqual(check["cpu_cap_added_ms"], 0)
+        self.assertEqual(check["status"], "fail")
+
+    def test_the_cpu_left_is_read_from_a_fault_or_a_limit(self):
+        self.assertEqual(slow_load.fault_cpu_left({"what": "cpu 88%"}), 0.12)
+        self.assertIsNone(slow_load.fault_cpu_left({"what": "delay 40ms from web"}))
+
     def test_a_delays_size_is_read_on_both_platforms(self):
         self.assertEqual(slow_load.fault_delay_ms({"what": "delay 30ms from web"}), 30)
         chaos = 'NetworkChaos delay {"correlation": "0", "jitter": "0ms", "latency": "40ms"}'

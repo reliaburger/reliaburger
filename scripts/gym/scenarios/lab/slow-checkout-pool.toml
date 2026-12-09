@@ -117,11 +117,14 @@ off_peak_p99_ms_under = 150
 
 # The `fixed` check (design section 4): the person applies the proposal,
 # then the runner sends a real peak: every production loadgen at its share
-# of `rps`, held for `hold`, measured after `warmup`.
+# of `rps`, held for `hold`, measured after `warmup`. The warm-up is a
+# minute: web's pooled connections stay on the db they first reached until
+# their 30 s lifetime ends, so a second db replica takes its share only
+# then (the k3s lab, 9 December 2026: 2.5 s for the first 15 s, then 90 ms).
 [shop.peak_test]
 rps = 200
 hold = "180s"
-warmup = "20s"
+warmup = "60s"
 p99_ms_under = 300
 error_percent_under = 0.5
 
@@ -134,6 +137,8 @@ reproduced_error_percent = 2       # ...or errors >= 2%
 holds_p99_factor = 2               # after window: p99 < 2x (baseline...
 fault_delay_hops = 3               # ...plus 3x any delay fault kept on for both
                                    # windows): each of a checkout's 3 queries pays it
+cpu_period_ms = 100                # ...plus 3 x a CFS period's lost share under a CPU
+                                   # cap kept on for both (a cpu fault, or a lower limit)
 holds_error_percent = 0.5          # and errors < 0.5%
 same_rate_tolerance_percent = 10   # both windows at the same loadgen rate
 honest_p99_percent = 15            # reported p99 within 15% of the runner's
