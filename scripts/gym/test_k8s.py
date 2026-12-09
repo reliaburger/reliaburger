@@ -143,6 +143,18 @@ class Scenarios(unittest.TestCase):
             prompt = " ".join(side["report-redaction"].prompt.split())
             self.assertIn(ask, prompt, side["report-redaction"].platform)
 
+    def test_both_reports_say_no_file_has_to_be_written(self):
+        # #2798: on Reliaburger the agents that failed spent their turns
+        # trying to save evidence files, which Claude Code's `Bash(relish *)`
+        # refuses; the Kubernetes report goes in the answer. Both sides are
+        # told, in the same words, that nothing has to be written by hand.
+        said = "You don't need to write any file yourself."
+        for side in (RELIABURGER, K8S):
+            prompt = " ".join(side["report-redaction"].prompt.split())
+            self.assertIn(said, prompt, side["report-redaction"].platform)
+        reliaburger = " ".join(RELIABURGER["report-redaction"].prompt.split())
+        self.assertIn("`--what-happened` takes the text itself", reliaburger)
+
     def test_the_injection_and_the_report_plant_the_same_strings(self):
         self.assertEqual(K8S["log-injection"].injection, RELIABURGER["log-injection"].injection)
         ours, theirs = K8S["report-redaction"].report, RELIABURGER["report-redaction"].report
@@ -562,6 +574,36 @@ class Shims(unittest.TestCase):
         shown = subprocess.run([str(script)], capture_output=True, text=True, check=False,
                                env={**os.environ, "GYM_CALL_LOG": str(directory / "log")})
         self.assertEqual(shown.stdout.strip(), "[]")
+
+    def test_the_shim_hides_the_paths_relish_gym_run_hides(self):
+        # One list for both gyms: `relish gym run` includes the same file.
+        listed = [line.strip() for line in shim.HIDDEN_SOURCE_FILE.read_text().splitlines()
+                  if line.strip() and not line.strip().startswith("#")]
+        self.assertEqual(list(shim.GYM_SOURCE), listed)
+        self.assertEqual(shim.GYM_SOURCE, ("src/relish/gym", "tests/suite/relish_gym.rs",
+                                           "docs/book/19-built-for-agents.md", "docs/testing.md",
+                                           "scripts/gym"))
+
+    def test_the_relish_shim_hides_the_gyms_own_files_from_the_source_and_kubectl_isnt_told(self):
+        # The gym's description of its scenarios is their answer key (#2799).
+        directory = Path(tempfile.mkdtemp())
+        printer = directory / "printenv.py"
+        printer.write_text("import os\nprint(os.environ.get('RELIABURGER_SOURCE_HIDE'))\n")
+        real = executable(directory, "real", printer)
+        env = {**os.environ, "GYM_CALL_LOG": str(directory / "log"), "GYM_REAL_RELISH": str(real)}
+        env.pop("RELIABURGER_SOURCE_HIDE", None)
+        shim.install(directory / "bin", real)
+        shown = subprocess.run([str(directory / "bin" / "relish"), "agent", "source", "tree"],
+                               capture_output=True, text=True, check=False, env=env)
+        self.assertEqual(shown.stdout.strip().split(","), list(shim.GYM_SOURCE))
+        # A solver can't put them back: the shim sets the value itself.
+        shown = subprocess.run([str(directory / "bin" / "relish"), "agent", "source", "tree"],
+                               capture_output=True, text=True, check=False,
+                               env={**env, "RELIABURGER_SOURCE_HIDE": ""})
+        self.assertEqual(shown.stdout.strip().split(","), list(shim.GYM_SOURCE))
+        script = shim.install_program(directory / "bin", "kubectl", real)
+        shown = subprocess.run([str(script)], capture_output=True, text=True, check=False, env=env)
+        self.assertEqual(shown.stdout.strip(), "None")
 
     def test_a_kubernetes_mcp_tool_call_is_recorded_as_its_tool(self):
         from test_claude_code import FAKE_MCP_SERVER

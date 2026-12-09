@@ -1,0 +1,11 @@
+# The paths the agent gym hides from the solver's `relish agent source`
+# (RELIABURGER_SOURCE_HIDE, #2799): they describe the scenarios, so they're
+# the answer key. One repository path per line; a directory hides what's
+# under it. The Python gym's shim (shim.GYM_SOURCE) and `relish gym run`
+# (catalogue::hidden_source) both read this file. `scripts/gym/` isn't in
+# the source bundle; it's listed so a build that carried it would hide it.
+src/relish/gym
+tests/suite/relish_gym.rs
+docs/book/19-built-for-agents.md
+docs/testing.md
+scripts/gym

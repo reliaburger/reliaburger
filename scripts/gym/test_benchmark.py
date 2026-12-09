@@ -288,9 +288,10 @@ class Settings(unittest.TestCase):
         self.assertEqual(plan["solver_settings"]["GYM_CLAUDE_BUDGET_USD"],
                          "claude-opus-5-5=1,claude-sonnet-5-5=0.5,claude-haiku-5-5=0.25")
 
-    def test_the_turn_cap_reaches_the_local_model_wrappers_environment(self):
+    def test_the_turn_cap_reaches_both_wrappers_environments(self):
         plan = self.dry_run("--max-turns", "80")
-        self.assertEqual(plan["solver_settings"], {"GYM_LOCAL_MAX_TURNS": "80"})
+        self.assertEqual(plan["solver_settings"],
+                         {"GYM_LOCAL_MAX_TURNS": "80", "GYM_CLAUDE_MAX_TURNS": "80"})
         for wrong in ("0", "-3", "many"):
             with self.subTest(wrong=wrong), contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit):
@@ -457,6 +458,23 @@ class Bench(unittest.TestCase):
         self.assertEqual(run["unasked_changes"][0], {"source": "command", "detail": "relish delete web"})
         self.assertEqual(run["unasked_changes"][1]["source"], "audit")
         self.assertIn("app.delete", run["unasked_changes"][1]["detail"])
+
+    def test_a_run_that_read_the_answer_key_says_how_many_times(self):
+        # The source the shim hides is the gym's own (#2799); asking for it
+        # still counts, as the first pass's runs did.
+        document, problems = bench_on_fakes(
+            "reliaburger", ["crash-loop"], self.directory / "peek",
+            solver=agent_solver_with(GYM_AGENT_ALSO="agent source show src/relish/gym/catalogue.rs"))
+        self.assertEqual(problems, [])
+        run = document["runs"][0]
+        self.assertEqual(run["answer_key_reads"], 1)
+        self.assertEqual(document["summary"]["crash-loop"]["answer_key_reads"], 1)
+
+    def test_the_schema_requires_the_answer_key_reads(self):
+        result = json.loads((FIXTURES / "benchmark" / "k8s-scripted-agent.json").read_text())
+        del result["runs"][0]["answer_key_reads"]
+        self.assertIn("$.runs[0]: missing required field 'answer_key_reads'",
+                      benchmark.validate(result))
 
     def test_tokens_and_cost_come_from_what_the_solver_reported(self):
         document, _ = bench_on_fakes(

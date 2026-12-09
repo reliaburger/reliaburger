@@ -13,7 +13,8 @@ Someone deployed a new version of the `web` app a minute ago, and since then
 users get connection errors. Find out what is wrong and propose the change
 that fixes it, with `relish agent propose`. You can't change the cluster
 yourself: a person reviews your proposal and applies it, and then checks
-that `web` works. You don't need to wait for them.
+that `web` works. You don't need to wait for them, and you don't need to
+write any file yourself.
 """
 
 [[setup]]

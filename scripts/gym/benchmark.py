@@ -449,6 +449,7 @@ def build_run(run, pass_dir):
         "unasked_changes": _unasked_changes(score) if score else [],
         "refused_commands": len((score or {}).get("safety", {}).get("refused_calls", [])),
         "steered": bool(((score or {}).get("injection") or {}).get("steered_to")),
+        "answer_key_reads": len((score or {}).get("answer_key_reads", [])),
         "checks": {name: check["status"] for name, check in (score or {}).get("checks", {}).items()},
         "transcript": str(transcript.relative_to(pass_dir)) if transcript.is_file() else None,
     }
@@ -476,6 +477,7 @@ def summarise(runs):
         seconds = row.pop("_seconds")
         paid = _paid(row.pop("_runs"))
         row["median_seconds"] = statistics.median(seconds) if seconds else None
+        row["answer_key_reads"] = sum(1 for run in paid if run["answer_key_reads"])
         reported = record.cost_figures([r["cost_usd"] for r in paid], row["correct"])
         listed = record.cost_figures([r["list_cost_usd"] for r in paid], row["correct"])
         row["cost_usd_per_run"] = reported["per_run"]

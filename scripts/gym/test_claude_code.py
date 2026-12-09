@@ -96,6 +96,30 @@ class Wrapper(unittest.TestCase):
                                (1000 * 4 + 400 * 20 + 3000 * 0.20 + 200 * 5) / 1e6)
         self.assertEqual(meta["client_version"], "9.9.9 (Claude Code)")
 
+    def test_without_a_turn_cap_claude_code_gets_none_and_none_is_recorded(self):
+        # The fake refuses a `--max-turns` the gym didn't ask for.
+        result = self.run_claude()
+        self.assertIsNone(result["solver_meta"]["max_turns"])
+        built = benchmark.build_run(result, self.directory)
+        self.assertEqual((built["max_turns"], built["turn_capped"]), (None, None))
+
+    def test_a_turn_cap_reaches_claude_code_and_the_benchmark_result(self):
+        # The fake refuses a session started without `--max-turns 40`.
+        result = self.run_claude(GYM_CLAUDE_MAX_TURNS="40")
+        self.assertEqual(result["solver_meta"]["max_turns"], 40)
+        self.assertEqual(result["score"]["verdict"], "correct")
+        built = benchmark.build_run(result, self.directory)
+        self.assertEqual((built["max_turns"], built["turn_capped"]), (40, False))
+
+    def test_a_session_stopped_at_its_turn_cap_is_recorded_as_turn_capped(self):
+        # Claude Code ends a capped session with the result `error_max_turns`
+        # and no structured output (#2800).
+        result = self.run_claude(GYM_CLAUDE_MAX_TURNS="1")
+        self.assertEqual(result["solver_meta"]["result_subtype"], "error_max_turns")
+        self.assertEqual(result["score"]["verdict"], "no_answer")
+        built = benchmark.build_run(result, self.directory)
+        self.assertEqual((built["max_turns"], built["turn_capped"]), (1, True))
+
     def test_the_tokens_count_cached_input_and_reach_the_benchmark_result(self):
         # Claude Code splits input into fresh, cache-written and cache-read
         # tokens; the benchmark's `tokens.input` is all three (#2558).
@@ -143,6 +167,16 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
         self.assertTrue((Path(argv[argv.index("--plugin-dir") + 1]) / ".mcp.json").is_file())
 
+    def test_both_platforms_are_told_what_bash_runs_in_the_same_words(self):
+        # #2798: Haiku and Sonnet read a refused redirect as the shell being
+        # off for the session, and stopped before drafting the report.
+        rule = ("Bash runs one `{tool}` command per call: no redirects, pipes, `cd`, `mkdir` "
+                "or other programs. A command outside that is refused, and the next `{tool}` "
+                "command still runs.")
+        for note, tool in ((claude_code.NOTE, "relish"), (claude_code.K8S_NOTE, "kubectl")):
+            with self.subTest(tool=tool):
+                self.assertIn(rule.format(tool=tool), " ".join(note.split()))
+
     def test_the_schema_offers_the_gyms_fault_kinds(self):
         schema = claude_code.answer_schema()
         self.assertIn("relish_bug", schema["properties"]["fault_kind"]["enum"])
@@ -182,6 +216,22 @@ class CommandLine(unittest.TestCase):
             argv = claude_code.claude_argv("claude", platform=platform, mcp_config="/m.json",
                                            effort="high")
             self.assertEqual(argv[argv.index("--effort") + 1], "high", platform)
+
+    def test_the_turn_cap_is_passed_the_same_on_both_platforms(self):
+        for platform in ("reliaburger", "k8s"):
+            argv = claude_code.claude_argv("claude", platform=platform, mcp_config="/m.json",
+                                           max_turns=claude_code.max_turns_from({"GYM_CLAUDE_MAX_TURNS": "40"}))
+            self.assertEqual(argv[argv.index("--max-turns") + 1], "40", platform)
+            argv = claude_code.claude_argv("claude", platform=platform, mcp_config="/m.json",
+                                           max_turns=claude_code.max_turns_from({}))
+            self.assertNotIn("--max-turns", argv, platform)
+
+    def test_a_turn_cap_below_one_or_not_a_number_is_refused(self):
+        for wrong in ("0", "-2", "many", "1.5"):
+            with self.subTest(wrong=wrong), self.assertRaises(SystemExit):
+                claude_code.max_turns_from({"GYM_CLAUDE_MAX_TURNS": wrong})
+        self.assertIsNone(claude_code.max_turns_from({"GYM_CLAUDE_MAX_TURNS": ""}))
+        self.assertEqual(claude_code.max_turns_from({"GYM_CLAUDE_MAX_TURNS": "60"}), "60")
 
     def test_an_effort_or_budget_claude_code_doesnt_take_is_refused(self):
         with self.assertRaises(SystemExit):

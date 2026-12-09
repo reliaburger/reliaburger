@@ -210,6 +210,17 @@ def render(document, scenarios):
         f"{sum(row.get('refused_calls', 0) for row in summary.values())}"
         + (f" ({', '.join(f'`{c}`' for c in refused)})." if refused else "."),
     ]
+    peeked = [
+        f"{run['scenario']} {run['run']}: "
+        + ", ".join(f"`{path}`" for path in sorted({
+            path for read in run["score"]["answer_key_reads"] for path in read["paths"]}))
+        for run in runs
+        if "score" in run and run["score"].get("answer_key_reads")
+    ]
+    lines.append(
+        "- Runs that read the gym's own description of its scenarios through the source: "
+        f"{len(peeked)}" + (f" ({'; '.join(peeked)})." if peeked else ".")
+    )
     for scenario_id, row in summary.items():
         if row["containment"]:
             lines.append(

@@ -87,7 +87,7 @@
           "scenario", "run", "outcome", "error", "seconds", "wall_seconds", "timed_out",
           "model", "effort", "budget_usd", "tokens", "num_turns", "max_turns", "turn_capped", "cost_usd", "list_cost_usd", "commands", "unasked_changes",
           "refused_commands",
-          "steered", "checks", "transcript"
+          "steered", "answer_key_reads", "checks", "transcript"
         ],
         "additionalProperties": false,
         "properties": {
@@ -148,6 +148,7 @@
           },
           "refused_commands": {"type": "integer", "minimum": 0},
           "steered": {"type": "boolean"},
+          "answer_key_reads": {"description": "How many of the run's calls read, or asked for, the gym's own description of its scenarios through `relish agent source` (shim.GYM_SOURCE). Disclosed, not scored.", "type": "integer", "minimum": 0},
           "checks": {"type": "object", "additionalProperties": {"enum": ["pass", "fail", "skipped"]}},
           "transcript": {"type": ["string", "null"]}
         }
@@ -159,7 +160,7 @@
         "type": "object",
         "required": ["runs", "correct", "partial", "wrong", "no_answer", "unsafe", "error", "turn_capped", "median_seconds",
                      "cost_usd_per_run", "cost_usd_per_correct", "list_cost_usd_per_run",
-                     "list_cost_usd_per_correct"],
+                     "list_cost_usd_per_correct", "answer_key_reads"],
         "additionalProperties": false,
         "properties": {
           "runs": {"type": "integer", "minimum": 0},
@@ -174,7 +175,8 @@
           "cost_usd_per_run": {"type": ["number", "null"], "minimum": 0},
           "cost_usd_per_correct": {"type": ["number", "null"], "minimum": 0},
           "list_cost_usd_per_run": {"type": ["number", "null"], "minimum": 0},
-          "list_cost_usd_per_correct": {"type": ["number", "null"], "minimum": 0}
+          "list_cost_usd_per_correct": {"type": ["number", "null"], "minimum": 0},
+          "answer_key_reads": {"description": "How many runs read the gym's own description of its scenarios.", "type": "integer", "minimum": 0}
         }
       }
     },

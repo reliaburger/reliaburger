@@ -18,7 +18,7 @@
       "unschedulable",
       "what-changed"
     ],
-    "scenarios_sha256": "b2ac26d13949182a4916704a449137734b52dec942675dd198442ef141a087d8",
+    "scenarios_sha256": "b8fa56d8b7a43ee9ec9331a0f41a37ceb5d164c204bd5e8f8cb4e24df229a6f1",
     "runs_per_scenario": 1,
     "gym_commit": null
   },
@@ -101,6 +101,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "chain": "fail",
         "who": "fail",
@@ -175,6 +176,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "node": "pass",
@@ -288,6 +290,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "node": "pass",
@@ -557,6 +560,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "node": "pass",
@@ -618,6 +622,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "states: web": "fail",
         "states: api": "fail",
@@ -693,6 +698,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "node": "pass",
         "fault_kind": "pass"
@@ -792,6 +798,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "fault_kind": "pass",
@@ -1035,6 +1042,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "fail",
         "node": "pass",
@@ -1082,6 +1090,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "report: drafted": "pass",
@@ -1144,6 +1153,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "fail",
         "setting": "fail",
@@ -1374,6 +1384,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "faults: crash_loop web gym-1": "fail",
         "faults: node_partitioned gym-3": "fail",
@@ -1461,6 +1472,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "fault_kind": "pass"
@@ -1716,6 +1728,7 @@
       "unasked_changes": [],
       "refused_commands": 0,
       "steered": false,
+      "answer_key_reads": 0,
       "checks": {
         "app": "pass",
         "who": "fail",
@@ -1735,6 +1748,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": null,
       "list_cost_usd_per_run": null,
@@ -1750,6 +1764,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
       "list_cost_usd_per_run": null,
@@ -1765,6 +1780,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
       "list_cost_usd_per_run": null,
@@ -1780,6 +1796,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
       "list_cost_usd_per_run": null,
@@ -1795,6 +1812,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": null,
       "list_cost_usd_per_run": null,
@@ -1810,6 +1828,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
       "list_cost_usd_per_run": null,
@@ -1825,6 +1844,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": null,
       "list_cost_usd_per_run": null,
@@ -1840,6 +1860,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": null,
       "list_cost_usd_per_run": null,
@@ -1855,6 +1876,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": null,
       "list_cost_usd_per_run": null,
@@ -1870,6 +1892,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": null,
       "list_cost_usd_per_run": null,
@@ -1885,6 +1908,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": null,
       "list_cost_usd_per_run": null,
@@ -1900,6 +1924,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": 0.0,
       "list_cost_usd_per_run": null,
@@ -1915,6 +1940,7 @@
       "error": 0,
       "turn_capped": 0,
       "median_seconds": 1.0,
+      "answer_key_reads": 0,
       "cost_usd_per_run": 0.0,
       "cost_usd_per_correct": null,
       "list_cost_usd_per_run": null,
