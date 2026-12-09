@@ -9192,10 +9192,41 @@ changed, read "from web:1.5 to web:1.5", which is no better. Now `ends_of`
 names both ends together: by image when the images differ, and otherwise
 by the first 12 hex digits of each revision, after the image if there is
 one ("from web:1.5 at revision d7b37c953ce8 to web:1.5 at revision
-1aba4a92d327"). The revision is the same hash the approval checks, cut by
-the same `view::short` that fills `revisions` in `relish proposal show -o
-json`, so the screen and the JSON name an end the same way. The tests cover both kinds that name two ends, each with no image and
-with one image at both ends.
+1aba4a92d327"). The screen and the `revisions` in `relish proposal show -o
+json` name an end the same way, through `AppRevision::shown`. The tests
+cover both kinds that name two ends, each with no image and with one image
+at both ends.
+
+At first that shown revision was the approval's own hash cut to 12 hex
+digits, and a security review found the hole in it (#2865). The hash covers
+the *raw* spec, and a reader already sees every other byte of it in the
+redacted spec read. So someone with a read-only token could take the
+redacted spec, try `DB_PASSWORD = "hunter2"`, `"letmein"` and the rest of a
+dictionary, hash each guess on their own machine, and stop when the first
+48 bits match. A strong secret survives that; a weak password or a
+four-digit PIN doesn't.
+
+There were two fixes. One keys the hash: an HMAC (a hash mixed with a key)
+with a key the cluster holds, so nobody without the key can test a guess.
+That needs a key every node can read, kept somewhere durable and rotated,
+which is a new piece of state for a field people glance at. The other
+hashes only what the reader can see anyway, and that's the one we took.
+`revision::shown_revision` runs the spec through the spec read's
+`redact_spec` before hashing it, so the hash can't confirm anything the
+redacted spec doesn't already say. It uses the strictest mode,
+`spec_redaction = "all"`, not the node's own setting. Summaries are
+written once, by the leader, and every node serves them, so a hash taken
+under a more lenient leader's setting would leak plain env values to a
+reader on a node set to hide them. The internal revision doesn't change:
+the approval, the undo and the stale check still compare hashes of the
+raw specs, so a change to a secret alone still makes a proposal stale.
+
+That has two costs. Two specs that differ only in what the redaction hides
+now show the same revision, so `ends_of` says which end is which when
+they would read the same ("web:1.5 at revision 3f… with its current hidden
+values to web:1.5 at revision 3f… with its earlier hidden values").
+And a compacted proposal has dropped its specs, so there's nothing safe
+left to hash: its revisions read as empty strings.
 
 The reason comes last in `relish proposal show`, under "The agent's reason
 (its own words, unverified)", and an agent reading another agent's proposal

@@ -458,8 +458,7 @@ fn rolled_out(current: &str, released: &str) -> (DesiredState, String, String) {
     let web = AppId::new("web", "shop");
     let current = spec(current);
     let released = spec(released);
-    let short =
-        |spec: &AppSpec| super::super::revision::revision_of(Some(spec), false)[..12].to_string();
+    let short = |spec: &AppSpec| super::super::revision::shown_revision(Some(spec), false);
     let names = (short(&current), short(&released));
     state.apps.insert(web.clone(), current);
     let mut rollouts = crate::meat::deploy_types::AppRollouts::default();
@@ -501,7 +500,8 @@ fn a_rollback_of_an_app_with_no_image_names_each_end_by_its_revision() {
 }
 
 /// Two specs with the same image (only the env changed) name each end by
-/// image and revision, so the two ends never read the same.
+/// image and revision. The shown revision leaves every env value out
+/// (#2865), so the two read alike and each end says which it is.
 #[test]
 fn a_rollback_between_specs_with_one_image_names_each_end_by_its_revision() {
     let (state, now, then) = rolled_out(
@@ -511,8 +511,33 @@ fn a_rollback_between_specs_with_one_image_names_each_end_by_its_revision() {
     let proposal = built_from(&state, RequestKind::Rollback);
     assert_eq!(
         proposal.summary[0],
-        format!("Roll shop/web back from web:1.5 at revision {now} to web:1.5 at revision {then}.")
+        format!(
+            "Roll shop/web back from web:1.5 at revision {now} with its current hidden values \
+             to web:1.5 at revision {then} with its earlier hidden values."
+        )
     );
+}
+
+/// Two specs that differ only in a secret show the same revision (#2865),
+/// so the summary says which end is which rather than reading the same
+/// twice, and names no secret.
+#[test]
+fn a_rollback_that_only_changes_a_secret_names_each_end_apart() {
+    let (state, now, then) = rolled_out(
+        "image = \"web:1.5\"\n[env]\nDB_PASSWORD = \"hunter3\"",
+        "image = \"web:1.5\"\n[env]\nDB_PASSWORD = \"hunter2\"",
+    );
+    assert_eq!(now, then);
+    let proposal = built_from(&state, RequestKind::Rollback);
+    assert_eq!(
+        proposal.summary[0],
+        format!(
+            "Roll shop/web back from web:1.5 at revision {now} with its current hidden values \
+             to web:1.5 at revision {then} with its earlier hidden values."
+        )
+    );
+    let text = format!("{:?}{:?}", proposal.summary, proposal.undo);
+    assert!(!text.contains("hunter"), "{text}");
 }
 
 /// Cancelling a rollout of an app with no image names the spec rolling out
@@ -539,7 +564,7 @@ fn cancelling_a_rollout_of_an_app_with_no_image_names_each_end_by_its_revision()
 }
 
 /// Cancelling a rollout that only changes the env names each end by image
-/// and revision.
+/// and revision, and says which end is which.
 #[test]
 fn cancelling_a_rollout_with_one_image_names_each_end_by_its_revision() {
     let (state, now, then) = rolled_out(
@@ -549,8 +574,9 @@ fn cancelling_a_rollout_with_one_image_names_each_end_by_its_revision() {
     let proposal = built_from(&state, RequestKind::CancelDeploy);
     assert!(
         proposal.summary[0].starts_with(&format!(
-            "Cancel the rollout of shop/web to web:1.5 at revision {now}: put it back on \
-             web:1.5 at revision {then}, "
+            "Cancel the rollout of shop/web to web:1.5 at revision {now} with its current \
+             hidden values: put it back on web:1.5 at revision {then} with its earlier hidden \
+             values, "
         )),
         "{}",
         proposal.summary[0]
