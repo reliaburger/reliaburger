@@ -6546,6 +6546,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-set_env_through_a_follower_rolls_out_a_new_spec_into_history",
+          "binary": "reliaburger::placement",
+          "test": "set_env_through_a_follower_rolls_out_a_new_spec_into_history",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-cluster_failover-a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced",
           "binary": "reliaburger::cluster_failover",
           "test": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced",

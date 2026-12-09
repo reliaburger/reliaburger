@@ -711,10 +711,11 @@ enum Command {
     /// in memory; its migration report goes to stderr.
     #[command(group(clap::ArgGroup::new("manifest").required(true)))]
     Apply {
-        /// Manifest path or https:// URL.
+        /// Manifest path, https:// URL, or `-` for standard input.
         #[arg(group = "manifest", value_name = "PATH_OR_URL")]
         path: Option<String>,
-        /// Manifest path or https:// URL (the kubectl spelling).
+        /// Manifest path, https:// URL, or `-` for standard input (the
+        /// kubectl spelling).
         #[arg(
             short = 'f',
             long = "file",
@@ -930,6 +931,11 @@ enum Command {
         /// it, someone else's lease refuses the change, naming them.
         #[arg(long)]
         break_lease: bool,
+    },
+    /// Change one of an app's settings without a manifest, as a deploy.
+    Set {
+        #[command(subcommand)]
+        action: SetAction,
     },
     /// Remove an app from the cluster; each node then stops its instances.
     Delete {
@@ -2264,6 +2270,42 @@ enum PolicyRoleArg {
 }
 
 #[derive(Subcommand)]
+enum SetAction {
+    /// Set or unset an app's environment variables. It's a deploy like any
+    /// other: the cluster changes the app's stored spec and rolls it out,
+    /// and `relish history` and the audit log show it. It lasts until the
+    /// app's file is applied again, which puts back the file's env. Output
+    /// names the keys, never their values.
+    Env {
+        /// App name.
+        app: String,
+        /// Keys to add or change, as KEY=VALUE. A value of `ENC[AGE:...]`
+        /// (from `relish secret encrypt`) stays encrypted. A plain value
+        /// shows in the process list and shell history, so encrypt secrets.
+        #[arg(
+            value_name = "KEY=VALUE",
+            value_parser = commands::parse_env_assignment,
+            required_unless_present = "unset"
+        )]
+        assignments: Vec<(String, String)>,
+        /// A key to remove; repeat it for more.
+        #[arg(long, value_name = "KEY")]
+        unset: Vec<String>,
+        /// Namespace the app lives in. Defaults to "default".
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        /// Change an app GitOps manages. The next sync puts back the
+        /// repository's env.
+        #[arg(long)]
+        force: bool,
+        /// Break any agent lease on the app in your way (audited); without
+        /// it, someone else's lease refuses the change, naming them.
+        #[arg(long)]
+        break_lease: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SecretAction {
     /// Print the cluster's age public key (for `relish secret encrypt`).
     ///
@@ -2969,6 +3011,26 @@ async fn main() -> ExitCode {
                 cli.output,
             )
             .await
+        }
+        Command::Set {
+            action:
+                SetAction::Env {
+                    ref app,
+                    ref assignments,
+                    ref unset,
+                    ref namespace,
+                    force,
+                    break_lease,
+                },
+        } => {
+            let change = commands::EnvChange {
+                app: app.clone(),
+                namespace: namespace.clone(),
+                set: assignments.clone(),
+                unset: unset.clone(),
+                force,
+            };
+            commands::set_env(&change, break_lease, cli.output).await
         }
         Command::Delete {
             ref app,
@@ -4600,6 +4662,7 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::PortForward { .. }
         | Command::Stop { .. }
         | Command::Scale { .. }
+        | Command::Set { .. }
         | Command::Delete { .. }
         | Command::Release { .. }
         | Command::Init(_)
@@ -4757,6 +4820,7 @@ mod tests {
         "port-forward",
         "stop",
         "scale",
+        "set",
         "delete",
         "release",
         "init",
@@ -6239,6 +6303,73 @@ mod tests {
         assert!(parse(&["relish", "scale", "web"]).is_err());
     }
 
+    /// #2858: `relish set env` takes KEY=VALUE pairs, `--unset` keys, or
+    /// both, and refuses a command that names neither or a pair with no
+    /// `=`.
+    #[test]
+    fn set_env_takes_pairs_and_unsets() {
+        let cli = parse(&[
+            "relish",
+            "set",
+            "env",
+            "web",
+            "POOL_SIZE=12",
+            "URL=a=b",
+            "--unset",
+            "DEBUG",
+            "--namespace",
+            "shop",
+        ])
+        .unwrap();
+        let Command::Set {
+            action:
+                SetAction::Env {
+                    app,
+                    assignments,
+                    unset,
+                    namespace,
+                    force: false,
+                    break_lease: false,
+                },
+        } = cli.command
+        else {
+            panic!("not set env");
+        };
+        assert_eq!(app, "web");
+        assert_eq!(namespace, "shop");
+        assert_eq!(
+            assignments,
+            [
+                ("POOL_SIZE".to_string(), "12".to_string()),
+                ("URL".to_string(), "a=b".to_string())
+            ]
+        );
+        assert_eq!(unset, ["DEBUG"]);
+        assert!(parse(&["relish", "set", "env", "web", "--unset", "DEBUG"]).is_ok());
+        assert!(parse(&["relish", "set", "env", "web"]).is_err());
+        assert!(parse(&["relish", "set", "env", "web", "POOL_SIZE"]).is_err());
+        let cli = parse(&[
+            "relish",
+            "set",
+            "env",
+            "web",
+            "A=1",
+            "--force",
+            "--break-lease",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Set {
+                action: SetAction::Env {
+                    force: true,
+                    break_lease: true,
+                    ..
+                }
+            }
+        ));
+    }
+
     /// #693: `--force` deletes or rolls back an app that GitOps manages.
     #[test]
     fn delete_and_rollback_take_force() {
@@ -7157,6 +7288,9 @@ mod tests {
                             args.push("1".to_string());
                         }
                     }
+                    // A `KEY=VALUE` positional (`relish set env`) needs
+                    // the `=`.
+                    Some(name) if name.contains('=') => args.push("A=1".to_string()),
                     _ => args.push("1".to_string()),
                 }
             }

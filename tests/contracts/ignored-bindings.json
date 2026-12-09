@@ -1825,6 +1825,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "set_env_through_a_follower_rolls_out_a_new_spec_into_history",
+    "binary": "reliaburger::placement",
+    "test": "set_env_through_a_follower_rolls_out_a_new_spec_into_history"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy",
     "binary": "reliaburger::placement",
     "test": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy"

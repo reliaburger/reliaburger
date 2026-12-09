@@ -102,6 +102,7 @@ pub const GROUPS: &[CommandGroup] = &[
             "history",
             "rollback",
             "scale",
+            "set",
             "stop",
             "delete",
             "release",
