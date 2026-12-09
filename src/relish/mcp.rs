@@ -138,7 +138,9 @@ macro_rules! start_and_stop {
         "Start with `context`. For an app, `logs` and `spec` usually finish the job. \
          Answer as soon as you can name the app, the node and the cause: `explain`, \
          `source_*`, `manual_*` and the shell's `relish verify` are only for when you \
-         suspect Reliaburger itself is wrong."
+         suspect Reliaburger itself is wrong. For a status question, `context`'s `brief` \
+         answers it: an app `context` doesn't list is running; `next` lists ways to \
+         confirm, not a to-do list."
     };
 }
 

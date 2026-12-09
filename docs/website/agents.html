@@ -370,7 +370,12 @@ events, 10 by default and at most 200.</p>
 <p>Findings name their <code>nodes</code>, and a crash loop its app's <code>first_error</code>
 line (inside <code>untrusted</code>). <code>next</code> starts with the command that usually
 finishes the job, such as <code>relish agent logs web --tail 20</code>; <code>explain</code>
-comes last.</p>
+comes last. A dead node's finding says which apps it <code>strands</code>, or <code>no app</code>.</p>
+<p><code>brief</code> says when that's enough. <code>brief.apps</code> names every app that isn't
+running, with why, and ends "every other app (N) running": an app it
+doesn't name is running. <code>brief.unknown</code> groups the unknowns by why, such
+as "8 of 11 because gym-3 doesn't answer". <code>brief.causes</code> is there when
+each finding already names its cause; <code>next</code> then only confirms it.</p>
 <p><code>status</code> and <code>apps</code> have a <code>source</code>: <code>complete</code>, <code>partial</code> (some nodes
 didn't answer; counts are lower bounds) or <code>missing</code> (<code>value</code> is <code>null</code>,
 <code>reason</code> says why); <code>faults</code>, <code>leases</code>, <code>proposals</code> and <code>timeline</code> a

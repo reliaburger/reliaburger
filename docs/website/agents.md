@@ -365,7 +365,13 @@ events, 10 by default and at most 200.
 Findings name their `nodes`, and a crash loop its app's `first_error`
 line (inside `untrusted`). `next` starts with the command that usually
 finishes the job, such as `relish agent logs web --tail 20`; `explain`
-comes last.
+comes last. A dead node's finding says which apps it `strands`, or `no app`.
+
+`brief` says when that's enough. `brief.apps` names every app that isn't
+running, with why, and ends "every other app (N) running": an app it
+doesn't name is running. `brief.unknown` groups the unknowns by why, such
+as "8 of 11 because gym-3 doesn't answer". `brief.causes` is there when
+each finding already names its cause; `next` then only confirms it.
 
 `status` and `apps` have a `source`: `complete`, `partial` (some nodes
 didn't answer; counts are lower bounds) or `missing` (`value` is `null`,

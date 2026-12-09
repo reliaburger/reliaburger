@@ -609,6 +609,19 @@ fn the_instructions_say_where_to_start_and_when_to_stop() {
     );
 }
 
+/// A status question has no single cause to name, so the stop rule also
+/// says what `context` leaving an app out means, and that `next` is a list
+/// of ways to confirm, not a to-do list (#2828, smoke round 4).
+#[test]
+fn the_instructions_say_an_unlisted_app_is_running_and_next_only_confirms() {
+    let sentence = "an app `context` doesn't list is running; `next` lists ways to confirm, \
+                    not a to-do list";
+    assert!(START_AND_STOP.contains(sentence), "{START_AND_STOP}");
+    for instructions in [INSTRUCTIONS, PROPOSE_INSTRUCTIONS] {
+        assert!(instructions.contains(sentence), "{instructions}");
+    }
+}
+
 #[test]
 fn snapshot_of_the_instructions() {
     insta::assert_snapshot!(format!(
