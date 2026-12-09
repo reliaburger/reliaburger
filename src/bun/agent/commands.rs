@@ -367,6 +367,13 @@ pub enum AgentCommand {
     ClearAllFaults {
         response: oneshot::Sender<Result<String, BunError>>,
     },
+    /// Clear the workload faults with these ids: the ones the API found in
+    /// the caller's scope for a clear that names no service (#2844). Node
+    /// faults stay even when listed.
+    ClearFaultsById {
+        ids: Vec<crate::smoker::types::FaultId>,
+        response: oneshot::Sender<Result<String, BunError>>,
+    },
     /// Clear every active fault targeting a given service. `namespace`
     /// confines the clear to one tenant (`None` clears the service in every
     /// namespace, which the API allows only for unscoped tokens).
@@ -465,6 +472,7 @@ impl AgentCommand {
             AgentCommand::ClearFault { .. } => "clear_fault",
             AgentCommand::ClearAllFaults { .. } => "clear_all_faults",
             AgentCommand::ClearFaultsByService { .. } => "clear_faults_by_service",
+            AgentCommand::ClearFaultsById { .. } => "clear_faults_by_id",
             AgentCommand::ListFaults { .. } => "list_faults",
             AgentCommand::SignImage { .. } => "sign_image",
             AgentCommand::AppConfig { .. } => "app_config",
@@ -1219,6 +1227,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.reconcile_network_faults().await;
                 self.publish_dns_faults();
                 let msg = format!("cleared {} fault(s) for {service}", removed.len());
+                let _ = response.send(Ok(msg));
+            }
+            AgentCommand::ClearFaultsById { ids, response } => {
+                let removed = self.fault_registry.clear_workload_faults_by_id(&ids);
+                for rule in &removed {
+                    self.reverse_fault(rule).await;
+                }
+                self.reconcile_network_faults().await;
+                self.publish_dns_faults();
+                let msg = format!("cleared {} fault(s)", removed.len());
                 let _ = response.send(Ok(msg));
             }
             AgentCommand::ListFaults { response } => {

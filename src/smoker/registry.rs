@@ -112,6 +112,23 @@ impl FaultRegistry {
         removed
     }
 
+    /// Remove the workload faults among `ids`, for a clear that the API has
+    /// already confined to the caller's scope (#2844). Returns the removed
+    /// rules. Admin-class faults stay even when listed, as in
+    /// [`Self::clear_workload_faults`].
+    pub fn clear_workload_faults_by_id(&mut self, ids: &[FaultId]) -> Vec<FaultRule> {
+        let mut removed = Vec::new();
+        self.faults.retain(|fault| {
+            if ids.contains(&fault.id) && !fault.fault_type.requires_admin_reversal() {
+                removed.push(fault.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
     /// Remove all workload faults targeting a specific service. Returns removed
     /// rules. Admin-class faults (node operations, node pressure) are left
     /// alone even when their `target_service` matches — most carry an empty
@@ -433,6 +450,30 @@ mod tests {
         let removed = reg.clear_by_service("", None);
         assert!(removed.is_empty());
         assert_eq!(reg.len(), 2);
+    }
+
+    /// A scoped clear (#2844) names the workload faults it may reverse by id;
+    /// an id that isn't listed stays, and so does a node fault even when its
+    /// id is listed.
+    #[test]
+    fn clear_by_id_removes_only_the_listed_workload_faults() {
+        let mut reg = FaultRegistry::new();
+        let listed = reg.insert(&delay_request("web", 60)).id;
+        let unlisted = reg.insert(&delay_request("api", 60)).id;
+        let mut drain = delay_request("", 60);
+        drain.fault_type = FaultType::NodeDrain;
+        drain.target_node = Some("node-a".to_string());
+        let node = reg.insert(&drain).id;
+
+        let removed = reg.clear_workload_faults_by_id(&[listed, node, FaultId(99)]);
+
+        assert_eq!(
+            removed.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+            vec![listed]
+        );
+        let mut left: Vec<_> = reg.iter().map(|rule| rule.id).collect();
+        left.sort_by_key(|id| id.0);
+        assert_eq!(left, vec![unlisted, node]);
     }
 
     #[test]

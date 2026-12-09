@@ -437,6 +437,188 @@ async fn fault_injected_audit_carries_namespace_and_override_flags() {
     shutdown.cancel();
 }
 
+/// A DNS fault on `service` in `namespace`, which the agent applies with no
+/// running instance, so a test can hold faults in several tenants at once.
+fn dns_fault_in(service: &str, namespace: &str) -> String {
+    serde_json::to_string(&crate::smoker::types::FaultRequest {
+        workload: Default::default(),
+        task_index: None,
+        fault_type: crate::smoker::types::FaultType::DnsNxdomain,
+        target_service: service.to_string(),
+        namespace: Some(namespace.to_string()),
+        target_instance: None,
+        target_node: None,
+        duration: std::time::Duration::from_secs(300),
+        injected_by: String::new(),
+        reason: None,
+        include_leader: false,
+        override_safety: false,
+        acknowledged: true,
+    })
+    .unwrap()
+}
+
+/// The `service@namespace` of every fault a listing body holds, sorted.
+fn fault_targets(body: &str) -> Vec<String> {
+    let value: serde_json::Value = serde_json::from_str(body).unwrap();
+    let faults = value.get("faults").unwrap_or(&value).clone();
+    let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_value(faults).unwrap();
+    let mut targets: Vec<String> = faults
+        .iter()
+        .map(|fault| {
+            format!(
+                "{}@{}",
+                fault.target_service,
+                fault.namespace.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
+    targets.sort();
+    targets
+}
+
+/// A router holding faults on `web` and `api` in `team-a` and on `web` in
+/// `team-b`, with an admin and a Deployer scoped to `team-a` (#2844).
+async fn two_tenants_with_faults() -> (
+    Router,
+    tokio_util::sync::CancellationToken,
+    Audited,
+    String,
+    String,
+) {
+    let (admin, admin_key) = named_user_token("root", ApiRole::Admin);
+    let (mut scoped, scoped_key) = named_user_token("team-a-chaos", ApiRole::Deployer);
+    scoped.scope.namespaces = Some(vec!["team-a".into()]);
+    let audit = audited();
+    let (app, shutdown) = setup_with_auth_readiness_leases_and_events(
+        vec![admin, scoped],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        workload_fault_static_capabilities(),
+        None,
+        Some(Arc::clone(&audit.events)),
+    )
+    .await;
+    for (service, namespace) in [("web", "team-a"), ("api", "team-a"), ("web", "team-b")] {
+        let body = dns_fault_in(service, namespace);
+        let (status, reply) = call(&app, "POST", "/v1/fault", &admin_key, &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    (app, shutdown, audit, admin_key, scoped_key)
+}
+
+/// A team's chaos token checks its game day left nothing behind: the
+/// cluster-wide list answers it, with only its own namespace's faults.
+#[tokio::test]
+async fn a_scoped_token_lists_only_its_own_faults_across_the_cluster() {
+    let (app, shutdown, _audit, admin_key, scoped_key) = two_tenants_with_faults().await;
+    let (status, body) = call(&app, "GET", "/v1/fault?cluster=true", &scoped_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fault_targets(&body), vec!["api@team-a", "web@team-a"]);
+    // An unscoped token still sees every tenant's faults.
+    let (status, body) = call(&app, "GET", "/v1/fault?cluster=true", &admin_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        fault_targets(&body),
+        vec!["api@team-a", "web@team-a", "web@team-b"]
+    );
+    shutdown.cancel();
+}
+
+/// A scoped clear that names no service reverses every fault in the
+/// token's scope, leaves the other tenant's alone, and is audited with the
+/// ids it cleared.
+#[tokio::test]
+async fn a_scoped_clear_reverses_only_in_scope_faults_and_is_audited() {
+    let (app, shutdown, audit, admin_key, scoped_key) = two_tenants_with_faults().await;
+    let (status, body) = call(&app, "DELETE", "/v1/fault", &scoped_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("cleared 2 fault(s)"), "{body}");
+    let (_, body) = call(&app, "GET", "/v1/fault?cluster=true", &admin_key, "").await;
+    assert_eq!(fault_targets(&body), vec!["web@team-b"]);
+
+    let records = audit.records("fault.cleared-in-scope").await;
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.details.get("count").map(String::as_str), Some("2"));
+    assert_eq!(
+        record.details.get("fault_ids").map(String::as_str),
+        Some("1,2")
+    );
+    assert_eq!(
+        record.details.get("token_name").map(String::as_str),
+        Some("team-a-chaos")
+    );
+    shutdown.cancel();
+}
+
+/// `?namespace=NS` with no service clears that namespace's faults, for a
+/// scoped token only inside its scope.
+#[tokio::test]
+async fn a_namespace_clear_stays_in_the_named_namespace_and_the_tokens_scope() {
+    let (app, shutdown, audit, admin_key, scoped_key) = two_tenants_with_faults().await;
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/v1/fault?namespace=team-b",
+        &scoped_key,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("scope"), "{body}");
+    let (status, body) = call(&app, "DELETE", "/v1/fault?namespace=", &scoped_key, "").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/v1/fault?namespace=team-a",
+        &scoped_key,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call(&app, "GET", "/v1/fault?cluster=true", &admin_key, "").await;
+    assert_eq!(fault_targets(&body), vec!["web@team-b"]);
+
+    // An unscoped token clears one namespace too, and nothing outside it.
+    let body = dns_fault_in("web", "team-a");
+    assert_eq!(
+        call(&app, "POST", "/v1/fault", &admin_key, &body).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = call(&app, "DELETE", "/v1/fault?namespace=team-b", &admin_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call(&app, "GET", "/v1/fault?cluster=true", &admin_key, "").await;
+    assert_eq!(fault_targets(&body), vec!["web@team-a"]);
+
+    let records = audit.records("fault.cleared-in-scope").await;
+    let namespaces: Vec<_> = records
+        .iter()
+        .map(|record| record.namespace.clone())
+        .collect();
+    assert_eq!(
+        namespaces,
+        vec![Some("team-a".to_string()), Some("team-b".to_string())]
+    );
+    shutdown.cancel();
+}
+
+/// An unscoped token's clear with no target still reverses every
+/// workload fault, recorded as before.
+#[tokio::test]
+async fn an_unscoped_clear_still_reverses_every_tenants_faults() {
+    let (app, shutdown, audit, admin_key, _scoped_key) = two_tenants_with_faults().await;
+    let (status, body) = call(&app, "DELETE", "/v1/fault", &admin_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call(&app, "GET", "/v1/fault?cluster=true", &admin_key, "").await;
+    assert!(fault_targets(&body).is_empty(), "{body}");
+    assert_eq!(audit.records("fault.cleared-all-workload").await.len(), 1);
+    assert!(audit.records("fault.cleared-in-scope").await.is_empty());
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn audit_read_needs_cluster_wide_admin() {
     let (admin, admin_key) = named_user_token("root", ApiRole::Admin);

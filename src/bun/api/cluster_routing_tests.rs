@@ -32,6 +32,8 @@ struct FakeCluster {
     operator: String,
     /// A read-only token confined to the `api` app.
     api_reader: String,
+    /// A Deployer confined to the `team-a` namespace, a team's chaos token.
+    team_a_deployer: String,
     stop: CancellationToken,
 }
 
@@ -332,6 +334,22 @@ fn spawn_fake_agent(
                     let count = injected.lock().await.drain(..).count();
                     let _ = response.send(Ok(format!("{name} cleared {count}")));
                 }
+                AgentCommand::ClearFaultsById { ids, response } => {
+                    let mut injected = injected.lock().await;
+                    // Ids are 1-based positions; remove from the back so the
+                    // earlier positions still name the same faults.
+                    let mut positions: Vec<usize> = ids
+                        .iter()
+                        .filter_map(|id| usize::try_from(id.0).ok())
+                        .filter(|index| (1..=injected.len()).contains(index))
+                        .collect();
+                    positions.sort_unstable();
+                    positions.dedup();
+                    for index in positions.iter().rev() {
+                        injected.remove(index - 1);
+                    }
+                    let _ = response.send(Ok(format!("{name} cleared {}", positions.len())));
+                }
                 AgentCommand::ClearFault {
                     fault_id, response, ..
                 } => {
@@ -385,6 +403,16 @@ async fn start_cluster_with_desired(
         None,
     )
     .unwrap();
+    let team_a_deployer = crate::sesame::token::create_token(
+        "team-a-chaos",
+        crate::sesame::types::ApiRole::Deployer,
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["team-a".to_string()]),
+        },
+        None,
+    )
+    .unwrap();
     let stop = CancellationToken::new();
     let mut listeners = Vec::new();
     let mut membership = Vec::new();
@@ -424,7 +452,11 @@ async fn start_cluster_with_desired(
             stop.clone(),
         );
         let store = crate::sesame::auth::new_token_store();
-        *store.write().await = vec![created.token.clone(), api_reader.token.clone()];
+        *store.write().await = vec![
+            created.token.clone(),
+            api_reader.token.clone(),
+            team_a_deployer.token.clone(),
+        ];
         let static_capabilities = crate::bun::capabilities::StaticCapabilities {
             test_policy: crate::testkit::safety::ClusterTestPolicy {
                 safety_class: crate::testkit::safety::ClusterSafetyClass::Development,
@@ -489,6 +521,7 @@ async fn start_cluster_with_desired(
         known,
         operator: created.plaintext,
         api_reader: api_reader.plaintext,
+        team_a_deployer: team_a_deployer.plaintext,
         stop,
     }
 }
@@ -749,6 +782,91 @@ async fn the_cluster_fault_list_and_clear_reach_every_node() {
     let message = response.text().await.unwrap();
     assert!(message.contains("node-2: node-2 cleared 1"), "{message}");
     assert!(cluster.nodes[1].injected.lock().await.is_empty());
+}
+
+/// A team's chaos token reads and clears its own faults on every node
+/// (#2844), and never sees or touches another tenant's.
+#[tokio::test]
+async fn a_scoped_token_lists_and_clears_only_its_own_faults_on_every_node() {
+    let mut team_b_web = instance("team-b/web-0", "web", "running");
+    team_b_web.namespace = "team-b".to_string();
+    let mut team_a_web = instance("team-a/web-0", "web", "running");
+    team_a_web.namespace = "team-a".to_string();
+    let cluster = start_cluster(vec![
+        ("node-1", vec![team_a_web]),
+        ("node-2", vec![team_b_web]),
+    ])
+    .await;
+    for namespace in ["team-a", "team-b"] {
+        let mut request = network(FaultType::DnsNxdomain);
+        request.namespace = Some(namespace.to_string());
+        let (status, body) = inject(&cluster, 0, &request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(injected_count(&cluster).await, 4, "one per tenant per node");
+
+    let client = reqwest::Client::new();
+    let list = |token: String| {
+        let client = client.clone();
+        let url = format!("{}/v1/fault?cluster=true", cluster.nodes[1].url);
+        async move {
+            let listing: ClusterFaultList = client
+                .get(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut seen: Vec<String> = listing
+                .faults
+                .iter()
+                .map(|fault| {
+                    format!(
+                        "{}@{}",
+                        fault.namespace.as_deref().unwrap_or("-"),
+                        fault.node.as_deref().unwrap_or("-")
+                    )
+                })
+                .collect();
+            seen.sort();
+            seen
+        }
+    };
+    assert_eq!(
+        list(cluster.team_a_deployer.clone()).await,
+        vec!["team-a@node-1", "team-a@node-2"]
+    );
+
+    let refused = client
+        .delete(format!(
+            "{}/v1/fault?namespace=team-b",
+            cluster.nodes[1].url
+        ))
+        .bearer_auth(&cluster.team_a_deployer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(injected_count(&cluster).await, 4);
+
+    let response = client
+        .delete(format!("{}/v1/fault", cluster.nodes[1].url))
+        .bearer_auth(&cluster.team_a_deployer)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let message = response.text().await.unwrap();
+    assert!(message.contains("node-2 cleared 1"), "{message}");
+    assert!(message.contains("node-1: node-1 cleared 1"), "{message}");
+    assert_eq!(
+        list(cluster.operator.clone()).await,
+        vec!["team-b@node-1", "team-b@node-2"]
+    );
 }
 
 #[tokio::test]

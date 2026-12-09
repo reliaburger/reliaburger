@@ -1315,14 +1315,17 @@ async fn resolve_and_routes_hide_other_namespaces_from_a_workload_jwt() {
 }
 
 /// The cluster-wide fault list carries every tenant's faults and the node
-/// faults that belong to none, so a scoped caller is refused it, and its
-/// node-local list shows only its own apps' faults.
+/// faults that belong to none, so a scoped caller sees only the faults on
+/// its own apps there (#2844), as in its node-local list.
 #[tokio::test]
-async fn cluster_fault_list_refuses_a_scoped_caller() {
+async fn fault_lists_show_a_scoped_caller_only_its_own_apps_faults() {
     let fixture = Fixture::start("scope-faults").await;
     let workload = scoped_reader(&fixture, "jwt-faults").await;
     let (status, body) = get_body(&fixture, "/v1/fault?cluster=true", Some(&workload)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listing: super::faults::ClusterFaultList = serde_json::from_str(&body).unwrap();
+    let ids: Vec<u64> = listing.faults.iter().map(|fault| fault.id).collect();
+    assert_eq!(ids, vec![TARGET_FAULT_ID]);
     let (status, body) = get_body(&fixture, "/v1/fault", Some(&workload)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_str(&body).unwrap();
