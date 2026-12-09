@@ -2309,6 +2309,13 @@ async fn an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable() 
         std::collections::BTreeMap::from([("k3".to_string(), 1)])
     );
 
+    // `relish inspect` doesn't call it unplaced either (#2835).
+    let inspection = reliaburger::relish::inspect::collect(&n1.client, "ledger")
+        .await
+        .expect("inspect collects through k1");
+    let rendered = reliaburger::relish::inspect::render(&inspection);
+    assert!(!rendered.contains("Unplaced:"), "{rendered}");
+
     // `wtf` (and so `agent context`) never calls it unplaceable. Here k3's
     // Bun API still answers relish through k1's relay, since the partition
     // cuts gossip and Raft only, so `wtf` may see the replica running and
