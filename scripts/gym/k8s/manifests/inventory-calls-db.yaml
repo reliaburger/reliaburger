@@ -1,0 +1,29 @@
+# inventory: the port of apps/inventory-calls-db.toml, line for line.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory
+  namespace: default
+  labels: {app: inventory}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: inventory}
+  template:
+    metadata:
+      labels: {app: inventory}
+    spec:
+      containers:
+        - name: inventory
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              ( sleep 60
+                while true; do
+                  echo "inventory: GET /stock failed: db-proxy refused the connection; answering 503"
+                  sleep 3
+                done ) &
+              exec httpd -f -p 8080 -h /tmp

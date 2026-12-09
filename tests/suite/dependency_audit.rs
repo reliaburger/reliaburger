@@ -346,3 +346,40 @@ fn only_x25519_locks_curve25519_dalek_4_and_audit_excuses_it_only_while_locked()
         );
     }
 }
+
+/// Every exception in `.cargo/audit.toml` carries one review date. The
+/// `Makefile` holds it once, as `AUDIT_REVIEW_DUE`, and `make audit` fails
+/// after it. The `Next review:` line in `.cargo/audit.toml` must name the same
+/// date, so a review that moves one can't forget the other.
+#[test]
+fn audit_review_date_is_one_date_in_the_makefile_and_audit_toml() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let makefile = std::fs::read_to_string(root.join("Makefile")).unwrap();
+    let due = makefile
+        .lines()
+        .find_map(|line| line.strip_prefix("AUDIT_REVIEW_DUE := "))
+        .expect("the Makefile sets AUDIT_REVIEW_DUE")
+        .trim();
+    let parts: Vec<&str> = due.split('-').collect();
+    assert!(
+        parts.len() == 3
+            && [4, 2, 2]
+                .iter()
+                .zip(&parts)
+                .all(|(len, part)| part.len() == *len && part.bytes().all(|b| b.is_ascii_digit())),
+        "AUDIT_REVIEW_DUE is {due:?}, not a YYYY-MM-DD date"
+    );
+    assert!(
+        !makefile.contains("expiry=20"),
+        "make audit hard-codes its expiry instead of reading AUDIT_REVIEW_DUE"
+    );
+    let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
+    let next = audit
+        .lines()
+        .find(|line| line.starts_with("# Next review:"))
+        .expect(".cargo/audit.toml has a Next review line");
+    assert!(
+        next.contains(due),
+        ".cargo/audit.toml says {next:?}, but the Makefile's AUDIT_REVIEW_DUE is {due}"
+    );
+}

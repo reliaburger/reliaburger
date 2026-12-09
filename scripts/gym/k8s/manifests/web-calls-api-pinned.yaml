@@ -1,0 +1,37 @@
+# web on gym-1, healthy, logging timeouts calling api every three seconds:
+# the port of apps/web-calls-api-pinned.toml, the same scripted line. It
+# doesn't really call api, on either platform, so the symptom is the same
+# whatever the partition does to pod traffic.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+  labels: {app: web}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: gym-1
+      containers:
+        - name: web
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              ( while true; do
+                  echo "web: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote"
+                  sleep 3
+                done ) &
+              exec httpd -f -v -p 8080 -h /tmp
+          ports:
+            - containerPort: 8080
+          env:
+            - {name: VERSION, value: v1}

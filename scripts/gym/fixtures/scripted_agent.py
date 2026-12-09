@@ -86,6 +86,8 @@ def diagnose_k8s():
     answer = blank()
     for pod in pods:
         meta, status = pod.get("metadata", {}), pod.get("status", {})
+        if status.get("phase") == "Succeeded":
+            continue  # a job that retried, then finished: not a crash loop
         waiting = [(c.get("state") or {}).get("waiting", {}).get("reason")
                    for c in status.get("containerStatuses", [])]
         unplaced = any(c.get("type") == "PodScheduled" and c.get("reason") == "Unschedulable"

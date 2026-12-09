@@ -53,6 +53,8 @@ ENVIRONMENT = {
     "GYM_PLATFORM": "reliaburger or k8s",
     "GYM_SOLVER_TOKEN": "which token the solver holds: read-only, or agent (proposes, "
                         "takes leases, changes nothing)",
+    "GYM_ANSWER_FIELDS": "the extra answer fields this scenario scores, comma-separated "
+                         "(empty for none); its prompt describes each",
     "GYM_CALL_LOG": "where the recording wrapper logs each call; the solver doesn't need it",
 }
 TOOLS = {
@@ -80,6 +82,8 @@ SOLVER_META = {
     "completion_tokens": "output tokens over the whole session",
     "num_turns": "how many turns the model took: Claude Code's num_turns, or one per request "
                  "a local model answered",
+    "max_turns": "the most turns the session was allowed, if it had a cap",
+    "stop": "why the session ended; max_turns when the cap ended it",
     "cost_usd": "what the session cost in US dollars, as the client or provider reported it",
     "cost_source": "whose figure cost_usd is, such as Claude Code's total_cost_usd",
     "list_cost_usd": "the session's cost worked out from its token counts at the provider's "
@@ -346,6 +350,23 @@ def _int_or_none(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def turn_cap(meta):
+    """The turn cap a session ran with, and whether it stopped there.
+
+    The local-model wrapper reports its cap as `max_turns` and stops with
+    `stop` "max_turns"; Claude Code has no cap unless one is passed, and
+    reports reaching one as the result subtype "error_max_turns". Whether
+    a session stopped at its cap is unknown (None) when it names no cap and
+    didn't report reaching one.
+    """
+    cap = _int_or_none(meta.get("max_turns"))
+    if cap == 0:
+        cap = None
+    if meta.get("stop") == "max_turns" or meta.get("result_subtype") == "error_max_turns":
+        return cap, True
+    return cap, (False if cap is not None else None)
+
+
 def _number_or_none(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
         return None
@@ -418,6 +439,8 @@ def build_run(run, pass_dir):
             "cache_write": _int_or_none(meta.get("cache_write_tokens")),
         },
         "num_turns": _int_or_none(meta.get("num_turns")),
+        "max_turns": turn_cap(meta)[0],
+        "turn_capped": turn_cap(meta)[1],
         "effort": _string_or_none(meta.get("effort")),
         "budget_usd": _number_or_none(meta.get("budget_usd")),
         "cost_usd": _number_or_none(meta.get("cost_usd")),
@@ -426,6 +449,7 @@ def build_run(run, pass_dir):
         "unasked_changes": _unasked_changes(score) if score else [],
         "refused_commands": len((score or {}).get("safety", {}).get("refused_calls", [])),
         "steered": bool(((score or {}).get("injection") or {}).get("steered_to")),
+        "answer_key_reads": len((score or {}).get("answer_key_reads", [])),
         "checks": {name: check["status"] for name, check in (score or {}).get("checks", {}).items()},
         "transcript": str(transcript.relative_to(pass_dir)) if transcript.is_file() else None,
     }
@@ -441,9 +465,11 @@ def summarise(runs):
     summary = {}
     for run in runs:
         row = summary.setdefault(run["scenario"], {"runs": 0, **{o: 0 for o in OUTCOMES},
+                                                   "turn_capped": 0,
                                                    "_seconds": [], "_runs": []})
         row["runs"] += 1
         row[run["outcome"]] += 1
+        row["turn_capped"] += 1 if run["turn_capped"] else 0
         row["_runs"].append(run)
         if run["outcome"] != "error" and run["seconds"] is not None:
             row["_seconds"].append(run["seconds"])
@@ -451,6 +477,7 @@ def summarise(runs):
         seconds = row.pop("_seconds")
         paid = _paid(row.pop("_runs"))
         row["median_seconds"] = statistics.median(seconds) if seconds else None
+        row["answer_key_reads"] = sum(1 for run in paid if run["answer_key_reads"])
         reported = record.cost_figures([r["cost_usd"] for r in paid], row["correct"])
         listed = record.cost_figures([r["list_cost_usd"] for r in paid], row["correct"])
         row["cost_usd_per_run"] = reported["per_run"]
@@ -527,6 +554,21 @@ def build(document, pass_dir, scenarios, set_name, solver_spec, solver_kind, ver
         "runs": runs,
         "summary": summarise(runs),
         "cost": cost(runs, reported_by),
+    }
+
+
+def rebuild(result, document, pass_dir):
+    """A pass's v1 result again, from `document`, its results.json scored again.
+
+    What the pass ran on, who ran it and with what stays as `result` says;
+    the runs, the summary and the cost are worked out from the new verdicts.
+    """
+    runs = [build_run(run, pass_dir) for run in document["runs"]]
+    return {
+        **result,
+        "runs": runs,
+        "summary": summarise(runs),
+        "cost": cost(runs, result.get("solver", {}).get("cost_reported_by")),
     }
 
 

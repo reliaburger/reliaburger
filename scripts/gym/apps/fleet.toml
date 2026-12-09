@@ -1,0 +1,184 @@
+# The gym's fleet: thirty healthy apps in three namespaces (shop, ops, data),
+# so a scenario's cluster looks like one people run rather than a lab with
+# two apps. Nothing in it is at fault; it's what an agent has to look past.
+# Generated with its Kubernetes port, k8s/manifests/fleet.yaml: change both.
+
+[app.cart]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.checkout-ui]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.catalog]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.search]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.recommendations]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.reviews]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.wishlist]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.pricing]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.promotions]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.shipping-quote]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.metrics-relay]
+namespace = "ops"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.log-shipper]
+namespace = "ops"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.alert-router]
+namespace = "ops"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.backup-agent]
+namespace = "ops"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.cert-watcher]
+namespace = "ops"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.dns-cache]
+namespace = "ops"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.config-sync]
+namespace = "ops"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.audit-trail]
+namespace = "ops"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.status-page]
+namespace = "ops"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.cron-runner]
+namespace = "ops"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.etl-nightly]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.warehouse-loader]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.feature-store]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.model-scorer]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.report-builder]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.dedupe]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.enricher]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.archiver]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.sampler]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }
+
+[app.indexer]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v7" }

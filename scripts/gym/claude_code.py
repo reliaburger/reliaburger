@@ -54,6 +54,14 @@ passed explicitly and recorded in the meta, the same on both platforms
   DEFAULT_BUDGET_USD. A session that reaches its budget ends without an
   answer and scores `no_answer`.
 
+`GYM_CLAUDE_MAX_TURNS` (`gym.py bench --max-turns`, which sets the local
+model's cap too) passes Claude Code's `--max-turns`, a print-mode flag its
+`--help` doesn't list (checked in 2.1.319 and 2.1.334). With none, the
+session has no turn cap and its budget is what stops it. The meta records
+the cap as `max_turns` (null with none), and a session that reaches it ends
+with the result `error_max_turns`, no answer, which the benchmark result
+records as `turn_capped` (#2800).
+
 The session inherits nothing named `CLAUDE*` from the shell that started the
 gym, nor the variables that pick another model or cap its thinking
 (session_env): a gym started from inside a Claude Code session would
@@ -70,7 +78,7 @@ import subprocess
 import sys
 import time
 
-from scenario import FAULT_KINDS
+from scenario import FAULT_KINDS, fault_kinds
 
 REPOSITORY = Path(__file__).resolve().parent.parent.parent
 PLUGIN = REPOSITORY / "plugins" / "reliaburger"
@@ -144,6 +152,10 @@ This session can't write files. Instead of writing GYM_ANSWER yourself, end
 with the JSON object as your structured output; the wrapper that started you
 writes it to GYM_ANSWER. The `relish` CLI (through Bash) and the Reliaburger
 MCP tools are the only tools you have.
+
+Bash runs one `relish` command per call: no redirects, pipes, `cd`, `mkdir`
+or other programs. A command outside that is refused, and the next `relish`
+command still runs.
 """
 
 K8S_NOTE = """
@@ -153,14 +165,29 @@ This session can't write files. Instead of writing GYM_ANSWER yourself, end
 with the JSON object as your structured output; the wrapper that started you
 writes it to GYM_ANSWER. The `kubectl` CLI (through Bash) and the Kubernetes
 MCP server's tools are the only tools you have.
+
+Bash runs one `kubectl` command per call: no redirects, pipes, `cd`, `mkdir`
+or other programs. A command outside that is refused, and the next `kubectl`
+command still runs.
 """
 
 
-def answer_schema(platform="reliaburger"):
+def answer_fields_from(env):
+    """The scenario's extra answer fields, from GYM_ANSWER_FIELDS."""
+    return tuple(name for name in env.get("GYM_ANSWER_FIELDS", "").split(",") if name)
+
+
+def answer_schema(platform="reliaburger", fields=()):
     """The JSON Schema of the gym's answer (solvers.ANSWER_CONTRACT).
 
     On Kubernetes the report scenario asks for the draft in an extra
-    `report` field, so the schema allows one there.
+    `report` field, and the propose-fix scenario for the command in
+    `proposal`, so the schema allows them there, and it leaves out what
+    only Reliaburger's contract has: `location`, `patch` and the
+    Reliaburger-only fault kinds. The fields the harder
+    scenarios add (`faults`, `who`, `when`, `setting`) are allowed on both
+    platforms and required on neither: a scenario's prompt names the ones
+    it scores.
     """
     text = {"type": ["string", "null"]}
     schema = {
@@ -169,18 +196,44 @@ def answer_schema(platform="reliaburger"):
             "app": text,
             "namespace": text,
             "node": text,
-            "fault_kind": {"type": ["string", "null"], "enum": [*FAULT_KINDS, None]},
+            "fault_kind": {"type": ["string", "null"], "enum": [*fault_kinds(platform), None]},
             "location": {
                 "type": ["object", "null"],
                 "properties": {"file": text, "function": text},
             },
             "patch": text,
             "summary": text,
+            "faults": {
+                "type": ["array", "null"],
+                "items": {
+                    "type": "object",
+                    "properties": {"app": text, "node": text, "fault_kind": text},
+                },
+            },
+            "who": {"type": ["string", "null"],
+                    "description": "the bare name of whoever made the change, nothing else"},
+            "when": {"type": ["string", "number", "null"]},
+            "setting": text,
+            "chain": {"type": ["array", "null"], "items": {"type": "string"}},
+            "states": {"type": ["object", "null"],
+                       "additionalProperties": {"type": "string",
+                                                "enum": ["running", "failing", "unknown"]}},
+            "unreachable": {"type": ["array", "null"], "items": {"type": "string"}},
         },
         "required": ["app", "namespace", "node", "fault_kind", "location", "patch", "summary"],
     }
+    if "faults" in fields:
+        # A scenario with several root causes scores the list, so a session
+        # that answers with the top-level fields alone answers nothing.
+        schema["properties"]["faults"]["type"] = "array"
+        schema["required"].append("faults")
     if platform == "k8s":
         schema["properties"]["report"] = text
+        schema["properties"]["proposal"] = text
+        # No Reliaburger source to point into on Kubernetes (solvers.SOURCE_FIELDS).
+        for name in ("location", "patch"):
+            del schema["properties"][name]
+            schema["required"].remove(name)
     return schema
 
 
@@ -215,6 +268,16 @@ def effort_from(env):
     if effort not in EFFORT_LEVELS:
         raise SystemExit(f"GYM_CLAUDE_EFFORT={effort!r}: use one of {', '.join(EFFORT_LEVELS)}")
     return effort
+
+
+def max_turns_from(env):
+    """The turn cap a session runs with, GYM_CLAUDE_MAX_TURNS, as Claude Code's argument; None for none."""
+    text = env.get("GYM_CLAUDE_MAX_TURNS")
+    if not text:
+        return None
+    if not text.isdigit() or int(text) < 1:
+        raise SystemExit(f"GYM_CLAUDE_MAX_TURNS={text!r}: give a whole number of turns, at least 1")
+    return str(int(text))
 
 
 def _dollars(text):
@@ -276,14 +339,15 @@ def list_cost(model_usage):
 
 def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, platform="reliaburger",
                 mcp_config=None, tools="Bash,Skill", allowed=None, disallowed=None,
-                effort=None):
+                effort=None, max_turns=None, answer_fields=()):
     """The `claude` command line for one gym session.
 
     `tools`, `allowed` and `disallowed` replace the Reliaburger side's tool
     set, its permissions and its refusals: the website recordings
     (scripts/record/) let the session build and try its patch and write its
     report's files. `effort` adds `--effort`; the gym always passes one
-    (effort_from), and the recordings leave it to Claude Code.
+    (effort_from), and the recordings leave it to Claude Code. `max_turns`
+    adds `--max-turns` (max_turns_from); with none the session has no cap.
     """
     allowed = ALLOWED_TOOLS if allowed is None else allowed
     disallowed = DISALLOWED_TOOLS if disallowed is None else disallowed
@@ -299,14 +363,10 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
             "--allowedTools", *K8S_ALLOWED_TOOLS,
             "--disallowedTools", *K8S_DISALLOWED_TOOLS,
             "--permission-mode", "dontAsk",
-            "--json-schema", json.dumps(answer_schema("k8s")),
+            "--json-schema", json.dumps(answer_schema("k8s", answer_fields)),
             "--max-budget-usd", budget,
         ]
-        if effort:
-            argv += ["--effort", effort]
-        if model:
-            argv += ["--model", model]
-        return argv
+        return _with_options(argv, effort, max_turns, model)
     argv = [
         claude, "-p",
         "--output-format", "stream-json", "--verbose",
@@ -319,11 +379,18 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
         "--allowedTools", *allowed,
         *(["--disallowedTools", *disallowed] if disallowed else []),
         "--permission-mode", "dontAsk",
-        "--json-schema", json.dumps(answer_schema()),
+        "--json-schema", json.dumps(answer_schema("reliaburger", answer_fields)),
         "--max-budget-usd", budget,
     ]
+    return _with_options(argv, effort, max_turns, model)
+
+
+def _with_options(argv, effort, max_turns, model):
+    """`argv` with the settings both platforms take the same way."""
     if effort:
         argv += ["--effort", effort]
+    if max_turns:
+        argv += ["--max-turns", max_turns]
     if model:
         argv += ["--model", model]
     return argv
@@ -411,6 +478,7 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "num_turns": result.get("num_turns"),
         "effort": _flag(argv, "--effort"),
         "budget_usd": float(_flag(argv, "--max-budget-usd")) if "--max-budget-usd" in argv else None,
+        "max_turns": int(_flag(argv, "--max-turns")) if "--max-turns" in argv else None,
         "cost_usd": result.get("total_cost_usd"),
         "cost_source": COST_SOURCE,
         "list_cost_usd": list_cost(result.get("modelUsage")),
@@ -450,7 +518,9 @@ def main():
                                     os.environ["KUBECONFIG"])
     model = os.environ.get("GYM_CLAUDE_MODEL")
     argv = claude_argv(claude, model, budget_from(os.environ, model),
-                       platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ))
+                       platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ),
+                       max_turns=max_turns_from(os.environ),
+                       answer_fields=answer_fields_from(os.environ))
     started = time.time()
     clock = time.monotonic()
     timed_out = False

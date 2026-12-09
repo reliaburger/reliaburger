@@ -11,13 +11,19 @@
 //! JSON-RPC stream; this one passes `relish mcp` straight through and
 //! records it as one call. MCP tools are read-only by construction, and the
 //! audit log still shows anything the token tried.
+//!
+//! Like the Python shim, it runs the real `relish` with
+//! `RELIABURGER_SOURCE_HIDE` naming the gym's own files, so a solver can't
+//! read the scenarios' answers back through `relish agent source`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use super::catalogue;
 use super::score::Call;
+use crate::relish::agent::source::HIDE_VARIABLE;
 
 /// Enough for any `relish agent` answer and the start of anything longer.
 const MAX_KEPT_BYTES: usize = 256 * 1024;
@@ -93,7 +99,13 @@ pub async fn record(relish_exe: &Path, log: &Path, args: &[String]) -> std::io::
     let started = now();
     let clock = Instant::now();
     let mut command = tokio::process::Command::new(relish_exe);
-    command.args(args).stdin(Stdio::inherit());
+    // Set here rather than in the solver's environment, so a solver can't
+    // clear it: the gym's own description of its scenarios stays out of
+    // `relish agent source` (#2799).
+    command
+        .args(args)
+        .env(HIDE_VARIABLE, catalogue::hidden_source().join(","))
+        .stdin(Stdio::inherit());
     let mcp = is_mcp_server(args);
     let (status, stdout, stderr) = if mcp {
         let status = command
@@ -186,6 +198,32 @@ mod tests {
         assert_eq!(calls[0].stdout, "out delete gym-web\n");
         assert_eq!(calls[0].stderr, "err\n");
         assert_eq!(calls[0].via, None);
+    }
+
+    /// The gym's own description of its scenarios is their answer key
+    /// (#2799), so every `relish` a solver runs has it hidden from
+    /// `relish agent source`. The recording `relish` sets the variable
+    /// itself, so a solver's own value doesn't reach the real one.
+    #[tokio::test]
+    async fn the_solvers_relish_hides_the_gyms_own_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-relish");
+        std::fs::write(&fake, "#!/bin/sh\necho \"$RELIABURGER_SOURCE_HIDE\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let log = dir.path().join("calls.jsonl");
+        let code = record(&fake, &log, &["agent".to_string(), "source".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        let calls = read_log(&log);
+        assert_eq!(
+            calls[0].stdout,
+            format!("{}\n", catalogue::hidden_source().join(","))
+        );
     }
 
     #[test]

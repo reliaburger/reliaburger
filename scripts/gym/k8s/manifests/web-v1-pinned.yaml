@@ -1,0 +1,39 @@
+# web v1 on gym-1: the port of apps/web-v1-pinned.toml. `kubernetes.io/hostname`
+# is the node name on the lab (k3s sets it from --node-name), as the
+# `gym_node` label is on the Reliaburger side.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+  labels: {app: web}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: gym-1
+      containers:
+        - name: web
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-v", "-p", "8080", "-h", "/tmp"]
+          ports:
+            - containerPort: 8080
+          env:
+            - {name: VERSION, value: v1}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: default
+spec:
+  selector: {app: web}
+  ports:
+    - port: 8080
+      targetPort: 8080

@@ -1,0 +1,34 @@
+# web v2 on gym-1: the port of apps/web-v2-crashes-pinned.toml, the crash
+# loop of web-v2-crashes.yaml with web-v1-pinned.yaml's node selector.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+  labels: {app: web}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: gym-1
+      containers:
+        - name: web
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              echo "web v2: starting"
+              sleep 5
+              echo "web v2: fatal: DATABASE_URL is not set" >&2
+              exit 1
+          ports:
+            - containerPort: 8080
+          env:
+            - {name: VERSION, value: v2}

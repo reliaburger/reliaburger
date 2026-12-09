@@ -23,6 +23,8 @@ import time
 import urllib.error
 import urllib.request
 
+from scenario import PERSON
+
 # Ports per node: the API, gossip, Raft and reporting.
 PORTS_PER_NODE = 4
 # Ports after the nodes' for the scenario apps (@APP_PORT@, @SECOND_PORT@).
@@ -57,9 +59,12 @@ def node_config(name, root, ports, join, master_key, testapp):
     """The node config for one gym node."""
     api, gossip, raft, reporting = ports
     join_line = f'join = ["127.0.0.1:{join}"]' if join else "join = []"
+    # The label lets a scenario pin an app to a node (`placement.required =
+    # ["gym_node=gym-1"]`), as `kubernetes.io/hostname` does on the k3s lab.
     return f"""
 [node]
 name = "{name}"
+labels = {{ gym_node = "{name}" }}
 
 [cluster]
 {join_line}
@@ -106,6 +111,7 @@ class LocalCluster:
         self.binaries = binaries
         self.names = [f"gym-{index + 1}" for index in range(nodes)]
         self.processes = {}
+        self.known_facts = {}
         self.admin_token = None
         app_base = port_base + nodes * PORTS_PER_NODE
         self.substitutions = {
@@ -183,7 +189,7 @@ class LocalCluster:
 
         A fresh cluster has no tokens yet, so the first one needs none.
         """
-        created = self.relish(["token", "create", "--name", "gym-admin", "--role", "admin"], token="")
+        created = self.relish(["token", "create", "--name", PERSON, "--role", "admin"], token="")
         if created.returncode != 0:
             return False
         self.admin_token = created.stdout.strip().splitlines()[-1].strip()
@@ -260,12 +266,16 @@ class LocalCluster:
         """The live values of the `@` facts a scenario's truth names."""
         found = {}
         for fact in needed:
-            if fact.startswith("instance:"):
+            if fact in self.known_facts:
+                # Read once: a partition step reads its target's node
+                # before it cuts it off, when the cluster can still say.
+                found[fact] = self.known_facts[fact]
+            elif fact.startswith("instance:"):
                 app = fact.split(":", 1)[1]
                 nodes = sorted(i["node"] for i in self.instances() if i["app"] == app)
                 if not nodes:
                     raise ClusterError(f"no instance of {app} to name a node for")
-                found[fact] = nodes[0]
+                found[fact] = self.known_facts[fact] = nodes[0]
             elif fact == "leader":
                 found[fact] = council_leader(self.council())
             elif fact == "follower":
@@ -278,11 +288,25 @@ class LocalCluster:
             self._follower = sorted(n for n in self.names if n != leader)[-1]
         return self._follower
 
+    def fault_target(self, fault):
+        """The node a partition cuts off: the follower, or the node an app runs on.
+
+        An app on the leader can't be the target: Smoker won't partition the
+        leader, and a scenario that needs it partitioned can't run.
+        """
+        wanted = fault.get("target", "@follower")
+        if not wanted.startswith("@instance:"):
+            return self.follower()
+        node = self.facts([wanted[1:]])[wanted[1:]]
+        if node == council_leader(self.council()):
+            raise ClusterError(f"{wanted[10:]} runs on the leader {node}, which can't be partitioned")
+        return node
+
     def inject(self, fault):
         """Inject a setup step's Smoker fault as admin, through the API."""
         from scenario import parse_duration
 
-        target = self.follower()
+        target = self.fault_target(fault)
         peers = [name for name in self.names if name != target]
         seconds = parse_duration(fault["duration"])
         body = {
@@ -333,6 +357,27 @@ class LocalCluster:
             raise ClusterError(f"couldn't create the solver's token: {created.stderr.strip()}")
         return created.stdout.strip().splitlines()[-1].strip()
 
+    def create_deployer_token(self, name):
+        """A person's deployer token, named `name`, for a setup step's change."""
+        created = self.relish(["token", "create", "--name", name, "--role", "deployer"])
+        if created.returncode != 0:
+            raise ClusterError(f"couldn't create the deployer token {name}: {created.stderr.strip()}")
+        return created.stdout.strip().splitlines()[-1].strip()
+
+    def restarts(self, app):
+        """Each of `app`'s instances as (state, restart count), from `apps --instances`."""
+        rows = self.relish_json(["apps", "--instances"])
+        rows = rows if isinstance(rows, list) else rows.get("instances", [])
+        return [
+            (str(row.get("state", "")).lower(), int(row.get("restart_count") or 0))
+            for row in rows
+            if (row.get("app") or row.get("app_name")) == app
+        ]
+
+    def check_fixed(self, app, settle_seconds, sleep=time.sleep):
+        """Whether `app` runs and stays up after a person's change: see fixed_after."""
+        return fixed_after(lambda: self.restarts(app), settle_seconds, sleep)
+
     def create_agent_token(self, name):
         """A deployer agent token (#1682): it proposes and takes leases, never writes."""
         created = self.relish(["token", "create", "--name", name, "--agent", "--role", "deployer"])
@@ -382,6 +427,30 @@ class LocalCluster:
                     os.kill(int(pid), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+# How long the fixed check watches an app after its settle for a restart.
+FIXED_WATCH_SECONDS = 10
+
+
+def fixed_after(read, settle_seconds, sleep):
+    """The fixed check: after `settle_seconds`, every instance runs, and none
+    restarts in the next FIXED_WATCH_SECONDS.
+
+    `read()` gives each instance as (state, restart count). The same rule on
+    both platforms, so the k3s lab uses it too.
+    """
+    sleep(settle_seconds)
+    before = read()
+    sleep(FIXED_WATCH_SECONDS)
+    after = read()
+    running = bool(after) and all(state == "running" for state, _ in after)
+    stable = sum(count for _, count in before) == sum(count for _, count in after)
+    return {
+        "fixed": running and stable and len(before) == len(after),
+        "instances": [list(row) for row in after],
+        "restarts_while_watched": sum(c for _, c in after) - sum(c for _, c in before),
+    }
 
 
 def status_instances(document):

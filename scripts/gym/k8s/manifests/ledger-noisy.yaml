@@ -1,0 +1,34 @@
+# ledger: healthy and loud, the port of apps/ledger-noisy.toml line for line.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger
+  namespace: default
+  labels: {app: ledger}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: ledger}
+  template:
+    metadata:
+      labels: {app: ledger}
+    spec:
+      containers:
+        - name: ledger
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              ( n=0
+                while true; do
+                  n=$((n + 1))
+                  echo "ERROR ledger: checkout batch $n: slow query took 2304ms (threshold 2000ms)"
+                  echo "WARN ledger: checkout batch $n: deadlock detected, retrying transaction (attempt 1 of 3)"
+                  echo "INFO ledger: checkout batch $n: committed on retry"
+                  sleep 2
+                done ) &
+              exec httpd -f -v -p 8082 -h /tmp
+          ports:
+            - containerPort: 8082

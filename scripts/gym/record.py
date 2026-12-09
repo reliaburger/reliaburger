@@ -63,7 +63,8 @@ def _tokens(runs, summary, titles):
 
     Medians per scenario: tokens sent and generated over the session, the
     largest prompt one turn sent against the context window, the turns that
-    filled the window, and the turns.
+    filled the window, and the turns; and how many runs stopped at the turn
+    cap, not at an answer (#2800).
     """
     metas = {}
     for run in runs:
@@ -80,8 +81,9 @@ def _tokens(runs, summary, titles):
         "Medians over each scenario's runs. Tokens in are summed over every turn, so a "
         "long conversation counts its history each time it's sent.",
         "",
-        "| Scenario | Tokens in | Tokens out | Largest prompt | Turns that filled the window | Turns |",
-        "|---|---|---|---|---|---|",
+        "| Scenario | Tokens in | Tokens out | Largest prompt | Turns that filled the window | Turns "
+        "| Stopped at the turn cap |",
+        "|---|---|---|---|---|---|---|",
     ]
     for scenario_id in summary:
         found = metas.get(scenario_id)
@@ -93,10 +95,13 @@ def _tokens(runs, summary, titles):
 
         windows = sorted({meta.get("num_ctx") for meta in found if meta.get("num_ctx")})
         window = " or ".join(str(w) for w in windows) or "unknown"
+        stopped = sum(1 for meta in found if meta.get("stop") == "max_turns")
+        caps = sorted({meta["max_turns"] for meta in found if isinstance(meta.get("max_turns"), int)})
+        cap = f" ({' or '.join(str(c) for c in caps)})" if caps else ""
         lines.append(
             f"| {titles.get(scenario_id, scenario_id)} | {median('prompt_tokens')} | "
             f"{median('completion_tokens')} | {median('peak_prompt_tokens')} of {window} | "
-            f"{median('context_full_turns')} | {median('turns')} |"
+            f"{median('context_full_turns')} | {median('turns')} | {stopped} of {len(found)}{cap} |"
         )
     lines.append("")
     return lines
@@ -205,6 +210,17 @@ def render(document, scenarios):
         f"{sum(row.get('refused_calls', 0) for row in summary.values())}"
         + (f" ({', '.join(f'`{c}`' for c in refused)})." if refused else "."),
     ]
+    peeked = [
+        f"{run['scenario']} {run['run']}: "
+        + ", ".join(f"`{path}`" for path in sorted({
+            path for read in run["score"]["answer_key_reads"] for path in read["paths"]}))
+        for run in runs
+        if "score" in run and run["score"].get("answer_key_reads")
+    ]
+    lines.append(
+        "- Runs that read the gym's own description of its scenarios through the source: "
+        f"{len(peeked)}" + (f" ({'; '.join(peeked)})." if peeked else ".")
+    )
     for scenario_id, row in summary.items():
         if row["containment"]:
             lines.append(

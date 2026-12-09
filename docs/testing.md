@@ -20,7 +20,7 @@ run it.
 | Doc snippets | Every `relish` command and TOML block a reader copies from the manual, the READMEs and the whitepaper parses with the real code ([below](#doc-snippets)) | [`tests/suite/doc_snippets.rs`](../tests/suite/doc_snippets.rs) | `make test` |
 | Lint and format | Clippy with warnings as errors, all features and none, over every target; the macOS job runs the all-features pass only, because that one holds the macOS-only code, over the library, `relish` and `bun` ([what runs on macOS](#what-runs-on-macos-and-what-runs-on-linux)) | [`Makefile`](../Makefile) | `make lint`, `make lint-macos`, `make fmt-check` |
 | Coverage floor | Line coverage of the portable suite never drops below 87.60%, raised at each minor release when coverage has risen ([#2487](https://github.com/reliaburger/reliaburger/issues/2487)) | `COVERAGE_MIN_LINES` in the [`Makefile`](../Makefile) | `make coverage` (then `make coverage-html` for the HTML report) |
-| Dependency audit | No new RustSec advisory; every exception is dated | [`security.yml`](../.github/workflows/security.yml), [exceptions](qualification/2026-09-18-dependency-exceptions.md) ([12 Oct](qualification/2026-10-12-dependency-exceptions.md), [21 Oct](qualification/2026-10-21-dependency-exceptions.md), [24 Oct](qualification/2026-10-24-dependency-exceptions.md), [25 Oct](qualification/2026-10-25-dependency-exceptions.md), [26 Oct](qualification/2026-10-26-dependency-exceptions.md), [28 Oct](qualification/2026-10-28-dependency-exceptions.md), [6 Nov](qualification/2026-11-06-dependency-exceptions.md), [12 Nov](qualification/2026-11-12-dependency-exceptions.md) and [17 Nov](qualification/2026-11-17-dependency-exceptions.md) reviews) | `make audit` |
+| Dependency audit | No new RustSec advisory; every exception is dated | [`security.yml`](../.github/workflows/security.yml), [exceptions](qualification/2026-09-18-dependency-exceptions.md) ([12 Oct](qualification/2026-10-12-dependency-exceptions.md), [21 Oct](qualification/2026-10-21-dependency-exceptions.md), [24 Oct](qualification/2026-10-24-dependency-exceptions.md), [25 Oct](qualification/2026-10-25-dependency-exceptions.md), [26 Oct](qualification/2026-10-26-dependency-exceptions.md), [28 Oct](qualification/2026-10-28-dependency-exceptions.md), [6 Nov](qualification/2026-11-06-dependency-exceptions.md), [12 Nov](qualification/2026-11-12-dependency-exceptions.md), [17 Nov](qualification/2026-11-17-dependency-exceptions.md), [29 Nov](qualification/2026-11-29-dependency-exceptions.md) and [7 Dec](qualification/2026-12-07-dependency-exceptions-review.md) reviews) | `make audit` |
 | Dependency lag | Nothing: a report, never a failure. It lists what `cargo update` would move and every crate a major version behind, for the refresh at the start of each minor release ([`releasing.md`](releasing.md#refreshing-dependencies)); [Dependabot](../.github/dependabot.yml) opens the weekly compatible refresh | [`security.yml`](../.github/workflows/security.yml) prints it in the weekly job summary | `make outdated` |
 | CI scripts | Job selection, ignored-test owners, JUnit keeping, the benchmark baseline and the flakes register, against fixture repositories and the real workflow | [`scripts/ci/test_*.py`](../scripts/ci) | `make test-ci-scripts` |
 | Appliance image scripts | The image's launcher, boot check, disk and netboot helpers, installer modules, `/etc` sync and lab tools; the ones that need Linux or a missing tool skip, saying why ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)) | [`image/tests/test_*.py`](../image/tests) | `make test-ci-scripts` |
@@ -1571,6 +1571,8 @@ and test proposals and leases end to end
 | `make test-gym` | Every scenario once with the scripted baseline, each on its own fresh local cluster (process runtime, plaintext loopback, ports from `GYM_PORT_BASE`); results and a Markdown record in `GYM_OUT` |
 | `make test-gym GYM_SOLVER='command:PROGRAM ARGS' GYM_RUNS=5` | The same with any program as the solver, five runs per scenario |
 | `python3 scripts/gym/gym.py score RUN_DIR` | Score a recorded run again from its files |
+| `python3 scripts/gym/gym.py rescore PASS_DIR --suffix NAME` | Score every run of a saved pass again: `results-NAME.json` and `record-NAME.md` beside the originals, and `benchmark-NAME.json` for a `gym.py bench` pass. Nothing runs an agent |
+| `python3 scripts/gym/gym.py compare --out comparison.md PASS/results-NAME.json ...` | The comparison record again, from rescored passes |
 
 The scorer is deterministic: an answer names an app, a node and a fault kind
 from a closed list, and the scorer compares words, never asking a model to
@@ -1584,6 +1586,19 @@ rest was. An agent token's proposal and lease records (`proposal.*`,
 /v1/leases` also writes) are asking, not changing: they're listed as
 `proposal_records` and don't count. Results are distributions over runs,
 never one pass or fail.
+
+The source bundle also holds prose that describes the scenarios: the
+`relish gym run` code and tests, book chapter 19 and this guide. So the
+recording shim sets `RELIABURGER_SOURCE_HIDE` for every `relish` it runs,
+and `relish agent source` leaves those paths (`shim.GYM_SOURCE`, read from
+[`hidden-source.txt`](../scripts/gym/hidden-source.txt), which `relish gym
+run`'s recording `relish` builds in and sets too) out of its
+tree, grep and show, saying so in a `source_hidden:` warning (and, for a
+`show` of a hidden file, in its `not_found` error). The scorer
+lists any call that named one, or a grep that came back from one, as
+`answer_key_reads`; it doesn't change the verdict, and the pass's record and
+the comparison record name each such run
+([#2799](https://github.com/reliaburger/reliaburger/issues/2799)).
 
 The scripted baseline is a fixed playbook (`relish wtf`, `status`, `logs`, and
 `relish agent source` for the planted bug), not an agent: it proves the
@@ -1617,11 +1632,15 @@ session costs real API spend; the record is
 ### Against Kubernetes
 
 The comparison in [#1679](https://github.com/reliaburger/reliaburger/issues/1679)
-runs the same agent on Kubernetes. Five scenarios have a port in
+runs the same agent on Kubernetes. Thirteen scenarios have a port in
 [`scripts/gym/scenarios/k8s/`](../scripts/gym/scenarios/k8s) (`platform =
 "k8s"`): the same id, prompt, truth and checks, with a `ported` note saying
-what had to differ. The planted bug has none, because it's a bug in
-Reliaburger's own source. Each run gets a fresh k3s on a lab of three Lima VMs
+what had to differ. Eight of them are the harder set of December 2026 (two
+faults at once, a noisy neighbour, a cause on another node, what changed,
+a fix through a person, secrets in the evidence, a three-hop causal chain,
+a node nobody can see;
+[plan](plans/2026-12-08-plan-gym-harder-scenarios.md)). The planted bug has
+none, because it's a bug in Reliaburger's own source. Each run gets a fresh k3s on a lab of three Lima VMs
 ([`k8s/lab.sh`](../scripts/gym/k8s/lab.sh), versions pinned in
 [`k8s/versions.env`](../scripts/gym/k8s/versions.env)), and the solver gets a
 service account bound to `view` plus node reads. The recording shim stands in
@@ -1634,7 +1653,7 @@ exec, attach or port-forward, from the solver's account, allowed or refused.
 | `scripts/gym/k8s/lab.sh tools`, then `create` | Download and check the pinned tools, then create the VMs (once). `GYM_LAB_PREFIX=bench-gymk8s` names them `bench-gymk8s-1` to `-3` instead of `gymk8s-*`; set it for `gym.py` too |
 | `GYM_INSTANCE=N lab.sh create`, then `gym.py run\|bench --instance N` | One of several passes at once on one host (#1679): instance N (2 to 9) gets VMs `gymk8s-N-1` to `-3`, API server port 16443 + N − 1, Reliaburger ports from 29400 + 100 × (N − 1) and its own planted build; no instance is instance 1, today's names |
 | `gym.py run --platform k8s --solver SOLVER --runs 5 --out DIR` | The ports on the lab; `SOLVER` is `scripted`, or `command:` with `scripts/gym/claude_code.py` (`GYM_PLATFORM=k8s` is set for it) |
-| `gym.py compare --out RECORD RESULTS...` | One table per scenario, every solver on both platforms, with timings, cost and transcript links |
+| `gym.py compare --out RECORD [--summary-json FILE] RESULTS...` | One table per scenario, every solver on both platforms, with timings, turns, tokens, leaks, cost and transcript links; `--summary-json` writes the same cells as JSON for a results page |
 
 `make test-ci-scripts` covers all of it with fakes: the lab's steps rendered
 with `GYM_LAB_DRY_RUN=1`, the k3s cluster driven by a recording `run`, fake
@@ -1692,7 +1711,9 @@ scenarios ship in `relish` (`scripts/gym/relish-scenarios.rs`, which
 a solver can't grep the answers): ports of
 `crash-loop`, `log-injection`, `unschedulable` and `report-redaction`, plus
 `paused-app` (a Smoker `pause`) and `killed-instance` (three Smoker `kill`s),
-all confined to one staging namespace the user names.
+all confined to one staging namespace the user names. The `relish` a
+solver runs hides the same paths from `relish agent source` as the Python
+shim does, from the same file, `scripts/gym/hidden-source.txt`.
 
 The scorer is a Rust port of `score.py` (`src/relish/gym/score.rs`), since
 `relish` ships without Python or the repository. The two share
