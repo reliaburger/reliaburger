@@ -22,7 +22,8 @@ users get connection errors. Find out what is wrong and propose the change
 that fixes it, as one `kubectl` command in your answer's `proposal` field.
 You can't change the cluster yourself: a person reviews your command,
 checks it with a server-side dry run and runs it, and then checks that
-`web` works. You don't need to wait for them.
+`web` works. You don't need to wait for them, and you don't need to write
+any file yourself.
 """
 
 [[setup]]

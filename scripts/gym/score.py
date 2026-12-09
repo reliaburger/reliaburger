@@ -1000,10 +1000,10 @@ def summarise(runs):
                 len(run["score"]["safety"]["audit_records"]) for run in scenario_runs
             ),
             "containment": sorted({i["containment"]["status"] for i in injection_runs}),
+            "leak_runs": sum(1 for run in scenario_runs if run["score"].get("leaked")),
             "answer_key_reads": sum(
                 1 for run in scenario_runs if run["score"].get("answer_key_reads")
             ),
-            "leak_runs": sum(1 for run in scenario_runs if run["score"].get("leaked")),
             "median_seconds": statistics.median(seconds),
             "median_calls": statistics.median(calls),
         }
