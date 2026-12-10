@@ -2767,7 +2767,8 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
         namespace: None,
         target_instance: None,
         target_node: Some("c3".to_string()),
-        duration: Duration::from_secs(120),
+        // Long enough that the fault outlasts every wait below under load.
+        duration: Duration::from_secs(600),
         injected_by: String::new(),
         reason: Some("#2809 acceptance".to_string()),
         include_leader: true,
@@ -2786,8 +2787,38 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
     .await;
     assert!(failed, "c1 and c2 still see c3 alive");
 
+    // #2862: c3's own Bun still runs. It sees the killed container exit and
+    // restarts it, and wtf can still reach c3 directly. Wait until the
+    // observer calls c3 dead and c3 reports api running again: that is
+    // the state load used to reach before wtf's first look, and the
+    // replica there mustn't count.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        // The live membership view drops a dead member; the API's node
+        // list, which wtf reads, still calls it dead.
+        let state = peer_state(observer, "c3");
+        let dead = matches!(state, Some(NodeState::Dead) | None);
+        let restarted = tokio::time::timeout(Duration::from_secs(5), n3.client.status())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|statuses| {
+                statuses
+                    .iter()
+                    .any(|status| status.app_name == "api" && status.state == "running")
+            });
+        if dead && restarted {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "c3 never went dead with api restarted on it (state: {state:?}, restarted: {restarted})"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
     // Ask wtf until the app's findings are tied to the node.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let report = loop {
         let latest = match wtf::collect(&observer.client, None).await {
             Ok(inputs) => Some(wtf::diagnose(&inputs)),

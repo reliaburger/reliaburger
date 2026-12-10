@@ -227,6 +227,10 @@ at the node and the network to it, not at the app's labels or capacity.
 `unschedulable` is kept for a real shortfall: replicas that have no node at
 all.
 
+`wtf` asks every node directly, so a node cut off from the cluster may still
+answer it and say the replica runs. On a node gossip calls dead, `wtf`
+doesn't count that replica, because the cluster can't use it.
+
 `relish inspect` and the Brioche dashboard read it the same way. `inspect`
 counts such replicas as unknown and names their last-known node instead of
 printing `Unplaced:` for them (`-o json` lists them under `unseen`):
