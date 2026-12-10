@@ -62,6 +62,18 @@ config and each built manifest, and CI's seeded pair builds the tour's burger
 on two appliances. With no node able to build, bun still refuses with
 `NO_BUILDER_ERROR` (`src/bun/build_runner.rs`), which names the ways out.
 
+The image's runc isn't Ubuntu's package (#2909). `mkosi.conf` pins an
+upstream release, `RUNC_VERSION` and the SHA-256 of its `runc.tar.xz`, in
+`Environment=`. `mkosi.prepare.chroot` fetches the tarball in the build
+overlay and checks it, and `mkosi.build.chroot` builds it there, offline,
+with the image's `golang-go` against its `libseccomp2`, and installs
+`/usr/bin/runc`. The build overlay and its `BuildPackages=` never reach the
+image. `image/tests/runc_pin.py` checks the config in the unit tests, each
+built manifest (no `runc` package, `libseccomp2` present) in CI, and a
+booted node's `runc --version` in the seeded pair; its `newer` command is a
+step of every dependency refresh (`docs/releasing.md`). Linux servers keep
+their distribution's runc.
+
 Lab builds add `openssh-server` for debugging. Published images don't have
 it, and `image/tests/no_ssh_server.py` checks it twice. Its unit test reads
 the mkosi configs, where only a `Profiles=lab` drop-in may name an SSH

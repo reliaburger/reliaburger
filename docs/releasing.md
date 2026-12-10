@@ -370,6 +370,24 @@ that redb 4.2.0 had already fixed, while we still locked 2.6.3
    and bump them one crate per PR, security-relevant crates first. A bump
    that changes a wire or durable format bumps `protocol` or `state` in
    `CURRENT` (`src/compatibility.rs`).
+7. Check the appliance's runc. The image builds runc from the upstream
+   release `RUNC_VERSION` and `RUNC_SHA256` pin in `image/mkosi.conf`
+   ([#2909](https://github.com/reliaburger/reliaburger/issues/2909)), so no
+   Ubuntu update moves it. This fails when a newer patch release of the
+   pinned series is out, and names any newer series:
+
+   ```sh
+   python3 image/tests/runc_pin.py newer image \
+     $(gh release list -R opencontainers/runc --limit 50 --exclude-pre-releases --json tagName --jq '.[].tagName')
+   ```
+
+   A bump is one PR: the version, and the SHA-256 of the release's
+   `runc.tar.xz`, which `gh release view v<version> -R opencontainers/runc
+   --json assets` lists as its `digest` and the release's signed
+   `runc.sha256sum` lists too. The image job's next build, and its seeded
+   pair, check what it built. Read the release notes for security fixes
+   between trains too: the weekly OS build ships a bump on its own, without
+   a Reliaburger release.
 
 Between releases, [Dependabot](../.github/dependabot.yml) opens one grouped
 PR a week per ecosystem. Its Cargo PR is lockfile-only, the same `cargo

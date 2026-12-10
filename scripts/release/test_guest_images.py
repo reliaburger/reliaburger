@@ -59,9 +59,12 @@ class GuestImagePinTests(unittest.TestCase):
         # one and not the other is a node that works in one place only. That
         # includes Buildah: an appliance cluster builds the tour's burger
         # too (#2144).
+        # The one exception is runc: the appliance builds its own from a
+        # pinned upstream release (#2909), and the guest keeps Ubuntu's.
         appliance = appliance_packages()
         self.assertIn("linux-image-generic", appliance)
-        node = PINS["packages"]
+        self.assertNotIn("runc", appliance)
+        node = [package for package in PINS["packages"] if package != "runc"]
         self.assertEqual(node, appliance[-len(node):])
 
 
