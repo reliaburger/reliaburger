@@ -1965,6 +1965,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     Arc::clone(council),
                     Arc::clone(rollup_store),
                     std::time::Duration::from_secs(30),
+                    Some(Arc::clone(&event_store)),
                     shutdown.clone(),
                 );
             }

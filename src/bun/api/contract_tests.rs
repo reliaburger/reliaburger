@@ -194,6 +194,7 @@ fn event_kinds_and_severities() {
         EventKind::Operation,
         EventKind::Refusal,
         EventKind::Placement,
+        EventKind::Autoscale,
     ];
     let severities = [
         EventSeverity::Info,
