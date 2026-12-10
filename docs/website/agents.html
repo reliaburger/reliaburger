@@ -198,7 +198,8 @@ that is the answer, like <code>findings</code>, is there even when empty.</p>
 <p><code>code</code> is one of a fixed list: <code>usage</code>, <code>no_endpoint</code>, <code>unreachable</code>, <code>dns</code>,
 <code>tls_untrusted</code>, <code>timeout</code>, <code>unauthenticated</code>, <code>forbidden</code>, <code>not_found</code>,
 <code>conflict</code>, <code>api</code>, <code>source_mismatch</code>, <code>build_failed</code>, <code>unsupported_platform</code>,
-<code>internal</code>, <code>lease_held</code>, <code>stale</code> and <code>guardrail</code>. <code>status</code> is the HTTP status when the API answered with one,
+<code>internal</code>, <code>lease_held</code>, <code>stale</code>, <code>guardrail</code> and <code>command_not_found</code>
+(<code>relish exec</code>'s command isn't there; exit <code>127</code>). <code>status</code> is the HTTP status when the API answered with one,
 and <code>endpoint</code> the address <code>relish</code> dialled when the connection failed.
 <code>code</code> and <code>message</code> are always there; <code>endpoint</code>, <code>status</code> and <code>hint</code> only
 when they apply, and <code>error.lease</code>, the lease in the way, only with
@@ -797,16 +798,15 @@ field names and no URL carries, gets through. Read <code>MANIFEST.json</code> an
 <section class="agents-section" id="usage-errors-and-typos">
 <h2>Usage errors and typos <a class="permalink" href="#usage-errors-and-typos" aria-label="Link to this section">#</a></h2>
 <p>A usage error is an envelope too. Give <code>relish agent version</code> a flag it
-doesn't have and it prints a failure with the <code>usage</code> code on stdout, not
-clap's text on stderr. Only <code>--help</code> prints ordinary help.</p>
+doesn't have and it prints a <code>usage</code> failure on stdout, not clap's text on
+stderr. Only <code>--help</code> prints ordinary help.</p>
 <p>A command relish doesn't know is a usage error too, and its "did you mean"
 only ever names a command that reads. Type <code>statsu</code> and relish suggests
 <code>relish status</code>. Type <code>depoly</code> and the closest name is <code>deploy</code>, which writes,
 so relish leaves it out and points at <code>relish status</code> instead; under
 <code>relish agent</code> it points at <code>relish agent context</code>, and the envelope's <code>hint</code>
 opens with the suggestion. A typo of a command that writes, such as <code>aply</code>,
-gets no suggestion at all, for a person or an agent alike: relish can't tell
-which one is typing. <code>relish --help</code> lists everything.</p>
+gets no suggestion at all: relish can't tell a person from an agent. <code>relish --help</code> lists everything.</p>
 <p>A kubectl-style guess such as <code>get app web</code> gets the exact command
 (<code>relish agent spec web</code>) as a suggestion, not an alias.</p>
 </section>
