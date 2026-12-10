@@ -1738,10 +1738,11 @@ a reviewer sees every new concept as a diff. Under budget, it asks for the
 budget to come down to the new count, so it ratchets. An empty `reason`
 fails too.
 
-`relish agent guide` has a byte budget of its own, 80 KiB (raised from
-64 KiB by the maintainer on 8 November 2026), held by
-`the_agent_chapter_fits_the_guides_default_budget` in
-`src/relish/agent/guide.rs`.
+`relish agent guide` answers with the agent chapter's core, held to
+`GUIDE_MAX_BYTES` (20 KiB) by `the_guides_core_fits_its_budget` in
+`src/relish/agent/guide.rs`; the rest of the chapter comes a section at a
+time, and `the_whole_chapter_stays_under_its_cap` holds the whole chapter to
+128 KiB (#2819).
 
 ## Before a release
 

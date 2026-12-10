@@ -45,7 +45,7 @@
   "support": "https://github.com/reliaburger/reliaburger/issues",
   "tools": [
     {
-      "description": "How to use relish as an agent: the manual chapter, as Markdown sections",
+      "description": "How to use relish as an agent: the guide's core, with an index of the sections to fetch",
       "name": "guide"
     },
     {

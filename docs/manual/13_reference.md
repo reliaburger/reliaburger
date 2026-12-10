@@ -696,7 +696,7 @@ See [diagnostics](07_diagnostics.md).
 See [working with an AI agent](16_working-with-an-ai-agent.md).
 
 - `relish agent`: Commands for LLM agents: one JSON envelope, bounded, never interactive
-  - `relish agent guide`: How to use relish as an agent: the manual chapter, as Markdown sections
+  - `relish agent guide`: How to use relish as an agent: the guide's core, with an index of the sections to fetch
   - `relish agent version`: This binary's version, commit, target and cluster formats
   - `relish agent schema [guide|version|schema|source-version|source-tree|source-grep|source-show|source-extract|logs|spec|manual-search|manual-show|context|diagnose|explain|timeline|upgrade-check|verify|report|patch-init|patch-build|patch-test|patch-try|patch-diff|patch-apply|patch-destroy|setup|lease-take|lease-renew|lease-release|propose|proposals|withdraw|undo|status|apply|exec|setup-remove]`: The JSON Schema of the envelope and of each command's data
   - `relish agent source`: The source this binary was built from: search it, read it, extract it

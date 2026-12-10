@@ -39,6 +39,7 @@ Its CLI is <code>relish</code>.</p>
 <ol>
 <li><a href="#in-brief">In brief</a></li>
 <li><a href="#commands">Commands</a></li>
+<li><a href="#more-sections">More sections</a></li>
 <li><a href="#sending-us-a-fix">Sending us a fix</a></li>
 </ol>
 </nav>
@@ -57,6 +58,12 @@ Its CLI is <code>relish</code>.</p>
 <pre><code class="language-sh">## not a heading inside a fence
 relish agent guide
 </code></pre>
+</section>
+<section class="agents-section" id="more-sections">
+<h2>More sections <a class="permalink" href="#more-sections" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><a href="#sending-us-a-fix">Sending us a fix</a></li>
+</ul>
 </section>
 <section class="agents-section" id="sending-us-a-fix">
 <h2>Sending us a fix <a class="permalink" href="#sending-us-a-fix" aria-label="Link to this section">#</a></h2>

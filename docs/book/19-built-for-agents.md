@@ -334,9 +334,12 @@ for anything else. Claude Code warns when an MCP tool's output passes 10,000
 tokens ([docs](https://code.claude.com/docs/en/mcp)). One `relish logs` on a
 chatty app can blow past that. So every
 `relish agent` command has a budget, 24 KiB by default (about 6,000 tokens),
-and `--max-bytes` to change it. `relish agent guide` is the one exception, at
-80 KiB: it's the one document an agent reads whole, so trimming it would only
-cost a second call for the rest. `AgentOptions` holds `--max-bytes` as an
+and `--max-bytes` to change it. `relish agent guide` was the exception for a
+long time, at 80 KiB: it was the one document an agent read whole, so
+trimming it would only cost a second call for the rest. (It outgrew that, and
+became a 20 KiB core with sections on demand; "A guide in two parts", near
+the end of the chapter, tells that story.) `relish agent schema` still gets
+40 KiB. `AgentOptions` holds `--max-bytes` as an
 `Option<usize>` with no clap default, and `AgentOptions::max_bytes()` fills in
 the command's own default when it's `None`, because a clap default can't
 depend on which subcommand follows the flag.
@@ -5005,8 +5008,10 @@ part of the chapter, on `relish mcp`, comes back to that syntax. A walk over
 `get_subcommands()` then lists every visible leaf. `source` has no answer of
 its own, so its five commands are listed instead.
 
-`relish agent guide` does the same walk at run time, so its `data.commands`
-is always this binary's. The table in the chapter can lag: when someone adds
+`relish agent guide` used to do the same walk at run time, for a
+`data.commands` list that was always this binary's, until #2819 dropped it
+as a 4 KiB copy of the table its core already prints. The table in the
+chapter can lag: when someone adds
 a command, the chapter keeps the old table until they run `make
 agent-docs`. That's what the drift test is for.
 
@@ -5069,7 +5074,8 @@ message saying to split the chapter or raise `GUIDE_MAX_BYTES` deliberately.
 And one checks that an explicit 24 KiB budget drops sections only from the
 end, the playbook (see "Getting started with your agent" below) first. The
 default used to be 24 KiB here too, and once the playbook joined, the first
-call trimmed it every time.
+call trimmed it every time. (Those budget tests changed again when the guide
+split into a core and sections; see "A guide in two parts".)
 
 `tests/suite/agent_docs.rs` holds the agreement test, plus checks that
 `llms.txt` links every manual chapter, that `SKILL.md`'s front matter follows
@@ -7769,9 +7775,9 @@ never made. `paragraph_breaks` skips blank lines inside code blocks, so a
 cut never leaves a fence open. Every section in the chapter fits 8 KiB whole,
 and a test keeps it so.
 
-The whole guide is still the default on the command line, 80 KiB, and with
-`relish mcp --max-bytes 131072`. The outline is what a small budget gets,
-and only then.
+The whole guide was still the default on the command line, 80 KiB, and with
+`relish mcp --max-bytes 131072`, until the chapter outgrew it (see "A guide
+in two parts"). The outline is what a small budget gets, and only then.
 
 ### A cheaper tool list
 
@@ -8230,6 +8236,123 @@ closing clause, a first error drops the restart step, the status lines carry
 no `next`, the causes note appears only when every finding has one, the
 unknowns group by node, a dead node says "no app", and the faults explain
 themselves.
+
+### A guide in two parts
+
+By December the agent chapter was 81,873 bytes as `relish agent guide`
+printed it, and its budget was 81,920. Forty-seven bytes. A 370-byte
+paragraph for #2799 didn't fit, so that behaviour went undocumented in the
+manual, and #2811 had to trim older text to make room for its own. Every new
+agent-facing feature now started by fighting for bytes.
+
+Raising the cap again would have been easy, and wrong. The benchmark had
+just shown every Claude model costing more per run on Reliaburger than on
+k3s, and the guide is part of why. An agent that reads it on its third turn
+of twenty carries it for the other seventeen: at about 20,500 tokens, that's
+some 350,000 input tokens of guide in one run, most of them about commands
+the run never used. An agent debugging a crash loop doesn't need the
+cloud-init playbook, the MCP Registry entry or how to measure a model on
+your own cluster. It needs to know how to read an answer, what it mustn't
+do, and which command to run. (#2819)
+
+So the guide is two parts now. The core is what every agent needs before
+its first command: the brief, the read-only token, the contract, the
+envelope, the exit codes, byte budgets, text the cluster didn't write, and
+the command table. It ends with an index of every other section, one line
+each, with the commands it explains:
+
+```markdown
+- [Reading the cluster](#reading-the-cluster): `spec`, `context`, `diagnose`, `explain`, `timeline`
+- [Proving a fix](#proving-a-fix): `patch`
+- [Setting up a cluster for your human](#setting-up-a-cluster-for-your-human)
+```
+
+The rest comes on demand, with `relish agent guide --section NAME`, which
+#2796 had already taught to take a command's name: `--section patch` finds
+"Proving a fix". The core is 19,394 bytes, about 4,850 tokens, so
+the same agent carrying it for seventeen turns pays about 82,000 tokens
+for it, a quarter of what it paid before, plus whatever sections it fetches,
+each once. That's arithmetic on the guide's own size, not a measurement: the
+benchmark's tokens per run, before and after on the same scenarios, is the
+number that settles it, and it needs a paid rerun we haven't done yet.
+
+What we didn't do was split the chapter. People read it in `relish manual`
+and on the website, and a manual with "Working with an AI agent, part 1" and
+"part 2" would be worse for them to fix a problem that's only the agents'.
+The chapter stays the one source and stays whole; only the guide prints
+less of it. The question was how to mark which part is which.
+
+The chapter already had generated regions: the command table between two
+comments, rewritten from clap by `make agent-docs`. The index is another,
+`agent-sections`, and its end marker is where the core ends. There's no
+separate "core ends here" marker to keep next to it, because the index is by
+definition the last thing in the core. Counting the core's sections reuses
+the splitter the guide already has:
+
+```rust
+pub fn core_length(chapter: &str) -> usize {
+    let end = Region::Sections.end();
+    match chapter.find(&end) {
+        Some(at) => sections(&chapter[..at]).1.len(),
+        None => sections(chapter).1.len(),
+    }
+}
+```
+
+`find` returns an `Option<usize>`, the byte offset of the marker if it's
+there, and the `match` has to say what happens when it isn't: a chapter with
+no index is all core. `&chapter[..at]` is a slice, a borrowed view of the
+first `at` bytes with no copy. Slicing a `&str` at an offset that isn't a
+character boundary panics, but `find` only ever returns boundaries, so this
+one can't. Splitting the prefix with the same `sections` function means the
+core's ids can't disagree with the ids `--section` looks up: there's one
+parser, run twice, rather than two that might drift.
+
+`make agent-docs` writes the index from the headings after the core and
+from `COMMAND_SECTIONS`, the table #2796 added from command names to
+sections. A new section shows up in the index the next time someone runs it,
+and the drift test fails until they do, as it does for a new command.
+
+A few things moved to make the core fit. "The envelope" lost its three
+paragraphs on usage errors and typos, which an agent meets only after
+typing something wrong, and by then the error's `hint` has the answer; they
+became their own section. "Text the cluster didn't write" lost the commands
+outside `relish agent` that answer in the envelope, which joined "Every
+other command". And `data.commands` went: it was the command table again,
+as JSON, 4,259 bytes the core already had as Markdown. Removing a field from
+the envelope's `data` is a contract change, which before 1.0 we make without
+a shim; the guide envelope's snapshot shows it go. For the same reason
+`GuideScope::Whole`, from "A guide that fits a small budget", became
+`Core`: no answer holds the whole chapter any more.
+
+With the core under 20 KiB, `guide` no longer needs a budget of its own. Its
+default is the 24 KiB every other command gets, and `GUIDE_MAX_BYTES`, the
+constant that used to be its budget, is now the core's cap: 20 KiB, held by
+a test whose failure message says to move a section after the index, not to
+raise the number. The whole chapter gets a cap too, `CHAPTER_MAX_BYTES`, at a
+generous 128 KiB. Nothing reads it in one go any more, so it's there to
+catch the chapter doubling unnoticed, not to make anyone trim a paragraph.
+
+Through `relish mcp` the default is still 8 KiB, smaller than the core, so a
+small model gets the outline first, as before. The server's instructions now
+end with one sentence saying the guide is a core with an index, and that the
+`guide` tool's `section` argument fetches the rest. The skill's brief gained
+a line saying the same. That line costs every agent that loads the skill a
+few dozen tokens a turn, and saves the ones that would otherwise have read
+all 80 KB.
+
+The tests follow the split. One holds the core to `GUIDE_MAX_BYTES`; one
+checks that the default answer is exactly the sections before the index's
+end, ending with the index, and asks for no bigger budget. One reads the
+index back and checks it links every section after the core, in order, and
+nothing in it. One fetches every section by its id at the default budget and
+checks it comes back whole. One checks that every `relish agent` command, as
+typed, subcommands included, finds a section. One checks that the core names
+every error code the envelope can carry, reading the codes from `ErrorCode`'s
+JSON Schema rather than a list in the test, so a new code fails it until the
+chapter names it. And one renders the chapter the way `relish manual` does
+and checks every heading is still there, so the split never costs people a
+section.
 
 ### The tests
 
