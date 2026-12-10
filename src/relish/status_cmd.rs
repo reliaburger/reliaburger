@@ -49,7 +49,7 @@ pub struct StatusArgs {
 /// `data` for `relish status -o json`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct StatusData {
-    /// `healthy`, `degraded` or `down`.
+    /// The cluster's verdict.
     pub verdict: Verdict,
     /// How many lines are problems.
     pub problems: usize,
@@ -914,6 +914,19 @@ mod tests {
         let schema = crate::relish::agent::data_schema(CommandName::Status).unwrap();
         assert!(schema["properties"]["verdict"].is_object(), "{schema}");
         assert!(CommandName::ANSWERING.contains(&CommandName::Status));
+    }
+
+    #[test]
+    fn status_enums_are_described_once_not_per_variant() {
+        // A doc comment per variant makes schemars write a `oneOf` with a
+        // description each, which took `schema status` over its budget.
+        let schema = crate::relish::agent::data_schema(CommandName::Status).unwrap();
+        for name in ["Verdict", "Mark", "AppState", "Source"] {
+            let definition = &schema["$defs"][name];
+            assert!(definition["enum"].is_array(), "{name}: {definition}");
+            assert!(definition.get("oneOf").is_none(), "{name}: {definition}");
+            assert!(definition["description"].is_string(), "{name}");
+        }
     }
 
     #[test]
