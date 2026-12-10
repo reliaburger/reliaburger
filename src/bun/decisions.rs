@@ -141,6 +141,12 @@ pub const RULES: &[DecisionRule] = &[
             ),
             ("placed", "replicas that have a node"),
             ("wanted", "replicas the app wants"),
+            (
+                "unreachable",
+                "the nodes, comma-separated, the leader can't reach and keeps the missing \
+                 replicas on because nowhere else may take them; only when they're all it \
+                 lacks, which makes the app unknown there, not short",
+            ),
         ],
     },
     DecisionRule {

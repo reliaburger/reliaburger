@@ -2349,6 +2349,189 @@ async fn an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable() 
     }
 }
 
+/// #2867: once the scheduler records the app pinned to a cut-off node as
+/// short, because it can't move it, the readers that read that record agree
+/// with the summary: `relish apps ledger`, `relish agent explain --placement
+/// ledger` and the timeline's scheduler event all say `ledger` is unknown on
+/// k3, with "can't move it elsewhere" as the detail, not that it's
+/// unschedulable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn every_reader_calls_an_app_pinned_to_a_partitioned_node_unknown() {
+    use reliaburger::mustard::state::NodeState;
+    use reliaburger::relish::agent::{timeline, why};
+
+    let auth = NodeFaultAuth::admin("pinned-readers-admin");
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let zone = |zone: &str| NodeSetup {
+        labels: std::collections::BTreeMap::from([("zone".to_string(), zone.to_string())]),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("r1", base, vec![], &shutdown, Some(auth.clone()), zone("a")).await;
+    let n2 = start_node_with(
+        "r2",
+        base + 4,
+        vec![local(base)],
+        &shutdown,
+        Some(auth.clone()),
+        zone("a"),
+    )
+    .await;
+    let n3 = start_node_with(
+        "r3",
+        base + 8,
+        vec![local(base)],
+        &shutdown,
+        Some(auth),
+        zone("b"),
+    )
+    .await;
+    let nodes = [&n1, &n2, &n3];
+    let converged = wait_until(Duration::from_secs(30), || {
+        nodes.iter().all(|observer| {
+            ["r1", "r2", "r3"]
+                .iter()
+                .all(|name| peer_state(observer, name) == Some(NodeState::Alive))
+        }) && council_membership_settled(&nodes, 3)
+    })
+    .await;
+    assert!(
+        converged,
+        "gossip and the three-voter council never converged"
+    );
+
+    let pinned = r#"
+        [app.ledger]
+        image = "app:v1"
+        command = ["sleep", "600"]
+
+        [app.ledger.placement]
+        required = ["zone=b"]
+    "#;
+    let home = apply_until_live(&n1, &nodes, pinned, "ledger").await;
+    assert_eq!(home, ["r3"], "ledger is pinned to r3");
+
+    partition(&n3, &["r1".to_string(), "r2".to_string()])
+        .await
+        .expect("partition injection should succeed");
+
+    // The partition lasts a minute. Inside it, the scheduler records ledger
+    // as short, keeps it on r3, and every reader must call it unknown there.
+    let scope = timeline::Scope {
+        window: timeline::Window {
+            since: 0,
+            until: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3_600,
+        },
+        app: Some("ledger"),
+        namespace: Some("default"),
+        limit: usize::MAX,
+    };
+    let question = why::Question::placement("ledger", "default").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+    let mut last = String::new();
+    let (apps_text, placement, event) = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the readers never agreed ledger is unknown on r3; last saw {last}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let Ok(desired) = n1.client.desired_apps().await else {
+            continue;
+        };
+        let Some(ledger) = desired.iter().find(|app| app.app == "ledger") else {
+            continue;
+        };
+        if ledger.unschedulable.is_none() {
+            last = format!("ledger not yet short: {ledger:?}");
+            continue;
+        }
+        let Ok(instances) = reliaburger::relish::apps_cmd::collect_instances(&n1.client).await
+        else {
+            continue;
+        };
+        if !instances.unreachable.contains_key("r3") {
+            last = format!("r3 not yet unreachable: {:?}", instances.unreachable);
+            continue;
+        }
+        let rows: Vec<_> = instances
+            .rows
+            .iter()
+            .filter(|row| row.instance.app_name == "ledger")
+            .cloned()
+            .collect();
+        let apps_text =
+            reliaburger::relish::apps_cmd::render_instances(&rows, &desired, &instances);
+        let inputs = timeline::collect(&n1.client, &scope).await;
+        let events = timeline::timeline(inputs, &scope).data.entries;
+        let event = events.into_iter().find(|entry| {
+            entry.rule.as_deref() == Some("placement.short")
+                && entry.details.get("unreachable").map(String::as_str) == Some("r3")
+        });
+        let Some(event) = event else {
+            last = format!("no unknown placement event yet; apps said {apps_text}");
+            continue;
+        };
+        let inputs = timeline::collect(&n1.client, &scope).await;
+        let answer = why::placement(
+            &question,
+            Ok(&desired[..]),
+            &instances.unreachable,
+            inputs,
+            None,
+        )
+        .expect("explain --placement answers");
+        let placement = answer.data.placement.expect("an app placement");
+        break (apps_text, placement, event);
+    };
+
+    // `relish apps ledger`.
+    assert!(
+        apps_text.contains("ledger (namespace default) is unknown: 1 replica on r3, state unknown"),
+        "{apps_text}"
+    );
+    assert!(
+        apps_text.contains("can't move it elsewhere: no ready node has its required labels"),
+        "{apps_text}"
+    );
+    assert!(!apps_text.contains("unschedulable"), "{apps_text}");
+
+    // `relish agent explain --placement ledger`.
+    assert_eq!(placement.unplaced_reason, None, "{placement:?}");
+    let unknown = placement.unknown.as_deref().unwrap_or_default();
+    assert!(
+        unknown.starts_with("1 replica on r3, state unknown since "),
+        "{placement:?}"
+    );
+    assert_eq!(
+        placement.cannot_move_reason.as_deref(),
+        Some("no_label_match")
+    );
+
+    // The timeline's scheduler event.
+    let message = event.message.lines().join(" ");
+    assert!(
+        message.contains("default/ledger is unknown: 1 replica on r3"),
+        "{message}"
+    );
+    assert!(
+        message.contains("can't move it elsewhere: no ready node has its required labels"),
+        "{message}"
+    );
+
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
 /// W11 (L15): a chaos partition populates the real gossip + Raft
 /// transport blocklists, so the isolated node stops answering SWIM
 /// probes and its peers mark it Dead. Healing clears the blocklists and

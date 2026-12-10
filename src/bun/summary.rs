@@ -502,6 +502,43 @@ pub fn unseen_replicas(
         .collect()
 }
 
+/// Whether an app's `unseen` replicas make up all it's short of: with
+/// `accounted` replicas seen (running, or placed on a reachable node), the
+/// rest of the `desired` sit on unreachable nodes. Such an app is
+/// `unknown`, not unplaceable, even when the scheduler records it as short
+/// because it can't move them (#2826, #2867).
+pub fn unseen_cover_shortfall(desired: u32, accounted: u32, unseen: &[UnseenReplicas]) -> bool {
+    let unseen_count = unseen
+        .iter()
+        .fold(0u32, |sum, unseen| sum.saturating_add(unseen.replicas));
+    unseen_count > 0 && accounted.saturating_add(unseen_count) >= desired
+}
+
+/// What every reader says about an app whose unseen replicas make up its
+/// shortfall: where they are and since when, then, when the scheduler
+/// recorded the app as short, why it can't move them, as detail (#2867).
+/// `1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node
+/// unreachable); can't move it elsewhere: no ready node has its required
+/// labels`.
+pub fn describe_unknown(
+    unseen: &[UnseenReplicas],
+    short: Option<&crate::meat::types::Unschedulable>,
+) -> String {
+    let mut text = unseen
+        .iter()
+        .map(UnseenReplicas::describe)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if let Some(short) = short {
+        let replicas = unseen
+            .iter()
+            .fold(0u32, |sum, unseen| sum.saturating_add(unseen.replicas));
+        let them = if replicas == 1 { "it" } else { "them" };
+        text.push_str(&format!("; can't move {them} elsewhere: {}", short.reason));
+    }
+    text
+}
+
 /// How an app is doing. The order is worst first.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -2171,6 +2208,36 @@ mod tests {
              2027-01-15T07:58:30Z (node unreachable)"
         );
         assert_eq!(line.mark, verdict::Mark::Problem);
+    }
+
+    /// #2867: every reader words an app on an unreachable node the same
+    /// way: where it is and since when, then why the scheduler can't move
+    /// it, as detail.
+    #[test]
+    fn an_unknown_app_names_its_node_then_why_it_cant_move() {
+        let unseen = [UnseenReplicas {
+            node: "gym-3".to_string(),
+            replicas: 1,
+            since_unix_ms: Some(1_800_000_000_000),
+        }];
+        assert!(unseen_cover_shortfall(1, 0, &unseen));
+        assert!(unseen_cover_shortfall(3, 2, &unseen));
+        assert!(!unseen_cover_shortfall(3, 1, &unseen));
+        assert!(!unseen_cover_shortfall(1, 0, &[]));
+        let short = crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        };
+        assert_eq!(
+            describe_unknown(&unseen, Some(&short)),
+            "1 replica on gym-3, state unknown since 2027-01-15T08:00:00Z (node unreachable); \
+             can't move it elsewhere: no ready node has its required labels"
+        );
+        assert_eq!(
+            describe_unknown(&unseen, None),
+            "1 replica on gym-3, state unknown since 2027-01-15T08:00:00Z (node unreachable)"
+        );
     }
 
     /// The same app with a second replica that has no node at all is still
