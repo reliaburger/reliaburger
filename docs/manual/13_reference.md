@@ -665,7 +665,7 @@ See [deploy an app](01_deploy-an-app.md) and [coming from Kubernetes](09_kuberne
 See [networking and ingress](03_networking.md).
 
 - `relish resolve <NAME>`: Resolve a service name to its VIP and backends
-- `relish routes`: Show ingress routing table
+- `relish routes`: Show the ingress routing table as the answering node serves it, with each route's request body limit there
 - `relish port-forward <TARGET> <PORTS>`: Forward a local port to a port of one running instance, tunnelled over the API connection. TCP only; it runs until Ctrl-C, or until the instance stops or is replaced *(0.3.6, not in 0.3.5)*
 
 ### Watch what's running

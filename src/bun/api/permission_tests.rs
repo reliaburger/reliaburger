@@ -539,6 +539,8 @@ fn ingress_route(app: &str, namespace: &str) -> crate::wrapper::types::RouteInfo
         healthy_backends: 0,
         total_backends: 0,
         websocket: false,
+        body_limit: None,
+        max_request_body: None,
     }
 }
 

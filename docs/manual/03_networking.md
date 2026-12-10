@@ -400,7 +400,11 @@ route can lower its limit but not raise it past what the node allows. The
 node has the last word because each node sets its own `[ingress]` section and
 `relish apply` can't know them all, so a route asking for more is cut down
 where it runs. The node logs a warning event naming the route, its limit and
-the node's; `relish events --app <app>` shows it. A body that sends nothing
+the node's; `relish events --app <app>` shows it. `relish routes` shows the
+limit the answering node enforces in its BODY column, followed by
+`(asks ...)` when the node cut it down. Nodes can set different caps, so ask
+each node that serves the route (`relish --endpoint https://<node>:9117
+routes`). A body that sends nothing
 for 30 seconds gets 408. And the first MiBs all the requests on a node are
 holding share `[ingress] request_body_budget_bytes` (256 MiB): a request whose
 body won't fit in what's left gets 503 before any of it is read, so a crowd of

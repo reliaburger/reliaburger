@@ -435,7 +435,10 @@ impl RoutingTable {
     }
 
     /// List all routes as summary info.
-    pub fn list_routes(&self) -> Vec<RouteInfo> {
+    ///
+    /// `node_cap` is this node's `[ingress] max_request_body_bytes`, when it
+    /// serves ingress; each route then reports the body limit it enforces.
+    pub fn list_routes(&self, node_cap: Option<u64>) -> Vec<RouteInfo> {
         let mut result = Vec::new();
         for (host, routes) in &self.routes {
             for route in routes {
@@ -447,6 +450,8 @@ impl RoutingTable {
                     healthy_backends: route.healthy_count(),
                     total_backends: route.backends.len(),
                     websocket: route.websocket,
+                    body_limit: node_cap.map(|cap| route.body_limit(cap)),
+                    max_request_body: route.max_request_body,
                 });
             }
         }
@@ -1427,12 +1432,48 @@ mod tests {
         let mut table = RoutingTable::new();
         table.rebuild(&map, &configs).unwrap();
 
-        let routes = table.list_routes();
+        let routes = table.list_routes(None);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].host, "myapp.com");
         assert_eq!(routes[0].app_name, "web");
         assert_eq!(routes[0].total_backends, 2);
         assert_eq!(routes[0].healthy_backends, 2);
+    }
+
+    /// #1215: the route list shows each route's effective body limit on
+    /// this node (its own limit under the node's cap) next to the limit
+    /// it asked for, so a clamped route is visible without the event log.
+    #[test]
+    fn listed_routes_carry_the_effective_body_limit() {
+        let mut map = ServiceMap::new();
+        map.register_app("big", "default", 8000, None).unwrap();
+        map.register_app("plain", "default", 8001, None).unwrap();
+        let mut big = spec_with_path("big.example.com", "/");
+        big.max_request_body = Some("256Mi".to_string());
+        let configs = HashMap::from([
+            (ns_key("default", "big"), big),
+            (
+                ns_key("default", "plain"),
+                spec_with_path("plain.example.com", "/"),
+            ),
+        ]);
+        let mut table = RoutingTable::new();
+        table.rebuild(&map, &configs).unwrap();
+        let cap = 10 * 1024 * 1024;
+
+        let routes = table.list_routes(Some(cap));
+        let route = |host: &str| routes.iter().find(|r| r.host == host).unwrap();
+        assert_eq!(route("big.example.com").body_limit, Some(cap));
+        assert_eq!(
+            route("big.example.com").max_request_body,
+            Some(256 * 1024 * 1024)
+        );
+        assert_eq!(route("plain.example.com").body_limit, Some(cap));
+        assert_eq!(route("plain.example.com").max_request_body, None);
+
+        // A node that serves no ingress has no limit to report.
+        let routes = table.list_routes(None);
+        assert!(routes.iter().all(|r| r.body_limit.is_none()));
     }
 
     #[test]
