@@ -342,9 +342,52 @@ and `explicit` wins if they disagree. A node missing what a route's mode needs
 self-signed fallback and logs a warning, rather than the other mode's
 certificate. A host whose routes are all plain HTTP, reached over HTTPS, gets
 the node's `tls_cert` pair if it has one and the self-signed fallback if not;
-it never gets a cluster certificate. There's no ACME: `relish apply` and `relish lint` refuse `auto` and
-`acme`, as they do any other unknown mode. The listener's self-signed fallback
-is for development, not a substitute for either mode.
+it never gets a cluster certificate. `relish apply` and `relish lint` refuse
+`auto` and any other unknown mode. The listener's self-signed fallback is for
+development, not a substitute for either mode.
+
+`tls = "acme"` gets a publicly trusted certificate from Let's Encrypt or
+another ACME CA (#1667, coming in 0.4.0). The cluster's leader orders one
+certificate per host, proves the name with an HTTP-01 challenge that every
+node answers on port 80, and stores the certificate in council state, so
+every node serves it. Until it's issued, and while orders fail, the host is
+served the cluster CA's certificate, so clients see a warning, not an outage.
+The host must be a DNS name whose address is one of your nodes, with
+port 80 reachable from the internet. The ingress listens on IPv4 only, so
+give the host no AAAA record, or one that points at your nodes, or a CA
+validating over IPv6 fails. CAs that need external account binding
+(ZeroSSL, Google) aren't supported yet.
+
+Set it up in the `[ingress]` section of the council nodes' `node.toml`,
+before the cluster starts; the leader copies it into the cluster once, and
+`relish acme --set` changes it after that:
+
+```toml
+[ingress]
+enabled = true
+acme_contact = "ops@example.com"
+# acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
+# acme_ca_root = "/etc/reliaburger/test-ca.pem"
+```
+
+Setting `acme_contact` agrees to the CA's terms of service for the
+cluster's account. `acme_directory` names a CA other than Let's Encrypt
+production, and `acme_ca_root` is a PEM file of extra roots to trust for
+that CA's directory, such as a test CA's. `relish apply` refuses an `acme`
+route until the cluster has a contact.
+
+```sh
+relish acme                     # directory, account, each host's dates and last failure
+relish acme --set node.toml     # replace the cluster's settings from an [ingress] section
+```
+
+The leader renews when the CA suggests, through ACME Renewal Information,
+and otherwise two-thirds of the way through a certificate's life; a CA that
+says it's rate-limiting is left alone for as long as it asks. `relish wtf`
+reports a host with no certificate whose orders fail, and a certificate
+that's overdue for renewal or close to expiry. The [ingress design](../design/ingress-wrapper.md)
+§5.3 says what works so far and how to try it against Pebble, Let's Encrypt's
+test CA.
 
 Several apps can share a host on different paths; the longest matching path
 wins. A host belongs to whoever serves it, though: a token scoped with

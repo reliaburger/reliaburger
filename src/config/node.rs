@@ -383,6 +383,17 @@ pub struct IngressSection {
     pub max_open_connections: usize,
     /// TLS handshakes one client address may have in progress at once.
     pub max_tls_handshakes_per_source: usize,
+    /// The ACME directory `tls = "acme"` routes get certificates from
+    /// (#1667). Let's Encrypt production when unset. Seeds the cluster's
+    /// setting, with `acme_contact`; see [`IngressSection::acme_settings`].
+    pub acme_directory: Option<String>,
+    /// The email address the ACME CA may write to about the cluster's
+    /// account. Without one, the cluster has no account and refuses
+    /// `tls = "acme"` routes.
+    pub acme_contact: Option<String>,
+    /// A PEM file of extra roots to trust for the TLS connection to the
+    /// ACME directory, such as Pebble's. Public CAs need none.
+    pub acme_ca_root: Option<PathBuf>,
 }
 
 impl Default for IngressSection {
@@ -398,6 +409,9 @@ impl Default for IngressSection {
             request_body_budget_bytes: 256 * 1024 * 1024,
             max_open_connections: 32_768,
             max_tls_handshakes_per_source: 16,
+            acme_directory: None,
+            acme_contact: None,
+            acme_ca_root: None,
         }
     }
 }
@@ -408,15 +422,82 @@ impl IngressSection {
     /// Supplying only one half would otherwise make Wrapper silently ignore
     /// it and generate its development certificate.
     pub fn validate(&self) -> Result<(), super::error::ConfigError> {
-        if self.tls_cert.is_some() == self.tls_key.is_some() {
-            Ok(())
-        } else {
-            Err(super::error::ConfigError::Validation {
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err(super::error::ConfigError::Validation {
                 field: "tls_cert/tls_key".to_string(),
                 context: "ingress".to_string(),
                 reason: "must either both be set or both be omitted".to_string(),
-            })
+            });
         }
+        if self.acme_contact.is_none()
+            && (self.acme_directory.is_some() || self.acme_ca_root.is_some())
+        {
+            return Err(super::error::ConfigError::Validation {
+                field: "acme_contact".to_string(),
+                context: "ingress".to_string(),
+                reason: "acme_directory and acme_ca_root need acme_contact, the email \
+                         address the ACME CA writes to"
+                    .to_string(),
+            });
+        }
+        // The root file is read when the settings are seeded; its contents
+        // are checked there, with the directory and the contact.
+        let settings = crate::wrapper::acme::AcmeSettings {
+            directory: self.acme_directory_or_default().to_string(),
+            contact: self.acme_contact.clone().unwrap_or_default(),
+            directory_roots_pem: None,
+        };
+        match &self.acme_contact {
+            Some(_) => {
+                settings
+                    .validate()
+                    .map_err(|reason| super::error::ConfigError::Validation {
+                        field: "acme_directory/acme_contact".to_string(),
+                        context: "ingress".to_string(),
+                        reason,
+                    })
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn acme_directory_or_default(&self) -> &str {
+        self.acme_directory
+            .as_deref()
+            .unwrap_or(crate::wrapper::acme::state::LETS_ENCRYPT_DIRECTORY)
+    }
+
+    /// The cluster ACME settings this section seeds, or `None` when it names
+    /// no `acme_contact`. Reads `acme_ca_root` from disk.
+    pub fn acme_settings(
+        &self,
+    ) -> Result<Option<crate::wrapper::acme::AcmeSettings>, super::error::ConfigError> {
+        let Some(contact) = &self.acme_contact else {
+            return Ok(None);
+        };
+        let refuse = |field: &str, reason: String| super::error::ConfigError::Validation {
+            field: field.to_string(),
+            context: "ingress".to_string(),
+            reason,
+        };
+        let directory_roots_pem = match &self.acme_ca_root {
+            Some(path) => Some(std::fs::read_to_string(path).map_err(|error| {
+                refuse(
+                    "acme_ca_root",
+                    format!("can't read {}: {error}", path.display()),
+                )
+            })?),
+            None => None,
+        };
+        let settings = crate::wrapper::acme::AcmeSettings {
+            directory: self.acme_directory_or_default().to_string(),
+            contact: contact.clone(),
+            directory_roots_pem,
+        };
+        settings
+            .validate()
+            .map_err(|reason| refuse("acme_directory/acme_contact/acme_ca_root", reason))?;
+        Ok(Some(settings))
     }
 
     /// Convert into the Wrapper subsystem's config type.
@@ -2017,6 +2098,86 @@ mod tests {
         let wc = nc.ingress.to_wrapper_config();
         assert_eq!(wc.max_open_connections, 2048);
         assert_eq!(wc.max_tls_handshakes_per_source, 4);
+    }
+
+    /// #1667: the ACME keys default to Let's Encrypt and need a contact.
+    #[test]
+    fn ingress_acme_settings_default_to_lets_encrypt_and_need_a_contact() {
+        let none = NodeConfig::parse("[ingress]\nenabled = true").unwrap();
+        none.ingress.validate().unwrap();
+        assert_eq!(none.ingress.acme_settings().unwrap(), None);
+
+        let contact_only =
+            NodeConfig::parse("[ingress]\nacme_contact = \"ops@example.com\"").unwrap();
+        contact_only.ingress.validate().unwrap();
+        let settings = contact_only.ingress.acme_settings().unwrap().unwrap();
+        assert_eq!(
+            settings.directory,
+            crate::wrapper::acme::state::LETS_ENCRYPT_DIRECTORY
+        );
+        assert_eq!(settings.contact, "ops@example.com");
+        assert_eq!(settings.directory_roots_pem, None);
+
+        for toml in [
+            "[ingress]\nacme_directory = \"https://127.0.0.1:14000/dir\"",
+            "[ingress]\nacme_ca_root = \"/pebble.pem\"",
+        ] {
+            let error = NodeConfig::parse(toml)
+                .unwrap()
+                .ingress
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("acme_contact"), "{error}");
+        }
+        for toml in [
+            "[ingress]\nacme_contact = \"not-an-email\"",
+            "[ingress]\nacme_contact = \"ops@example.com\"\nacme_directory = \"http://plain/dir\"",
+        ] {
+            assert!(
+                NodeConfig::parse(toml).unwrap().ingress.validate().is_err(),
+                "{toml}"
+            );
+        }
+    }
+
+    /// #1667: a test CA's root comes from a file, so a node can talk to
+    /// Pebble; a file that isn't PEM is refused when the settings are read.
+    #[test]
+    fn ingress_acme_ca_root_is_read_from_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let path = directory.path().join("pebble.minica.pem");
+        std::fs::write(&path, root.cert.pem()).unwrap();
+        let toml = format!(
+            "[ingress]\nacme_contact = \"ops@example.com\"\nacme_directory = \"https://localhost:14000/dir\"\nacme_ca_root = {:?}",
+            path.display().to_string()
+        );
+        let settings = NodeConfig::parse(&toml)
+            .unwrap()
+            .ingress
+            .acme_settings()
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.directory, "https://localhost:14000/dir");
+        assert_eq!(settings.directory_roots_pem, Some(root.cert.pem()));
+
+        std::fs::write(&path, "not pem").unwrap();
+        assert!(
+            NodeConfig::parse(&toml)
+                .unwrap()
+                .ingress
+                .acme_settings()
+                .is_err()
+        );
+        let missing = toml.replace("pebble.minica.pem", "missing.pem");
+        assert!(
+            NodeConfig::parse(&missing)
+                .unwrap()
+                .ingress
+                .acme_settings()
+                .is_err()
+        );
     }
 
     #[test]

@@ -1414,6 +1414,7 @@ mod tests {
                     nodes: Vec::new(),
                 }),
                 gitops: available(GitOpsObservation::default()),
+                acme: available(Default::default()),
                 policies: available(crate::policy::audit::PolicyAudit::default()),
                 backups: available(Vec::new()),
             },

@@ -7144,7 +7144,7 @@ fn with_one_bad_route(
     ingress.push(crate::cluster::orchestrate::IngressAssignment {
         namespace: "default".into(),
         name: "broken".into(),
-        config: toml::from_str("host = \"broken.local\"\ntls = \"acme\"").unwrap(),
+        config: toml::from_str("host = \"broken.local\"\ntls = \"letsencrypt\"").unwrap(),
     });
     (catalog, ingress)
 }

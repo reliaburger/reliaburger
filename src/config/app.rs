@@ -451,10 +451,10 @@ pub struct IngressSpec {
     pub host: String,
     /// URL path prefix. Default: "/".
     pub path: Option<String>,
-    /// TLS mode: `"cluster"`, `"explicit"`, or `"none"`.
+    /// TLS mode: `"cluster"`, `"explicit"`, `"acme"` or `"none"`.
     ///
-    /// Automatic ACME (`"auto"`/`"acme"`) is deferred and rejected during
-    /// ingress route validation.
+    /// `"acme"` needs the cluster to have an ACME contact (`[ingress]
+    /// acme_contact` on a node); `relish apply` refuses it otherwise.
     pub tls: Option<String>,
     /// Enable WebSocket upgrade support.
     pub websocket: Option<bool>,

@@ -402,13 +402,24 @@ pub struct Compatibility {
 /// a bump: both are JSON read with missing fields defaulted and unknown ones
 /// ignored, and neither is stored.
 ///
+/// The 0.4.0 train, "The front door" (64/80): one more bump on top of the
+/// one above, which shipped in 0.3.6. ACME certificates for the ingress
+/// (#1667): `DesiredState::acme` (settings, the sealed account, pending
+/// HTTP-01 challenges, issued certificates with sealed keys, and failure
+/// records) and the `RaftRequest::Acme` entry that changes it. The leader's
+/// `SecurityView` carries the ACME state, less the account, for nodes with
+/// no Raft seat (#2751), and only when the node's generation is behind.
+/// `AcmeState` records account failures and a CA pause, `AcmeAccount` the
+/// contact on file, and `AcmeChange` gains `AccountFailed`, `PauseCa` and
+/// `Forget` (review of #2740).
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 63,
-    state: 79,
+    protocol: 64,
+    state: 80,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.

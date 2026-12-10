@@ -159,6 +159,18 @@ that can't unseal the cluster's GitOps credentials (no master key) gets a
 of these, the `gitops` OK row says so. See
 [GitOps](12_operations.md#gitops).
 
+For `tls = "acme"` routes, `wtf` reads the cluster's ACME state. An account
+the leader can't create or open (a contact the CA refuses, a directory it
+can't reach, no master key to seal it with) is a critical `acme-no-account`
+with the reason. A host with
+no certificate whose last order failed is a critical `acme-no-certificate`
+naming the CA's error: its clients get the cluster CA's certificate and warn.
+The leader renews in the CA's suggested window or two-thirds of the way
+through a certificate's life, so a certificate a third of its remaining life
+past that point is an `acme-renewal-overdue` warning, and one with seven days
+or less left is a critical `acme-expiring`. `relish acme` shows each
+host's dates and last failure. See [Ingress](03_networking.md#ingress).
+
 `wtf` asks every node what its council backup loop is doing. A node with
 `[cluster.backup]` set whose loop can't run (no master key, or a destination
 the object store can't open) is a critical `backup-disabled` finding with the
@@ -388,6 +400,10 @@ means, the numbers that decide it and the line of code that does (see
 | `gitops-plaintext-secret` | warning | A secret is plaintext in the GitOps repository |
 | `gitops-local-config` | warning | A node's own `[gitops]` is ignored |
 | `gitops-config-unreadable` | warning | A node can't unseal the GitOps credentials |
+| `acme-no-account` | critical | The leader can't create or open the cluster's ACME account |
+| `acme-no-certificate` | critical | A `tls = "acme"` host has no certificate and its last order failed |
+| `acme-renewal-overdue` | warning | An ACME certificate passed its renewal point a third of its remaining life ago |
+| `acme-expiring` | critical | An ACME certificate has 7 days or less left, or has expired |
 | `backup-disabled` | critical | A node has `[cluster.backup]` but its backup loop can't run |
 | `backup-not-configured` | warning | One council member lacks `[cluster.backup]` while others have it |
 | `backup-failing` | warning | The leader's last backup failed, or none for 3 intervals |

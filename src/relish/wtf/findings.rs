@@ -27,6 +27,9 @@ pub const CERTIFICATE_WARNING_SECONDS: u64 = 14 * 24 * 60 * 60;
 pub const DISK_WARNING_PERCENT: u64 = 85;
 /// `disk-high`: critical from this percentage full.
 pub const DISK_CRITICAL_PERCENT: u64 = 95;
+/// `acme-expiring`: critical with this little left before an ACME
+/// certificate expires.
+pub const ACME_CRITICAL_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// `backup-failing`: no council backup exported for this many intervals.
 pub const BACKUP_STALE_INTERVALS: u64 = 3;
 /// `cpu-throttling`: how far back the stored throttling counters are read:
@@ -382,6 +385,35 @@ pub const FINDINGS: &[FindingKind] = &[
         severities: WARNING,
         meaning: "a node can't unseal the cluster's GitOps credentials, so as leader it couldn't sync",
         thresholds: &[],
+    },
+    FindingKind {
+        id: "acme-no-account",
+        severities: CRITICAL,
+        meaning: "the cluster's leader can't create or open its ACME account, so no tls = \"acme\" host gets a certificate",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "acme-no-certificate",
+        severities: CRITICAL,
+        meaning: "a tls = \"acme\" host has no certificate from the CA and its last order failed, so clients are served the cluster CA's certificate and warn",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "acme-renewal-overdue",
+        severities: WARNING,
+        meaning: "an ACME certificate passed its renewal point a third of its remaining life ago and hasn't been replaced",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "acme-expiring",
+        severities: CRITICAL,
+        meaning: "an ACME certificate is about to expire, or has, without a replacement",
+        thresholds: &[Threshold {
+            constant: "ACME_CRITICAL_SECONDS",
+            value: ACME_CRITICAL_SECONDS,
+            unit: Unit::Seconds,
+            meaning: "time left before expiry that makes it critical",
+        }],
     },
     FindingKind {
         id: "backup-disabled",

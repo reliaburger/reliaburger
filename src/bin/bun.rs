@@ -2306,6 +2306,51 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             node_name.clone(),
             shutdown.clone(),
         );
+        // Leader-only: the cluster's ACME client (#1667). It seeds the
+        // cluster's settings from this node's [ingress] and orders
+        // certificates for `tls = "acme"` routes. Followers tick and wait.
+        // Reads `acme_ca_root` from disk: off the runtime (review L9).
+        let acme_ingress = config.ingress.clone();
+        let acme_local = match tokio::task::spawn_blocking(move || acme_ingress.acme_settings())
+            .await
+        {
+            Ok(Ok(settings)) => settings,
+            Ok(Err(error)) => {
+                reliaburger::diag!(
+                    "bun: WARNING: ignoring this node's [ingress] ACME settings: {error}"
+                );
+                None
+            }
+            Err(error) => {
+                reliaburger::diag!("bun: WARNING: reading the [ingress] ACME settings: {error}");
+                None
+            }
+        };
+        // Before the CA validates, the leader checks every node's plain
+        // ingress listener answers the challenge, seatless nodes included
+        // (#2751). Nodes advertise their API address over gossip; the
+        // ingress listens on the same address, on this cluster's port.
+        let acme_probe = registry_directory.clone().and_then(|directory| {
+            let http_port = config.ingress.http_port;
+            reliaburger::bun::acme::IngressProbe::new(move || {
+                directory
+                    .borrow()
+                    .endpoints
+                    .values()
+                    .map(|endpoints| {
+                        std::net::SocketAddr::new(endpoints.api_address.ip(), http_port)
+                    })
+                    .collect()
+            })
+            .map_err(|error| reliaburger::diag!("bun: WARNING: no ACME ingress probe: {error}"))
+            .ok()
+        });
+        tokio::spawn(reliaburger::bun::acme::run_acme_loop(
+            Arc::clone(council),
+            acme_local,
+            acme_probe,
+            shutdown.clone(),
+        ));
         // Leader-only: drop tokens a day past their expiry, never the last
         // Admin (F05 I2). Followers tick too, and do nothing.
         tokio::spawn(reliaburger::bun::token_sweep::run_token_sweep_loop(
@@ -2524,11 +2569,21 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 None => None,
             };
         ingress_cluster_tls_ready = ingress_resolver.is_some();
-        let bound = reliaburger::wrapper::proxy::bind_proxy_with_tls(
+        // Every node answers the leader's ACME challenges on port 80 from
+        // its own replica (#1667).
+        let acme_updates =
+            api_council
+                .as_ref()
+                .map(|council| reliaburger::wrapper::acme::IngressAcme {
+                    updates: council.acme_updates(),
+                    wrapping_key: council.wrapping_ikm().copied(),
+                });
+        let bound = reliaburger::wrapper::proxy::bind_proxy_with_acme(
             wrapper_config,
             routing_table,
             Some(drains),
             ingress_resolver,
+            acme_updates,
             Some(agent.view_lease_handle()),
             ingress_shutdown,
         )

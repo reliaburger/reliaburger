@@ -626,6 +626,12 @@ impl CouncilNode {
         self.state_machine.api_token_updates()
     }
 
+    /// Observe the ACME state this node's replica has applied (#1667): the
+    /// challenges its ingress answers and the certificates it serves.
+    pub fn acme_updates(&self) -> watch::Receiver<std::sync::Arc<crate::wrapper::acme::AcmeState>> {
+        self.state_machine.acme_updates()
+    }
+
     /// Read the current desired state from the state machine.
     ///
     /// This copies the whole state (cheaply since #2435, but it still holds
@@ -861,6 +867,16 @@ impl CouncilNode {
         &self,
         view: crate::sesame::security_view::SecurityView,
     ) {
+        // The view's ACME state feeds the ingress the way an applied entry
+        // does on a voter, so the node answers the leader's challenges and
+        // serves its certificates (#2751).
+        // `None` means the node's copy is current.
+        if !self.holds_security_state().await
+            && let Some(acme) = &view.acme
+        {
+            self.state_machine
+                .publish_leader_acme(std::sync::Arc::new(acme.clone()));
+        }
         *self.leader_security_view.write().await = Some(view);
         self.leader_view_adopted
             .send_replace(std::time::Instant::now());

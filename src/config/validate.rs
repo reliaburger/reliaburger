@@ -3175,10 +3175,30 @@ exec = "/usr/bin/python3""#,
 
     #[test]
     fn ingress_with_unknown_tls_mode_is_rejected() {
-        // ACME is deferred: the route would be refused on every node, so
-        // apply and lint refuse it first (#700).
-        for mode in ["acme", "auto", "letsencrypt"] {
+        // An unknown mode would be refused on every node, so apply and lint
+        // refuse it first (#700).
+        for mode in ["auto", "letsencrypt"] {
             assert_ingress_refused(&format!("tls = \"{mode}\""), "tls");
+        }
+    }
+
+    /// #1667: an ACME CA issues HTTP-01 certificates for DNS names only.
+    #[test]
+    fn acme_ingress_needs_a_dns_name() {
+        validate_ingress("tls = \"acme\"").unwrap();
+        for host in [
+            "*.example.com",
+            "10.0.0.1",
+            "localhost",
+            "under_score.example.com",
+        ] {
+            let error = Config::parse(&format!(
+                "[app.web]\nimage = \"web:v1\"\nport = 8080\n[app.web.ingress]\nhost = \"{host}\"\ntls = \"acme\""
+            ))
+            .unwrap()
+            .validate()
+            .expect_err(host);
+            assert!(error.to_string().contains("DNS name"), "{host}: {error}");
         }
     }
 

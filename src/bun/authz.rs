@@ -299,6 +299,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/cluster/elect", Admin, Cluster(ADMIN)),
     // GitOps: anyone may read the status (it never carries credentials);
     // changing the cluster's configuration is an Admin operation (#693).
+    route(Get, "/v1/acme", AnyToken),
+    gated(Post, "/v1/acme/settings", Admin, Cluster(ADMIN)),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -836,6 +838,7 @@ mod tests {
         include_str!("api/exec_session.rs"),
         include_str!("api/export.rs"),
         include_str!("api/faults.rs"),
+        include_str!("api/acme.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),
         include_str!("api/internal.rs"),

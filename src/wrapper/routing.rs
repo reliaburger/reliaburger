@@ -579,7 +579,7 @@ fn summarise(rejected: &[RejectedRoute]) -> String {
 /// matches no route. The HTTPS redirect builds its target from the routed
 /// Host, keeping the name and swapping a port for the HTTPS listener's
 /// (#2471), so only a well-formed one may reach it.
-fn normalise_host(host: &str) -> String {
+pub(crate) fn normalise_host(host: &str) -> String {
     let host = host.trim().to_lowercase();
     let (name, tail) = if let Some(rest) = host.strip_prefix('[') {
         // Bracketed IPv6: keep everything up to and including the closing
@@ -657,12 +657,14 @@ fn build_path_route(
 ///
 /// Config validation calls this so `relish apply` and `relish lint` refuse a
 /// route every node would skip. Returns the reason the route is invalid.
-/// The certificate mode for one host's routes: `explicit` beats `cluster`,
-/// and either beats plain HTTP.
+/// The certificate mode for one host's routes: `explicit` beats `acme`,
+/// `acme` beats `cluster`, and any of them beats plain HTTP.
 fn mode_for(routes: &[PathRoute]) -> TlsMode {
     let modes = || routes.iter().map(|route| route.tls_mode);
     if modes().any(|mode| mode == TlsMode::Explicit) {
         TlsMode::Explicit
+    } else if modes().any(|mode| mode == TlsMode::Acme) {
+        TlsMode::Acme
     } else if modes().any(|mode| mode == TlsMode::Cluster) {
         TlsMode::Cluster
     } else {
@@ -671,9 +673,52 @@ fn mode_for(routes: &[PathRoute]) -> TlsMode {
 }
 
 pub fn validate_ingress(ingress: &IngressSpec) -> Result<(), String> {
-    TlsMode::parse(ingress.tls.as_deref()).map_err(|e| e.to_string())?;
+    let mode = TlsMode::parse(ingress.tls.as_deref()).map_err(|e| e.to_string())?;
+    if mode == TlsMode::Acme {
+        acme_host(ingress)?;
+    }
     build_rate_limit(ingress.rate_limit_rps, ingress.rate_limit_burst)?;
     Ok(())
+}
+
+/// The name an ACME CA would issue a `tls = "acme"` route's certificate
+/// for: its host, lower case and without a port. An HTTP-01 order needs one
+/// DNS name, so a wildcard, an IP address or a single label is refused.
+pub fn acme_host(ingress: &IngressSpec) -> Result<String, String> {
+    let host = normalise_host(&ingress.host);
+    if crate::wrapper::acme::state::is_valid_host(&host)
+        && host.parse::<std::net::Ipv4Addr>().is_err()
+    {
+        Ok(host)
+    } else {
+        Err(format!(
+            "tls = \"acme\" needs a DNS name such as shop.example.com as its host, not {:?}: \
+             an ACME CA issues HTTP-01 certificates for names only, and no wildcards",
+            ingress.host
+        ))
+    }
+}
+
+/// The hosts of every `tls = "acme"` route in `ingresses`, as the leader
+/// orders certificates for them. Routes that don't validate are skipped:
+/// apply refused them, so none should be here. A host that also has a
+/// `tls = "explicit"` route is served the operator's pair, which outranks
+/// ACME, so no certificate is ordered for it (review L10).
+pub fn acme_hosts<'a>(
+    ingresses: impl IntoIterator<Item = &'a IngressSpec>,
+) -> std::collections::BTreeSet<String> {
+    let ingresses: Vec<&IngressSpec> = ingresses.into_iter().collect();
+    let explicit: std::collections::BTreeSet<String> = ingresses
+        .iter()
+        .filter(|ingress| TlsMode::parse(ingress.tls.as_deref()) == Ok(TlsMode::Explicit))
+        .map(|ingress| normalise_host(&ingress.host))
+        .collect();
+    ingresses
+        .into_iter()
+        .filter(|ingress| TlsMode::parse(ingress.tls.as_deref()) == Ok(TlsMode::Acme))
+        .filter_map(|ingress| acme_host(ingress).ok())
+        .filter(|host| !explicit.contains(host))
+        .collect()
 }
 
 /// Validate and build a rate-limit config.
@@ -1585,7 +1630,7 @@ mod tests {
             IngressSpec {
                 host: "myapp.com".to_string(),
                 path: None,
-                tls: Some("acme".to_string()),
+                tls: Some("letsencrypt".to_string()),
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
@@ -1593,8 +1638,7 @@ mod tests {
         );
 
         let mut table = RoutingTable::new();
-        // `acme` is not implemented, so the route is rejected rather than
-        // served in plaintext (ING1).
+        // An unknown mode is rejected rather than served in plaintext (ING1).
         assert!(table.rebuild(&map, &configs).is_err());
         assert!(table.lookup("myapp.com", "/").is_none());
     }
@@ -1638,6 +1682,10 @@ mod tests {
             ("cluster-only", "cluster.com", "/", Some("cluster")),
             ("cluster-api", "partly.com", "/api", Some("cluster")),
             ("plain-root", "partly.com", "/", None),
+            ("acme-root", "public.com", "/", Some("acme")),
+            ("cluster-admin", "public.com", "/admin", Some("cluster")),
+            ("acme-api", "both.com", "/api", Some("acme")),
+            ("explicit-root", "both.com", "/", Some("explicit")),
         ] {
             map.register_app(app, "default", 8080, None).unwrap();
             configs.insert(
@@ -1658,7 +1706,34 @@ mod tests {
             Some(TlsMode::Cluster)
         );
         assert_eq!(table.certificate_mode("partly.com"), Some(TlsMode::Cluster));
+        // A publicly trusted certificate also serves clients that trust the
+        // cluster root, so `acme` beats `cluster`; the operator's pair still
+        // beats both (#1667).
+        assert_eq!(table.certificate_mode("public.com"), Some(TlsMode::Acme));
+        assert_eq!(table.certificate_mode("both.com"), Some(TlsMode::Explicit));
         assert_eq!(table.certificate_mode("unknown.com"), None);
+    }
+
+    /// Review L10: a host whose `explicit` route outranks its `acme` one is
+    /// never ordered for.
+    #[test]
+    fn acme_hosts_leave_out_hosts_an_explicit_route_outranks() {
+        let specs: Vec<IngressSpec> = [
+            ("public.com", "/", "acme"),
+            ("both.com", "/api", "acme"),
+            ("Both.com", "/", "explicit"),
+            ("cluster.com", "/", "cluster"),
+        ]
+        .into_iter()
+        .map(|(host, path, tls)| IngressSpec {
+            tls: Some(tls.to_string()),
+            ..spec_with_path(host, path)
+        })
+        .collect();
+        assert_eq!(
+            acme_hosts(specs.iter()).into_iter().collect::<Vec<_>>(),
+            ["public.com"]
+        );
     }
 
     /// The TLS resolver keeps the handle it took at bind time, so a rebuild

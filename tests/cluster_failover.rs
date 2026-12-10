@@ -622,7 +622,7 @@ fn ingress_service_spec(port: u16, host: &str, extra: &str) -> reliaburger::conf
 }
 
 /// #700: one app with an ingress route no node can install (`tls =
-/// "acme"`) made every node refuse every later catalogue, so discovery and
+/// "acme"` before 0.4.0) made every node refuse every later catalogue, so discovery and
 /// ingress froze cluster-wide. `relish apply` now refuses that spec; the
 /// test writes it straight to the council to stand for one admitted before
 /// the check. Every node must skip that one route and keep publishing.
@@ -665,7 +665,11 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
         &all,
         RaftRequest::AppSpec {
             app_id: AppId::new("broken", "default"),
-            spec: Box::new(ingress_service_spec(6380, "broken.local", "tls = \"acme\"")),
+            spec: Box::new(ingress_service_spec(
+                6380,
+                "broken.local",
+                "tls = \"letsencrypt\"",
+            )),
         },
     )
     .await;

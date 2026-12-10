@@ -501,6 +501,9 @@ pub struct ClusterEvidence {
     pub isolation: Evidence<IsolationObservation>,
     /// GitOps warnings and each node's view of the cluster's configuration.
     pub gitops: Evidence<GitOpsObservation>,
+    /// The cluster's ACME settings and each `acme` host's certificate
+    /// (#1667). No key material.
+    pub acme: Evidence<crate::wrapper::acme::status::AcmeStatus>,
     /// What the policies in force would now say about every committed app
     /// and job (#1119), the report `relish policy audit` prints.
     pub policies: Evidence<crate::policy::audit::PolicyAudit>,

@@ -3121,6 +3121,13 @@ impl StateMachineInner {
                 }
                 self.state.gitops_config = config.as_deref().cloned();
             }
+            RaftRequest::Acme(change) => {
+                if let Err(refusal) = self.state.acme.apply(change) {
+                    return Some(CouncilResponse::Refused {
+                        reason: refusal.to_string(),
+                    });
+                }
+            }
             RaftRequest::TestLeaseAppDelete { lease_id, app_id } => {
                 if !self
                     .state
@@ -3797,6 +3804,7 @@ pub struct CouncilStateMachine {
     inner: Arc<RwLock<StateMachineInner>>,
     gitops_triggers: Arc<tokio::sync::watch::Sender<(u64, u64)>>,
     api_tokens: Arc<tokio::sync::watch::Sender<Vec<crate::sesame::types::ApiToken>>>,
+    acme: Arc<tokio::sync::watch::Sender<Arc<crate::wrapper::acme::AcmeState>>>,
     /// The durable snapshot store, open while any handle holds it; `None`
     /// for an in-memory state machine.
     snapshot_store: Option<SnapshotStoreHandle>,
@@ -3820,6 +3828,7 @@ impl CouncilStateMachine {
             api_tokens: Arc::new(
                 tokio::sync::watch::channel(inner.state.security_state.api_tokens.clone()).0,
             ),
+            acme: Arc::new(tokio::sync::watch::channel(inner.state.acme.to_arc()).0),
             inner: Arc::new(RwLock::new(inner)),
             snapshot_store: None,
             #[cfg(test)]
@@ -3852,6 +3861,45 @@ impl CouncilStateMachine {
                 false
             } else {
                 current.clone_from(tokens);
+                true
+            }
+        });
+    }
+
+    /// Observe the applied ACME state (#1667): challenges every node answers
+    /// on port 80 and certificates every node serves. A receiver sees each
+    /// change as soon as an entry or a snapshot applies it, so a challenge
+    /// the leader just committed is answerable without waiting for a timer.
+    pub fn acme_updates(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Arc<crate::wrapper::acme::AcmeState>> {
+        self.acme.subscribe()
+    }
+
+    /// Hand receivers the applied ACME state when it's a different
+    /// allocation from the one they hold. Copy-on-write means an entry that
+    /// didn't touch it leaves the pointer alone, so this costs a compare.
+    fn publish_acme(&self, state: &DesiredState) {
+        let applied = state.acme.to_arc();
+        self.acme.send_if_modified(|current| {
+            if Arc::ptr_eq(current, &applied) {
+                false
+            } else {
+                *current = applied;
+                true
+            }
+        });
+    }
+
+    /// Hand receivers the leader's ACME state, on a node with no Raft seat
+    /// whose own replica applies none (#2751). Compared by value: each
+    /// view is a fresh copy.
+    pub fn publish_leader_acme(&self, acme: Arc<crate::wrapper::acme::AcmeState>) {
+        self.acme.send_if_modified(|current| {
+            if **current == *acme {
+                false
+            } else {
+                *current = acme;
                 true
             }
         });
@@ -4153,6 +4201,7 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
         }
         self.publish_gitops_triggers(&guard.state);
         self.publish_api_tokens(&guard.state);
+        self.publish_acme(&guard.state);
         Ok(responses)
     }
 
@@ -4193,6 +4242,7 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
             guard.state.last_membership = meta.last_membership.clone();
             self.publish_gitops_triggers(&guard.state);
             self.publish_api_tokens(&guard.state);
+            self.publish_acme(&guard.state);
             guard.snapshot_index += 1;
             guard.snapshot_data = Some(Arc::clone(&data));
             guard.snapshot_last_log_id = meta.last_log_id;
@@ -13128,6 +13178,111 @@ mod tests {
             seed: false,
         });
         assert_eq!(repo(&inner), None);
+    }
+
+    fn acme_settings() -> crate::wrapper::acme::AcmeSettings {
+        crate::wrapper::acme::AcmeSettings {
+            directory: "https://127.0.0.1:14000/dir".to_string(),
+            contact: "ops@example.com".to_string(),
+            directory_roots_pem: None,
+        }
+    }
+
+    fn acme_challenge(token: &str) -> RaftRequest {
+        RaftRequest::Acme(Box::new(crate::wrapper::acme::AcmeChange::AddChallenge {
+            token: token.to_string(),
+            challenge: crate::wrapper::acme::state::AcmeChallenge {
+                host: "shop.example.com".to_string(),
+                key_authorization: format!("{token}.thumbprint"),
+                expires_at_unix: i64::MAX,
+            },
+        }))
+    }
+
+    /// #1667: a refused ACME change is answered `Refused` and changes
+    /// nothing, as every other refused entry is.
+    #[test]
+    fn a_refused_acme_change_is_answered_and_changes_nothing() {
+        let mut inner = StateMachineInner::default();
+        let token = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA";
+        // No settings yet: an account has nothing to belong to.
+        let response = inner.apply_request(&RaftRequest::Acme(Box::new(
+            crate::wrapper::acme::AcmeChange::Account(crate::wrapper::acme::state::AcmeAccount {
+                directory: acme_settings().directory,
+                account_url: "https://127.0.0.1:14000/my-account/1".to_string(),
+                sealed_credentials: crate::sesame::crypto::wrap_key(&[1; 32], b"{}", "x").unwrap(),
+                created_at_unix: 0,
+                contact: "ops@example.com".to_string(),
+            }),
+        )));
+        assert!(matches!(response, Some(CouncilResponse::Refused { .. })));
+        assert!(inner.state.acme.account.is_none());
+
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Acme(Box::new(
+                    crate::wrapper::acme::AcmeChange::Settings {
+                        settings: acme_settings(),
+                        seed: true,
+                    }
+                )))
+                .is_none()
+        );
+        assert!(inner.apply_request(&acme_challenge(token)).is_none());
+        assert!(inner.state.acme.challenges.contains_key(token));
+        assert!(matches!(
+            inner.apply_request(&acme_challenge("bad/token")),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        assert_eq!(inner.state.acme.challenges.len(), 1);
+    }
+
+    /// #1667: every node's ingress answers a challenge as soon as its replica
+    /// applies it, including a node that catches up from a snapshot.
+    #[tokio::test]
+    async fn acme_changes_are_published_on_apply_and_snapshot_install() {
+        let token = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA";
+        let mut machine = CouncilStateMachine::new();
+        let mut updates = machine.acme_updates();
+        assert!(updates.borrow_and_update().challenges.is_empty());
+
+        machine
+            .apply(vec![normal_entry(1, 1, RaftRequest::AllocateSerial)])
+            .await
+            .unwrap();
+        assert!(!updates.has_changed().unwrap());
+
+        machine
+            .apply(vec![
+                normal_entry(
+                    1,
+                    2,
+                    RaftRequest::Acme(Box::new(crate::wrapper::acme::AcmeChange::Settings {
+                        settings: acme_settings(),
+                        seed: true,
+                    })),
+                ),
+                normal_entry(1, 3, acme_challenge(token)),
+            ])
+            .await
+            .unwrap();
+        assert!(updates.has_changed().unwrap());
+        assert!(updates.borrow_and_update().challenges.contains_key(token));
+
+        let snapshot = machine
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let mut follower = CouncilStateMachine::new();
+        let mut followed = follower.acme_updates();
+        follower
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        assert!(followed.has_changed().unwrap());
+        assert!(followed.borrow_and_update().challenges.contains_key(token));
     }
 
     fn owned_spec(owner: Option<&str>, image: &str) -> Box<AppSpec> {

@@ -3159,6 +3159,157 @@ fn render_gitops_status(status: &crate::lettuce::types::GitOpsStatus) -> String 
     out
 }
 
+/// `relish acme`: the cluster's ACME settings, account and hosts.
+pub async fn acme_status(output: OutputFormat) -> Result<(), RelishError> {
+    let status = BunClient::default_local().acme_status().await?;
+    match output {
+        OutputFormat::Human => print!(
+            "{}",
+            render_acme_status(&status, time::OffsetDateTime::now_utc().unix_timestamp())
+        ),
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&status).map_err(RelishError::SerialiseJson)?
+        ),
+        OutputFormat::Yaml => print!(
+            "{}",
+            yaml_serde::to_string(&status).map_err(RelishError::SerialiseYaml)?
+        ),
+    }
+    Ok(())
+}
+
+/// The human view of `relish acme`, as of `now_unix`.
+fn render_acme_status(status: &crate::wrapper::acme::status::AcmeStatus, now_unix: i64) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let Some(settings) = &status.settings else {
+        out.push_str(
+            "ACME is not set up: set [ingress] acme_contact on a council node, or run \
+             `relish acme --set <file>`\n",
+        );
+        return out;
+    };
+    let _ = writeln!(out, "directory:  {}", settings.directory);
+    let _ = writeln!(out, "contact:    {}", settings.contact);
+    if settings.extra_roots {
+        let _ = writeln!(out, "roots:      the public roots and acme_ca_root");
+    }
+    let _ = writeln!(
+        out,
+        "account:    {}",
+        status.account_url.as_deref().unwrap_or("none yet")
+    );
+    if let Some(failing) = &status.account_failing {
+        let _ = writeln!(
+            out,
+            "  the account can't be created ({} in a row): {}",
+            failing.failures, failing.last_error
+        );
+    }
+    if let Some(pause) = status
+        .ca_paused
+        .as_ref()
+        .filter(|pause| pause.until_unix > now_unix)
+    {
+        let _ = writeln!(
+            out,
+            "the CA is rate-limiting the cluster: paused for {} more day(s): {}",
+            (pause.until_unix - now_unix) / (24 * 60 * 60),
+            pause.reason
+        );
+    }
+    if status.hosts.is_empty() {
+        out.push_str("no app has a tls = \"acme\" route\n");
+    }
+    let days = |seconds: i64| seconds / (24 * 60 * 60);
+    for host in &status.hosts {
+        let certificate = match &host.certificate {
+            Some(certificate) if certificate.not_after_unix <= now_unix => "expired".to_string(),
+            Some(certificate) => format!(
+                "valid for {} more day(s), renews in {} day(s){}",
+                days(certificate.not_after_unix - now_unix),
+                days((certificate.renewal_due_unix - now_unix).max(0)),
+                if certificate.renewal_window.is_some() {
+                    " (the CA's window)"
+                } else {
+                    ""
+                }
+            ),
+            None => "no certificate yet; serving the cluster CA's".to_string(),
+        };
+        let routed = if host.routed {
+            ""
+        } else {
+            " (no route any more)"
+        };
+        let _ = writeln!(out, "{}{routed}: {certificate}", host.host);
+        if let Some(failing) = &host.failing {
+            let _ = writeln!(
+                out,
+                "  last order failed ({} in a row): {}",
+                failing.failures, failing.last_error
+            );
+        }
+    }
+    out
+}
+
+/// Read the ACME keys of an `[ingress]` section from a TOML file, such as a
+/// node's `node.toml`, reading `acme_ca_root` from disk here.
+fn read_acme_settings(path: &Path) -> Result<crate::wrapper::acme::AcmeSettings, RelishError> {
+    let text = fs::read_to_string(path)?;
+    let config = crate::config::node::NodeConfig::parse(&text).map_err(|error| {
+        RelishError::InvalidFlag {
+            flag: "path".into(),
+            reason: format!("{}: {error}", path.display()),
+        }
+    })?;
+    let invalid = |reason: String| RelishError::InvalidFlag {
+        flag: "path".into(),
+        reason: format!("{}: {reason}", path.display()),
+    };
+    config
+        .ingress
+        .acme_settings()
+        .map_err(|error| invalid(error.to_string()))?
+        .ok_or_else(|| invalid("[ingress] names no acme_contact".to_string()))
+}
+
+/// `relish acme --set <file>`: replace the cluster's ACME settings.
+pub async fn acme_set(path: &Path, output: OutputFormat) -> Result<(), RelishError> {
+    // BLOCKING-OK: the CLI reads two small local files before its one request
+    let settings = read_acme_settings(path)?;
+    let directory = settings.directory.clone();
+    let warning = BunClient::default_local()
+        .acme_settings_set(settings)
+        .await?;
+    print_output(&AcmeChangeReport { directory, warning }, output)
+}
+
+/// What `relish acme --set` changed.
+#[derive(Debug, serde::Serialize)]
+pub struct AcmeChangeReport {
+    /// The directory the cluster now orders from.
+    pub directory: String,
+    /// Said when the change reissues every certificate: a new directory.
+    pub warning: Option<String>,
+}
+
+impl std::fmt::Display for AcmeChangeReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(warning) = &self.warning {
+            writeln!(f, "WARNING: {warning}")?;
+        }
+        writeln!(
+            f,
+            "the cluster's ACME settings are updated; the leader orders from {} on its next tick",
+            self.directory
+        )
+    }
+}
+
 /// Read a `[gitops]` section from a TOML file: a node's `node.toml`, or a
 /// file holding just the section's keys.
 fn read_gitops_section(path: &Path) -> Result<crate::lettuce::types::GitOpsConfig, RelishError> {
@@ -5537,6 +5688,74 @@ pub async fn snapshot_delete(
 
 #[cfg(test)]
 mod tests {
+
+    /// #1667: what `relish acme` prints, without keys or roots.
+    #[test]
+    fn acme_status_renders_each_hosts_dates_and_failure() {
+        use super::render_acme_status;
+        use crate::wrapper::acme::state::AcmeHostStatus;
+        use crate::wrapper::acme::status::{
+            AcmeCertificateReport, AcmeHostReport, AcmeSettingsView, AcmeStatus,
+        };
+        let day = 86_400;
+        assert!(render_acme_status(&AcmeStatus::default(), 0).contains("not set up"));
+        let status = AcmeStatus {
+            settings: Some(AcmeSettingsView {
+                directory: "https://ca.example/dir".to_string(),
+                contact: "ops@example.com".to_string(),
+                extra_roots: true,
+            }),
+            account_url: Some("https://ca.example/acct/1".to_string()),
+            account_failing: None,
+            ca_paused: Some(crate::wrapper::acme::state::CaPause {
+                until_unix: 11 * day,
+                reason: "too many new orders".to_string(),
+            }),
+            hosts: vec![
+                AcmeHostReport {
+                    host: "shop.example.com".to_string(),
+                    routed: true,
+                    certificate: Some(AcmeCertificateReport {
+                        not_before_unix: 0,
+                        not_after_unix: 90 * day,
+                        renewal_due_unix: 60 * day,
+                        renewal_window: None,
+                        directory: "https://ca.example/dir".to_string(),
+                    }),
+                    failing: None,
+                },
+                AcmeHostReport {
+                    host: "new.example.com".to_string(),
+                    routed: true,
+                    certificate: None,
+                    failing: Some(AcmeHostStatus {
+                        failures: 2,
+                        last_error: "connection refused".to_string(),
+                        last_failure_unix: 0,
+                        next_attempt_unix: 120,
+                    }),
+                },
+            ],
+        };
+        let text = render_acme_status(&status, 10 * day);
+        assert!(
+            text.contains("shop.example.com: valid for 80 more day(s), renews in 50 day(s)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("new.example.com: no certificate yet"),
+            "{text}"
+        );
+        assert!(
+            text.contains("last order failed (2 in a row): connection refused"),
+            "{text}"
+        );
+        assert!(text.contains("acme_ca_root"), "{text}");
+        assert!(
+            text.contains("paused for 1 more day(s): too many new orders"),
+            "{text}"
+        );
+    }
     /// #1499: the summary names the node the logs came from and where they
     /// landed, so nobody looks for an archive on the wrong machine.
     #[test]
