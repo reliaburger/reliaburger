@@ -3137,6 +3137,43 @@ pub(super) mod tests {
         );
     }
 
+    /// #2895: an autoscaled app is judged against the autoscaler's count,
+    /// which the leader now reports as its desired replicas. At 3 of a
+    /// target of 3, with a spec that says 1, nothing is wrong.
+    #[test]
+    fn an_autoscaled_app_at_its_target_raises_no_replica_finding() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![autoscaled("web", 3, 3)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(
+            report
+                .critical
+                .iter()
+                .chain(&report.warnings)
+                .all(|finding| finding.affected_resource != "app.web/default"),
+            "{report:?}"
+        );
+    }
+
+    /// #2895: with the autoscaler's target at 3 and one replica running,
+    /// the app is under-replicated.
+    #[test]
+    fn an_autoscaled_app_below_its_target_is_under_replicated() {
+        let mut inputs = healthy_inputs();
+        let mut web = autoscaled("web", 3, 3);
+        web.running = BTreeMap::from([("node-1".to_string(), 1)]);
+        inputs.applications.replicas = available(vec![web]);
+
+        let report = diagnose(&inputs);
+
+        assert!(
+            finding_on(&report, "under-replicated", "app.web/default").is_some(),
+            "{report:?}"
+        );
+    }
+
     /// Under the warning share, or with too few periods to judge, there's
     /// no finding.
     #[test]

@@ -429,8 +429,9 @@ pub(super) async fn desired_apps_handler(
     }
 }
 
-/// Desired replicas, placements, any quota block and any volume home it
-/// waits for, for every app the council knows, sorted by namespace and name.
+/// Desired replicas (the autoscaler's count for an app it has scaled),
+/// placements, any quota block and any volume home it waits for, for every
+/// app the council knows, sorted by namespace and name.
 ///
 /// `live` names the cluster's live members; `None` when this node can't
 /// tell, and then no app is reported as waiting for its volume home.
@@ -442,14 +443,22 @@ pub(super) fn council_app_evidence(
     let mut apps = desired
         .apps
         .iter()
-        .map(
-            |(app_id, spec)| crate::bun::diagnostics::DesiredAppEvidence {
+        .map(|(app_id, spec)| {
+            // The autoscaler's override is the count the scheduler targets
+            // (`effective_replicas`), so it's the one to judge against
+            // (#2895). The council drops it when the spec re-declares the
+            // count or loses `[autoscale]`.
+            let override_replicas = desired
+                .autoscale_overrides
+                .iter()
+                .find(|(app, _)| *app == app_id.to_string())
+                .map(|(_, replicas)| *replicas);
+            crate::bun::diagnostics::DesiredAppEvidence {
                 app: app_id.name.clone(),
                 namespace: app_id.namespace.clone(),
-                desired_replicas: crate::bun::diagnostics::desired_replica_count(
-                    spec.replicas,
-                    live_nodes,
-                ),
+                desired_replicas: override_replicas.unwrap_or_else(|| {
+                    crate::bun::diagnostics::desired_replica_count(spec.replicas, live_nodes)
+                }),
                 scheduled_replicas: desired.scheduling.get(app_id).map_or(0, |placements| {
                     placements.len().try_into().unwrap_or(u32::MAX)
                 }),
@@ -482,14 +491,10 @@ pub(super) fn council_app_evidence(
                 owner: spec.owner.clone(),
                 cpu_autoscale: crate::bun::diagnostics::CpuAutoscaleEvidence::for_spec(
                     spec,
-                    desired
-                        .autoscale_overrides
-                        .iter()
-                        .find(|(app, _)| *app == app_id.to_string())
-                        .map(|(_, replicas)| *replicas),
+                    override_replicas,
                 ),
-            },
-        )
+            }
+        })
         .collect::<Vec<_>>();
     apps.sort_by(|left, right| (&left.namespace, &left.app).cmp(&(&right.namespace, &right.app)));
     apps
