@@ -3105,9 +3105,16 @@ impl BunClient {
         Ok(json["message"].as_str().unwrap_or("ok").to_string())
     }
 
-    /// Clear all active faults.
-    pub async fn clear_all_faults(&self) -> Result<String, RelishError> {
-        let url = format!("{}/v1/fault", self.base_url);
+    /// Clear every active fault the token may clear: every workload fault
+    /// for an unscoped token, only those in its scope for a scoped one
+    /// (#2844). `namespace` confines the clear to one namespace.
+    pub async fn clear_all_faults(&self, namespace: Option<&str>) -> Result<String, RelishError> {
+        let mut url = format!("{}/v1/fault", self.base_url);
+        if let Some(namespace) = namespace {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("namespace", namespace);
+            url = format!("{url}?{}", query.finish());
+        }
         let response = self
             .http()?
             .delete(&url)

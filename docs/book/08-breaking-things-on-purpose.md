@@ -729,6 +729,87 @@ caller is compared. `source_proven` checks this cache as well, so a fault
 accepted on a pending attempt is refused if the follow-up finds no cgroup,
 exactly as for an app.
 
+### A team's own game day
+
+Picture a team with a token scoped to its `payments` namespace. It runs a game
+day, kills a few replicas, slows `ledger` down, and at the end wants to check
+it left nothing behind. `relish fault list` refused it. The cluster-wide list
+carries every tenant's faults and the node faults that belong to nobody, so it
+asked for an unscoped token. `relish fault clear` with no target refused it
+too, for the same reason: it reaches every namespace. The team could still
+clear one service at a time, if it remembered every service it had touched.
+That's exactly the "did we clean up?" question a chaos tool should make easy,
+and we'd made it impossible (#2844).
+
+The fix filters instead of refusing. The peers answer the node you asked with
+everything they hold, since that request carries the cluster's service token,
+and that node keeps only what your token may see before it answers. The rule
+is the one the node-local list already used, `fault_visible_to`: an unscoped
+caller sees everything, and a scoped one sees a workload fault only when
+`authorize_scoped` passes for its target app and namespace. A node fault has
+no namespace, so a scoped token never sees one.
+
+Network faults raised a question. A partition has two ends, the target and
+the `--from` source. Should a token scoped to the source see it? We said no:
+a fault belongs to its target. The source is always in the target's
+namespace, so for a namespace-scoped token the two ends agree anyway. They
+differ only for a token scoped to particular apps, and that token couldn't
+have injected or cleared a fault on someone else's target, because both
+check the target. Showing it would tell the token about an app outside its
+scope, which is the one thing a filter must never do.
+
+Clearing works the same way. With no service named, a scoped token's
+`DELETE /v1/fault` no longer means "everything". It means "everything I may
+touch", and `?namespace=NS` (that's `relish fault clear --namespace NS`)
+narrows it to one namespace. The API lists the node's faults, picks the ids
+the caller may reverse, and hands the agent exactly that list:
+
+```rust
+pub(super) fn fault_ids_in_clear_scope(
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    faults: &[crate::smoker::types::FaultSummary],
+    namespace: Option<&str>,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+) -> Vec<crate::smoker::types::FaultId> {
+    faults
+        .iter()
+        .filter(|fault| {
+            let Some(fault_namespace) = fault.namespace.as_deref() else {
+                return false;
+            };
+            !fault.target_service.is_empty()
+                && namespace.is_none_or(|wanted| wanted == fault_namespace)
+                && crate::sesame::auth::authorize_scoped(/* ... */).is_ok()
+                && crate::sesame::auth::authorize_permission(/* ... */).is_ok()
+        })
+        .map(|fault| crate::smoker::types::FaultId(fault.id))
+        .collect()
+}
+```
+
+`let ... else` is a pattern match that has to succeed or leave the closure:
+if the fault has no namespace, it's a node fault, and the closure answers
+`false` before anything else runs. Go would write it as an `if` with an early
+`return`; Rust's version also binds `fault_namespace` for the rest of the
+block. Both checks are the ones a clear by id already makes, the token's
+scope and its `[permission]` block, so a scoped clear can't reach further
+than clearing each fault one at a time would.
+
+Why hand the agent ids, rather than teach it about scopes? The agent knows
+faults, not tokens. Keeping every authorisation decision in the API keeps
+the agent's new command, `ClearFaultsById`, as dumb as the registry method
+under it, which removes the listed workload faults and leaves any node
+fault in place even when its id is listed. A fault injected between the
+list and the clear survives, which is the right way round: it wasn't there
+when you asked.
+
+Each peer gets the clear with the caller's own credential and `local=true`,
+so it runs the same filter against its own faults and can't be talked into
+more. Every node that clears records `fault.cleared-in-scope` with the ids
+it removed and their count. An unscoped token with no namespace still takes
+the old road, clearing every workload fault and recording
+`fault.cleared-all-workload`, so an operator's habits don't change.
+
 ### The pool that didn't notice
 
 With the partition landing on the right node, we ran the demo again. `relish

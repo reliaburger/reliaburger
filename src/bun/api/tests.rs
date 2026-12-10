@@ -7983,11 +7983,12 @@ async fn scoped_token_is_refused_faulting_another_namespace() {
 }
 
 /// `DELETE /v1/fault` with no `service` clears every workload fault in
-/// every namespace. It refused a scoped token only on the narrower "this
-/// service in every namespace" form, so a Deployer scoped to `team-a` could
-/// end `team-b`'s fault experiments. It's cluster-wide, so a scoped token
-/// is refused; the same token still clears its own namespace's faults, and
-/// a cluster-wide admin still clears them all.
+/// every namespace for an unscoped token. It refused a scoped token only on
+/// the narrower "this service in every namespace" form, so a Deployer scoped
+/// to `team-a` could end `team-b`'s fault experiments. A scoped token's
+/// clear now reaches only its own scope (#2844; `audit_tests` checks which
+/// faults go), it is still refused the service in every namespace, and a
+/// cluster-wide admin still clears them all.
 #[tokio::test]
 async fn scoped_token_is_refused_clearing_every_namespaces_faults() {
     let scoped = crate::sesame::token::create_token(
@@ -8022,8 +8023,13 @@ async fn scoped_token_is_refused_clearing_every_namespaces_faults() {
 
     assert_eq!(
         delete_authenticated(app.clone(), "/v1/fault", &scoped.plaintext).await,
+        StatusCode::OK,
+        "a scoped token could not clear the faults in its scope"
+    );
+    assert_eq!(
+        delete_authenticated(app.clone(), "/v1/fault?service=web", &scoped.plaintext).await,
         StatusCode::FORBIDDEN,
-        "a scoped token cleared every namespace's faults"
+        "a scoped token cleared a service in every namespace"
     );
     assert_eq!(
         delete_authenticated(

@@ -2762,12 +2762,13 @@ enum FaultAction {
     List,
     /// Clear faults — all, by numeric id, or by service name.
     Clear {
-        /// Fault id or service name to clear (omit to clear all).
+        /// Fault id or service name to clear (omit to clear every fault
+        /// your token may clear: all of them unscoped, only its own scoped).
         target: Option<String>,
-        /// Namespace of the service to clear. Omit to clear the service in
-        /// every namespace (needs an unscoped token); name a namespace to
-        /// clear only that tenant's faults.
-        #[arg(long, requires = "target")]
+        /// Namespace to clear in. With a service, omit it to clear the
+        /// service in every namespace (needs an unscoped token). With no
+        /// target, it clears only that namespace's faults.
+        #[arg(long)]
         namespace: Option<String>,
         /// Node which owns a node-level fault id.
         #[arg(long, requires = "target")]
@@ -8055,6 +8056,23 @@ mod tests {
             Command::Fault {
                 action: FaultAction::Clear { target, .. },
             } => assert!(target.is_none()),
+            _ => panic!("expected Fault Clear"),
+        }
+    }
+
+    #[test]
+    fn parse_fault_clear_a_whole_namespace() {
+        let cli = parse(&["relish", "fault", "clear", "--namespace", "team-a"]).unwrap();
+        match cli.command {
+            Command::Fault {
+                action:
+                    FaultAction::Clear {
+                        target, namespace, ..
+                    },
+            } => {
+                assert!(target.is_none());
+                assert_eq!(namespace.as_deref(), Some("team-a"));
+            }
             _ => panic!("expected Fault Clear"),
         }
     }
