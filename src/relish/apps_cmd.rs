@@ -19,7 +19,9 @@ use super::{OutputFormat, RelishError};
 use crate::bun::agent::{ClusterInstanceStatus, NodeStatus};
 use crate::bun::diagnostics::DesiredAppEvidence;
 use crate::bun::spec_read::AppSpecView;
-use crate::bun::summary::{AppState, UnseenReplicas, app_state, unseen_replicas};
+use crate::bun::summary::{
+    AppState, app_state, describe_unknown, unseen_cover_shortfall, unseen_replicas,
+};
 
 /// How long each node gets to answer before it's reported as not answering.
 pub const NODE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -111,7 +113,9 @@ pub async fn run_with_client(
             .into_iter()
             .filter(|app| app_matches(&app.app, &app.namespace, args))
             .collect();
-        return print(&rows, output, || render_instances(&rows, &desired));
+        return print(&rows, output, || {
+            render_instances(&rows, &desired, &instances)
+        });
     }
     let desired = client.desired_apps().await?;
     let rows = filter_apps(rollup(&desired, &instances), args);
@@ -306,17 +310,9 @@ pub fn rollup(desired: &[DesiredAppEvidence], instances: &Instances) -> Vec<AppR
             );
             // Replicas on an unreachable node that make up the shortfall
             // are the reason, ahead of the scheduler's: it can't move them,
-            // but they may still run (#2826).
-            let reason = if !unseen.is_empty()
-                && running.saturating_add(unseen_count) >= app.desired_replicas
-            {
-                Some(
-                    unseen
-                        .iter()
-                        .map(UnseenReplicas::describe)
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                )
+            // but they may still run (#2826). Why it can't is detail (#2867).
+            let reason = if unseen_cover_shortfall(app.desired_replicas, running, &unseen) {
+                Some(describe_unknown(&unseen, app.unschedulable.as_ref()))
             } else {
                 reason(app, &own)
             };
@@ -471,10 +467,14 @@ pub fn render_apps(rows: &[AppRow], desired: &[DesiredAppEvidence]) -> String {
 }
 
 /// One row per instance, as `relish apps NAME` and `relish apps
-/// --instances` list them, then why any app isn't fully placed.
+/// --instances` list them, then why any app isn't fully placed. `cluster`
+/// is every instance the nodes listed and which nodes are unreachable: an
+/// app short only by the replicas on an unreachable node is unknown there,
+/// not unschedulable (#2867).
 pub fn render_instances(
     statuses: &[ClusterInstanceStatus],
     desired: &[DesiredAppEvidence],
+    cluster: &Instances,
 ) -> String {
     let mut output = String::new();
     if statuses.is_empty() {
@@ -533,10 +533,17 @@ pub fn render_instances(
         .iter()
         .filter_map(|app| app.rollout_failed.as_ref().map(|failure| (app, failure)))
         .collect();
-    let short: Vec<_> = desired
-        .iter()
-        .filter_map(|app| app.unschedulable.as_ref().map(|short| (app, short)))
-        .collect();
+    let mut short = Vec::new();
+    let mut unknown = Vec::new();
+    for app in desired {
+        let Some(shortfall) = &app.unschedulable else {
+            continue;
+        };
+        match unknown_on_unreachable(app, cluster) {
+            Some(why) => unknown.push((app, why)),
+            None => short.push((app, shortfall)),
+        }
+    }
     let refused: Vec<_> = statuses
         .iter()
         .filter_map(|row| row.instance.reason.as_ref().map(|reason| (row, reason)))
@@ -545,6 +552,7 @@ pub fn render_instances(
         || !waiting.is_empty()
         || !failed.is_empty()
         || !short.is_empty()
+        || !unknown.is_empty()
         || !refused.is_empty()
     {
         output.push('\n');
@@ -588,7 +596,34 @@ pub fn render_instances(
             app.app, app.namespace
         );
     }
+    // #2867: what it's short of sits on an unreachable node and may still
+    // run there; that the scheduler can't move it is detail.
+    for (app, why) in unknown {
+        let _ = writeln!(
+            output,
+            "{} (namespace {}) is unknown: {why}",
+            app.app, app.namespace
+        );
+    }
     output
+}
+
+/// `app`'s unseen replicas and why the scheduler can't move them, when
+/// they're all it's short of, as [`describe_unknown`] words it.
+fn unknown_on_unreachable(app: &DesiredAppEvidence, cluster: &Instances) -> Option<String> {
+    let unseen = unseen_replicas(&app.placements, &cluster.unreachable);
+    let running = cluster
+        .rows
+        .iter()
+        .filter(|row| {
+            row.instance.app_name == app.app
+                && row.instance.namespace == app.namespace
+                && row.instance.state == "running"
+        })
+        .count();
+    let running = u32::try_from(running).unwrap_or(u32::MAX);
+    unseen_cover_shortfall(app.desired_replicas, running, &unseen)
+        .then(|| describe_unknown(&unseen, app.unschedulable.as_ref()))
 }
 
 #[cfg(test)]
@@ -757,8 +792,53 @@ mod tests {
         assert_eq!(
             db.reason.as_deref(),
             Some(
-                "1 replica on node-3, state unknown since 2027-01-15T08:00:00Z (node unreachable)"
+                "1 replica on node-3, state unknown since 2027-01-15T08:00:00Z (node unreachable); \
+                 can't move it elsewhere: no ready node has its required labels"
             )
+        );
+    }
+
+    /// #2867: `relish apps db` agrees with the table: `db` is unknown on
+    /// node-3, not unschedulable, and why the scheduler can't move it is
+    /// the detail. An app short beyond what node-3 holds still says
+    /// unschedulable.
+    #[test]
+    fn apps_name_calls_an_app_on_an_unreachable_node_unknown() {
+        let (mut desired, mut instances) = cluster();
+        let pinned = |app: &mut DesiredAppEvidence, wanted: u32| {
+            app.desired_replicas = wanted;
+            app.placements = std::collections::BTreeMap::from([("node-3".to_string(), 1)]);
+            app.unschedulable = Some(crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            });
+        };
+        pinned(&mut desired[2], 1);
+        let mut short = evidence("ledger", 2);
+        pinned(&mut short, 2);
+        desired.push(short);
+        instances.unreachable =
+            std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
+        let output = render_instances(&[], &desired, &instances);
+        assert!(
+            output.contains(
+                "db (namespace prod) is unknown: 1 replica on node-3, state unknown since \
+                 2027-01-15T08:00:00Z (node unreachable); can't move it elsewhere: no ready \
+                 node has its required labels\n"
+            ),
+            "{output}"
+        );
+        assert!(
+            !output.contains("db (namespace prod) is unschedulable"),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                "ledger (namespace prod) is unschedulable: placed 0 of 2 replicas: no ready \
+                 node has its required labels"
+            ),
+            "{output}"
         );
     }
 
@@ -811,7 +891,7 @@ mod tests {
             sidecar("logs", SidecarState::Backoff, 3),
         ];
         let rows = vec![web, instance("node-2", "api", 1, "running")];
-        insta::assert_snapshot!(render_instances(&rows, &[]));
+        insta::assert_snapshot!(render_instances(&rows, &[], &Instances::default()));
 
         // #2336: sidecars beside an app still starting say so, while one
         // the node refused (#2335) still says `refused` and why.
@@ -819,7 +899,7 @@ mod tests {
         let mut refused = sidecar("logs", SidecarState::Stopped, 4);
         refused.refused = Some("host path /srv/logs is no longer allowed".into());
         starting.instance.sidecars = vec![sidecar("proxy", SidecarState::Starting, 2), refused];
-        let text = render_instances(std::slice::from_ref(&starting), &[]);
+        let text = render_instances(std::slice::from_ref(&starting), &[], &Instances::default());
         let row = |name: &str| {
             text.lines()
                 .find(|line| line.contains(&format!("+ {name}")))
@@ -875,7 +955,7 @@ mod tests {
             refused: Some("restart of sidecar prod__web-0__sidecar-proxy refused".into()),
         }];
         let rows = vec![web];
-        let table = render_instances(&rows, &[]);
+        let table = render_instances(&rows, &[], &Instances::default());
         let line = table
             .lines()
             .find(|line| line.contains("+ proxy"))
@@ -902,7 +982,7 @@ mod tests {
         };
         let rows = filter_instances(&instances.rows, &args);
         assert_eq!(rows.len(), 2);
-        insta::assert_snapshot!(render_instances(&rows, &[]));
+        insta::assert_snapshot!(render_instances(&rows, &[], &Instances::default()));
         let unhealthy = AppsArgs {
             unhealthy: true,
             ..args
@@ -943,7 +1023,7 @@ mod tests {
             }),
             ..evidence("greedy", 2)
         };
-        let output = render_instances(&[], &[evidence("fine", 1), blocked]);
+        let output = render_instances(&[], &[evidence("fine", 1), blocked], &Instances::default());
         assert_eq!(
             output,
             "no instances\n\n\
@@ -982,7 +1062,11 @@ mod tests {
             }),
             ..evidence("web", 3)
         };
-        let output = render_instances(&[], &[evidence("fine", 1), failed.clone()]);
+        let output = render_instances(
+            &[],
+            &[evidence("fine", 1), failed.clone()],
+            &Instances::default(),
+        );
         assert_eq!(
             output,
             "no instances\n\n\
@@ -1003,7 +1087,7 @@ mod tests {
             volume_home_away: Some("node-2".to_string()),
             ..evidence("db", 1)
         };
-        let output = render_instances(&[], &[evidence("fine", 1), waiting]);
+        let output = render_instances(&[], &[evidence("fine", 1), waiting], &Instances::default());
         assert_eq!(
             output,
             "no instances\n\n\
@@ -1024,7 +1108,7 @@ mod tests {
             }),
             ..evidence("web", 3)
         };
-        let output = render_instances(&[], &[evidence("fine", 1), short]);
+        let output = render_instances(&[], &[evidence("fine", 1), short], &Instances::default());
         assert_eq!(
             output,
             "no instances\n\n\
@@ -1041,7 +1125,7 @@ mod tests {
         row.instance.id = "default__ghost-0".to_string();
         row.instance.namespace = "default".to_string();
         row.instance.reason = Some("binary not found: /opt/ghost/server".to_string());
-        let output = render_instances(std::slice::from_ref(&row), &[]);
+        let output = render_instances(std::slice::from_ref(&row), &[], &Instances::default());
         assert!(
             output.ends_with(
                 "\ndefault__ghost-0 (ghost, namespace default) failed on node-1: \

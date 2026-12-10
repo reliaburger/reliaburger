@@ -6353,6 +6353,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-every_reader_calls_an_app_pinned_to_a_partitioned_node_unknown",
+          "binary": "reliaburger::placement",
+          "test": "every_reader_calls_an_app_pinned_to_a_partitioned_node_unknown",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-partition_isolates_a_node_for_real",
           "binary": "reliaburger::placement",
           "test": "partition_isolates_a_node_for_real",

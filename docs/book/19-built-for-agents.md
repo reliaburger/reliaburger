@@ -2078,6 +2078,31 @@ unseen replicas together still fall short, the same test the summary uses
 for its unschedulable count. Nothing new is stored: each reader works it
 out from what it was about to fetch anyway.
 
+Three more readers still said "unschedulable", and they read the
+scheduler's record directly (#2867): `relish apps ledger`, `relish agent
+explain --placement ledger` and the scheduler's event in the timeline. In
+the benchmark, a small model that saw "unknown" in the summary and
+"unschedulable" in `apps` spent three or four calls trying to reconcile the
+two. The fix moved the test and the wording into `summary.rs`, so every
+reader calls the same two functions. `unseen_cover_shortfall(desired,
+accounted, &unseen)` says whether the replicas on unreachable nodes are all
+the app lacks, and `describe_unknown(&unseen, short)` words it: the node and
+since when, then the scheduler's reason as detail, "can't move it
+elsewhere: no ready node has its required labels". The second takes
+`Option<&Unschedulable>`, Rust's way of saying the record may be absent, and
+adds the detail only when it's there.
+
+`apps` and `explain` derive it at read time, as before. The event can't:
+it's written once, when the shortfall starts, so the leader words it then.
+`shortfall_events` now gets the desired state and the set of alive nodes,
+and `kept_on_unreachable` counts the app's committed placements on nodes
+that aren't alive. If they cover what's missing, the event says `ledger is
+unknown: 1 replica on gym-3, which the leader can't reach`, and its
+`placement.short` decision gains an `unreachable` key naming the node. A
+real shortfall keeps its old wording. The leader has no since-time for a
+dead member, because the scheduler's membership snapshot drops it, so the
+event's own timestamp stands in.
+
 `relish nodes` grew `VERSION`, `CPU`, `MEM`, `DISK` and `ALLOCATED`. The
 first four come from each node's share of the summary
 (`/v1/cluster/summary/node`, which the relay now forwards), the last from

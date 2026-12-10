@@ -258,6 +258,22 @@ App: ledger (namespace default)
 The dashboard's app table and the app's page show `unknown` with the same
 line under it, not `down`.
 
+The scheduler still records such an app as short, since it can't move the
+replica elsewhere. Every reader of that record treats it as detail, not as
+the app's state. `relish apps ledger` prints the app as unknown, not
+unschedulable:
+
+```text
+ledger (namespace default) is unknown: 1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node unreachable); can't move it elsewhere: no ready node has its required labels
+```
+
+`relish agent explain --placement ledger` leaves `unplaced_reason` null and
+says the same in `unknown`, with the node under `unseen` and the scheduler's
+reason, `no_label_match`, in `cannot_move_reason`. The scheduler's own event
+in the timeline reads `default/ledger is unknown: 1 replica on gym-3, which
+the leader can't reach; can't move it elsewhere: ...`, and its
+`placement.short` decision names the node under `unreachable`.
+
 An app whose current spec failed to roll out on a node is marked
 `RolloutFailed`: the leader holds its other nodes on the previous version and
 won't try the failed spec again. `wtf` reports it as a `rollout-failed`
@@ -485,7 +501,7 @@ have no node.
 | `placement.jobs_yield_to_apps` | No node had free room, so a replica went to the node with the most room after apps, where job work gives it back at the next task boundary |
 | `placement.daemon` | A daemon set runs on every node that passes the filter |
 | `placement.volume_home` | An app with managed volumes went back to the nodes that hold them |
-| `placement.short` | Some replicas found no node, and why: the first constraint none met |
+| `placement.short` | Some replicas found no node, and why: the first constraint none met. With `unreachable`, the only ones missing sit on that node, which the leader can't reach: the app is unknown there, not short |
 | `placement.quota_blocked` | The namespace quota has no room for the app |
 | `restart.process_exited` | The process stopped, so the node restarted it within the restart budget, after the backoff |
 | `restart.start_failed` | The runtime couldn't start the instance, so the node cleaned up and tried again |

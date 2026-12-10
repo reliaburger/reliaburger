@@ -666,7 +666,8 @@ pub fn spawn_leader_scheduler(
             if let Some(update) = unschedulable_update(&desired.unschedulable, &unschedulable) {
                 match council.write_within(SCHEDULER_WRITE_TIMEOUT, update).await {
                     Ok(_) => {
-                        record_placement_events(shortfall_events(&changes), events.as_ref()).await
+                        let short = shortfall_events(&changes, &desired, &alive);
+                        record_placement_events(short, events.as_ref()).await
                     }
                     Err(e) => crate::diag!("scheduler: failed to record unschedulable apps: {e}"),
                 }
@@ -964,35 +965,124 @@ struct PlacementEvent {
 /// Log each change in which apps are short, and the event to record when one
 /// starts or stops being short: a start carries its `placement.short`
 /// decision.
-fn shortfall_events(changes: &[ShortfallChange]) -> Vec<PlacementEvent> {
+///
+/// An app whose only missing replicas are the ones the scheduler keeps on a
+/// node that isn't `alive` isn't short: it can't move them, but they may
+/// still run. Its event says the app is unknown on that node, with why it
+/// can't move as the detail, and its decision names the node under
+/// `unreachable`, as every reader of the app says it (#2867).
+fn shortfall_events(
+    changes: &[ShortfallChange],
+    desired: &crate::council::types::DesiredState,
+    alive: &HashSet<NodeId>,
+) -> Vec<PlacementEvent> {
     use crate::bun::events::EventSeverity;
 
     let mut events = Vec::new();
     for change in changes {
         crate::diag!("scheduler: {change}");
-        let (app_id, severity, details) = match change {
+        let (app_id, severity, message, details) = match change {
             ShortfallChange::Started(app_id, short) => {
                 let reason = serde_json::to_value(short.reason)
                     .ok()
                     .and_then(|value| value.as_str().map(str::to_string))
                     .unwrap_or_default();
-                let decision = crate::bun::decisions::Decision::new("placement.short")
+                let mut decision = crate::bun::decisions::Decision::new("placement.short")
                     .with("reason", reason)
                     .with("placed", short.placed)
                     .with("wanted", short.wanted);
-                (app_id, EventSeverity::Warning, decision.into_details())
+                let unreachable = kept_on_unreachable(desired, app_id, short, alive);
+                let message = if unreachable.is_empty() {
+                    change.to_string()
+                } else {
+                    let nodes: Vec<&str> = unreachable.keys().map(String::as_str).collect();
+                    decision = decision.with("unreachable", nodes.join(","));
+                    unknown_message(app_id, short, &unreachable)
+                };
+                (
+                    app_id,
+                    EventSeverity::Warning,
+                    message,
+                    decision.into_details(),
+                )
             }
-            ShortfallChange::Cleared(app_id) => (app_id, EventSeverity::Info, BTreeMap::new()),
+            ShortfallChange::Cleared(app_id) => (
+                app_id,
+                EventSeverity::Info,
+                change.to_string(),
+                BTreeMap::new(),
+            ),
             ShortfallChange::Changed(..) => continue,
         };
         events.push(PlacementEvent {
             app_id: app_id.clone(),
             severity,
-            message: change.to_string(),
+            message,
             details,
         });
     }
     events
+}
+
+/// The replicas of `app_id` the scheduler keeps on nodes that aren't
+/// `alive` (nor retired), by node, when they're all `short` lacks;
+/// otherwise none (#2867).
+fn kept_on_unreachable(
+    desired: &crate::council::types::DesiredState,
+    app_id: &crate::meat::types::AppId,
+    short: &crate::meat::types::Unschedulable,
+    alive: &HashSet<NodeId>,
+) -> BTreeMap<String, u32> {
+    let mut kept: BTreeMap<String, u32> = BTreeMap::new();
+    for placement in desired.scheduling.get(app_id).into_iter().flatten() {
+        let node = &placement.node_id;
+        if alive.contains(node)
+            || desired
+                .security_state
+                .crl
+                .retired_nodes
+                .contains_key(&node.0)
+        {
+            continue;
+        }
+        *kept.entry(node.0.clone()).or_insert(0) += 1;
+    }
+    let held = kept
+        .values()
+        .fold(0u32, |sum, count| sum.saturating_add(*count));
+    if held == 0 || held < short.wanted.saturating_sub(short.placed) {
+        return BTreeMap::new();
+    }
+    kept
+}
+
+/// `ledger is unknown: 1 replica on gym-3, which the leader can't reach;
+/// can't move it elsewhere: no ready node has its required labels`.
+fn unknown_message(
+    app_id: &crate::meat::types::AppId,
+    short: &crate::meat::types::Unschedulable,
+    unreachable: &BTreeMap<String, u32>,
+) -> String {
+    let held = unreachable
+        .values()
+        .fold(0u32, |sum, count| sum.saturating_add(*count));
+    let nodes: Vec<String> = unreachable
+        .iter()
+        .map(|(node, count)| {
+            let replicas = if *count == 1 {
+                "1 replica".to_string()
+            } else {
+                format!("{count} replicas")
+            };
+            format!("{replicas} on {node}")
+        })
+        .collect();
+    let them = if held == 1 { "it" } else { "them" };
+    format!(
+        "{app_id} is unknown: {}, which the leader can't reach; can't move {them} elsewhere: {}",
+        nodes.join(", "),
+        short.reason
+    )
 }
 
 /// The events for apps whose namespace quota newly has no room for them,
@@ -8713,17 +8803,68 @@ image = "web:v1"
             wanted: 3,
             reason: crate::meat::types::UnplacedReason::NoRoom,
         };
-        let events = shortfall_events(&[
-            ShortfallChange::Started(app.clone(), short),
-            ShortfallChange::Changed(app.clone(), short),
-            ShortfallChange::Cleared(app.clone()),
-        ]);
+        let events = shortfall_events(
+            &[
+                ShortfallChange::Started(app.clone(), short),
+                ShortfallChange::Changed(app.clone(), short),
+                ShortfallChange::Cleared(app.clone()),
+            ],
+            &DesiredState::default(),
+            &HashSet::new(),
+        );
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].details["rule"], "placement.short");
         assert_eq!(events[0].details["reason"], "no_room");
         assert_eq!(events[0].details["placed"], "1");
         assert_eq!(events[0].details["wanted"], "3");
+        assert!(!events[0].details.contains_key("unreachable"));
         assert!(events[1].details.is_empty());
+    }
+
+    /// #2867: `ledger` is pinned to gym-3, which has dropped out of gossip.
+    /// The scheduler keeps its replica there, since no other node has its
+    /// labels, and records it as short. The timeline's event says it's
+    /// unknown on gym-3, with why it can't move as the detail. `web`, short
+    /// beyond what gym-3 holds, still says it can't place every replica.
+    #[test]
+    fn a_shortfall_kept_on_an_unreachable_node_reads_as_unknown() {
+        let ledger = AppId::new("ledger", "default");
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(ledger.clone(), placed_on(&["gym-3"]));
+        desired
+            .scheduling
+            .insert(web.clone(), placed_on(&["gym-1", "gym-3"]));
+        let alive = HashSet::from([NodeId::new("gym-1"), NodeId::new("gym-2")]);
+        let labels = |placed, wanted| crate::meat::types::Unschedulable {
+            placed,
+            wanted,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        };
+        let events = shortfall_events(
+            &[
+                ShortfallChange::Started(ledger, labels(0, 1)),
+                ShortfallChange::Started(web, labels(1, 3)),
+            ],
+            &desired,
+            &alive,
+        );
+        assert_eq!(
+            events[0].message,
+            "default/ledger is unknown: 1 replica on gym-3, which the leader can't reach; \
+             can't move it elsewhere: no ready node has its required labels"
+        );
+        assert_eq!(events[0].details["rule"], "placement.short");
+        assert_eq!(events[0].details["unreachable"], "gym-3");
+        assert_eq!(events[0].details["reason"], "no_label_match");
+        assert_eq!(
+            events[1].message,
+            "cannot place every replica of default/web: placed 1 of 3 replicas: no ready node \
+             has its required labels"
+        );
+        assert!(!events[1].details.contains_key("unreachable"));
     }
 
     #[test]
