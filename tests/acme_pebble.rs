@@ -333,6 +333,8 @@ fn acme_routes(backend_port: u16) -> Arc<RwLock<RoutingTable>> {
             websocket: None,
             rate_limit_rps: None,
             rate_limit_burst: None,
+            idle_timeout: None,
+            max_request_body: None,
         },
     )]);
     let mut table = RoutingTable::new();

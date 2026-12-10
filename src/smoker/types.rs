@@ -1551,6 +1551,11 @@ mod tests {
             injected_by: "operator".into(),
             node: Some("node-1".into()),
             routed: Vec::new(),
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
+            injection: None,
+            nodes: Vec::new(),
         }
     }
 

@@ -589,6 +589,11 @@ mod tests {
             injected_by: "ops".to_string(),
             node: Some("node-2".to_string()),
             routed: Vec::new(),
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
+            injection: None,
+            nodes: Vec::new(),
         };
         let faults = [
             fault(1, "kill 1", "web", "default"),

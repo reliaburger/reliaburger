@@ -11,12 +11,13 @@ use super::model::{
 // The thresholds live beside the finding ids they decide, so `relish agent
 // explain` reports the numbers these checks use.
 use super::findings::{
-    ACME_CRITICAL_SECONDS, BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS, CPU_THROTTLING_HOLD_SECONDS,
-    CPU_THROTTLING_MIN_PERIODS, CPU_THROTTLING_RATE_SECONDS, CPU_THROTTLING_WARNING_PERCENT,
-    CRASHLOOP_RESTARTS, CRASHLOOP_WINDOW_SECONDS, DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT,
-    LATENCY_KNEE_FLOOR_MILLISECONDS, LATENCY_KNEE_LOAD_MULTIPLE, LATENCY_KNEE_MIN_LOAD_PERCENT,
-    LATENCY_KNEE_MIN_MINUTES, LATENCY_KNEE_MIN_REQUESTS, LATENCY_KNEE_RATIO,
-    LATENCY_KNEE_WINDOW_SECONDS, RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS,
+    ACME_CRITICAL_SECONDS, BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS,
+    CPU_THROTTLING_HOLD_SECONDS, CPU_THROTTLING_MIN_PERIODS, CPU_THROTTLING_RATE_SECONDS,
+    CPU_THROTTLING_WARNING_PERCENT, CRASHLOOP_RESTARTS, CRASHLOOP_WINDOW_SECONDS,
+    DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, LATENCY_KNEE_FLOOR_MILLISECONDS,
+    LATENCY_KNEE_LOAD_MULTIPLE, LATENCY_KNEE_MIN_LOAD_PERCENT, LATENCY_KNEE_MIN_MINUTES,
+    LATENCY_KNEE_MIN_REQUESTS, LATENCY_KNEE_RATIO, LATENCY_KNEE_WINDOW_SECONDS,
+    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS,
 };
 use crate::mayo::load::{self, LoadMinute};
 
@@ -2594,6 +2595,8 @@ fn check_acme(inputs: &WtfInputs, report: &mut WtfReport) {
                 .to_string(),
             correlated_events: Vec::new(),
             affected_resource: "acme.account".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
     }
     for host in acme.hosts.iter().filter(|host| host.routed) {
@@ -2617,6 +2620,8 @@ fn check_acme(inputs: &WtfInputs, report: &mut WtfReport) {
                 ),
                 correlated_events: Vec::new(),
                 affected_resource: format!("acme.{}", host.host),
+                cause: None,
+                strands: Vec::new(),
             });
             continue;
         };
@@ -2646,6 +2651,8 @@ fn check_acme(inputs: &WtfInputs, report: &mut WtfReport) {
                     .to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: format!("acme.{}", host.host),
+                cause: None,
+                strands: Vec::new(),
             });
         } else if now >= overdue_at {
             found = true;
@@ -2658,6 +2665,8 @@ fn check_acme(inputs: &WtfInputs, report: &mut WtfReport) {
                     .to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: format!("acme.{}", host.host),
+                cause: None,
+                strands: Vec::new(),
             });
         }
     }
