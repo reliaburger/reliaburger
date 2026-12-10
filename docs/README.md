@@ -1149,7 +1149,7 @@ envelope. The lists live in `relish apps` (one row per app, problems first;
 (version, usage and allocation per node); both filter with `--unhealthy`.
 
 `relish agent` is the family for LLM agents: every command prints one
-`relish.agent/v1` JSON envelope within a byte budget, never prompts, and exits
+`relish.agent/v2` JSON envelope within a byte budget, never prompts, and exits
 `0` whenever it answered. It has `guide` (the manual's agent chapter),
 `version`, `schema`, `context` (the first call: `relish status`'s screen,
 findings with their nodes and a crash loop's first error line, unknowns, the

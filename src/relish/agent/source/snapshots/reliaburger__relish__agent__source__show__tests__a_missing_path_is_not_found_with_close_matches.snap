@@ -6,10 +6,8 @@ expression: value
   "command": "source show",
   "error": {
     "code": "not_found",
-    "endpoint": null,
     "hint": "did you mean src/client.rs? relish agent source tree lists every path",
-    "message": "src/relish/client.rs isn't in the source bundle",
-    "status": null
+    "message": "src/relish/client.rs isn't in the source bundle"
   },
   "ok": false,
   "relish": {
@@ -18,5 +16,5 @@ expression: value
     "source_digest": "sha256:1639b607afe38bc2d97354cd49b82921653880e34c8d918491816b50df78c953",
     "version": "0.2.7"
   },
-  "schema": "relish.agent/v1"
+  "schema": "relish.agent/v2"
 }

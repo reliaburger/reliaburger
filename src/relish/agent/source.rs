@@ -459,13 +459,16 @@ pub struct VersionData {
     /// The Cargo package version.
     pub version: String,
     /// The git commit the binary was built from, when the build knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// Whether the bundled paths had uncommitted changes, when git could
     /// say. Permalinks appear only when this is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dirty: Option<bool>,
     /// `sha256:` digest of the uncompressed source tarball.
     pub digest: String,
     /// The Rust target triple the binary was built for.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// How many files the bundle carries.
     pub files: usize,

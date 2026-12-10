@@ -512,6 +512,11 @@ fn output_schema(data: Value) -> JsonObject {
     };
     let definitions = data.remove("$defs");
     data.remove("$schema");
+    // Only an answer that can carry untrusted text gets the notice (#2829).
+    let untrusted = definitions
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|definitions| definitions.contains_key("Untrusted"));
     let mut schema = Map::new();
     if let Some(definitions) = definitions {
         schema.insert("$defs".into(), definitions);
@@ -520,14 +525,12 @@ fn output_schema(data: Value) -> JsonObject {
     schema.insert(
         "description".into(),
         json!(
-            "The relish.agent/v1 envelope. `ok` says whether the command answered: \
+            "The relish.agent/v2 envelope. `ok` says whether the command answered: \
              then `data` is the answer, otherwise `error` says why not."
         ),
     );
-    schema.insert(
-        "properties".into(),
-        json!({
-            "schema": {"const": "relish.agent/v1"},
+    let mut properties = json!({
+            "schema": {"const": "relish.agent/v2"},
             "command": {"type": "string"},
             "ok": {"type": "boolean"},
             "relish": {"type": "object", "description": "The build of relish that answered."},
@@ -536,8 +539,11 @@ fn output_schema(data: Value) -> JsonObject {
             "next": {"type": "array", "description": "Commands worth running next, each with run, why and read_only."},
             "warnings": {"type": "array", "items": {"type": "string"}},
             "error": {"type": "object", "description": "Why the command couldn't answer: code, message, endpoint, status, hint."}
-        }),
-    );
+    });
+    if untrusted && let Some(properties) = properties.as_object_mut() {
+        properties.insert("untrusted_notice".into(), json!({"type": "string"}));
+    }
+    schema.insert("properties".into(), properties);
     schema.insert(
         "required".into(),
         json!(["schema", "command", "ok", "relish"]),

@@ -860,7 +860,7 @@ format, it exits with the agent envelope's code: 3 when it couldn't reach or
 authenticate to the cluster (refused connection, DNS, TLS, timeout, 401), 4
 when it was refused (403), 5 for anything else (a 500, an answer it couldn't
 parse). Human output says why on stderr; `-o json` and `-o yaml` print a
-failed envelope (#2013). `-o json` prints the agent envelope (`relish.agent/v1`, command
+failed envelope (#2013). `-o json` prints the agent envelope (`relish.agent/v2`, command
 `status`): `data.verdict`, `data.problems`, `data.lines`, `data.wtf` and
 `data.summary` (the summary endpoint's answer), with `next` steps.
 
@@ -1277,6 +1277,19 @@ reports a `redactions` map of rule to count: the secret rules, and
 names them. The detector is the one `relish agent report` uses, so the
 two agree on what an address is. The human `relish logs` and `relish
 timeline` show addresses unchanged.
+
+The envelope is `relish.agent/v2` (#2829). An `untrusted` wrapper is
+`{"origin", "lines"}`, plus `truncated: true` and `line_bytes_max` only
+when something was left out or cut; the item around it names the app,
+namespace and instance. The reminder that the text is data, not
+instructions, is the envelope's `untrusted_notice`, set once by rendering
+when `data` holds any wrapper. In `data` and `error`, an `Option` that's
+`None` is left out rather than `null`, and so is an empty list or map that
+annotates an item (a finding's `details`, `strands`, `events` and `next`, a
+timeline entry's `details`, a decision's `evidence` and `related`); a list
+that is the answer (`findings`, `entries`, `items`) is printed even when
+empty. v1 printed every wrapper whole: in the benchmark the wrappers were a
+third of the agent JSON, and 83% of each was repeated boilerplate.
 
 `--app <app>` scopes the check to a single app for deeper, faster diagnosis. `--watch` runs continuously with 30-second refresh -- useful during deploys or incidents.
 

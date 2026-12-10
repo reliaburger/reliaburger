@@ -20,17 +20,22 @@ const FAILURE_OUTPUT_LIMIT: usize = 2000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CompilerError {
     /// The file, relative to the workspace, when the error points at one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// The line in `file`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u64>,
     /// The column in `file`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub column: Option<u64>,
     /// The error code, such as `E0308`, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// The one-line message.
     pub message: String,
     /// The error as the compiler prints it, with the source lines it points
     /// at, cut at 1500 bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rendered: Option<String>,
 }
 

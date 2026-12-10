@@ -6181,7 +6181,7 @@ mod tests {
         assert!(error.to_string().contains("--ca-cert"), "{error}");
     }
 
-    /// An agent reading the `relish.agent/v1` envelope sees `dns`, not
+    /// An agent reading the `relish.agent/v2` envelope sees `dns`, not
     /// `unreachable`, when the endpoint's name doesn't resolve, and the
     /// endpoint relish dialled.
     #[tokio::test]

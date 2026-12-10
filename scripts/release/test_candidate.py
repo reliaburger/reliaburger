@@ -271,7 +271,7 @@ def source_version(**relish):
     """The envelope `relish agent source version --offline` prints."""
     block = dict(version="0.2.8", commit="a" * 40, dirty=False, source_digest=SOURCE_DIGEST)
     block.update(relish)
-    return json.dumps(dict(schema="relish.agent/v1", command="source version", ok=True, relish=block,
+    return json.dumps(dict(schema="relish.agent/v2", command="source version", ok=True, relish=block,
                            data=dict(digest=block["source_digest"]), truncated=False, next=[],
                            warnings=[]))
 

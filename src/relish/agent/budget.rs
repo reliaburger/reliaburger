@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::envelope::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, ExitStatus};
+use super::untrusted::{UntrustedNotice, carries_untrusted};
 
 /// The budget when `--max-bytes` isn't given: 24 KiB, for every command
 /// but `guide`.
@@ -156,7 +157,7 @@ pub fn render_expendable<T: Serialize>(
 ) -> Rendered {
     let max_bytes = max_bytes.max(MIN_MAX_BYTES);
     let value = match serde_json::to_value(envelope) {
-        Ok(value) => value,
+        Ok(value) => with_untrusted_notice(value),
         Err(error) => {
             let error = AgentError::new(
                 ErrorCode::Internal,
@@ -197,6 +198,21 @@ pub fn render_expendable<T: Serialize>(
             failure_that_fits(envelope.command(), envelope.relish(), error, max_bytes)
         }
     }
+}
+
+/// `value`, an envelope, with its one `untrusted_notice` when its `data`
+/// carries untrusted text anywhere (#2829).
+pub(super) fn with_untrusted_notice(mut value: Value) -> Value {
+    if !value.get("data").is_some_and(carries_untrusted) {
+        return value;
+    }
+    if let (Value::Object(top), Ok(notice)) = (
+        &mut value,
+        serde_json::to_value(UntrustedNotice::DataNotInstructions),
+    ) {
+        top.insert("untrusted_notice".to_string(), notice);
+    }
+    value
 }
 
 /// A command's output, ready to print, and the exit status to end with.
@@ -985,7 +1001,7 @@ mod tests {
             let text = render_json(&envelope, max_bytes, "relish agent version");
             prop_assert!(text.len() <= max_bytes, "{} > {}", text.len(), max_bytes);
             let value: Value = serde_json::from_str(&text).expect("valid JSON");
-            prop_assert_eq!(&value["schema"], &json!("relish.agent/v1"));
+            prop_assert_eq!(&value["schema"], &json!("relish.agent/v2"));
         }
     }
 

@@ -1,7 +1,7 @@
 //! `relish agent`: commands for LLM agents, with one output contract.
 //!
 //! Every command here prints one JSON document on stdout, the
-//! `relish.agent/v1` [`Envelope`], within a byte budget, and exits with a
+//! `relish.agent/v2` [`Envelope`], within a byte budget, and exits with a
 //! code that says only whether it answered. None of them is interactive: no
 //! prompt and no TUI, and only `report --evidence -` reads stdin, which it
 //! refuses when stdin is a terminal. `-o` is accepted and ignored, because
@@ -305,8 +305,10 @@ pub struct VersionData {
     /// The Cargo package version.
     pub version: String,
     /// The git commit the binary was built from, when the build knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// The Rust target triple the binary was built for.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// The wire and durable-state formats this binary speaks. Nodes with
     /// different numbers can't join the same cluster.
@@ -668,7 +670,7 @@ mod tests {
         let rendered = run(&parse("agent version").unwrap(), "relish agent version").await;
         assert_eq!(rendered.exit, ExitStatus::Answered);
         let value = json_of(&rendered);
-        assert_eq!(value["schema"], "relish.agent/v1");
+        assert_eq!(value["schema"], "relish.agent/v2");
         assert_eq!(value["command"], "version");
         assert_eq!(value["ok"], true);
         assert_eq!(value["data"]["version"], env!("CARGO_PKG_VERSION"));
@@ -693,14 +695,16 @@ mod tests {
         // The whole schema passed 128 KiB when 0.2.8's timeline, verify,
         // leases and proposals met on the train, and 192 KiB when #2837's
         // `spec` met the train's `exec` and the fault findings (#2843).
+        // `relish.agent/v2` (#2829) took it from 198,769 bytes to 186,635,
+        // back under 192 KiB.
         let rendered = run(
-            &parse("agent schema --max-bytes 204800").unwrap(),
+            &parse("agent schema --max-bytes 196608").unwrap(),
             "relish agent schema",
         )
         .await;
         assert_eq!(rendered.exit, ExitStatus::Answered);
         let value = json_of(&rendered);
-        assert_eq!(value["truncated"], false, "the whole schema fits 200 KiB");
+        assert_eq!(value["truncated"], false, "the whole schema fits 192 KiB");
         let names: Vec<&str> = value["data"]["commands"]
             .as_array()
             .unwrap()

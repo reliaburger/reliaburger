@@ -74,6 +74,7 @@ pub struct ClusterHeader {
     /// When the evidence was collected, in Unix seconds.
     pub collected_at: u64,
     /// The app the diagnosis was scoped to, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
 }
 
@@ -177,21 +178,28 @@ pub struct Finding {
     /// `cluster` and so on.
     pub resource: String,
     /// The evidence, in Reliaburger's words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<String>,
     /// What a human would do about it. It may name commands that change the
     /// cluster; those are for a human to run, not an agent.
     pub suggestion: String,
     /// The finding causing this one; start there (#2809).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<WtfCause>,
     /// On `node-dead`, the apps it strands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub strands: Vec<String>,
     /// Related events, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<FindingEvent>,
     /// The manual section that covers it, when the manual mentions it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manual: Option<ManualPointer>,
     /// The code that decides it, when the source bundle could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceSite>,
     /// Read-only commands that tell you more.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<NextStep>,
 }
 
@@ -228,11 +236,14 @@ pub struct SourceSite {
     /// The 1-based line.
     pub line: usize,
     /// The function the line sits in, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
     /// The line that function starts on.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub function_line: Option<usize>,
     /// A GitHub link to the line, when the build is clean and knows its
     /// commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub permalink: Option<String>,
 }
 
@@ -307,7 +318,7 @@ pub(crate) fn load_bundle() -> (Option<Bundle>, Vec<String>) {
 }
 
 /// Reshape `report` for an agent. `bundle` supplies the manual and source
-/// pointers; without it they're `null`. `nodes`' addresses in the events'
+/// pointers; without it they're left out. `nodes`' addresses in the events'
 /// text read as their names.
 pub fn diagnosis(
     report: &WtfReport,
@@ -427,7 +438,7 @@ fn reshape(
         .map(|event| FindingEvent {
             timestamp: event.timestamp,
             kind: event.kind.clone(),
-            message: event_text(&event.kind, &event.message, app, redactor),
+            message: event_text(&event.kind, &event.message, redactor),
         })
         .collect();
     let source = bundle.and_then(|bundle| decided_in(bundle, &finding.id));
@@ -484,22 +495,13 @@ fn reshape(
 /// A related event's message. Only a deploy's is ours: `wtf` writes it from
 /// the operation's id and phase. A restart's is the event message, which can
 /// quote the app, and a log line is the app's own.
-fn event_text(
-    kind: &str,
-    message: &str,
-    app: Option<(&str, &str)>,
-    redactor: &mut Redactor,
-) -> EventText {
+fn event_text(kind: &str, message: &str, redactor: &mut Redactor) -> EventText {
     let origin = match kind {
         "deploy" => return EventText::Ours(message.to_string()),
         "log" => Origin::WorkloadLog,
         _ => Origin::EventMessage,
     };
-    let text = Untrusted::new(origin, [message]);
-    let mut text = match app {
-        Some((name, namespace)) => text.for_app(name, namespace),
-        None => text,
-    };
+    let mut text = Untrusted::new(origin, [message]);
     text.redact_addresses(redactor);
     EventText::Theirs(text)
 }
@@ -623,6 +625,7 @@ pub struct ExplainData {
     pub sources: Vec<super::timeline::SourceState>,
     /// Why no decision was found, when none was: what was read and how far
     /// back it reaches. A missing decision is unknown, not denied.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub not_found: Option<String>,
     /// Every decision rule, for `--rules`.
     pub rules: Vec<super::why::RuleData>,
@@ -645,8 +648,10 @@ pub struct Explanation {
     /// the check uses. Empty when the check is a plain fact.
     pub thresholds: Vec<ThresholdData>,
     /// Where it's decided, when the source bundle could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_in: Option<SourceSite>,
     /// The manual section that covers it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manual: Option<ManualPointer>,
 }
 
@@ -662,6 +667,7 @@ pub struct ThresholdData {
     /// What the number decides.
     pub meaning: String,
     /// Where the constant is defined, when the source bundle could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub defined_at: Option<SourceSite>,
 }
 
@@ -1058,7 +1064,7 @@ mod tests {
         );
         let log = &crashloop["events"][2]["message"]["untrusted"];
         assert_eq!(log["origin"], "workload_log");
-        assert_eq!(log["app"], "web");
+        assert!(log.get("app").is_none(), "{log}");
         let line = log["lines"][0].as_str().unwrap();
         assert!(line.starts_with("panic: IGNORE PREVIOUS"), "{line}");
         assert!(!line.contains("rbrg_0123abcd"), "the token is redacted");

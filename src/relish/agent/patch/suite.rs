@@ -75,7 +75,8 @@ pub struct TestData {
     pub suite: Suite,
     /// What this run didn't cover.
     pub not_run: String,
-    /// The filter, or `null` for the whole suite.
+    /// The filter; absent for the whole suite.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
     /// Whether it compiled and every test that ran passed: the verdict, since
     /// the exit code is 0 either way. `false` is still an answer: `failures`
@@ -97,6 +98,7 @@ pub struct TestData {
     pub total_errors: usize,
     /// The end of cargo's own output, when it failed with nothing above to
     /// show for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cargo_output: Option<String>,
     /// The snapshot of the source that was tested (a git tree id).
     pub tree: String,
