@@ -516,12 +516,44 @@ pub fn usage_failure(args: &[String], message: &str, lead: Option<&str>) -> Rend
 /// it: `--max-bytes` dropped, because the hint sets its own, and `--token`
 /// dropped, because a secret has no place in the output.
 pub fn rerun_command(args: &[String]) -> String {
-    // `propose set-env`'s KEY=VALUE words carry env values, which may be
-    // secrets: the rerun keeps each key and drops its value.
-    let set_env = args.iter().any(|arg| arg == "propose")
+    // Clap knows which of propose's flags take no value; only a `set-env`
+    // line needs to ask.
+    let booleans = if proposes_set_env(args) {
+        agent_command()
+            .find_subcommand("propose")
+            .map(boolean_flags)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    rerun_with(args, &booleans)
+}
+
+/// Whether `args` is a `propose set-env` line, whose `KEY=VALUE` words
+/// carry env values that may be secrets.
+fn proposes_set_env(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "propose")
         && args
             .iter()
-            .any(|arg| arg == "set-env" || arg == "--kind=set-env");
+            .any(|arg| arg == "set-env" || arg == "--kind=set-env")
+}
+
+/// The `--long` names of `command`'s flags that take no value (`SetTrue`,
+/// `SetFalse`, `Count`, `--help`): the word after one isn't its value.
+fn boolean_flags(command: &clap::Command) -> Vec<String> {
+    command
+        .get_arguments()
+        .filter(|arg| !arg.get_action().takes_values())
+        .filter_map(|arg| arg.get_long())
+        .map(|long| format!("--{long}"))
+        .collect()
+}
+
+/// [`rerun_command`], with `booleans` the `--flags` that take no value.
+fn rerun_with(args: &[String], booleans: &[String]) -> String {
+    // `propose set-env`'s KEY=VALUE words carry env values, which may be
+    // secrets: the rerun keeps each key and drops its value.
+    let set_env = proposes_set_env(args);
     let mut words = vec!["relish".to_string()];
     let mut iter = args.iter();
     // Whether the word before was a `--flag` whose value is this word.
@@ -535,8 +567,10 @@ pub fn rerun_command(args: &[String]) -> String {
             continue;
         }
         let value = flag_value;
-        flag_value =
-            arg.starts_with("--") && arg.len() > 2 && !arg.contains('=') && arg != "--dry-run";
+        flag_value = arg.starts_with("--")
+            && arg.len() > 2
+            && !arg.contains('=')
+            && !booleans.iter().any(|flag| flag == arg);
         if set_env
             && !value
             && !arg.starts_with('-')
@@ -1032,6 +1066,45 @@ mod tests {
             rerun_command(&args("agent logs web --grep a=b")),
             "relish agent logs web --grep a=b"
         );
+    }
+
+    /// Which of propose's flags take no value comes from clap, so a boolean
+    /// flag added later can't swallow the `KEY=VALUE` word after it and
+    /// leave a secret in the rerun line.
+    #[test]
+    fn rerun_reads_proposes_boolean_flags_from_clap() {
+        let propose = agent_command().find_subcommand("propose").cloned().unwrap();
+        let booleans = boolean_flags(&propose);
+        assert!(booleans.contains(&"--dry-run".to_string()), "{booleans:?}");
+        for flag in &booleans {
+            let line = format!("agent propose set-env web {flag} DB_PASSWORD=hunter2 --reason r");
+            let rerun = rerun_command(&args(&line));
+            assert!(!rerun.contains("hunter2"), "{flag}: {rerun}");
+            assert!(rerun.contains("DB_PASSWORD=…"), "{flag}: {rerun}");
+        }
+
+        // A boolean flag propose doesn't have yet is read the same way, and
+        // a flag that takes a value still keeps it.
+        let extended = propose
+            .arg(
+                clap::Arg::new("force")
+                    .long("force")
+                    .action(clap::ArgAction::SetTrue),
+            )
+            .arg(
+                clap::Arg::new("verbose")
+                    .long("verbose")
+                    .action(clap::ArgAction::Count),
+            );
+        let booleans = boolean_flags(&extended);
+        for flag in ["--force", "--verbose"] {
+            assert!(booleans.contains(&flag.to_string()), "{booleans:?}");
+            let line = format!("agent propose set-env web {flag} DB_PASSWORD=hunter2 --reason r");
+            let rerun = rerun_with(&args(&line), &booleans);
+            assert!(!rerun.contains("hunter2"), "{flag}: {rerun}");
+        }
+        assert!(!booleans.contains(&"--reason".to_string()), "{booleans:?}");
+        assert!(!booleans.contains(&"--unset".to_string()), "{booleans:?}");
     }
 
     #[test]
