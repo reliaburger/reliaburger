@@ -405,6 +405,26 @@ running replicas, so an app at zero would have nothing to scale back up on, and
 `relish apply` refuses `min = 0`. To park an app at zero by hand, use
 `relish stop`.
 
+Every 30 seconds the leader averages each replica's use over
+`evaluation_window` (default `5m`) and compares it with `target`. Each node
+sends the leader one summary per minute, after the minute is over. So the
+leader counts the window back from the newest complete minute, plus the
+minute before that one in case the newest hasn't arrived yet. Expect the first
+scale 1–3 minutes after load changes, depending on the window.
+
+If the leader has no usage for an app for longer than its window plus two
+minutes, it can't scale it. It says so once, with a warning event, and again
+with an info event when the usage comes back:
+
+```text
+$ relish events --app api --severity warning
+TIME (UTC)            SEVERITY  KIND            NODE          TARGET                    MESSAGE
+2026-12-10 07:31:30   warning   autoscale       node-2        api@default               autoscaler: no process_cpu_percent for default/api in the last 180 s; it can't scale until its metrics reach the leader
+```
+
+Check that the app's replicas are running and that `relish metrics api` shows
+`process_cpu_percent` (or `process_memory_bytes`) for them.
+
 ## Namespace quotas
 
 A `[namespace]` block gives a namespace a budget:
