@@ -1788,6 +1788,24 @@ GYM_INSTANCE=N python3 scripts/gym/gym.py run --lab --platform k8s --scenario sl
 `GYM_SHOP_SKIP_SETUP_CHECK=1` records the setup check and carries on when
 production's day showed no knee, for calibrating it.
 
+To measure a knee, [`shop_calibrate.py`](../scripts/gym/shop_calibrate.py)
+sweeps the rate on a lab that `lab.sh reset` built, with no reset of its
+own: it deploys a variant's production manifest into `shop` with loadgen on
+a staircase, and prints each step's rate, p50, p99 and errors. `--set
+APP.KEY=VALUE` changes a replica count, an environment value or a pin, the
+same way on both platforms; `make test-ci-scripts` runs its portable tests
+([`test_shop_calibrate.py`](../scripts/gym/test_shop_calibrate.py)). The
+plan's "Calibration" section has the table it produced. Run the two labs
+one at a time on a quiet host: a deploy on one lab, or anyone's build,
+shows up as a spell of slow seconds on the other.
+
+```sh
+GYM_INSTANCE=N python3 scripts/gym/shop_calibrate.py --platform rb --variant v1-pool \
+    --steps 60,120,140,150,160,170,180,200 --fleet --out DIR/rb-v1.json
+GYM_INSTANCE=N python3 scripts/gym/shop_calibrate.py --platform k8s --variant v3-db \
+    --set db.replicas=2 --steps 60,160,200 --step-seconds 60 --out DIR/k8s-v3-db2.json
+```
+
 ### On a user's cluster: `relish gym run`
 
 [#1683](https://github.com/reliaburger/reliaburger/issues/1683) brings the

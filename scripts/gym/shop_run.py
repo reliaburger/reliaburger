@@ -158,6 +158,7 @@ def peak_test(scenario, cluster, sleep=time.sleep, clock=time.time):
     instances = int((specs.get("loadgen") or {}).get("replicas") or 1)
     refused_before = sum(slow_load.db_refused(text) for _, text in cluster.app_logs("db", production))
     cluster.set_loadgen_rate(production_manifest(scenario), production, config["rps"] / instances)
+    wait_for_rate(cluster, production, config["rps"], sleep, clock)
     start = clock() + config["warmup_seconds"]
     sleep(config["warmup_seconds"] + config["hold_seconds"])
     end = start + config["hold_seconds"] - config["warmup_seconds"]
@@ -179,6 +180,29 @@ def peak_test(scenario, cluster, sleep=time.sleep, clock=time.time):
 # The share of the peak test's rate loadgen must have sent for the test to
 # count.
 PEAK_RATE_FLOOR = 0.9
+# How long the peak test waits for loadgen to send the new rate, and how
+# often it looks. A Reliaburger rolling update replaces one loadgen at a
+# time, and its apply returns while the old ones still run: on the lab
+# (9 December 2026) the last of four took over two minutes, and a peak
+# measured from the apply sent 160 rps, not 200.
+RATE_WAIT_SECONDS = 300
+RATE_POLL_SECONDS = 5
+
+
+def wait_for_rate(cluster, namespace, rps, sleep=time.sleep, clock=time.time):
+    """Wait until loadgen's last few seconds of records sent `rps` (within
+    PEAK_RATE_FLOOR), or RATE_WAIT_SECONDS pass. Returns the rate last seen;
+    a peak that never reached it is reported by the peak check itself."""
+    deadline = clock() + RATE_WAIT_SECONDS
+    rate = 0.0
+    while True:
+        now = clock()
+        records = records_from(cluster.app_logs("loadgen", namespace, since=now - 15))
+        window = shop_log.window(records, int(now) - 6, int(now) - 2)
+        rate = window.rate()
+        if rate >= rps * PEAK_RATE_FLOOR or now >= deadline:
+            return rate
+        sleep(RATE_POLL_SECONDS)
 
 
 def write(path, document):

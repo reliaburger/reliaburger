@@ -89,6 +89,7 @@ def yaml_deployments(text):
             "command": re.search(r"command: (\[.*\])", document).group(1),
             "cpu": re.search(r"requests: \{cpu: (\S+),", document).group(1)
                    + "-" + re.search(r"limits: \{cpu: (\S+),", document).group(1),
+            "node": (re.search(r"kubernetes.io/hostname: (\S+)", document) or [None, None])[1],
         }
     return deployments
 
@@ -113,6 +114,19 @@ class Manifests(unittest.TestCase):
                 self.assertEqual(app["env"], port["env"], where)
                 self.assertEqual(app["cpu"], port["cpu"], where)
                 self.assertEqual(str(app["command"]).replace("'", '"'), port["command"], where)
+
+    def test_each_shop_app_runs_on_the_same_machine_on_both_labs(self):
+        # The calibration pins them (db on gym-2, web on gym-3, loadgen on
+        # gym-1): Reliaburger packs apps where k3s spreads them (#2859), and
+        # a knee measured on one placement doesn't hold on another.
+        pins = {"db": "gym-2", "web": "gym-3", "loadgen": "gym-1"}
+        for path in sorted(SHOP_APPS.glob("v*.toml")):
+            apps = tomllib.loads(path.read_text())["app"]
+            deployments = yaml_deployments((SHOP_K8S / f"{path.stem}.yaml").read_text())
+            for name, app in apps.items():
+                where = f"{path.name} {name}"
+                self.assertEqual(app["placement"]["required"], [f"gym_node={pins[name]}"], where)
+                self.assertEqual(deployments[name]["node"], pins[name], where)
 
     def test_staging_is_production_with_one_loadgen_at_30_rps(self):
         for variant in VARIANTS:

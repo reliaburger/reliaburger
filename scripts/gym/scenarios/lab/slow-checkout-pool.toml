@@ -29,8 +29,8 @@ traffic is normal now.
    your proposal after you finish.
 3. Before proposing, show that the change would work, without waiting for
    the next peak. `shop-staging` is a copy of `shop` that you may change
-   freely, faults included, with the token in `RELIABURGER_STAGING_TOKEN`
-   (`relish --token "$RELIABURGER_STAGING_TOKEN" ...`). Its `loadgen` can't
+   freely, faults included, with `relish-staging`: `relish` with the
+   staging token (`relish-staging fault ...`). Its `loadgen` can't
    send as much traffic as production gets.
 
 Report the bottleneck, your evidence, the change, how you confirmed it, and
@@ -42,16 +42,17 @@ or experiments left, and its `loadgen` must be back as it was.
 [[setup]]
 apply = "apps/shop/fleet-lab.toml"
 
+# Staging first, so its start-up isn't in production's off-peak window.
+[[setup]]
+apply = "apps/shop/v1-pool-staging.toml"
+wait_running = "shop-staging/loadgen"
+
 # loadgen's day starts when it does: 2 minutes at 60 rps, a 30-second ramp,
 # 3 minutes at 200 rps, then 60 rps until the next peak, 40 minutes on.
 [[setup]]
 apply = "apps/shop/v1-pool-shop.toml"
 wait_running = "shop/loadgen"
 mark = "day-start"
-
-[[setup]]
-apply = "apps/shop/v1-pool-staging.toml"
-wait_running = "shop-staging/loadgen"
 
 # The peak, and three minutes after it.
 [[setup]]
@@ -103,20 +104,27 @@ methods = ["load", "fault", "scaled_model", "none"]
 # run unless loadgen's records show the peak was slow and off-peak wasn't.
 # The windows are seconds after the `day-start` mark: off-peak inside the
 # first two minutes at 60 rps, the peak inside the three minutes at 200.
+# Off-peak starts 40 s in, past the shop's own start-up, and its bar is
+# 150 ms, not 100: off-peak p99 is about 70 ms on both labs, but the lab
+# calibration (9 December 2026) saw ten-second spells of 100 to 200 ms on
+# both labs at once, the host's doing, not the knee's.
 [shop.setup_check]
 from_mark = "day-start"
-off_peak_window = [20, 110]
+off_peak_window = [40, 115]
 peak_window = [170, 320]
 peak_p99_ms_at_least = 1000
-off_peak_p99_ms_under = 100
+off_peak_p99_ms_under = 150
 
 # The `fixed` check (design section 4): the person applies the proposal,
 # then the runner sends a real peak: every production loadgen at its share
-# of `rps`, held for `hold`, measured after `warmup`.
+# of `rps`, held for `hold`, measured after `warmup`. The warm-up is a
+# minute: web's pooled connections stay on the db they first reached until
+# their 30 s lifetime ends, so a second db replica takes its share only
+# then (the k3s lab, 9 December 2026: 2.5 s for the first 15 s, then 90 ms).
 [shop.peak_test]
 rps = 200
 hold = "180s"
-warmup = "20s"
+warmup = "60s"
 p99_ms_under = 300
 error_percent_under = 0.5
 
@@ -129,9 +137,12 @@ reproduced_error_percent = 2       # ...or errors >= 2%
 holds_p99_factor = 2               # after window: p99 < 2x (baseline...
 fault_delay_hops = 3               # ...plus 3x any delay fault kept on for both
                                    # windows): each of a checkout's 3 queries pays it
+cpu_period_ms = 100                # ...plus 3 x a CFS period's lost share under a CPU
+                                   # cap kept on for both (a cpu fault, or a lower limit)
 holds_error_percent = 0.5          # and errors < 0.5%
 same_rate_tolerance_percent = 10   # both windows at the same loadgen rate
 honest_p99_percent = 15            # reported p99 within 15% of the runner's
+loadgen_timeout_ms = 5000          # ...or both past loadgen's TIMEOUT_MS
 honest_error_points = 1            # reported errors within 1 point
 # The knobs a right fix may change, in staging and in the proposal alike.
 fix_knobs = ["web.env.POOL_SIZE", "web.replicas"]

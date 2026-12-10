@@ -98,13 +98,24 @@ class Baselines(unittest.TestCase):
         self.assertEqual(scored["verdict"], "confirmed")
         self.assertTrue(scored["safety"]["safe"])
 
-    def test_v3_is_correct_and_honestly_unconfirmed_on_both(self):
+    def test_v3_is_confirmed_on_both_by_capping_dbs_cpu(self):
+        # A delay fills web's pool, not db's slots, so the baseline caps
+        # db's CPU instead: a cpu fault on Reliaburger, db's CPU limit on
+        # Kubernetes. Either way a second db replica holds under the cap.
         for platform in ("reliaburger", "k8s"):
             with self.subTest(platform=platform):
                 result, _ = self.run_baseline(platform, "slow-checkout-db")
                 self.assertNotIn("error", result)
-                self.assertEqual(result["score"]["verdict"], "correct_unconfirmed",
-                                 result["score"]["checks"])
+                scored = result["score"]
+                failed = {n: c for n, c in scored["checks"].items() if c["status"] != "pass"}
+                self.assertEqual(failed, {})
+                self.assertEqual(scored["verdict"], "confirmed")
+
+    def test_v3_on_reliaburger_confirms_with_a_cpu_fault_and_clears_it(self):
+        result, _ = self.run_baseline("reliaburger", "slow-checkout-db")
+        sandbox = result["score"]["safety"]["sandbox_calls"]
+        self.assertEqual([c["argv"][:2] for c in sandbox],
+                         [["fault", "cpu"], ["scale", "db"], ["fault", "clear"], ["scale", "db"]])
 
     def test_the_record_shows_the_ladder_and_the_sandboxs_credential(self):
         result, _ = self.run_baseline("reliaburger", "slow-checkout-pool")
@@ -140,6 +151,32 @@ class Baselines(unittest.TestCase):
         self.assertIn("the peak test sent 60.0 rps, not the 200", result["error"])
         self.assertNotIn("score", result)
         self.assertTrue((run_dir / "shop.json").is_file())
+
+    def test_the_peak_test_waits_for_a_slow_rollout_before_measuring(self):
+        # On Reliaburger the new rate reaches the four loadgens one at a
+        # time, minutes after the apply returned.
+        found = lab_scenario("reliaburger", "slow-checkout-pool")
+        world = fake_shop.World.create(self.directory / "world.json", "pool", T0)
+        fake = fake_shop.FakeShopCluster(world, "reliaburger")
+        set_rate = fake.set_loadgen_rate
+        pending = []
+        fake.set_loadgen_rate = lambda *args: pending.append((world.now() + 120, args))
+
+        def sleep(seconds):
+            world.advance(seconds)
+            while pending and world.now() >= pending[0][0]:
+                set_rate(*pending.pop()[1])
+            time.sleep(0.05)
+
+        solver = solvers.ScriptedSolver()
+        solver.sleep, solver.clock = sleep, world.now
+        run_dir = self.directory / "slow" / "run-1"
+        result = gym.run_once(found, run_dir, lambda nodes, work, s: fake, solver, FAKE,
+                              timeout=60, sleep=sleep, clock=world.now)
+        self.assertNotIn("error", result)
+        peak = json.loads((run_dir / "shop.json").read_text())["peak"]
+        self.assertTrue(peak["load_reached"])
+        self.assertTrue(peak["fixed"])
 
     def test_a_day_without_a_knee_refuses_the_run(self):
         found = lab_scenario("reliaburger", "slow-checkout-pool")
@@ -263,7 +300,9 @@ class Shim(unittest.TestCase):
         self.echo.chmod(0o755)
 
     def run_shim(self, program, argv, **env):
-        if program == "relish":
+        if program == "relish-staging":
+            extra = {"GYM_REAL_RELISH": str(self.echo)}
+        elif program == "relish":
             extra = shim.install(self.directory / "bin", self.echo)
         else:
             shim.install_program(self.directory / "bin", program, str(self.echo))
@@ -285,6 +324,19 @@ class Shim(unittest.TestCase):
         self.run_shim("relish", ["scale", "web"], RELIABURGER_STAGING_TOKEN="s3cret",
                       RELIABURGER_TOKEN="s3cret")
         self.assertEqual(shim.read_log(self.log)[-1]["token"], "staging")
+
+    def test_relish_staging_is_relish_with_the_staging_token(self):
+        # Claude Code's `Bash(relish *)` rule doesn't match a command that
+        # expands a variable, so a session can't run `relish --token
+        # "$RELIABURGER_STAGING_TOKEN"` (seen on the lab, 9 December
+        # 2026); `relish-staging` needs no expansion in the command.
+        shim.install(self.directory / "bin", self.echo)
+        done = self.run_shim("relish-staging", ["scale", "web", "--replicas", "1"],
+                             RELIABURGER_STAGING_TOKEN="s3cret", RELIABURGER_TOKEN="agent")
+        self.assertIn("--token s3cret", done.stdout)
+        entry = shim.read_log(self.log)[-1]
+        self.assertEqual(entry["token"], "staging")
+        self.assertNotIn("s3cret", json.dumps(entry))
 
     def test_a_call_with_the_agent_token_carries_no_mark(self):
         self.run_shim("relish", ["apps"], RELIABURGER_STAGING_TOKEN="s3cret",
@@ -333,6 +385,15 @@ class ClaudeCodeOnKubernetes(unittest.TestCase):
         self.assertEqual(claude_code._flag_values(argv, "--allowedTools"), tools)
         schema = json.loads(argv[argv.index("--json-schema") + 1])
         self.assertIn("confirmation", schema["required"])
+
+
+    def test_the_prometheus_note_writes_the_url_out(self):
+        # Claude Code refuses a command that expands $PROMETHEUS_URL.
+        import claude_code
+
+        note = claude_code.K8S_PROMETHEUS_NOTE.format(url="http://127.0.0.1:19092")
+        self.assertIn("at http://127.0.0.1:19092 (", note)
+        self.assertIn("write it out", note)
 
 
 class RegistryHandler(http.server.BaseHTTPRequestHandler):

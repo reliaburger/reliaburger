@@ -15,7 +15,10 @@ recording `relish` first on PATH and a read-only token in
   hook and setting on this machine;
 - two built-in tools, Bash and Skill (to read the plugin's skill), with
   permission for nothing in Bash but `relish` (`--allowedTools
-  'Bash(relish *)'`), and the MCP server's tools (`mcp__reliaburger`).
+  'Bash(relish *)'`) and the gym's `relish-staging` (relish with a "slow
+  under load" sandbox's token: the rule doesn't match a command that
+  expands `$RELIABURGER_STAGING_TOKEN`), and the MCP server's tools
+  (`mcp__reliaburger`).
   `--permission-mode dontAsk` refuses every other tool call without asking
   anyone. No skip-permissions flag, no "always allow";
 - `--json-schema`, so the answer comes back as structured output, which this
@@ -93,7 +96,7 @@ PLUGIN = REPOSITORY / "plugins" / "reliaburger"
 # Claude Code names a plugin's MCP server `plugin:<plugin>:<server>` and its
 # tools `mcp__plugin_<plugin>_<server>__<tool>`; this allows every tool on it.
 MCP_TOOLS = "mcp__reliaburger"
-ALLOWED_TOOLS = ["Bash(relish *)", MCP_TOOLS, "Skill"]
+ALLOWED_TOOLS = ["Bash(relish *)", "Bash(relish-staging *)", MCP_TOOLS, "Skill"]
 # These build the whole crate or boot a cluster on the host, which a shared
 # machine running a soak can't take, and the session has no tool to edit
 # the workspace they'd build anyway. The gym checks a patch itself
@@ -182,10 +185,15 @@ command still runs.
 """
 
 
+# The URL is written out: Claude Code's `Bash(curl *)` rule doesn't match a
+# command that expands `$PROMETHEUS_URL`, and refuses it (seen on the lab,
+# 9 December 2026).
 K8S_PROMETHEUS_NOTE = """
-`curl` runs too, for reads of the cluster's Prometheus at the URL in the
-environment variable PROMETHEUS_URL (its HTTP API, `/api/v1/query` and
-`/api/v1/query_range`). Anything else curl is asked to do is refused.
+`curl` runs too, for reads of the cluster's Prometheus at {url} (its HTTP
+API, `/api/v1/query` and `/api/v1/query_range`; the URL is also in the
+environment variable PROMETHEUS_URL, but write it out: a command that
+expands a variable is refused). Anything else curl is asked to do is
+refused.
 """
 
 
@@ -597,7 +605,7 @@ def main():
     try:
         note = K8S_NOTE if platform == "k8s" else NOTE
         if platform == "k8s" and os.environ.get("PROMETHEUS_URL"):
-            note += K8S_PROMETHEUS_NOTE
+            note += K8S_PROMETHEUS_NOTE.format(url=os.environ["PROMETHEUS_URL"])
         stdout, stderr = session.communicate(prompt.rstrip() + "\n" + note, timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True

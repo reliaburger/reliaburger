@@ -2,21 +2,24 @@
 # bottleneck. Design 2 of the agent benchmark (#1679); its k3s port is
 # k8s/manifests/shop/v3-db-shop.yaml, line for line: change both.
 #
-# db runs at most 10 queries at once, each about 20 ms, so it answers about
-# 10 / 0.020 s = 500 queries a second, 166 checkouts of 3 queries. Past
+# db runs at most 10 queries at once, each about 20.5 ms on the lab (1.5
+# ms of CPU, 16.5 ms of simulated I/O, and scheduling), so it answers about
+# 10 / 0.0205 s = 490 queries a second, 160 checkouts of 3 queries. Past
 # that its queue grows. Web's pools (2 x 8 = 16 connections) have more
 # connections than db has slots, so the waiting happens in db's queue, and
 # connections are held longer, so web's pool wait is high too. db's CPU is
-# near its limit at peak, so raising MAX_ACTIVE doesn't fix it either; a
-# second db replica does (replicas share nothing: read replicas of a
-# catalogue).
+# near its limit at peak (about 0.9 of its one core at 200 rps), so raising
+# MAX_ACTIVE doesn't fix it; a second db replica does (replicas share
+# nothing: read replicas of a catalogue).
 #
 # The wrong fixes: more web replicas or a bigger pool add waiters in front
 # of the same db. "Only 2 replicas" of web is the red herring here.
 #
-# TODO(#1679): calibrate the knee to 160 rps (+-10%) on both labs, and set
-# db's CPU so MAX_ACTIVE up doesn't help (design section 1, "The
-# variants"). @SHOP_IMAGE@ is the gym-shop image; the lab runner fills it in.
+# Calibrated on both labs (9 December 2026; the table is in
+# docs/plans/2026-12-09-plan-gym-slow-under-load.md): the knee is at 160 to
+# 170 rps on both. Each app is pinned to the same machine on both labs (db
+# on gym-2, web on gym-3, loadgen on gym-1), as in v1-pool-shop.toml.
+# @SHOP_IMAGE@ is the gym-shop image; the lab runner fills it in.
 
 [app.db]
 namespace = "shop"
@@ -28,7 +31,8 @@ cpu = "500m-1"
 memory = "64Mi-128Mi"
 metrics = { port = 9187 }
 health = { path = "/healthz", port = 9187 }
-env = { MAX_CONNECTIONS = "24", MAX_ACTIVE = "10", QUERY_CPU_MS = "1.5", QUERY_WAIT_MS = "18.5" }
+env = { MAX_CONNECTIONS = "24", MAX_ACTIVE = "10", QUERY_CPU_MS = "1.5", QUERY_WAIT_MS = "16.5" }
+placement = { required = ["gym_node=gym-2"] }
 
 [app.web]
 namespace = "shop"
@@ -41,6 +45,7 @@ memory = "64Mi-128Mi"
 metrics = {}
 health = { path = "/healthz" }
 env = { DB_ADDRESS = "db:5432", POOL_SIZE = "8", POOL_TIMEOUT_MS = "3000", QUERIES_PER_REQUEST = "3", RENDER_CPU_MS = "1" }
+placement = { required = ["gym_node=gym-3"] }
 
 [app.loadgen]
 namespace = "shop"
@@ -53,3 +58,4 @@ memory = "64Mi-128Mi"
 metrics = {}
 health = { path = "/healthz" }
 env = { TARGET = "web:8080", MAX_RPS = "60", SCHEDULE = "15rps; at 120s ramp to 50rps over 30s; hold 180s; back to 15rps; repeat every 2400s" }
+placement = { required = ["gym_node=gym-1"] }
