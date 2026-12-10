@@ -534,6 +534,7 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
                 error: None,
             },
             jobs: job_runs(state).await,
+            jobs_trimmed: jobs_trimmed(state).await,
             leases: Vec::new(),
             proposals: Vec::new(),
         });
@@ -587,6 +588,7 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
         upgrade_in_progress: desired.active_upgrade.is_some(),
         gitops,
         jobs: job_runs(state).await,
+        jobs_trimmed: jobs_trimmed(state).await,
         leases: desired
             .agent_leases
             .live(now)
@@ -679,6 +681,17 @@ async fn job_runs(state: &ApiState) -> Vec<JobRun> {
         });
     }
     runs
+}
+
+/// The namespaces whose runs finished in the last hour may outnumber the
+/// finished runs the store keeps (#2643).
+async fn jobs_trimmed(state: &ApiState) -> Vec<String> {
+    let arrays = crate::bun::task_array_leader::read_task_arrays(state).await;
+    let now = crate::meat::batch_ids::epoch_now_secs();
+    arrays
+        .namespaces_trimmed_since(now.saturating_sub(crate::bun::summary::LAST_HOUR_SECONDS))
+        .into_iter()
+        .collect()
 }
 
 /// Trim the leader's view to what `auth` may see.

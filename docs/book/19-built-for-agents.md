@@ -1627,6 +1627,19 @@ in `src/bin/relish.rs` parses with the real CLI. The council's hint said
 `relish council`, which works (the subcommand defaults to `status`) but
 isn't the command the manual teaches; now it says `relish council status`.
 
+A fourth came from the Wyse lab, months later
+([#2643](https://github.com/reliaburger/reliaburger/issues/2643)). A job ran
+every minute and the `jobs` line said `20 succeeded in the last hour` all
+day. The line counted the finished runs the task-array store holds, and the
+store keeps a namespace's newest 20, so the count could never pass 20 in a
+namespace. Counting properly would mean a new replicated counter per
+namespace; for a one-line summary, saying what the number is costs less.
+`TaskArrays::namespaces_trimmed_since` names each namespace that sits at a
+retention cap with its oldest kept run still inside the window, because only
+such a namespace can have dropped one of the last hour's runs. The leader
+puts those names in its view beside the runs, and the line then reads
+`20 or more succeeded`.
+
 ### Lines, marks and a verdict
 
 The work splits in two. `assess` turns a `ClusterSummary` into a

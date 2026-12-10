@@ -635,6 +635,10 @@ pub struct JobsSection {
     pub succeeded_last_hour: u32,
     /// Runs that failed, or finished with failed tasks, in the last hour.
     pub failed_last_hour: u32,
+    /// The two last-hour counts are a lower bound: the cluster keeps only
+    /// each namespace's newest finished runs, and a namespace with a run
+    /// finished in the last hour has already dropped some (#2643).
+    pub last_hour_at_least: bool,
     /// Job definitions with a schedule (`cron`).
     pub scheduled: u32,
 }
@@ -972,6 +976,9 @@ pub struct LeaderView {
     pub gitops: GitOpsSection,
     /// Job runs.
     pub jobs: Vec<JobRun>,
+    /// Namespaces that may have dropped runs that finished in the last
+    /// hour, so their counts there are a lower bound (#2643).
+    pub jobs_trimmed: Vec<String>,
     /// Every live agent lease.
     pub leases: Vec<crate::proposal::lease::LeaseView>,
     /// Every proposal waiting for approval.
@@ -1165,7 +1172,11 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
             Err(_) => Section::missing(leader_missing("desired replicas")),
         },
         jobs: match leader {
-            Ok(view) => Section::complete(jobs_section(&view.jobs, inputs.now_unix_ms / 1000)),
+            Ok(view) => Section::complete(jobs_section(
+                &view.jobs,
+                &view.jobs_trimmed,
+                inputs.now_unix_ms / 1000,
+            )),
             Err(_) => Section::missing(leader_missing("jobs")),
         },
         logs: if visibility.scoped {
@@ -1501,15 +1512,18 @@ fn instances_section(
 }
 
 /// How far back "the last hour" reaches, in seconds.
-const LAST_HOUR_SECONDS: u64 = 3600;
+pub(crate) const LAST_HOUR_SECONDS: u64 = 3600;
 
-fn jobs_section(runs: &[JobRun], now_unix_seconds: u64) -> JobsSection {
+fn jobs_section(runs: &[JobRun], trimmed: &[String], now_unix_seconds: u64) -> JobsSection {
     let recent = |run: &JobRun| {
         run.finished_at_unix_seconds
             .is_some_and(|at| now_unix_seconds.saturating_sub(at) <= LAST_HOUR_SECONDS)
     };
     let mut section = JobsSection::default();
     for run in runs {
+        if recent(run) && trimmed.contains(&run.namespace) {
+            section.last_hour_at_least = true;
+        }
         match run.state {
             JobRunState::Running => {
                 section.running += 1;
@@ -2003,6 +2017,7 @@ mod tests {
                 error: None,
             },
             jobs: Vec::new(),
+            jobs_trimmed: Vec::new(),
             leases: Vec::new(),
             proposals: Vec::new(),
         }
@@ -2576,9 +2591,44 @@ mod tests {
                 tasks_running: 2,
                 succeeded_last_hour: 1,
                 failed_last_hour: 1,
+                last_hour_at_least: false,
                 scheduled: 1,
             }
         );
+    }
+
+    /// #2643: a job running every minute showed "20 succeeded in the last
+    /// hour" all day, because the cluster keeps a namespace's newest 20
+    /// finished runs. When a namespace with a run in the last hour has
+    /// dropped some, the counts say they're a lower bound; another
+    /// namespace's trimming doesn't change this one's.
+    #[test]
+    fn last_hour_counts_are_a_lower_bound_once_a_namespace_drops_runs() {
+        let run = |namespace: &str, finished: u64| JobRun {
+            name: "tick".to_string(),
+            namespace: namespace.to_string(),
+            state: JobRunState::Succeeded,
+            tasks_queued: 0,
+            tasks_running: 0,
+            finished_at_unix_seconds: Some(finished),
+        };
+        let now = NOW_MS / 1000;
+        let mut inputs = healthy();
+        if let Ok(view) = &mut inputs.leader {
+            view.jobs = (0..20)
+                .map(|minute| run("default", now - minute * 60))
+                .collect();
+            view.jobs_trimmed = vec!["default".to_string()];
+        }
+        let jobs = assemble(&inputs).jobs.value.unwrap();
+        assert_eq!(jobs.succeeded_last_hour, 20);
+        assert!(jobs.last_hour_at_least);
+
+        if let Ok(view) = &mut inputs.leader {
+            view.jobs = vec![run("default", now - 10)];
+            view.jobs_trimmed = vec!["busy".to_string()];
+        }
+        assert!(!assemble(&inputs).jobs.value.unwrap().last_hour_at_least);
     }
 
     #[test]

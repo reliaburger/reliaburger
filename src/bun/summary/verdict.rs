@@ -543,13 +543,23 @@ pub(crate) fn jobs_line(jobs: &crate::bun::summary::JobsSection) -> Line {
     if jobs.tasks_queued > 0 {
         parts.push(format!("{} tasks queued", grouped(jobs.tasks_queued)));
     }
+    // The cluster keeps only each namespace's newest finished runs, so a
+    // busy namespace's counts may be short (#2643).
+    let at_least = if jobs.last_hour_at_least {
+        " or more"
+    } else {
+        ""
+    };
     let mut hour = Vec::new();
     if jobs.failed_last_hour > 0 {
-        hour.push(format!("{} failed", grouped(jobs.failed_last_hour.into())));
+        hour.push(format!(
+            "{}{at_least} failed",
+            grouped(jobs.failed_last_hour.into())
+        ));
     }
     if jobs.succeeded_last_hour > 0 {
         hour.push(format!(
-            "{} succeeded",
+            "{}{at_least} succeeded",
             grouped(jobs.succeeded_last_hour.into())
         ));
     }
