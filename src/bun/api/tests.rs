@@ -23,7 +23,7 @@ async fn registry_query_response_refuses_an_oversized_catalogue() {
     );
 }
 
-use super::faults::NODE_REQUEST_TIMEOUT;
+use super::faults::{NODE_FAULT_CLEAR_BUDGET, NODE_REQUEST_TIMEOUT};
 use super::node_info::{
     DESIRED_APPS_FORWARDED_HEADER, council_app_evidence, filter_desired_apps_for_scope,
     valid_path_label,
@@ -1190,6 +1190,11 @@ async fn workload_fault_clear_needs_the_grant_but_not_injection_acknowledgement(
 /// When the owning agent is busy, the owning node must still answer inside
 /// that, with its own retryable 504, instead of letting the forwarder's
 /// deadline pass first.
+///
+/// The busy agent answers neither the injection lookup nor the clear, so
+/// both must spend the one [`NODE_FAULT_CLEAR_BUDGET`]. Time is paused, so
+/// the elapsed time is exact on any host: a lookup outside the budget
+/// failed here as "the clear never answered" (#2902).
 #[tokio::test(start_paused = true)]
 async fn a_clear_answers_within_its_budget_when_the_agent_is_busy() {
     // An agent that never gets round to the command.
@@ -1242,7 +1247,11 @@ async fn a_clear_answers_within_its_budget_when_the_agent_is_busy() {
     .expect("the clear never answered")
     .unwrap();
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-    assert!(started.elapsed() < NODE_REQUEST_TIMEOUT);
+    assert!(
+        started.elapsed() <= NODE_FAULT_CLEAR_BUDGET,
+        "the clear took {:?}, over its {NODE_FAULT_CLEAR_BUDGET:?} budget",
+        started.elapsed()
+    );
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();

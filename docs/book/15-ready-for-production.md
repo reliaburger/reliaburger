@@ -5576,6 +5576,22 @@ already retries, and the clear that was queued still runs. The API test
 stalls the agent completely and checks that the clear answers inside
 `NODE_REQUEST_TIMEOUT`. Before, it never answered at all.
 
+The budget holds only if every wait in the handler sits under that one
+deadline. In 0.3.6 a clear learned to clear the fault's copies on the other
+nodes too ([#2876](https://github.com/reliaburger/reliaburger/issues/2876)).
+To find them, it first asks the agent which injection the fault belongs to.
+One draft asked before the deadline started, and waited for the answer with
+no limit. The same test caught it at once ("the clear never answered"), and
+the failure got filed as a flake on a loaded host
+([#2902](https://github.com/reliaburger/reliaburger/issues/2902)). It
+wasn't one. The test runs with `start_paused = true`, so Tokio's clock moves
+only when every task is waiting, and then it jumps straight to the next
+timer. Host load can't stretch a paused clock: the unbounded lookup failed
+every run, and the bounded one passes every run. The lookup now waits under
+the same deadline, with `tokio::time::timeout_at(deadline, ...)`, and the
+test checks the elapsed time against `NODE_FAULT_CLEAR_BUDGET` itself rather
+than the forwarder's looser 5 s. Any work outside the budget fails it.
+
 Was it the new connection timeouts in 0eb6071? No. The forwarded clear
 reached node 2 and ran there; the request was slow on the far side, not lost
 on a dead pooled connection. The earlier candidates were lucky: the loop was

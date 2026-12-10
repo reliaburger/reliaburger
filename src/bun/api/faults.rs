@@ -1716,8 +1716,9 @@ pub(super) async fn authorize_on_fault(
 /// node's answer.
 pub(super) const NODE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long a clear may spend on the owning node: the agent's answer plus the
-/// wait for the council to release a node fault's reservation. It stays a
+/// How long a clear may spend on the owning node: the injection lookup, the
+/// agent's answer, the wait for the council to release a node fault's
+/// reservation and the peers' clears of their copies. It stays a
 /// second under [`NODE_REQUEST_TIMEOUT`], so a forwarded clear reports this
 /// node's own verdict rather than the forwarder's timeout.
 pub(super) const NODE_FAULT_CLEAR_BUDGET: std::time::Duration =
