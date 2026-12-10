@@ -1061,9 +1061,7 @@ async fn do_proxy(
             route.rate_limit.clone(),
             ws_capture,
             route.idle_timeout,
-            route
-                .max_request_body
-                .unwrap_or(state.max_request_body_bytes as u64),
+            route.body_limit(state.max_request_body_bytes as u64),
         )
     };
 
@@ -4111,6 +4109,15 @@ mod tests {
     }
 
     async fn proxy_for_one_backend_using(port: u16, fresh: bool) -> (String, CancellationToken) {
+        proxy_for_one_backend_idle(port, fresh, None).await
+    }
+
+    /// As [`proxy_for_one_backend_using`], with the route's `idle_timeout`.
+    async fn proxy_for_one_backend_idle(
+        port: u16,
+        fresh: bool,
+        idle_timeout: Option<&str>,
+    ) -> (String, CancellationToken) {
         use crate::onion::types::BackendInstance;
 
         let mut service_map = crate::onion::service_map::ServiceMap::new();
@@ -4139,7 +4146,7 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
-                idle_timeout: None,
+                idle_timeout: idle_timeout.map(str::to_string),
                 max_request_body: None,
             },
         );
@@ -4350,6 +4357,8 @@ mod tests {
         assert_eq!(landing_requests.load(Ordering::SeqCst), 0);
         backend_task.abort();
     }
+    /// A response that keeps sending outlives thirty seconds and many times
+    /// its route's 5 s idle timeout: the clock is per gap, not per response.
     async fn assert_active_response_outlives_thirty_seconds(fresh: bool) {
         use std::time::Duration;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4371,7 +4380,7 @@ mod tests {
             }),
         );
         let backend = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (url, shutdown) = proxy_for_one_backend_using(port, fresh).await;
+        let (url, shutdown) = proxy_for_one_backend_idle(port, fresh, Some("5s")).await;
         let response = reqwest::Client::new()
             .get(url)
             .header("host", "web.test")
@@ -4398,6 +4407,8 @@ mod tests {
         assert_active_response_outlives_thirty_seconds(true).await;
     }
 
+    /// A backend that goes silent, before its head or mid-body, is given up
+    /// on after its route's idle timeout.
     async fn assert_upstream_inactivity_is_bounded(fresh: bool) {
         use futures_util::StreamExt;
         use std::time::Duration;
@@ -4419,7 +4430,7 @@ mod tests {
                 }),
             );
         let backend = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (url, shutdown) = proxy_for_one_backend_using(port, fresh).await;
+        let (url, shutdown) = proxy_for_one_backend_idle(port, fresh, Some("5s")).await;
         let client = reqwest::Client::new();
         let headers = async {
             let response = client
@@ -4443,7 +4454,8 @@ mod tests {
                 "stalled stream never timed out"
             );
         };
-        tokio::time::timeout(Duration::from_secs(35), async {
+        // The route's 5 s idle timeout, with room for a loaded machine.
+        tokio::time::timeout(Duration::from_secs(15), async {
             tokio::join!(headers, body);
         })
         .await

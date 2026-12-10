@@ -215,9 +215,9 @@ const MIB: usize = 1024 * 1024;
 
 #[tokio::test]
 async fn a_large_request_body_streams_to_the_backend() {
-    // 50 MiB against a node limit of 10 MiB and a 4 MiB buffering budget: a
-    // proxy that held the body whole would answer 413 or 503. The route
-    // raises its own limit to 64 MiB.
+    // 50 MiB against a 4 MiB buffering budget: a proxy that held the body
+    // whole would answer 503. The operator allows 64 MiB bodies on the node
+    // and the route asks for all of it.
     let received = Arc::new(AtomicUsize::new(0));
     let (progress, mut seen) = tokio::sync::watch::channel(0usize);
     let counter = Arc::clone(&received);
@@ -237,6 +237,7 @@ async fn a_large_request_body_streams_to_the_backend() {
         port,
         ingress(None, Some("64Mi")),
         WrapperConfig {
+            max_request_body_bytes: 64 * MIB,
             request_body_budget_bytes: 4 * MIB,
             ..WrapperConfig::default()
         },
@@ -285,6 +286,33 @@ async fn a_declared_body_over_the_route_limit_is_refused_with_413() {
     let port =
         backend(axum::Router::new().route("/", axum::routing::post(|| async { "ok" }))).await;
     let (url, shutdown) = proxy(port, ingress(None, Some("2Mi")), WrapperConfig::default()).await;
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("host", "web.test")
+        .body(vec![b'x'; 3 * MIB])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 413);
+    shutdown.cancel();
+}
+
+/// The node's `max_request_body_bytes` caps every route: a route can lower
+/// its limit but not raise it past what the operator allows (#1215, decided
+/// 9 Dec 2026).
+#[tokio::test]
+async fn a_route_cannot_raise_its_body_limit_past_the_node_cap() {
+    let port =
+        backend(axum::Router::new().route("/", axum::routing::post(|| async { "ok" }))).await;
+    let (url, shutdown) = proxy(
+        port,
+        ingress(None, Some("64Mi")),
+        WrapperConfig {
+            max_request_body_bytes: 2 * MIB,
+            ..WrapperConfig::default()
+        },
+    )
+    .await;
     let response = reqwest::Client::new()
         .post(url)
         .header("host", "web.test")

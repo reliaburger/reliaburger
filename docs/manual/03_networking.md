@@ -323,8 +323,8 @@ tls = "cluster"           # or "explicit"; omit for plain HTTP
 websocket = true          # allow WebSocket upgrades (default false)
 rate_limit_rps = 100      # optional, per node, per client IP
 rate_limit_burst = 200
-idle_timeout = "30s"      # how long your app may send nothing (default 30s)
-max_request_body = "10Mi" # largest request body (default: the node's)
+idle_timeout = "60s"      # how long your app may send nothing (default 60s)
+max_request_body = "10Mi" # largest request body (default and ceiling: the node's)
 ```
 
 ```sh
@@ -395,11 +395,16 @@ it has started to leave.
 Three limits guard request bodies. A body over the route's `max_request_body`
 gets 413, whether its `Content-Length` says so up front or it grows past the
 limit while streaming. A route without one gets `[ingress]
-max_request_body_bytes` (10 MiB). A body that sends nothing for 30 seconds
-gets 408. And the first MiBs all the requests on a node are holding share
-`[ingress] request_body_budget_bytes` (256 MiB): a request whose body won't
-fit in what's left gets 503 before any of it is read, so a crowd of slow
-uploads can't pin the node's memory.
+max_request_body_bytes` (10 MiB), and that node setting is also a ceiling: a
+route can lower its limit but not raise it past what the node allows. The
+node has the last word because each node sets its own `[ingress]` section and
+`relish apply` can't know them all, so a route asking for more is cut down
+where it runs. The node logs a warning event naming the route, its limit and
+the node's; `relish events --app <app>` shows it. A body that sends nothing
+for 30 seconds gets 408. And the first MiBs all the requests on a node are
+holding share `[ingress] request_body_budget_bytes` (256 MiB): a request whose
+body won't fit in what's left gets 503 before any of it is read, so a crowd of
+slow uploads can't pin the node's memory.
 
 ```toml
 [ingress]
@@ -418,7 +423,7 @@ it there.
 
 Streaming responses pass through chunk by chunk, server-sent events included,
 and so do WebSockets on routes that allow them. A response is cut when your app
-sends nothing for the route's `idle_timeout` (30 seconds unless you set it),
+sends nothing for the route's `idle_timeout` (60 seconds unless you set it),
 before its headers (the client gets 504) or in the middle of its body. The
 clock restarts at every byte, so a stream that keeps sending has no total
 lifetime, and the wait for the headers counts a long upload's chunks as
@@ -436,8 +441,17 @@ idle_timeout = "10m"       # at most 1h
 max_request_body = "256Mi" # long contexts and images
 ```
 
+The route's 256 MiB only applies on nodes that allow it, so raise the node
+setting on the nodes that serve it:
+
+```toml
+[ingress]
+enabled = true
+max_request_body_bytes = 268435456 # 256 MiB; only the first MiB is ever held
+```
+
 Keep ordinary apps at the default: a backend that hangs then frees its
-request in 30 seconds rather than ten minutes. A client that hangs up stops
+request in a minute rather than ten. A client that hangs up stops
 its request: the ingress closes its connection to your app at once, before
 the first byte or mid-stream, so an abandoned generation stops using the GPU.
 A quiet WebSocket is never cut for being idle. If your app refuses a WebSocket upgrade (a 401 for a missing token, say),

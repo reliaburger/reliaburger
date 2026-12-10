@@ -8,7 +8,7 @@
 /// independently (D3/codex-M1). Their VIPs and service-map entries are
 /// already namespace-distinct, so the routing table only needs the
 /// namespaced key to look each one up.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,15 +88,33 @@ pub struct PathRoute {
     /// How long the backend may send nothing, before its response head or
     /// between two body chunks, before the proxy gives up on it (#1215).
     pub idle_timeout: Duration,
-    /// Largest request body the route accepts, in bytes. `None` leaves it to
-    /// the node's `max_request_body_bytes`.
+    /// Largest request body the route asks to accept, in bytes. `None`
+    /// leaves it to the node's `max_request_body_bytes`, which also caps it:
+    /// see [`PathRoute::body_limit`].
     pub max_request_body: Option<u64>,
 }
 
-/// The idle timeout of a route that sets none: the 30 seconds Wrapper has
-/// always allowed. Long enough for an ordinary app's slow query, short
-/// enough that a hung backend frees its connection quickly.
-pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The idle timeout of a route that sets none: 60 seconds, as nginx's
+/// `proxy_read_timeout` and an AWS load balancer's idle timeout (#1215,
+/// decided 9 Dec 2026). Long enough for an ordinary app's slow query, short
+/// enough that a hung backend frees its connection within a minute.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A route whose `max_request_body` asks for more than this node's
+/// `max_request_body_bytes` allows, so the node serves it with its own cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyLimitClamp {
+    /// The app's namespace.
+    pub namespace: String,
+    /// The app the route belongs to.
+    pub app_name: String,
+    /// The route's host.
+    pub host: String,
+    /// The limit the route asked for, in bytes.
+    pub requested: u64,
+    /// The node's cap, which the route gets instead, in bytes.
+    pub node_cap: u64,
+}
 
 /// The longest idle timeout a route may set. An hour is also the most an
 /// ingress TLS connection lives, so a longer wait could never finish.
@@ -116,6 +134,14 @@ pub struct RouteKey {
 }
 
 impl PathRoute {
+    /// The largest request body this route accepts on a node whose
+    /// `max_request_body_bytes` is `node_cap`: the route's own limit, but
+    /// never more than the node allows (#1215).
+    pub fn body_limit(&self, node_cap: u64) -> u64 {
+        self.max_request_body
+            .map_or(node_cap, |limit| limit.min(node_cap))
+    }
+
     /// Whether a backend is routable: healthy per the service map *and* passing
     /// Wrapper's own active probes.
     fn is_routable(b: &Backend) -> bool {
@@ -249,6 +275,9 @@ impl CertificateModes {
 pub struct RoutingTable {
     routes: HashMap<String, Vec<PathRoute>>,
     certificate_modes: Arc<CertificateModes>,
+    /// Body-limit clamps already reported, as (namespace, app, host,
+    /// requested bytes), so a rebuild doesn't report them again.
+    reported_body_clamps: HashSet<(String, String, String, u64)>,
 }
 
 impl RoutingTable {
@@ -257,6 +286,7 @@ impl RoutingTable {
         Self {
             routes: HashMap::new(),
             certificate_modes: Arc::new(CertificateModes::new()),
+            reported_body_clamps: HashSet::new(),
         }
     }
 
@@ -275,6 +305,42 @@ impl RoutingTable {
         other.inherit_round_robin(self);
         self.routes = other.routes;
         self.publish_certificate_modes();
+    }
+
+    /// The routes whose `max_request_body` exceeds `node_cap` and haven't
+    /// been returned before. A route that stops exceeding it is forgotten,
+    /// so it's returned again if it comes back (#1215).
+    pub fn take_new_body_clamps(&mut self, node_cap: u64) -> Vec<BodyLimitClamp> {
+        let mut current = HashSet::new();
+        let mut fresh = Vec::new();
+        for (host, routes) in &self.routes {
+            for route in routes {
+                let Some(requested) = route.max_request_body else {
+                    continue;
+                };
+                if requested <= node_cap {
+                    continue;
+                }
+                let key = (
+                    route.namespace.clone(),
+                    route.app_name.clone(),
+                    host.clone(),
+                    requested,
+                );
+                if !self.reported_body_clamps.contains(&key) {
+                    fresh.push(BodyLimitClamp {
+                        namespace: route.namespace.clone(),
+                        app_name: route.app_name.clone(),
+                        host: host.clone(),
+                        requested,
+                        node_cap,
+                    });
+                }
+                current.insert(key);
+            }
+        }
+        self.reported_body_clamps = current;
+        fresh
     }
 
     fn publish_certificate_modes(&self) {
@@ -306,6 +372,7 @@ impl RoutingTable {
         let previous = RoutingTable {
             routes: std::mem::take(&mut self.routes),
             certificate_modes: Arc::new(CertificateModes::new()),
+            reported_body_clamps: HashSet::new(),
         };
         let mut rejected = Vec::new();
 
@@ -1548,6 +1615,90 @@ mod tests {
         let web = table.lookup("web.example.com", "/").unwrap();
         assert_eq!(web.idle_timeout, DEFAULT_IDLE_TIMEOUT);
         assert_eq!(web.max_request_body, None);
+    }
+
+    /// #1215, decided 9 Dec 2026: a route that sets no idle timeout waits
+    /// 60 seconds, as nginx and an AWS load balancer do.
+    #[test]
+    fn a_route_without_an_idle_timeout_waits_sixty_seconds() {
+        let mut map = ServiceMap::new();
+        map.register_app("web", "default", 8080, None).unwrap();
+        let configs = HashMap::from([(
+            ns_key("default", "web"),
+            spec_with_path("web.example.com", "/"),
+        )]);
+        let mut table = RoutingTable::new();
+        table.rebuild(&map, &configs).unwrap();
+        let web = table.lookup("web.example.com", "/").unwrap();
+        assert_eq!(web.idle_timeout, Duration::from_secs(60));
+    }
+
+    /// #1215, decided 9 Dec 2026: the node's `max_request_body_bytes` is a
+    /// ceiling. A route's own limit applies below it, never above.
+    #[test]
+    fn a_route_body_limit_never_exceeds_the_node_cap() {
+        let mut map = ServiceMap::new();
+        map.register_app("big", "default", 8000, None).unwrap();
+        map.register_app("small", "default", 8001, None).unwrap();
+        map.register_app("plain", "default", 8002, None).unwrap();
+        let mut big = spec_with_path("big.example.com", "/");
+        big.max_request_body = Some("256Mi".to_string());
+        let mut small = spec_with_path("small.example.com", "/");
+        small.max_request_body = Some("2Mi".to_string());
+        let configs = HashMap::from([
+            (ns_key("default", "big"), big),
+            (ns_key("default", "small"), small),
+            (
+                ns_key("default", "plain"),
+                spec_with_path("plain.example.com", "/"),
+            ),
+        ]);
+        let mut table = RoutingTable::new();
+        table.rebuild(&map, &configs).unwrap();
+        let cap = 10 * 1024 * 1024;
+        let limit = |host: &str| table.lookup(host, "/").unwrap().body_limit(cap);
+        assert_eq!(limit("big.example.com"), cap);
+        assert_eq!(limit("small.example.com"), 2 * 1024 * 1024);
+        assert_eq!(limit("plain.example.com"), cap);
+    }
+
+    /// A clamped route is reported once, however often the table is
+    /// rebuilt, and again only after it stopped being clamped or asked for
+    /// a different limit.
+    #[test]
+    fn a_clamped_route_is_reported_once_per_limit() {
+        let mut map = ServiceMap::new();
+        map.register_app("big", "default", 8000, None).unwrap();
+        let spec = |limit: &str| {
+            let mut big = spec_with_path("big.example.com", "/");
+            big.max_request_body = Some(limit.to_string());
+            HashMap::from([(ns_key("default", "big"), big)])
+        };
+        let cap = 10 * 1024 * 1024;
+        let mut table = RoutingTable::new();
+
+        table.rebuild(&map, &spec("256Mi")).unwrap();
+        let first = table.take_new_body_clamps(cap);
+        assert_eq!(
+            first,
+            vec![BodyLimitClamp {
+                namespace: "default".to_string(),
+                app_name: "big".to_string(),
+                host: "big.example.com".to_string(),
+                requested: 256 * 1024 * 1024,
+                node_cap: cap,
+            }]
+        );
+        table.rebuild(&map, &spec("256Mi")).unwrap();
+        assert!(table.take_new_body_clamps(cap).is_empty());
+
+        table.rebuild(&map, &spec("512Mi")).unwrap();
+        assert_eq!(table.take_new_body_clamps(cap).len(), 1);
+
+        table.rebuild(&map, &spec("1Mi")).unwrap();
+        assert!(table.take_new_body_clamps(cap).is_empty());
+        table.rebuild(&map, &spec("512Mi")).unwrap();
+        assert_eq!(table.take_new_body_clamps(cap).len(), 1);
     }
 
     fn spec_with_path(host: &str, path: &str) -> IngressSpec {

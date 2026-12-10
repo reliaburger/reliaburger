@@ -4087,6 +4087,55 @@ async fn apply_after_stop_restores_the_service_and_ingress_route() {
     assert!(routed, "the reapplied app has no ingress route");
 }
 
+/// #1215: the node's `[ingress] max_request_body_bytes` caps every route.
+/// A route asking for more is clamped where it runs, and the node says so
+/// with one warning event, not one per routing-table rebuild.
+#[tokio::test]
+async fn a_route_body_limit_over_the_node_cap_records_one_warning() {
+    let (mut agent, _, _, _grill) = test_agent_with_grill();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    agent.set_ingress_body_cap(10 * 1024 * 1024);
+    let config = Config::parse(
+        "[app.llm]\nimage = 'myapp:v1'\nport = 8000\n\
+         [app.llm.ingress]\nhost = 'llm.example'\nmax_request_body = '256Mi'\n",
+    )
+    .unwrap();
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    agent.rebuild_routing_table().await;
+    agent.rebuild_routing_table().await;
+
+    let store = events.read().await;
+    let warnings: Vec<_> = store
+        .recent(100, None, None)
+        .into_iter()
+        .filter(|event| {
+            event.kind == crate::bun::events::EventKind::Deploy
+                && event.severity == crate::bun::events::EventSeverity::Warning
+                && event.message.contains("max_request_body")
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].app.as_deref(), Some("llm"));
+    assert!(
+        warnings[0].message.contains("llm.example"),
+        "{}",
+        warnings[0].message
+    );
+    assert!(
+        warnings[0].message.contains("268435456"),
+        "{}",
+        warnings[0].message
+    );
+    assert!(
+        warnings[0].message.contains("10485760"),
+        "{}",
+        warnings[0].message
+    );
+}
+
 /// #307: redeploying a running app with a different ingress host moves
 /// the route, under either deploy strategy. The new host reaches the
 /// replacement instances and the old host stops routing. Dropping the

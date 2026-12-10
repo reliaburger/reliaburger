@@ -1643,6 +1643,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     }
     let event_store = Arc::new(RwLock::new(events));
     agent.set_event_store(Arc::clone(&event_store));
+    // Each node caps every route's request body at its own setting, and the
+    // agent says so when a route asks for more (#1215).
+    if config.ingress.enabled {
+        agent.set_ingress_body_cap(config.ingress.max_request_body_bytes as u64);
+    }
     let loop_meter = agent.loop_meter();
     // A std thread that snapshots every Bun thread when a loop turn stalls
     // (#1707). It lives as long as this binding: to the end of the run.
