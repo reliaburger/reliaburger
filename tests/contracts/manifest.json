@@ -3616,6 +3616,87 @@
       ]
     },
     {
+      "id": "issue-2644-legacy-oci-owned_runc-runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check",
+      "issue": 2644,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check",
+          "binary": "reliaburger::owned_runc",
+          "test": "runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-2644-legacy-oci-owned_runc-runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches",
+      "issue": 2644,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches",
+          "binary": "reliaburger::owned_runc",
+          "test": "runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-2644-legacy-oci-owned_runc-forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it",
+      "issue": 2644,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it",
+          "binary": "reliaburger::owned_runc",
+          "test": "forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2111-legacy-oci-owned_runc-a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
       "issue": 2111,
       "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",

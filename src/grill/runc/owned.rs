@@ -101,6 +101,44 @@ async fn launcher_stderr(context: &ClaimedCommandExecutor) -> io::Result<String>
     }
 }
 
+/// How long a launch waits to open its host paths. A source on an NFS or
+/// autofs server that doesn't answer fails the start instead of holding it.
+const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Stage `sources`, the approved host paths a bundle mounts, off the
+/// runtime ([`crate::grill::host_mounts`]). Rootless runc can't mount, so
+/// there each source is only checked again, and runc mounts it by name.
+/// The outer error is the launch's own (the check didn't answer); the inner
+/// one fails the start.
+async fn stage_host_paths(
+    rootless: bool,
+    bundle: PathBuf,
+    sources: Vec<PathBuf>,
+) -> io::Result<Result<crate::grill::host_mounts::StagedSources, crate::grill::host_mounts::PinError>>
+{
+    use crate::grill::host_mounts::{StagedSources, bind_descriptor, check_sources, stage_bundle};
+    if sources.is_empty() {
+        return Ok(Ok(StagedSources::default()));
+    }
+    let stage = tokio::task::spawn_blocking(move || {
+        if rootless {
+            check_sources(&sources).map(|()| StagedSources::default())
+        } else {
+            stage_bundle(&bundle, &sources, bind_descriptor)
+        }
+    });
+    tokio::time::timeout(STAGE_TIMEOUT, stage)
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "opening the host paths didn't answer within 10 s; a source on NFS or \
+                 autofs may not be responding",
+            )
+        })?
+        .map_err(io::Error::other)
+}
+
 impl RuncGrill {
     /// Retain the original rootful address before a publisher exposes it.
     pub(super) async fn owned_retain_network_reference(
@@ -421,7 +459,18 @@ impl RuncGrill {
                         .into(),
                     id.0.clone(),
                 ];
+                let bundle = runtime.bundle_base.join(&id.0);
+                let sources = intent.spec.host_path_sources.clone();
                 let result = async {
+                    // runc mounts by name, so each host path reaches it as a
+                    // staging point bound to what the node opened and
+                    // approved, held until runc has mounted it (#2644).
+                    let _staged = match stage_host_paths(runtime.rootless, bundle, sources).await? {
+                        Ok(staged) => staged,
+                        Err(error) => {
+                            return Ok(Some(RuncRunFailure::Failed(error.to_string())));
+                        }
+                    };
                     context
                         .start_role(
                             RuntimeRole::Launcher,
@@ -1167,6 +1216,8 @@ impl RuncGrill {
                 if crate::grill::rootfs::is_mountpoint(&bundle.join("rootfs")) {
                     return Err(io::Error::other("retired instance still mounts its rootfs"));
                 }
+                // Or into a host directory a crashed launch left staged.
+                crate::grill::host_mounts::detach_bundle(&bundle)?;
                 std::fs::remove_dir_all(&bundle)
             })
             .await

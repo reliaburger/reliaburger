@@ -2863,3 +2863,152 @@ async fn a_port_forward_reaches_a_port_inside_a_runc_instances_own_network() {
     assert_absent(root.path(), &id);
     assert_eq!(answer, "inside-the-instance\nthrough-the-tunnel\n");
 }
+
+/// A spec mounting `source` at `/work` as an approved host path (#2644),
+/// with an allowed prefix and, outside it, a `secret` directory.
+fn host_path_spec(root: &Path, script: &str) -> (OciSpec, std::path::PathBuf) {
+    let base = std::fs::canonicalize(root).unwrap();
+    let source = base.join("allowed/data");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("marker"), "approved").unwrap();
+    std::fs::create_dir_all(base.join("secret")).unwrap();
+    std::fs::write(base.join("secret/marker"), "secret").unwrap();
+    let mut spec = spec(root, script);
+    spec.mounts
+        .retain(|mount| mount.destination != Path::new("/work"));
+    spec.mounts.push(reliaburger::grill::oci::OciMount {
+        destination: "/work".into(),
+        source: Some(source.clone()),
+        mount_type: Some("bind".into()),
+        options: vec!["bind".into(), "rw".into()],
+    });
+    spec.host_path_sources = vec![source.clone()];
+    (spec, source)
+}
+
+/// The race #2644 names: the node approved the host path, and before runc
+/// mounted it, someone who can write under the allowed prefix replaced the
+/// directory with a symlink to somewhere the policy refuses. runc must
+/// never mount the symlink's target; the start fails instead.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let (specification, source) = host_path_spec(
+        root.path(),
+        "cat /work/marker; echo leaked > /work/written; exit 0",
+    );
+    runtime.create(&id, &specification).await.unwrap();
+    install_fixture(root.path(), &id);
+    let secret = source.parent().unwrap().parent().unwrap().join("secret");
+    std::fs::rename(&source, source.with_extension("moved")).unwrap();
+    std::os::unix::fs::symlink(&secret, &source).unwrap();
+
+    let started = runtime.start(&id).await;
+    if started.is_ok() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while runtime.state(&id).await.unwrap() != ContainerState::Stopped {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let _ = runtime.kill(&id).await;
+
+    assert!(
+        !secret.join("written").exists(),
+        "the container wrote through the swapped symlink"
+    );
+    let error = started.expect_err("a host path that became a symlink fails the start");
+    assert!(error.to_string().contains("symlink"), "{error}");
+    assert_absent(root.path(), &id);
+}
+
+/// The staged mount is the approved directory, readable and writable, and
+/// it stays mounted in the container after the node has detached its
+/// staging point.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let (specification, source) = host_path_spec(
+        root.path(),
+        "cat /work/marker > /work/read-back; \
+         while [ ! -e /work/ping ]; do /bin/busybox sleep 0.1; done; \
+         cp /work/ping /work/pong; exec /bin/busybox sleep 60",
+    );
+    runtime.create(&id, &specification).await.unwrap();
+    install_fixture(root.path(), &id);
+
+    runtime.start(&id).await.unwrap();
+    let bundle = root.path().join("bundles").join(&id.0);
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(bundle.join("config.json")).unwrap()).unwrap();
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    // Written after the start returned, so after the staging point went.
+    std::fs::write(source.join("ping"), "late").unwrap();
+    wait_file(&source.join("pong")).await;
+    let _ = runtime.kill(&id).await;
+
+    assert_eq!(
+        std::fs::read_to_string(source.join("read-back")).unwrap(),
+        "approved"
+    );
+    assert_eq!(
+        std::fs::read_to_string(source.join("pong")).unwrap(),
+        "late"
+    );
+    let work = config["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mount| mount["destination"] == "/work")
+        .unwrap();
+    let staged = Path::new(work["source"].as_str().unwrap());
+    assert!(staged.starts_with(bundle.join("host-paths")), "{work}");
+    let staged = std::fs::canonicalize(staged).unwrap();
+    assert!(
+        !mountinfo
+            .lines()
+            .any(|line| line.split_whitespace().nth(4) == staged.to_str()),
+        "the staging point is detached once runc has the container"
+    );
+    assert_absent(root.path(), &id);
+}
+
+/// A launch that died with its staging point still mounted must not let
+/// the bundle's removal descend into the host directory behind it.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let (specification, source) = host_path_spec(root.path(), "exit 0");
+    runtime.create(&id, &specification).await.unwrap();
+    runtime.kill(&id).await.unwrap();
+    // What a Bun killed between staging and detaching leaves behind.
+    let mountpoint = root.path().join("bundles").join(&id.0).join("host-paths/9");
+    std::fs::create_dir_all(&mountpoint).unwrap();
+    let status = std::process::Command::new("mount")
+        .args(["--bind"])
+        .arg(&source)
+        .arg(&mountpoint)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    runtime.forget_retired(&id).await.unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(source.join("marker")).unwrap(),
+        "approved",
+        "the host directory survived the bundle's removal"
+    );
+    assert!(!root.path().join("bundles").join(&id.0).exists());
+}

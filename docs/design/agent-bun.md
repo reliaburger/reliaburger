@@ -186,9 +186,17 @@ maps it into the node range and prepares every read-write volume:
   `WorkloadSupervisor::approve_host_paths` runs it again right before each
   OCI spec is built (fresh instances and rolling or blue-green
   replacements alike), so the bundle mounts the resolved path the policy
-  approved, not the `source` as written (#797). The remaining race: runc
-  mounts that path by name after the image pull and on every restart, so a
-  directory on it replaced by a symlink in between is still followed.
+  approved, not the `source` as written (#797). runc mounts later, after
+  the image pull and on every restart, so just before `runc run` rootful
+  Bun opens each approved path one component at a time with `O_NOFOLLOW`
+  (`grill::host_mounts`), bind-mounts `/proc/self/fd/<n>` onto
+  `<bundle>/host-paths/<mount index>`, rewrites that mount's source in
+  `config.json` to the staging point, and detaches it once runc reports the
+  container running or gone. A directory replaced by a symlink in between
+  fails the start; it is never followed (#2644). Forgetting a bundle
+  detaches any staging point a crashed launch left, before removing it.
+  Rootless Bun can't mount, so it only re-opens each path the same way just
+  before `runc run`, and runc mounts it by name.
 - **Runtime knobs** (#1122) are a second host-reaching field with the same
   double gate: `host-exec` at apply, and the node's `[runtime]` allowlist at
   admission (`WorkloadSupervisor::admit_runtime_knobs`, also run before each
