@@ -2916,6 +2916,47 @@ class BunMemory(Evidence):
                                                  "7f2000000000 8000 other", "555555600000 5000 heap",
                                                  "7f1000001000 300 stack"])
 
+    def test_arena_heaps_split_at_two_mebibytes_on_the_26_04_guest_are_arenas(self):
+        # #2890: node 3's Bun in final-8h-10 (kernel 7.0), from the 22:15:56
+        # memory.jsonl row's top mappings: two full arena heaps and one in
+        # use up to 20 MiB, each a 2 MiB mapping on the 64 MiB boundary
+        # followed by the rest. The awk counted all three as other memory.
+        values = checker.parse_inventory(self.breakdown([
+            ("bd5e86e00000", "bd5e8e600000", "rw-p", "[heap]", 119660),
+            ("f8e2a4000000", "f8e2a4200000", "rw-p", "", 2048),
+            ("f8e2a4200000", "f8e2a5600000", "rw-p", "", 20252),
+            ("f8e2a5600000", "f8e2a8000000", "---p", "", 0),
+            ("f8e2ac000000", "f8e2ac200000", "rw-p", "", 2048),
+            ("f8e2ac200000", "f8e2b0000000", "rw-p", "", 63488),
+            ("f8e2b5d0b000", "f8e2b5d0c000", "---p", "", 0),
+            ("f8e2b5d0c000", "f8e2b650c000", "rw-p", "", 4244),
+            ("f8e2c0000000", "f8e2c0200000", "rw-p", "", 2048),
+            ("f8e2c0200000", "f8e2c4000000", "rw-p", "", 63488),
+            ("f8e2c4000000", "f8e2c4100000", "rw-p", "", 500),    # a large malloc's own mmap
+        ], threads=159))
+        number = lambda kind: checker.inventory_number(values, kind)
+        self.assertEqual((number("bun_mem_arena_kb"), number("bun_mem_arenas")), (153372, 3))
+        self.assertEqual(number("bun_mem_heap_kb"), 119660)
+        self.assertEqual((number("bun_mem_stack_kb"), number("bun_mem_stacks")), (4244, 1))
+        self.assertEqual(number("bun_mem_other_anon_kb"), 500)
+        self.assertEqual(values["bun_mem_top"], ["bd5e86e00000 119660 heap", "f8e2ac200000 63488 arena",
+                                                 "f8e2c0200000 63488 arena", "f8e2a4200000 20252 arena",
+                                                 "f8e2b5d0c000 4244 stack"])
+
+    def test_a_split_run_that_is_not_a_whole_arena_heap_stays_other(self):
+        # Aligned and contiguous, but neither 64 MiB in all nor ended by an
+        # aligned reserve: a run of large mallocs, not an arena.
+        values = checker.parse_inventory(self.breakdown([
+            ("7f4000000000", "7f4000200000", "rw-p", "", 2048),
+            ("7f4000200000", "7f4001000000", "rw-p", "", 1000),
+            ("7f4001000000", "7f4001010000", "r--p", "/usr/lib/libz.so", 8),
+            ("7f5000000000", "7f5000200000", "rw-p", "", 2048),
+            ("7f5000200000", "7f5005000000", "rw-p", "", 3000),    # runs past the boundary
+        ]))
+        number = lambda kind: checker.inventory_number(values, kind)
+        self.assertEqual((number("bun_mem_arena_kb"), number("bun_mem_arenas")), (0, 0))
+        self.assertEqual(number("bun_mem_other_anon_kb"), 8096)
+
     def test_glibc_named_mappings_are_classified_by_name(self):
         values = checker.parse_inventory(self.breakdown([
             ("7f6000100000", "7f6000200000", "rw-p", "[anon: glibc: malloc arena]", 700),

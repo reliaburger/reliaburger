@@ -2025,7 +2025,10 @@ the real `curl … | sh` install against it on every host we advertise.
    anonymous mapping that starts on a 64 MiB boundary and is either 64 MiB
    long or followed directly by a `---p` reserve ending on the next
    boundary, since 64-bit glibc reserves each arena heap as 64 MiB aligned
-   to 64 MiB. A thread stack is `[stack]`, or a read-write anonymous mapping
+   to 64 MiB. The part in use may come as several contiguous read-write
+   mappings (the 26.04 guests' kernel 7.0 splits off the first 2 MiB), and
+   such a run counts as one arena heap under the same rule
+   ([#2890](https://github.com/reliaburger/reliaburger/issues/2890)). A thread stack is `[stack]`, or a read-write anonymous mapping
    directly after a `---p` guard of 64 KiB or less that doesn't end on a
    64 MiB boundary. Each sample is a line per node in `memory.jsonl` in the
    evidence directory, and the record's "Bun memory by kind" section tables
