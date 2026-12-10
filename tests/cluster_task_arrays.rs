@@ -1130,7 +1130,7 @@ async fn a_run_waiting_on_drained_nodes_names_them_from_any_node() {
             nodes[leader].api_port
         ))
         .bearer_auth(&token)
-        .json(&json!({"name":"waits-for-a-node","definition":{"template":{"runtime":"process","exec":BINARY}}}))
+        .json(&json!({"name":"waits-for-a-node","request_id":"first","definition":{"template":{"runtime":"process","exec":BINARY}}}))
         .send()
         .await
         .unwrap();
