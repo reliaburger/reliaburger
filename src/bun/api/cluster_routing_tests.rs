@@ -219,6 +219,7 @@ fn spawn_fake_agent(
                         Some(found) => Ok(crate::grill::ExecOutput {
                             output: format!("{name} {}", found.id),
                             exit_code: 0,
+                            start_failure: None,
                         }),
                         None => Err(crate::bun::BunError::AppNotFound {
                             app_name,
