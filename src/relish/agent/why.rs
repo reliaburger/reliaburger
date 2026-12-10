@@ -215,28 +215,36 @@ pub struct DecisionData {
     /// When, in Unix seconds.
     pub timestamp: u64,
     /// The app.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// The app's namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// The node that decided: the leader for a placement, the instance's
     /// node for a restart, the API node for a refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// Who asked, for a refused deploy.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     /// The evidence the rule compared, one value per key; the rule's
     /// `evidence` in `--rules` says what each key means.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub evidence: BTreeMap<String, String>,
     /// What an agent wrote into the record, a lease's purpose or a
-    /// proposal's reason, kept out of `evidence`. Null when there's none.
+    /// proposal's reason, kept out of `evidence`. Absent when there's none.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub author_text: Option<Untrusted>,
     /// The record's own message, which can quote an app.
     pub message: Untrusted,
     /// Where the rule is decided, when the source bundle could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_in: Option<SourceSite>,
     /// The record, as the timeline names it.
     pub reference: String,
     /// What else happened to the same app on the same node in the two
     /// minutes before, newest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub related: Vec<RelatedEvent>,
 }
 
@@ -245,16 +253,19 @@ pub struct DecisionData {
 /// recorded placement.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct AppPlacement {
-    /// The replicas the app wants now; null when the scheduler's view
+    /// The replicas the app wants now; absent when the scheduler's view
     /// couldn't be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wanted: Option<u32>,
-    /// The replicas placed now; null when unread.
+    /// The replicas placed now; absent when unread.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub placed: Option<u32>,
     /// How many of them each node holds now.
     pub nodes: BTreeMap<String, u32>,
     /// Why the replicas past `placed` have no node, when some haven't:
     /// `no_room`, `no_label_match` and the rest of `placement.short`'s
     /// reasons, or the namespace quota that has no room.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub unplaced_reason: Option<String>,
     /// Each replica's newest recorded placement decision, by instance. A
     /// replica a scale-down has since removed can still be listed; one
@@ -355,8 +366,10 @@ pub struct RuleData {
     /// The evidence it records.
     pub evidence: Vec<EvidenceKey>,
     /// Where it's decided, when the source bundle could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_in: Option<SourceSite>,
     /// The manual section that covers it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manual: Option<ManualPointer>,
 }
 

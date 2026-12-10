@@ -30,7 +30,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "guide",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -52,7 +52,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
@@ -98,7 +98,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "version",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -120,7 +120,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
@@ -170,7 +170,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "source_version",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -192,7 +192,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
@@ -250,7 +250,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "source_tree",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -272,7 +272,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
@@ -347,7 +347,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "source_grep",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -369,7 +369,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
@@ -426,7 +426,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "source_show",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -448,7 +448,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
@@ -541,7 +541,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "logs",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -563,11 +563,14 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
           "type": "boolean"
+        },
+        "untrusted_notice": {
+          "type": "string"
         },
         "warnings": {
           "items": {
@@ -621,7 +624,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "spec",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -643,7 +646,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
@@ -699,7 +702,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "manual_search",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -721,7 +724,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
@@ -774,7 +777,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "manual_show",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -796,7 +799,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
@@ -847,7 +850,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "context",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -869,11 +872,14 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
           "type": "boolean"
+        },
+        "untrusted_notice": {
+          "type": "string"
         },
         "warnings": {
           "items": {
@@ -919,7 +925,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "diagnose",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -941,11 +947,14 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
           "type": "boolean"
+        },
+        "untrusted_notice": {
+          "type": "string"
         },
         "warnings": {
           "items": {
@@ -1012,7 +1021,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "explain",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -1034,11 +1043,14 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
           "type": "boolean"
+        },
+        "untrusted_notice": {
+          "type": "string"
         },
         "warnings": {
           "items": {
@@ -1102,7 +1114,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "timeline",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -1124,11 +1136,14 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",
           "type": "boolean"
+        },
+        "untrusted_notice": {
+          "type": "string"
         },
         "warnings": {
           "items": {
@@ -1251,7 +1266,7 @@ expression: listed_for_snapshot(server.tools())
     },
     "name": "report",
     "outputSchema": {
-      "description": "The relish.agent/v1 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
+      "description": "The relish.agent/v2 envelope. `ok` says whether the command answered: then `data` is the answer, otherwise `error` says why not.",
       "properties": {
         "command": {
           "type": "string"
@@ -1273,7 +1288,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "object"
         },
         "schema": {
-          "const": "relish.agent/v1"
+          "const": "relish.agent/v2"
         },
         "truncated": {
           "description": "The answer was trimmed to fit max_bytes; a warning says what was cut.",

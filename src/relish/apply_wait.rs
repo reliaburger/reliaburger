@@ -2133,7 +2133,7 @@ mod tests {
     fn the_json_answer_is_an_agent_envelope_pointing_at_the_stuck_app() {
         let data = data(vec![readiness("web", "default", false)], false);
         let value = serde_json::to_value(envelope(&data)).unwrap();
-        assert_eq!(value["schema"], "relish.agent/v1");
+        assert_eq!(value["schema"], "relish.agent/v2");
         assert_eq!(value["command"], "apply");
         assert_eq!(value["ok"], true);
         assert_eq!(value["data"]["ready"], false);

@@ -895,7 +895,7 @@ mod tests {
         });
         let data = status_data(summary, WtfCheck::Skipped);
         let value = serde_json::to_value(envelope(&data)).unwrap();
-        assert_eq!(value["schema"], "relish.agent/v1");
+        assert_eq!(value["schema"], "relish.agent/v2");
         assert_eq!(value["command"], "status");
         assert_eq!(value["ok"], true);
         assert_eq!(value["data"]["verdict"], "degraded");

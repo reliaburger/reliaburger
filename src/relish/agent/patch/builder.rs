@@ -124,6 +124,7 @@ pub struct BuildData {
     pub total_errors: usize,
     /// The end of cargo's own output, when it failed without a compiler
     /// error to show (a lockfile out of date, say).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cargo_output: Option<String>,
     /// Changed files that alter the build itself, built because of
     /// `--allow-build-changes`.

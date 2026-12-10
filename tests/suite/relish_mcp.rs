@@ -183,7 +183,7 @@ async fn no_tool_sends_the_cluster_anything_but_a_read() {
             .await;
         let envelope = &answer["result"]["structuredContent"];
         assert_eq!(
-            envelope["schema"], "relish.agent/v1",
+            envelope["schema"], "relish.agent/v2",
             "{name} answers with an envelope: {answer}"
         );
     }

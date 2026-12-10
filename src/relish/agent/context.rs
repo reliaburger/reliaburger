@@ -204,6 +204,7 @@ pub struct Section<T> {
     /// Whether `items` is everything.
     pub state: SectionState,
     /// Why it's partial or unknown, or a limit on what it can show.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// What was seen. Empty and `unknown` means "couldn't look", not "none".
     pub items: Vec<T>,
@@ -238,9 +239,11 @@ pub struct FaultList {
     /// Whether `active` and `items` cover every node.
     pub state: SectionState,
     /// Why it's partial or unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// How many faults are active, on the nodes that answered. `null`
+    /// How many faults are active, on the nodes that answered. Absent
     /// when none could be read: unknown, never zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<usize>,
     /// The ones that expire soonest, at most ten. `relish fault list` has
     /// the rest.
@@ -362,6 +365,7 @@ pub struct FindingLine {
     /// What it's about.
     pub resource: String,
     /// The finding causing this one; start there (#2809).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<WtfCause>,
     /// The nodes it's on: the node itself, or where the app's replicas are
     /// placed. Left out when it's about neither.
@@ -389,10 +393,13 @@ pub struct TimelineEntry {
     /// `info`, `warning` or `critical`.
     pub severity: String,
     /// The app it's about.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// The app's namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// The node it happened on.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// The event's message, which can quote an app.
     pub message: Untrusted,
@@ -518,7 +525,6 @@ pub fn context(
 /// `finding` in one line, with its nodes and, for a crash loop, the app's
 /// first error line.
 fn finding_line(inputs: &WtfInputs, finding: &WtfFinding, redactor: &mut Redactor) -> FindingLine {
-    let app = app_of(&finding.affected_resource);
     // `wtf` puts the app's first error line in the finding's events as a
     // `log` event; it's the app's own text, so it travels as untrusted.
     let first_error = first_error_event(finding).map(|event| {
@@ -527,10 +533,7 @@ fn finding_line(inputs: &WtfInputs, finding: &WtfFinding, redactor: &mut Redacto
             [event.message.as_str()],
             FIRST_ERROR_BYTES_MAX,
         );
-        let mut line = match app {
-            Some((name, namespace)) => line.for_app(name, namespace),
-            None => line,
-        };
+        let mut line = line;
         // The app's own line can name an address, like any log line
         // (#2810).
         line.redact_addresses(redactor);
@@ -1207,6 +1210,7 @@ pub struct ProposalLine {
     /// The cluster's summary.
     pub summary: String,
     /// Its undo command.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub undo: Option<String>,
     /// The author's reason.
     pub reason: Untrusted,
@@ -1290,14 +1294,11 @@ fn timeline_entry(event: &ClusterEvent) -> TimelineEntry {
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_default()
     };
-    let mut message = Untrusted::with_line_bytes_max(
+    let message = Untrusted::with_line_bytes_max(
         Origin::EventMessage,
         [event.message.as_str()],
         EVENT_LINE_BYTES_MAX,
     );
-    if let Some(app) = &event.app {
-        message = message.for_app(app, event.namespace.as_deref().unwrap_or("default"));
-    }
     TimelineEntry {
         timestamp: event.timestamp,
         kind: word(serde_json::to_value(event.kind)),
@@ -2019,7 +2020,9 @@ mod tests {
         assert_eq!(crashloop["nodes"], serde_json::json!(["node-1"]));
         let untrusted = &crashloop["first_error"]["untrusted"];
         assert_eq!(untrusted["origin"], "workload_log");
-        assert_eq!(untrusted["app"], "web");
+        // v2 (#2829): the finding names the app; the wrapper doesn't repeat it.
+        assert!(untrusted.get("app").is_none(), "{untrusted}");
+        assert_eq!(crashloop["resource"], "app.web/default");
         assert_eq!(
             untrusted["lines"],
             serde_json::json!(["config file /etc/web/web.toml not found"])

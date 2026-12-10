@@ -47,13 +47,16 @@ pub struct NodeSource {
     /// The node's id, or the endpoint for a node that didn't list itself.
     pub node: String,
     /// The version its `bun` reports, e.g. `v0.2.7`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// The commit its `bun` was built from, when it knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// Whether that commit is this binary's. `false` when either side
     /// doesn't know its commit, or the node didn't answer.
     pub matches: bool,
     /// Why the node couldn't be asked, when it couldn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 

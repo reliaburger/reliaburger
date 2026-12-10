@@ -538,8 +538,11 @@ const MODEL_FACING_CEILING: usize = 10 * 1024;
 /// bytes. Raised to 104 KiB when #2837's `spec` tool met the train's
 /// `exec` (77 bytes over) and the fault and throttling findings (#2842,
 /// #2843, #2847) gave `context`'s faults their namespace, start, duration
-/// and reason, and causes their `fault` relation: about 1.3 KiB.
-const TOOLS_LIST_CEILING: usize = 104 * 1024;
+/// and reason, and causes their `fault` relation: about 1.3 KiB. Back to
+/// 96 KiB with `relish.agent/v2` (#2829): 101,258 bytes became 96,816 once
+/// the `untrusted` wrapper lost its per-item keys and `Origin` was described
+/// once instead of per variant.
+const TOOLS_LIST_CEILING: usize = 96 * 1024;
 
 #[test]
 fn the_tool_list_a_model_reads_stays_under_its_ceiling() {
@@ -692,7 +695,7 @@ fn untrusted_text_stays_inside_its_envelope() {
             source_digest: None,
         },
         json!({
-            "lines": Untrusted::new(Origin::WorkloadLog, [injection]).for_app("payments", "default")
+            "lines": Untrusted::new(Origin::WorkloadLog, [injection])
         }),
     );
     let rendered = agent::render(&envelope, DEFAULT_MAX_BYTES, "relish agent version");
@@ -855,7 +858,7 @@ async fn tools_call_answers_with_the_commands_envelope() {
     let result = &answer["result"];
     assert_eq!(result["isError"], false, "{answer}");
     let structured = &result["structuredContent"];
-    assert_eq!(structured["schema"], "relish.agent/v1");
+    assert_eq!(structured["schema"], "relish.agent/v2");
     assert_eq!(structured["command"], "version");
     assert_eq!(structured["data"]["version"], env!("CARGO_PKG_VERSION"));
     let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();

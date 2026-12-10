@@ -28,6 +28,7 @@ pub struct ShowData {
     pub enclosing: Vec<EnclosingItem>,
     /// GitHub link to these lines at the build's commit, when the build is
     /// clean.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// The lines, numbered.
     pub lines: Vec<ShownLine>,

@@ -130,12 +130,7 @@ struct AuditEntry {
 impl From<&AuditRecord> for AuditEntry {
     fn from(record: &AuditRecord) -> Self {
         let mut record = record.clone();
-        let author_text = take_author_text(
-            Some(&record.action),
-            &mut record.details,
-            record.app.as_deref(),
-            record.namespace.as_deref(),
-        );
+        let author_text = take_author_text(Some(&record.action), &mut record.details);
         AuditEntry {
             record,
             author_text,

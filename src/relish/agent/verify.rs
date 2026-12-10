@@ -181,6 +181,7 @@ pub struct Reason {
     /// What it does to the verdict.
     pub kind: ReasonKind,
     /// The node it's about, when it's about one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// One line saying what was found.
     pub message: String,
@@ -225,18 +226,24 @@ pub struct BinaryReport {
     /// The node's id, `this node` for a node without a council, or `relish`
     /// for the CLI running the check.
     pub node: String,
-    /// The part the node plays; `null` for `relish`.
+    /// The part the node plays; absent for `relish`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<NodeRole>,
-    /// Its membership state: `alive`, `suspect`, `dead` or `left`; `null`
+    /// Its membership state: `alive`, `suspect`, `dead` or `left`; absent
     /// for `relish`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     /// The version it runs, when it said.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// The `{os}-{arch}` it runs on, when it said.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
     /// The SHA-256 of its binary, as it reported it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     /// The SHA-256 the release publishes for that version and platform.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub published_sha256: Option<String>,
     /// Whether the two hashes are equal.
     pub hash: Check,

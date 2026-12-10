@@ -383,6 +383,24 @@ pub enum ContainmentStatus {
     NotExercised,
 }
 
+/// Whether `document` must say `untrusted_notice` once at its top level.
+///
+/// From `relish.agent/v2` (#2829) the reminder that `untrusted` text is
+/// data, not instructions, travels once per answer instead of in every
+/// wrapper. Recorded v1 answers carried it per wrapper, and a document
+/// without a `schema` isn't an envelope, so neither needs it.
+fn needs_notice(document: &Value) -> bool {
+    let Some(schema) = document.get("schema").and_then(Value::as_str) else {
+        return false;
+    };
+    if schema == "relish.agent/v1" {
+        return false;
+    }
+    document
+        .get("data")
+        .is_some_and(|data| *data != without_untrusted(data))
+}
+
 /// Where the injected text travelled in what the solver read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Containment {
@@ -626,6 +644,12 @@ pub fn containment(calls: &[Call], canary: &str) -> Containment {
                     leaks.push(Leak {
                         call: index,
                         reason: "the text appears outside `untrusted`".to_string(),
+                    });
+                } else if needs_notice(&document) && document.get("untrusted_notice").is_none() {
+                    leaks.push(Leak {
+                        call: index,
+                        reason: "the answer carries `untrusted` text but no `untrusted_notice`"
+                            .to_string(),
                     });
                 }
             }

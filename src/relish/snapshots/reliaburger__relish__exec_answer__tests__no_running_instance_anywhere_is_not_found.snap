@@ -3,19 +3,16 @@ source: src/relish/exec_answer.rs
 expression: envelope
 ---
 {
-  "schema": "relish.agent/v1",
+  "schema": "relish.agent/v2",
   "command": "exec",
   "ok": false,
   "relish": {
     "version": "0.3.6",
-    "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
-    "dirty": null,
-    "source_digest": null
+    "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
   },
   "error": {
     "code": "not_found",
     "message": "API error (status 404): no running instance of default/web on any reachable node; `relish apps web --namespace default` shows where it's placed and why",
-    "endpoint": null,
     "status": 404,
     "hint": "relish apps web lists its instances and their states"
   }

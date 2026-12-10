@@ -188,10 +188,12 @@ pub struct Change {
     /// Whether setup wrote it this time.
     pub written: bool,
     /// The change as a unified diff with no context lines, so it shows only
-    /// what setup adds or takes away. `null` when nothing changes.
+    /// what setup adds or takes away. Absent when nothing changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
     /// Why setup left it alone, for `conflict` and `unreadable`, or why a
     /// write failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 

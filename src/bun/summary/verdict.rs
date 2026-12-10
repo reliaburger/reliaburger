@@ -135,7 +135,9 @@ pub struct Line {
     pub text: String,
     /// How much it needs attention.
     pub mark: Mark,
-    /// The command that shows the detail, on a line that needs attention.
+    /// The command that shows the detail, on a line that needs attention;
+    /// absent on the others.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
 }
 

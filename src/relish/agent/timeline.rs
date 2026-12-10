@@ -166,22 +166,30 @@ pub struct TimelineEntry {
     pub severity: String,
     /// The decision rule it records, when it's a decision;
     /// `relish agent explain --rules` says what each means.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
     /// The audited action, such as `app.applied` or `fault.injected`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     /// The app it's about.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// The app's namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// The node that recorded it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// Who asked for it, for an audited action.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     /// Its machine-readable facts: a decision's evidence, an action's
     /// details. Each value is at most 200 bytes.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, String>,
     /// What an agent wrote into the record: a lease's purpose or a
-    /// proposal's reason, taken out of `details`. Null when there's none.
+    /// proposal's reason, taken out of `details`. Absent when there's none.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub author_text: Option<Untrusted>,
     /// What it says, which can quote an app.
     pub message: Untrusted,
@@ -195,12 +203,7 @@ impl TimelineEntry {
     pub fn from_event(event: &ClusterEvent) -> Self {
         let node = event.node.clone();
         let mut details = event.details.clone();
-        let author_text = take_author_text(
-            event.action.as_deref(),
-            &mut details,
-            event.app.as_deref(),
-            event.namespace.as_deref(),
-        );
+        let author_text = take_author_text(event.action.as_deref(), &mut details);
         TimelineEntry {
             timestamp: event.timestamp,
             source: EntrySource::Event,
@@ -213,11 +216,7 @@ impl TimelineEntry {
             principal: event.principal.clone(),
             details: bounded_details(&details),
             author_text,
-            message: message(
-                &event.message,
-                event.app.as_deref(),
-                event.namespace.as_deref(),
-            ),
+            message: message(&event.message),
             reference: format!(
                 "event {}#{}",
                 node.as_deref().unwrap_or("?"),
@@ -230,12 +229,7 @@ impl TimelineEntry {
     /// An entry from an audit record.
     pub fn from_audit(record: &AuditRecord) -> Self {
         let mut details = record.details.clone();
-        let author_text = take_author_text(
-            Some(&record.action),
-            &mut details,
-            record.app.as_deref(),
-            record.namespace.as_deref(),
-        );
+        let author_text = take_author_text(Some(&record.action), &mut details);
         TimelineEntry {
             timestamp: record.timestamp,
             source: EntrySource::Audit,
@@ -249,11 +243,7 @@ impl TimelineEntry {
             principal: Some(record.principal.clone()),
             details: bounded_details(&details),
             author_text,
-            message: message(
-                &record.message,
-                record.app.as_deref(),
-                record.namespace.as_deref(),
-            ),
+            message: message(&record.message),
             reference: format!(
                 "audit {}#{}",
                 record.node.as_deref().unwrap_or("?"),
@@ -289,13 +279,10 @@ fn severity_word(severity: EventSeverity) -> &'static str {
     }
 }
 
-/// A message as untrusted text, one bounded line, labelled with its app.
-pub(crate) fn message(text: &str, app: Option<&str>, namespace: Option<&str>) -> Untrusted {
-    let untrusted = Untrusted::with_line_bytes_max(Origin::EventMessage, [text], LINE_BYTES_MAX);
-    match app {
-        Some(app) => untrusted.for_app(app, namespace.unwrap_or("default")),
-        None => untrusted,
-    }
+/// A message as untrusted text, one bounded line. The entry around it
+/// names its app.
+pub(crate) fn message(text: &str) -> Untrusted {
+    Untrusted::with_line_bytes_max(Origin::EventMessage, [text], LINE_BYTES_MAX)
 }
 
 /// `details` with each value cut to [`LINE_BYTES_MAX`] bytes.
@@ -326,10 +313,12 @@ pub struct SourceState {
     /// may not reach the window's start; `unknown`: it couldn't be read.
     pub state: SectionState,
     /// Why it's partial or unknown, or a limit on what it shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// How many of its records fell in the window.
     pub entries: usize,
     /// The oldest record it returned, in Unix seconds, when it returned any.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest: Option<u64>,
 }
 
@@ -339,8 +328,10 @@ pub struct TimelineData {
     /// The window covered.
     pub window: Window,
     /// The app it was scoped to, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// The namespace it was scoped to, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// How much of each source was seen. Read these before concluding that
     /// nothing happened.
@@ -349,7 +340,8 @@ pub struct TimelineData {
     pub entries: Vec<TimelineEntry>,
     /// Entries in the window beyond `--limit`, the oldest ones.
     pub omitted: usize,
-    /// What was redacted (#2810); null in `relish timeline`.
+    /// What was redacted (#2810); absent in `relish timeline`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub redactions: Option<RedactionSummary>,
 }
 
@@ -739,11 +731,7 @@ fn deploy_entry(
         principal: None,
         details,
         author_text: None,
-        message: message(
-            &format!("deploy {} of {} {result}", row.id.0, row.image),
-            Some(&history.app),
-            Some(&history.namespace),
-        ),
+        message: message(&format!("deploy {} of {} {result}", row.id.0, row.image)),
         reference: format!("deploy {node}#{}", row.id.0),
     }
 }

@@ -45,14 +45,9 @@ expression: rendered(&evidence(cluster))
         "version": "v0.2.6"
       },
       {
-        "artefact": null,
-        "commit": null,
-        "formats": null,
         "node": "node-3",
-        "platform": null,
         "role": "council",
-        "state": "dead",
-        "version": null
+        "state": "dead"
       },
       {
         "artefact": false,
@@ -84,17 +79,14 @@ expression: rendered(&evidence(cluster))
       {
         "code": "quorum_risk",
         "kind": "blocker",
-        "message": "2 of 3 council members are up; restarting one at a time leaves 1, and quorum needs 2",
-        "node": null
+        "message": "2 of 3 council members are up; restarting one at a time leaves 1, and quorum needs 2"
       },
       {
         "code": "wtf_critical",
         "kind": "blocker",
-        "message": "relish wtf: payments is crash looping (crash-loop, app/default/payments)",
-        "node": null
+        "message": "relish wtf: payments is crash looping (crash-loop, app/default/payments)"
       }
     ],
-    "release_notes": null,
     "verdict": "blocked"
   },
   "next": [
@@ -107,11 +99,9 @@ expression: rendered(&evidence(cluster))
   "ok": true,
   "relish": {
     "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
-    "dirty": null,
-    "source_digest": null,
     "version": "0.2.7"
   },
-  "schema": "relish.agent/v1",
+  "schema": "relish.agent/v2",
   "truncated": false,
   "warnings": []
 }
