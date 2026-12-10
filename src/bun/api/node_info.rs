@@ -240,7 +240,7 @@ pub(super) struct DiagnosticsQuery {
 /// CPU throttling is read from the metrics this node stored over the last
 /// `window_seconds` (#2847), not sampled live, so a peak that has ended
 /// still shows and the request doesn't wait. The window is 60 s to an
-/// hour; ten minutes is the default.
+/// hour; twenty minutes is the default, what `relish wtf` reads (#2880).
 pub(super) async fn diagnostics_handler(
     live_identity: Option<axum::Extension<crate::sesame::credentials::LiveNodeIdentity>>,
     renewal: Option<axum::Extension<crate::sesame::renewal_worker::RenewalMonitor>>,
@@ -480,6 +480,14 @@ pub(super) fn council_app_evidence(
                         .cloned()
                 }),
                 owner: spec.owner.clone(),
+                cpu_autoscale: crate::bun::diagnostics::CpuAutoscaleEvidence::for_spec(
+                    spec,
+                    desired
+                        .autoscale_overrides
+                        .iter()
+                        .find(|(app, _)| *app == app_id.to_string())
+                        .map(|(_, replicas)| *replicas),
+                ),
             },
         )
         .collect::<Vec<_>>();

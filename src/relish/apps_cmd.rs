@@ -659,6 +659,7 @@ mod tests {
             unschedulable: None,
             rollout_failed: None,
             volume_homes: Vec::new(),
+            cpu_autoscale: None,
         }
     }
 

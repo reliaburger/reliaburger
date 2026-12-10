@@ -671,7 +671,7 @@ fn describe_process(pid: u32) -> Option<String> {
 /// The children of every thread of `pid`: a Go program like runc starts
 /// processes from whichever thread it's on.
 #[cfg(target_os = "linux")]
-fn child_processes(pid: u32) -> Vec<u32> {
+pub(super) fn child_processes(pid: u32) -> Vec<u32> {
     let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return Vec::new();
     };

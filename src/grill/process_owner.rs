@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::file_lock::{FileLock, FileLockError};
 
 pub(crate) mod exec;
+mod missed_exit;
 
 const RECORD_LIMIT: u64 = 1024 * 1024;
 /// How long the owner waits for the execution gate to say whether its
@@ -469,6 +470,10 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
 
     let mut exit_code = None;
     let mut executions = Vec::new();
+    // A `runc exec` helper watches for runc missing its command's exit
+    // (#2881); see [`missed_exit`].
+    let watches_runc = helper && missed_exit::is_runc_exec(&record.command);
+    let mut watch = missed_exit::Watch::default();
     loop {
         // Clear the wake-ups before looking, so one that lands while the
         // loop looks stays pending and ends the next wait at once.
@@ -487,8 +492,31 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
             let _ = respond(connection, directory, record, &owned, &mut executions);
         })?;
         reap_orphans(owned.child.id(), &executions)?;
+        if watches_runc && exit_code.is_none() {
+            let runc = owned.child.id();
+            let children = missed_exit::children(runc);
+            if let missed_exit::Verdict::Missed { pid, exit_code } =
+                watch.look(&children, Instant::now())
+            {
+                eprintln!(
+                    "bun: runc {runc} missed the exit of its command {pid} (exit {exit_code}) \
+                     for {} s; killing runc and answering with that exit (#2881)",
+                    missed_exit::GRACE.as_secs()
+                );
+                // This unreaped child is our own runc, not a recovered PID.
+                match kill(Pid::from_raw(runc as i32), Signal::SIGKILL) {
+                    Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         if exit_code.is_none() {
             exit_code = observe_exit(owned.child.id())?;
+            // runc died of the kill above; the command's own exit is the
+            // exec's answer.
+            if let (Some(None), Some(code)) = (exit_code, watch.missed_exit()) {
+                exit_code = Some(Some(code));
+            }
         }
         for drain in &mut drains {
             drain.drain();
@@ -522,7 +550,16 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         let busy = exit_code.is_some() || !executions.is_empty() || exec::cancelled();
         let mut sources = vec![listener.as_fd(), wakeup.receiver.as_fd()];
         sources.extend(drains.iter().filter_map(exec::OutputDrain::source));
-        wait_for_any(&sources, if busy { BUSY_TICK } else { IDLE_WAIT })?;
+        // runc's command exiting wakes runc, not this owner, so a helper
+        // watching runc looks again on a tick of its own.
+        let wait = if busy {
+            BUSY_TICK
+        } else if watches_runc {
+            missed_exit::TICK
+        } else {
+            IDLE_WAIT
+        };
+        wait_for_any(&sources, wait)?;
     }
 }
 

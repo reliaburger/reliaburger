@@ -1053,7 +1053,7 @@ enum Rank {
     /// rollout failed.
     AppCause,
     /// What an app's failure looks like from outside: no backends, too
-    /// few replicas, an alert.
+    /// few replicas, an alert, CPU throttling.
     AppSymptom,
     /// A node that's gone or doesn't answer.
     Node,
@@ -1067,12 +1067,13 @@ enum Rank {
 /// The rank of the finding `id`.
 fn rank(id: &str) -> Rank {
     match id {
-        // A fault on an app, or an app that runs out of CPU, is why it
-        // misbehaves (#2842, #2847).
+        // A fault on an app is why it misbehaves (#2842).
         "crashloop" | "unschedulable" | "launch-failed" | "sidecar-refused" | "quota-blocked"
-        | "volume-home-away" | "rollout-failed" | "deploy-stuck" | "fault-on-app"
-        | "cpu-throttling" => Rank::AppCause,
-        "no-backends" | "under-replicated" | "alerts-firing" => Rank::AppSymptom,
+        | "volume-home-away" | "rollout-failed" | "deploy-stuck" | "fault-on-app" => Rank::AppCause,
+        // Throttling is what load looks like from outside, as an alert is
+        // (#2880): a warning that an app can be healthy under, so it never
+        // hides another finding's step, and a crash loop's step answers it.
+        "no-backends" | "under-replicated" | "alerts-firing" | "cpu-throttling" => Rank::AppSymptom,
         "node-dead" | "unreachable-nodes" => Rank::Node,
         "namespace-isolation"
         | "registry-needs-mtls"
@@ -1346,6 +1347,7 @@ mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }
     }
 
@@ -1734,22 +1736,33 @@ mod tests {
         );
     }
 
-    /// #2847: an app that runs out of CPU is why it has no backends, so its
-    /// throttling leads and `next` reads when it throttled.
+    /// #2880: throttling is a symptom, a warning an app can be healthy
+    /// under. A critical on the same app keeps its own step and leads;
+    /// throttling's step, when it throttled, follows.
     #[test]
-    fn throttling_leads_its_symptom_and_points_at_the_throttled_percent() {
+    fn throttling_follows_a_critical_on_its_app_and_points_at_the_throttled_percent() {
         let mut report = wtf::diagnose(&inputs());
         report.critical = vec![finding("no-backends", "app.web/default")];
         report.warnings = vec![finding("cpu-throttling", "app.web/default")];
         let runs = next_for(&report);
-        assert_eq!(
-            runs[0], "relish metrics web --name process_cpu_throttled_percent",
+        assert!(runs[0].starts_with("relish agent logs web"), "{runs:?}");
+        assert!(
+            runs.iter()
+                .any(|run| run == "relish metrics web --name process_cpu_throttled_percent"),
             "{runs:?}"
         );
+    }
+
+    /// #2880: a crash loop is why an app fails; its throttling gets no step
+    /// of its own.
+    #[test]
+    fn a_crash_loop_answers_its_apps_throttling() {
+        let mut report = wtf::diagnose(&inputs());
+        report.critical = vec![finding("crashloop", "app.web/default")];
+        report.warnings = vec![finding("cpu-throttling", "app.web/default")];
+        let runs = next_for(&report);
         assert!(
-            !runs
-                .iter()
-                .any(|run| run.starts_with("relish agent logs web")),
+            !runs.iter().any(|run| run.starts_with("relish metrics web")),
             "{runs:?}"
         );
     }
@@ -2577,6 +2590,7 @@ mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }
     }
 
