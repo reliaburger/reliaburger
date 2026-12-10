@@ -635,9 +635,10 @@ struct FaultDiskIoArgs {
 struct FaultCpuArgs {
     /// Target service name.
     target: String,
-    /// CPU consumption percentage (e.g. "50%").
+    /// Share of the service's CPU to take away (e.g. "50%" leaves it half).
     percentage: String,
-    /// Number of cores to stress.
+    /// Cores the percentage is counted from (default: as many as the
+    /// service has).
     #[arg(long)]
     cores: Option<u32>,
     /// Fault duration (default: 10m).
@@ -2734,7 +2735,7 @@ enum FaultAction {
         #[command(flatten)]
         targeting: reliaburger::relish::fault::FaultTargeting,
     },
-    /// Consume CPU in a service's cgroup.
+    /// Cap a service's CPU, so it gets less than it's entitled to.
     Cpu(Box<FaultCpuArgs>),
     /// Push memory usage toward a service's limit.
     Memory {
