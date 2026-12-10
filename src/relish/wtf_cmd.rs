@@ -8,7 +8,10 @@ use super::client::BunClient;
 use super::overrides::ContextOverrides;
 use super::wtf::checks::{CheckKind, check_for};
 use super::wtf::findings::{Unit, finding};
-use super::wtf::{WtfFinding, WtfOk, WtfReport, WtfUnknown, check_environment, collect, diagnose};
+use super::wtf::{
+    WtfFinding, WtfOk, WtfReport, WtfUnknown, check_environment, check_latency,
+    collect_with_latency, diagnose,
+};
 use super::{CommandOutcome, OutputFormat, RelishError};
 
 /// Arguments accepted by the diagnostic command body.
@@ -67,7 +70,9 @@ async fn run_checked(
     if args.watch {
         return run_watch(&args, client, overrides).await;
     }
-    let mut report = diagnose(&collect(client, args.app.as_deref()).await?);
+    let (inputs, latency) = collect_with_latency(client, args.app.as_deref()).await?;
+    let mut report = diagnose(&inputs);
+    check_latency(&mut report, &inputs, &latency);
     if let Some(overrides) = overrides {
         check_environment(&mut report, overrides);
     }
@@ -114,11 +119,12 @@ async fn run_watch(
                 signal?;
                 return Ok(last_outcome);
             }
-            collected = collect(client, args.app.as_deref()) => collected,
+            collected = collect_with_latency(client, args.app.as_deref()) => collected,
         };
         let report = match collected {
-            Ok(inputs) => {
+            Ok((inputs, latency)) => {
                 let mut report = diagnose(&inputs);
+                check_latency(&mut report, &inputs, &latency);
                 if let Some(overrides) = overrides {
                     check_environment(&mut report, overrides);
                 }

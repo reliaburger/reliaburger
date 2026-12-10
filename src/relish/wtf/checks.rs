@@ -322,6 +322,18 @@ pub const CHECKS: &[CheckKind] = &[
         docs: "07_diagnostics.md#every-finding",
         manual: "diagnostics",
     },
+    CheckKind {
+        id: "latency",
+        findings: &["latency-knee"],
+        sources: &["latency"],
+        tests: "Reads each instance's stored latency histogram over the last 20 minutes, \
+                adds them up per app minute by minute, and groups the minutes into five \
+                rate bands. A busiest band of 3 minutes or more whose p99 is 3 times the \
+                quieter half's, twice what the extra load explains and at least 100 ms is \
+                a warning: latency takes off at that rate.",
+        docs: "07_diagnostics.md#every-finding",
+        manual: "diagnostics",
+    },
 ];
 
 /// The check an OK row, finding id or UNKNOWN source belongs to.

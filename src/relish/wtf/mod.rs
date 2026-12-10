@@ -11,18 +11,18 @@ mod diagnose;
 pub mod findings;
 mod model;
 
-pub use collect::collect;
 pub(crate) use collect::node_client;
-pub use diagnose::{check_environment, diagnose};
+pub use collect::{collect, collect_with_latency};
+pub use diagnose::{check_environment, check_latency, diagnose};
 pub use model::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation, CauseRelation,
     CertificateObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,
     CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
     FaultObservation, GitOpsObservation, ImageCollectionObservation, IsolationObservation,
-    LaunchFailureObservation, LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
-    NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
-    ServiceObservation, TokenObservation, WtfCause, WtfFinding, WtfInputs, WtfOk, WtfReport,
-    WtfSummary, WtfUnknown,
+    LatencyObservation, LaunchFailureObservation, LogObservation, NodeGitOpsDifference,
+    NodeGitOpsUnreadable, NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation,
+    RestartObservation, ServiceObservation, TokenObservation, WtfCause, WtfFinding, WtfInputs,
+    WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };
 
 /// Current serialised `wtf` report contract.

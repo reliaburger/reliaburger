@@ -19,10 +19,10 @@ use super::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation,
     CertificateObservation, ClusterEvidence, CouncilObservation, CpuThrottleObservation,
     DeployObservation, DiskObservation, Evidence, ExportHoldObservation, FaultObservation,
-    GitOpsObservation, ImageCollectionObservation, IsolationObservation, LaunchFailureObservation,
-    LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
-    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
-    TokenObservation, WtfInputs,
+    GitOpsObservation, ImageCollectionObservation, IsolationObservation, LatencyObservation,
+    LaunchFailureObservation, LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
+    NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
+    ServiceObservation, TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,6 +53,7 @@ struct LocalEvidenceSet {
     export_holds: Evidence<Vec<ExportHoldObservation>>,
     image_collection: Evidence<Vec<ImageCollectionObservation>>,
     cpu_throttling: Evidence<Vec<CpuThrottleObservation>>,
+    latency: Evidence<Vec<LatencyObservation>>,
     certificates: Evidence<Vec<CertificateObservation>>,
 }
 
@@ -137,6 +138,17 @@ async fn entry_health(client: &BunClient) -> Result<(), RelishError> {
 /// Failure of one node or subsystem becomes typed evidence. The function only
 /// returns an error when the entry Bun agent itself cannot be reached.
 pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs, RelishError> {
+    collect_with_latency(client, app)
+        .await
+        .map(|(inputs, _)| inputs)
+}
+
+/// [`collect`], plus each instance's stored latency histogram from the
+/// same per-node diagnostics, for [`super::check_latency`] (#2849).
+pub async fn collect_with_latency(
+    client: &BunClient,
+    app: Option<&str>,
+) -> Result<(WtfInputs, Evidence<Vec<LatencyObservation>>), RelishError> {
     entry_health(client).await?;
 
     let (nodes_result, capabilities_result) = tokio::join!(
@@ -264,7 +276,7 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
         Evidence::available(collected_at, Vec::new())
     };
 
-    Ok(WtfInputs {
+    let inputs = WtfInputs {
         cluster_name,
         collected_at,
         app: app.map(str::to_string),
@@ -293,7 +305,8 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
             cpu_throttling: local.cpu_throttling,
             recent_logs,
         },
-    })
+    };
+    Ok((inputs, local.latency))
 }
 
 async fn collect_node(endpoint: &NodeEndpoint) -> NodeCollection {
@@ -865,6 +878,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
     let mut export_holds = EvidenceBuilder::default();
     let mut image_collection = EvidenceBuilder::default();
     let mut cpu = EvidenceBuilder::default();
+    let mut latency = EvidenceBuilder::default();
     let mut certificates = EvidenceBuilder::default();
     for node in collected {
         let snapshot = match &node.diagnostics {
@@ -875,6 +889,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                 export_holds.unavailable(reason.clone());
                 image_collection.unavailable(reason.clone());
                 cpu.unavailable(reason.clone());
+                latency.unavailable(reason.clone());
                 certificates.unavailable(reason);
                 continue;
             }
@@ -928,6 +943,17 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                 minutes: item.minutes.clone(),
             }
         });
+        append_diagnostic_source(&snapshot.latency, &node.node_id, &mut latency, |item| {
+            LatencyObservation {
+                app: item.app.clone(),
+                namespace: item.namespace.clone(),
+                instance: item.instance.clone(),
+                node: node.node_id.clone(),
+                metric: item.metric.clone(),
+                bounds: item.bounds.clone(),
+                minutes: item.minutes.clone(),
+            }
+        });
         append_diagnostic_source(
             &snapshot.certificates,
             &node.node_id,
@@ -949,6 +975,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
         export_holds: export_holds.finish(observed_at),
         image_collection: image_collection.finish(observed_at),
         cpu_throttling: cpu.finish(observed_at),
+        latency: latency.finish(observed_at),
         certificates: certificates.finish(observed_at),
     }
 }
@@ -1478,6 +1505,20 @@ mod tests {
                     minutes: Vec::new(),
                 }],
             },
+            latency: DiagnosticSource::Available {
+                observed_at: 10,
+                value: vec![crate::bun::diagnostics::LatencyEvidence {
+                    app: "api".to_string(),
+                    namespace: "default".to_string(),
+                    instance: "default__api-0".to_string(),
+                    metric: "http_request_duration_seconds".to_string(),
+                    bounds: vec!["0.1".to_string(), "+Inf".to_string()],
+                    minutes: vec![crate::bun::diagnostics::LatencyMinute {
+                        minute: 0,
+                        counts: vec![30.0, 40.0],
+                    }],
+                }],
+            },
             certificates: DiagnosticSource::Degraded {
                 observed_at: 10,
                 value: vec![PublicCertificateMetadata {
@@ -1553,6 +1594,13 @@ mod tests {
         );
         assert_eq!(throttling.node, "node-1");
         assert_eq!(throttling.cpu_limit_millicores, Some(250));
+        // #2849: and each instance's latency minutes, with its node.
+        let latency = &evidence.latency.value().unwrap()[0];
+        assert_eq!(
+            (latency.node.as_str(), latency.metric.as_str()),
+            ("node-1", "http_request_duration_seconds")
+        );
+        assert_eq!(latency.minutes[0].counts, vec![30.0, 40.0]);
         assert!(matches!(evidence.certificates, Evidence::Degraded { .. }));
     }
 

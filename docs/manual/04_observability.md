@@ -353,18 +353,20 @@ relish metrics web                           # every metric, one number each
 relish metrics web --name http_requests_total   # per instance, with a trend
 relish metrics web --name http_request_duration_seconds --since 1h
 relish metrics web --name http_request_duration_seconds --quantile 0.999
+relish metrics web --by-load                 # latency by request rate
 ```
 
 ```text
 METRIC                         TYPE       SERIES  INSTANCES  VALUE
-http_request_duration_seconds  histogram       2          2  mean 11.9ms  p50 52.5ms  p95 99.8ms  p99 500.0ms
+http_request_duration_seconds  histogram       2          2  mean 11.9ms  p50 52.5ms  p95 99.8ms  p99 500.0ms  at 8.40/s
 http_requests_total            counter         4          2  8.40/s
 up                             gauge           2          2  2
 ```
 
 A counter (`_total`) shows its per-second rate, a histogram its mean
-observation and its p50, p95 and p99, anything else its latest value, each
-added up across instances. With `--name` you get one line per instance, a
+observation, its p50, p95 and p99 and the rate it observed at (for a latency
+histogram, the request rate), anything else its latest value, each added up
+across instances. With `--name` you get one line per instance, a
 rate for counters and a sparkline; a histogram named by its base shows mean
 latency and the percentiles per instance, over the whole `--since` window,
 with a sparkline of the mean. `--quantile` picks other percentiles, from 0 to
@@ -389,6 +391,45 @@ chart endpoint draws any percentile:
 `X`'s p99 per instance for each scrape interval.
 Axes and legends pick a readable unit (`12 MiB`, `300 µs`, `1.5k req/s`),
 and the legend shows each line's newest value until you hover over a point.
+The requests chart sits beside the p99 chart, over the same fifteen minutes,
+so a p99 that climbs with the traffic reads straight across. An app with no
+request counter gets its rate from the latency histogram's `_count`.
+
+#### Latency against load
+
+"Slow at peak" asks a question about two series at once: at what request
+rate does p99 take off? `--by-load` answers it in one table. It cuts the
+window into whole minutes, groups them into five request-rate bands of equal
+width from the quietest minute to the busiest, and shows each band's p50 and
+p99:
+
+```sh
+relish metrics web --by-load --since 1h
+```
+
+```text
+default/web http_request_duration_seconds by request rate (last 1h, 59 whole minutes)
+REQ/S        MINUTES   REQUESTS        P50        P99
+5.00-12.00        22      11400     12.5ms     24.8ms
+12.00-19.00       14      12600     12.5ms     24.8ms
+19.00-26.00       12      16200     13.1ms     48.2ms
+26.00-33.00        0          0          -          -
+33.00-40.00       11      26400    550.0ms    991.0ms
+```
+
+Here p99 is flat up to about 26 req/s and forty times worse at 33 req/s and
+up: that's the knee. An empty band shows `-`, since nothing ran at that rate.
+Both the rate and the percentiles come from the app's latency histogram
+(`http_request_duration_seconds`, or the first histogram whose name says
+duration or latency): its `+Inf` bucket counts every request it timed, so the
+rate is exactly the traffic the latency describes. `--name` picks another
+histogram, `--quantile` other percentiles, and `-o json` carries each band's
+`low`, `high`, `minutes`, `requests` and `quantiles`. The minute the window
+opens in and the one still running are left out, because they hold only part
+of a minute's requests.
+
+`relish wtf` looks for the same knee over the last twenty minutes; see
+`latency-knee` in [Diagnostics](07_diagnostics.md#every-finding).
 
 A scrape takes at most an 8 MiB response and 20,000 samples; one over either
 limit fails whole, so nothing from it is stored, `up` is 0 for that instance

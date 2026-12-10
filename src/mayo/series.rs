@@ -30,6 +30,49 @@ pub const NODE_LABEL: &str = "node";
 /// rate(process_cpu_periods_total)`. Never stored; computed when asked.
 pub const CPU_THROTTLED_PERCENT: &str = "process_cpu_throttled_percent";
 
+/// Counters and histograms that belong to the runtime or client library
+/// rather than the app's own work, so they never stand in for "requests"
+/// or "latency".
+pub const RUNTIME_METRIC_PREFIXES: [&str; 3] = ["go_", "process_", "promhttp_"];
+
+/// The latency histogram the Prometheus client libraries' HTTP middleware
+/// exports, preferred over any other.
+pub const PREFERRED_LATENCY_HISTOGRAM: &str = "http_request_duration_seconds";
+
+/// The histogram base name that best reads as latency among `bases`:
+/// [`PREFERRED_LATENCY_HISTOGRAM`] if present, else the first of the
+/// app's own whose name says duration or latency.
+pub fn pick_latency_histogram<'a>(bases: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
+    let own = |base: &&str| {
+        !RUNTIME_METRIC_PREFIXES
+            .iter()
+            .any(|prefix| base.starts_with(prefix))
+    };
+    bases
+        .clone()
+        .filter(own)
+        .find(|base| *base == PREFERRED_LATENCY_HISTOGRAM)
+        .or_else(|| {
+            bases
+                .filter(own)
+                .find(|base| base.contains("duration") || base.contains("latency"))
+        })
+}
+
+/// The histogram that best reads as latency among an app's metric
+/// `names` ([`pick_latency_histogram`]), by its base name; its `_sum` and
+/// `_count` must both exist.
+pub fn latency_histogram(names: &[String]) -> Option<&str> {
+    let histograms = names.iter().filter_map(|name| {
+        let base = name.strip_suffix("_count")?;
+        names
+            .iter()
+            .any(|other| other.strip_suffix("_sum") == Some(base))
+            .then_some(base)
+    });
+    pick_latency_histogram(histograms)
+}
+
 /// One instance's view of one metric.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InstanceSeries {
@@ -400,7 +443,7 @@ pub fn quantile_label(q: f64) -> String {
 }
 
 /// A bucket's `le` label as a number, `+Inf` included.
-fn parse_bound(le: &str) -> Option<f64> {
+pub fn parse_bound(le: &str) -> Option<f64> {
     match le {
         "+Inf" | "Inf" | "inf" | "+inf" => Some(f64::INFINITY),
         _ => le.parse::<f64>().ok().filter(|bound| bound.is_finite()),
@@ -433,16 +476,14 @@ fn increases(points: &[Point]) -> Vec<Point> {
         .windows(2)
         .filter_map(|pair| {
             let [(before_at, before), (at, value)] = [pair[0], pair[1]];
-            (at > before_at).then(|| {
-                (
-                    at,
-                    if value >= before {
-                        value - before
-                    } else {
-                        value
-                    },
-                )
-            })
+            (at > before_at).then_some((
+                at,
+                if value >= before {
+                    value - before
+                } else {
+                    value
+                },
+            ))
         })
         .collect()
 }

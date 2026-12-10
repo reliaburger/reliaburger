@@ -10,6 +10,7 @@ use super::dashboard::escape_html;
 use super::fragments::render_instance_table_fragment;
 use super::types::{AppDetailData, ChartConfig, SafeEnvValue};
 use super::units::ChartUnit;
+use crate::mayo::series;
 
 /// Shared HTML head included by all Brioche pages.
 pub(crate) fn render_head(title: &str) -> String {
@@ -149,10 +150,6 @@ pub fn render_app_detail(data: &AppDetailData) -> String {
 /// How far back the app page's charts reach, in seconds.
 const APP_CHART_RANGE_SECS: u64 = 15 * 60;
 
-/// Counters that belong to the runtime or client library rather than the
-/// app's own work, so they never stand in for "requests".
-const RUNTIME_METRIC_PREFIXES: [&str; 3] = ["go_", "process_", "promhttp_"];
-
 /// The charts on an app's page.
 ///
 /// CPU, memory and CPU throttling always, one line per instance. When the app's own
@@ -160,6 +157,9 @@ const RUNTIME_METRIC_PREFIXES: [&str; 3] = ["go_", "process_", "promhttp_"];
 /// from its request counter and a mean latency chart from its duration
 /// histogram, when it has them, plus a p99 latency chart when that
 /// histogram has buckets (#2848): the tail is where latency problems show.
+/// With a p99 chart, the requests chart sits beside it on one row (#2849),
+/// and an app with no request counter gets its rate from the histogram's
+/// `_count`.
 pub fn app_charts(app: &str, namespace: &str, scraped_names: &[String]) -> Vec<ChartConfig> {
     let chart = |name: &str, kind: &str, title: &str, unit: ChartUnit| ChartConfig {
         endpoint: format!("/v1/metrics/app/{app}/{namespace}/chart?name={name}&kind={kind}"),
@@ -194,40 +194,46 @@ pub fn app_charts(app: &str, namespace: &str, scraped_names: &[String]) -> Vec<C
             ChartUnit::Percent,
         ),
     ];
-    if let Some(counter) = request_counter(scraped_names) {
-        charts.push(chart(
-            counter,
-            "rate",
-            "Requests/s",
-            ChartUnit::RequestsPerSecond,
-        ));
-    }
-    if let Some(histogram) = latency_histogram(scraped_names) {
-        // Prometheus convention puts the base unit last in the name. A
-        // histogram in anything but seconds reads as a plain number rather
-        // than a duration off by a factor of a thousand.
-        let unit = if histogram.ends_with("_seconds") {
-            ChartUnit::Seconds
-        } else {
-            ChartUnit::Number
-        };
-        charts.push(chart(histogram, "mean", "Mean Latency", unit));
-        let bucket = format!("{histogram}_bucket");
-        if scraped_names.iter().any(|name| *name == bucket) {
-            charts.push(chart(histogram, "quantile&q=0.99", "p99 Latency", unit));
-        }
+    let histogram = series::latency_histogram(scraped_names);
+    let requests = request_counter(scraped_names, histogram)
+        .map(|counter| chart(&counter, "rate", "Requests/s", ChartUnit::RequestsPerSecond));
+    let Some(histogram) = histogram else {
+        charts.extend(requests);
+        return charts;
+    };
+    // Prometheus convention puts the base unit last in the name. A
+    // histogram in anything but seconds reads as a plain number rather
+    // than a duration off by a factor of a thousand.
+    let unit = if histogram.ends_with("_seconds") {
+        ChartUnit::Seconds
+    } else {
+        ChartUnit::Number
+    };
+    let mean = chart(histogram, "mean", "Mean Latency", unit);
+    let bucket = format!("{histogram}_bucket");
+    if scraped_names.contains(&bucket) {
+        // The request rate and p99 share a row, over the same fifteen
+        // minutes, so a p99 that climbs with the traffic reads straight
+        // across (#2849). The page lays charts out two to a row.
+        charts.push(mean);
+        charts.extend(requests);
+        charts.push(chart(histogram, "quantile&q=0.99", "p99 Latency", unit));
+    } else {
+        charts.extend(requests);
+        charts.push(mean);
     }
     charts
 }
 
 /// The counter that best reads as "requests served": `http_requests_total`
-/// if the app has it, then any `*_requests_total`, then the first other
+/// if the app has it, then any `*_requests_total`, then the latency
+/// histogram's `_count` (every request it timed), then the first other
 /// counter of the app's own.
-fn request_counter(names: &[String]) -> Option<&str> {
+fn request_counter(names: &[String], latency_histogram: Option<&str>) -> Option<String> {
     let own_counters = || {
         names.iter().map(String::as_str).filter(|name| {
             name.ends_with("_total")
-                && !RUNTIME_METRIC_PREFIXES
+                && !series::RUNTIME_METRIC_PREFIXES
                     .iter()
                     .any(|prefix| name.starts_with(prefix))
         })
@@ -235,28 +241,9 @@ fn request_counter(names: &[String]) -> Option<&str> {
     own_counters()
         .find(|name| *name == "http_requests_total")
         .or_else(|| own_counters().find(|name| name.ends_with("_requests_total")))
-        .or_else(|| own_counters().next())
-}
-
-/// The histogram that best reads as latency: `http_request_duration_seconds`
-/// if present, else the first one whose name says duration or latency.
-/// Returned by its base name; its `_sum` and `_count` must both exist.
-fn latency_histogram(names: &[String]) -> Option<&str> {
-    let histograms = || {
-        names.iter().filter_map(|name| {
-            let base = name.strip_suffix("_count")?;
-            let own = !RUNTIME_METRIC_PREFIXES
-                .iter()
-                .any(|prefix| base.starts_with(prefix));
-            let has_sum = names
-                .iter()
-                .any(|other| other.strip_suffix("_sum") == Some(base));
-            (own && has_sum).then_some(base)
-        })
-    };
-    histograms()
-        .find(|base| *base == "http_request_duration_seconds")
-        .or_else(|| histograms().find(|base| base.contains("duration") || base.contains("latency")))
+        .map(str::to_string)
+        .or_else(|| latency_histogram.map(|base| format!("{base}_count")))
+        .or_else(|| own_counters().next().map(str::to_string))
 }
 
 /// Render a chart container with `data-chart-config` for client-side init.
@@ -534,18 +521,18 @@ mod tests {
                 "CPU Usage",
                 "Memory Usage",
                 "CPU Throttled",
-                "Requests/s",
                 "Mean Latency",
+                "Requests/s",
                 "p99 Latency"
             ]
         );
         assert!(
-            charts[3]
+            charts[4]
                 .endpoint
                 .ends_with("name=http_requests_total&kind=rate")
         );
         assert!(
-            charts[4]
+            charts[3]
                 .endpoint
                 .ends_with("name=http_request_duration_seconds&kind=mean")
         );
@@ -561,11 +548,41 @@ mod tests {
                 ChartUnit::Percent,
                 ChartUnit::Bytes,
                 ChartUnit::Percent,
-                ChartUnit::RequestsPerSecond,
                 ChartUnit::Seconds,
+                ChartUnit::RequestsPerSecond,
                 ChartUnit::Seconds
             ]
         );
+    }
+
+    /// #2849: the request rate sits beside p99 on one row, over the same
+    /// range, and an app that counts its requests only in its latency
+    /// histogram gets the rate from the histogram's `_count`.
+    #[test]
+    fn the_request_rate_sits_beside_p99_even_without_a_request_counter() {
+        let charts = app_charts(
+            "web",
+            "default",
+            &names(&[
+                "http_request_duration_seconds_bucket",
+                "http_request_duration_seconds_count",
+                "http_request_duration_seconds_sum",
+                "jobs_done_total",
+            ]),
+        );
+        let titles: Vec<&str> = charts.iter().map(|c| c.title.as_str()).collect();
+        let requests = titles.iter().position(|t| *t == "Requests/s").unwrap();
+        let p99 = titles.iter().position(|t| *t == "p99 Latency").unwrap();
+        // Two charts to a row: the pair starts a row.
+        assert_eq!((requests % 2, p99), (0, requests + 1), "{titles:?}");
+        assert!(
+            charts[requests]
+                .endpoint
+                .ends_with("name=http_request_duration_seconds_count&kind=rate"),
+            "{}",
+            charts[requests].endpoint
+        );
+        assert_eq!(charts[requests].range_secs, charts[p99].range_secs);
     }
 
     #[test]

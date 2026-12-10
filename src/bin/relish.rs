@@ -448,6 +448,11 @@ struct MetricsOptions {
     /// Repeat for several; the default is p50, p95 and p99.
     #[arg(long = "quantile", value_name = "Q", value_parser = reliaburger::relish::metrics_cmd::parse_quantile)]
     quantile: Vec<f64>,
+    /// Latency against load: the window's whole minutes grouped by request
+    /// rate, with p50 and p99 for each rate band, from the app's latency
+    /// histogram (or the one `--name` names).
+    #[arg(long)]
+    by_load: bool,
 }
 
 // `relish init`, boxed to keep the generated `Command` parser
@@ -2953,6 +2958,7 @@ async fn main() -> ExitCode {
                 ref name,
                 ref since,
                 ref quantile,
+                by_load,
             } = *options;
             reliaburger::relish::metrics_cmd::metrics(
                 app,
@@ -2960,6 +2966,7 @@ async fn main() -> ExitCode {
                 name.as_deref(),
                 since,
                 quantile,
+                by_load,
                 cli.output,
             )
             .await
@@ -7680,6 +7687,12 @@ mod tests {
                     && options.namespace == "default"
                     && options.name.is_none()
                     && options.since == "15m"
+                    && !options.by_load
+        ));
+        let cli = parse(&["relish", "metrics", "web", "--by-load"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Metrics(ref options) if options.by_load
         ));
         let cli = parse(&[
             "relish",

@@ -210,12 +210,22 @@ async fn test_setup_with_metrics(
     test_setup_with_timed_metrics(&timed).await
 }
 
+/// One stored sample: `(name, app label, instance, extra labels, time, value)`.
+type LabelledSample<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a [(&'a str, &'a str)],
+    u64,
+    f64,
+);
+
 /// Like [`test_setup_with_metrics`], with an explicit instance label
 /// and timestamp per sample: `(name, app label, instance, time, value)`.
 async fn test_setup_with_timed_metrics(
     samples: &[(&str, &str, &str, u64, f64)],
 ) -> (Router, CancellationToken, tempfile::TempDir) {
-    let labelled: Vec<(&str, &str, &str, &[(&str, &str)], u64, f64)> = samples
+    let labelled: Vec<LabelledSample<'_>> = samples
         .iter()
         .map(|(name, app, instance, at, value)| (*name, *app, *instance, &[][..], *at, *value))
         .collect();
@@ -225,7 +235,7 @@ async fn test_setup_with_timed_metrics(
 /// [`test_setup_with_timed_metrics`], with extra labels per sample (a
 /// histogram bucket's `le`, say).
 async fn test_setup_with_labelled_metrics(
-    samples: &[(&str, &str, &str, &[(&str, &str)], u64, f64)],
+    samples: &[LabelledSample<'_>],
 ) -> (Router, CancellationToken, tempfile::TempDir) {
     use crate::mayo::types::{MetricKey, Sample};
 
@@ -11282,7 +11292,7 @@ async fn the_chart_endpoint_draws_a_histogram_as_mean_latency() {
 #[tokio::test]
 async fn the_chart_endpoint_draws_a_histogram_quantile_from_its_buckets() {
     let now = crate::mayo::types::Sample::now(0.0).timestamp;
-    let mut samples: Vec<(&str, &str, &str, &[(&str, &str)], u64, f64)> = Vec::new();
+    let mut samples: Vec<LabelledSample<'_>> = Vec::new();
     for (le, before, after) in [
         (&[("le", "0.1")][..], 10.0, 100.0),
         (&[("le", "0.5")][..], 10.0, 109.0),
@@ -11339,6 +11349,58 @@ async fn the_chart_endpoint_draws_a_histogram_quantile_from_its_buckets() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
     }
+    shutdown.cancel();
+}
+
+/// #2849: `/v1/diagnostics` sends each instance's latency histogram
+/// minute by minute, the app's latency histogram only, with its bounds as
+/// `le` labels (JSON has no infinity), for `relish wtf`'s knee finding.
+#[tokio::test]
+async fn diagnostics_carry_each_instances_latency_minutes() {
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let mut samples: Vec<LabelledSample<'_>> = Vec::new();
+    for (labels, before, after) in [
+        (&[("namespace", "default"), ("le", "0.1")][..], 10.0, 90.0),
+        (&[("namespace", "default"), ("le", "+Inf")][..], 10.0, 110.0),
+    ] {
+        for (name, at, value) in [
+            ("http_request_duration_seconds_bucket", now - 70, before),
+            ("http_request_duration_seconds_bucket", now - 10, after),
+            // A histogram that isn't latency stays out.
+            ("payload_bytes_bucket", now - 70, before),
+            ("payload_bytes_bucket", now - 10, after),
+        ] {
+            samples.push((name, "default/web", "web-0", labels, at, value));
+        }
+    }
+    let (app, shutdown, _dir) = test_setup_with_labelled_metrics(&samples).await;
+    let (status, body) = get(app, "/v1/diagnostics").await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot: crate::bun::diagnostics::LocalDiagnosticSnapshot =
+        serde_json::from_slice(&body).unwrap();
+    let latency = snapshot.latency.value().expect("latency is available");
+    assert_eq!(latency.len(), 1, "{latency:?}");
+    let web = &latency[0];
+    assert_eq!(
+        (
+            web.app.as_str(),
+            web.namespace.as_str(),
+            web.instance.as_str()
+        ),
+        ("web", "default", "web-0")
+    );
+    assert_eq!(web.metric, "http_request_duration_seconds");
+    assert_eq!(web.bounds, vec!["0.1", "+Inf"]);
+    // The rise from one sample to the next: 80 fast requests of 100.
+    let counts: Vec<f64> = web.minutes.iter().map(|minute| minute.counts[1]).collect();
+    assert_eq!(counts.iter().sum::<f64>(), 100.0, "{web:?}");
+    assert_eq!(
+        web.minutes
+            .iter()
+            .map(|minute| minute.counts[0])
+            .sum::<f64>(),
+        80.0
+    );
     shutdown.cancel();
 }
 

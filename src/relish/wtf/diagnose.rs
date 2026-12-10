@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use super::WTF_SCHEMA_VERSION;
 use super::model::{
     ApplicationEvidence, BuildObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,
-    CpuThrottleObservation, DeployObservation, Evidence, FaultObservation, LogObservation,
-    ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary,
-    WtfUnknown,
+    CpuThrottleObservation, DeployObservation, Evidence, FaultObservation, LatencyObservation,
+    LogObservation, ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk,
+    WtfReport, WtfSummary, WtfUnknown,
 };
 
 // The thresholds live beside the finding ids they decide, so `relish agent
@@ -14,8 +14,11 @@ use super::findings::{
     BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS, CPU_THROTTLING_HOLD_SECONDS,
     CPU_THROTTLING_MIN_PERIODS, CPU_THROTTLING_RATE_SECONDS, CPU_THROTTLING_WARNING_PERCENT,
     CRASHLOOP_RESTARTS, CRASHLOOP_WINDOW_SECONDS, DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT,
-    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS,
+    LATENCY_KNEE_FLOOR_MILLISECONDS, LATENCY_KNEE_LOAD_MULTIPLE, LATENCY_KNEE_MIN_LOAD_PERCENT,
+    LATENCY_KNEE_MIN_MINUTES, LATENCY_KNEE_MIN_REQUESTS, LATENCY_KNEE_RATIO,
+    LATENCY_KNEE_WINDOW_SECONDS, RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS,
 };
+use crate::mayo::load::{self, LoadMinute};
 
 /// Diagnose a cluster from an immutable evidence snapshot.
 ///
@@ -1837,6 +1840,260 @@ fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// Where an app's latency took off (#2849): its busiest rate band against
+/// the quieter half of its minutes.
+#[derive(Debug, Clone, PartialEq)]
+struct LatencyKnee {
+    /// The busiest band's rates, requests per second.
+    top_low: f64,
+    top_high: f64,
+    /// Whole minutes in the busiest band.
+    top_minutes: usize,
+    /// p99 of every request in the busiest band.
+    top_p99: f64,
+    /// Mean rate of the quieter half of the minutes.
+    base_rate: f64,
+    /// p99 of every request in the quieter half.
+    base_p99: f64,
+}
+
+/// p99 below which the busiest band isn't judged, in the histogram's own
+/// unit by its name; `None` for a histogram in neither seconds nor
+/// milliseconds, which isn't judged at all.
+fn latency_floor(metric: &str) -> Option<f64> {
+    let floor = LATENCY_KNEE_FLOOR_MILLISECONDS as f64;
+    if metric.ends_with("_seconds") {
+        Some(floor / 1000.0)
+    } else if metric.ends_with("_milliseconds") || metric.ends_with("_ms") {
+        Some(floor)
+    } else {
+        None
+    }
+}
+
+/// A knee in `minutes` of one app's latency histogram, or `None`.
+///
+/// The minutes that saw requests are grouped into [`load::LOAD_BANDS`]
+/// rate bands of equal width, and the busiest band, which must hold
+/// [`LATENCY_KNEE_MIN_MINUTES`], is compared with the quieter half of the
+/// minutes (those below the median rate, outside the busiest band). It's
+/// a knee when the busiest band's rate is at least
+/// [`LATENCY_KNEE_MIN_LOAD_PERCENT`] of the quieter half's, its p99 is at
+/// least `floor` and [`LATENCY_KNEE_RATIO`] times the quieter half's, and
+/// p99 rose at least [`LATENCY_KNEE_LOAD_MULTIPLE`] times as much as the
+/// rate did: a steady load has one band and no knee, and latency that
+/// grows in step with load is a capacity trend, not a knee.
+fn latency_knee(minutes: &[LoadMinute], floor: f64) -> Option<LatencyKnee> {
+    let bands = load::band_members(minutes, load::LOAD_BANDS);
+    if bands.len() < 2 {
+        return None;
+    }
+    let top = bands.last()?;
+    if top.len() < LATENCY_KNEE_MIN_MINUTES {
+        return None;
+    }
+    let top_low = top
+        .iter()
+        .map(|minute| minute.requests_per_second())
+        .reduce(f64::min)?;
+    let top_high = top
+        .iter()
+        .map(|minute| minute.requests_per_second())
+        .reduce(f64::max)?;
+    let mut busy: Vec<&LoadMinute> = bands.iter().flatten().copied().collect();
+    busy.sort_by(|left, right| {
+        left.requests_per_second()
+            .total_cmp(&right.requests_per_second())
+    });
+    let base: Vec<&LoadMinute> = busy[..busy.len() / 2]
+        .iter()
+        .copied()
+        .filter(|minute| minute.requests_per_second() < top_low)
+        .collect();
+    let top_buckets = load::merged(top);
+    let base_buckets = load::merged(&base);
+    let enough = |buckets: &[crate::mayo::series::Bucket]| {
+        load::observations(buckets) >= LATENCY_KNEE_MIN_REQUESTS as f64
+    };
+    if base.len() < LATENCY_KNEE_MIN_MINUTES || !enough(&top_buckets) || !enough(&base_buckets) {
+        return None;
+    }
+    let top_rate = load::mean_rate(top);
+    let base_rate = load::mean_rate(&base);
+    if top_rate * 100.0 < base_rate * LATENCY_KNEE_MIN_LOAD_PERCENT as f64 {
+        return None;
+    }
+    let top_p99 = crate::mayo::series::histogram_quantile(0.99, &top_buckets)?;
+    let base_p99 = crate::mayo::series::histogram_quantile(0.99, &base_buckets)?;
+    if top_p99 < floor {
+        return None;
+    }
+    // A base p99 of zero (every request in a bucket bounded at zero) makes
+    // any slower top a knee.
+    let latency_rise = if base_p99 > 0.0 {
+        top_p99 / base_p99
+    } else {
+        f64::INFINITY
+    };
+    let load_rise = top_rate / base_rate;
+    if latency_rise < LATENCY_KNEE_RATIO as f64
+        || latency_rise < LATENCY_KNEE_LOAD_MULTIPLE as f64 * load_rise
+    {
+        return None;
+    }
+    Some(LatencyKnee {
+        top_low,
+        top_high,
+        top_minutes: top.len(),
+        top_p99,
+        base_rate,
+        base_p99,
+    })
+}
+
+/// The `latency` check (#2849): latency that rises with load. Each app's
+/// stored latency histogram over the last twenty minutes, its instances
+/// added up minute by minute, is judged by [`latency_knee`]. A warning at
+/// most: a slow peak hurts, but an app that answers slowly still answers,
+/// and when it stops, its health checks and alerts are findings of their
+/// own.
+///
+/// `relish wtf` collects the histograms with the rest of each node's
+/// diagnostics ([`super::collect_with_latency`]) and adds this check to
+/// the report [`diagnose`] made, as it adds [`check_environment`]. They
+/// travel beside [`WtfInputs`] rather than in it so the evidence shape
+/// that agent tools build stays as it is.
+pub fn check_latency(
+    report: &mut WtfReport,
+    inputs: &WtfInputs,
+    latency: &Evidence<Vec<LatencyObservation>>,
+) {
+    let resource = inputs
+        .app
+        .as_deref()
+        .map_or_else(|| "cluster".to_string(), |name| format!("app.{name}"));
+    record_unknown("latency", latency, &resource, report);
+    check_latency_knee(inputs, latency, report);
+    finish(report);
+}
+
+fn check_latency_knee(
+    inputs: &WtfInputs,
+    latency: &Evidence<Vec<LatencyObservation>>,
+    report: &mut WtfReport,
+) {
+    let Some(observations) = latency.value() else {
+        return;
+    };
+    let mut apps: BTreeMap<(&str, &str), Vec<&LatencyObservation>> = BTreeMap::new();
+    for observation in observations
+        .iter()
+        .filter(|item| app_matches(inputs.app.as_deref(), &item.app))
+    {
+        apps.entry((observation.app.as_str(), observation.namespace.as_str()))
+            .or_default()
+            .push(observation);
+    }
+    let start = inputs
+        .collected_at
+        .saturating_sub(LATENCY_KNEE_WINDOW_SECONDS);
+    let window = crate::bun::summary::verdict::span(LATENCY_KNEE_WINDOW_SECONDS * 1000);
+    let mut judged = 0;
+    let mut found = false;
+    for ((app, namespace), instances) in apps {
+        // Every instance of an app exports the same histogram; one that
+        // doesn't (mid-deploy) is left out rather than mixed in.
+        let metric = instances[0].metric.as_str();
+        let Some(floor) = latency_floor(metric) else {
+            continue;
+        };
+        judged += 1;
+        let minutes = load::whole_minutes(
+            load::merge_minutes(
+                instances
+                    .iter()
+                    .filter(|item| item.metric == metric)
+                    .flat_map(|item| {
+                        crate::bun::diagnostics::load_minutes(&item.bounds, &item.minutes)
+                    }),
+            ),
+            start,
+            inputs.collected_at,
+        );
+        let Some(knee) = latency_knee(&minutes, floor) else {
+            continue;
+        };
+        found = true;
+        let format_latency =
+            |value: f64| crate::relish::metrics_cmd::format_observation(metric, value);
+        let format_rate = crate::relish::metrics_cmd::format_rate;
+        let rise = knee.top_p99 / knee.base_p99;
+        let rise = if rise.is_finite() {
+            format!("{rise:.0}x")
+        } else {
+            "far above".to_string()
+        };
+        let mut details = vec![format!(
+            "{metric} over the last {window}: {} whole minutes at {}-{} req/s had p99 {}; the \
+             quieter half of the minutes, {} req/s on average, had p99 {}",
+            knee.top_minutes,
+            format_rate(knee.top_low),
+            format_rate(knee.top_high),
+            format_latency(knee.top_p99),
+            format_rate(knee.base_rate),
+            format_latency(knee.base_p99),
+        )];
+        details.extend(
+            load::load_bands(&minutes, load::LOAD_BANDS, &[0.99])
+                .iter()
+                .filter(|band| band.minutes > 0)
+                .map(|band| {
+                    format!(
+                        "{}-{} req/s: {} minutes, p99 {}",
+                        format_rate(band.low),
+                        format_rate(band.high),
+                        band.minutes,
+                        band.quantiles[0]
+                            .value
+                            .map_or_else(|| "-".to_string(), format_latency)
+                    )
+                }),
+        );
+        report.warnings.push(WtfFinding {
+            id: "latency-knee".to_string(),
+            title: format!(
+                "{app} p99 rose to {} at {} req/s and up, {rise} its {} at {} req/s",
+                format_latency(knee.top_p99),
+                format_rate(knee.top_low),
+                format_latency(knee.base_p99),
+                format_rate(knee.base_rate),
+            ),
+            details,
+            suggestion: format!(
+                "{app} slows down past about {} req/s: look for what saturates there (CPU \
+                 throttling, a connection or thread pool, a downstream it calls), or add \
+                 replicas so each instance stays below it; `relish metrics {app} --by-load` \
+                 shows the bands",
+                format_rate(knee.top_low)
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(app, namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+    // With no latency histogram there's nothing to vouch for, so no row.
+    if !found && judged > 0 {
+        report.ok.push(WtfOk {
+            id: "latency".to_string(),
+            description: format!(
+                "no application's p99 took off at its busiest request rates in the last \
+                 {window} ({judged} with a latency histogram)"
+            ),
+        });
+    }
+}
+
 fn check_certificates(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(certificates) = inputs.cluster.certificates.value() else {
         return;
@@ -2957,6 +3214,237 @@ pub(super) mod tests {
 
         let unschedulable = finding_on(&report, "unschedulable", "app.api/default").unwrap();
         assert!(unschedulable.cause.is_none());
+    }
+
+    /// The nineteen whole minutes of the twenty-minute lookback ending at
+    /// [`NOW`], oldest first, each at `rate_and_latency(index)` requests a
+    /// second and seconds per request, as `relish wtf` reads them: one
+    /// instance's latency histogram (#2849).
+    fn latency_minutes(rate_and_latency: impl Fn(u64) -> (f64, f64)) -> Vec<LoadMinute> {
+        let now_minute = NOW - NOW % 60;
+        (0..19)
+            .map(|index| {
+                let (rate, latency) = rate_and_latency(index);
+                let mut minute = crate::mayo::load::tests::minute_at(0, rate, latency);
+                minute.minute = now_minute - (19 - index) * 60;
+                minute
+            })
+            .collect()
+    }
+
+    fn latency_observation(app: &str, metric: &str, minutes: &[LoadMinute]) -> LatencyObservation {
+        let bounds = minutes[0]
+            .buckets
+            .iter()
+            .map(|bucket| {
+                if bucket.upper_bound.is_infinite() {
+                    "+Inf".to_string()
+                } else {
+                    bucket.upper_bound.to_string()
+                }
+            })
+            .collect();
+        LatencyObservation {
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            instance: format!("{app}-0"),
+            node: "node-1".to_string(),
+            metric: metric.to_string(),
+            bounds,
+            minutes: minutes
+                .iter()
+                .map(|minute| crate::bun::diagnostics::LatencyMinute {
+                    minute: minute.minute,
+                    counts: minute.buckets.iter().map(|bucket| bucket.count).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A ramp from 10 to 100 req/s, 5 more each minute.
+    fn ramp(index: u64) -> f64 {
+        10.0 + 5.0 * index as f64
+    }
+
+    /// #2849: 20 ms up to 80 req/s, 800 ms past it: the busiest band's p99
+    /// is forty times the quieter half's, far more than the load rose.
+    #[test]
+    fn a_p99_that_takes_off_at_the_busiest_rates_is_a_knee() {
+        let minutes = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.8 } else { 0.02 })
+        });
+        let knee = latency_knee(&minutes, 0.1).expect("a knee");
+        assert_eq!(
+            (knee.top_low, knee.top_high, knee.top_minutes),
+            (85.0, 100.0, 4)
+        );
+        assert_eq!(knee.base_rate, 30.0);
+        assert!(knee.top_p99 > 0.9 && knee.base_p99 < 0.025, "{knee:?}");
+    }
+
+    /// Latency that grows in step with load, 3 ms per req/s, is a trend
+    /// to plan capacity by, not a knee.
+    #[test]
+    fn latency_growing_in_step_with_load_is_no_knee() {
+        let minutes = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, rate * 0.003)
+        });
+        assert_eq!(latency_knee(&minutes, 0.1), None);
+    }
+
+    /// A steady load has one rate band: whatever p99 does, load didn't
+    /// drive it.
+    #[test]
+    fn a_steady_load_has_no_knee_however_slow() {
+        let minutes = latency_minutes(|_| (50.0, 0.8));
+        assert_eq!(latency_knee(&minutes, 0.1), None);
+    }
+
+    /// Two slow minutes at the peak are a blip; the busiest band must hold
+    /// three.
+    #[test]
+    fn a_short_slow_peak_is_no_knee() {
+        let minutes = latency_minutes(|index| {
+            if index >= 17 {
+                (100.0, 0.8)
+            } else {
+                (20.0, 0.02)
+            }
+        });
+        assert_eq!(latency_knee(&minutes, 0.1), None);
+        let held = latency_minutes(|index| {
+            if index >= 16 {
+                (100.0, 0.8)
+            } else {
+                (20.0, 0.02)
+            }
+        });
+        assert!(latency_knee(&held, 0.1).is_some());
+    }
+
+    /// A tenfold rise that stays under the floor no user notices; slow at
+    /// the quiet end and fast at the busy end is no knee either.
+    #[test]
+    fn a_knee_must_be_slow_enough_to_notice_and_at_the_busy_end() {
+        let fast = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.04 } else { 0.004 })
+        });
+        assert_eq!(latency_knee(&fast, 0.1), None);
+        let inverted = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.02 } else { 0.8 })
+        });
+        assert_eq!(latency_knee(&inverted, 0.1), None);
+    }
+
+    #[test]
+    fn the_floor_follows_the_histograms_unit() {
+        assert_eq!(latency_floor("http_request_duration_seconds"), Some(0.1));
+        assert_eq!(latency_floor("rpc_latency_milliseconds"), Some(100.0));
+        assert_eq!(latency_floor("job_task_duration_ms"), Some(100.0));
+        assert_eq!(latency_floor("queue_latency"), None);
+    }
+
+    /// #2849: the knee is a warning on the app that names the rate it
+    /// happens at, both p99s, every band, and where to look.
+    #[test]
+    fn a_knee_is_a_warning_naming_the_rate_and_both_p99s() {
+        let inputs = healthy_inputs();
+        let minutes = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.8 } else { 0.02 })
+        });
+        // Two instances share the load and the histogram.
+        let halves: Vec<LoadMinute> = minutes
+            .iter()
+            .map(|minute| LoadMinute {
+                minute: minute.minute,
+                buckets: minute
+                    .buckets
+                    .iter()
+                    .map(|bucket| crate::mayo::series::Bucket {
+                        upper_bound: bucket.upper_bound,
+                        count: bucket.count / 2.0,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut second = latency_observation("web", "http_request_duration_seconds", &halves);
+        second.instance = "web-1".to_string();
+        let latency = available(vec![
+            latency_observation("web", "http_request_duration_seconds", &halves),
+            second,
+            latency_observation(
+                "api",
+                "http_request_duration_seconds",
+                &latency_minutes(|_| (50.0, 0.02)),
+            ),
+        ]);
+        let mut report = diagnose(&inputs);
+        check_latency(&mut report, &inputs, &latency);
+
+        let finding = finding_on(&report, "latency-knee", "app.web/default").expect("finding");
+        assert_eq!(
+            finding.title,
+            "web p99 rose to 995.0ms at 85.00 req/s and up, 40x its 24.9ms at 30.00 req/s"
+        );
+        assert!(
+            finding.details[0].starts_with(
+                "http_request_duration_seconds over the last 20 m: 4 whole minutes at \
+                 85.00-100 req/s had p99 995.0ms"
+            ),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding.suggestion.contains("relish metrics web --by-load"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(finding_on(&report, "latency-knee", "app.api/default").is_none());
+        assert!(!report.ok.iter().any(|ok| ok.id == "latency"));
+        assert_eq!(report.summary.warning_count, report.warnings.len());
+    }
+
+    /// Without a knee it's an OK row; with no latency histogram it's no
+    /// row at all; unreadable histograms are UNKNOWN.
+    #[test]
+    fn latency_without_a_knee_is_ok_and_unread_latency_is_unknown() {
+        let inputs = healthy_inputs();
+        let mut report = diagnose(&inputs);
+        let flat = latency_observation(
+            "web",
+            "http_request_duration_seconds",
+            &latency_minutes(|_| (50.0, 0.02)),
+        );
+        check_latency(&mut report, &inputs, &available(vec![flat]));
+        let ok = report
+            .ok
+            .iter()
+            .find(|ok| ok.id == "latency")
+            .expect("OK row");
+        assert!(
+            ok.description.contains("(1 with a latency histogram)"),
+            "{}",
+            ok.description
+        );
+
+        let mut report = diagnose(&inputs);
+        check_latency(&mut report, &inputs, &available(Vec::new()));
+        assert!(!report.ok.iter().any(|ok| ok.id == "latency"));
+
+        let mut report = diagnose(&inputs);
+        check_latency(
+            &mut report,
+            &inputs,
+            &Evidence::Unavailable {
+                reason: "node node-1: timed out".to_string(),
+            },
+        );
+        assert!(report.unknown.iter().any(|item| item.source == "latency"));
     }
 
     /// #2847, #2880: 38% of the last five minutes' periods throttled,
