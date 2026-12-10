@@ -2922,11 +2922,18 @@ async fn a_rollback_or_undo_that_changes_host_code_needs_host_exec() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// A person's direct `relish rollback` meets the same rule: rolling a host
-/// app back to a spec that runs other host code needs `host-exec`.
-#[tokio::test]
-async fn a_direct_rollback_of_a_host_app_needs_host_exec() {
-    let council = seeded_council("rollback-host").await;
+/// Roll `shop/tool` back, as `bob`, from the plain host spec to the one
+/// that preloads a library, where bob's `[permission]` block grants
+/// `actions`. Answers the status, the body and the env the app has after.
+async fn direct_rollback_of_a_host_app(
+    name: &str,
+    actions: &str,
+) -> (
+    StatusCode,
+    String,
+    std::collections::BTreeMap<String, crate::config::EnvValue>,
+) {
+    let council = seeded_council(name).await;
     let app_id = crate::meat::AppId::new("tool", "shop");
     for request in [
         crate::council::types::RaftRequest::AppSpec {
@@ -2943,7 +2950,9 @@ async fn a_direct_rollback_of_a_host_app_needs_host_exec() {
         },
         crate::council::types::RaftRequest::PermissionSpec {
             name: "bob".to_string(),
-            spec: Box::new(toml::from_str("actions = [\"deploy\"]\napps = [\"*\"]\n").unwrap()),
+            spec: Box::new(
+                toml::from_str(&format!("actions = {actions}\napps = [\"*\"]\n")).unwrap(),
+            ),
         },
     ] {
         council.write(request).await.unwrap();
@@ -2962,8 +2971,28 @@ async fn a_direct_rollback_of_a_host_app_needs_host_exec() {
     let response = app.oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let body = String::from_utf8_lossy(&bytes);
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let env = council.desired_state().await.apps[&app_id].env.clone();
+    (status, body, env)
+}
+
+/// A person's direct `relish rollback` meets the same rule: rolling a host
+/// app back to a spec that runs other host code needs `host-exec`.
+#[tokio::test]
+async fn a_direct_rollback_of_a_host_app_needs_host_exec() {
+    let (status, body, env) = direct_rollback_of_a_host_app("rollback-host", "[\"deploy\"]").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("host-exec"), "{body}");
-    assert!(council.desired_state().await.apps[&app_id].env.is_empty());
+    assert!(env.is_empty(), "{env:?}");
+}
+
+/// The check refuses only those without `host-exec`: a person who holds it
+/// rolls the host app back, and the earlier spec is the app's again.
+#[tokio::test]
+async fn a_direct_rollback_of_a_host_app_goes_through_with_host_exec() {
+    let (status, body, env) =
+        direct_rollback_of_a_host_app("rollback-host-allowed", "[\"deploy\", \"host-exec\"]").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("host-exec"), "{body}");
+    assert!(env.contains_key("LD_PRELOAD"), "{env:?}");
 }

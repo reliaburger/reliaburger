@@ -9612,6 +9612,24 @@ the command line that produced it, and for `set-env` that line holds the
 values. It now keeps each key and drops the value, `DB_PASSWORD=…`, from a
 shell and from MCP alike.
 
+To do that, it has to tell `--reason a=b` (a flag and its value) from
+`--dry-run DB_PASSWORD=x` (a flag that takes no value, then an
+assignment). The first version named `--dry-run` as propose's only flag of
+the second sort. Add a `--force` one day and the word after it would have
+looked like its value, and the secret would have stayed in the line. So the
+list now comes from clap. `agent_command()` builds the `clap::Command` tree
+that `#[derive(clap::Args)]` generated, and each argument's
+`get_action().takes_values()` says whether it takes a value: the actions
+`ArgAction::SetTrue`, `SetFalse`, `Count` and `Help` don't. The test adds a
+`--force` and a counted `--verbose` to propose's command and checks that
+the word after each still loses its value.
+
+The rollback rule has its test from the other side too. A plain `relish
+rollback` of a host app by someone whose `[permission]` block grants
+`host-exec` as well as `deploy` goes through, and the earlier spec, with
+its `LD_PRELOAD`, is the app's again. A check that refused everyone would
+have passed the refusal test alone.
+
 ### The seam for the gym
 
 The gym scores a scenario from the CLI and the audit log alone: the
