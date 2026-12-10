@@ -1078,6 +1078,7 @@ async fn exec_returns_output_only_after_retiring_surviving_children() {
         reliaburger::grill::ExecOutput {
             output: "stdout\nstderr".into(),
             exit_code: 7,
+            start_failure: None,
         }
     );
     assert!(gone, "exec returned while its descendant remained");

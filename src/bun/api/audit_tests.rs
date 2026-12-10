@@ -102,6 +102,7 @@ async fn answering_agent_router(
                     let _ = response.send(Ok(crate::grill::ExecOutput {
                         output: "ok".into(),
                         exit_code: 0,
+                        start_failure: None,
                     }));
                 }
                 AgentCommand::Stop { response, .. } => {

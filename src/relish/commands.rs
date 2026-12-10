@@ -923,6 +923,10 @@ pub struct ExecOptions {
 /// Under `-o json` and `-o yaml` every outcome is the agent envelope
 /// (#2815): that report is `data`, and a command that couldn't run is
 /// `ok: false` with an `error.code`, exiting with the envelope's code.
+///
+/// A command the node couldn't start (#2830) exits 127 when it isn't in
+/// the instance and 126 when it can't be run, as a shell would, in either
+/// form; under `-o json` it's `ok: false` too.
 pub async fn exec(
     app: &str,
     command: &[String],
@@ -989,8 +993,18 @@ async fn exec_streaming(
         .exec_session(app, namespace, &parameters)
         .await?;
     let outcome = super::exec_session::run(socket, options.stdin, options.tty).await?;
-    if outcome == super::exec_session::SessionOutcome::Exited(None) {
-        eprintln!("relish: the command was killed by a signal");
+    match &outcome {
+        super::exec_session::SessionOutcome::Exited(None) => {
+            eprintln!("relish: the command was killed by a signal");
+        }
+        super::exec_session::SessionOutcome::NotStarted(failure) => {
+            let program = command.first().map(String::as_str).unwrap_or_default();
+            eprintln!(
+                "relish: {}",
+                super::exec_answer::start_failure_message(program, failure)
+            );
+        }
+        _ => {}
     }
     Ok(match outcome.exit_code() {
         0 => super::CommandOutcome::Clean,
@@ -1013,6 +1027,10 @@ async fn exec_with_client(
         .client
         .exec_in(app, namespace, command, Some(&target.instance), None)
         .await?;
+    if let Some(failure) = &answer.start_failure {
+        let program = command.first().map(String::as_str).unwrap_or_default();
+        return super::exec_answer::print_start_failure(program, failure, output);
+    }
     super::exec_answer::print(
         &super::exec_answer::answered(
             ExecReport::new(

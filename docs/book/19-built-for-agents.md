@@ -2360,11 +2360,29 @@ and both refusals), and three tests in the `relish_cli` suite run the
 binary against a stub Bun and check stdout, `ok`, `error.code` and the exit
 code together.
 
-One case stays an answer. A node that runs the command through a process
-owner reports a missing binary as the command's exit `1`, with the error in
-`output`, because the owner's helper exits 1 when its `exec` fails. Telling
-that apart from the command's own exit 1 needs the node to report the
-failed `exec` separately, which is a change to Bun, not to `relish`.
+One case stayed an answer at first. A node that runs the command through
+a process owner reported a missing binary as the command's exit `1`, with
+the error in `output`, because the owner's helper exits 1 when its `exec`
+fails. Telling that apart from the command's own exit 1 needed the node to
+report the failed `exec` separately, a change to Bun, not to `relish`. 0.4.0
+made it (#2830): the answer carries a `start_failure` with the errno, and
+`relish exec -o json` turns it into `ok: false`, exiting `127` as a shell
+would.
+
+The first cut reused `not_found` for that, and it read well enough to a
+person: "command not found in the instance". To an agent it was the same
+code as "no running instance", and the two need opposite fixes. One says
+check the app (is it running, is the namespace right?); the other says the
+app is fine and the command's name is wrong. An agent branching on
+`error.code` would go and restart a healthy app. So a missing command got its
+own code, `command_not_found`, the first new code since the leases and
+proposals added `lease_held`, `stale` and `guardrail`. Adding a variant to
+`ErrorCode` is one line, and Rust's exhaustive `match` then refuses to build
+until `exit_status` says which exit it maps to (5, though `exec` itself exits
+127). The list in the manual's agent chapter is what `relish agent guide`
+prints, so a test reads the enum's variants from its JSON schema and checks
+each one is in that paragraph: the list an agent reads can't fall behind the
+one the binary sends.
 
 ### What else moved
 

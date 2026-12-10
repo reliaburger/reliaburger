@@ -5,13 +5,17 @@
 //! is the command's own: `ok` is `true` and the code is `data.exit_code`.
 //! Anything that stopped the command from running (no running instance, a
 //! refused token, a node out of reach, flags that can't go together) is
-//! `ok: false` with an `error.code` from the envelope's closed list.
+//! `ok: false` with an `error.code` from the envelope's closed list. So is
+//! a command the node couldn't start at all (#2830): nothing of it ran, so
+//! its runtime's exit code isn't an answer, and relish exits 127 or 126 as
+//! a shell would.
 
 use serde::Serialize;
 
 use super::agent::envelope::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode};
 use super::output::OutputFormat;
 use super::{CommandOutcome, RelishError};
+use crate::grill::StartFailure;
 
 /// The envelope for a command that ran: `data` is what it ran and printed.
 pub fn answered<T>(report: T, build: BuildInfo) -> Envelope<T> {
@@ -44,6 +48,57 @@ pub fn failure(error: RelishError, app: &str, namespace: &str) -> AgentError {
         };
     }
     agent_error
+}
+
+/// The sentence for a command the node couldn't start (#2830), in a
+/// shell's words where a shell has them (#2816): `program` is the
+/// command's first word.
+pub fn start_failure_message(program: &str, failure: &StartFailure) -> String {
+    if failure.not_found() {
+        format!("command not found in the instance: {program}")
+    } else if failure.errno == Some(nix::libc::EACCES) {
+        format!(
+            "command not executable in the instance: {program} ({})",
+            failure.reason
+        )
+    } else {
+        format!("the instance couldn't start {program}: {}", failure.reason)
+    }
+}
+
+/// The envelope's error for a command the node couldn't start:
+/// `command_not_found` when it isn't there, `api` for the rest. Nothing of
+/// the command ran, so there's no exit code of its own to report. A
+/// missing command has its own code rather than `not_found`, which means
+/// no running instance: an agent fixes one by checking the app, the other
+/// by checking the command.
+pub fn start_failure(program: &str, failure: &StartFailure) -> AgentError {
+    let message = start_failure_message(program, failure);
+    if failure.not_found() {
+        return AgentError::new(ErrorCode::CommandNotFound, message).with_hint(
+            "the command runs with the app's own PATH: check its name, or give its full path",
+        );
+    }
+    let error = AgentError::new(ErrorCode::Api, message);
+    if failure.errno == Some(nix::libc::EACCES) {
+        return error.with_hint("the file needs execute permission in the instance");
+    }
+    error
+}
+
+/// Print a command the node couldn't start as a failed envelope in
+/// `output`, and exit as a shell would: 127 for a command that isn't
+/// there, 126 for one that can't run.
+pub fn print_start_failure(
+    program: &str,
+    failure: &StartFailure,
+    output: OutputFormat,
+) -> Result<CommandOutcome, RelishError> {
+    print(
+        &failed(start_failure(program, failure), BuildInfo::current()),
+        output,
+    )?;
+    Ok(CommandOutcome::Exited(failure.shell_exit_code()))
 }
 
 /// The refusal for `-i` or `-t` under `-o json` or `-o yaml`, or `None`
@@ -228,7 +283,7 @@ mod tests {
 
     /// A node whose runtime couldn't start the command at all answers 500
     /// with the reason. (A node that runs it through a process owner
-    /// reports a missing binary as the command's exit instead.)
+    /// answers with a start failure instead, as the tests above show.)
     #[test]
     fn a_command_the_node_could_not_start_is_an_api_failure() {
         let (envelope, exit) = failure_json(RelishError::ApiError {
@@ -237,6 +292,46 @@ mod tests {
         });
         insta::assert_snapshot!(envelope);
         assert_eq!(exit, 5);
+    }
+
+    /// A command that isn't in the instance never ran, so it isn't an
+    /// answer: `ok: false`, `command_not_found`, in a shell's words, and
+    /// relish exits 127 as a shell would (#2830, #2816). Its own code, not
+    /// `not_found`, which says there's no running instance: the fix for one
+    /// is the command's name, for the other the app.
+    #[test]
+    fn a_command_not_in_the_instance_is_not_found_and_exits_127() {
+        let failure = crate::grill::StartFailure::from_errno(nix::libc::ENOENT);
+        let error = start_failure("nosuchcmd", &failure);
+        assert_eq!(error.code, ErrorCode::CommandNotFound);
+        let envelope = failed(error, fixture_build());
+        insta::assert_snapshot!(json(&envelope));
+        assert_eq!(failure.shell_exit_code(), 127);
+    }
+
+    /// A file that's there but can't be run: `ok: false`, exit 126.
+    #[test]
+    fn a_command_the_instance_cannot_run_is_a_failure_and_exits_126() {
+        let failure = crate::grill::StartFailure::from_errno(nix::libc::EACCES);
+        let error = start_failure("/srv/run.sh", &failure);
+        let envelope = failed(error, fixture_build());
+        insta::assert_snapshot!(json(&envelope));
+        assert_eq!(failure.shell_exit_code(), 126);
+    }
+
+    /// A runtime that failed before it reached `exec` has no errno; its
+    /// own reason is the message.
+    #[test]
+    fn a_start_failure_without_an_errno_says_the_runtimes_reason() {
+        let failure = crate::grill::StartFailure {
+            errno: None,
+            reason: "cannot join workload cgroup: Permission denied".to_string(),
+        };
+        assert_eq!(
+            start_failure_message("env", &failure),
+            "the instance couldn't start env: cannot join workload cgroup: Permission denied"
+        );
+        assert_eq!(failure.shell_exit_code(), 126);
     }
 
     /// `-o json -i`: no stdin in the one-shot form, said plainly, with the

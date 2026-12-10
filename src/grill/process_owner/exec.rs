@@ -330,16 +330,20 @@ impl Execution {
             }
         }
         self.retired = true;
+        // A gate whose `exec` failed means the command never ran: the exit
+        // code below is the gate's, and the caller must hear why (#2830).
+        let start_failure = record.gate.as_ref().and_then(GateReport::start_failure);
         if self.streamed {
             // The output went straight to the caller; only the exit is
             // left to say. No code means a signal killed the command.
-            let response = match record.phase {
+            let mut response = match record.phase {
                 OwnerPhase::Retired { exit_code } => serde_json::json!({"exit_code": exit_code}),
                 _ => serde_json::json!({"error": "exec command was interrupted"}),
             };
+            with_start_failure(&mut response, start_failure)?;
             return self.queue_reply(response);
         }
-        let response = match match record.phase {
+        let mut response = match match record.phase {
             OwnerPhase::Retired {
                 exit_code: Some(exit_code),
             } => self.read_output().map(|output| (output, exit_code)),
@@ -350,6 +354,7 @@ impl Execution {
             }
             Err(error) => serde_json::json!({"error": error.to_string()}),
         };
+        with_start_failure(&mut response, start_failure)?;
         self.queue_reply(response)
     }
 
@@ -401,6 +406,20 @@ impl Drop for Execution {
     fn drop(&mut self) {
         let _ = self.cancel();
     }
+}
+
+/// Add `start_failure` to an answer that carries an exit code, when the
+/// command never started. An error answer stays as it is.
+fn with_start_failure(
+    response: &mut serde_json::Value,
+    start_failure: Option<crate::grill::StartFailure>,
+) -> io::Result<()> {
+    if let (Some(failure), Some(answer)) = (start_failure, response.as_object_mut())
+        && answer.contains_key("exit_code")
+    {
+        answer.insert("start_failure".to_string(), serde_json::to_value(failure)?);
+    }
+    Ok(())
 }
 
 /// Join an exec's stdout and stderr into the text its caller gets: stdout,

@@ -519,8 +519,10 @@ prints a failed envelope with `"command": "local status"` and `error.code`
 `relish exec` exits with the remote command's own exit code, so
 `relish exec web ls /ready` works in a shell `if`. It exits `1` when it
 can't run the command at all, with an `error:` line on stderr (no running
-instance, a refused token), when the command doesn't exist in the instance,
-and when a signal killed the command, with a line saying so. A missing
+instance, a refused token), and when a signal killed the command, with a
+line saying so. A command the instance couldn't start exits as a shell
+would: `127` when it isn't there, `126` when it can't be executed, with a
+`relish:` line saying which. A missing
 command is a usage error, exit `2`. It exits `130` when you end
 a session without a terminal with Ctrl-C. With `-o json` it prints at most
 1 MiB of the command's output; longer output is cut and ends with the line
@@ -539,8 +541,13 @@ exit code in `data.exit_code`, and relish exits with that code. When relish
 can't run the command it prints `ok: false` with an `error.code` and exits
 with the envelope's code instead of `1`: `2` for `usage` (`-i` or `-t` with
 `-o json`, a bad name), `3` for `unreachable`, `4` for `forbidden`, `5` for
-`not_found` and `api`. A command can exit with those numbers too, so read
-`ok` before the exit code.
+`not_found` and `api`. A command the instance couldn't start is `ok: false`
+too, with `command_not_found` when it isn't there and `api` when it can't be
+executed, and exits `127` or `126` as above. `command_not_found` is its own
+code because the fix differs: `not_found` means no running instance, so check
+the app; `command_not_found` means the instance is there but the command
+isn't, so check its name or give its full path. A command can exit with any of
+those numbers itself, so read `ok` before the exit code.
 
 `relish port-forward` (0.3.6, not in 0.3.5) exits `0` when you stop it with Ctrl-C, and `1` with
 `error: the forward has closed: ...` when its instance stops or is replaced.

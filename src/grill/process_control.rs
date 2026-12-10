@@ -794,15 +794,25 @@ impl ProcessControl {
             if let Some(error) = answer.get("error") {
                 return Err(io::Error::other(format!("process exec failed: {error}")));
             }
-            match answer.get("exit_code") {
-                Some(serde_json::Value::Null) => Ok(super::exec_stream::ExecExit { code: None }),
+            let mut exit = match answer.get("exit_code") {
+                Some(serde_json::Value::Null) => super::exec_stream::ExecExit::exited(None),
                 Some(code) => code
                     .as_i64()
                     .and_then(|code| i32::try_from(code).ok())
-                    .map(|code| super::exec_stream::ExecExit { code: Some(code) })
-                    .ok_or_else(|| io::Error::other("invalid process exec exit code")),
-                None => Err(io::Error::other("invalid process exec answer")),
-            }
+                    .map(|code| super::exec_stream::ExecExit::exited(Some(code)))
+                    .ok_or_else(|| io::Error::other("invalid process exec exit code"))?,
+                None => return Err(io::Error::other("invalid process exec answer")),
+            };
+            // The command never started (#2830); absent for one that ran.
+            exit.start_failure = answer
+                .get("start_failure")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|error| {
+                    io::Error::other(format!("invalid process exec start failure: {error}"))
+                })?;
+            Ok(exit)
         };
         Ok(super::exec_stream::spawn_fd_session(local, exit))
     }

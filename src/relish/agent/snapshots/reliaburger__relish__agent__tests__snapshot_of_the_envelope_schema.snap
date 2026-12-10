@@ -403,6 +403,11 @@ expression: "schema_of::<Envelope<Value>>()"
           "const": "guardrail",
           "description": "A policy or built-in rule refused the proposal.",
           "type": "string"
+        },
+        {
+          "const": "command_not_found",
+          "description": "`relish exec`'s command isn't in the instance, so nothing of it ran\n(a shell's exit 127).",
+          "type": "string"
         }
       ]
     },

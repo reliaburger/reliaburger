@@ -121,6 +121,25 @@ pub enum GateReport {
 }
 
 impl GateReport {
+    /// Why the command never started, if the gate failed (#2830): the
+    /// errno of its failed `exec` and the system's text for it, or, for a
+    /// failure before `exec`, the gate's own reason.
+    pub fn start_failure(&self) -> Option<super::StartFailure> {
+        match self {
+            GateReport::Failed {
+                errno: Some(errno), ..
+            } => Some(super::StartFailure::from_errno(*errno)),
+            GateReport::Failed {
+                errno: None,
+                reason,
+            } => Some(super::StartFailure {
+                errno: None,
+                reason: reason.clone(),
+            }),
+            GateReport::Closed | GateReport::Unanswered => None,
+        }
+    }
+
     /// Why `program` can never run as the spec stands, if that's what the
     /// gate's `exec` said. ENOENT and ENOTDIR mean no file at the path or on
     /// `PATH`; EACCES means one that can't be executed.
@@ -1346,6 +1365,37 @@ fn retire_children(owner: &mut OwnedChild) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A gate whose `exec` failed is a start failure carrying the errno and
+    /// the system's text for it (#2830); a gate that handed over, or never
+    /// answered, isn't one.
+    #[test]
+    fn a_failed_gate_exec_is_a_start_failure_with_its_errno() {
+        let missing = GateReport::Failed {
+            errno: Some(nix::libc::ENOENT),
+            reason: "No such file or directory (os error 2)".to_string(),
+        };
+        assert_eq!(
+            missing.start_failure(),
+            Some(crate::grill::StartFailure {
+                errno: Some(nix::libc::ENOENT),
+                reason: "No such file or directory".to_string(),
+            })
+        );
+        let before_exec = GateReport::Failed {
+            errno: None,
+            reason: "cannot join workload cgroup: denied".to_string(),
+        };
+        assert_eq!(
+            before_exec.start_failure(),
+            Some(crate::grill::StartFailure {
+                errno: None,
+                reason: "cannot join workload cgroup: denied".to_string(),
+            })
+        );
+        assert_eq!(GateReport::Closed.start_failure(), None);
+        assert_eq!(GateReport::Unanswered.start_failure(), None);
+    }
 
     /// #2236: the owner answered one client per 10 ms turn. Status asks it
     /// three questions at once, so on a loaded host every status waited

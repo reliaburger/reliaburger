@@ -1,0 +1,22 @@
+---
+source: src/relish/exec_answer.rs
+expression: json(&envelope)
+---
+{
+  "schema": "relish.agent/v1",
+  "command": "exec",
+  "ok": false,
+  "relish": {
+    "version": "0.3.6",
+    "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    "dirty": null,
+    "source_digest": null
+  },
+  "error": {
+    "code": "command_not_found",
+    "message": "command not found in the instance: nosuchcmd",
+    "endpoint": null,
+    "status": null,
+    "hint": "the command runs with the app's own PATH: check its name, or give its full path"
+  }
+}

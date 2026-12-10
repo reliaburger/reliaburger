@@ -163,7 +163,8 @@ A failure carries `error` instead of `data`:
 `code` is one of a fixed list: `usage`, `no_endpoint`, `unreachable`, `dns`,
 `tls_untrusted`, `timeout`, `unauthenticated`, `forbidden`, `not_found`,
 `conflict`, `api`, `source_mismatch`, `build_failed`, `unsupported_platform`,
-`internal`, `lease_held`, `stale` and `guardrail`. `status` is the HTTP status when the API answered with one,
+`internal`, `lease_held`, `stale`, `guardrail` and `command_not_found`
+(`relish exec`'s command isn't there; exit `127`). `status` is the HTTP status when the API answered with one,
 and `endpoint` the address `relish` dialled when the connection failed.
 `code` and `message` are always there; `endpoint`, `status` and `hint` only
 when they apply, and `error.lease`, the lease in the way, only with
@@ -919,8 +920,8 @@ field names and no URL carries, gets through. Read `MANIFEST.json` and
 ## Usage errors and typos
 
 A usage error is an envelope too. Give `relish agent version` a flag it
-doesn't have and it prints a failure with the `usage` code on stdout, not
-clap's text on stderr. Only `--help` prints ordinary help.
+doesn't have and it prints a `usage` failure on stdout, not clap's text on
+stderr. Only `--help` prints ordinary help.
 
 A command relish doesn't know is a usage error too, and its "did you mean"
 only ever names a command that reads. Type `statsu` and relish suggests
@@ -928,8 +929,7 @@ only ever names a command that reads. Type `statsu` and relish suggests
 so relish leaves it out and points at `relish status` instead; under
 `relish agent` it points at `relish agent context`, and the envelope's `hint`
 opens with the suggestion. A typo of a command that writes, such as `aply`,
-gets no suggestion at all, for a person or an agent alike: relish can't tell
-which one is typing. `relish --help` lists everything.
+gets no suggestion at all: relish can't tell a person from an agent. `relish --help` lists everything.
 
 A kubectl-style guess such as `get app web` gets the exact command
 (`relish agent spec web`) as a suggestion, not an alias.

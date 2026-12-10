@@ -4780,6 +4780,7 @@ mod tests {
             crate::grill::ExecOutput {
                 output: "boom\n".into(),
                 exit_code: 3,
+                start_failure: None,
             }
         );
     }
