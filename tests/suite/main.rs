@@ -84,6 +84,7 @@ mod node_issuer_validity;
 mod node_renewal;
 mod onion;
 mod owned_commands;
+mod parquet_format;
 mod parquet_safety;
 mod paused_workloads;
 mod pickle_cluster;
