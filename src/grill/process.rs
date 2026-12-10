@@ -1757,8 +1757,11 @@ mod tests {
         spec_with_args(vec!["sleep".to_string(), secs.to_string()])
     }
 
+    /// Poll until `instance` reaches `expected`. The 30 s bound only catches
+    /// a hang: a real process on a loaded host took over 2 s to be reaped
+    /// (#2086, #2801).
     async fn wait_for_state(grill: &ProcessGrill, instance: &InstanceId, expected: ContainerState) {
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if grill.state(instance).await.unwrap() == expected {
                     return;
@@ -2100,7 +2103,9 @@ mod tests {
                 .unwrap();
             grill.start(&id).await.unwrap();
 
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            // Hang guards of seconds: a shell on a loaded host can take
+            // more than 2 s to start or to be reaped (#2801).
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while !pid_file.is_file() {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
@@ -2117,7 +2122,7 @@ mod tests {
             .trim()
             .parse::<u32>()
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while records::process_start_time(descendant_pid).is_some() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
@@ -2216,7 +2221,7 @@ mod tests {
 
         grill.create(&id, &echo_spec("to file")).await.unwrap();
         grill.start(&id).await.unwrap();
-        let logged = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let logged = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 let logs = grill.logs(&id).await.unwrap();
                 if logs.contains("to file") {

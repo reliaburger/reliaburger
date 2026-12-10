@@ -41,10 +41,16 @@ const RESERVED_PREFIXES: [&str; 6] = [
 /// Names the node writes that share a prefix apps commonly use as well
 /// (`process_`, `job_`), reserved one by one so an app's
 /// `process_cpu_seconds_total` keeps its name. `up` is the scraper's own.
-const RESERVED_NAMES: [&str; 12] = [
+/// The CPU throttling counters and their derived percent are the node's too
+/// (#2847).
+const RESERVED_NAMES: [&str; 16] = [
     "up",
     "process_cpu_percent",
     "process_memory_bytes",
+    super::collector::CPU_PERIODS_METRIC,
+    super::collector::CPU_THROTTLED_PERIODS_METRIC,
+    super::collector::CPU_THROTTLED_SECONDS_METRIC,
+    super::series::CPU_THROTTLED_PERCENT,
     "job_attempts_started_total",
     "job_tasks_succeeded_total",
     "job_tasks_failed_total",
@@ -618,6 +624,10 @@ instance{instance=\"self-reported\"} 1
                 "job_cpu_percent",
                 "job_memory_bytes",
                 "up",
+                super::super::collector::CPU_PERIODS_METRIC,
+                super::super::collector::CPU_THROTTLED_PERIODS_METRIC,
+                super::super::collector::CPU_THROTTLED_SECONDS_METRIC,
+                super::super::series::CPU_THROTTLED_PERCENT,
             ]
             .map(str::to_string),
         );

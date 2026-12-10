@@ -862,12 +862,15 @@ fn check_inline_span(
                     }
                 }
             }
-        } else if word.starts_with('-') {
+        } else if word.starts_with('-') && word != "-" {
+            // A lone `-` is standard input (`relish apply -f -`), a value.
             let flag = word.split('=').next().unwrap_or_default();
             let help = help_text(&path, cache)?;
             let takes_value = option_takes_value(&help, flag)
                 .ok_or_else(|| format!("`relish {}` has no {flag} option", path.join(" ")))?;
-            let value_follows = words.get(index).is_some_and(|next| !next.starts_with('-'));
+            let value_follows = words
+                .get(index)
+                .is_some_and(|next| next == "-" || !next.starts_with('-'));
             if takes_value && !word.contains('=') && value_follows {
                 index += 1;
             }

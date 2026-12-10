@@ -1,0 +1,9 @@
+---
+source: src/relish/metrics_cmd.rs
+expression: "render_overview(\"default\", \"web\", \"15m\", &summaries)"
+---
+METRIC                               TYPE       SERIES  INSTANCES  VALUE
+process_cpu_periods_total            counter         2          2  20.00/s
+process_cpu_throttled_percent        ratio           2          2  20.0%
+process_cpu_throttled_periods_total  counter         2          2  4.00/s
+process_cpu_throttled_seconds_total  counter         2          2  0.10/s

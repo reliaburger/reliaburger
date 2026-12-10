@@ -127,6 +127,10 @@ pub struct AgentVersion {
     /// The cluster formats the agent speaks.
     #[serde(default)]
     pub compatibility: Option<crate::compatibility::Compatibility>,
+    /// The node's name in the cluster (`local` for a standalone node), so a
+    /// caller knows which node it's connected to (#2682).
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 /// Client for the Bun agent HTTP API.
@@ -1757,6 +1761,30 @@ impl BunClient {
         self.follow_apply_events(response).await
     }
 
+    /// Set and unset an app's environment variables (#2858): the leader
+    /// makes the change to the spec it holds and applies it as a deploy.
+    /// Progress streams to stderr, as an apply's does.
+    pub async fn set_env(
+        &self,
+        app: &str,
+        namespace: &str,
+        set: &std::collections::BTreeMap<String, String>,
+        unset: &[String],
+        force: bool,
+    ) -> Result<(), RelishError> {
+        let url = format!(
+            "{}{}{}",
+            self.base_url,
+            app_path("/v1/env", app, namespace)?,
+            force_query(force)
+        );
+        let body = serde_json::json!({ "set": set, "unset": unset });
+        let response = self
+            .start_stream(self.lease_header(self.streaming_http()?.post(&url).json(&body)))
+            .await?;
+        self.follow_apply_events(response).await
+    }
+
     /// Read an apply-shaped progress stream to its end: progress on stderr,
     /// and the first error as the result.
     async fn follow_apply_events(&self, response: reqwest::Response) -> Result<(), RelishError> {
@@ -1917,11 +1945,11 @@ impl BunClient {
     /// Fetch bounded local disk, cgroup and public certificate evidence.
     pub async fn diagnostics(
         &self,
-        cpu_window_seconds: u64,
+        throttle_window_seconds: u64,
     ) -> Result<crate::bun::diagnostics::LocalDiagnosticSnapshot, RelishError> {
         self.get_typed_json(&format!(
             "/v1/diagnostics?window_seconds={}",
-            cpu_window_seconds.clamp(1, 10)
+            throttle_window_seconds.clamp(60, 3600)
         ))
         .await
     }

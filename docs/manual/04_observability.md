@@ -89,6 +89,23 @@ its `text`; the other fields are `null` rather than guessed. `-o yaml` prints
 the same records as one list. `-f` doesn't take `-o json` yet: a followed
 line doesn't say when, or on which stream, it was written.
 
+`relish logs` keeps IP addresses as they are. `relish agent logs`, and the
+agent's `timeline`, `context` and `diagnose`, replace them after the secrets
+(#2810). An address of one of the cluster's own nodes becomes that node's
+name, which the answer already carries in its `node` fields, so `calling
+prices on 10.0.0.3:8080 timed out` reads `calling prices on node-3:8080 timed
+out`. Any other address becomes an alias, `ipv4-1` or `ipv6-1`, the same on
+every line of that answer, so lines stay comparable; the next call numbers
+them again. Loopback and unspecified addresses (`127.0.0.1`, `::`) stay.
+Each answer counts what it replaced, by rule, in `redactions`
+(`data.summary.redactions` for `logs`), with the rule names `relish agent
+report` uses:
+
+```json
+{"redactions": {"reliaburger_token": 1, "ipv4_address": 3,
+  "ipv6_address": 1, "node_address": 1}}
+```
+
 Retention and export are node config:
 
 ```toml
@@ -172,9 +189,10 @@ from them, but a crash or a power cut loses up to the last ten minutes. The
 council's cluster summaries are saved the same way.
 The TUI and the web dashboard (Brioche) chart live CPU and memory. The CLI
 `relish top` is a one-shot table of every workload on every node: node, app,
-namespace, state, PID, restarts, and the latest CPU and memory sample each
-node's collector took (`process_cpu_percent`, `process_memory_bytes`). A `-`
-means no sample yet. Array tasks run outside the app supervisor, so they get
+namespace, state, PID, restarts, the latest CPU and memory sample each
+node's collector took (`process_cpu_percent`, `process_memory_bytes`), and
+`THROTTLED`, the share of the instance's CPU periods that ran out of its CPU
+limit between the last two samples. A `-` means no sample yet. Array tasks run outside the app supervisor, so they get
 one row per job definition and profile on each node instead: the PID column
 shows how many tasks run there (`tasks:27`), and CPU and memory come from the
 tasks' cgroups on Linux (`job_cpu_percent`, `job_memory_bytes`). A node that
@@ -183,6 +201,58 @@ doesn't answer becomes a `warning:` line rather than an error:
 ```sh
 relish top                       # every node's workloads, with CPU and memory
 ```
+
+### CPU throttling
+
+An app with a CPU limit gets that much CPU in every 100 ms period. Once it has
+used it, the kernel stops the app's threads until the next period starts, so
+an app held at its limit gets slower without its CPU chart ever passing the
+limit. On Linux, each node records this for every instance from its cgroup's
+`cpu.stat`, on the same 10-second cadence as CPU and memory, as three
+counters labelled `app`, `namespace`, `instance`, `node` and `pid`:
+
+| Metric | From `cpu.stat` | Meaning |
+|--------|-----------------|---------|
+| `process_cpu_periods_total` | `nr_periods` | periods in which the instance had work to run |
+| `process_cpu_throttled_periods_total` | `nr_throttled` | periods in which it ran out of CPU quota |
+| `process_cpu_throttled_seconds_total` | `throttled_usec` | time its threads spent throttled, in seconds summed over CPUs |
+
+The ratios aren't stored; they're worked out from the counters when you read
+them, over whatever window you ask for:
+
+- **Throttled periods**: the increase in throttled periods over the increase
+  in periods. `relish top` shows it in `THROTTLED`, `relish metrics` lists it
+  as `process_cpu_throttled_percent`, and the app's page in the dashboard
+  charts it as "CPU Throttled", one line per instance.
+- **Throttled time**: the rate of `process_cpu_throttled_seconds_total`, in
+  seconds throttled per second, which `relish metrics` shows as a counter.
+
+```sh
+relish metrics web --name process_cpu_throttled_percent --since 1h
+```
+
+An instance with no CPU limit runs no throttled periods, so it reads 0%. An
+instance without a cgroup (the process runtime, or a node that isn't Linux)
+has no throttling series at all, and shows `-`. cgroup v1 isn't supported.
+
+`relish wtf` reads the same counters, over the last 10 minutes, and reports
+an app throttled in 25% or more of its periods as a `cpu-throttling`
+warning, critical from 50%. It reads stored history, not a live sample, so
+it still shows after the peak that caused it:
+
+```text
+web throttled 38% of periods in the last 10 m; CPU limit 250m
+```
+
+The details name each instance, its node and its own share. 25% is the
+default of kubernetes-mixin's widely used `CPUThrottlingHigh` alert
+([config.libsonnet](https://github.com/kubernetes-monitoring/kubernetes-mixin/blob/master/config.libsonnet)):
+past it, a request that lands in a throttled period waits for the next, up
+to 100 ms. At 50%, the app runs out of quota in most periods it runs, so its
+latency follows its limit rather than its load. An app with fewer than 100
+periods in the window (10 seconds of running) isn't judged. If every
+instance throttles, raise the CPU limit; if the load grew, add replicas.
+`relish metrics web --name process_cpu_throttled_percent` shows when.
 
 Each node also sends the council a one-minute summary of every series it
 has, which is what `/v1/metrics/cluster` sums. A node with many series sends
@@ -286,7 +356,7 @@ and Bun logs the reason. The limits are fixed, not settings.
 An app can't use the names the node writes for itself: anything starting
 `node_`, `ingress_`, `ketchup_`, `bun_`, `mayo_` or
 `discovery_withdrawal_`, plus `up`, `process_cpu_percent`,
-`process_memory_bytes` and the `job_*` names the
+`process_memory_bytes`, the CPU throttling names above and the `job_*` names the
 [batch jobs chapter](14_batch-jobs.md#job-history-metrics-and-events) lists.
 A scraped sample with one of those names is stored as `exported_<name>`
 (`exported_node_cpu_usage_percent`), the way a clashing `app`, `namespace`,

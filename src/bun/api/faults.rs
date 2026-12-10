@@ -130,6 +130,11 @@ pub(super) async fn fault_inject_handler(
     ) {
         return resp;
     }
+    // Checked before routing: a node fault's request, reason included, goes
+    // into the council's reservation.
+    if let Err(error) = crate::smoker::types::check_fault_reason(request.reason.as_deref()) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
     if request.fault_type.is_node_targeted() {
         let Some(auth) = auth.as_deref() else {
             return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
@@ -283,6 +288,11 @@ pub(super) async fn apply_fault_locally(
     reservation: Option<crate::smoker::reservation::NodeFaultReservation>,
     replica_evidence: Option<crate::smoker::types::ReplicaEvidence>,
 ) -> Result<crate::smoker::types::FaultSummary, Response> {
+    // A routed fault reaches here from a peer, past the public handler's
+    // check, so the cap holds on every path into the registry.
+    if let Err(error) = crate::smoker::types::check_fault_reason(request.reason.as_deref()) {
+        return Err((StatusCode::BAD_REQUEST, error).into_response());
+    }
     request.injected_by = auth
         .map(|auth| auth.token_name.clone())
         .unwrap_or_else(|| "local-bootstrap".to_string());

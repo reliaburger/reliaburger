@@ -518,8 +518,9 @@ struct FaultNodePressureArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -544,8 +545,9 @@ struct FaultNodeKillArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -567,8 +569,9 @@ struct FaultNodeDrainArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -708,10 +711,11 @@ enum Command {
     /// in memory; its migration report goes to stderr.
     #[command(group(clap::ArgGroup::new("manifest").required(true)))]
     Apply {
-        /// Manifest path or https:// URL.
+        /// Manifest path, https:// URL, or `-` for standard input.
         #[arg(group = "manifest", value_name = "PATH_OR_URL")]
         path: Option<String>,
-        /// Manifest path or https:// URL (the kubectl spelling).
+        /// Manifest path, https:// URL, or `-` for standard input (the
+        /// kubectl spelling).
         #[arg(
             short = 'f',
             long = "file",
@@ -769,6 +773,11 @@ enum Command {
         /// List every instance of every app, one row each.
         #[arg(long, conflicts_with = "name")]
         instances: bool,
+        /// Show NAME's spec as the cluster runs it, instead of its
+        /// instances: plain configuration values are shown; secret values
+        /// (by name or shape) read `[redacted]`. A read-only token may.
+        #[arg(long, requires = "name", conflicts_with_all = ["unhealthy", "node"])]
+        spec: bool,
     },
     /// Stream logs from an app or job.
     Logs(Box<LogsOptions>),
@@ -795,7 +804,7 @@ enum Command {
         /// SQL query against the `logs` table.
         sql: String,
     },
-    /// Show every workload on every node, with its latest CPU and memory.
+    /// Show every workload on every node, with its latest CPU, memory and CPU throttling.
     Top,
     /// Show an app's own Prometheus metrics, scraped by the nodes running it.
     ///
@@ -828,6 +837,9 @@ enum Command {
     /// whatever its exit code, and false, with `error.code` and an exit of
     /// 2 to 5, when relish couldn't run it. `-i` and `-t` don't go with
     /// `-o json`. `relish manual deploy-an-app` has the rest.
+    ///
+    /// To read an app's configuration without exec, use
+    /// `relish apps NAME --spec` or `relish agent spec NAME`.
     Exec {
         /// Send your stdin to the command.
         #[arg(short = 'i', long)]
@@ -836,8 +848,9 @@ enum Command {
         /// Ctrl-C and Ctrl-D reach the command. Needs stdin to be a terminal.
         #[arg(short = 't', long)]
         tty: bool,
-        /// Run in this instance, by its full id (`default__web-1`, as
-        /// `relish inspect APP` lists them), instead of any running one.
+        /// Run in this instance instead of any running one: its full id
+        /// (`default__web-1`, as `relish apps APP` lists them), `web-1`, or
+        /// just `1`.
         #[arg(long)]
         instance: Option<String>,
         /// App name.
@@ -918,6 +931,11 @@ enum Command {
         /// it, someone else's lease refuses the change, naming them.
         #[arg(long)]
         break_lease: bool,
+    },
+    /// Change one of an app's settings without a manifest, as a deploy.
+    Set {
+        #[command(subcommand)]
+        action: SetAction,
     },
     /// Remove an app from the cluster; each node then stops its instances.
     Delete {
@@ -2252,6 +2270,42 @@ enum PolicyRoleArg {
 }
 
 #[derive(Subcommand)]
+enum SetAction {
+    /// Set or unset an app's environment variables. It's a deploy like any
+    /// other: the cluster changes the app's stored spec and rolls it out,
+    /// and `relish history` and the audit log show it. It lasts until the
+    /// app's file is applied again, which puts back the file's env. Output
+    /// names the keys, never their values.
+    Env {
+        /// App name.
+        app: String,
+        /// Keys to add or change, as KEY=VALUE. A value of `ENC[AGE:...]`
+        /// (from `relish secret encrypt`) stays encrypted. A plain value
+        /// shows in the process list and shell history, so encrypt secrets.
+        #[arg(
+            value_name = "KEY=VALUE",
+            value_parser = commands::parse_env_assignment,
+            required_unless_present = "unset"
+        )]
+        assignments: Vec<(String, String)>,
+        /// A key to remove; repeat it for more.
+        #[arg(long, value_name = "KEY")]
+        unset: Vec<String>,
+        /// Namespace the app lives in. Defaults to "default".
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        /// Change an app GitOps manages. The next sync puts back the
+        /// repository's env.
+        #[arg(long)]
+        force: bool,
+        /// Break any agent lease on the app in your way (audited); without
+        /// it, someone else's lease refuses the change, naming them.
+        #[arg(long)]
+        break_lease: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SecretAction {
     /// Print the cluster's age public key (for `relish secret encrypt`).
     ///
@@ -2829,6 +2883,7 @@ async fn main() -> ExitCode {
             unhealthy,
             ref node,
             instances,
+            spec,
         } => {
             reliaburger::relish::apps_cmd::run(
                 reliaburger::relish::apps_cmd::AppsArgs {
@@ -2837,6 +2892,7 @@ async fn main() -> ExitCode {
                     unhealthy,
                     node: node.clone(),
                     instances,
+                    spec,
                 },
                 cli.output,
             )
@@ -2955,6 +3011,26 @@ async fn main() -> ExitCode {
                 cli.output,
             )
             .await
+        }
+        Command::Set {
+            action:
+                SetAction::Env {
+                    ref app,
+                    ref assignments,
+                    ref unset,
+                    ref namespace,
+                    force,
+                    break_lease,
+                },
+        } => {
+            let change = commands::EnvChange {
+                app: app.clone(),
+                namespace: namespace.clone(),
+                set: assignments.clone(),
+                unset: unset.clone(),
+                force,
+            };
+            commands::set_env(&change, break_lease, cli.output).await
         }
         Command::Delete {
             ref app,
@@ -4586,6 +4662,7 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::PortForward { .. }
         | Command::Stop { .. }
         | Command::Scale { .. }
+        | Command::Set { .. }
         | Command::Delete { .. }
         | Command::Release { .. }
         | Command::Init(_)
@@ -4743,6 +4820,7 @@ mod tests {
         "port-forward",
         "stop",
         "scale",
+        "set",
         "delete",
         "release",
         "init",
@@ -4786,8 +4864,9 @@ mod tests {
         "os",
     ];
 
-    /// `deploys` is closest to `deploy`, a write. (`apps` was, before it became
-    /// a command of its own, #1093.)
+    /// `deploys` is closest to `deploy`, a write, and `depoly` to `deploy`
+    /// too. (`apps` was, before it became a command of its own, #1093.)
+    /// `deploys` now gets the read-only command for what it meant (#2828).
     #[test]
     fn a_word_closest_to_a_write_never_suggests_a_mutating_command() {
         for line in ["deploys", "deploys show", "-o json deploys"] {
@@ -4795,11 +4874,54 @@ mod tests {
             for mutating in MUTATING {
                 assert!(!text.contains(&format!("'{mutating}'")), "{line}: {text}");
             }
+            assert!(text.contains("`relish timeline`"), "{line}: {text}");
+            assert_eq!(
+                lead.as_deref(),
+                Some("did you mean relish timeline (what changed, deploys included)?")
+            );
+        }
+        let (text, lead) = answer_unknown("depoly");
+        assert!(!text.contains("'deploy'"), "{text}");
+        assert_eq!(lead.as_deref(), Some("start with relish status;"));
+    }
+
+    /// The commands a small model invented in the agent benchmark (#1679)
+    /// each get the exact command that does what it meant (#2828). clap
+    /// sent `faults` to `audit` and `versions` to `verify`.
+    #[test]
+    fn a_guessed_command_gets_the_exact_command() {
+        for (line, run) in [
+            (
+                "get app reports -n default -o yaml",
+                "relish agent spec reports",
+            ),
+            ("get app web", "relish agent spec web"),
+            ("app show billing", "relish apps billing"),
+            ("node gym-1", "relish nodes"),
+            ("versions", "relish nodes"),
+            ("faults", "relish fault list"),
+            (
+                "explain --placement ledger",
+                "relish agent explain --placement ledger",
+            ),
+            ("explain node-dead", "relish agent explain node-dead"),
+            ("agent apps", "relish apps -o json"),
+            ("agent apps web", "relish apps web -o json"),
+            ("agent nodes", "relish nodes -o json"),
+            ("agent status", "relish agent context"),
+            ("agent deploys web", "relish agent timeline --app web"),
+        ] {
+            let (text, lead) = answer_unknown(line);
+            let lead = lead.unwrap_or_else(|| panic!("{line}: {text}"));
             assert!(
-                text.contains("`relish status` is the place to start"),
+                lead.starts_with(&format!("did you mean {run} (")),
+                "{line}: {lead}"
+            );
+            assert!(text.contains(&format!("`{run}`")), "{line}: {text}");
+            assert!(
+                !text.contains("'audit'") && !text.contains("'verify'"),
                 "{line}: {text}"
             );
-            assert_eq!(lead.as_deref(), Some("start with relish status;"));
         }
     }
 
@@ -4827,7 +4949,10 @@ mod tests {
     fn an_unknown_agent_command_gets_a_usage_envelope_with_a_read_only_hint() {
         use reliaburger::relish::agent::usage_failure;
         for (line, lead) in [
-            ("agent apps", "start with relish agent context;"),
+            (
+                "agent apps",
+                "did you mean relish apps -o json (every app)?",
+            ),
             ("agent contxt", "did you mean relish agent context?"),
             ("-o json agent contxt", "did you mean relish agent context?"),
             ("agent reprt", "start with relish agent context;"),
@@ -6178,6 +6303,73 @@ mod tests {
         assert!(parse(&["relish", "scale", "web"]).is_err());
     }
 
+    /// #2858: `relish set env` takes KEY=VALUE pairs, `--unset` keys, or
+    /// both, and refuses a command that names neither or a pair with no
+    /// `=`.
+    #[test]
+    fn set_env_takes_pairs_and_unsets() {
+        let cli = parse(&[
+            "relish",
+            "set",
+            "env",
+            "web",
+            "POOL_SIZE=12",
+            "URL=a=b",
+            "--unset",
+            "DEBUG",
+            "--namespace",
+            "shop",
+        ])
+        .unwrap();
+        let Command::Set {
+            action:
+                SetAction::Env {
+                    app,
+                    assignments,
+                    unset,
+                    namespace,
+                    force: false,
+                    break_lease: false,
+                },
+        } = cli.command
+        else {
+            panic!("not set env");
+        };
+        assert_eq!(app, "web");
+        assert_eq!(namespace, "shop");
+        assert_eq!(
+            assignments,
+            [
+                ("POOL_SIZE".to_string(), "12".to_string()),
+                ("URL".to_string(), "a=b".to_string())
+            ]
+        );
+        assert_eq!(unset, ["DEBUG"]);
+        assert!(parse(&["relish", "set", "env", "web", "--unset", "DEBUG"]).is_ok());
+        assert!(parse(&["relish", "set", "env", "web"]).is_err());
+        assert!(parse(&["relish", "set", "env", "web", "POOL_SIZE"]).is_err());
+        let cli = parse(&[
+            "relish",
+            "set",
+            "env",
+            "web",
+            "A=1",
+            "--force",
+            "--break-lease",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Set {
+                action: SetAction::Env {
+                    force: true,
+                    break_lease: true,
+                    ..
+                }
+            }
+        ));
+    }
+
     /// #693: `--force` deletes or rolls back an app that GitOps manages.
     #[test]
     fn delete_and_rollback_take_force() {
@@ -7096,6 +7288,9 @@ mod tests {
                             args.push("1".to_string());
                         }
                     }
+                    // A `KEY=VALUE` positional (`relish set env`) needs
+                    // the `=`.
+                    Some(name) if name.contains('=') => args.push("A=1".to_string()),
                     _ => args.push("1".to_string()),
                 }
             }

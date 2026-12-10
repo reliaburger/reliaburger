@@ -1185,7 +1185,10 @@ async fn registry_forwarding_recovers_after_election_and_refuses_lost_quorum() {
         nodes.push(node);
     }
     nodes[0].initialize(members).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // The bounds in this test are hang guards (#2801). The council keeps
+    // production's one- to two-second elections, and a re-election can take
+    // several rounds on a busy host.
+    tokio::time::timeout(Duration::from_secs(60), async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1245,7 +1248,7 @@ async fn registry_forwarding_recovers_after_election_and_refuses_lost_quorum() {
     });
     // TLS setup can overlap an election. Retry using the current route before
     // introducing faults, rather than assuming the bootstrap node still leads.
-    let initial = tokio::time::timeout(Duration::from_secs(5), async {
+    let initial = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             for (index, node) in nodes.iter().enumerate() {
                 if node.current_leader().await == Some(index as u64 + 1) && node.is_leader().await {
@@ -1272,7 +1275,7 @@ async fn registry_forwarding_recovers_after_election_and_refuses_lost_quorum() {
             .partition(initial as u64 + 1, *index as u64 + 1)
             .await;
     }
-    let elected = tokio::time::timeout(Duration::from_secs(5), async {
+    let elected = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             for &index in &survivors {
                 if nodes[index].current_leader().await == Some(index as u64 + 1)
@@ -1301,14 +1304,39 @@ async fn registry_forwarding_recovers_after_election_and_refuses_lost_quorum() {
             .is_err(),
         "isolated old leader served ownership"
     );
-    directory_tx.send(view(elected)).unwrap();
-    assert!(
-        matches!(forwarder.query(None, reliaburger::cluster::identity::raft_id_from_name("node"), RegistryQuery::Retirements).await.unwrap(), RegistryQueryResponse::Retirements(items) if items.is_empty())
-    );
-    assert!(matches!(
-        forwarder.write(None, mutation.clone()).await.unwrap(),
-        reliaburger::council::CouncilResponse::GcApproved { .. }
-    ));
+    // The new leader refuses (503) until it has committed in its own term,
+    // and on a busy host leadership can move again between the two
+    // survivors. Like a client, ask whoever leads now until the route
+    // answers both calls (#2801).
+    let mut leader = elected;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            directory_tx.send(view(leader)).unwrap();
+            let read = forwarder
+                .query(
+                    None,
+                    reliaburger::cluster::identity::raft_id_from_name("node"),
+                    RegistryQuery::Retirements,
+                )
+                .await;
+            if matches!(&read, Ok(RegistryQueryResponse::Retirements(items)) if items.is_empty())
+                && matches!(
+                    forwarder.write(None, mutation.clone()).await,
+                    Ok(reliaburger::council::CouncilResponse::GcApproved { .. })
+                )
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            for &index in &survivors {
+                if nodes[index].is_leader().await {
+                    leader = index;
+                }
+            }
+        }
+    })
+    .await
+    .expect("registry forwarding never recovered after the election");
     network
         .partition(survivors[0] as u64 + 1, survivors[1] as u64 + 1)
         .await;

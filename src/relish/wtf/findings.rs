@@ -29,6 +29,21 @@ pub const DISK_WARNING_PERCENT: u64 = 85;
 pub const DISK_CRITICAL_PERCENT: u64 = 95;
 /// `backup-failing`: no council backup exported for this many intervals.
 pub const BACKUP_STALE_INTERVALS: u64 = 3;
+/// `cpu-throttling`: how far back the stored throttling counters are read.
+pub const CPU_THROTTLING_WINDOW_SECONDS: u64 = crate::bun::diagnostics::CPU_THROTTLE_WINDOW_SECONDS;
+/// `cpu-throttling`: a warning from this percent of periods throttled.
+/// It's the default of the widely used `CPUThrottlingHigh` alert in
+/// kubernetes-mixin: past it, a request that lands in a throttled period
+/// waits for the next one (up to 100 ms), often enough to show in the
+/// tail latency.
+pub const CPU_THROTTLING_WARNING_PERCENT: u64 = 25;
+/// `cpu-throttling`: critical from this percent: most of the time the app
+/// runs, it runs out of quota, so its latency follows its limit, not its
+/// load.
+pub const CPU_THROTTLING_CRITICAL_PERCENT: u64 = 50;
+/// `cpu-throttling`: fewer periods than this in the window (ten seconds of
+/// running at the 100 ms period) say too little to judge.
+pub const CPU_THROTTLING_MIN_PERIODS: u64 = 100;
 
 /// How bad a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -92,7 +107,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "node-dead",
         severities: CRITICAL,
-        meaning: "Mustard gossip marks the node dead or suspect: the cluster no longer counts it as alive",
+        meaning: "Mustard gossip marks the node dead or suspect: the cluster no longer counts it as alive. It names the apps it strands in `strands`, and their own findings name it as their `cause`",
         thresholds: &[],
     },
     FindingKind {
@@ -186,7 +201,13 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "active-faults",
         severities: WARNING,
-        meaning: "Smoker faults are injected and still active, so what you see may be a drill",
+        meaning: "Smoker faults are injected and still active, so what you see may be a drill. It lists each fault with who injected it, when, for how long and why, and names the apps it affects in `strands`; `wtf --app` keeps the faults on that app or on its calls",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "fault-on-app",
+        severities: WARNING,
+        meaning: "an active Smoker fault acts on this app, or on its calls to another (`--from`): what it does, who injected it, when, for how long and why. The app's own findings that the fault explains name it as their `cause`",
         thresholds: &[],
     },
     FindingKind {
@@ -411,6 +432,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "replicas-unknown",
+        severities: WARNING,
+        meaning: "an app's replicas are placed on a node gossip calls suspect or dead: they may still run, but nobody can see them",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "unschedulable",
         severities: WARNING,
         meaning: "the scheduler placed only some of an app's replicas and recorded why the rest have no node",
@@ -447,9 +474,34 @@ pub const FINDINGS: &[FindingKind] = &[
     },
     FindingKind {
         id: "cpu-throttling",
-        severities: WARNING,
-        meaning: "an app's cgroup accumulated throttled CPU time over the observation window: it wants more CPU than its limit",
-        thresholds: &[],
+        severities: &[Severity::Warning, Severity::Critical],
+        meaning: "an app's instances ran out of CPU quota in a share of their CFS periods over the window, read from the stored `process_cpu_throttled_periods_total` and `process_cpu_periods_total`, so it shows after the peak: the app wants more CPU than its limit",
+        thresholds: &[
+            Threshold {
+                constant: "CPU_THROTTLING_WARNING_PERCENT",
+                value: CPU_THROTTLING_WARNING_PERCENT,
+                unit: Unit::Percent,
+                meaning: "periods throttled that make it a warning",
+            },
+            Threshold {
+                constant: "CPU_THROTTLING_CRITICAL_PERCENT",
+                value: CPU_THROTTLING_CRITICAL_PERCENT,
+                unit: Unit::Percent,
+                meaning: "periods throttled that make it critical",
+            },
+            Threshold {
+                constant: "CPU_THROTTLING_WINDOW_SECONDS",
+                value: CPU_THROTTLING_WINDOW_SECONDS,
+                unit: Unit::Seconds,
+                meaning: "how far back the stored counters are read",
+            },
+            Threshold {
+                constant: "CPU_THROTTLING_MIN_PERIODS",
+                value: CPU_THROTTLING_MIN_PERIODS,
+                unit: Unit::Count,
+                meaning: "periods in the window below which it isn't judged",
+            },
+        ],
     },
 ];
 

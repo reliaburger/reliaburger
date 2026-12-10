@@ -94,7 +94,7 @@ power-loss survival; those results need the separate qualification record.
 The `sysinfo` crate gives us cross-platform system metrics without writing platform-specific code. On both Linux and macOS, we collect:
 
 - **Node-level:** CPU usage, memory used/total, disk used/total, network rx/tx bytes and packets
-- **Per-process:** CPU percentage and RSS memory for each running container (by PID)
+- **Per-process:** CPU percentage and RSS memory for each running container (by PID), or from its cgroup on Linux, plus its CPU throttling counters ([Running into the CPU limit](#running-into-the-cpu-limit))
 
 One refresh call cost us a release candidate. `System::refresh_all()` looks like the obvious choice, but in sysinfo 0.33 it refreshes processes *without* removing the ones that have exited, and sysinfo keeps each tracked process's `/proc/<pid>/stat` file open so the next refresh is cheaper. Bun raises its open-file limit to about a million, so nothing capped that cache either. The V02 soak's workloads start a short-lived process every second or so, and after half an hour one node's Bun held 1,532 open files (992 of them `stat` files for processes long gone) and 951 MB of memory. The collector now refreshes memory, CPU and processes separately, asks for dead processes to be removed, and turns sysinfo's file cache off. `exited_processes_are_forgotten_on_refresh` starts twenty `sleep`s, lets one refresh see them, kills them, and checks the next refresh has forgotten every one; with `refresh_all` it still tracks all twenty.
 
@@ -250,6 +250,82 @@ Each node still stops at 10,000 rows, so on a cluster the entry node merges answ
 The dashboard's app charts had a bug of their own: `brioche.js` expected an array, the per-app endpoint answered `{data, warnings}`, and the script returned early. Every app chart was empty, always. They now read from a small chart endpoint that returns series already lined up per instance, `{timestamps, series: [{label, values}]}`, with counters as rates and histograms as means, so the browser only draws. A Rust test pins that shape, because that's the contract the JavaScript relies on. An app with scraped metrics also gets a requests-per-second chart (its `http_requests_total`, or failing that its own first counter) and a latency chart.
 
 Configure fixed URLs with `[[metrics.scrape_targets]]` when there's no app to hang them on (a node exporter, say); those keep their `job` as the `app` label.
+
+### Running into the CPU limit
+
+"It's slow at peak" has a handful of usual causes, and one of the commonest is the CPU limit. An app limited to 250m gets 25 ms of CPU in every 100 ms window. Once it has used them, the kernel stops its threads until the next window starts. Requests wait, latency climbs, and CPU usage looks fine on a chart, because an app held at its limit never shows more than the limit. Until 0.3.6 nothing kept that evidence. `relish wtf` read it live, so an hour after the peak there was nothing to find ([#2847](https://github.com/reliaburger/reliaburger/issues/2847)).
+
+The kernel counts it all the time anyway. A cgroup v2 group with the cpu controller has three lines in its `cpu.stat` for this:
+
+```text
+nr_periods 120
+nr_throttled 30
+throttled_usec 2500000
+```
+
+`nr_periods` counts the 100 ms windows in which the group had work to run, `nr_throttled` the ones in which it ran out of quota, and `throttled_usec` how long its threads spent waiting, summed over CPUs. The collector already read `cpu.stat` for `usage_usec`, from the instance's own cgroup since [#2722](https://github.com/reliaburger/reliaburger/issues/2722). Now `parse_cpu_stat` reads the whole file once and picks out all four:
+
+```rust
+for line in stat.lines() {
+    let Some((key, value)) = line.split_once(' ') else {
+        continue;
+    };
+    let slot = match key {
+        "usage_usec" => &mut usage_usec,
+        "nr_periods" => &mut periods,
+        "nr_throttled" => &mut throttled_periods,
+        "throttled_usec" => &mut throttled_usec,
+        _ => continue,
+    };
+    *slot = value.trim().parse::<u64>().ok();
+}
+```
+
+The `match` doesn't produce a value to store; it produces *where* to store it. Each arm is a `&mut Option<u64>`, a mutable borrow of one of four local variables, and `*slot = ...` writes through it, like assigning through a pointer in C. The borrow checker allows it because `slot` lives for one turn of the loop, and in that turn nothing else touches the variable it points at. `continue` works as an arm because its type is `!`, "never returns", which fits wherever a `&mut Option<u64>` is expected.
+
+Throttling comes back only when all three counters parse. A group without the cpu controller, a process-runtime instance with no cgroup and a Mac have no such lines, and they get no throttling series at all, not a series of zeros. A zero would say "never throttled", and nothing measured that. There's no log line either: a missing file there is the normal case, every ten seconds.
+
+The collector stores the three as counters, labelled like the instance's CPU and memory (`app`, `namespace`, `instance`, `node`, `pid`): `process_cpu_periods_total`, `process_cpu_throttled_periods_total` and `process_cpu_throttled_seconds_total`, the last in seconds because that's the Prometheus base unit. What it doesn't store is a ratio. The collector could work one out each tick from the previous reading, as it does for `process_cpu_percent`, but a stored ratio is fixed to the ten-second interval it was taken over, and averaging ratios over a longer window weighs a quiet interval the same as a busy one. Counters keep the arithmetic for later: the throttled share of any window is the increase of one counter over the increase of the other, so ten seconds, ten minutes and a day all come from the same rows. That's the usual Prometheus shape, and the `_total` suffix is enough for `is_counter` to treat them as counters everywhere already.
+
+So the ratios are computed when they're read. `relish top` takes the two newest samples of the period counters for each instance and shows the throttled share between them in its `THROTTLED` column. `relish metrics` adds a derived line, `process_cpu_throttled_percent`, which isn't a stored series, and `--name process_cpu_throttled_percent` shows it per instance with a trend. The dashboard's app page gets a "CPU Throttled" chart from a new chart kind, `percent`, which draws `100 × rate(name) / rate(over)` per instance. The throttled-time ratio needs no derived name: `process_cpu_throttled_seconds_total` as a rate is already seconds throttled per second.
+
+Three more series per instance cost little. Each is one row per collection tick, and the node's minute rollups and the council's summaries carry them like any other series, with no change to either format. All three names are reserved, with the derived one, so an app can't export a `process_cpu_throttled_periods_total` of its own and confuse the charts.
+
+### A finding after the peak
+
+`relish wtf` had a `cpu-throttling` check before any of this, and it was the wrong shape. When you ran `wtf`, each node read every instance's `throttled_usec`, slept a second, read it again, and reported any increase. So it saw only the second you ran it in. A traffic peak that throttled `web` for ten minutes and ended five minutes ago left nothing, and any throttling at all in that one second, however slight, was a warning.
+
+Now the stored counters answer it. `/v1/diagnostics` reads the last ten minutes of the three throttling counters from the node's own Mayo store, and `cpu_throttle_history` in `src/bun/diagnostics.rs` works out each instance's rise over the window:
+
+```rust
+fn increase(points: &mut [(u64, f64)]) -> f64 {
+    points.sort_by_key(|(timestamp, _)| *timestamp);
+    points
+        .windows(2)
+        .map(|pair| {
+            let (before, after) = (pair[0].1, pair[1].1);
+            if after >= before { after - before } else { after }
+        })
+        .sum()
+}
+```
+
+`windows(2)` yields every overlapping pair of neighbouring samples as a two-element slice, so the sum adds up the rise between each sample and the next. A counter that went down was reset, and counts from zero: that's Prometheus's `increase()` rule. Every label set is its own series, and a restarted instance gets a new `pid` label, so its fresh counters add to the old ones rather than subtracting from them. The node also reads each live instance's `cpu.max` (`25000 100000` is 25 ms of CPU in every 100 ms, so 250 millicores) to name the limit, and no longer sleeps, so `wtf` got a second faster on the way.
+
+`wtf` adds an app's instances together and divides throttled periods by periods. That share, not throttled seconds, is the number to judge, because it doesn't grow with the number of CPUs or the length of the window. Then two thresholds:
+
+- **25% is a warning.** It's the default of the `CPUThrottlingHigh` alert in kubernetes-mixin ([config.libsonnet](https://github.com/kubernetes-monitoring/kubernetes-mixin/blob/master/config.libsonnet)), which most Prometheus set-ups for Kubernetes run. Past it, a request that lands in a throttled period waits for the next one, up to 100 ms, and does so often enough to show in the tail.
+- **50% is critical.** The app runs out of quota in most of the periods it runs, so its latency follows its limit rather than its load.
+
+An idle period doesn't count as a period at all (`nr_periods` counts only periods with work to run), so ten quiet minutes and two busy ones give the busy minutes' share, not a diluted one. That's what lets a ten-minute window catch a two-minute peak. An app with fewer than 100 periods, ten seconds of running, isn't judged: two throttled periods out of three is 67%, and means nothing.
+
+```text
+web throttled 38% of periods in the last 10 m; CPU limit 250m
+```
+
+The finding's details give each instance its own share, worst first, because the fix depends on the spread: every instance throttled means the limit is too low for the work, and one hot instance means uneven load that more replicas would spread. `relish agent context` ranks throttling with the causes of an app's trouble, ahead of a `no-backends` it explains, and its next step is `relish metrics web --name process_cpu_throttled_percent`, which shows when.
+
+The tests start from rows, not from a cgroup: `throttling_history_is_each_counters_rise_over_the_window` hands `cpu_throttle_history` three samples of each counter and expects 38 of 100 periods, and `a_restart_adds_its_new_series_and_a_reset_counts_from_zero` checks neither a new PID nor a reset makes the rise negative. In `diagnose.rs`, `an_app_throttled_in_38_percent_of_its_periods_is_a_warning` checks the sentence above, and `light_or_brief_throttling_is_no_finding` checks 24%, and 50 periods all throttled, stay quiet.
 
 ## Alert evaluation
 

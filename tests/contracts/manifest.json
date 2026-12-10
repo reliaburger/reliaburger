@@ -4300,6 +4300,19 @@
           ]
         },
         {
+          "id": "issue-2847-runc_a_cpu_limited_container_counts_throttled_periods",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_cpu_limited_container_counts_throttled_periods",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs",
+            "src/mayo/collector.rs",
+            "src/mayo/job_metrics.rs"
+          ]
+        },
+        {
           "id": "issue-2392-runc_exec_output_past_the_limit_is_cut_and_the_first_mebibyte_returned",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_exec_output_past_the_limit_is_cut_and_the_first_mebibyte_returned",
@@ -6302,6 +6315,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+          "binary": "reliaburger::placement",
+          "test": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-partition_isolates_a_node_for_real",
           "binary": "reliaburger::placement",
           "test": "partition_isolates_a_node_for_real",
@@ -6324,9 +6348,31 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings",
+          "binary": "reliaburger::placement",
+          "test": "wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-losing_the_leader_node_places_only_its_replica_on_the_survivors",
           "binary": "reliaburger::placement",
           "test": "losing_the_leader_node_places_only_its_replica_on_the_survivors",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-request_less_apps_spread_over_the_cluster",
+          "binary": "reliaburger::placement",
+          "test": "request_less_apps_spread_over_the_cluster",
           "requires": [
             "cluster-tests"
           ],
@@ -6492,6 +6538,17 @@
           "id": "legacy-ci-reliaburger-placement-rolling_back_through_a_node_that_never_ran_the_app_keeps_its_scale",
           "binary": "reliaburger::placement",
           "test": "rolling_back_through_a_node_that_never_ran_the_app_keeps_its_scale",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-set_env_through_a_follower_rolls_out_a_new_spec_into_history",
+          "binary": "reliaburger::placement",
+          "test": "set_env_through_a_follower_rolls_out_a_new_spec_into_history",
           "requires": [
             "cluster-tests"
           ],

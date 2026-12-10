@@ -5398,6 +5398,13 @@ exec in rbtest-…-06-peer/fw-allowed failed: API error (status 404):
 {"error":"app \"fw-allowed\" not found in namespace \"rbtest-…-06-peer\""}
 ```
 
+(A note from 9 December 2026: that packing is no longer the default. 0.3.6
+places a new app on the emptiest node and lets an app opt into packing with
+`strategy = "pack"`, after a benchmark against k3s found the same pile-up on
+one node ([#2859](https://github.com/reliaburger/reliaburger/issues/2859);
+chapter 2 has the story). Callers now land on any node; the
+fix below never depended on where.)
+
 It looked like read-your-writes: the wait for `fw-allowed` had seen it
 running cluster-wide 210 ms earlier, and then a node claimed not to know it.
 But the wait reads every node's `/v1/status`, and the exec asked one. The
@@ -6009,8 +6016,8 @@ fifteen cases timed out "still waiting for identity-app to reach 1 running
 replica(s) cluster-wide; last saw 0 instance(s)". The apply had committed. The
 leader had placed the apps. No instance ever appeared.
 
-The placement part is ordinary. Our scheduler bin-packs, so every test workload
-went to the fullest node, which was now node 3 (node 2 during one pulse, after
+The placement part is ordinary. Our scheduler bin-packed then (it spreads by
+default since 0.3.6, #2859), so every test workload went to the fullest node, which was now node 3 (node 2 during one pulse, after
 a power-off shuffled things around). Node 3's journal (BST, an hour ahead of
 the UTC above) had the rest:
 
@@ -10064,6 +10071,51 @@ through `DropOffRuntime`, every turn ended at its deadline. We kept only
 the passing version: the failing one pins which worker tokio picks, and
 that's tokio's to change.
 
+Its first verdict was "the worst turn took under 750 ms": the 500 ms
+deadline plus 250 ms of slack. That's a bet on the host's speed, and a
+sweep of the suite for bets like it (#2801) put this one in its riskiest
+tier. A coverage build runs three to ten times slower, and a turn's
+bookkeeping after its deadline grows with it. So the bound is now the
+close itself, stretched to 2 s. The sibling starts the close while a
+turn waits for its deadline, and a close that holds the timers can't let
+that turn end until the close is over: past 2 s, whatever the host. A
+turn that waited out the stalled 2.5 s write fails the same bound. A
+turn that gave up at its deadline has 1.5 s to spare. The bound didn't
+get looser so much as it got a reason.
+
+Even 1.5 s isn't enough everywhere. Run at background priority on a
+laptop with a load average of 28, one of these turns took 11 s. Wall
+time alone can't tell that host from the bug: both make tokio's timers
+fire late. A plain OS thread can. `HostLateness` sleeps 10 ms at a time
+on a thread of its own, outside tokio, and keeps the worst overrun. The
+bug stalls one tokio worker in a system call, which that thread never
+notices. A starved host makes every thread late, that one included. So
+the bound is the close plus the host's lateness: 2 s on a host with CPU
+to spare, where the bug still fails it, and only as loose as a starved
+host makes it.
+
+Two older scenarios, the startup retirements whose leader or runtime
+inventory is slow, keep the 750 ms bound, plus however late the
+runtime's own timers fired while they ran. A `TimerLateness` probe on
+the same current-thread runtime sleeps 10 ms at a time and keeps the
+worst overrun it sees. That matters because the failure they guard
+against is an idle wait: a turn that waits a fixed second instead of
+until its deadline. An idle runtime fires the probe on time, so on a
+quiet host the bound stays at 750 ms and the fixed second still fails.
+A host so busy that its timers fire half a second late can't tell the
+two apart in wall time, and the bound stops pretending it can.
+
+The rest of the sweep's agent-loop entries took one of three routes.
+Where the test controls when the slow thing ends, a barrier, a leader
+held behind a `watch` gate, or a 60 s health probe, a tight timeout
+became a generous one, because the failure it catches is "never", not
+"late". Where the property is an ordering, it became one:
+`concurrent_sigterm_ignoring_stops_overlap` used to prove two stubborn
+stops overlapped by finishing in under two graces, and now waits until
+both instances are `Stopping` at once, which serial stops never are.
+And where everything the test waits on is a tokio timer, it runs on a
+paused clock, so "the status read took no time" means exactly that.
+
 #### The line that stopped the clock
 
 The next blocking call on a worker came from the one place every
@@ -13213,12 +13265,15 @@ query string, which nobody typing at a shell has seen. One attribute fixes
 it: `#[arg(trailing_var_arg = true, required = true)]`, and clap refuses the
 line before anything is sent.
 
-Two more stayed as they were, because another change was already rewriting
-the code that picks the node: `--instance` takes only the full id
-(`default__web-1`), while `relish port-forward` also takes `web-1` and `1`;
-and when nothing matches, a typo, the wrong `--namespace`, a stopped app and
-a crashed one all get the same `no running instance of default/nope was found
-on a reachable node`. The manual says so, and points at `relish apps`.
+Two more waited for another change that was already rewriting the code that
+picks the node (Chapter 3, "The tunnel goes where the instance is"):
+`--instance` took only the full id (`default__web-1`), while `relish
+port-forward` also takes `web-1` and `1`; and when nothing matched, a typo,
+the wrong `--namespace`, a stopped app and a crashed one all got the same
+`no running instance of default/nope was found on a reachable node`. That
+change gave exec port-forward's `names_instance`, so `web-1` and `1` work
+too, and made the message point at `relish apps web --namespace default`,
+which tells those cases apart.
 
 The last rough edge only showed up because we drove `-it` from a
 pseudo-terminal we opened ourselves, as a CI job or `script` would. Nobody had

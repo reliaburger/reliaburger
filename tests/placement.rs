@@ -2204,6 +2204,151 @@ fn peer_state(observer: &Node, target: &str) -> Option<reliaburger::mustard::sta
         .map(|m| m.state)
 }
 
+/// #2826: an app pinned to a node that's then cut off may still run there;
+/// nobody can see it. The scheduler keeps its placement, since no other node
+/// may take it. The summary `relish status` and `agent context` read must
+/// call it unknown and name the node it was last on, and `wtf` must say the
+/// same, not that it can't be placed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable() {
+    use reliaburger::bun::summary::AppState;
+    use reliaburger::mustard::state::NodeState;
+
+    let auth = NodeFaultAuth::admin("pinned-partition-admin");
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let zone = |zone: &str| NodeSetup {
+        labels: std::collections::BTreeMap::from([("zone".to_string(), zone.to_string())]),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("k1", base, vec![], &shutdown, Some(auth.clone()), zone("a")).await;
+    let n2 = start_node_with(
+        "k2",
+        base + 4,
+        vec![local(base)],
+        &shutdown,
+        Some(auth.clone()),
+        zone("a"),
+    )
+    .await;
+    let n3 = start_node_with(
+        "k3",
+        base + 8,
+        vec![local(base)],
+        &shutdown,
+        Some(auth),
+        zone("b"),
+    )
+    .await;
+    let nodes = [&n1, &n2, &n3];
+    let converged = wait_until(Duration::from_secs(30), || {
+        nodes.iter().all(|observer| {
+            ["k1", "k2", "k3"]
+                .iter()
+                .all(|name| peer_state(observer, name) == Some(NodeState::Alive))
+        }) && council_membership_settled(&nodes, 3)
+    })
+    .await;
+    assert!(
+        converged,
+        "gossip and the three-voter council never converged"
+    );
+
+    let pinned = r#"
+        [app.ledger]
+        image = "app:v1"
+        command = ["sleep", "600"]
+
+        [app.ledger.placement]
+        required = ["zone=b"]
+    "#;
+    let home = apply_until_live(&n1, &nodes, pinned, "ledger").await;
+    assert_eq!(home, ["k3"], "ledger is pinned to k3");
+
+    partition(&n3, &["k1".to_string(), "k2".to_string()])
+        .await
+        .expect("partition injection should succeed");
+
+    // The partition lasts a minute; the summary must say so well inside it.
+    let mut last = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let summary = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the summary never called ledger unknown on k3; last saw {last}"
+        );
+        if let Ok(summary) = n1.client.cluster_summary().await
+            && let Some(apps) = summary.apps.value.as_ref()
+        {
+            last = format!("{:?}", apps.worst);
+            let ledger = apps.worst.iter().find(|app| app.app == "ledger");
+            if ledger.is_some_and(|app| {
+                app.state == AppState::Unknown
+                    && app.unseen.iter().any(|unseen| {
+                        unseen.node == "k3"
+                            && unseen.replicas == 1
+                            && unseen.since_unix_ms.is_some()
+                    })
+            }) {
+                break summary;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let apps = summary.apps.value.as_ref().unwrap();
+    assert_eq!(apps.unschedulable, 0, "ledger isn't unplaceable: {apps:?}");
+    assert_eq!(apps.down, 0, "ledger isn't down: {apps:?}");
+
+    // The placement stays on k3: nothing moves a pinned app off a lost node.
+    let desired = n1.client.desired_apps().await.unwrap();
+    let ledger = desired.iter().find(|app| app.app == "ledger").unwrap();
+    assert_eq!(
+        ledger.placements,
+        std::collections::BTreeMap::from([("k3".to_string(), 1)])
+    );
+
+    // `relish inspect` doesn't call it unplaced either (#2835).
+    let inspection = reliaburger::relish::inspect::collect(&n1.client, "ledger")
+        .await
+        .expect("inspect collects through k1");
+    let rendered = reliaburger::relish::inspect::render(&inspection);
+    assert!(!rendered.contains("Unplaced:"), "{rendered}");
+
+    // `wtf` (and so `agent context`) never calls it unplaceable. Here k3's
+    // Bun API still answers relish through k1's relay, since the partition
+    // cuts gossip and Raft only, so `wtf` may see the replica running and
+    // say nothing; if it can't, the finding names k3, not the labels.
+    let inputs = reliaburger::relish::wtf::collect(&n1.client, None)
+        .await
+        .expect("wtf collects through k1");
+    let report = reliaburger::relish::wtf::diagnose(&inputs);
+    let about_ledger: Vec<_> = report
+        .warnings
+        .iter()
+        .chain(&report.critical)
+        .filter(|finding| finding.affected_resource == "app.ledger/default")
+        .collect();
+    for finding in &about_ledger {
+        assert_eq!(finding.id, "replicas-unknown", "{about_ledger:?}");
+        assert!(
+            finding
+                .title
+                .starts_with("app ledger: 1 replica on k3, state unknown since "),
+            "{}",
+            finding.title
+        );
+    }
+
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
 /// W11 (L15): a chaos partition populates the real gossip + Raft
 /// transport blocklists, so the isolated node stops answering SWIM
 /// probes and its peers mark it Dead. Healing clears the blocklists and
@@ -2524,6 +2669,177 @@ async fn authenticated_node_kill_fails_and_restores_a_real_cluster_member() {
         "{} did not rejoin after node fault reversal",
         target.name
     );
+
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
+/// #2809: when a node dies, the app pinned to it also reports
+/// `replicas-unknown` (#2826), `unschedulable` or `under-replicated`, and
+/// `no-backends`, beside the node's `node-dead`.
+/// `relish wtf` relates them: the node's finding names the app it strands,
+/// ranks above every finding it causes, and each of the app's findings
+/// names the node as its cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node node-failure acceptance; run with make test-cluster"]
+async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
+    use reliaburger::mustard::state::NodeState;
+    use reliaburger::relish::wtf;
+    use reliaburger::smoker::types::{FaultRequest, FaultType};
+
+    let auth = NodeFaultAuth::admin("cause-admin");
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let setup = |zone: &str| NodeSetup {
+        labels: [("zone".to_string(), zone.to_string())].into(),
+        // The leader gives up the dead node's placement soon, so the
+        // scheduler records the pinned app as unschedulable.
+        stale_node_grace: Some(Duration::from_secs(5)),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with(
+        "c1",
+        base,
+        vec![],
+        &shutdown,
+        Some(auth.clone()),
+        setup("a"),
+    )
+    .await;
+    let n2 = start_node_with(
+        "c2",
+        base + 4,
+        vec![local(base)],
+        &shutdown,
+        Some(auth.clone()),
+        setup("a"),
+    )
+    .await;
+    let n3 = start_node_with(
+        "c3",
+        base + 8,
+        vec![local(base)],
+        &shutdown,
+        Some(auth),
+        setup("c"),
+    )
+    .await;
+    let nodes = [&n1, &n2, &n3];
+    let converged = wait_until(Duration::from_secs(30), || {
+        nodes.iter().all(|observer| {
+            ["c1", "c2", "c3"]
+                .iter()
+                .all(|target| peer_state(observer, target) == Some(NodeState::Alive))
+        })
+    })
+    .await;
+    assert!(converged, "cluster never fully converged to Alive");
+    let voters_ready = wait_until(Duration::from_secs(60), || {
+        council_membership_settled(&nodes, 3)
+    })
+    .await;
+    assert!(voters_ready, "council never settled on three voters");
+
+    // Pinned to zone c: only c3 can run it.
+    let pinned = r#"
+        [app.api]
+        image = "app:v1"
+        command = ["sleep", "600"]
+
+        [app.api.placement]
+        required = ["zone=c"]
+    "#;
+    assert_eq!(apply_until_live(&n1, &nodes, pinned, "api").await, ["c3"]);
+
+    // c3 dies: its cluster transports close and its containers go.
+    let request = FaultRequest {
+        workload: Default::default(),
+        task_index: None,
+        fault_type: FaultType::NodeKill {
+            kill_containers: true,
+        },
+        target_service: String::new(),
+        namespace: None,
+        target_instance: None,
+        target_node: Some("c3".to_string()),
+        duration: Duration::from_secs(120),
+        injected_by: String::new(),
+        reason: Some("#2809 acceptance".to_string()),
+        include_leader: true,
+        override_safety: false,
+        acknowledged: true,
+    };
+    // c1 survives, so it sends the fault and asks wtf afterwards.
+    let observer = &n1;
+    inject_node_fault_once_council_settles(observer, &request)
+        .await
+        .expect("the node fault reaches c3");
+    let failed = wait_until(Duration::from_secs(30), || {
+        peer_state(&n1, "c3") != Some(NodeState::Alive)
+            && peer_state(&n2, "c3") != Some(NodeState::Alive)
+    })
+    .await;
+    assert!(failed, "c1 and c2 still see c3 alive");
+
+    // Ask wtf until the app's findings are tied to the node.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let report = loop {
+        let latest = match wtf::collect(&observer.client, None).await {
+            Ok(inputs) => Some(wtf::diagnose(&inputs)),
+            Err(_) => None,
+        };
+        let related = latest.as_ref().is_some_and(|report| {
+            report.critical.iter().any(|finding| {
+                finding.id == "node-dead"
+                    && finding.affected_resource == "node.c3"
+                    && finding.strands == ["app.api/default"]
+            })
+        });
+        if related {
+            break latest.unwrap();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wtf never named c3 as the cause of api's findings: {latest:#?}"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+
+    let findings: Vec<&wtf::WtfFinding> = report.critical.iter().chain(&report.warnings).collect();
+    let app_findings: Vec<&&wtf::WtfFinding> = findings
+        .iter()
+        .filter(|finding| finding.affected_resource == "app.api/default")
+        .collect();
+    assert!(!app_findings.is_empty(), "{report:#?}");
+    for finding in &app_findings {
+        let Some(cause) = finding.cause.as_ref() else {
+            panic!("{} on api names no cause: {report:#?}", finding.id);
+        };
+        assert_eq!(cause.id, "node-dead");
+        assert_eq!(cause.affected_resource, "node.c3");
+        if finding.id == "unschedulable" {
+            assert_eq!(cause.relation, wtf::CauseRelation::Pinned, "{report:#?}");
+        }
+    }
+    let node_dead = report
+        .critical
+        .iter()
+        .position(|finding| finding.id == "node-dead")
+        .unwrap();
+    for (index, finding) in report.critical.iter().enumerate() {
+        if finding.cause.is_some() {
+            assert!(
+                index > node_dead,
+                "{} ranks above its cause: {report:#?}",
+                finding.id
+            );
+        }
+    }
 
     shutdown.cancel();
     for node in nodes {
@@ -3416,8 +3732,7 @@ async fn wtf_and_path_reach_every_node_through_the_entry_node() {
     let cluster_ports = lease_cluster_ports();
     let base = cluster_ports.base;
     let nodes = start_spread_web_cluster("wt", base, &shutdown).await;
-    // Enter through the middle node, so the path's source (the lowest-named
-    // node running `web`) is somewhere else.
+    // Enter through the middle node, which isn't the lowest-named one.
     let entry = &nodes[1];
     // wtf reads the council from the leader, which it finds through the
     // entry node's view; wait until every node knows the full council.
@@ -3510,8 +3825,12 @@ async fn wtf_and_path_reach_every_node_through_the_entry_node() {
         &entry.client,
     )
     .await
-    .expect("path probe runs on the source node through the relay");
-    assert_eq!(result.source_node, nodes[0].name);
+    .expect("path probe runs on a source node");
+    // The entry node runs `web` too, so the probe runs there, not on the
+    // lowest-named node (#2682). A probe relayed to a node without the
+    // source is `path_probes_from_the_node_relish_is_connected_to_when_it_has_an_instance`
+    // in `src/bun/api/cluster_routing_tests.rs`.
+    assert_eq!(result.source_node, entry.name);
 
     shutdown.cancel();
     for node in &nodes {
@@ -4806,6 +5125,105 @@ async fn rolling_back_through_a_node_that_never_ran_the_app_keeps_its_scale() {
     shutdown.cancel();
 }
 
+/// #2858: `relish set env` through a follower is a deploy like an apply's.
+/// The leader changes the spec it holds, the new spec rolls out on every
+/// node that runs the app, and each of them records it in its deploy
+/// history. Unsetting a key is a second deploy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn set_env_through_a_follower_rolls_out_a_new_spec_into_history() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("se1", base, vec![], &shutdown).await;
+    let n2 = start_node("se2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("se3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    roll_web_out(&nodes, "v1").await;
+    wait_for_released_web(&n1, 1).await;
+    let history_rows =
+        |view: reliaburger::bun::cluster_view::ClusterDeployHistory| view.history.len();
+    let before = history_rows(n1.client.deploy_history("web", "default").await.unwrap());
+
+    let follower = nodes
+        .iter()
+        .find(|n| !*n.thinks_leader.borrow())
+        .expect("a follower");
+    let set_env = |set: &[(&str, &str)], unset: &[&str]| {
+        let set: std::collections::BTreeMap<String, String> = set
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let unset: Vec<String> = unset.iter().map(|key| key.to_string()).collect();
+        async move {
+            // A follower that can't name the leader yet answers 503 and
+            // asks to be retried; anything else fails at once.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                match tokio::time::timeout(
+                    Duration::from_secs(30),
+                    follower
+                        .client
+                        .set_env("web", "default", &set, &unset, false),
+                )
+                .await
+                .expect("set env did not hang")
+                {
+                    Ok(()) => return,
+                    Err(reliaburger::relish::RelishError::ApiError { status: 503, .. })
+                        if tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    Err(error) => panic!("set env through a follower: {error}"),
+                }
+            }
+        }
+    };
+
+    set_env(&[("VERSION", "v2"), ("POOL_SIZE", "12")], &[]).await;
+    let spec = desired_web(&n1).await.expect("web is still desired");
+    assert_eq!(web_version(&spec), Some("v2"));
+    assert_eq!(
+        spec.env.get("POOL_SIZE").map(|value| value.as_str()),
+        Some("12")
+    );
+    assert_eq!(
+        spec.replicas,
+        reliaburger::config::Replicas::Fixed(2),
+        "set env changes the env and nothing else"
+    );
+    // The new spec rolled out on every node that runs web, as an apply's
+    // would, and the nodes recorded it.
+    wait_for_released_web(&n1, 2).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let after = history_rows(n1.client.deploy_history("web", "default").await.unwrap());
+        if after > before {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deploy history never recorded the env change: {before} row(s) before, {after} after"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    set_env(&[], &["POOL_SIZE"]).await;
+    let spec = desired_web(&n1).await.expect("web is still desired");
+    assert!(!spec.env.contains_key("POOL_SIZE"), "{:?}", spec.env);
+    assert_eq!(web_version(&spec), Some("v2"));
+    wait_for_released_web(&n1, 3).await;
+    shutdown.cancel();
+}
+
 /// The council's rollout record for `web` (#692).
 async fn web_rollouts(node: &Node) -> Option<reliaburger::meat::deploy_types::AppRollouts> {
     node.handle
@@ -5635,6 +6053,79 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
     for n in nodes {
         if let Some(c) = &n.handle.council {
             c.shutdown().await.ok();
+        }
+    }
+}
+
+/// #2859: one-replica apps that state no CPU or memory request went to the
+/// same node, because a zero request never made it look fuller. Placement
+/// prefers the emptiest node and scores such apps at a nominal request, so
+/// six of them spread over three equal nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn request_less_apps_spread_over_the_cluster() {
+    const APPS: [&str; 6] = ["fleet0", "fleet1", "fleet2", "fleet3", "fleet4", "fleet5"];
+    let shutdown = CancellationToken::new();
+
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("s1", base, vec![], &shutdown).await;
+    let n2 = start_node("s2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("s3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await; // let reports land
+
+    let toml: String = APPS
+        .iter()
+        .map(|app| format!("[app.{app}]\nscript = \"exec sleep 600\"\n"))
+        .collect();
+    let config = reliaburger::config::Config::parse(&toml).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut last_apply: Option<tokio::time::Instant> = None;
+    let mut placed: Vec<Vec<String>> = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        placed.clear();
+        for app in APPS {
+            placed.push(nodes_with_live(&nodes, app).await);
+        }
+        if placed.iter().all(|live| live.len() == 1) {
+            break;
+        }
+        if last_apply.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+            let _ = tokio::time::timeout(Duration::from_secs(15), n1.client.apply(&config)).await;
+            last_apply = Some(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        placed.iter().all(|live| live.len() == 1),
+        "every app should run one instance: {placed:?}"
+    );
+
+    let mut per_node: std::collections::BTreeMap<&str, usize> = Default::default();
+    for live in &placed {
+        *per_node.entry(live[0].as_str()).or_default() += 1;
+    }
+    assert_eq!(
+        per_node.len(),
+        3,
+        "six apps should use all three nodes: {per_node:?}"
+    );
+    assert!(
+        per_node.values().all(|&n| n <= 3),
+        "no node should take more than half: {per_node:?}"
+    );
+
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
         }
     }
 }

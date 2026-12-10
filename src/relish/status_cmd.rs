@@ -583,6 +583,9 @@ mod tests {
                 target: "api".to_string(),
                 namespace: Some("default".to_string()),
                 remaining_seconds: 360,
+                started_at_unix_secs: None,
+                duration_secs: None,
+                reason: None,
             }],
         });
         summary.alerts = Section::complete(AlertsSection {
@@ -1146,6 +1149,9 @@ mod tests {
                 target: "api".to_string(),
                 namespace: Some("default".to_string()),
                 remaining_seconds: 360,
+                started_at_unix_secs: None,
+                duration_secs: None,
+                reason: None,
             }],
         });
         problems.alerts = Section::complete(AlertsSection {

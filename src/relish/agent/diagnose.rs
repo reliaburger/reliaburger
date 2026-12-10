@@ -10,6 +10,11 @@
 //! the source it's decided. Neither changes anything; `wtf` keeps its own
 //! schema.
 //!
+//! Findings that share a cause say so: an app pinned to a dead node names
+//! the node's `node-dead` finding as its `cause`, and its first next step
+//! looks at the node (#2809). The log lines quoted in `events` have their IP
+//! addresses replaced, as in `relish agent logs` (#2810).
+//!
 //! Where a finding is decided isn't written down anywhere: it's found by
 //! searching the embedded source for the id, so it can't point at a line
 //! that has moved.
@@ -19,11 +24,12 @@ use serde::Serialize;
 
 use super::budget::Rendered;
 use super::envelope::{AgentError, BuildInfo, CommandName, ErrorCode, NextStep};
+use super::redaction::{NodeAddresses, RedactionSummary, Redactor};
 use super::source::{Answer, Bundle, ItemKind, enclosing_items, render_answer};
 use super::untrusted::{Origin, Untrusted};
 use crate::relish::client::BunClient;
 use crate::relish::wtf::findings::{self, FindingKind, Severity, Unit};
-use crate::relish::wtf::{self, WtfFinding, WtfReport, WtfSummary};
+use crate::relish::wtf::{self, WtfCause, WtfFinding, WtfReport, WtfSummary};
 
 /// The file whose checks decide every finding.
 pub const DECIDING_FILE: &str = "src/relish/wtf/diagnose.rs";
@@ -40,7 +46,12 @@ const SHOW_LINES: usize = 40;
 /// one that read this as the way forward spent its whole window paging
 /// through the source (#1687).
 pub(crate) const CODE_STEP_WHY: &str =
-    "optional: the code that decides it, only if you think relish got this wrong";
+    "only if you suspect Reliaburger itself is wrong: the code that decides it";
+
+/// Why a finding's `explain` step is there: a small model runs every step
+/// it's given, so the step says when it's worth it (#2828).
+pub(crate) const EXPLAIN_STEP_WHY: &str =
+    "only if you suspect Reliaburger itself is wrong: what this finding means and its thresholds";
 
 /// What replaces an app's log line where `wtf` quoted it inside our own words.
 pub const LOG_LINE_PLACEHOLDER: &str = "<the app's log line, in events as untrusted text>";
@@ -143,12 +154,14 @@ pub struct DiagnoseData {
     pub cluster: ClusterHeader,
     /// How many checks came out each way.
     pub summary: Summary,
-    /// Critical findings first, then warnings.
+    /// Critical findings first, then warnings; causes first.
     pub findings: Vec<Finding>,
     /// Checks with no verdict.
     pub unknown: Vec<UnknownLine>,
     /// Checks that passed.
     pub ok: Vec<OkLine>,
+    /// What was redacted in the events (#2810).
+    pub redactions: RedactionSummary,
 }
 
 /// One finding, with where to read more.
@@ -168,6 +181,10 @@ pub struct Finding {
     /// What a human would do about it. It may name commands that change the
     /// cluster; those are for a human to run, not an agent.
     pub suggestion: String,
+    /// The finding causing this one; start there (#2809).
+    pub cause: Option<WtfCause>,
+    /// On `node-dead`, the apps it strands.
+    pub strands: Vec<String>,
     /// Related events, oldest first.
     pub events: Vec<FindingEvent>,
     /// The manual section that covers it, when the manual mentions it.
@@ -259,11 +276,12 @@ pub async fn run_diagnose_with(
         }
     };
     let report = wtf::diagnose(&inputs);
+    let nodes = NodeAddresses::fetch(client).await;
     let (bundle, warnings) = load_bundle();
     let build = bundle
         .as_ref()
         .map_or_else(BuildInfo::current, Bundle::build_info);
-    let answer = diagnosis(&report, args.app.as_deref(), bundle.as_ref());
+    let answer = diagnosis(&report, args.app.as_deref(), bundle.as_ref(), nodes);
     render_answer(
         CommandName::Diagnose,
         build,
@@ -289,12 +307,15 @@ pub(crate) fn load_bundle() -> (Option<Bundle>, Vec<String>) {
 }
 
 /// Reshape `report` for an agent. `bundle` supplies the manual and source
-/// pointers; without it they're `null`.
+/// pointers; without it they're `null`. `nodes`' addresses in the events'
+/// text read as their names.
 pub fn diagnosis(
     report: &WtfReport,
     app: Option<&str>,
     bundle: Option<&Bundle>,
+    nodes: NodeAddresses,
 ) -> Answer<DiagnoseData> {
+    let mut redactor = Redactor::new(nodes);
     let critical = report
         .critical
         .iter()
@@ -303,10 +324,11 @@ pub fn diagnosis(
         .warnings
         .iter()
         .map(|finding| (Severity::Warning, finding));
-    let findings = critical
+    let findings: Vec<Finding> = critical
         .chain(warnings)
-        .map(|(severity, finding)| reshape(finding, severity, app, bundle))
+        .map(|(severity, finding)| reshape(finding, severity, app, bundle, &mut redactor))
         .collect();
+    let next = cause_first(&findings).into_iter().collect();
     Answer {
         data: DiagnoseData {
             cluster: ClusterHeader::of(report, app),
@@ -321,10 +343,55 @@ pub fn diagnosis(
                     description: ok.description.clone(),
                 })
                 .collect(),
+            redactions: redactor.summary(),
         },
-        next: Vec::new(),
+        next,
         warnings: Vec::new(),
     }
+}
+
+/// The read-only command a node's trouble starts from.
+pub(crate) const NODES_STEP: &str = "relish nodes --unhealthy";
+
+/// The read-only command a fault on an app starts from (#2842).
+const FAULTS_STEP: &str = "relish fault list";
+
+/// The command that reads `cause`: the faults for a fault on the app, the
+/// nodes for a dead node.
+fn cause_step(cause: &WtfCause) -> &'static str {
+    if cause.id == "fault-on-app" {
+        FAULTS_STEP
+    } else {
+        NODES_STEP
+    }
+}
+
+/// #2809: when findings follow from another, the answer's first next step
+/// is the cause: the finding that causes the most others.
+fn cause_first(findings: &[Finding]) -> Option<NextStep> {
+    let mut caused: Vec<(&WtfCause, usize)> = Vec::new();
+    for cause in findings.iter().filter_map(|finding| finding.cause.as_ref()) {
+        match caused
+            .iter_mut()
+            .find(|(known, _)| known.affected_resource == cause.affected_resource)
+        {
+            Some((_, count)) => *count += 1,
+            None => caused.push((cause, 1)),
+        }
+    }
+    // The first of the most, so ties keep the report's order.
+    let (cause, count) = caused.into_iter().rev().max_by_key(|(_, count)| *count)?;
+    let resource = &cause.affected_resource;
+    let what = if count == 1 {
+        "finding follows"
+    } else {
+        "findings follow"
+    };
+    Some(NextStep {
+        run: cause_step(cause).to_string(),
+        why: format!("start with {resource}: {count} other {what} from it"),
+        read_only: true,
+    })
 }
 
 /// The app and namespace in a resource such as `app.web/default`.
@@ -338,6 +405,7 @@ fn reshape(
     severity: Severity,
     scope: Option<&str>,
     bundle: Option<&Bundle>,
+    redactor: &mut Redactor,
 ) -> Finding {
     let app = app_of(&finding.affected_resource);
     // `wtf` quotes the app's first error line inside its own sentences; take
@@ -359,19 +427,32 @@ fn reshape(
         .map(|event| FindingEvent {
             timestamp: event.timestamp,
             kind: event.kind.clone(),
-            message: event_text(&event.kind, &event.message, app),
+            message: event_text(&event.kind, &event.message, app, redactor),
         })
         .collect();
     let source = bundle.and_then(|bundle| decided_in(bundle, &finding.id));
     let manual = bundle.and_then(|bundle| manual_pointer(bundle, &finding.id));
-    // The finding names the fault. The steps here say more about it; none
+    // The finding names the fault. The first step is the command that
+    // usually finishes the job for it, as in `relish agent context`;
+    // `explain` comes last, for a suspected Reliaburger bug (#2828). None
     // leads into the source, whose pointer stays in `source` (#1687).
-    let mut next = vec![NextStep {
-        run: format!("relish agent explain {}", super::shell_quote(&finding.id)),
-        why: "what this finding means and its thresholds, if the title and details aren't enough"
-            .to_string(),
-        read_only: true,
-    }];
+    let mut next = Vec::new();
+    // #2809: a finding with a cause looks at the cause first; otherwise the
+    // command that usually finishes the job for it leads (#2828).
+    match &finding.cause {
+        Some(cause) => next.push(NextStep {
+            run: cause_step(cause).to_string(),
+            why: format!(
+                "the cause: {} ({}); this finding follows from it",
+                cause.affected_resource, cause.id
+            ),
+            read_only: true,
+        }),
+        None => next.extend(super::context::finding_step(
+            &finding.id,
+            &finding.affected_resource,
+        )),
+    }
     if let (Some((name, _)), None) = (app, scope) {
         next.push(NextStep {
             run: format!("relish agent diagnose --app {}", super::shell_quote(name)),
@@ -379,6 +460,11 @@ fn reshape(
             read_only: true,
         });
     }
+    next.push(NextStep {
+        run: format!("relish agent explain {}", super::shell_quote(&finding.id)),
+        why: EXPLAIN_STEP_WHY.to_string(),
+        read_only: true,
+    });
     Finding {
         id: finding.id.clone(),
         severity,
@@ -386,6 +472,8 @@ fn reshape(
         resource: finding.affected_resource.clone(),
         details: finding.details.iter().map(|detail| scrub(detail)).collect(),
         suggestion: scrub(&finding.suggestion),
+        cause: finding.cause.clone(),
+        strands: finding.strands.clone(),
         events,
         manual,
         source,
@@ -396,17 +484,24 @@ fn reshape(
 /// A related event's message. Only a deploy's is ours: `wtf` writes it from
 /// the operation's id and phase. A restart's is the event message, which can
 /// quote the app, and a log line is the app's own.
-fn event_text(kind: &str, message: &str, app: Option<(&str, &str)>) -> EventText {
+fn event_text(
+    kind: &str,
+    message: &str,
+    app: Option<(&str, &str)>,
+    redactor: &mut Redactor,
+) -> EventText {
     let origin = match kind {
         "deploy" => return EventText::Ours(message.to_string()),
         "log" => Origin::WorkloadLog,
         _ => Origin::EventMessage,
     };
     let text = Untrusted::new(origin, [message]);
-    EventText::Theirs(match app {
+    let mut text = match app {
         Some((name, namespace)) => text.for_app(name, namespace),
         None => text,
-    })
+    };
+    text.redact_addresses(redactor);
+    EventText::Theirs(text)
 }
 
 /// A read-only `source show` of `SHOW_LINES` lines from `line`.
@@ -531,6 +626,10 @@ pub struct ExplainData {
     pub not_found: Option<String>,
     /// Every decision rule, for `--rules`.
     pub rules: Vec<super::why::RuleData>,
+    /// For `--placement APP`: where each replica is, from the scheduler
+    /// now and the newest records. Absent for any other question.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<super::why::AppPlacement>,
 }
 
 /// What one finding means and what decides it.
@@ -838,6 +937,8 @@ Nothing about findings here.
                     },
                 ],
                 affected_resource: "app.web/default".to_string(),
+                cause: None,
+                strands: Vec::new(),
             }],
             warnings: vec![WtfFinding {
                 id: "disk-high".to_string(),
@@ -846,6 +947,8 @@ Nothing about findings here.
                 suggestion: "node node-2 disk is at 88.0%; list images with `relish images`, delete tags you no longer need with `relish images delete <repository:tag>` (untagged images expire after [images] gc_retain_days), or lower log and metric retention in node.toml".to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: "node.node-2".to_string(),
+                cause: None,
+                strands: Vec::new(),
             }],
             unknown: vec![WtfUnknown {
                 source: "faults".to_string(),
@@ -896,7 +999,7 @@ mod tests {
 
     fn diagnosed(bundle: Option<&Bundle>) -> Value {
         let fixture = bundle_or_fixture(bundle);
-        let answer = diagnosis(&report(), None, bundle);
+        let answer = diagnosis(&report(), None, bundle, NodeAddresses::default());
         render_json(
             CommandName::Diagnose,
             &fixture,
@@ -1037,20 +1140,132 @@ mod tests {
         assert_eq!(crashloop["manual"], Value::Null);
         assert_eq!(
             crashloop["next"][0]["run"],
-            "relish agent explain crashloop"
+            "relish agent logs web --tail 20"
         );
     }
 
     #[test]
     fn a_scoped_diagnosis_doesnt_suggest_scoping_again() {
-        let answer = diagnosis(&report(), Some("web"), None);
+        let answer = diagnosis(&report(), Some("web"), None, NodeAddresses::default());
         let next: Vec<&str> = answer.data.findings[0]
             .next
             .iter()
             .map(|step| step.run.as_str())
             .collect();
-        assert_eq!(next, ["relish agent explain crashloop"]);
+        assert_eq!(
+            next,
+            [
+                "relish agent logs web --tail 20",
+                "relish agent explain crashloop"
+            ]
+        );
         assert_eq!(answer.data.cluster.app.as_deref(), Some("web"));
+        let explain = answer.data.findings[0].next.last().unwrap();
+        assert!(
+            explain
+                .why
+                .starts_with("only if you suspect Reliaburger itself is wrong"),
+            "{explain:?}"
+        );
+    }
+
+    /// A finding about `resource`, caused by `cause` when one is given.
+    fn finding(id: &str, resource: &str, cause: Option<&str>) -> WtfFinding {
+        WtfFinding {
+            id: id.to_string(),
+            title: format!("{id} on {resource}"),
+            details: Vec::new(),
+            suggestion: "look".to_string(),
+            correlated_events: Vec::new(),
+            affected_resource: resource.to_string(),
+            cause: cause.map(|node| WtfCause {
+                id: "node-dead".to_string(),
+                affected_resource: node.to_string(),
+                relation: wtf::CauseRelation::Pinned,
+            }),
+            strands: Vec::new(),
+        }
+    }
+
+    /// #2809: the node that strands an app comes first, names the app, and
+    /// is where the answer and each of the app's findings say to start.
+    #[test]
+    fn a_dead_node_comes_first_and_the_findings_it_causes_point_at_it() {
+        let mut node = finding("node-dead", "node.node-3", None);
+        node.strands = vec!["app.api/default".to_string()];
+        let mut report = report();
+        report.critical = vec![
+            node,
+            finding("no-backends", "app.api/default", Some("node.node-3")),
+        ];
+        report.warnings = vec![finding(
+            "unschedulable",
+            "app.api/default",
+            Some("node.node-3"),
+        )];
+
+        let answer = diagnosis(&report, None, None, NodeAddresses::default());
+
+        let findings = &answer.data.findings;
+        assert_eq!(findings[0].id, "node-dead");
+        assert_eq!(findings[0].strands, ["app.api/default"]);
+        // The node's own step is the node list (#2828), never `explain`.
+        assert_eq!(findings[0].next[0].run, "relish nodes --unhealthy");
+        assert_eq!(
+            findings[0].next.last().unwrap().run,
+            "relish agent explain node-dead"
+        );
+        for symptom in &findings[1..] {
+            let cause = symptom.cause.as_ref().unwrap();
+            assert_eq!(cause.affected_resource, "node.node-3", "{}", symptom.id);
+            assert_eq!(symptom.next[0].run, "relish nodes --unhealthy");
+            assert_eq!(
+                symptom.next[0].why,
+                "the cause: node.node-3 (node-dead); this finding follows from it"
+            );
+        }
+        assert_eq!(
+            answer.next,
+            [NextStep {
+                run: "relish nodes --unhealthy".to_string(),
+                why: "start with node.node-3: 2 other findings follow from it".to_string(),
+                read_only: true,
+            }]
+        );
+        let value = serde_json::to_value(&answer.data).unwrap();
+        assert_eq!(value["findings"][1]["cause"]["relation"], "pinned");
+        assert_eq!(value["findings"][0]["cause"], Value::Null);
+    }
+
+    /// #2810: an address in a log line `wtf` quoted is replaced, and the
+    /// answer says so.
+    #[test]
+    fn addresses_in_a_findings_events_are_replaced_and_counted() {
+        let mut report = report();
+        report.critical[0]
+            .correlated_events
+            .push(wtf::CorrelatedEvent {
+                timestamp: 1_999_300,
+                kind: "log".to_string(),
+                message: "dial tcp 10.0.0.3:5432 and 172.16.4.4:5432: i/o timeout".to_string(),
+            });
+        let nodes =
+            NodeAddresses::from_pairs([("node-3".to_string(), "10.0.0.3:9443".to_string())]);
+
+        let answer = diagnosis(&report, None, None, nodes);
+
+        let text = serde_json::to_string(&answer.data).unwrap();
+        assert!(
+            !text.contains("10.0.0.3") && !text.contains("172.16.4.4"),
+            "{text}"
+        );
+        assert!(
+            text.contains("dial tcp node-3:5432 and ipv4-1:5432: i/o timeout"),
+            "{text}"
+        );
+        assert_eq!(answer.data.redactions.count("node_address"), 1);
+        assert_eq!(answer.data.redactions.count("ipv4_address"), 1);
+        assert_eq!(answer.data.redactions.count("reliaburger_token"), 1);
     }
 
     #[test]
@@ -1099,7 +1314,11 @@ mod tests {
             "relish agent source show docs/manual/07_diagnostics.md:3-11"
         );
         assert!(next[1].run.contains(DECIDING_FILE), "{}", next[1].run);
-        assert!(next[1].why.starts_with("optional"), "{}", next[1].why);
+        assert!(
+            next[1].why.starts_with("only if you suspect"),
+            "{}",
+            next[1].why
+        );
     }
 
     #[test]

@@ -80,10 +80,22 @@ env = { LOG_LEVEL = "info" }
 [app.api.placement]
 required = ["zone=eu-west-1a"]  # node labels that must match
 preferred = ["ssd=true"]
+strategy = "spread"       # or "pack"; default "spread"
 
 [[app.api.volumes]]
 path = "/data"            # a managed volume; see `images-and-volumes`
 ```
+
+A new replica goes to a node that passes `required` and runs the fewest of the
+app's replicas. Among those, `preferred` labels count, and then by default the
+node that's emptiest once the replica lands, by CPU and memory requests, as
+Kubernetes does. An app with no `cpu` or `memory` request is ranked as if it
+asked for 100m and 200 MiB, so a fleet of such apps spreads too; that's for
+ranking only, and it never stops an app fitting a node. `strategy = "pack"`
+prefers the fullest node instead, which keeps other nodes free for big
+workloads. Neither strategy puts two replicas of one app on a node while
+another eligible node runs fewer, and changing it doesn't move replicas that
+are already running. Until 0.3.6 every app packed.
 
 CPU follows Kubernetes: a bare number is cores (`cpu = "2"`, `cpu = "0.5-2"`)
 and the `m` suffix is millicores (`"250m"` is a quarter of a core). Memory takes
@@ -525,6 +537,7 @@ see `images-and-volumes`.
 relish apply app.toml            # deploy (or converge) everything in the file
 relish apply app.toml --wait     # ...and return once its apps run and pass their health checks
 relish apply app.toml --dry-run  # preview; no-agent output states its offline assumption
+cat app.toml | relish apply -f - # the manifest from standard input, for a pipe or an agent with no files
 relish lint app.toml             # validate only
 relish logs web -f               # stream logs from every node (--tail 20 for the last 20)
 relish exec web env              # run a command inside an instance; exits with its exit code
@@ -533,6 +546,7 @@ relish events --app web          # the cluster's recent events for one app
 relish top                       # every workload on every node, with CPU and memory
 relish inspect web               # every instance on every node, desired vs running
 relish scale web --replicas 3    # set the count; the next apply of the file puts back its count
+relish set env web POOL_SIZE=12  # change one env value as a deploy; the next apply puts back the file's
 relish stop web                  # scale to zero; `relish apply` starts it again
 relish delete web                # remove the app from the cluster
 ```
@@ -563,11 +577,14 @@ The flags are `docker exec`'s and `kubectl exec`'s:
   interrupts what runs in the shell, not `relish`, and `exit` or Ctrl-D at an
   empty prompt ends the session. `relish` puts your terminal back however
   the session ends. `-t` needs your stdin to be a terminal.
-- `--instance` picks one instance by its full id, such as `default__web-1`
-  (see [instance names](#instance-names)). Unlike `relish port-forward`, it
-  doesn't take `web-1` or `1`. Without it, `relish exec` runs in an instance on the node you're connected
-  to when that node runs one, and otherwise on the lowest-named node that does,
-  so you don't need to know where the app runs.
+- `--instance` picks one instance by name (see [instance names](#instance-names)):
+  the whole id (`default__web-1`), the id without its namespace (`web-1`), or
+  just the ordinal (`1`), as `port-forward` takes them. Without it, `relish
+  exec` runs in an instance on the node you're connected to when that node
+  runs one, and otherwise on the lowest-named node that does, so you don't
+  need to know where the app runs. Either way it says where, on stderr, before
+  the command starts: `exec: default__web-1 on node-2`. Your stdout gets only
+  the command's output.
 
 `relish`'s own flags go before the app name. After it, `--` starts the
 command, and everything from there on is the command's. You can leave `--`
@@ -592,7 +609,8 @@ own. Ask for `-o json` and you get the one-shot answer
 instead: the command runs once with no stdin and no terminal, for at most five
 minutes, and `relish` prints the agent envelope (`"command": "exec"`) once
 it has exited. A command that ran is an answer, whatever its exit code: `ok`
-is `true` and `data` is `{app, namespace, command, exit_code, output}`. When
+is `true` and `data` is `{app, namespace, command, instance, node, exit_code,
+output}`, `instance` and `node` saying where it ran. When
 `relish` can't run it, `ok` is `false` and `error.code` says why:
 `not_found` (no running instance), `forbidden` (the token), `unreachable`,
 `usage` or `api` (the node couldn't start it). The output is at most 1 MiB,
@@ -602,9 +620,9 @@ or `-t` is refused as a `usage` error, with the command to run instead in
 `hint`.
 
 When `relish exec` can't find a running instance on any node it reached, it
-says `no running instance of default/web was found on a reachable node`,
-whatever the reason: a typo, the wrong `--namespace`, a stopped app or a
-crashed one. `relish apps` (or `relish inspect web`) tells them apart. A
+says no running instance was found on any reachable node and points at
+`relish apps web --namespace default`, whatever the reason: a typo, the wrong `--namespace`, a stopped app or a crashed one.
+`relish apps` (or `relish inspect web`) tells them apart. A
 command that doesn't exist in the instance (`relish exec web nosuch`) says
 `relish: command not found in the instance: nosuch` and exits `127`, as a
 shell would; a file that's there but not executable exits `126`. On a node
@@ -773,6 +791,70 @@ Instances tab does the same with `+` and `-`, after asking
 `Scale web from 2 to 3? Applying its file again puts back the file's count. [y/N]`.
 A standalone node has no cluster state to change, so there you edit
 `replicas` and apply.
+
+### Changing env without editing the file
+
+Say `web`'s connection pool is too small, and the fix is `POOL_SIZE=12`
+instead of `5`. You could edit the file and apply it again. `relish set env`
+does it in one command:
+
+```sh
+relish set env web POOL_SIZE=12
+relish set env web POOL_SIZE=12 REGION=eu --unset DEBUG
+relish set env web --unset DEBUG --namespace shop
+```
+
+```text
+$ relish set env web POOL_SIZE=12 --unset DEBUG
+set POOL_SIZE; unset DEBUG on web in default; a rolling deploy starts its instances with the new env (`relish history web` shows it)
+applying the app's file again puts back the file's env
+```
+
+It's a deploy like any other, not a side door. The leader takes the spec it
+holds for `web`, makes the change to its `env`, and applies the result
+through the same path as `relish apply`: validation, policies, owners,
+agent leases, the audit record and a [rolling deploy](#rolling-deploys).
+Because the leader reads and writes the spec in one request, the change
+lands on the spec the cluster has now, not on a copy someone fetched a
+minute ago. An apply that commits in the moment between that read and
+write can still be lost, as with `relish scale`. The rest of the spec stays as it was, and the image stays the
+digest it was bound to. As with a scale, the file wins in the end: apply it
+again and its env comes back, and until you do, `relish apply app.toml
+--dry-run` shows the app as changed. If the new value should stay, put it
+in the file.
+
+`KEY=VALUE` splits at the first `=`, so `URL=postgres://db?sslmode=require`
+works as you'd expect. A later pair for the same key wins. Unsetting a key
+the app doesn't have succeeds and changes nothing, so running the command
+again after a lost answer is safe. `relish set env` refuses a key you both
+set and unset, a key that's empty, longer than 256 bytes or holds `=`, a
+value longer than 128 KiB or holding a NUL byte, more than 100 keys at once,
+the placeholder `[redacted]` as a value (a spec read shows it in place of a
+secret; sending it back would overwrite the secret), and an app GitOps
+manages unless you pass `--force`.
+
+Secrets need a little care. A value typed on the command line shows in the
+process list and your shell history, so encrypt it first and pass the
+ciphertext, which stays encrypted in the cluster until an instance starts:
+
+```sh
+relish secret encrypt --pubkey "$(relish secret pubkey)" --value-file pw.txt
+relish set env web DB_PASSWORD='ENC[AGE:...]'
+```
+
+Whatever you pass, `relish set env` never prints a value: its output, its
+`-o json` answer (`app`, `namespace`, `set` and `unset` as lists of keys,
+and `forced`) and its audit record name the keys only. It needs a `deployer`
+token with the `deploy` permission on the app, since new env means new
+instances. An app that runs on the host (`exec`, `script`, a host path or a
+runtime knob) needs `host-exec` too, as applying it does: its env reaches a
+host process, where `LD_PRELOAD` alone runs code. An agent token is refused,
+as it is for `apply`; it proposes instead. An agent's lease on the app
+refuses the change unless you pass `--break-lease`, and policies judge the
+changed spec as they judge an apply. It's audited as `app.env_changed`, with `env_set` and
+`env_unset` listing the keys, so `relish audit` and `relish timeline --app
+web` show who changed what. A standalone node has no cluster state to
+change, so there you edit `env` and apply.
 
 A delete followed straight away by an apply of the same file may not restart
 anything. A node that hasn't acted on the delete yet sees the app come back

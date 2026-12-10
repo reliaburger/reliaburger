@@ -121,7 +121,13 @@ fn exec_into_a_process_app_streams_pipes_and_passes_the_exit_code() {
         b"",
     );
     assert_eq!(text(&output.stdout), "hello from the app\n", "{output:?}");
-    assert_eq!(text(&output.stderr), "oops\n", "{output:?}");
+    // Before the command's own stderr, one line says where it ran (#2682).
+    let stderr = text(&output.stderr);
+    let (banner, rest) = stderr.split_once('\n').unwrap_or_default();
+    assert!(
+        banner.starts_with("exec: default__shell-0 on ") && rest == "oops\n",
+        "{output:?}"
+    );
     assert_eq!(output.status.code(), Some(5), "{output:?}");
 
     // `-i` pipes stdin through, and its end is the command's end of input.
@@ -152,6 +158,13 @@ fn exec_into_a_process_app_streams_pipes_and_passes_the_exit_code() {
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(answer["data"]["exit_code"], 3, "{answer}");
     assert_eq!(answer["data"]["command"][0], "sh", "{answer}");
+    assert_eq!(answer["data"]["instance"], "default__shell-0", "{answer}");
+    assert!(
+        answer["data"]["node"]
+            .as_str()
+            .is_some_and(|node| !node.is_empty()),
+        "{answer}"
+    );
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     // A command that isn't in the instance never ran (#2830). relish says
     // so in a shell's words and exits 127 (#2816), in a session and in the
@@ -368,6 +381,22 @@ fn interactive_exec_into_a_process_app_echoes_stdin() {
         .unwrap();
     screen.wait_for("42-echoed");
     let transcript = screen.text();
+    // The line naming the instance comes before the session's output, and
+    // ends in `\r\n`: the terminal was still cooked (its `\n` translated)
+    // when relish wrote it, so raw mode never mangles it (#2682).
+    let banner = transcript
+        .find("exec: default__shell-0 on ")
+        .unwrap_or_else(|| panic!("no exec line: {transcript:?}"));
+    let banner_end = banner
+        + transcript[banner..]
+            .find("\r\n")
+            .unwrap_or_else(|| panic!("the exec line isn't a whole line: {transcript:?}"));
+    assert!(
+        transcript
+            .find("33 99")
+            .is_some_and(|output| output > banner_end),
+        "{transcript:?}"
+    );
     assert!(transcript.contains("is-a-tty"), "{transcript:?}");
     assert!(transcript.contains("33 99"), "{transcript:?}");
     // While the session runs, the local terminal is raw: relish passes keys

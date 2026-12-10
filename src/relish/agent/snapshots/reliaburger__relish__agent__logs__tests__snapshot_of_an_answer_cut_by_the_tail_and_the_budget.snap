@@ -187,6 +187,7 @@ expression: value
       "lines_cut": 1,
       "more_than_tail": true,
       "nodes_queried": 3,
+      "redactions": {},
       "truncated": true
     },
     "window": {
@@ -198,7 +199,7 @@ expression: value
     {
       "read_only": true,
       "run": "relish agent logs payments --namespace default --since 1793958300 --tail 50 --line-bytes 64 --max-bytes 18432",
-      "why": "every fetched line; the whole answer is 17564 bytes"
+      "why": "every fetched line; the whole answer is 17580 bytes"
     },
     {
       "read_only": true,
