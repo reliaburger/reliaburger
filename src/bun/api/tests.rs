@@ -64,6 +64,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         unschedulable: None,
         rollout_failed: None,
         volume_homes: Vec::new(),
+        cpu_autoscale: None,
     };
 
     let visible = filter_desired_apps_for_scope(
@@ -9463,6 +9464,50 @@ fn council_app_evidence_carries_the_quota_block() {
     assert_eq!(evidence[1].blocked, Some(reason));
 }
 
+/// #2880: an app with a CPU autoscaler carries the replicas it wants (its
+/// override once it has scaled) and its max, so `wtf` can tell throttling
+/// the autoscaler answers from throttling nothing will. A memory autoscaler
+/// doesn't answer CPU, and an app without one carries none.
+#[test]
+fn council_app_evidence_carries_the_cpu_autoscaler() {
+    let mut desired = crate::council::types::DesiredState::default();
+    let autoscaled = |metric: &str| -> crate::config::app::AppSpec {
+        toml::from_str(&format!(
+            "image = \"x:1\"\nreplicas = 1\n[autoscale]\nmetric = \"{metric}\"\n\
+             target = \"60%\"\nmin = 1\nmax = 3\n"
+        ))
+        .unwrap()
+    };
+    let cpu = crate::meat::types::AppId::new("cpu", "prod");
+    let memory = crate::meat::types::AppId::new("memory", "prod");
+    let plain = crate::meat::types::AppId::new("plain", "prod");
+    desired.apps.insert(cpu.clone(), autoscaled("cpu"));
+    desired.apps.insert(memory, autoscaled("memory"));
+    desired
+        .apps
+        .insert(plain, toml::from_str(r#"image = "x:1""#).unwrap());
+
+    let evidence = council_app_evidence(&desired, None);
+    assert_eq!(
+        evidence[0].cpu_autoscale,
+        Some(crate::bun::diagnostics::CpuAutoscaleEvidence {
+            replicas: 1,
+            max: 3
+        })
+    );
+    assert_eq!(evidence[1].cpu_autoscale, None);
+    assert_eq!(evidence[2].cpu_autoscale, None);
+
+    desired.autoscale_overrides.push((cpu.to_string(), 2));
+    assert_eq!(
+        council_app_evidence(&desired, None)[0].cpu_autoscale,
+        Some(crate::bun::diagnostics::CpuAutoscaleEvidence {
+            replicas: 2,
+            max: 3
+        })
+    );
+}
+
 /// #423: a volume app whose home node is out of the cluster carries that
 /// node, so status, inspect, the dashboard and wtf can say what it waits
 /// for. A decommissioned home, a live one, or a stopped app carries none.
@@ -9611,6 +9656,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         }),
         rollout_failed: None,
         volume_homes: Vec::new(),
+        cpu_autoscale: None,
     };
     let unreachable =
         std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
@@ -9655,6 +9701,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             unschedulable: None,
             rollout_failed: None,
             volume_homes: Vec::new(),
+            cpu_autoscale: None,
         },
         crate::bun::diagnostics::DesiredAppEvidence {
             owner: None,
@@ -9669,6 +9716,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             unschedulable: None,
             rollout_failed: None,
             volume_homes: Vec::new(),
+            cpu_autoscale: None,
         },
     ];
     let rows = statuses_to_dashboard_apps(

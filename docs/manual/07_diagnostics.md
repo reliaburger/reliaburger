@@ -287,14 +287,20 @@ step. A fault doesn't explain an app that can't be placed or launched, so
 those keep no cause. `relish wtf --app web` keeps the faults on web and its
 calls, and none of the others.
 
-`cpu-throttling` reads each instance's stored CPU throttling counters over
-the last 10 minutes, so it shows after the peak: "web throttled 38% of
-periods in the last 10 m; CPU limit 250m", a warning from 25% of periods
-and critical from 50% (why those numbers: `observability`). It and
-`fault-on-app` are why an app misbehaves, so `relish agent context` ranks
-them with the other causes, ahead of `no-backends` or an alert on the same
-app, and points `next` at `relish metrics web --name
-process_cpu_throttled_percent` or `relish fault list`.
+`cpu-throttling` reads each instance's stored CPU throttling counters
+minute by minute, as kubernetes-mixin's `CPUThrottlingHigh` alert does: "web
+throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit
+250m". It's a warning only when the share over the last 5 minutes has stayed
+at 25% or more for 15, so a burst raises nothing, and it clears within 5
+minutes of the throttling stopping. It's never critical. While a CPU
+autoscaler on the app has room to add replicas, it isn't raised at all, and
+its OK row says so (why: `observability`). `fault-on-app` is why an app
+misbehaves, so `relish agent context` ranks it with the other causes, ahead
+of `no-backends` or an alert on the same app, and points `next` at `relish
+fault list`. Throttling ranks with the symptoms, as an alert does: a
+critical on the same app keeps its own step, a crash loop's step answers
+it, and its own step is `relish metrics web --name
+process_cpu_throttled_percent`.
 
 ### Every finding
 
@@ -355,7 +361,7 @@ means, the numbers that decide it and the line of code that does (see
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |
-| `cpu-throttling` | warning, critical | An app ran out of CPU quota in 25% of its periods in the last 10 minutes (critical at 50%) |
+| `cpu-throttling` | warning | An app ran out of CPU quota in 25% of its periods over the last 5 minutes, held for 15, without a CPU autoscaler that has room |
 
 ## `relish timeline`: what changed, and why did it do that?
 

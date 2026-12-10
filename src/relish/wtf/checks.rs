@@ -314,9 +314,11 @@ pub const CHECKS: &[CheckKind] = &[
         id: "cpu-throttling",
         findings: &["cpu-throttling"],
         sources: &["cpu_throttling"],
-        tests: "Reads each instance's stored CPU throttling counters over the last 10 \
-                minutes and adds them up per app. Throttled in 25% of its periods is a \
-                warning, 50% critical: the app wants more CPU than its limit.",
+        tests: "Reads each instance's stored CPU throttling counters over the last 20 \
+                minutes and adds them up per app, minute by minute. Throttled in 25% of \
+                its periods over the last 5 minutes, and at every minute for 15, is a \
+                warning: the app wants more CPU than its limit. A CPU autoscaler with \
+                room makes it an OK row instead.",
         docs: "07_diagnostics.md#every-finding",
         manual: "diagnostics",
     },
