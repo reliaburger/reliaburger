@@ -446,15 +446,14 @@ fn every_real_tool_is_read_only_closed_world_and_not_excluded() {
     );
 }
 
+/// Every tool's command defaults to 24 KiB, `guide` too since its answer
+/// became the chapter's core (#2819).
 #[test]
 fn each_tool_advertises_its_own_default_budget() {
     for spec in real_tools() {
         let schema = Value::Object((*spec.tool.input_schema).clone());
-        let expected = match spec.command.as_str() {
-            _ => 24576,
-        };
         assert_eq!(
-            schema["properties"]["max_bytes"]["default"], expected,
+            schema["properties"]["max_bytes"]["default"], 24576,
             "{}",
             spec.command
         );
