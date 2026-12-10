@@ -482,12 +482,18 @@ fn usage_line(usage: &crate::bun::summary::UsageSection, now_ms: u64) -> Line {
 }
 
 pub(crate) fn apps_line(apps: &crate::bun::summary::AppsSection) -> Line {
+    // `relish status -n NS` counts one namespace's apps, and says so (#2878).
+    let within = apps
+        .namespace
+        .as_deref()
+        .map(|namespace| format!(" in {namespace}"))
+        .unwrap_or_default();
     if apps.total == 0 {
-        return quiet("apps", "none deployed");
+        return quiet("apps", format!("none deployed{within}"));
     }
     // Each app is in exactly one of these, so they add up to the total.
     let mut text = format!(
-        "{}: {} running",
+        "{}{within}: {} running",
         grouped(apps.total.into()),
         grouped(apps.running.into())
     );

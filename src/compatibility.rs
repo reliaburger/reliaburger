@@ -378,10 +378,25 @@ pub struct Compatibility {
 /// doesn't set it encodes as before; `PlacementSpec` refuses unknown fields,
 /// so an older node can't read one that does, and this release's state bump
 /// already keeps an older node out of the cluster.
+/// One injection, one id (#2876): `FaultRule` and `FaultSummary` carry an
+/// optional `injection` stamp and the summary an optional `nodes` list; a
+/// forwarded `POST /v1/fault` takes `injection_node` and `injection_id`,
+/// and `DELETE /v1/fault` takes them and `node` (#2877). The summary's
+/// `FaultBrief` carries an optional `injection` and `AppsSection` an
+/// optional `namespace`, read by `GET /v1/cluster/summary?namespace=NS`
+/// (#2878). None needs a bump: the registry is in memory only, these cross
+/// the wire only as JSON that ignores unknown fields and defaults missing
+/// ones, and the council's node-fault reservation is unchanged.
 /// A `set_env` proposal kind (#2858): `ProposalKind::SetEnv` in council
 /// state, and `RequestKind::SetEnv` with the request's `set` and `unset` on
 /// `POST /v1/proposals`. An older node can't read the kind; this release's
 /// state bump already keeps it out of the cluster.
+/// `SkipReason` in a job definition's `skipped` occurrence has `overlap` and
+/// `unknown_outcome` variants, each naming the run that held a cron
+/// occurrence back, and applying a `JobWrite::Fire` that such a run holds
+/// back now records the skip (#2879). An older node can't read the variants
+/// and applies the same entry differently; this release's state bump already
+/// keeps it out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

@@ -434,8 +434,9 @@ person's write there, so if an agent sits on one, repeat your command with
 every instance, health-checked; can't be undone), <code>cancel-deploy APP</code> (back
 to the last released spec), <code>set-env APP KEY=VALUE... [--unset KEY]</code> (as
 <code>relish set env</code>; secrets read <code>(secret)</code>) and <code>clear-fault ID</code> (an app's
-Smoker fault from <code>relish fault list</code>, <code>--node</code> if two nodes hold that id;
-can't be undone). <code>--dry-run</code> stores nothing. The cluster writes the
+Smoker fault from <code>relish fault list</code>, cleared on every node;
+<code>--node</code> only if two faults share that id; can't be undone).
+<code>--dry-run</code> stores nothing. The cluster writes the
 summary, diff, blast radius and <code>undo</code>; it forecasts where new instances go
 (<code>new_nodes_forecast</code>, <code>unplaced_forecast</code>).
 Proposing leases each app until it's decided. <code>stale</code>: the app changed, or

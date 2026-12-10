@@ -109,6 +109,13 @@ const DEFAULT_SLOTS: u32 = 256;
 /// held an owner for 27 s (#1902); this is twice that, with room to spare.
 const EXIT_POLL_PATIENCE: Duration = Duration::from_secs(60);
 
+/// How long a single-task run's log forwarder may run on once its attempt
+/// has ended and its output has been read, before the attempt stops it and
+/// reports (#2879). A follower ends by itself once it sees its source stop,
+/// which takes one 200 ms poll; one that never sees it would otherwise hold
+/// the run's outcome, and a `forbid` schedule behind it, indefinitely.
+const SINGLETON_LOG_DRAIN: Duration = Duration::from_secs(5);
+
 /// Owned execution backend; host execution retains its separate admission policy.
 pub struct OwnedRunner<G: Grill + Clone> {
     runtime: G,
@@ -142,6 +149,9 @@ pub struct OwnedRunner<G: Grill + Clone> {
     /// How long an attempt's exit polls may go unanswered in a row before
     /// its outcome is Unknown: [`EXIT_POLL_PATIENCE`], shorter in tests.
     exit_poll_patience: Duration,
+    /// How long a single-task run's log forwarder may outlive its attempt:
+    /// [`SINGLETON_LOG_DRAIN`], shorter in tests.
+    log_drain: Duration,
 }
 impl<G: Grill + Clone> OwnedRunner<G> {
     /// Share the exact runtime, ownership inventory and image cache of the agent.
@@ -180,6 +190,7 @@ impl<G: Grill + Clone> OwnedRunner<G> {
             #[cfg(all(feature = "ebpf", target_os = "linux"))]
             namespace_policy: None,
             exit_poll_patience: EXIT_POLL_PATIENCE,
+            log_drain: SINGLETON_LOG_DRAIN,
         }
     }
     /// Sweep `root` instead of the kernel's cgroup tree, so a test can stand
@@ -1230,8 +1241,21 @@ impl<G: Grill + Clone + 'static> TaskRunner for OwnedRunner<G> {
         {
             output.push(text.as_bytes());
         }
-        if let Some(forwarder) = log_forwarder {
-            let _ = forwarder.await;
+        // The forwarder has had the whole attempt to keep up, so what is
+        // left is at most the last poll's worth of lines. A follower that
+        // never sees its source stop, or a log sink that never accepts,
+        // mustn't hold the run's outcome (#2879): the attempt has its exit
+        // status and output already.
+        if let Some(mut forwarder) = log_forwarder
+            && tokio::time::timeout(self.log_drain, &mut forwarder)
+                .await
+                .is_err()
+        {
+            forwarder.abort();
+            crate::diag!(
+                "batch executor {id}: log forwarder still running {:?} after the attempt ended; stopped it",
+                self.log_drain
+            );
         }
         #[cfg(all(feature = "ebpf", target_os = "linux"))]
         if let Some(lease) = namespace_lease {
@@ -1711,12 +1735,20 @@ mod tests {
     async fn start_mock_attempt(
         runner: &std::sync::Arc<OwnedRunner<crate::grill::mock::MockGrill>>,
     ) -> (tokio::task::JoinHandle<Attempt>, crate::grill::InstanceId) {
+        start_mock_task(runner, invocation(), Duration::ZERO).await
+    }
+
+    /// [`start_mock_attempt`] for `task`, with `timeout`.
+    async fn start_mock_task(
+        runner: &std::sync::Arc<OwnedRunner<crate::grill::mock::MockGrill>>,
+        task: TaskInvocation,
+        timeout: Duration,
+    ) -> (tokio::task::JoinHandle<Attempt>, crate::grill::InstanceId) {
         let worker = runner.clone();
-        let work = tokio::spawn(async move {
-            worker
-                .run(&invocation(), Duration::ZERO, &CancellationToken::new())
-                .await
-        });
+        let work =
+            tokio::spawn(
+                async move { worker.run(&task, timeout, &CancellationToken::new()).await },
+            );
         let id = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let polled = runner
@@ -1733,6 +1765,71 @@ mod tests {
         .await
         .expect("the attempt never polled its exit");
         (work, id)
+    }
+
+    /// A single-task run of job "probe", as run 42.
+    fn singleton_invocation() -> TaskInvocation {
+        let mut task = invocation();
+        task.run = Some(crate::bun::task_executor::RunIdentity {
+            batch_id: 42,
+            task_count: 1,
+            job_name: Some("probe".into()),
+        });
+        task
+    }
+
+    /// Run a single-task attempt whose log follower never ends, into `sink`,
+    /// and let its task be OOM-killed. Returns how the attempt ended, or
+    /// `None` when it didn't return in time.
+    async fn singleton_with_endless_logs(
+        sink: tokio::sync::mpsc::Sender<crate::ketchup::types::LogRecord>,
+    ) -> Option<Attempt> {
+        let runtime = crate::grill::mock::MockGrill::new();
+        runtime.set_endless_follow(true);
+        let mut runner =
+            OwnedRunner::new(runtime.clone()).with_log_sink(Some(sink), Default::default());
+        runner.log_drain = Duration::from_millis(200);
+        let runner = std::sync::Arc::new(runner);
+        // The 15 s task timeout of the soak's memory-limit fixture.
+        let (work, id) =
+            start_mock_task(&runner, singleton_invocation(), Duration::from_secs(15)).await;
+        assert!(runner.singleton_instance(42).is_some());
+        runtime.set_exit_code(&id, Some(137));
+        runtime.set_state(&id, ContainerState::Stopped);
+        // Well inside the task timeout: the bound is the drain, not the timeout.
+        let result = tokio::time::timeout(Duration::from_secs(5), work)
+            .await
+            .ok()?
+            .unwrap();
+        assert!(runner.singleton_instance(42).is_none());
+        Some(result)
+    }
+
+    /// #2879: a single-task run's log follower that never sees its source
+    /// stop (a runc follower whose generation was retired under it) held
+    /// the attempt, so an OOM-killed run stayed pending until Bun restarted.
+    /// The attempt now reports within a bounded drain.
+    #[tokio::test]
+    async fn a_singleton_reports_within_its_drain_when_its_log_follower_never_ends() {
+        let (sink, mut logs) = tokio::sync::mpsc::channel(16);
+        let reader = tokio::spawn(async move { while logs.recv().await.is_some() {} });
+        let result = singleton_with_endless_logs(sink)
+            .await
+            .expect("the attempt waited on its log follower");
+        assert_eq!(result.outcome, AttemptOutcome::Exited { code: 137 });
+        reader.abort();
+    }
+
+    /// #2879: a log sink that never accepts a line holds the forwarder the
+    /// same way, and the attempt reports all the same.
+    #[tokio::test]
+    async fn a_singleton_reports_within_its_drain_when_its_log_sink_never_accepts() {
+        let (sink, logs) = tokio::sync::mpsc::channel(1);
+        let result = singleton_with_endless_logs(sink)
+            .await
+            .expect("the attempt waited on its log sink");
+        assert_eq!(result.outcome, AttemptOutcome::Exited { code: 137 });
+        drop(logs);
     }
 
     /// #2288: an exit poll the runtime doesn't answer (a process owner past

@@ -1212,6 +1212,7 @@ async fn agent_drop_fault_refuses_vip_with_eperm() {
         .send(AgentCommand::InjectFault {
             reservation: None,
             replica_evidence: None,
+            injection: None,
             request: FaultRequest {
                 workload: Default::default(),
                 task_index: None,
@@ -1432,6 +1433,7 @@ async fn partition_answers_only_once_every_source_instance_is_covered() {
         .send(AgentCommand::InjectFault {
             reservation: None,
             replica_evidence: None,
+            injection: None,
             request: FaultRequest {
                 workload: Default::default(),
                 task_index: None,
@@ -1572,6 +1574,7 @@ async fn partition_from_an_array_attempt_blocks_its_cgroup() {
         .send(AgentCommand::InjectFault {
             reservation: None,
             replica_evidence: None,
+            injection: None,
             request: FaultRequest {
                 workload: Default::default(),
                 task_index: None,

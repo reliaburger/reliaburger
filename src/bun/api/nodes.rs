@@ -308,6 +308,7 @@ pub(super) async fn node_relay_handler(
         url.push('?');
         url.push_str(query);
     }
+    let exec = relayed_exec(&peer_path, &body, &node);
     let mut request = state.cluster_http.client().request(method.clone(), url);
     if method == axum::http::Method::POST {
         request = request
@@ -318,7 +319,29 @@ pub(super) async fn node_relay_handler(
             .body(body);
     }
     let request = copy_forwarded_auth(request, &headers);
-    relay_exchange(request, &node, RELAY_TIMEOUT).await
+    relay_exchange(request, &node, exec.as_deref(), RELAY_TIMEOUT).await
+}
+
+/// The exec a relayed request runs, as a timeout names it, or `None` when
+/// it isn't an exec. An exec's node answers once the command ends, so a
+/// slow answer is the command's, and saying the node didn't answer blamed
+/// the wrong layer (#2881).
+fn relayed_exec(peer_path: &str, body: &[u8], node: &str) -> Option<String> {
+    let segments: Vec<&str> = peer_path.trim_start_matches('/').split('/').collect();
+    let ["v1", "exec", app, namespace] = segments.as_slice() else {
+        return None;
+    };
+    #[derive(serde::Deserialize)]
+    struct ExecTarget {
+        instance: Option<String>,
+    }
+    let instance = serde_json::from_slice::<ExecTarget>(body)
+        .ok()
+        .and_then(|target| target.instance);
+    Some(match instance {
+        Some(instance) => format!("exec in {instance} on node {node}"),
+        None => format!("exec in {app} (namespace {namespace}) on node {node}"),
+    })
 }
 
 /// `GET /v1/nodes/{node}/relay/{path}`: a WebSocket handshake goes to the
@@ -358,24 +381,26 @@ fn asks_to_follow_events(peer_path: &str, query: Option<&str>) -> bool {
 }
 
 /// Send `request` to `node` and pass back its whole answer, or a 504 if the
-/// answer, body included, isn't in within `timeout`. A peer that sends its
-/// headers and then stalls used to hold the relay for as long as the caller
-/// waited (#2393).
+/// answer, body included, isn't in within `timeout`. A peer that sends its headers
+/// and then stalls used to hold the relay for as long as the caller waited
+/// (#2393). An `exec`, from [`relayed_exec`], is what the 504 then says
+/// didn't finish.
 async fn relay_exchange(
     request: reqwest::RequestBuilder,
     node: &str,
+    exec: Option<&str>,
     timeout: std::time::Duration,
 ) -> Response {
     match tokio::time::timeout(timeout, read_relayed_answer(request, node)).await {
         Ok(response) => response,
-        Err(_) => (
-            StatusCode::GATEWAY_TIMEOUT,
-            format!(
-                "node {node} did not answer within {}s",
-                timeout.as_secs_f64()
-            ),
-        )
-            .into_response(),
+        Err(_) => {
+            let seconds = timeout.as_secs_f64();
+            let message = match exec {
+                Some(exec) => format!("{exec} didn't finish within {seconds} s"),
+                None => format!("node {node} did not answer within {seconds}s"),
+            };
+            (StatusCode::GATEWAY_TIMEOUT, message).into_response()
+        }
     }
 }
 
@@ -542,12 +567,77 @@ mod tests {
 
         let request = reqwest::Client::new().get(format!("http://{address}/v1/events"));
         let started = std::time::Instant::now();
-        let response =
-            relay_exchange(request, "node-2", std::time::Duration::from_millis(300)).await;
+        let response = relay_exchange(
+            request,
+            "node-2",
+            None,
+            std::time::Duration::from_millis(300),
+        )
+        .await;
         peer.abort();
 
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, "node node-2 did not answer within 0.3s");
+    }
+
+    /// A relayed exec whose command doesn't finish in time is the exec's
+    /// timeout, and the 504 says so (#2881).
+    #[tokio::test]
+    async fn a_relayed_exec_that_times_out_says_the_exec_did_not_finish() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Accepts and never answers, as a node whose exec hangs.
+        let peer = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        });
+        let request = reqwest::Client::new().post(format!("http://{address}/v1/exec/web/default"));
+        let response = relay_exchange(
+            request,
+            "node-2",
+            Some("exec in default__web-0 on node node-2"),
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+        peer.abort();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            body,
+            "exec in default__web-0 on node node-2 didn't finish within 0.3 s"
+        );
+    }
+
+    /// An exec's node answers when the command ends, so a relayed exec that
+    /// times out names the exec, not the node (#2881).
+    #[test]
+    fn a_relayed_exec_timeout_names_the_exec_not_the_node() {
+        assert_eq!(
+            relayed_exec(
+                "/v1/exec/fw-second/peer",
+                br#"{"command":["true"],"instance":"peer__fw-second-0"}"#,
+                "rb-3"
+            )
+            .as_deref(),
+            Some("exec in peer__fw-second-0 on node rb-3")
+        );
+        assert_eq!(
+            relayed_exec(
+                "/v1/exec/fw-second/peer",
+                br#"{"command":["true"]}"#,
+                "rb-3"
+            )
+            .as_deref(),
+            Some("exec in fw-second (namespace peer) on node rb-3")
+        );
+        assert_eq!(relayed_exec("/v1/status", b"", "rb-3"), None);
+        assert_eq!(relayed_exec("/v1/path", b"{}", "rb-3"), None);
     }
 
     #[test]

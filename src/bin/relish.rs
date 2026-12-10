@@ -755,6 +755,10 @@ enum Command {
         /// without it.
         #[arg(long)]
         check: bool,
+        /// Count only this namespace's apps, as `relish apps --namespace`
+        /// lists them.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
     },
     /// List apps with their state, problems first; with NAME, that app's
     /// instances.
@@ -762,7 +766,7 @@ enum Command {
         /// List this app's instances instead.
         name: Option<String>,
         /// Only apps in this namespace.
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         namespace: Option<String>,
         /// Only apps that aren't running and ready.
         #[arg(long)]
@@ -2760,21 +2764,26 @@ enum FaultAction {
     NodePressure(Box<FaultNodePressureArgs>),
     /// List all active faults.
     List,
-    /// Clear faults — all, by numeric id, or by service name.
+    /// Clear faults: every one your token may clear, one by id (on every
+    /// node it's on), or a service's. Says what it cleared.
     Clear {
-        /// Fault id or service name to clear (omit to clear all).
+        /// Fault id or service name to clear. Omit it to clear every
+        /// fault your token may clear: all of them unscoped, only its own
+        /// scoped. Node faults are cleared only by id.
         target: Option<String>,
-        /// Namespace of the service to clear. Omit to clear the service in
-        /// every namespace (needs an unscoped token); name a namespace to
-        /// clear only that tenant's faults.
-        #[arg(long, requires = "target")]
+        /// Namespace to clear in. With a service, omit it to clear the
+        /// service in every namespace (needs an unscoped token). With no
+        /// target, it clears only that namespace's faults.
+        #[arg(short = 'n', long)]
         namespace: Option<String>,
-        /// Node which owns a node-level fault id.
-        #[arg(long, requires = "target")]
+        /// Clear only on this node. With a fault id, the node holding it,
+        /// when the same id is on two nodes.
+        #[arg(long)]
         node: Option<String>,
-        /// Confirm that reversing a node-level fault is intentional.
-        #[arg(long, requires = "node")]
-        acknowledge: bool,
+        /// Confirm the clear. A clear never prompts, so this is accepted
+        /// and changes nothing; `--acknowledge` is the same flag.
+        #[arg(long, short = 'y', visible_alias = "acknowledge")]
+        yes: bool,
     },
     /// Run a scripted chaos scenario from a TOML file.
     #[command(visible_alias = "run")]
@@ -2859,11 +2868,16 @@ async fn main() -> ExitCode {
             Ok(source) if rerun_jobs => commands::rerun_jobs(&source, cli.output).await,
             Ok(source) => commands::apply(&source, cli.output, dry_run, break_lease).await,
         },
-        Command::Status { quick, check } => {
+        Command::Status {
+            quick,
+            check,
+            ref namespace,
+        } => {
             use reliaburger::relish::status_cmd;
             let outcome = status_cmd::run(status_cmd::StatusArgs {
                 quick,
                 check,
+                namespace: namespace.clone(),
                 output: cli.output,
             })
             .await;
@@ -3433,13 +3447,13 @@ async fn main() -> ExitCode {
                 target,
                 namespace,
                 node,
-                acknowledge,
+                yes,
             } => {
                 reliaburger::relish::fault::clear(
                     target.clone(),
                     namespace.as_deref(),
                     node.as_deref(),
-                    *acknowledge,
+                    *yes,
                     cli.output,
                 )
                 .await
@@ -6250,8 +6264,32 @@ mod tests {
             cli.command,
             Command::Status {
                 quick: false,
-                check: false
+                check: false,
+                namespace: None,
             }
+        ));
+    }
+
+    /// #2878: `status` takes `-n/--namespace`, as `apps` does.
+    #[test]
+    fn status_and_apps_take_a_namespace_with_n() {
+        for args in [
+            &["relish", "status", "-n", "shop"][..],
+            &["relish", "status", "--namespace", "shop"],
+        ] {
+            let cli = parse(args).unwrap();
+            assert!(
+                matches!(
+                    cli.command,
+                    Command::Status { namespace: Some(ref namespace), .. } if namespace == "shop"
+                ),
+                "{args:?}"
+            );
+        }
+        let cli = parse(&["relish", "apps", "-n", "shop"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Apps { namespace: Some(ref namespace), .. } if namespace == "shop"
         ));
     }
 
@@ -8060,12 +8098,72 @@ mod tests {
     }
 
     #[test]
+    fn parse_fault_clear_a_whole_namespace() {
+        let cli = parse(&["relish", "fault", "clear", "--namespace", "team-a"]).unwrap();
+        match cli.command {
+            Command::Fault {
+                action:
+                    FaultAction::Clear {
+                        target, namespace, ..
+                    },
+            } => {
+                assert!(target.is_none());
+                assert_eq!(namespace.as_deref(), Some("team-a"));
+            }
+            _ => panic!("expected Fault Clear"),
+        }
+    }
+
+    #[test]
     fn parse_fault_clear_by_id() {
         let cli = parse(&["relish", "fault", "clear", "42"]).unwrap();
         match cli.command {
             Command::Fault {
                 action: FaultAction::Clear { target, .. },
             } => assert_eq!(target.as_deref(), Some("42")),
+            _ => panic!("expected Fault Clear"),
+        }
+    }
+
+    /// #2877: a clear with no target needs nothing else. `--node` narrows it
+    /// on its own, and the one confirmation is `--yes` (`--acknowledge`
+    /// is the same flag), never required.
+    #[test]
+    fn parse_fault_clear_needs_no_target_node_or_confirmation() {
+        for args in [
+            &["relish", "fault", "clear"][..],
+            &["relish", "fault", "clear", "--yes"],
+            &["relish", "fault", "clear", "-y"],
+            &["relish", "fault", "clear", "--acknowledge"],
+            &["relish", "fault", "clear", "--node", "node-2"],
+            &[
+                "relish", "-o", "json", "fault", "clear", "-n", "shop", "--yes",
+            ],
+            &["relish", "fault", "clear", "web", "--node", "node-2"],
+        ] {
+            let cli = parse(args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            assert!(
+                matches!(
+                    cli.command,
+                    Command::Fault {
+                        action: FaultAction::Clear { .. }
+                    }
+                ),
+                "{args:?}"
+            );
+        }
+        let cli = parse(&["relish", "fault", "clear", "--node", "node-2", "--yes"]).unwrap();
+        match cli.command {
+            Command::Fault {
+                action:
+                    FaultAction::Clear {
+                        target, node, yes, ..
+                    },
+            } => {
+                assert!(target.is_none());
+                assert_eq!(node.as_deref(), Some("node-2"));
+                assert!(yes);
+            }
             _ => panic!("expected Fault Clear"),
         }
     }

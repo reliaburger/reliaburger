@@ -48,23 +48,116 @@ fn qualified(ctx: &TestContext, app: &str) -> String {
     format!("{}/{app}", ctx.namespace)
 }
 
+/// What a probe's `wget` met, read from what it printed.
+///
+/// BusyBox `wget` exits 1 for every failure, so its exit status can't tell a
+/// denial from a refusal. Its message can: a failed `connect()` prints
+/// `wget: can't connect to remote host (VIP): <strerror>`, and the connect
+/// hook (`ebpf/onion_connect.bpf.c`) picks the errno. A policy refusal
+/// (`ROUTE_DENY`) fails with EPERM, "Operation not permitted". A VIP with no
+/// healthy backend routed yet (`ROUTE_REFUSE`) is redirected to a closed
+/// port, so it fails with ECONNREFUSED, "Connection refused" (#2570).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// `wget` fetched the page.
+    Reached,
+    /// EPERM: the connect hook denied the connection.
+    Denied,
+    /// ECONNREFUSED: the caller's node had nothing healthy to route to.
+    Refused,
+    /// Neither: a timeout, a reset, or output with no marker at all.
+    Other,
+}
+
+impl Outcome {
+    /// Classify a probe's output: `wget`'s own lines, then `REACHED` or
+    /// `BLOCKED` from the probe script.
+    fn of(output: &str) -> Self {
+        let last = output.lines().map(str::trim).rfind(|line| !line.is_empty());
+        if last == Some("REACHED") {
+            Outcome::Reached
+        } else if output.contains("Operation not permitted") {
+            Outcome::Denied
+        } else if output.contains("Connection refused") {
+            Outcome::Refused
+        } else {
+            Outcome::Other
+        }
+    }
+
+    /// The outcome in words, for a failure message.
+    fn describe(self) -> &'static str {
+        match self {
+            Outcome::Reached => "reached",
+            Outcome::Denied => "denied (EPERM: the connect hook refused it)",
+            Outcome::Refused => {
+                "refused (ECONNREFUSED: no healthy backend routed on the caller's node yet, \
+                 not a firewall denial)"
+            }
+            Outcome::Other => "failed with neither EPERM nor ECONNREFUSED",
+        }
+    }
+}
+
+/// The outcome a probe waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    Reached,
+    Denied,
+}
+
+impl Expect {
+    /// Whether `seen` settles the probe, pass or fail, so it stops retrying.
+    ///
+    /// Anything short of `Reached` may be the caller's node catching up: a
+    /// refusal before the backend is routed, and a denial too, since the
+    /// hook denies a namespaced caller a VIP its node doesn't know yet. A
+    /// denial only counts as one with EPERM, and reaching the target settles
+    /// a probe that expects a denial: it's the failure.
+    fn settled_by(self, seen: Outcome) -> bool {
+        match self {
+            Expect::Reached => seen == Outcome::Reached,
+            Expect::Denied => matches!(seen, Outcome::Denied | Outcome::Reached),
+        }
+    }
+}
+
 /// What one probe saw, for the verdict and for a failure message.
 struct Probe {
-    reached: bool,
+    outcome: Outcome,
     detail: String,
 }
 
-/// Whether `from_app`, in `from`'s namespace, can reach `vip:port` over HTTP
-/// (an in-container wget), run on whichever node runs `from_app`.
+impl Probe {
+    fn reached(&self) -> bool {
+        self.outcome == Outcome::Reached
+    }
+
+    /// The outcome and the raw probe, for a failure message.
+    fn report(&self) -> String {
+        format!("{}: {}", self.outcome.describe(), self.detail)
+    }
+}
+
+/// Probe from `from_app`, in `from`'s namespace, to `vip:port` over HTTP (an
+/// in-container wget) until the outcome is what `expect` wants, or settles
+/// it the other way, or the case's deadline ends. The probe runs on
+/// whichever node runs `from_app`.
 ///
 /// The entry node only execs into its own instances, so sending the probe
 /// there passed only while the scheduler put the caller on it (#2755).
-async fn probe(from: &TestContext, from_app: &str, vip: &str, port: u16) -> Result<Probe, String> {
+async fn probe(
+    from: &TestContext,
+    from_app: &str,
+    vip: &str,
+    port: u16,
+    expect: Expect,
+) -> Result<Probe, String> {
     let (node, client) = from.node_running(from_app).await?;
-    probe_on(from, &node, &client, from_app, vip, port).await
+    probe_until(from, &node, &client, from_app, vip, port, expect).await
 }
 
-/// [`probe`], run in `from_app`'s instance on `node`, through `client`.
+/// One probe from `from_app`'s instance on `node`, through `client`.
 async fn probe_on(
     from: &TestContext,
     node: &str,
@@ -87,7 +180,7 @@ async fn probe_on(
         .await?;
     let output = out.trim().replace('\n', " ");
     Ok(Probe {
-        reached: out.contains("REACHED"),
+        outcome: Outcome::of(&out),
         detail: format!(
             "{}/{from_app} on {node} -> {vip}:{port}: {output}",
             from.namespace
@@ -95,36 +188,74 @@ async fn probe_on(
     })
 }
 
-/// Probe from `from_app`'s instance on `node` until it reaches `vip:port`,
-/// or the case's deadline ends.
+/// Probe from `from_app`'s instance on `node` until [`Expect::settled_by`]
+/// says the outcome is final, or the case's deadline ends.
 ///
-/// A changed `allow_from` takes effect with the redeployed target's new
-/// instance, and the old one, with the old rule, keeps the VIP healthy until
-/// the rollout replaces it: up to about 40 s on the Wyse cluster.
-/// Returns the last probe, reached or not, so a failure can show it.
-async fn probe_until_reached(
+/// The cluster's resolve can call a backend healthy before the caller's
+/// node has routed it, and one refused connect within that second failed a
+/// case as "blocked by allow_from" (#2886). A changed `allow_from` takes
+/// effect with the redeployed target's new instance, and the old one, with
+/// the old rule, keeps the VIP healthy until the rollout replaces it: up to
+/// about 40 s on the Wyse cluster. Returns the last probe, settled or not,
+/// so a failure can show it.
+async fn probe_until(
     from: &TestContext,
     node: &str,
     client: &BunClient,
     from_app: &str,
     vip: &str,
     port: u16,
+    expect: Expect,
 ) -> Result<Probe, String> {
+    let mut last: Option<Probe> = None;
     loop {
-        let seen = probe_on(from, node, client, from_app, vip, port).await?;
-        if seen.reached {
+        let seen = match probe_on(from, node, client, from_app, vip, port).await {
+            Ok(seen) => seen,
+            // Near the deadline the exec itself gives up, and its error
+            // alone would hide what the probes before it saw.
+            Err(error) => {
+                return Err(match last {
+                    Some(previous) => {
+                        format!("{error}; the probe before it was {}", previous.report())
+                    }
+                    None => error,
+                });
+            }
+        };
+        if expect.settled_by(seen.outcome) {
             return Ok(seen);
         }
         let waited = from
             .deadline
-            .run(
-                "allow_from change",
-                tokio::time::sleep(Duration::from_secs(2)),
-            )
+            .run("probe retry", tokio::time::sleep(PROBE_RETRY))
             .await;
         if waited.is_err() {
             return Ok(seen);
         }
+        last = Some(seen);
+    }
+}
+
+/// How long a probe waits before trying again.
+#[cfg(not(test))]
+const PROBE_RETRY: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const PROBE_RETRY: Duration = Duration::from_millis(10);
+
+/// Pass if `seen` is an EPERM denial. Reaching the target is the firewall's
+/// failure; anything else, such as a refusal that lasted the case's
+/// deadline, never tested the firewall at all, and the message says which.
+fn denied(seen: &Probe, caller: &str) -> Result<(), String> {
+    match seen.outcome {
+        Outcome::Denied => Ok(()),
+        Outcome::Reached => Err(format!(
+            "{caller} reached the target despite allow_from: {}",
+            seen.detail
+        )),
+        Outcome::Refused | Outcome::Other => Err(format!(
+            "{caller} was never denied with EPERM, so the firewall wasn't tested: {}",
+            seen.report()
+        )),
     }
 }
 
@@ -165,11 +296,11 @@ async fn allow_from_permits_listed_app(ctx: TestContext) -> Result<(), String> {
     peer.wait_running_cluster(allowed, 1).await?;
 
     let (vip, port) = healthy_vip(&ctx, target).await?;
-    let seen = probe(&peer, allowed, &vip, port).await?;
-    if !seen.reached {
+    let seen = probe(&peer, allowed, &vip, port, Expect::Reached).await?;
+    if !seen.reached() {
         return Err(format!(
             "an allowed app could not reach the target: {}",
-            seen.detail
+            seen.report()
         ));
     }
     Ok(())
@@ -186,14 +317,8 @@ async fn unlisted_app_is_denied(ctx: TestContext) -> Result<(), String> {
     peer.wait_running_cluster(blocked, 1).await?;
 
     let (vip, port) = healthy_vip(&ctx, target).await?;
-    let seen = probe(&peer, blocked, &vip, port).await?;
-    if seen.reached {
-        return Err(format!(
-            "an unlisted app reached the target despite allow_from: {}",
-            seen.detail
-        ));
-    }
-    Ok(())
+    let seen = probe(&peer, blocked, &vip, port, Expect::Denied).await?;
+    denied(&seen, "an unlisted app")
 }
 
 /// Adding an app to `allow_from` and redeploying opens the connection,
@@ -210,13 +335,17 @@ async fn firewall_reflects_allow_from_change(ctx: TestContext) -> Result<(), Str
     let (vip, port) = healthy_vip(&ctx, target).await?;
     // Only the target is redeployed below, so the caller stays on this node.
     let (caller_node, caller_client) = peer.node_running(second).await?;
-    let before = probe_on(&peer, &caller_node, &caller_client, second, &vip, port).await?;
-    if before.reached {
-        return Err(format!(
-            "second app reached the target before being allowed: {}",
-            before.detail
-        ));
-    }
+    let before = probe_until(
+        &peer,
+        &caller_node,
+        &caller_client,
+        second,
+        &vip,
+        port,
+        Expect::Denied,
+    )
+    .await?;
+    denied(&before, "the second app, before being allowed,")?;
     // Now allow it and redeploy the target.
     ctx.apply(&target_allowing(
         &ctx,
@@ -226,12 +355,20 @@ async fn firewall_reflects_allow_from_change(ctx: TestContext) -> Result<(), Str
     .await?;
     ctx.wait_running_cluster(target, 1).await?;
     let (vip, port) = healthy_vip(&ctx, target).await?;
-    let after =
-        probe_until_reached(&peer, &caller_node, &caller_client, second, &vip, port).await?;
-    if !after.reached {
+    let after = probe_until(
+        &peer,
+        &caller_node,
+        &caller_client,
+        second,
+        &vip,
+        port,
+        Expect::Reached,
+    )
+    .await?;
+    if !after.reached() {
         return Err(format!(
-            "second app still blocked after being added to allow_from: {}",
-            after.detail
+            "second app still couldn't reach the target after being added to allow_from: {}",
+            after.report()
         ));
     }
     Ok(())
@@ -248,11 +385,11 @@ async fn same_namespace_callers_ignore_allow_from(ctx: TestContext) -> Result<()
     ctx.wait_running_cluster(neighbour, 1).await?;
 
     let (vip, port) = healthy_vip(&ctx, target).await?;
-    let seen = probe(&ctx, neighbour, &vip, port).await?;
-    if !seen.reached {
+    let seen = probe(&ctx, neighbour, &vip, port, Expect::Reached).await?;
+    if !seen.reached() {
         return Err(format!(
-            "an app in the target's namespace was blocked by allow_from: {}",
-            seen.detail
+            "an app in the target's namespace couldn't reach it: {}",
+            seen.report()
         ));
     }
     Ok(())
@@ -335,22 +472,16 @@ async fn allow_from_reaches_callers_on_other_nodes(ctx: TestContext) -> CaseResu
     };
     // A healthy backend on the entry node doesn't mean the caller's node
     // has it yet: its view comes with the next catalogue.
-    let seen = probe_until_reached(&peer, &apart, client, listed, &vip, port).await?;
-    if !seen.reached {
+    let seen = probe_until(&peer, &apart, client, listed, &vip, port, Expect::Reached).await?;
+    if !seen.reached() {
         return Err(format!(
-            "a listed caller on {apart}, away from the target on {target_on:?}, was refused: {}",
-            seen.detail
+            "a listed caller on {apart}, away from the target on {target_on:?}, couldn't reach it: {}",
+            seen.report()
         )
         .into());
     }
-    let seen = probe_on(&peer, &apart, client, unlisted, &vip, port).await?;
-    if seen.reached {
-        return Err(format!(
-            "an unlisted caller on {apart} reached the target despite allow_from: {}",
-            seen.detail
-        )
-        .into());
-    }
+    let seen = probe_until(&peer, &apart, client, unlisted, &vip, port, Expect::Denied).await?;
+    denied(&seen, &format!("an unlisted caller on {apart}"))?;
     Ok(())
 }
 
@@ -545,10 +676,196 @@ mod tests {
             peer: None,
         };
 
-        let seen = probe(&ctx, "fw-allowed", "127.128.0.9", 8080).await;
+        let seen = probe(&ctx, "fw-allowed", "127.128.0.9", 8080, Expect::Reached).await;
         server.abort();
         let seen = seen.unwrap();
-        assert!(seen.reached, "{}", seen.detail);
+        assert!(seen.reached(), "{}", seen.detail);
         assert!(seen.detail.contains("on two"), "{}", seen.detail);
+    }
+
+    // What the probe script prints, as BusyBox `wget` words each case: a
+    // failed connect is `can't connect to remote host (VIP): <strerror>`.
+    const REACHED: &str = "fw-target-0\nREACHED\n";
+    const DENIED: &str = "wget: can't connect to remote host (127.128.0.9): \
+                          Operation not permitted\nBLOCKED\n";
+    const REFUSED: &str = "wget: can't connect to remote host (127.128.0.9): \
+                           Connection refused\nBLOCKED\n";
+    const TIMED_OUT: &str = "wget: download timed out\nBLOCKED\n";
+
+    #[test]
+    fn a_probe_tells_a_denial_from_a_refusal() {
+        assert_eq!(Outcome::of(REACHED), Outcome::Reached);
+        assert_eq!(Outcome::of(DENIED), Outcome::Denied);
+        assert_eq!(Outcome::of(REFUSED), Outcome::Refused);
+        assert_eq!(Outcome::of(TIMED_OUT), Outcome::Other);
+        assert_eq!(Outcome::of(""), Outcome::Other);
+        // Only the script's last line says the fetch worked.
+        assert_eq!(Outcome::of("REACHED\nBLOCKED\n"), Outcome::Other);
+    }
+
+    /// #2886: a refusal is the caller's node not routing the backend yet,
+    /// not a firewall verdict, so it settles neither kind of probe.
+    #[test]
+    fn only_a_reach_or_an_eperm_settles_a_probe() {
+        use Outcome::*;
+        for (expect, settled) in [
+            (Expect::Reached, vec![Reached]),
+            (Expect::Denied, vec![Denied, Reached]),
+        ] {
+            for seen in [Reached, Denied, Refused, Other] {
+                assert_eq!(
+                    expect.settled_by(seen),
+                    settled.contains(&seen),
+                    "{expect:?} after {seen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failure_names_what_the_probe_saw() {
+        let refused = Probe {
+            outcome: Outcome::of(REFUSED),
+            detail: "ns/caller on one -> vip".to_string(),
+        };
+        assert!(
+            refused.report().contains("ECONNREFUSED"),
+            "{}",
+            refused.report()
+        );
+        assert!(refused.report().contains("not a firewall denial"));
+        let error = denied(&refused, "an unlisted app").unwrap_err();
+        assert!(error.contains("never denied with EPERM"), "{error}");
+        let reached = Probe {
+            outcome: Outcome::Reached,
+            detail: String::new(),
+        };
+        let error = denied(&reached, "an unlisted app").unwrap_err();
+        assert!(error.contains("despite allow_from"), "{error}");
+        let eperm = Probe {
+            outcome: Outcome::of(DENIED),
+            detail: String::new(),
+        };
+        assert!(eperm.report().contains("EPERM"));
+        assert!(denied(&eperm, "an unlisted app").is_ok());
+    }
+
+    /// One node, `one`, that answers each exec into `fw-caller` with the
+    /// next of `outputs`, repeating the last.
+    async fn node_answering(
+        outputs: &[&str],
+        deadline: Duration,
+    ) -> (TestContext, tokio::task::JoinHandle<()>) {
+        use crate::testkit::context::PeerRoute;
+        use crate::testkit::deadline::Deadline;
+        use axum::routing::post;
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        let outputs = Arc::new(Mutex::new(
+            outputs
+                .iter()
+                .map(|o| o.to_string())
+                .collect::<VecDeque<_>>(),
+        ));
+        let router = axum::Router::new().route(
+            "/v1/exec/{app}/{namespace}",
+            post(move || {
+                let outputs = outputs.clone();
+                async move {
+                    let mut outputs = outputs.lock().unwrap();
+                    let output = if outputs.len() > 1 {
+                        outputs.pop_front().unwrap()
+                    } else {
+                        outputs[0].clone()
+                    };
+                    axum::Json(serde_json::json!({"output": output, "exit_code": 0}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let ctx = TestContext {
+            client: BunClient::new(&base),
+            namespace: NAMESPACE.to_string(),
+            lease_id: None,
+            chaos_guard: Default::default(),
+            capabilities: crate::bun::capabilities::ClusterCapabilities {
+                node_id: "one".to_string(),
+                ..Default::default()
+            },
+            timeout: deadline,
+            deadline: Deadline::after(deadline).unwrap(),
+            peer_route: PeerRoute::Relay,
+            trace: Default::default(),
+            peer: None,
+        };
+        (ctx, server)
+    }
+
+    async fn probe_node(
+        outputs: &[&str],
+        deadline: Duration,
+        expect: Expect,
+    ) -> Result<Probe, String> {
+        let (ctx, server) = node_answering(outputs, deadline).await;
+        let client = ctx.client.clone();
+        let seen = probe_until(
+            &ctx,
+            "one",
+            &client,
+            "fw-caller",
+            "127.128.0.9",
+            8080,
+            expect,
+        )
+        .await;
+        server.abort();
+        seen
+    }
+
+    /// #2886: the soak's same-namespace probe was refused 0.6 s after the
+    /// cluster called the target healthy, and one try failed the case.
+    #[tokio::test]
+    async fn a_probe_expecting_a_reach_retries_a_refusal() {
+        let seen = probe_node(
+            &[REFUSED, REFUSED, REACHED],
+            Duration::from_secs(5),
+            Expect::Reached,
+        )
+        .await
+        .unwrap();
+        assert!(seen.reached(), "{}", seen.report());
+    }
+
+    #[tokio::test]
+    async fn a_probe_expecting_a_denial_waits_past_a_refusal_for_eperm() {
+        let seen = probe_node(&[REFUSED, DENIED], Duration::from_secs(5), Expect::Denied)
+            .await
+            .unwrap();
+        assert_eq!(seen.outcome, Outcome::Denied, "{}", seen.report());
+    }
+
+    #[tokio::test]
+    async fn a_probe_expecting_a_denial_stops_at_a_reach() {
+        let seen = probe_node(&[REACHED, DENIED], Duration::from_secs(5), Expect::Denied)
+            .await
+            .unwrap();
+        assert!(seen.reached(), "{}", seen.report());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_outlasts_the_deadline_is_reported_as_one() {
+        let seen = probe_node(&[REFUSED], Duration::from_millis(1500), Expect::Reached).await;
+        // The last retry's exec may run out of deadline itself, so the
+        // refusal comes back either as the probe or inside the error.
+        let said = match seen {
+            Ok(seen) => {
+                assert_eq!(seen.outcome, Outcome::Refused);
+                seen.report()
+            }
+            Err(error) => error,
+        };
+        assert!(said.contains("ECONNREFUSED"), "{said}");
     }
 }

@@ -254,8 +254,13 @@ pub struct FaultLine {
     pub id: u64,
     /// What kind of fault, e.g. `delay`.
     pub kind: String,
-    /// What it targets.
+    /// What it targets, and the nodes it's on.
     pub target: String,
+    /// Every node the fault is on. One injection is one line however many
+    /// nodes hold a copy, and `relish fault clear ID` clears them all
+    /// (#2876).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<String>,
     /// The target app's namespace; left out for a node fault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
@@ -330,6 +335,7 @@ impl FaultList {
                     id: fault.id,
                     kind: fault.fault_type.clone(),
                     target: fault.target.clone(),
+                    nodes: fault.nodes.clone(),
                     namespace: fault.namespace.clone(),
                     injected_by: fault.injected_by.clone(),
                     started_at: fault.started_at,
@@ -1391,6 +1397,8 @@ mod tests {
                     started_at: None,
                     duration_seconds: None,
                     reason: None,
+                    node: None,
+                    nodes: Vec::new(),
                 }]),
                 disks: Evidence::Unavailable {
                     reason: "node node-3: disks: timed out".to_string(),
@@ -1512,6 +1520,7 @@ mod tests {
                     started_at_unix_secs: None,
                     duration_secs: None,
                     reason: None,
+                    injection: None,
                 }],
             }),
             alerts: SummarySection::complete(AlertsSection {
@@ -2258,6 +2267,8 @@ mod tests {
             started_at: None,
             duration_seconds: None,
             reason: None,
+            node: None,
+            nodes: Vec::new(),
         }
     }
 

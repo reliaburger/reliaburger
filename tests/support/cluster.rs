@@ -624,6 +624,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             Arc::clone(&council),
             Arc::clone(&rollup_store),
             Duration::from_millis(500),
+            Some(Arc::clone(&event_store)),
             shutdown.clone(),
         );
     }

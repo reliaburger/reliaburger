@@ -2948,6 +2948,23 @@ impl BunClient {
         self.get_typed_json("/v1/cluster/summary").await
     }
 
+    /// [`Self::cluster_summary`] with the apps confined to `namespace`
+    /// (`relish status -n`, #2878).
+    pub async fn cluster_summary_in(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<crate::bun::summary::ClusterSummary, RelishError> {
+        match namespace {
+            None => self.cluster_summary().await,
+            Some(namespace) => {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                query.append_pair("namespace", namespace);
+                self.get_typed_json(&format!("/v1/cluster/summary?{}", query.finish()))
+                    .await
+            }
+        }
+    }
+
     /// This node's own share of the summary: its version, usage and disks
     /// (`GET /v1/cluster/summary/node`). Pair it with [`Self::via_node`] to
     /// ask one node.
@@ -3105,27 +3122,16 @@ impl BunClient {
         Ok(json["message"].as_str().unwrap_or("ok").to_string())
     }
 
-    /// Clear all active faults.
-    pub async fn clear_all_faults(&self) -> Result<String, RelishError> {
-        let url = format!("{}/v1/fault", self.base_url);
-        let response = self
-            .http()?
-            .delete(&url)
-            .send()
-            .await
-            .map_err(classify_error)?;
-
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(RelishError::ApiError { status, body });
-        }
-
-        let json: serde_json::Value = response.json().await.map_err(|e| RelishError::ApiError {
-            status: 0,
-            body: format!("failed to parse response: {e}"),
-        })?;
-        Ok(json["message"].as_str().unwrap_or("ok").to_string())
+    /// Clear every active fault the token may clear: every workload fault
+    /// for an unscoped token, only those in its scope for a scoped one
+    /// (#2844). `namespace` confines the clear to one namespace, `node` to
+    /// one node (#2877).
+    pub async fn clear_all_faults(
+        &self,
+        namespace: Option<&str>,
+        node: Option<&str>,
+    ) -> Result<String, RelishError> {
+        self.clear_faults_where(None, namespace, node).await
     }
 
     /// Clear every active fault targeting `service`.
@@ -3134,15 +3140,32 @@ impl BunClient {
         service: &str,
         namespace: Option<&str>,
     ) -> Result<String, RelishError> {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair("service", service);
-        if let Some(namespace) = namespace {
-            query.append_pair("namespace", namespace);
-        }
-        let url = format!("{}/v1/fault?{}", self.base_url, query.finish());
+        self.clear_faults_where(Some(service), namespace, None)
+            .await
+    }
+
+    /// `DELETE /v1/fault` with whichever of `service`, `namespace` and
+    /// `node` are given, answering the cluster's description of what it
+    /// cleared.
+    pub async fn clear_faults_where(
+        &self,
+        service: Option<&str>,
+        namespace: Option<&str>,
+        node: Option<&str>,
+    ) -> Result<String, RelishError> {
+        let query: Vec<(&str, &str)> = [
+            ("service", service),
+            ("namespace", namespace),
+            ("node", node),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect();
+        let url = format!("{}/v1/fault", self.base_url);
         let response = self
             .http()?
             .delete(&url)
+            .query(&query)
             .send()
             .await
             .map_err(classify_error)?;

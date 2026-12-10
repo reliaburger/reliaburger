@@ -3670,6 +3670,33 @@
       ]
     },
     {
+      "id": "issue-2881-legacy-oci-owned_runc-runc_exec_of_commands_that_exit_at_once_never_hangs",
+      "issue": 2881,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-runc_exec_of_commands_that_exit_at_once_never_hangs",
+          "binary": "reliaburger::owned_runc",
+          "test": "runc_exec_of_commands_that_exit_at_once_never_hangs",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2041-legacy-oci-owned_runc-runc_container_paused_by_smoker_takes_its_stop_signal_at_once",
       "issue": 2041,
       "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
@@ -7335,6 +7362,33 @@
       ],
       "refused_paths": [
         "A fresh task whose cgroup cannot be bound or held to its allowlist never runs its command."
+      ],
+      "boundaries": [
+        "This image-backed case requires the warmed-image Linux gate; the network-isolated OCI interruption driver cannot substitute."
+      ]
+    },
+    {
+      "id": "issue-2879-runc_oom_killed_fresh_singleton_reports_failed_within_its_timeout",
+      "issue": 2879,
+      "promise": "A fresh-runc single-task run that the kernel OOM-kills reports its failure within its task timeout, whatever its log forwarder does.",
+      "supported_paths": [
+        "Rootful Linux owned containers with warmed digest-pinned images"
+      ],
+      "cases": [
+        {
+          "id": "fresh-runc-runc_oom_killed_fresh_singleton_reports_failed_within_its_timeout",
+          "binary": "reliaburger::owned_task_arrays",
+          "test": "runc_oom_killed_fresh_singleton_reports_failed_within_its_timeout",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/owned_task_arrays.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A single-task run's outcome never waits on a log follower or a log sink past a bounded drain."
       ],
       "boundaries": [
         "This image-backed case requires the warmed-image Linux gate; the network-isolated OCI interruption driver cannot substitute."

@@ -848,6 +848,12 @@ is `src/bun/task_array_leader.rs`.
   not replayed (`MissedRunPolicy::Skip`). An occurrence with no active-run
   slot free is recorded as skipped for capacity, and while a definition has
   an unknown owner its occurrences are skipped too, whatever `overlap` says.
+  Every skip is recorded in the definition with its reason (`capacity`,
+  `overlap {run}` or `unknown_outcome {run}`, naming the run that held it
+  back), and the leader logs it and emits a `job-skipped` event, so a stuck
+  run can't stop a schedule silently (#2879). A fresh-container singleton
+  reports once its task exits: its log forwarder gets a 5 s drain, then the
+  attempt stops it (`SINGLETON_LOG_DRAIN`).
 - **Hooks.** An apply with `run_before` jobs writes `DeployBegin`, which
   persists the deployment intent and admits only the hooks. When every hook
   has an accepted successful outcome, `DeployCommitted` publishes the apps
@@ -958,13 +964,14 @@ The autoscaler runs as a periodic task within Meat (default interval: 30 seconds
 
 #### Metric semantics
 
-Utilisation follows the Kubernetes HPA convention: the average per-replica use divided by the per-replica **request**. The leader reads the rollup store for the metric's collector series (`process_cpu_percent` or `process_memory_bytes`), filtered to the app's exact `namespace/app` label, over `evaluation_window` plus one rollup minute (a minute's rollup is stamped with its start and only exists once the minute is over, so without the extra minute a `60s` window never held one, #2722); averages the per-instance, per-minute means; and divides by the request. `target = "50%"` on `cpu` with `cpu = "500m-1000m"` therefore means "a quarter of a core per replica on average".
+Utilisation follows the Kubernetes HPA convention: the average per-replica use divided by the per-replica **request**. The leader reads the rollup store for the metric's collector series (`process_cpu_percent` or `process_memory_bytes`), filtered to the app's exact `namespace/app` label, over `evaluation_window` counted back from the newest complete minute, plus that minute (a minute's rollup is stamped with its start and only exists once the minute is over, so a window counted from `now` never held one with `60s`, #2722; and each node pushes its rollup once a minute at a phase set by its own start, so the newest complete minute may not have reached the leader yet, while the one before it always has: a window holding only the newest read empty on every tick whenever the burner node's push landed later in the minute than both of the leader's 30 s ticks, about one leader/node process pair in four, #2882); averages the per-instance, per-minute means; and divides by the request. `target = "50%"` on `cpu` with `cpu = "500m-1000m"` therefore means "a quarter of a core per replica on average".
 
 - **CPU with no CPU request** is measured against one whole core. ProcessGrill and rootless nodes refuse apps that declare `cpu` (they can't enforce the limit), so refusing here would make CPU autoscaling impossible on them.
 - **Memory with no memory request** fails config validation: there's no natural unit to fall back on.
 - **Any other `metric`** fails config validation. Custom (scraped) metrics are not supported.
 - **`min = 0`** fails config validation. Scale-to-zero needs a wake-up signal that exists while no replica runs (requests queued at the ingress, say), and both metrics are sampled from running instances: an app at zero replicas reports nothing to scale back up on. `min` must be at least 1; `relish stop` parks an app at zero by hand.
 - **Limits.** The collector measures each instance's cgroup (`cpu.stat` `usage_usec`, `memory.current`), so every process in it counts, children included. Without a readable cgroup (ProcessGrill on macOS, a node without cgroup v2) it falls back to the process the runtime reports. Runc reports its `runc run` launcher, not the container's process, so before the cgroup read a runc app always read idle (#2722). Only runtimes that report a host PID produce per-app metrics: ProcessGrill and runc do; direct Apple Container (VM-isolated, disabled in 0.1.0) doesn't, so its apps can't autoscale. Rollups cover the previous complete minute, so the first signal reaches the leader 60–120 s after load changes.
+- **No metrics.** An app with no data in its window can't be evaluated. Once that has lasted longer than `evaluation_window` plus two minutes (`METRICS_GAP_GRACE`), the leader logs it and records one `autoscale` warning event; when data returns it records one `autoscale` info event (`MetricsGapTracker`, #2882). A failed rollup-store read is logged once when it starts and once when it clears. Neither repeats every tick.
 
 #### Algorithm
 

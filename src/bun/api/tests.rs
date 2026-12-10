@@ -23,7 +23,7 @@ async fn registry_query_response_refuses_an_oversized_catalogue() {
     );
 }
 
-use super::faults::NODE_REQUEST_TIMEOUT;
+use super::faults::{NODE_FAULT_CLEAR_BUDGET, NODE_REQUEST_TIMEOUT};
 use super::node_info::{
     DESIRED_APPS_FORWARDED_HEADER, council_app_evidence, filter_desired_apps_for_scope,
     valid_path_label,
@@ -1190,6 +1190,11 @@ async fn workload_fault_clear_needs_the_grant_but_not_injection_acknowledgement(
 /// When the owning agent is busy, the owning node must still answer inside
 /// that, with its own retryable 504, instead of letting the forwarder's
 /// deadline pass first.
+///
+/// The busy agent answers neither the injection lookup nor the clear, so
+/// both must spend the one [`NODE_FAULT_CLEAR_BUDGET`]. Time is paused, so
+/// the elapsed time is exact on any host: a lookup outside the budget
+/// failed here as "the clear never answered" (#2902).
 #[tokio::test(start_paused = true)]
 async fn a_clear_answers_within_its_budget_when_the_agent_is_busy() {
     // An agent that never gets round to the command.
@@ -1242,7 +1247,11 @@ async fn a_clear_answers_within_its_budget_when_the_agent_is_busy() {
     .expect("the clear never answered")
     .unwrap();
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-    assert!(started.elapsed() < NODE_REQUEST_TIMEOUT);
+    assert!(
+        started.elapsed() <= NODE_FAULT_CLEAR_BUDGET,
+        "the clear took {:?}, over its {NODE_FAULT_CLEAR_BUDGET:?} budget",
+        started.elapsed()
+    );
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
@@ -7984,11 +7993,12 @@ async fn scoped_token_is_refused_faulting_another_namespace() {
 }
 
 /// `DELETE /v1/fault` with no `service` clears every workload fault in
-/// every namespace. It refused a scoped token only on the narrower "this
-/// service in every namespace" form, so a Deployer scoped to `team-a` could
-/// end `team-b`'s fault experiments. It's cluster-wide, so a scoped token
-/// is refused; the same token still clears its own namespace's faults, and
-/// a cluster-wide admin still clears them all.
+/// every namespace for an unscoped token. It refused a scoped token only on
+/// the narrower "this service in every namespace" form, so a Deployer scoped
+/// to `team-a` could end `team-b`'s fault experiments. A scoped token's
+/// clear now reaches only its own scope (#2844; `audit_tests` checks which
+/// faults go), it is still refused the service in every namespace, and a
+/// cluster-wide admin still clears them all.
 #[tokio::test]
 async fn scoped_token_is_refused_clearing_every_namespaces_faults() {
     let scoped = crate::sesame::token::create_token(
@@ -8023,8 +8033,13 @@ async fn scoped_token_is_refused_clearing_every_namespaces_faults() {
 
     assert_eq!(
         delete_authenticated(app.clone(), "/v1/fault", &scoped.plaintext).await,
+        StatusCode::OK,
+        "a scoped token could not clear the faults in its scope"
+    );
+    assert_eq!(
+        delete_authenticated(app.clone(), "/v1/fault?service=web", &scoped.plaintext).await,
         StatusCode::FORBIDDEN,
-        "a scoped token cleared every namespace's faults"
+        "a scoped token cleared a service in every namespace"
     );
     assert_eq!(
         delete_authenticated(
