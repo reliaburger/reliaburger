@@ -2647,6 +2647,8 @@ mod tests {
             of: None,
             fault: None,
             node: None,
+            set: Default::default(),
+            unset: Vec::new(),
             reason: "p99 over the SLO".to_string(),
             ttl_seconds: None,
             idempotency_key: None,

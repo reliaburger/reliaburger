@@ -9,6 +9,7 @@
 pub mod app;
 pub mod build;
 pub(crate) mod defaults;
+pub mod env_change;
 pub mod error;
 pub mod fingerprint;
 pub mod job;

@@ -37,6 +37,14 @@ pub struct ProposeArgs {
     /// The app; for `apply` the TOML file whose [app.*] tables to apply;
     /// for `clear-fault` the fault's id from `relish fault list`.
     pub target: String,
+    /// For `set-env`, the keys to add or change, as KEY=VALUE. A value of
+    /// `ENC[AGE:...]` stays encrypted; a secret-looking one shows as
+    /// `(secret)` in the proposal.
+    #[arg(value_name = "KEY=VALUE")]
+    pub assignments: Vec<String>,
+    /// For `set-env`, a key to remove; repeat it for more.
+    #[arg(long, value_name = "KEY")]
+    pub unset: Vec<String>,
     /// The new replica count, for `scale` (at least 1; to zero is `stop`).
     #[arg(long)]
     pub replicas: Option<u32>,
@@ -78,6 +86,8 @@ pub enum ProposeKind {
     Restart,
     /// Cancel an app's rollout in progress: back to its last released spec.
     CancelDeploy,
+    /// Set or unset keys in an app's env: KEY=VALUE..., --unset KEY.
+    SetEnv,
     /// Clear an active Smoker fault on an app, by its id (can't be undone).
     ClearFault,
 }
@@ -112,7 +122,7 @@ pub struct AgentProposal {
     /// or `undone`.
     pub state: String,
     /// `apply`, `scale`, `rollback`, `stop`, `delete`, `restart`,
-    /// `cancel_deploy`, `clear_fault` or `undo`.
+    /// `cancel_deploy`, `set_env`, `clear_fault` or `undo`.
     pub kind: String,
     /// The namespace.
     pub namespace: String,
@@ -228,6 +238,7 @@ pub fn request_for(
         ProposeKind::Restart => RequestKind::Restart,
         ProposeKind::CancelDeploy => RequestKind::CancelDeploy,
         ProposeKind::ClearFault => RequestKind::ClearFault,
+        ProposeKind::SetEnv => RequestKind::SetEnv,
     };
     if (kind == RequestKind::Scale) != args.replicas.is_some() {
         return Err(AgentError::new(
@@ -241,6 +252,7 @@ pub fn request_for(
             "--node goes with `clear-fault`, and only with it",
         ));
     }
+    let (set, unset) = env_change(kind, args)?;
     let fault = match kind {
         RequestKind::ClearFault => Some(args.target.parse::<u64>().map_err(|_| {
             AgentError::new(
@@ -275,10 +287,51 @@ pub fn request_for(
         of: None,
         fault,
         node: args.node.clone(),
+        set,
+        unset,
         reason: args.reason.clone(),
         ttl_seconds: args.ttl.map(|ttl| ttl.as_secs()),
         idempotency_key: args.idempotency_key.clone(),
     })
+}
+
+/// A `set-env`'s keys to set and unset, read from its KEY=VALUE words and
+/// `--unset`, which go with `set-env` only. The leader checks the limits.
+#[allow(clippy::type_complexity)]
+fn env_change(
+    kind: RequestKind,
+    args: &ProposeArgs,
+) -> Result<
+    (
+        std::collections::BTreeMap<String, crate::config::EnvValue>,
+        Vec<String>,
+    ),
+    AgentError,
+> {
+    let usage = |message: String| AgentError::new(ErrorCode::Usage, message);
+    if kind != RequestKind::SetEnv {
+        if !args.assignments.is_empty() || !args.unset.is_empty() {
+            return Err(usage(
+                "KEY=VALUE and --unset go with `set-env`, and only with it".to_string(),
+            ));
+        }
+        return Ok(Default::default());
+    }
+    if args.assignments.is_empty() && args.unset.is_empty() {
+        return Err(usage(
+            "set-env takes KEY=VALUE to set a key, or --unset KEY to remove one".to_string(),
+        ));
+    }
+    let mut set = std::collections::BTreeMap::new();
+    for assignment in &args.assignments {
+        let (key, value) =
+            crate::relish::commands::parse_env_assignment(assignment).map_err(usage)?;
+        // A value isn't echoed: it may be a secret.
+        let value = crate::config::EnvValue::parse(value)
+            .map_err(|error| usage(format!("the value for {key} doesn't parse: {error}")))?;
+        set.insert(key, value);
+    }
+    Ok((set, args.unset.clone()))
 }
 
 /// Run `relish agent propose`.
@@ -386,6 +439,8 @@ pub async fn run_undo(args: &UndoArgs, max_bytes: usize, rerun: &str) -> Rendere
         of: Some(args.id),
         fault: None,
         node: None,
+        set: Default::default(),
+        unset: Vec::new(),
         reason: args.reason.clone(),
         ttl_seconds: args.ttl.map(|ttl| ttl.as_secs()),
         idempotency_key: None,
@@ -532,6 +587,8 @@ mod tests {
         ProposeArgs {
             kind,
             target: target.to_string(),
+            assignments: Vec::new(),
+            unset: Vec::new(),
             replicas,
             namespace: None,
             node: None,
@@ -580,6 +637,51 @@ mod tests {
         let cancel = request_for(&args(ProposeKind::CancelDeploy, "web", None), None).unwrap();
         assert_eq!(cancel.kind, RequestKind::CancelDeploy);
         assert_eq!(cancel.app.as_deref(), Some("web"));
+    }
+
+    /// `set-env` reads KEY=VALUE words and `--unset` keys; they go with
+    /// `set-env` only, and it needs one of them.
+    #[test]
+    fn set_env_takes_assignments_and_unsets_and_nothing_else_does() {
+        let mut env = args(ProposeKind::SetEnv, "web", None);
+        env.assignments = vec!["POOL_SIZE=12".to_string(), "URL=a=b".to_string()];
+        env.unset = vec!["DEBUG".to_string()];
+        let request = request_for(&env, None).unwrap();
+        assert_eq!(request.kind, RequestKind::SetEnv);
+        assert_eq!(request.app.as_deref(), Some("web"));
+        let set: Vec<(&str, &str)> = request
+            .set
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(set, vec![("POOL_SIZE", "12"), ("URL", "a=b")]);
+        assert_eq!(request.unset, vec!["DEBUG".to_string()]);
+        let sealed = {
+            let mut sealed = args(ProposeKind::SetEnv, "web", None);
+            sealed.assignments = vec!["DB_PASSWORD=ENC[AGE:abc]".to_string()];
+            request_for(&sealed, None).unwrap()
+        };
+        assert!(sealed.set["DB_PASSWORD"].is_encrypted());
+
+        let empty = request_for(&args(ProposeKind::SetEnv, "web", None), None).unwrap_err();
+        assert_eq!(empty.code, ErrorCode::Usage);
+        let mut no_equals = args(ProposeKind::SetEnv, "web", None);
+        no_equals.assignments = vec!["POOL_SIZE".to_string()];
+        assert_eq!(
+            request_for(&no_equals, None).unwrap_err().code,
+            ErrorCode::Usage
+        );
+        let mut stray = args(ProposeKind::Restart, "web", None);
+        stray.unset = vec!["DEBUG".to_string()];
+        assert_eq!(
+            request_for(&stray, None).unwrap_err().code,
+            ErrorCode::Usage
+        );
+        let mut secret = args(ProposeKind::SetEnv, "web", None);
+        secret.assignments = vec!["TOKEN=PROVIDER[hunter2".to_string()];
+        let error = request_for(&secret, None).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Usage);
+        assert!(!error.message.contains("hunter2"), "{}", error.message);
     }
 
     #[test]

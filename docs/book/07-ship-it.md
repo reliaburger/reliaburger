@@ -894,7 +894,7 @@ The review also made `--unset` forgiving. Unsetting a key that isn't set used to
 
 Doing the change on the leader narrows the lost-update window; it doesn't close it. Another apply can still commit between the leader's read and its write, and `relish scale` has the same gap. Closing it needs a per-app generation that an apply can be conditional on, which is a format change, so it's a 0.4.0 follow-up.
 
-We left one piece for later: a proposal kind, `relish agent propose set-env`, so that an agent token can propose an env change for a person to approve. It lives in the agent commands, which another change was rewriting at the time.
+We left one piece for later: a proposal kind, `relish agent propose set-env`, so that an agent token can propose an env change for a person to approve. It lives in the agent commands, which another change was rewriting at the time, and it followed a few days later; chapter 19 tells it ("One setting, proposed").
 
 ## Why "applied" must mean "all of it applied"
 

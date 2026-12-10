@@ -134,6 +134,7 @@ pub fn judge_proposal(input: &GuardInput<'_>) -> GuardVerdict {
         unknown: &input.proposal.blast_radius.unknown,
         unplaced: input.proposal.blast_radius.unplaced_forecast,
         warned,
+        host_access: input.proposal.changes.iter().any(changes_host_code),
     }) {
         Some(why) => verdict.held = Some(format!("policy {name} matched, but {why}")),
         None => verdict.approve = Some(name),
@@ -155,6 +156,31 @@ pub struct Hold<'a> {
     pub unplaced: u32,
     /// Whether a `warn` policy flagged it.
     pub warned: bool,
+    /// Whether it changes what an app that runs on the host runs
+    /// ([`changes_host_code`]).
+    pub host_access: bool,
+}
+
+/// Whether `change` changes what runs on a host: its `after` spec runs on
+/// the host (an `exec` or `script` app, a host path, a runtime knob) and
+/// is another version than `before` (an env change, a rollback, an undo,
+/// a new app). Replicas, a restart stamp and the stopped flag aren't a
+/// version, so a scale, restart, stop or start of a host app isn't one.
+/// Such a change needs `host-exec` of whoever makes it happen, and no
+/// policy approves it.
+pub fn changes_host_code(change: &crate::proposal::AppChange) -> bool {
+    let Some(after) = change.after.spec.as_deref() else {
+        return false;
+    };
+    if !after.needs_host_access() {
+        return false;
+    }
+    let version = crate::meat::deploy_types::version_fingerprint;
+    change
+        .before
+        .spec
+        .as_deref()
+        .is_none_or(|before| version(before) != version(after))
 }
 
 /// Built-in rule 3, which no policy can lift: why a person must approve
@@ -176,6 +202,11 @@ pub fn held_for_a_person(hold: &Hold<'_>) -> Option<&'static str> {
     if !hold.unknown.is_empty() {
         return Some(
             "the leader couldn't see all of its blast radius, so a person must approve it",
+        );
+    }
+    if hold.host_access {
+        return Some(
+            "it changes what runs on the host, so a person with host-exec must approve it",
         );
     }
     if hold.unplaced > 0 {
@@ -237,6 +268,7 @@ pub fn policy_input(proposal: &Proposal) -> PolicyInput {
             reversibility: proposal.reversibility.as_str().to_string(),
             fields,
             images,
+            host_access: proposal.changes.iter().any(changes_host_code),
         },
         author: AuthorFacts {
             name: proposal.author.name.clone(),

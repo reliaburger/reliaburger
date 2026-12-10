@@ -1516,6 +1516,66 @@ fn propose_through_mcp_offers_no_apply_from_a_local_file() {
     assert!(line.contains(&"--replicas=5".to_string()), "{line:?}");
 }
 
+/// Through MCP, `set-env` takes its KEY=VALUE pairs as `assignments`,
+/// which land on the command line after `--`, and the answer's `rerun`
+/// names the keys and never a value.
+#[tokio::test]
+async fn propose_set_env_through_mcp_passes_assignments_and_answers_no_value() {
+    let tools = proposing_tools();
+    let propose = find(&tools, "propose");
+    let schema = Value::Object((*propose.tool.input_schema).clone());
+    assert!(
+        schema["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("set-env"))
+    );
+    let line = propose
+        .command_line(&object(json!({
+            "kind": "set-env", "target": "web", "reason": "r",
+            "assignments": ["DB_PASSWORD=hunter2", "POOL_SIZE=12"],
+            "unset": ["DEBUG"],
+        })))
+        .unwrap();
+    let parsed = crate::relish::agent::agent_command()
+        .try_get_matches_from(&line)
+        .unwrap();
+    let options =
+        <crate::relish::agent::AgentOptions as clap::FromArgMatches>::from_arg_matches(&parsed)
+            .unwrap();
+    let crate::relish::agent::AgentCommand::Propose(args) = &options.command else {
+        panic!("{line:?}");
+    };
+    assert_eq!(args.assignments, ["DB_PASSWORD=hunter2", "POOL_SIZE=12"]);
+    assert_eq!(args.unset, ["DEBUG"]);
+    // The rerun line an answer offers (`next`, when it overflows its
+    // budget) names the keys, never a value.
+    let rerun = crate::relish::agent::rerun_command(&line);
+    assert!(rerun.contains("DB_PASSWORD=…"), "{rerun}");
+    assert!(!rerun.contains("hunter2"), "{rerun}");
+
+    // A call refused before it reaches a cluster answers with no value.
+    let server = Server::new(&Selection {
+        propose: true,
+        ..Selection::default()
+    })
+    .unwrap();
+    let result = server
+        .call(
+            "propose",
+            &object(json!({
+                "kind": "restart", "target": "web", "reason": "r",
+                "assignments": ["DB_PASSWORD=hunter2"],
+            })),
+        )
+        .await
+        .unwrap();
+    let envelope = result.structured_content.unwrap();
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    let text = envelope.to_string();
+    assert!(!text.contains("hunter2"), "{text}");
+}
+
 #[tokio::test]
 async fn without_propose_the_proposing_tools_are_refused_and_named_in_the_instructions() {
     let (mut client, answer) = Client::initialised(default_server()).await;
