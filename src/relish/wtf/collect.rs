@@ -774,34 +774,47 @@ fn collect_faults(
     observed_at: u64,
 ) -> Evidence<Vec<FaultObservation>> {
     let mut builder = EvidenceBuilder::default();
+    let mut held = Vec::new();
     for node in collected {
         match &node.faults {
-            Ok(faults) => builder.values.extend(faults.iter().map(|fault| {
-                let target = fault.target_node.as_ref().map_or_else(
-                    || fault.target_service.clone(),
-                    |target| format!("node {target}"),
-                );
-                let target_app = (fault.target_node.is_none() && !fault.target_service.is_empty())
-                    .then(|| fault.target_service.clone());
-                FaultObservation {
-                    id: fault.id,
-                    fault_type: fault.fault_type.clone(),
-                    target: format!("{target} (reported by {})", node.node_id),
-                    source_app: target_app
-                        .as_ref()
-                        .and_then(|_| source_app_of(&fault.fault_type)),
-                    target_app,
-                    namespace: fault.namespace.clone(),
-                    injected_by: fault.injected_by.clone(),
-                    remaining_seconds: fault.remaining_secs,
-                    started_at: fault.started_at_unix_secs,
-                    duration_seconds: fault.duration_secs,
-                    reason: fault.reason.clone(),
-                }
+            Ok(faults) => held.extend(faults.iter().cloned().map(|mut fault| {
+                fault.node = Some(node.node_id.clone());
+                fault
             })),
             Err(error) => builder.unavailable(format!("node {}: {error}", node.node_id)),
         }
     }
+    // One observation per injection, however many nodes hold a copy (#2876).
+    builder.values = crate::smoker::types::group_injections(held)
+        .into_iter()
+        .map(|fault| {
+            // A node fault has no service. A routed workload fault names
+            // its owner in `target_node`, but targets its service.
+            let node_fault = fault.target_service.is_empty();
+            let target = match &fault.target_node {
+                Some(target) if node_fault => format!("node {target}"),
+                _ => fault.target_service.clone(),
+            };
+            let target_app = (!node_fault).then(|| fault.target_service.clone());
+            FaultObservation {
+                id: fault.id,
+                fault_type: fault.fault_type.clone(),
+                target: format!("{target} (on {})", fault.nodes.join(", ")),
+                source_app: target_app
+                    .as_ref()
+                    .and_then(|_| source_app_of(&fault.fault_type)),
+                target_app,
+                namespace: fault.namespace.clone(),
+                injected_by: fault.injected_by.clone(),
+                remaining_seconds: fault.remaining_secs,
+                started_at: fault.started_at_unix_secs,
+                duration_seconds: fault.duration_secs,
+                reason: fault.reason.clone(),
+                node: fault.node.clone(),
+                nodes: fault.nodes.clone(),
+            }
+        })
+        .collect();
     builder.finish(observed_at)
 }
 
@@ -1552,6 +1565,57 @@ mod tests {
         assert!(matches!(evidence.certificates, Evidence::Degraded { .. }));
     }
 
+    /// #2876: a delay routed to three nodes is one fault to wtf (and so to
+    /// `relish agent context`), naming its app and every node it's on,
+    /// though each node names itself in the copy's `target_node`.
+    #[test]
+    fn copies_of_one_injection_are_one_fault() {
+        let copy = |node: &str, id: u64, injection: Option<u64>| {
+            let mut fault =
+                crate::smoker::types::FaultSummary::from(&crate::smoker::types::FaultRule::new(
+                    crate::smoker::types::FaultId(id),
+                    crate::smoker::types::FaultType::DnsNxdomain,
+                    "db".to_string(),
+                    std::time::Duration::from_secs(60),
+                    "dana".to_string(),
+                ));
+            fault.namespace = Some("shop".to_string());
+            fault.target_node = Some(node.to_string());
+            fault.injection = injection.map(|id| crate::smoker::types::InjectionId {
+                node: "node-1".to_string(),
+                id,
+            });
+            fault
+        };
+        let collected: Vec<NodeCollection> = [
+            ("node-1", copy("node-1", 3, None)),
+            ("node-2", copy("node-2", 1, Some(3))),
+            ("node-3", copy("node-3", 5, Some(3))),
+        ]
+        .into_iter()
+        .map(|(node, fault)| NodeCollection {
+            node_id: node.to_string(),
+            reachable: true,
+            diagnostics: Err("unused".to_string()),
+            events: Ok(Vec::new()),
+            deploys: Err("unused".to_string()),
+            alerts: Err("unused".to_string()),
+            faults: Ok(vec![fault]),
+            instances: Err("unused".to_string()),
+            version: Err("unused".into()),
+            council: Err("unused".into()),
+        })
+        .collect();
+
+        let faults = collect_faults(&collected, 10);
+        let faults = faults.value().unwrap();
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0].id, 3);
+        assert_eq!(faults[0].target_app.as_deref(), Some("db"));
+        assert_eq!(faults[0].nodes, ["node-1", "node-2", "node-3"]);
+        assert_eq!(faults[0].target, "db (on node-1, node-2, node-3)");
+    }
+
     /// #2841, #2843: a fault reaches wtf with its app, namespace, caller,
     /// start, duration and reason; a node fault names no app.
     #[test]
@@ -1572,6 +1636,8 @@ mod tests {
                 injected_by: "dana".to_string(),
                 node: None,
                 routed: Vec::new(),
+                injection: None,
+                nodes: Vec::new(),
             }
         };
         let collected = vec![NodeCollection {

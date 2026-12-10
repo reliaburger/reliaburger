@@ -350,6 +350,9 @@ pub enum AgentCommand {
         /// Cluster-wide replica counts for a workload fault, gathered by the
         /// API from every node. `None` falls back to this node's own view.
         replica_evidence: Option<crate::smoker::types::ReplicaEvidence>,
+        /// The injection this fault is a further copy of, when one request
+        /// put it on several nodes (#2876).
+        injection: Option<crate::smoker::types::InjectionId>,
         response: oneshot::Sender<Result<crate::smoker::types::FaultSummary, BunError>>,
     },
     /// Clear a specific fault by ID.
@@ -1007,6 +1010,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 reservation,
                 mut request,
                 replica_evidence,
+                injection,
                 response,
             } => {
                 // Duration bounds first (server-side, so a direct API call
@@ -1071,7 +1075,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // registry if injection succeeded — a fault that can't
                 // be applied must not report success (the old code
                 // recorded everything, injecting nothing).
-                let rule = self.fault_registry.insert(&request);
+                let mut rule = self.fault_registry.insert(&request);
+                if let Some(stamp) = injection {
+                    if let Some(kept) = self.fault_registry.get_mut(rule.id) {
+                        kept.injection = Some(stamp.clone());
+                    }
+                    rule.injection = Some(stamp);
+                }
                 if let Some(grant) = &reservation {
                     self.node_fault_fence.active = Some((grant.sequence, rule.id));
                 }
@@ -1210,7 +1220,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.reconcile_network_faults().await;
                 // Republish the (now empty) DnsNxdomain set for the responder.
                 self.publish_dns_faults();
-                let msg = format!("cleared {} fault(s)", removed.len());
+                let mut msg = crate::smoker::registry::describe_cleared(&removed);
+                let left = self.fault_registry.node_fault_count();
+                if left > 0 {
+                    // A workload clear never reverses a node fault: say how.
+                    msg.push_str(&format!(
+                        "; {left} node fault(s) left, cleared only by id: \
+                         relish fault clear ID (relish fault list shows the ids)"
+                    ));
+                }
                 let _ = response.send(Ok(msg));
             }
             AgentCommand::ClearFaultsByService {
@@ -1226,7 +1244,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 }
                 self.reconcile_network_faults().await;
                 self.publish_dns_faults();
-                let msg = format!("cleared {} fault(s) for {service}", removed.len());
+                let msg = crate::smoker::registry::describe_cleared(&removed);
                 let _ = response.send(Ok(msg));
             }
             AgentCommand::ClearFaultsById { ids, response } => {
@@ -1236,7 +1254,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 }
                 self.reconcile_network_faults().await;
                 self.publish_dns_faults();
-                let msg = format!("cleared {} fault(s)", removed.len());
+                let msg = crate::smoker::registry::describe_cleared(&removed);
                 let _ = response.send(Ok(msg));
             }
             AgentCommand::ListFaults { response } => {

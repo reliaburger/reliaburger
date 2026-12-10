@@ -328,6 +328,8 @@ impl DataProvider for MockDataProvider {
             injected_by: "test".into(),
             node: Some(target.node.clone()),
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         })
     }
     async fn follow_logs(

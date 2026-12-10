@@ -104,6 +104,7 @@ async fn inject(
         .handle_command(AgentCommand::InjectFault {
             reservation: None,
             replica_evidence: None,
+            injection: None,
             request,
             response,
         })

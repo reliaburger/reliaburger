@@ -585,6 +585,8 @@ mod tests {
                     injected_by: "test".into(),
                     node: None,
                     routed: Vec::new(),
+                    injection: None,
+                    nodes: Vec::new(),
                 },
             )
             .await;
@@ -657,6 +659,8 @@ mod tests {
                         injected_by: "test".to_string(),
                         node: None,
                         routed: Vec::new(),
+                        injection: None,
+                        nodes: Vec::new(),
                     },
                 )
                 .await;

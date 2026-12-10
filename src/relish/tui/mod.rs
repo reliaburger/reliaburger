@@ -171,7 +171,7 @@ async fn event_loop<P: DataProvider, B: Backend>(
                     let provider = Arc::clone(&provider);
                     let tx = tx.clone();
                     tokio::spawn(async move {
-                        let result = provider.kill_instance(&target).await;
+                        let result = provider.kill_instance(&target).await.map(Box::new);
                         let _ = tx
                             .send(Msg::Data(DataUpdate::InstanceKilled { target, result }))
                             .await;

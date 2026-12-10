@@ -289,6 +289,14 @@ pub struct FaultObservation {
     /// Why it was injected, from `--reason` or a scenario step.
     #[serde(default)]
     pub reason: Option<String>,
+    /// The node whose copy `id` names: `relish fault clear ID --node NODE`
+    /// clears it everywhere (#2876).
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Every node the fault is on: one injection is one observation,
+    /// however many nodes hold a copy (#2876).
+    #[serde(default)]
+    pub nodes: Vec<String>,
 }
 
 /// One firing alert.

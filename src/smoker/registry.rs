@@ -129,6 +129,15 @@ impl FaultRegistry {
         removed
     }
 
+    /// How many faults a workload clear leaves behind: the node faults,
+    /// which only a clear by id reverses.
+    pub fn node_fault_count(&self) -> usize {
+        self.faults
+            .iter()
+            .filter(|fault| fault.fault_type.requires_admin_reversal())
+            .count()
+    }
+
     /// Remove all workload faults targeting a specific service. Returns removed
     /// rules. Admin-class faults (node operations, node pressure) are left
     /// alone even when their `target_service` matches — most carry an empty
@@ -245,6 +254,29 @@ impl Default for FaultRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// What a clear removed, for its answer (#2877): `cleared 2 fault(s):
+/// fault 3 (delay 200ms on shop/db), fault 4 (kill on shop/web)`, or
+/// `cleared 0 fault(s)`.
+pub fn describe_cleared(removed: &[FaultRule]) -> String {
+    if removed.is_empty() {
+        return "cleared 0 fault(s)".to_string();
+    }
+    let each: Vec<String> = removed
+        .iter()
+        .map(|fault| {
+            let target = match (&fault.namespace, &fault.target_node) {
+                (Some(namespace), _) if !fault.target_service.is_empty() => {
+                    format!("{namespace}/{}", fault.target_service)
+                }
+                (_, Some(node)) => format!("node {node}"),
+                _ => fault.target_service.clone(),
+            };
+            format!("fault {} ({} on {target})", fault.id.0, fault.fault_type)
+        })
+        .collect();
+    format!("cleared {} fault(s): {}", removed.len(), each.join(", "))
 }
 
 #[cfg(test)]
@@ -377,6 +409,21 @@ mod tests {
         assert_eq!(removed.len(), 2);
         assert_eq!(reg.len(), 1);
         assert_eq!(reg.iter().next().unwrap().target_service, "api");
+    }
+
+    /// #2877: a clear's answer names each fault it removed.
+    #[test]
+    fn a_clear_says_which_faults_it_removed() {
+        let mut reg = FaultRegistry::new();
+        let mut delay = delay_request("db", 60);
+        delay.namespace = Some("shop".to_string());
+        reg.insert(&delay);
+        let removed = reg.clear_workload_faults();
+        assert_eq!(
+            describe_cleared(&removed),
+            "cleared 1 fault(s): fault 1 (delay 200ms on shop/db)"
+        );
+        assert_eq!(describe_cleared(&[]), "cleared 0 fault(s)");
     }
 
     #[test]

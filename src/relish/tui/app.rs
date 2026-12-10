@@ -126,7 +126,7 @@ impl TuiApp {
     fn killed(
         &mut self,
         target: InstanceTarget,
-        result: Result<crate::smoker::types::FaultSummary, super::data::ProviderError>,
+        result: Result<Box<crate::smoker::types::FaultSummary>, super::data::ProviderError>,
     ) {
         use super::data::ProviderError;
         self.status_message = Some(match result {
@@ -743,7 +743,7 @@ mod tests {
         let mut app = app_detail(DetailTab::Instances);
         app.update(Msg::Data(DataUpdate::InstanceKilled {
             target: web_1_on_node_2(),
-            result: Ok(crate::smoker::types::FaultSummary {
+            result: Ok(Box::new(crate::smoker::types::FaultSummary {
                 id: 7,
                 fault_type: "kill".into(),
                 target_service: "web".into(),
@@ -758,7 +758,9 @@ mod tests {
                 injected_by: "admin".into(),
                 node: Some("node-2".into()),
                 routed: Vec::new(),
-            }),
+                injection: None,
+                nodes: Vec::new(),
+            })),
         }));
         let (message, level) = app.status_message.clone().unwrap();
         assert_eq!(level, Level::Info);

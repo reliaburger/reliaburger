@@ -33,10 +33,12 @@ pub use crate::bun::summary::verdict::{
 pub const WTF_BUDGET: Duration = Duration::from_secs(2);
 
 /// The flags `relish status` takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusArgs {
     /// Skip `wtf`'s checks.
     pub quick: bool,
+    /// Count only this namespace's apps (`-n`, #2878).
+    pub namespace: Option<String>,
     /// Exit 1 on `DEGRADED` and 2 on `DOWN`, for scripts and monitoring.
     /// No answer exits with [`no_answer_exit_code`] either way.
     pub check: bool,
@@ -69,13 +71,16 @@ pub async fn run_with_client(
     args: StatusArgs,
     client: &BunClient,
 ) -> Result<CommandOutcome, RelishError> {
-    let (summary, wtf) = tokio::join!(client.cluster_summary(), async {
-        if args.quick {
-            WtfCheck::Skipped
-        } else {
-            run_wtf(client, WTF_BUDGET).await
+    let (summary, wtf) = tokio::join!(
+        client.cluster_summary_in(args.namespace.as_deref()),
+        async {
+            if args.quick {
+                WtfCheck::Skipped
+            } else {
+                run_wtf(client, WTF_BUDGET).await
+            }
         }
-    });
+    );
     let summary = match summary {
         Ok(summary) => summary,
         Err(error) if args.output == OutputFormat::Human => return Err(error),
@@ -562,6 +567,32 @@ mod tests {
         insta::assert_snapshot!(render(&data, false));
     }
 
+    /// #2878: `relish status -n shop` counts only shop's apps, and its apps
+    /// line says so.
+    #[test]
+    fn a_namespaced_status_counts_only_that_namespaces_apps() {
+        let mut summary = healthy();
+        summary.apps = Section::complete(AppsSection {
+            total: 3,
+            running: 2,
+            degraded: 1,
+            namespace: Some("shop".to_string()),
+            ..AppsSection::default()
+        });
+        let data = status_data(summary, checked(0, 0));
+        insta::assert_snapshot!(render(&data, false));
+        let mut empty = healthy();
+        empty.apps = Section::complete(AppsSection {
+            namespace: Some("shop".to_string()),
+            ..AppsSection::default()
+        });
+        let line = &status_data(empty, checked(0, 0)).lines;
+        assert!(
+            line.iter().any(|line| line.text == "none deployed in shop"),
+            "{line:?}"
+        );
+    }
+
     #[test]
     fn a_degraded_cluster_counts_its_problems_and_names_the_next_command() {
         let mut summary = healthy();
@@ -586,6 +617,7 @@ mod tests {
                 started_at_unix_secs: None,
                 duration_secs: None,
                 reason: None,
+                injection: None,
             }],
         });
         summary.alerts = Section::complete(AlertsSection {
@@ -1152,6 +1184,7 @@ mod tests {
                 started_at_unix_secs: None,
                 duration_secs: None,
                 reason: None,
+                injection: None,
             }],
         });
         problems.alerts = Section::complete(AlertsSection {

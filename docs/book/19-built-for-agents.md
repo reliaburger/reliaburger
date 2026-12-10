@@ -1594,6 +1594,16 @@ attention ends in the command that shows the detail, and on a terminal it's
 coloured. The lists themselves moved to `relish apps` and `relish nodes`,
 which can grow filters for large clusters without making `status` any longer.
 
+One filter came back anyway. In the agent benchmark's "slow under load"
+runs, Sonnet kept typing `relish status -n shop`, because nearly every other
+command takes a namespace, and clap refused it (#2878). Now `-n/--namespace`
+asks for `GET /v1/cluster/summary?namespace=shop`: the node drops every other
+namespace's apps from the leader's desired list and from each node's
+instance counts before it assembles the summary, so the `apps` and
+`instances` lines count one namespace and the apps line says so
+(`3 in shop: 2 running, 1 degraded`). Everything else on the screen is still
+the whole cluster's. `relish apps` took `-n` too, so the two agree.
+
 Three details came out of the first review. The numbers on the apps line add
 up to its total: an unschedulable app is already down or degraded, so it's
 an aside in parentheses, not a fifth bucket that counts it twice. The

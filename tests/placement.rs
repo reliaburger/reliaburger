@@ -3427,14 +3427,18 @@ async fn a_network_fault_sent_to_one_node_is_installed_where_every_caller_runs()
     names.sort();
     assert_eq!(holders, names);
 
+    // One injection is one fault with one id, on every node (#2876).
     let listing = entry.client.list_cluster_faults().await.unwrap();
-    assert_eq!(listing.faults.len(), 3, "{:?}", listing.faults);
+    assert_eq!(listing.faults.len(), 1, "{:?}", listing.faults);
+    assert_eq!(listing.faults[0].nodes, names);
+    assert_eq!(listing.faults[0].id, summary.id);
 
+    // Clearing that id clears every node's copy.
     entry
         .client
-        .clear_faults_by_service("web", Some("default"))
+        .clear_fault(summary.id, listing.faults[0].node.as_deref(), false)
         .await
-        .expect("clear by service reaches every node");
+        .expect("clear by id reaches every node's copy");
     let listing = entry.client.list_cluster_faults().await.unwrap();
     assert!(listing.faults.is_empty(), "{:?}", listing.faults);
 

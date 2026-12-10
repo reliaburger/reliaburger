@@ -2671,6 +2671,8 @@ pub(super) mod tests {
             started_at: Some(NOW - 10 * 60),
             duration_seconds: Some(30 * 60),
             reason: Some("game day".to_string()),
+            node: None,
+            nodes: Vec::new(),
         }
     }
 
@@ -4067,6 +4069,8 @@ pub(super) mod tests {
             started_at: None,
             duration_seconds: None,
             reason: None,
+            node: None,
+            nodes: Vec::new(),
         }]);
         inputs.applications.alerts = available(vec![AlertObservation {
             app: Some("api".to_string()),
