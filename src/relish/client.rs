@@ -121,6 +121,10 @@ pub struct AgentVersion {
     /// The node's OS update in progress, or how the last one ended.
     #[serde(default)]
     pub os_update: crate::os::rollout::OsUpdateState,
+    /// The first line of the node's `runc --version` (`runc version 1.3.4`);
+    /// absent on a node without runc (#2897).
+    #[serde(default)]
+    pub runc_version: Option<String>,
     /// `{os}-{arch}` the agent runs on: which release artefact fits it.
     #[serde(default)]
     pub platform: Option<String>,

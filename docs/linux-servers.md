@@ -34,6 +34,11 @@ Every node must meet the following minimum specification:
 - **BPF filesystem**: `bpffs` mounted at `/sys/fs/bpf`.
 - **Resources**: At least 2 CPU cores, 2 GiB RAM, and 10 GiB available disk space per node.
 - **Required packages**: `runc`, `uidmap`, `iptables`, `iproute2`, `nftables`, `btrfs-progs`, and `curl`.
+  runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1, Ubuntu 24.04's 1.3.4 among them, can
+  lose a fast `runc exec` command's exit
+  ([runc#5208](https://github.com/opencontainers/runc/issues/5208)). Bun works
+  around it and `relish wtf` notes it; take 1.3.6 or 1.4.2 when your
+  distribution ships them.
 - **Optional**: `buildah` on at least one node, for `relish build`. Nodes without it hand builds to one that has it.
 
 Install the required packages on all three nodes:

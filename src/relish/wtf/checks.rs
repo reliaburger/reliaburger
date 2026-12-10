@@ -35,6 +35,11 @@ impl CheckKind {
     }
 }
 
+/// Checks whose OK row is a note worth reading rather than a bare pass, so
+/// the default table shows it. `runc` gives a row only for a runc the exec
+/// helper has to work around (#2897).
+pub const NOTE_CHECKS: &[&str] = &["runc"];
+
 /// Every check, in the order `wtf` runs them.
 pub const CHECKS: &[CheckKind] = &[
     CheckKind {
@@ -76,6 +81,18 @@ pub const CHECKS: &[CheckKind] = &[
                 OS versions, is a warning. Nodes that aren't appliances give no row.",
         docs: "17_appliance.md#updating-the-os",
         manual: "appliance",
+    },
+    CheckKind {
+        id: "runc",
+        findings: &[],
+        sources: &[],
+        tests: "Reads the runc version each node reports. A runc that can miss a fast \
+                `runc exec` command's exit (1.3.0 to 1.3.5 and 1.4.0 to 1.4.1, runc#5208) \
+                gives an OK row that says so and names the releases that fix it: the exec \
+                helper answers for a missed exit, so nothing needs doing now. Nodes on any \
+                other runc, or none, give no row.",
+        docs: "07_diagnostics.md#a-runc-that-loses-exec-exits",
+        manual: "diagnostics",
     },
     CheckKind {
         id: "council",

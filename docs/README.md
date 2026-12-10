@@ -647,6 +647,7 @@ Notes:
 - Bun keeps Runc bundles and state under `<storage.data>/instances/runc/` and uses the selected `storage.images` directory for its image cache. Explicit Runc selection and automatic detection both follow these node paths, including any storage fallback reported at startup.
 - OCI images are pulled from Docker Hub automatically when the spec's `image` field is set (e.g. `alpine:latest`)
 - Root-mode writable images use one private OverlayFS upper per workload over the shared content-addressed image generation. A restart or Bun adoption reuses that workload's upper; exit and kill unmount it.
+- runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1 can lose a fast `runc exec` command's exit ([runc#5208](https://github.com/opencontainers/runc/issues/5208)); Ubuntu 24.04 ships 1.3.4. Bun answers for a missed exit after 2 s and logs it, and `relish wtf` notes such a runc on its `runc` row. Take 1.3.6 or 1.4.2 when your distribution ships them.
 - To run provisioned Linux runtime tests: `sudo make test-linux`
 - OCI protocol tests use a local digest-pinned registry fixture; they need no public registry
 

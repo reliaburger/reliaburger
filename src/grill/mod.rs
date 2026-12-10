@@ -48,6 +48,7 @@ pub mod rootless;
 #[cfg(target_os = "linux")]
 pub mod runc;
 pub mod runc_intent;
+pub mod runc_version;
 pub mod seccomp;
 pub mod snapshot;
 pub mod state;

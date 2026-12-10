@@ -522,6 +522,10 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
                      for {} s; killing runc and answering with that exit (#2881)",
                     missed_exit::GRACE.as_secs()
                 );
+                // This log goes with the helper's directory; the marker
+                // reaches Bun's log through the exec's answer (#2897). Not
+                // worth failing the exec over.
+                let _ = missed_exit::record(directory);
                 // This unreaped child is our own runc, not a recovered PID.
                 match kill(Pid::from_raw(runc as i32), Signal::SIGKILL) {
                     Ok(()) | Err(nix::errno::Errno::ESRCH) => {}

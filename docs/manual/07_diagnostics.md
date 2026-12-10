@@ -70,7 +70,8 @@ Summary: 1 critical, 2 warning, 1 unknown, 2 OK
 A check that had nothing to look at gives no row: `gitops` without a GitOps
 configuration, `policies` without a policy, `os` on nodes that aren't
 appliances. `exports`, `images` and `rollouts` show up only when something is
-wrong.
+wrong. `runc` shows up only with a note, and the table prints it ([a runc
+that loses exec exits](#a-runc-that-loses-exec-exits)).
 
 `--short` prints the counts and then only what isn't OK, each finding with its
 `next:` step. When everything is OK, it's the counts line alone, which suits a
@@ -305,6 +306,32 @@ fault list`. Throttling ranks with the symptoms, as an alert does: a
 critical on the same app keeps its own step, a crash loop's step answers
 it, and its own step is `relish metrics web --name
 process_cpu_throttled_percent`.
+
+### A runc that loses exec exits
+
+runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1 can lose the exit of a `runc exec`
+command that finishes in a millisecond or so
+([runc#5208](https://github.com/opencontainers/runc/issues/5208)): the
+command has ended, and runc waits for it for ever. Ubuntu 24.04 ships 1.3.4,
+and Ubuntu 26.04, which the appliance is built on, ships 1.4.0. Reliaburger
+works around it. When a command stays a zombie under runc for 2 seconds,
+`relish exec` and `relish test` get its exit code and output anyway, and the
+node's log says so each time:
+
+```text
+bun: runc missed the exit of an exec in default__redis-0; its owner answered with the command's own exit (runc#5208, #2881); runc 1.3.6 or 1.4.2 fixes it
+```
+
+Bun also logs a note when it starts on such a runc, and `wtf` names the
+nodes in its `runc` row. It's an OK row, not a warning, because nothing
+needs doing now:
+
+```text
+runc  ok  node-1, node-2: runc 1.3.4 can miss a fast exec's exit (runc#5208, https://github.com/opencontainers/runc/issues/5208); Reliaburger works around it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it
+```
+
+Upgrade runc when your distribution ships 1.3.6, 1.4.2 or later. A node on
+any other runc gives no row.
 
 ### Every finding
 

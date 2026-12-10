@@ -267,6 +267,21 @@ impl CheckRow<'_> {
             format!("{first} (+{more} more)")
         })
     }
+
+    /// The first OK row of a check whose OK row is a note (see
+    /// [`NOTE_CHECKS`](super::wtf::checks::NOTE_CHECKS)), and how many more.
+    fn note(&self) -> Option<String> {
+        if !super::wtf::checks::NOTE_CHECKS.contains(&self.name) {
+            return None;
+        }
+        let first = self.ok.first()?;
+        let more = self.ok.len() - 1;
+        Some(if more == 0 {
+            first.description.clone()
+        } else {
+            format!("{} (+{more} more)", first.description)
+        })
+    }
 }
 
 /// One row per check, worst first, then in the order the checks run. A
@@ -358,7 +373,7 @@ fn render_table(report: &WtfReport) -> String {
     let mut lines = vec![format!("{:<width$}  {:<8}  SUMMARY", "CHECK", "STATUS")];
     for row in &rows {
         let summary = match row.status() {
-            Status::Ok => String::new(),
+            Status::Ok => row.note().unwrap_or_default(),
             _ => row.summary().unwrap_or_default(),
         };
         lines.push(format!(
@@ -546,6 +561,28 @@ mod tests {
                 ok_count: 1,
             },
         }
+    }
+
+    /// #2897: the `runc` check's OK row is a note, so the table shows it;
+    /// any other OK row stays blank.
+    #[test]
+    fn the_table_shows_a_runc_note_but_not_a_plain_pass() {
+        let mut report = report();
+        report.ok.push(WtfOk {
+            id: "runc".to_string(),
+            description: "node-1: runc 1.3.4 can miss a fast exec's exit".to_string(),
+        });
+        report.summary.ok_count = 2;
+        let table = render_table(&report);
+        assert!(
+            table
+                .lines()
+                .any(|line| line
+                    == "runc   ok        node-1: runc 1.3.4 can miss a fast exec's exit"),
+            "{table}"
+        );
+        assert!(table.lines().any(|line| line == "nodes  ok"), "{table}");
+        assert!(!table.contains("all 2 nodes alive"), "{table}");
     }
 
     #[test]

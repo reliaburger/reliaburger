@@ -1406,6 +1406,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // there's nothing to bind to a digest at apply (F03 U1, decision 5).
     let runtime_pulls_images = !matches!(runtime, AnyGrill::Process(_));
     let runtime_version = runtime_version(runtime_kind).await;
+    // A runc that can lose a fast exec's exit (runc#5208) works, because
+    // the exec helper answers for it, but the node's log should say so
+    // once (#2897). `relish wtf` says it too.
+    if matches!(runtime_kind, "runc" | "runc+process")
+        && let Some(note) = runtime_version
+            .as_deref()
+            .and_then(reliaburger::grill::runc_version::fast_exec_exit_note)
+    {
+        reliaburger::diag!("bun: note: {note}");
+    }
     let host_kernel = host_kernel().await;
     // Image-store handle for installing the cluster P2P image source
     // once the registry and catalog exist — the runtime is selected

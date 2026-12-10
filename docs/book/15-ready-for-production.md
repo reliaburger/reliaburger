@@ -5850,6 +5850,71 @@ The exec answers in a few seconds with exit 3 and the command's output.
 runs `true` and `sh -c 'exit 0'` 200 times through real runc, each bounded
 well under the relay's 30 s.
 
+### Saying so
+
+A workaround nobody can see is a workaround nobody upgrades away from. The
+helper did print a line when it killed runc, but it printed it into its own
+`owner.log`, and that file lives in the helper's directory, which the
+workload's owner deletes the moment the exec has answered. So the line went
+the same way as the zombie. We wanted three things instead
+([#2897](https://github.com/reliaburger/reliaburger/issues/2897)): a line in
+Bun's log each time it happens, a note when a node starts on a runc that
+does it, and a word from `relish wtf`.
+
+The per-exec line goes the long way round. When the helper kills runc it
+also drops an empty `runc-missed-exit` file next to its log. The owner
+looks for it as it retires the helper, and adds `"runc_missed_exit": true`
+to the exec's answer. Bun reads that answer anyway, so it's Bun that logs
+"runc missed the exit of an exec in default__redis-0" through `diag!`, its
+non-blocking `eprintln!`. Now `journalctl` shows how often it fires, and a
+fleet that never prints it can stop worrying.
+
+Knowing the version needed nothing new on the node. Bun already runs
+`runc --version` once at start-up for `/v1/capabilities`; it now also hands
+that first line out on `/v1/version`, and logs a note if the version falls
+in the bad range. `src/grill/runc_version.rs` is plain parsing, so `relish`
+on a Mac runs it too:
+
+```rust
+pub fn misses_fast_exec_exits(self) -> bool {
+    match (self.major, self.minor) {
+        (1, 3) => self.patch <= 5,
+        (1, 4) => self.patch <= 1,
+        _ => false,
+    }
+}
+```
+
+Matching on a tuple lets the code read like the release notes: 1.3 up to
+.5, 1.4 up to .1, nothing else. The parser keeps only the leading digits of
+the patch number, so Ubuntu's `1.3.4-0ubuntu1~24.04.1` and Debian's
+`1.3.3+ds1-2ubuntu1` both come out as plain releases. Anything that doesn't
+start with `runc version` is `None`, and `None` never warns.
+
+`relish wtf` puts it on an OK row, not a warning. That's deliberate. A
+warning means "something needs fixing", and here nothing does: every exec
+still answers, with the right exit code, two seconds late at worst. A
+warning would also fire on every Ubuntu 24.04 cluster until Canonical ships
+1.3.6, and a check that's always red teaches people to skip it. So the row
+reads "node-1, node-2: runc 1.3.4 can miss a fast exec's exit (runc#5208,
+…); Reliaburger works around it; upgrade to runc 1.3.6 or 1.4.2 (or later)
+when your distro ships it", and a node on a fixed runc, or none, adds
+nothing at all.
+
+The appliance doesn't escape either. It installs Ubuntu 26.04's `runc`,
+which comes from the `runc-app` source at 1.4.0 as we write this, one of
+the affected releases. We could build runc ourselves, but then the
+appliance would carry a binary nobody patches for us, which is worse than a
+known race we already handle. It takes the fix when Ubuntu does.
+
+`only_1_3_0_to_1_3_5_and_1_4_0_to_1_4_1_miss_fast_exec_exits` pins both
+edges of both ranges, and `parses_real_runc_version_output` reads upstream's
+and Ubuntu's `runc --version` for 1.1.12, 1.3.4, 1.3.6, 1.4.1 and 1.4.2.
+`an_answer_says_when_runc_missed_the_commands_exit` and
+`a_missed_exit_in_an_exec_answer_is_logged` cover the two ends of the
+marker, and `a_runc_that_misses_fast_exec_exits_is_noted_on_an_ok_row`
+checks the `wtf` row word for word.
+
 ### The first round of a wait
 
 For 0.3.4 we went over #2128 once more, this time asking whether the image
