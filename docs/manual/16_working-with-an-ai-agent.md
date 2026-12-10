@@ -454,8 +454,9 @@ Also `apply FILE`, `rollback`, `stop`, `delete`, `restart APP` (replaces
 every instance, health-checked; can't be undone), `cancel-deploy APP` (back
 to the last released spec), `set-env APP KEY=VALUE... [--unset KEY]` (as
 `relish set env`; secrets read `(secret)`) and `clear-fault ID` (an app's
-Smoker fault from `relish fault list`, cleared on every node it's on;
-`--node` only if two different faults share that id; can't be undone). `--dry-run` stores nothing. The cluster writes the
+Smoker fault from `relish fault list`, cleared on every node;
+`--node` only if two faults share that id; can't be undone).
+`--dry-run` stores nothing. The cluster writes the
 summary, diff, blast radius and `undo`; it forecasts where new instances go
 (`new_nodes_forecast`, `unplaced_forecast`).
 Proposing leases each app until it's decided. `stale`: the app changed, or
