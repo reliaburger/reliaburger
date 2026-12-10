@@ -282,7 +282,8 @@ pub struct DesiredAppEvidence {
     pub app: String,
     /// Application namespace.
     pub namespace: String,
-    /// Desired replicas after resolving fixed versus daemon mode.
+    /// Desired replicas after resolving fixed versus daemon mode, or the
+    /// autoscaler's count once it has scaled the app (#2895).
     pub desired_replicas: u32,
     /// Placements currently recorded by the scheduler.
     pub scheduled_replicas: u32,

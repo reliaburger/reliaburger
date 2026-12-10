@@ -405,6 +405,12 @@ running replicas, so an app at zero would have nothing to scale back up on, and
 `relish apply` refuses `min = 0`. To park an app at zero by hand, use
 `relish stop`.
 
+Once the autoscaler has scaled an app, its count is the app's desired
+replicas everywhere: `relish status`, `relish apps`, `relish inspect` and
+`relish wtf` judge `api` at 4 replicas against the 4 the autoscaler wants, not
+the `replicas` in your file. Applying a spec that changes `replicas`, or drops
+`[autoscale]`, hands the count back to the file.
+
 ## Namespace quotas
 
 A `[namespace]` block gives a namespace a budget:

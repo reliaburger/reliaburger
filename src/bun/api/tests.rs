@@ -9502,6 +9502,26 @@ fn council_app_evidence_carries_the_cpu_autoscaler() {
     );
 }
 
+/// #2895: an autoscaled app's desired replicas are what the scheduler
+/// targets, the autoscaler's override, not the spec's `replicas`, so
+/// `wtf`, `status`, `apps` and `inspect` judge it against the right count.
+/// Before it has scaled, the spec's count stands.
+#[test]
+fn council_app_evidence_desires_the_autoscalers_count() {
+    let mut desired = crate::council::types::DesiredState::default();
+    let web = crate::meat::types::AppId::new("web", "prod");
+    let spec: crate::config::app::AppSpec = toml::from_str(
+        "image = \"x:1\"\nreplicas = 1\n[autoscale]\nmetric = \"cpu\"\n\
+         target = \"60%\"\nmin = 1\nmax = 3\n",
+    )
+    .unwrap();
+    desired.apps.insert(web.clone(), spec);
+    assert_eq!(council_app_evidence(&desired, None)[0].desired_replicas, 1);
+
+    desired.autoscale_overrides.push((web.to_string(), 3));
+    assert_eq!(council_app_evidence(&desired, None)[0].desired_replicas, 3);
+}
+
 /// #423: a volume app whose home node is out of the cluster carries that
 /// node, so status, inspect, the dashboard and wtf can say what it waits
 /// for. A decommissioned home, a live one, or a stopped app carries none.
