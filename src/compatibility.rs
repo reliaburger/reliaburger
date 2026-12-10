@@ -362,6 +362,11 @@ pub struct Compatibility {
 /// already keeps an older node out of the cluster (#710, #2682). Every
 /// container's OCI spec mounts its own `/dev/pts`, which `runc exec --tty`
 /// needs (#710).
+/// Each node leaf record carries `NodeLeafRecord::installed_generation`, and
+/// `RaftRequest::AcknowledgeNodeTrust` carries `leaf_generation`, the Node CA
+/// that signed the leaf the acknowledging node authenticated with, so a Node
+/// CA rotation finalises only once each node has shown its new leaf (#2720).
+///
 /// `relish port-forward` (#2111) adds routes and changes no existing format,
 /// so it needs no bump: `GET /v1/port-forward/{app}/{namespace}` and the
 /// `/v1/ws/port-forward/{app}/{namespace}` tunnel, which the node relay now

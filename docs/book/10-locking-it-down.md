@@ -1915,9 +1915,9 @@ pub struct NodeLeafRecord {
 
 Finalise for the Node CA is then a filter: any node whose latest leaf has the retiring generation (or an older one) and isn't decommissioned blocks it, by name. Workload and ingress leaves aren't recorded one by one (a workload renews every half hour, and ingress serials are random), so for those roles finalise waits for `until`. Once `until` passes, it doesn't matter what the records say: every leaf the old CA could have signed has expired.
 
-Is a record proof that the node *installed* its new leaf? No. A renewal whose answer is lost leaves a record that's newer than the leaf on disk. The node retries, because it still needs the leaf, and the operator-facing rotation (the plan's R4) adds an acknowledgement from every node before it finalises.
+Is a record proof that the node *installed* its new leaf? No. A renewal whose answer is lost leaves a record that's newer than the leaf on disk. The node retries, because it still needs the leaf, but finalise doesn't wait for the retry. We thought the acknowledgement in part three closed this. It didn't, and "Allocated isn't installed", at the end of part three, tells how we found out and what we changed.
 
-The tests in `ca_rotation.rs` pin each rule: the generation goes from 0 to 1, a retried begin is a no-op, a stacked rotation is refused and leaves the state untouched while another role rotates freely, a CA from a different root is refused, and finalise is refused while `node-b` still holds its old leaf, then passes once its renewal is allocated. `ca_rotation_through_the_log_waits_for_every_node_leaf` in the state machine drives the same story through real log entries.
+The tests in `ca_rotation.rs` pin each rule: the generation goes from 0 to 1, a retried begin is a no-op, a stacked rotation is refused and leaves the state untouched while another role rotates freely, a CA from a different root is refused, and finalise is refused while `node-b` still holds its old leaf, then passes once it has renewed and shown its new leaf (since #2720; before that, once its renewal was allocated). `ca_rotation_through_the_log_waits_for_every_node_leaf` in the state machine drives the same story through real log entries.
 
 ## Rotating a CA, part two: trusting both
 
@@ -2202,6 +2202,37 @@ The catch is that a caller has to ask for the client per request. The placement 
 `no_request_is_refused_after_finalise_when_the_pool_outlived_a_renewal` in `tests/suite/node_renewal.rs` sends six polls at once before the renewal, after it and after finalise, through a live `ClusterHttp` and through a client built once, the way Bun's was. The live one must get six 200s every time. The one built once must get at least one 403 after finalise; if it didn't, the test's setup would have left no stale connection behind, and the first assertion would prove nothing. The cluster test now polls the leader from every node through `ClusterHttp::live`, four requests at a time, throughout the rotation, and fails if a single poll is refused.
 
 Four things went into the Raft log, the snapshot and a node-to-node body (`PendingIntermediate`, `trust_generation`, two `RaftRequest` variants and the acknowledgement), so the protocol and state generations in `src/compatibility.rs` went up by one each.
+
+### Allocated isn't installed
+
+Fixing #2713 meant reading finalise closely, and that turned up a second hole (#2720), one no run had hit yet. The council records a node as moved when it *allocates* the renewal's serial. `issue_renewal` writes `AllocateNodeSerial`, signs the leaf and sends it back, and only then does the node install it. If the answer is lost, or the node crashes before `LiveNodeIdentity::replace` saves the leaf, the record says "new CA" while the node holds only its old leaf. The trust acknowledgement doesn't help: it says which CAs the node *trusts*, not which one signed the leaf it *holds*. So finalise could pass, retire the old CA, and leave that node with a leaf nobody trusts. It couldn't connect, and it couldn't renew either, because renewal checks the leaf too.
+
+There were two ways out:
+
+1. **Finalise waits for proof.** The node shows the leader its new leaf, and finalise counts only the nodes that have.
+2. **A stranded node can still renew.** The renewal route accepts a leaf from the retired CA.
+
+The second one recovers more cases, a node that was switched off right through finalise among them. But a Node CA is rotated, among other reasons, because its key may have leaked. If renewal still accepted that CA's leaves, whoever held the leaked key could mint a leaf for any node and renew it onto the new CA, which defeats the point of rotating. We could pin the stranded node's exact old public key, but then the council keeps per-node state about old leaves *and* a retired CA it must never otherwise trust. That's as much new state as the first option, for a weaker guarantee.
+
+So we took the first. A node already proves things to the leader: its trust acknowledgement is an mTLS request, and the renewal worker's client opens a fresh connection for every request (`pool_max_idle_per_host(0)`), so the leaf on that handshake is the one the node holds now. The leader was already checking that leaf's chain. Now it also notes *which* trusted Node CA signed it, and carries that generation in the log entry:
+
+```rust
+AcknowledgeNodeTrust {
+    node_id: String,
+    generation: u64,
+    leaf_generation: u64,
+},
+```
+
+Applying it raises the node's new `NodeLeafRecord::installed_generation`, and never lowers it. Finalise's "who still depends on the old CA?" filter reads `installed_generation` now, not the allocation's `ca_generation`. On the node, `trust_acknowledgement_due` fires in one more case: the live leaf's generation is newer than the record's `installed_generation`, which is the case about five seconds after a renewal lands. A node whose answer was lost still holds an old leaf, so `early_renewal_due` stays true for it and it renews again. Nobody has to step in.
+
+The leader doesn't take the node's word for the generation, just as it doesn't for the trust set. `leaf_generation` comes from the certificate on the handshake, which only the holder of the leaf's private key can present. A node that's gone for good holds finalise up, as it already did for the trust acknowledgement, and the refusal says to decommission it. A node seen for the first time starts with `installed_generation` equal to the CA that signs its leaf: a join whose answer was lost leaves the node with no leaf at all, so there's nothing for finalise to strand.
+
+The ordering in `early_renewal_due` still reads the allocation, not the proof. Waiting for proof there would make each node wait one more acknowledgement for the node before it, and the ordering only exists so that not everyone moves at once. Finalise is where being wrong costs something.
+
+`finalise_is_refused_while_an_allocated_renewal_is_not_installed` in `ca_rotation.rs` and `a_lost_renewal_response_holds_finalise_until_the_node_presents_its_new_leaf` in `tests/suite/node_renewal.rs` both failed before the fix. The second uses a real council: the node renews, the test throws the answer away, and finalise passed. Now finalise is refused, naming the node; the node renews again, acknowledges with its new leaf, and finalise passes.
+
+The new field changes the Raft snapshot and the `AcknowledgeNodeTrust` entry. 0.4.0 had already bumped both generations for its first format change, so this one adds a line to that release's list in `src/compatibility.rs` and bumps nothing.
 
 ## Certificate revocation
 

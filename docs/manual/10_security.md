@@ -1551,8 +1551,9 @@ relish ca rotate --role node --finalize
 ```
 
 For the Node CA that's refused until every node has acknowledged the new
-trust set and holds a certificate from the new CA, and the refusal names the
-nodes still waiting. Decommission a node that's gone for good, or it holds the
+trust set and has shown the leader its certificate from the new CA, and the
+refusal names the nodes still waiting. A node does both on its own within
+seconds of renewing. Decommission a node that's gone for good, or it holds the
 rotation up. For the Workload and Ingress CAs, finalise waits until every
 certificate the old CA could have signed has expired: an hour for workloads,
 90 days for ingress. One rotation per CA at a time: finalise before starting

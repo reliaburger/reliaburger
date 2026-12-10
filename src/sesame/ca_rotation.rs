@@ -14,7 +14,9 @@
 //!
 //! Between begin and finalise, each node acknowledges the new trust set
 //! (`RaftRequest::AcknowledgeNodeTrust`), and once all have, the nodes renew
-//! onto a Node CA one at a time ([`early_renewal_due`]).
+//! onto a Node CA one at a time ([`early_renewal_due`]). After renewing, a
+//! node acknowledges again with its new leaf, which proves it installed it
+//! (#2720).
 //!
 //! The state machine's rules here take and return plain values so every
 //! replica applies them identically: no clock reads, no randomness, only
@@ -63,10 +65,13 @@ pub enum CaRotationError {
     /// Finalise with nothing to finalise.
     #[error("no {0} CA rotation is in progress")]
     NotInProgress(CaRole),
-    /// Nodes still hold leaves the retiring Node CA signed.
+    /// Nodes that haven't shown the leader a leaf from a newer Node CA, so
+    /// as far as the council can prove, they still hold leaves the retiring
+    /// one signed.
     #[error(
         "cannot finalise the Node CA rotation: these nodes still hold leaves from the retiring CA \
-         (renew them first): {}",
+         as far as the council knows (a node renews and shows its new leaf on its own; \
+         decommission a node that is gone for good): {}",
         .0.join(", ")
     )]
     LiveNodeLeaves(Vec<String>),
@@ -256,8 +261,9 @@ pub fn begin(
 /// Finish rotating `role`: drop the retiring CA.
 ///
 /// Refused while a leaf could still depend on it. For the Node CA the council
-/// knows every node's latest leaf ([`SecurityState::node_leaves`]), so it can
-/// prove the nodes moved before the window ends. It also waits until every
+/// knows which leaf each node has proven it holds
+/// ([`NodeLeafRecord::installed_generation`]), so it can prove the nodes moved
+/// before the window ends. It also waits until every
 /// node has acknowledged trusting the new Node CA. Workload and ingress
 /// leaves aren't tracked one by one, so for those finalise waits out the
 /// window. `now` comes from the log entry, never the clock.
@@ -299,15 +305,17 @@ pub fn finalize(
     Ok(())
 }
 
-/// The nodes whose latest leaf a Node CA of `generation` (or older) signed.
-/// A decommissioned node is fenced by the CRL whatever its leaf says, so it
-/// doesn't hold a rotation up.
+/// The nodes that haven't proven they hold a leaf newer than a Node CA of
+/// `generation`. An allocated serial isn't proof: a renewal whose answer was
+/// lost leaves the node with its old leaf (#2720). A decommissioned node is
+/// fenced by the CRL whatever its leaf says, so it doesn't hold a rotation up.
 fn nodes_on_retiring_ca(state: &SecurityState, generation: u64) -> Vec<String> {
     state
         .node_leaves
         .iter()
         .filter(|(node_id, leaf)| {
-            leaf.ca_generation <= generation && !state.crl.retired_nodes.contains_key(*node_id)
+            leaf.installed_generation <= generation
+                && !state.crl.retired_nodes.contains_key(*node_id)
         })
         .map(|(node_id, _)| node_id.clone())
         .collect()
@@ -318,21 +326,26 @@ fn nodes_on_retiring_ca(state: &SecurityState, generation: u64) -> Vec<String> {
 /// so it signs with this CA or, if a rotation begins in between, a newer one.
 /// Either way the record never claims a newer CA than the leaf really has.
 ///
-/// A renewal keeps the node's trust acknowledgement. A node seen for the
-/// first time (a join) starts out trusting the active CA, because its join
-/// bundle carried the whole trust set.
+/// A renewal keeps the node's trust acknowledgement and the leaf it has
+/// proven it holds: the node hasn't installed the new leaf yet. A node seen
+/// for the first time (a join) starts out trusting the active CA, because its
+/// join bundle carried the whole trust set, and holding a leaf from it: if
+/// the join's answer is lost, the node holds no leaf for finalise to strand.
 pub fn record_node_leaf(state: &mut SecurityState, node_id: &str, serial: u64) {
     let ca_generation = active_node_generation(state);
-    let trust_generation = state
+    let (trust_generation, installed_generation) = state
         .node_leaves
         .get(node_id)
-        .map_or(ca_generation, |record| record.trust_generation);
+        .map_or((ca_generation, ca_generation), |record| {
+            (record.trust_generation, record.installed_generation)
+        });
     state.node_leaves.insert(
         node_id.to_string(),
         NodeLeafRecord {
             serial: SerialNumber(serial),
             ca_generation,
             trust_generation,
+            installed_generation,
         },
     );
 }
@@ -484,18 +497,22 @@ pub fn intermediate_from_signed(
     })
 }
 
-/// Record that `node_id` trusts every Node CA up to `generation` (F04 R4,
-/// `RaftRequest::AcknowledgeNodeTrust`). An older acknowledgement arriving
-/// late changes nothing.
+/// Record that `node_id` trusts every Node CA up to `generation`, and holds
+/// a leaf that Node CA `leaf_generation` signed (F04 R4, #2720,
+/// `RaftRequest::AcknowledgeNodeTrust`). The leader reads `leaf_generation`
+/// from the certificate the node authenticated with. An older
+/// acknowledgement arriving late changes nothing.
 pub fn acknowledge_trust(
     state: &mut SecurityState,
     node_id: &str,
     generation: u64,
+    leaf_generation: u64,
 ) -> Result<(), CaRotationError> {
     let active = active_node_generation(state);
-    if generation > active {
+    let newest = generation.max(leaf_generation);
+    if newest > active {
         return Err(CaRotationError::UnknownGeneration {
-            acknowledged: generation,
+            acknowledged: newest,
             active,
         });
     }
@@ -504,20 +521,24 @@ pub fn acknowledge_trust(
         .get_mut(node_id)
         .ok_or_else(|| CaRotationError::UnknownNode(node_id.to_string()))?;
     record.trust_generation = record.trust_generation.max(generation);
+    record.installed_generation = record.installed_generation.max(leaf_generation);
     Ok(())
 }
 
 /// The Node CA generation a node should acknowledge now, if any: the active
 /// one, once the node has installed exactly the trust set the council's
-/// state describes and the council doesn't already know.
+/// state describes, and the council doesn't yet know either that the node
+/// trusts it or that it holds its leaf from Node CA `leaf_generation`
+/// (#2720).
 pub fn trust_acknowledgement_due(
     state: &SecurityState,
     node_id: &str,
     installed: &TrustSet,
+    leaf_generation: u64,
 ) -> Option<u64> {
     let active = active_node_generation(state);
     let record = state.node_leaves.get(node_id)?;
-    if record.trust_generation >= active {
+    if record.trust_generation >= active && record.installed_generation >= leaf_generation {
         return None;
     }
     (TrustSet::from_state(state).as_ref() == Some(installed)).then_some(active)
@@ -754,23 +775,93 @@ mod tests {
         let new_ca = successor(&hierarchy, CaRole::Node, 1);
         begin(&mut state, CaRole::Node, &new_ca).unwrap();
         let during = new_ca.not_before + Duration::from_secs(60);
-        acknowledge_trust(&mut state, "node-a", 1).unwrap();
-        acknowledge_trust(&mut state, "node-b", 1).unwrap();
+        acknowledge_trust(&mut state, "node-a", 1, 0).unwrap();
+        acknowledge_trust(&mut state, "node-b", 1, 0).unwrap();
 
-        // node-a renews under the new CA; node-b still holds its old leaf.
+        // node-a renews under the new CA and shows its new leaf; node-b
+        // still holds its old leaf.
         record_node_leaf(&mut state, "node-a", 11);
+        acknowledge_trust(&mut state, "node-a", 1, 1).unwrap();
         assert_eq!(
             finalize(&mut state, CaRole::Node, during),
             Err(CaRotationError::LiveNodeLeaves(vec!["node-b".into()]))
         );
         assert!(state.retiring_ca(CaRole::Node).is_some());
 
-        // Once node-b renews, nothing depends on the retiring CA.
+        // Once node-b renews and shows its new leaf, nothing depends on the
+        // retiring CA.
         record_node_leaf(&mut state, "node-b", 12);
+        acknowledge_trust(&mut state, "node-b", 1, 1).unwrap();
         assert_eq!(finalize(&mut state, CaRole::Node, during), Ok(()));
         let trusted = state.trusted_cas(CaRole::Node);
         assert_eq!(trusted.len(), 1);
         assert_eq!(trusted[0].generation, 1);
+    }
+
+    /// #2720: a renewal whose response was lost. The council allocated the
+    /// serial under the new CA, but the node never installed the leaf, so it
+    /// still holds only the old one and finalise must wait.
+    #[test]
+    fn finalise_is_refused_while_an_allocated_renewal_is_not_installed() {
+        let hierarchy = hierarchy();
+        let mut state = state_from(&hierarchy);
+        record_node_leaf(&mut state, "node-a", 5);
+        let new_ca = successor(&hierarchy, CaRole::Node, 1);
+        begin(&mut state, CaRole::Node, &new_ca).unwrap();
+        let during = new_ca.not_before + Duration::from_secs(60);
+        acknowledge_trust(&mut state, "node-a", 1, 0).unwrap();
+
+        record_node_leaf(&mut state, "node-a", 11);
+        assert_eq!(
+            finalize(&mut state, CaRole::Node, during),
+            Err(CaRotationError::LiveNodeLeaves(vec!["node-a".into()]))
+        );
+        assert!(state.retiring_ca(CaRole::Node).is_some());
+
+        // The node is still due to renew onto the new CA, because the leaf
+        // it holds is from the old one.
+        assert!(early_renewal_due(&state, "node-a", 0, during));
+        // It renews again, installs the leaf and acknowledges with it.
+        record_node_leaf(&mut state, "node-a", 12);
+        let trust = TrustSet::from_state(&state).unwrap();
+        assert_eq!(
+            trust_acknowledgement_due(&state, "node-a", &trust, 1),
+            Some(1),
+            "a node holding a leaf newer than the council's record acknowledges"
+        );
+        acknowledge_trust(&mut state, "node-a", 1, 1).unwrap();
+        assert_eq!(trust_acknowledgement_due(&state, "node-a", &trust, 1), None);
+        assert_eq!(finalize(&mut state, CaRole::Node, during), Ok(()));
+    }
+
+    /// The proof comes from the leaf the node authenticated with, so it may
+    /// not name a Node CA the council doesn't have, and a late, older
+    /// acknowledgement never moves it back.
+    #[test]
+    fn an_acknowledged_leaf_generation_only_moves_forward() {
+        let hierarchy = hierarchy();
+        let mut state = state_from(&hierarchy);
+        record_node_leaf(&mut state, "node-a", 5);
+        assert_eq!(
+            acknowledge_trust(&mut state, "node-a", 0, 1),
+            Err(CaRotationError::UnknownGeneration {
+                acknowledged: 1,
+                active: 0
+            })
+        );
+        begin(
+            &mut state,
+            CaRole::Node,
+            &successor(&hierarchy, CaRole::Node, 1),
+        )
+        .unwrap();
+        acknowledge_trust(&mut state, "node-a", 1, 1).unwrap();
+        acknowledge_trust(&mut state, "node-a", 1, 0).unwrap();
+        assert_eq!(state.node_leaves["node-a"].installed_generation, 1);
+        // A renewal doesn't claim the new leaf is installed, nor forget the
+        // one that is.
+        record_node_leaf(&mut state, "node-a", 11);
+        assert_eq!(state.node_leaves["node-a"].installed_generation, 1);
     }
 
     #[test]
@@ -840,7 +931,8 @@ mod tests {
             NodeLeafRecord {
                 serial: SerialNumber(7),
                 ca_generation: 0,
-                trust_generation: 0
+                trust_generation: 0,
+                installed_generation: 0
             }
         );
         begin(
@@ -1041,7 +1133,7 @@ mod tests {
             &successor(&hierarchy, CaRole::Node, 1),
         )
         .unwrap();
-        acknowledge_trust(&mut state, "node-a", 1).unwrap();
+        acknowledge_trust(&mut state, "node-a", 1, 0).unwrap();
         record_node_leaf(&mut state, "node-a", 11);
         assert_eq!(state.node_leaves["node-a"].trust_generation, 1);
         assert_eq!(state.node_leaves["node-a"].ca_generation, 1);
@@ -1050,6 +1142,9 @@ mod tests {
         // leaf, so it starts out acknowledging the active CA.
         record_node_leaf(&mut state, "node-new", 12);
         assert_eq!(state.node_leaves["node-new"].trust_generation, 1);
+        // And holds a leaf from it: if the join's answer were lost, the node
+        // would hold no leaf at all, so finalise has nothing to strand.
+        assert_eq!(state.node_leaves["node-new"].installed_generation, 1);
     }
 
     #[test]
@@ -1057,12 +1152,12 @@ mod tests {
         let hierarchy = hierarchy();
         let mut state = state_from(&hierarchy);
         assert_eq!(
-            acknowledge_trust(&mut state, "stranger", 0),
+            acknowledge_trust(&mut state, "stranger", 0, 0),
             Err(CaRotationError::UnknownNode("stranger".into()))
         );
         record_node_leaf(&mut state, "node-a", 5);
         assert_eq!(
-            acknowledge_trust(&mut state, "node-a", 1),
+            acknowledge_trust(&mut state, "node-a", 1, 0),
             Err(CaRotationError::UnknownGeneration {
                 acknowledged: 1,
                 active: 0
@@ -1074,9 +1169,9 @@ mod tests {
             &successor(&hierarchy, CaRole::Node, 1),
         )
         .unwrap();
-        acknowledge_trust(&mut state, "node-a", 1).unwrap();
+        acknowledge_trust(&mut state, "node-a", 1, 0).unwrap();
         // An older acknowledgement arriving late never goes backwards.
-        acknowledge_trust(&mut state, "node-a", 0).unwrap();
+        acknowledge_trust(&mut state, "node-a", 0, 0).unwrap();
         assert_eq!(state.node_leaves["node-a"].trust_generation, 1);
     }
 
@@ -1089,15 +1184,16 @@ mod tests {
         let new_ca = successor(&hierarchy, CaRole::Node, 1);
         begin(&mut state, CaRole::Node, &new_ca).unwrap();
         // Both renewed onto the new CA, but node-b never said it trusts it.
-        acknowledge_trust(&mut state, "node-a", 1).unwrap();
+        acknowledge_trust(&mut state, "node-a", 1, 0).unwrap();
         record_node_leaf(&mut state, "node-a", 11);
+        acknowledge_trust(&mut state, "node-a", 1, 1).unwrap();
         record_node_leaf(&mut state, "node-b", 12);
 
         assert_eq!(
             finalize(&mut state, CaRole::Node, new_ca.not_before),
             Err(CaRotationError::UnacknowledgedTrust(vec!["node-b".into()]))
         );
-        acknowledge_trust(&mut state, "node-b", 1).unwrap();
+        acknowledge_trust(&mut state, "node-b", 1, 1).unwrap();
         assert_eq!(
             finalize(&mut state, CaRole::Node, new_ca.not_before),
             Ok(())
@@ -1111,7 +1207,7 @@ mod tests {
         record_node_leaf(&mut state, "node-a", 5);
         let old_trust = TrustSet::from_state(&state).unwrap();
         assert_eq!(
-            trust_acknowledgement_due(&state, "node-a", &old_trust),
+            trust_acknowledgement_due(&state, "node-a", &old_trust, 0),
             None,
             "nothing to acknowledge outside a rotation"
         );
@@ -1123,18 +1219,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            trust_acknowledgement_due(&state, "node-a", &old_trust),
+            trust_acknowledgement_due(&state, "node-a", &old_trust, 0),
             None,
             "a node still holding the old set has nothing to acknowledge yet"
         );
         let new_trust = TrustSet::from_state(&state).unwrap();
         assert_eq!(
-            trust_acknowledgement_due(&state, "node-a", &new_trust),
+            trust_acknowledgement_due(&state, "node-a", &new_trust, 0),
             Some(1)
         );
-        acknowledge_trust(&mut state, "node-a", 1).unwrap();
+        acknowledge_trust(&mut state, "node-a", 1, 0).unwrap();
         assert_eq!(
-            trust_acknowledgement_due(&state, "node-a", &new_trust),
+            trust_acknowledgement_due(&state, "node-a", &new_trust, 0),
             None
         );
     }
@@ -1151,10 +1247,10 @@ mod tests {
         let now = new_ca.not_before + ca::CLOCK_SKEW_BACKDATE;
 
         // Nobody renews while a node could still refuse a new leaf.
-        acknowledge_trust(&mut state, "node-a", 1).unwrap();
-        acknowledge_trust(&mut state, "node-b", 1).unwrap();
+        acknowledge_trust(&mut state, "node-a", 1, 0).unwrap();
+        acknowledge_trust(&mut state, "node-b", 1, 0).unwrap();
         assert!(!early_renewal_due(&state, "node-a", 0, now));
-        acknowledge_trust(&mut state, "node-c", 1).unwrap();
+        acknowledge_trust(&mut state, "node-c", 1, 0).unwrap();
 
         // Then in node order: node-b waits for node-a.
         assert!(early_renewal_due(&state, "node-a", 0, now));
@@ -1175,8 +1271,8 @@ mod tests {
         }
         let new_ca = successor(&hierarchy, CaRole::Node, 1);
         begin(&mut state, CaRole::Node, &new_ca).unwrap();
-        acknowledge_trust(&mut state, "node-a", 1).unwrap();
-        acknowledge_trust(&mut state, "node-b", 1).unwrap();
+        acknowledge_trust(&mut state, "node-a", 1, 0).unwrap();
+        acknowledge_trust(&mut state, "node-b", 1, 0).unwrap();
         let started = new_ca.not_before + ca::CLOCK_SKEW_BACKDATE;
 
         // node-a never renews; node-b goes in its own slot regardless.

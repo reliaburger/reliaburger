@@ -471,9 +471,15 @@ pub enum RaftRequest {
         private_key_wrapped: crate::sesame::types::WrappedKey,
     },
     /// A node has installed the trust set that includes Node CA
-    /// `generation` (F04 R4). The leader proposes it for the node that
-    /// authenticated the request.
-    AcknowledgeNodeTrust { node_id: String, generation: u64 },
+    /// `generation` (F04 R4), and authenticated the request with a leaf
+    /// that Node CA `leaf_generation` signed (#2720). The leader proposes it
+    /// for the node that authenticated the request, and reads
+    /// `leaf_generation` from the presented certificate, never the body.
+    AcknowledgeNodeTrust {
+        node_id: String,
+        generation: u64,
+        leaf_generation: u64,
+    },
     /// Sign workload JWTs with `signing_key` from now on (#709). The old key
     /// keeps verifying until `retire_after_unix_secs`; `now_unix_secs` is
     /// the proposer's clock, so every replica drops the same expired keys.

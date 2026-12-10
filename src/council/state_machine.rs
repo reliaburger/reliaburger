@@ -2940,11 +2940,13 @@ impl StateMachineInner {
             RaftRequest::AcknowledgeNodeTrust {
                 node_id,
                 generation,
+                leaf_generation,
             } => {
                 return match crate::sesame::ca_rotation::acknowledge_trust(
                     &mut self.state.security_state,
                     node_id,
                     *generation,
+                    *leaf_generation,
                 ) {
                     Ok(()) => None,
                     Err(error) => Some(CouncilResponse::Refused {
@@ -7952,6 +7954,7 @@ mod tests {
             inner.apply_request(&RaftRequest::AcknowledgeNodeTrust {
                 node_id: "node-a".into(),
                 generation: 1,
+                leaf_generation: 0,
             }),
             None
         );
@@ -7966,6 +7969,24 @@ mod tests {
         inner.apply_request(&RaftRequest::AllocateNodeSerial {
             node_id: "node-a".into(),
         });
+        // #2720: an allocation isn't an installed leaf. Finalise waits until
+        // node-a acknowledges with a leaf the new CA signed.
+        let allocated_only = inner.apply_request(&RaftRequest::CaRotationFinalize {
+            role: CaRole::Node,
+            now_unix_ms,
+        });
+        assert!(
+            matches!(&allocated_only, Some(CouncilResponse::Refused { reason }) if reason.contains("node-a")),
+            "{allocated_only:?}"
+        );
+        assert_eq!(
+            inner.apply_request(&RaftRequest::AcknowledgeNodeTrust {
+                node_id: "node-a".into(),
+                generation: 1,
+                leaf_generation: 1,
+            }),
+            None
+        );
         let done = inner.apply_request(&RaftRequest::CaRotationFinalize {
             role: CaRole::Node,
             now_unix_ms,
@@ -8051,6 +8072,7 @@ mod tests {
         let stranger = inner.apply_request(&RaftRequest::AcknowledgeNodeTrust {
             node_id: "stranger".into(),
             generation: 0,
+            leaf_generation: 0,
         });
         assert!(matches!(stranger, Some(CouncilResponse::Refused { .. })));
 
