@@ -391,6 +391,10 @@ pub struct Compatibility {
 /// state, and `RequestKind::SetEnv` with the request's `set` and `unset` on
 /// `POST /v1/proposals`. An older node can't read the kind; this release's
 /// state bump already keeps it out of the cluster.
+/// `GET /v1/version` carries an optional `runc_version`, and a process
+/// owner's exec answer an optional `runc_missed_exit` (#2897). Neither needs
+/// a bump: both are JSON read with missing fields defaulted and unknown ones
+/// ignored, and neither is stored.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

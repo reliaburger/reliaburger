@@ -40,6 +40,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_nodes(inputs, &mut report);
         check_builds(inputs, &mut report);
         check_os(inputs, &mut report);
+        check_runc(inputs, &mut report);
         check_council(inputs, &mut report);
         check_disks(inputs, &mut report);
         check_export_holds(inputs, &mut report);
@@ -432,6 +433,35 @@ fn check_os(inputs: &WtfInputs, report: &mut WtfReport) {
             cause: None,
             strands: Vec::new(),
         }),
+    }
+}
+
+/// Nodes whose runc can miss a fast exec's exit (runc#5208, #2897). The
+/// exec helper answers for a missed exit (#2881), so nothing is broken: the
+/// report says it as a note on an OK row, not as a warning, and a node on
+/// any other runc, or none, adds nothing. One row per affected version.
+fn check_runc(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(builds) = inputs.cluster.builds.value() else {
+        return;
+    };
+    let mut affected: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for build in builds {
+        if let Some(note) = build
+            .runc_version
+            .as_deref()
+            .and_then(crate::grill::runc_version::fast_exec_exit_note)
+        {
+            affected
+                .entry(note)
+                .or_default()
+                .push(build.node_id.as_str());
+        }
+    }
+    for (note, nodes) in affected {
+        report.ok.push(WtfOk {
+            id: "runc".to_string(),
+            description: format!("{}: {note}", nodes.join(", ")),
+        });
     }
 }
 
@@ -5365,6 +5395,7 @@ pub(super) mod tests {
             binary_sha256: binary_sha256.map(str::to_string),
             os_version: None,
             os_update: Default::default(),
+            runc_version: None,
         }
     }
 
@@ -5425,6 +5456,58 @@ pub(super) mod tests {
     fn nodes_without_an_appliance_os_say_nothing_about_it() {
         let report = with_builds(vec![build("n1", "v0.1.1", Some(COMMIT_A), Some("aaaa"))]);
         assert!(!report.ok.iter().any(|ok| ok.id == "os"));
+    }
+
+    fn on_runc(node_id: &str, runc: &str) -> BuildObservation {
+        BuildObservation {
+            runc_version: Some(runc.to_string()),
+            ..build(node_id, "v0.1.1", Some(COMMIT_A), Some("aaaa"))
+        }
+    }
+
+    fn runc_rows(report: &WtfReport) -> Vec<&str> {
+        report
+            .ok
+            .iter()
+            .filter(|ok| ok.id == "runc")
+            .map(|ok| ok.description.as_str())
+            .collect()
+    }
+
+    /// #2897: a runc that can miss a fast exec's exit is a note, not a
+    /// warning, because the exec helper answers for it.
+    #[test]
+    fn a_runc_that_misses_fast_exec_exits_is_noted_on_an_ok_row() {
+        let report = with_builds(vec![
+            on_runc("node-1", "runc version 1.3.4-0ubuntu1~24.04.1"),
+            on_runc("node-2", "runc version 1.3.4"),
+            on_runc("node-3", "runc version 1.4.1"),
+            on_runc("node-4", "runc version 1.4.2"),
+        ]);
+        assert_eq!(
+            runc_rows(&report),
+            [
+                "node-1, node-2: runc 1.3.4 can miss a fast exec's exit (runc#5208, \
+                 https://github.com/opencontainers/runc/issues/5208); Reliaburger works around \
+                 it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it",
+                "node-3: runc 1.4.1 can miss a fast exec's exit (runc#5208, \
+                 https://github.com/opencontainers/runc/issues/5208); Reliaburger works around \
+                 it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it",
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(report.critical.is_empty(), "{:?}", report.critical);
+    }
+
+    #[test]
+    fn a_fixed_unknown_or_absent_runc_says_nothing() {
+        let report = with_builds(vec![
+            on_runc("node-1", "runc version 1.3.6"),
+            on_runc("node-2", "runc version 1.1.12-0ubuntu3.1"),
+            on_runc("node-3", "not a runc line"),
+            build("node-4", "v0.1.1", Some(COMMIT_A), Some("aaaa")),
+        ]);
+        assert!(runc_rows(&report).is_empty(), "{:?}", report.ok);
     }
 
     fn with_builds(builds: Vec<BuildObservation>) -> WtfReport {

@@ -1070,6 +1070,12 @@ pub(super) async fn version_handler(State(state): State<ApiState>) -> impl IntoR
     // Which node answered, so `relish` can say which node it acted on when
     // it acts on the one it's connected to (#2682).
     version["node"] = serde_json::json!(super::local_node_name(&state));
+    // The runc the node runs containers with, as `runc --version` said at
+    // start-up, so `relish wtf` can name one that misses a fast exec's exit
+    // (runc#5208, #2897). Absent on a node without runc.
+    if let Some(runc) = runc_version(&state.static_capabilities) {
+        version["runc_version"] = serde_json::json!(runc);
+    }
     // The appliance OS (W6): what's running and the update in progress, so
     // the OS rollout can tell a node that updated from one that fell back.
     if let Some(slot) = crate::os::slot::installed() {
@@ -1078,6 +1084,14 @@ pub(super) async fn version_handler(State(state): State<ApiState>) -> impl IntoR
         version["os_trial"] = serde_json::json!(slot.on_trial().await);
     }
     Json(version)
+}
+
+/// The first line of `runc --version` when the node runs runc containers.
+fn runc_version(statics: &crate::bun::capabilities::StaticCapabilities) -> Option<&str> {
+    match statics.container_runtime.as_str() {
+        "runc" | "runc+process" => statics.runtime_version.as_deref(),
+        _ => None,
+    }
 }
 
 async fn version_body(state: &ApiState) -> serde_json::Value {

@@ -728,6 +728,7 @@ impl ProcessControl {
             if let Some(error) = response.get("error") {
                 return Err(io::Error::other(format!("process exec refused: {error}")));
             }
+            log_missed_exit(id, &response);
             serde_json::from_value::<super::ExecOutput>(response)
                 .map_err(|error| io::Error::other(format!("invalid process exec answer: {error}")))
         })
@@ -789,11 +790,13 @@ impl ProcessControl {
         }
         // The owner's second line is the command's exit. The reader holds the
         // socket, so dropping this future (the session ending) closes it.
+        let instance = id.clone();
         let exit = async move {
             let answer = read_owner_line(&mut reader).await?;
             if let Some(error) = answer.get("error") {
                 return Err(io::Error::other(format!("process exec failed: {error}")));
             }
+            log_missed_exit(&instance, &answer);
             match answer.get("exit_code") {
                 Some(serde_json::Value::Null) => Ok(super::exec_stream::ExecExit { code: None }),
                 Some(code) => code
@@ -810,6 +813,22 @@ impl ProcessControl {
     pub(crate) fn log_stem(&self, id: &InstanceId) -> io::Result<PathBuf> {
         Ok(self.directory(id)?.join("output"))
     }
+}
+
+/// Log that runc missed the exit of an exec in `id` and the process owner
+/// answered for it, when the owner's `answer` says so (#2881). One line each
+/// time, so a node's log shows how often its runc does it (#2897). Returns
+/// whether it did.
+fn log_missed_exit(id: &InstanceId, answer: &serde_json::Value) -> bool {
+    let missed =
+        answer.get(process_owner::exec::RUNC_MISSED_EXIT) == Some(&serde_json::Value::Bool(true));
+    if missed {
+        crate::diag!(
+            "bun: runc missed the exit of an exec in {id}; its owner answered with the \
+             command's own exit (runc#5208, #2881); runc 1.3.6 or 1.4.2 fixes it"
+        );
+    }
+    missed
 }
 
 /// Wait for `work`, running `report` once if it hasn't finished after
@@ -1169,6 +1188,24 @@ mod tests {
     use super::*;
     use std::io::{BufRead, Write};
     use std::os::unix::net::UnixListener;
+
+    /// #2897: Bun logs each exec runc missed the exit of, and only those.
+    #[test]
+    fn a_missed_exit_in_an_exec_answer_is_logged() {
+        let id = InstanceId("default__redis-0".to_string());
+        assert!(log_missed_exit(
+            &id,
+            &serde_json::json!({"output": "", "exit_code": 0, "runc_missed_exit": true})
+        ));
+        assert!(!log_missed_exit(
+            &id,
+            &serde_json::json!({"output": "", "exit_code": 0})
+        ));
+        assert!(!log_missed_exit(
+            &id,
+            &serde_json::json!({"exit_code": 0, "runc_missed_exit": false})
+        ));
+    }
 
     // Under a paused clock the timer below advances only when everything
     // else waits, so these show the order exactly, with no real sleeping.

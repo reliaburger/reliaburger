@@ -337,7 +337,7 @@ impl Execution {
                 OwnerPhase::Retired { exit_code } => serde_json::json!({"exit_code": exit_code}),
                 _ => serde_json::json!({"error": "exec command was interrupted"}),
             };
-            return self.queue_reply(response);
+            return self.queue_reply(with_missed_exit(response, &self.directory));
         }
         let response = match match record.phase {
             OwnerPhase::Retired {
@@ -350,7 +350,7 @@ impl Execution {
             }
             Err(error) => serde_json::json!({"error": error.to_string()}),
         };
-        self.queue_reply(response)
+        self.queue_reply(with_missed_exit(response, &self.directory))
     }
 
     fn poll(&mut self, parent_stopped: bool) -> io::Result<bool> {
@@ -401,6 +401,21 @@ impl Drop for Execution {
     fn drop(&mut self) {
         let _ = self.cancel();
     }
+}
+
+/// The key an exec's answer carries, `true`, when runc missed its command's
+/// exit and the helper answered for it (#2881), so Bun can log it (#2897).
+pub(crate) const RUNC_MISSED_EXIT: &str = "runc_missed_exit";
+
+/// Mark `response` when the helper that ran in `directory` answered for a
+/// command runc missed.
+fn with_missed_exit(mut response: serde_json::Value, directory: &Path) -> serde_json::Value {
+    if super::missed_exit::recorded(directory)
+        && let Some(object) = response.as_object_mut()
+    {
+        object.insert(RUNC_MISSED_EXIT.to_string(), serde_json::Value::Bool(true));
+    }
+    response
 }
 
 /// Join an exec's stdout and stderr into the text its caller gets: stdout,
@@ -693,6 +708,22 @@ pub(super) fn child_processes(pid: u32) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2897: an exec whose helper answered for a command runc missed says
+    /// so in its answer, for Bun to log; any other exec's answer is as it
+    /// was.
+    #[test]
+    fn an_answer_says_when_runc_missed_the_commands_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let answer = serde_json::json!({"output": "PONG\n", "exit_code": 0});
+        assert_eq!(with_missed_exit(answer.clone(), directory.path()), answer);
+
+        super::super::missed_exit::record(directory.path()).unwrap();
+        let marked = with_missed_exit(answer, directory.path());
+        assert_eq!(marked[RUNC_MISSED_EXIT], true);
+        assert_eq!(marked["exit_code"], 0);
+        assert_eq!(marked["output"], "PONG\n");
+    }
 
     /// A helper directory under `parent` holding `record`, as `launch`
     /// leaves one.

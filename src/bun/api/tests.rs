@@ -10311,7 +10311,53 @@ async fn version_endpoint_reports_the_build_commit() {
     );
     // relish picks each node's release artefact by this, not by its own host.
     assert_eq!(json["platform"], crate::upgrade::metadata::platform_key());
+    // The test node runs no runc.
+    assert!(json.get("runc_version").is_none(), "{json}");
     shutdown.cancel();
+}
+
+/// #2897: a runc node says which runc it runs, so `relish wtf` can name one
+/// that misses a fast exec's exit.
+#[tokio::test]
+async fn version_endpoint_reports_the_runc_a_runc_node_runs() {
+    async fn version_with(runtime: &str) -> serde_json::Value {
+        let capabilities = crate::bun::capabilities::StaticCapabilities {
+            container_runtime: runtime.to_string(),
+            runtime_version: Some("runc version 1.3.4".to_string()),
+            ..Default::default()
+        };
+        let (app, shutdown) = setup_with_auth_readiness_and_leases(
+            Vec::new(),
+            None,
+            crate::bun::readiness::ReadinessTracker::new(),
+            capabilities,
+            None,
+        )
+        .await;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/version")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        shutdown.cancel();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&body).unwrap()
+    }
+    assert_eq!(
+        version_with("runc").await["runc_version"],
+        "runc version 1.3.4"
+    );
+    assert_eq!(
+        version_with("runc+process").await["runc_version"],
+        "runc version 1.3.4"
+    );
+    // Another runtime's version line isn't runc's.
+    assert!(version_with("apple").await.get("runc_version").is_none());
 }
 
 #[tokio::test]

@@ -458,6 +458,7 @@ fn collect_builds(
                 binary_sha256: version.binary_sha256.clone(),
                 os_version: version.os_version.clone(),
                 os_update: version.os_update.clone(),
+                runc_version: version.runc_version.clone(),
             }),
             Err(error) => builder.unavailable(format!("node {}: {error}", node.node_id)),
         }
@@ -2021,6 +2022,7 @@ mod tests {
             binary_sha256: Some("aaaa".into()),
             os_version: None,
             os_update: Default::default(),
+            runc_version: Some("runc version 1.3.4".into()),
             platform: None,
             compatibility: None,
             node: None,
@@ -2050,6 +2052,7 @@ mod tests {
         assert_eq!(value.len(), 1);
         assert_eq!(value[0].node_id, "node-1");
         assert_eq!(value[0].commit.as_deref(), Some("3fcb1fd"));
+        assert_eq!(value[0].runc_version.as_deref(), Some("runc version 1.3.4"));
         assert!(reason.contains("node node-2"), "{reason}");
     }
 

@@ -135,6 +135,10 @@ pub struct BuildObservation {
     /// The node's OS update in progress, or how the last one ended.
     #[serde(default)]
     pub os_update: crate::os::rollout::OsUpdateState,
+    /// The first line of the node's `runc --version`; `None` on a node
+    /// without runc, or one too old to say (#2897).
+    #[serde(default)]
+    pub runc_version: Option<String>,
 }
 
 /// Current council composition and liveness.
