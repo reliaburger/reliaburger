@@ -1,6 +1,6 @@
 ---
 source: src/relish/wtf/diagnose.rs
-assertion_line: 4000
+assertion_line: 5319
 expression: report_rows(&report)
 ---
 CRITICAL [node-dead] node node-3 is Dead
@@ -13,7 +13,7 @@ OK [alerts] no relevant alerts are firing
 OK [backups] council backups are configured and the leader is exporting them
 OK [certificates] all observed certificates are currently valid with healthy automatic rotation
 OK [council] council quorum healthy (1/1)
-OK [cpu-throttling] no application accumulated throttled CPU time
+OK [cpu-throttling] no application was throttled in 25% or more of its CPU periods
 OK [crashloops] no instance restarted three times in 15 minutes
 OK [deploys] no deploy has been active for more than 15 minutes
 OK [disks] all observed storage domains are below 85% usage

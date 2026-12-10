@@ -116,7 +116,7 @@ a read-only token of its own, so an agent never holds admin credentials.
 - **A registry on every node:** Pickle stores, caches and builds OCI images inside the cluster.
 - **Metrics, logs and alerts:** scraped, captured and exported by the agent, with nothing else to install. Alerts are four built-in node rules for now ([#1773](https://github.com/reliaburger/reliaburger/issues/1773)).
 - **Batch jobs:** one-off jobs, cron, deploy hooks and task arrays of millions, beside your apps, in fresh or shared containers or as host commands with no isolation.
-- **Deploys and GitOps:** health-gated rolling deploys with rollback; blue-green, autoscaling and Git sync are [Beta](https://reliaburger.com/features#apps-blue-green-deploys), outside the release gate.
+- **Deploys and GitOps:** health-gated rolling deploys with rollback, and one-line changes without a manifest (`relish set env web POOL_SIZE=12`, which an agent proposes with `relish agent propose set-env`, and `relish apply -f -` from a pipe) *(0.3.6, not in 0.3.5)*; blue-green, autoscaling and Git sync are [Beta](https://reliaburger.com/features#apps-blue-green-deploys), outside the release gate.
 - **Policies and templates:** CEL rules that refuse, warn or fill in defaults, and typed templates instead of CRDs.
 - **Your own controllers:** an ordinary app with a scoped token, no operator SDK.
 - **Chaos as a command:** `relish fault` injects latency, partitions, kills and pressure, and cleans up after itself. A server install opts in first (a laptop cluster from `relish setup --quickstart` comes opted in), and every fault needs `--acknowledge`.

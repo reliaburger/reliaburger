@@ -266,7 +266,7 @@ CPU is the wrong signal for an inference server, which keeps its GPU busy whenev
 
 **Init containers:** Apps support init containers via an `[[app.web.init]]` block that runs before the main container starts, meant for database migrations, config generation, or dependency checks. Each init container runs its own `image` (or the app's, when it names none), trust-checked and pinned to a digest like the app's, with the app's environment (secrets decrypted) and the app's volume and config-file mounts.
 
-**Placement constraints:** Nodes carry labels (configured in `node.toml`). Apps can use `required` labels (hard constraints) and `preferred` labels (soft constraints) to control placement.
+**Placement constraints:** Nodes carry labels (configured in `node.toml`). Apps can use `required` labels (hard constraints) and `preferred` labels (soft constraints) to control placement. Among the nodes that qualify, an app's replicas go to the nodes running fewest of them, and then by default to the emptiest node, as Kubernetes does; `strategy = "pack"` prefers the fullest instead (0.3.6, [#2859](https://github.com/reliaburger/reliaburger/issues/2859)).
 
 ```toml
 [app.web]

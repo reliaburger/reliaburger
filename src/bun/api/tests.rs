@@ -474,6 +474,63 @@ pub(super) async fn setup_with_auth_leases_events_and_council(
     (app, shutdown)
 }
 
+/// [`setup_with_auth_leases_events_and_council`] with a deploy history,
+/// which `relish rollback` needs before it reads the council's targets.
+pub(super) async fn setup_with_council_and_deploy_history(
+    tokens: Vec<crate::sesame::types::ApiToken>,
+    council: Arc<crate::council::CouncilNode>,
+) -> (Router, CancellationToken) {
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let shutdown = CancellationToken::new();
+    let mut agent = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        cmd_rx,
+        shutdown.clone(),
+    );
+    tokio::spawn(async move {
+        agent.run().await;
+    });
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = tokens;
+    let app = router_with_upgrade(
+        cmd_tx,
+        None,
+        None,
+        Some(Arc::new(RwLock::new(
+            crate::bun::agent::DeployHistory::default(),
+        ))),
+        None,
+        None,
+        Some(council),
+        Some(store),
+        None,
+        None,
+        None,
+        None,
+        None,
+        9117,
+        None,
+        None,
+        None,
+        "default".to_string(),
+        None,
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        crate::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        crate::bun::capabilities::StaticCapabilities::default(),
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+        None,
+    );
+    (app, shutdown)
+}
+
 fn a_user_token(role: crate::sesame::types::ApiRole) -> (crate::sesame::types::ApiToken, String) {
     named_user_token("u", role)
 }

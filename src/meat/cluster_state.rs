@@ -154,6 +154,14 @@ pub struct ClusterStateCache {
     /// instance holds each. These stay held until the node stops the
     /// instance, whatever desired state says about its app now.
     reported_ports: HashMap<NodeId, HashMap<u16, AppId>>,
+    /// What each node's request-less instances would add if each asked for
+    /// the nominal request scoring counts them as (Kubernetes' "non-zero
+    /// requested"). Never part of `allocated`: it ranks nodes, and never
+    /// decides whether one has room (#2859).
+    nominal_topup: HashMap<NodeId, Resources>,
+    /// The committed instances already counted in `nominal_topup`, so
+    /// reserving one again doesn't count it twice.
+    nominal_counted: HashSet<(NodeId, AppId, u32)>,
 }
 
 impl ClusterStateCache {
@@ -166,6 +174,22 @@ impl ClusterStateCache {
             job_reservations: HashMap::new(),
             host_ports: HashMap::new(),
             reported_ports: HashMap::new(),
+            nominal_topup: HashMap::new(),
+            nominal_counted: HashSet::new(),
+        }
+    }
+
+    /// What `node_id`'s request-less instances add for scoring: the
+    /// nominal request each counts as, less what it asked for.
+    pub fn nominal_topup(&self, node_id: &NodeId) -> Resources {
+        self.nominal_topup.get(node_id).copied().unwrap_or_default()
+    }
+
+    fn add_nominal_topup(&mut self, node_id: &NodeId, request: &Resources) {
+        let topup = nominal_shortfall(request);
+        if topup != Resources::default() {
+            let entry = self.nominal_topup.entry(node_id.clone()).or_default();
+            *entry = entry.saturating_add(&topup);
         }
     }
 
@@ -348,7 +372,12 @@ impl ClusterStateCache {
             *node.app_replicas.entry(app_id.clone()).or_default() += 1;
         }
         self.accounted_instances
-            .insert(key, accounted.saturating_add(&missing));
+            .insert(key.clone(), accounted.saturating_add(&missing));
+        // Reported or not, a committed instance runs (or will) on the node,
+        // so spread counts it once.
+        if self.nominal_counted.insert(key) {
+            self.add_nominal_topup(node_id, &request);
+        }
     }
 
     /// Get a node's state.
@@ -374,11 +403,15 @@ impl ClusterStateCache {
         if let Some(node) = self.nodes.get_mut(node_id) {
             node.allocated = node.allocated.saturating_add(resources);
             *node.app_replicas.entry(app_id.clone()).or_default() += 1;
+            self.add_nominal_topup(node_id, resources);
         }
     }
 
     /// Release resources on a node, and one replica of the app.
     pub fn release(&mut self, node_id: &NodeId, app_id: &AppId, resources: &Resources) {
+        if let Some(topup) = self.nominal_topup.get_mut(node_id) {
+            *topup = topup.saturating_sub(&nominal_shortfall(resources));
+        }
         if let Some(node) = self.nodes.get_mut(node_id) {
             node.allocated = node.allocated.saturating_sub(resources);
             if let Some(count) = node.app_replicas.get_mut(app_id) {
@@ -406,6 +439,32 @@ impl ClusterStateCache {
     pub fn nodes(&self) -> impl Iterator<Item = &SchedulerNodeState> {
         self.nodes.values()
     }
+}
+
+/// The CPU a request-less instance counts as when nodes are scored, in
+/// millicores: Kubernetes' `DefaultMilliCPURequest` (#2859).
+pub const NOMINAL_CPU_MILLICORES: u64 = 100;
+
+/// The memory a request-less instance counts as when nodes are scored:
+/// Kubernetes' `DefaultMemoryRequest`, 200 MiB (#2859).
+pub const NOMINAL_MEMORY_BYTES: u64 = 200 * 1024 * 1024;
+
+/// What a request counts as when nodes are scored: a CPU or memory request
+/// of zero becomes the nominal one, so an app that states no requests still
+/// makes a node look busier. Admission and capacity never use this; they
+/// count what the app asked for.
+pub fn scoring_request(request: &Resources) -> Resources {
+    request.saturating_add(&nominal_shortfall(request))
+}
+
+/// The part of [`scoring_request`] the app didn't ask for.
+fn nominal_shortfall(request: &Resources) -> Resources {
+    let nominal = |asked: u64, nominal: u64| if asked == 0 { nominal } else { 0 };
+    Resources::new(
+        nominal(request.cpu_millicores, NOMINAL_CPU_MILLICORES),
+        nominal(request.memory_bytes, NOMINAL_MEMORY_BYTES),
+        0,
+    )
 }
 
 impl Default for ClusterStateCache {

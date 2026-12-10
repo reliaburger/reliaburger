@@ -5,6 +5,12 @@ expression: value
 {
   "command": "context",
   "data": {
+    "brief": {
+      "apps": "worker down (under replicated on node-1); web degraded, 1 of 3 (crash loop on node-1); batch stopped; every other app (1) running",
+      "unknown": [
+        "1 of 1 for reasons of their own, in `unknown`: disks"
+      ]
+    },
     "cluster": {
       "app": null,
       "collected_at": 2000000,
@@ -122,37 +128,37 @@ expression: value
           },
           {
             "mark": "problem",
-            "next": "relish wtf",
+            "next": null,
             "section": "council",
             "text": "unknown: not in this fixture"
           },
           {
             "mark": "problem",
-            "next": "relish wtf",
+            "next": null,
             "section": "gossip",
             "text": "unknown: not in this fixture"
           },
           {
             "mark": "problem",
-            "next": "relish wtf",
+            "next": null,
             "section": "versions",
             "text": "unknown: not in this fixture"
           },
           {
             "mark": "problem",
-            "next": "relish wtf",
+            "next": null,
             "section": "capacity",
             "text": "unknown: not in this fixture"
           },
           {
             "mark": "problem",
-            "next": "relish wtf",
+            "next": null,
             "section": "usage",
             "text": "unknown: not in this fixture"
           },
           {
             "mark": "problem",
-            "next": "relish apps --unhealthy",
+            "next": null,
             "section": "apps",
             "text": "4: 1 running, 1 degraded, 1 down, 1 stopped"
           },
@@ -170,19 +176,19 @@ expression: value
           },
           {
             "mark": "problem",
-            "next": "relish wtf",
+            "next": null,
             "section": "logs",
             "text": "unknown: not in this fixture"
           },
           {
             "mark": "note",
-            "next": "relish fault list",
+            "next": null,
             "section": "faults",
             "text": "1 active: delay on api (default), 4 m left"
           },
           {
             "mark": "problem",
-            "next": "relish wtf",
+            "next": null,
             "section": "alerts",
             "text": "1 firing: web error rate above 5%"
           },
@@ -194,13 +200,13 @@ expression: value
           },
           {
             "mark": "note",
-            "next": "relish lease list",
+            "next": null,
             "section": "agents",
             "text": "1 lease held: app:default/web by holmes"
           },
           {
             "mark": "problem",
-            "next": "relish wtf",
+            "next": null,
             "section": "wtf",
             "text": "1 critical, 4 warnings, 1 unknown: app web/default restarted repeatedly"
           }
@@ -334,12 +340,7 @@ expression: value
     {
       "read_only": true,
       "run": "relish agent logs web --tail 20",
-      "why": "the app's last lines, which usually say why it fails"
-    },
-    {
-      "read_only": true,
-      "run": "relish agent explain --restart web-0",
-      "why": "if the logs show no crash: the rule that restarted it, such as a failed health check"
+      "why": "only if `first_error` above doesn't say why: the app's last lines"
     },
     {
       "read_only": true,
@@ -349,7 +350,7 @@ expression: value
     {
       "read_only": true,
       "run": "relish fault list",
-      "why": "every active fault, beyond the ones that expire soonest"
+      "why": "every active fault and who injected it: what you see may be a drill"
     },
     {
       "read_only": true,

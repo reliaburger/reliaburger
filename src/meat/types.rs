@@ -190,6 +190,39 @@ impl NodeCapacity {
     }
 }
 
+/// Which nodes the scheduler prefers for an app, from `[app.NAME.placement]
+/// strategy`: the emptiest (`"spread"`, the default) or the fullest
+/// (`"pack"`). Either way one app's replicas go to the nodes running fewest
+/// of them first (#2859).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlacementStrategy {
+    /// Prefer the node least used after placement, as Kubernetes'
+    /// `LeastAllocated` does.
+    #[default]
+    Spread,
+    /// Prefer the node most used after placement, leaving others empty for
+    /// big workloads.
+    Pack,
+}
+
+impl PlacementStrategy {
+    /// Whether this is the default, so a spec that doesn't set it doesn't
+    /// write it.
+    pub fn is_spread(&self) -> bool {
+        *self == Self::Spread
+    }
+}
+
+impl fmt::Display for PlacementStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Spread => "spread",
+            Self::Pack => "pack",
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SchedulingDecision
 // ---------------------------------------------------------------------------

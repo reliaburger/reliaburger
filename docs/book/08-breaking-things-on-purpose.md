@@ -122,6 +122,24 @@ The reason gets a cap, 256 characters, because it now rides in every fault listi
 
 `a_fault_keeps_its_start_and_reason_after_the_events_ring_wraps` is the test the whole change exists for. It injects a fault, records 1,025 more events so the injection falls off the ring, checks that it has, and then reads the fault list and finds the start time, duration, reason and namespace still there.
 
+### The fault on the app it hurts
+
+A fault list that answers "when and why" is only useful to someone who thinks to read it. Back at three in the morning, the agent asked about slow checkout runs `relish wtf --app checkout`, because the scoped diagnosis of the slow app is where anyone looks first. And until 0.3.6 that diagnosis never mentioned a fault at all. `diagnose` ran `check_faults` only `if inputs.app.is_none()`, alongside the cluster-wide checks such as the council and the disks, so `--app` hid the one thing that explained the symptom (#2841). The unscoped `wtf` did report it, as a cluster-wide `active-faults` warning, "what you see may be a drill", and left the reader to connect fault 4 to the app it was slowing (#2842).
+
+The fix has two halves. First, `check_faults` moved out of the unscoped block and runs for every diagnosis, keeping, under `--app web`, the faults whose target or `--from` caller is `web` in `web`'s namespace. Scope only filters: a kill on an unrelated app stays out. Second, each app a fault acts on gets a finding of its own, `fault-on-app`, in one sentence a person can read aloud:
+
+```text
+calls from web to api are delayed 300 ms by fault 4, injected by dana at 2026-12-09T07:00:00Z, for 30 m (20 m left)
+```
+
+A delay from `web` to `api` lands on both apps, since the caller sees the slowness and the target is where it was injected. The caller isn't a field of the fault summary; it's part of the fault type Smoker prints, `delay 300ms from web`, so `collect.rs` reads it back with `rsplit_once(" from ")`, and only for a `delay` or a `partition`, the two faults `--from` applies to. `council-partition from node-1,node-2` also has a "from", and its "source" is a list of nodes. Matching on the kind first keeps that out.
+
+Where the app also has a symptom finding, the fault becomes its `cause`, exactly the way a dead node became the cause of the apps it stranded in Chapter 19. A second pass, `relate_to_faults` in `src/relish/wtf/causes.rs`, runs after the checks. It only links what the fault could have done: a `kill` explains a crash loop, missing replicas or no backends; a `cpu` fault explains throttling; any fault explains an alert. A delay doesn't make an app unschedulable, so an unschedulable app keeps no cause, and a finding a dead node already explains keeps the node. The table of which fault explains what is a `match` on the fault's first word returning a `&'static [&'static str]`: a slice of string literals that lives for the whole program, so the function can hand it out without allocating.
+
+The reason stays out of those sentences. Whoever injected the fault wrote it, and a finding's title is something an agent reads as the cluster's own words. So the reason travels in the fault evidence and in `relish agent context`'s faults, wrapped as untrusted text with origin `fault_reason`, and the `relish status` line, which a person reads, quotes it.
+
+The tests are the issues' own: `a_scoped_diagnosis_keeps_the_faults_on_its_app_and_its_calls` injects a delay from `web` to `api` and a kill on `billing`, and checks `--app web` reports the first and not the second; `a_kill_on_api_is_the_cause_of_its_crash_loop` checks the crash loop names `fault-on-app` as its cause; `a_fault_names_no_cause_it_cant_explain` checks the delay leaves an unschedulable app alone.
+
 ## Process faults: the easy ones
 
 The simplest faults are process signals.

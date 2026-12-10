@@ -209,6 +209,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/delete/{app}/{namespace}", Deployer, App(DEPLOY)),
     gated(Post, "/v1/release/{app}/{namespace}", Deployer, App(DEPLOY)),
     gated(Post, "/v1/scale/{app}/{namespace}", Deployer, App(SCALE)),
+    // New env means new instances: a deploy (#2858).
+    gated(Post, "/v1/env/{app}/{namespace}", Deployer, App(DEPLOY)),
     gated(Get, "/v1/logs/{app}/{namespace}", AnyToken, App(LOGS)),
     gated(
         Get,
@@ -830,6 +832,7 @@ mod tests {
         include_str!("api/ca.rs"),
         include_str!("api/deploys.rs"),
         include_str!("api/discovery.rs"),
+        include_str!("api/env.rs"),
         include_str!("api/exec_session.rs"),
         include_str!("api/export.rs"),
         include_str!("api/faults.rs"),

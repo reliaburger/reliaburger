@@ -170,7 +170,7 @@ const REFUSED_VALUES: &[(&str, &str, &str, &str)] = &[(
     "kind",
     "apply",
     "reads a local file, so relish mcp doesn't offer it; propose scale, rollback, stop, \
-     delete, restart, cancel-deploy or clear-fault, or run `relish agent propose apply` \
+     delete, restart, cancel-deploy, set-env or clear-fault, or run `relish agent propose apply` \
      yourself",
 )];
 

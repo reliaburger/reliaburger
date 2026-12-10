@@ -638,6 +638,15 @@ pub struct FaultBrief {
     pub namespace: Option<String>,
     /// Seconds until it expires.
     pub remaining_seconds: u64,
+    /// When it started, in Unix seconds (#2843).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_unix_secs: Option<u64>,
+    /// How long it was asked to run, in seconds; zero for a kill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    /// Why it was injected: `--reason`, or a scenario step's description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Alerts firing now.
@@ -2496,6 +2505,9 @@ mod tests {
                 target: format!("svc-{index}"),
                 namespace: Some("default".to_string()),
                 remaining_seconds: 100 - index,
+                started_at_unix_secs: None,
+                duration_secs: None,
+                reason: None,
             })
             .collect();
         inputs.shares[1].alerts = (0..7).map(|index| format!("alert-{index}")).collect();
@@ -2506,6 +2518,33 @@ mod tests {
         assert_eq!(faults.soonest[0].target, "svc-7");
         let alerts = summary.alerts.value.unwrap();
         assert_eq!((alerts.firing, alerts.first.len()), (7, SUMMARY_LIST_MAX));
+    }
+
+    /// #2843: the faults line, which `relish status`, the TUI and the
+    /// dashboard all draw, says when the fault started, for how long and
+    /// why.
+    #[test]
+    fn the_faults_line_says_when_a_fault_started_for_how_long_and_why() {
+        let mut inputs = healthy();
+        inputs.shares[0].faults = vec![FaultBrief {
+            kind: "delay 300ms from web".to_string(),
+            target: "api".to_string(),
+            namespace: Some("shop".to_string()),
+            remaining_seconds: 20 * 60,
+            started_at_unix_secs: Some(NOW_MS / 1000 - 10 * 60),
+            duration_secs: Some(30 * 60),
+            reason: Some("game day".to_string()),
+        }];
+        let summary = assemble(&inputs);
+        let line = verdict::section_lines(&summary)
+            .into_iter()
+            .find(|line| line.section == "faults")
+            .unwrap();
+        assert_eq!(
+            line.text,
+            "1 active: delay 300ms from web on api (shop), started 10 m ago for 30 m, 20 m left \
+             (\"game day\")"
+        );
     }
 
     // -- agents -----------------------------------------------------------
@@ -2608,6 +2647,8 @@ mod tests {
             of: None,
             fault: None,
             node: None,
+            set: Default::default(),
+            unset: Vec::new(),
             reason: "p99 over the SLO".to_string(),
             ttl_seconds: None,
             idempotency_key: None,

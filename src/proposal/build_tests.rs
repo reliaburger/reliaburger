@@ -64,6 +64,8 @@ fn request(kind: RequestKind, app: Option<&str>) -> ProposalRequest {
         of: None,
         fault: None,
         node: None,
+        set: Default::default(),
+        unset: Vec::new(),
         reason: "because".to_string(),
         ttl_seconds: None,
         idempotency_key: None,

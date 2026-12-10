@@ -243,7 +243,7 @@ so that text never sits loose in `data`. It always arrives wrapped:
 ```
 
 `origin` says who wrote it: `workload_log`, `event_message`, `probe_body`,
-`release_metadata`, `github_issue`, `lease_purpose` or `proposal_reason`. Before printing, `relish` strips ANSI
+`release_metadata`, `github_issue`, `lease_purpose`, `proposal_reason` or `fault_reason`. Before printing, `relish` strips ANSI
 escapes and control characters (tabs stay), redacts anything shaped like a
 secret (`rbrg_` tokens, `ENC[AGE:…]` values, age identities, PEM private
 keys, passwords in URLs, JWTs, and the value after any key that names a
@@ -353,19 +353,20 @@ with `context`, the way you'd start with `relish status`:
 relish agent context
 ```
 
-`data` has `relish status`'s screen (`status`: its `verdict`, its `lines`
-and the summary's `apps` section), `wtf`'s findings in one line each
-(`critical`, `warnings`), the checks it couldn't make (`unknown`), the
-Smoker `faults` (how many are `active`, and the ten that expire soonest,
-each with who injected it), the `leases` held now, the open
-`proposals` and the newest cluster events (`timeline`, newest
-first, each message in an `untrusted` object). `--events` sets how many
-events, 10 by default and at most 200.
+`data` has `relish status`'s screen (`status`: `verdict`, `lines` and the
+summary's `apps`), `wtf`'s findings in one line each (`critical`,
+`warnings`), the checks it couldn't make (`unknown`), the Smoker `faults`
+(the `active` count and the ten that expire soonest, each with who injected
+it, when, for how long and why), `leases`, open `proposals` and the newest
+events (`timeline`, messages `untrusted`; `--events`, 10 by default, at
+most 200).
 
 Findings name their `nodes`, and a crash loop its app's `first_error`
 line (inside `untrusted`). `next` starts with the command that usually
 finishes the job, such as `relish agent logs web --tail 20`; `explain`
-comes last.
+comes last. `brief` comes first: `apps` names every app that isn't
+running, then "every other app (N) running"; with `causes`, `next` only
+confirms.
 
 `status` and `apps` have a `source`: `complete`, `partial` (some nodes
 didn't answer; counts are lower bounds) or `missing` (`value` is `null`,
@@ -418,8 +419,8 @@ read-only token too:
 relish agent spec payments --namespace shop
 ```
 
-Every env value reads `[redacted]` (a provider reference stays), and
-`data.redacted` lists every field left out.
+Plain values show; secret ones (by name or shape) read `[redacted]`,
+listed in `data.redacted`.
 
 ## Taking turns: leases
 
@@ -446,13 +447,13 @@ relish agent propose scale web --namespace shop --replicas 5 --reason "p99 over 
 ```
 
 Also `apply FILE`, `rollback`, `stop`, `delete`, `restart APP` (replaces
-every instance through its health checks; can't be undone),
-`cancel-deploy APP` (back to the last spec that finished rolling out) and
-`clear-fault ID` (a Smoker fault on an app, from `relish fault list`, with
-`--node` if two nodes hold that id; can't be undone). `--dry-run` stores
-nothing. The cluster writes the summary, diff, blast radius and `undo`
-command; for instances it starts, the blast radius has the scheduler's
-forecast (`new_nodes_forecast`, and `unplaced_forecast` it can't place).
+every instance, health-checked; can't be undone), `cancel-deploy APP` (back
+to the last released spec), `set-env APP KEY=VALUE... [--unset KEY]` (as
+`relish set env`; secrets read `(secret)`) and `clear-fault ID` (an app's
+Smoker fault from `relish fault list`, `--node` if two nodes hold that id;
+can't be undone). `--dry-run` stores nothing. The cluster writes the
+summary, diff, blast radius and `undo`; it forecasts where new instances go
+(`new_nodes_forecast`, `unplaced_forecast`).
 Proposing leases each app until it's decided. `stale`: the app changed, or
 the blast radius grew (a new node) before approval; propose again.
 `guardrail` (exit `4`): a policy refused it. A policy may

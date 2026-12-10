@@ -32,6 +32,7 @@ fn input(kind: &str, namespace: &str, author_kind: &str) -> PolicyInput {
             reversibility: "exact".to_string(),
             fields: vec!["replicas".to_string()],
             images: vec!["web:1.4".to_string()],
+            host_access: false,
         },
         author: AuthorFacts {
             name: "holmes".to_string(),

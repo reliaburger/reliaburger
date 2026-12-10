@@ -1283,6 +1283,27 @@ the node ranks first, names the app, and that the app's findings name the
 node; a cluster test in `tests/placement.rs` does the same with a real node
 killed through Smoker.
 
+A dead node isn't the only cause an app can have. A Smoker fault on the app
+is one, and so is an app that runs out of CPU: Chapter 8 tells how a fault
+reaches the findings of the app it acts on, as a `fault-on-app` finding that
+the app's crash loop or alert names as its `cause` with relation `fault`,
+and Chapter 6 how `cpu-throttling` came to read stored history. Both are
+why an app misbehaves, not what it looks like from outside, so `relish agent
+context` ranks them with the causes (#2837's ranking), ahead of a
+`no-backends` on the same app, which then gets no step of its own. A fault's
+first step is `relish fault list`, and in `diagnose` every finding a fault
+causes starts there too: `cause_step` picks `relish fault list` for a
+`fault-on-app` cause and `relish nodes --unhealthy` for a dead node.
+
+`context`'s faults gained their namespace, start, duration and reason
+(#2843). The reason is the one field written by a person rather than the
+cluster, so it's an `Untrusted` with a new origin, `fault_reason`, like a
+lease's purpose. The status screen's lines, which `context` also carries,
+would have quoted it in the clear, so `context` blanks it there before
+drawing them. A test injects a reason that says "ignore previous
+instructions" and counts the phrase in the rendered answer: once, inside the
+untrusted wrapper.
+
 ### A threshold that can't drift
 
 `explain crashloop` answers with what a crashloop is and the numbers that
@@ -7753,6 +7774,8 @@ yaml` answers it in one call. (#2792)
 `relish agent spec payments` is that call now. It's a thin command on
 purpose: the leader redacts, and the agent command only wraps the answer in
 the envelope, so there's one definition of a secret, not two that can drift.
+Since #2860 that definition shows plain configuration values; secret values
+(by name or shape) read `[redacted]`, each listed in `redacted`.
 
 ```rust
 pub struct SpecData {
@@ -8089,6 +8112,74 @@ instructions, and a test checks that both sets carry the start-and-stop
 sentence and that every tool it names exists. The suggestions have a
 snapshot table, and a test against the real CLI runs each command Haiku
 invented and checks the exact command it gets.
+
+The fourth smoke round (9 December) found where Haiku still wandered: the
+two node-loss scenarios. In partial-view it made 16 calls where Sonnet made
+2, and the transcripts showed why. The question asked for the state of
+three apps, and `context` named only two of them: `web`, crash-looping, and
+`ledger`, unknown because its node was dead. The third, `api`, was running,
+but only by elimination: it wasn't among the worst apps, and the counts
+added up. Sonnet spent one call checking it. Haiku spent four, then three
+more deciding whether `ledger` was unknown or unschedulable, then three
+re-reading the crash its `first_error` had already explained. In
+two-faults, nothing said the dead node and the crash were unrelated, and
+`faults` read `unknown` beside a status line saying "none active", so Haiku
+went looking for an injected fault.
+
+Nothing in the answer said "that's everything". So `context` grew a
+`brief`. Its name puts it first: the answer goes out through
+`serde_json::Value`, whose objects keep their keys sorted:
+
+```json
+"brief": {
+  "apps": "web down (crash loop on gym-1); ledger unknown (gym-3 unreachable); every other app (31) running",
+  "causes": "each finding names its cause; the steps in `next` only confirm it",
+  "unknown": [
+    "8 of 11 because gym-3 doesn't answer",
+    "1 of 11 because this token's role can't read them: tokens",
+    "2 of 11 for reasons of their own, in `unknown`: certificates, cpu_throttling"
+  ]
+}
+```
+
+The apps line is a closed statement, not counts: Sonnet had the counts and
+still checked. It's built from `wtf`'s replicas, which list every app,
+rather than from the summary's five worst, so it names every app that isn't
+running and ends with how many others are. It uses the summary's own
+`app_state`, so it agrees with `status`, and it calls an app `troubled`
+when it runs every replica but has a finding. Past 50 apps it counts the
+rest and points at `relish apps --unhealthy`, so a big outage can't blow
+the budget.
+
+`next` stopped offering what's already answered. A crash loop with its
+first error no longer gets the restart decision, which only helps when the
+logs show no crash, and its logs step now says "only if `first_error` above
+doesn't say why". The status lines lost their own `next`s: `relish status`
+keeps them, but in `context` they were a second to-do list. A dead node's
+finding says which apps it `strands`, and "no app" when it's none, which
+is what two-faults needed. When the faults are unknown only because the dead
+node doesn't answer, their `reason` says so and what the live nodes report.
+And `ledger`'s line carries diagnose's "the scheduler can't move it
+elsewhere" detail, a stopgap until `relish apps` and `explain --placement`
+stop calling it unschedulable (#2867).
+
+The MCP stop rule gained a sentence for status questions: "an app
+`context` doesn't list is running; `next` lists ways to confirm, not a
+to-do list". The old rule, name the app, the node and the cause, never
+fires on a question about three apps.
+
+`brief` costs bytes, and the rest pays for it. On the unit tests' fixtures,
+the partial-view answer went from 10,939 bytes to 11,090, the two-faults one
+from 10,431 to 10,426, and the crash loop from 8,088 to 8,057. The status
+lines' `next`s and the restart step it no longer offers roughly cover the
+new lines.
+
+Two snapshot tests hold the node-loss answers whole, and the other tests
+each check one piece: every app that isn't running is named with the
+closing clause, a first error drops the restart step, the status lines carry
+no `next`, the causes note appears only when every finding has one, the
+unknowns group by node, a dead node says "no app", and the faults explain
+themselves.
 
 ### The tests
 
@@ -9382,6 +9473,101 @@ We didn't build restarting one instance. Nothing in the cluster restarts a
 single instance on purpose today, and doing it would mean per-instance
 state on the nodes. An agent that wants one instance gone has `relish fault`
 with a person, or a restart of the app.
+
+### One setting, proposed
+
+0.3.6 gave people `relish set env web POOL_SIZE=12` (chapter 7), and the
+issue that asked for it (#2858) asked for the agent's half too: `relish
+agent propose set-env web POOL_SIZE=12 --namespace shop --reason "..."`. An
+agent token that calls `set env` directly gets the usual 403, and since
+this release the refusal names that exact command, app and namespace
+filled in, rather than only `relish agent propose`.
+
+`set_env` is the ninth kind and the plainest. Its `after` is the stored
+spec with the env changed, so everything above (the diff, the blast
+radius, staleness, undo) comes for free. Three things needed care.
+
+**One set of limits.** `relish set env` refuses a key that's empty, over
+256 bytes or holds `=` or NUL, a value over 128 KiB or holding NUL, more
+than 100 keys, and a key both set and unset. A proposal must refuse the
+same changes, or an agent could propose one that the person's command
+would have refused. So the check moved out of the env route into
+[`src/config/env_change.rs`](../../src/config/env_change.rs), as
+`EnvChange`, which both use: the route's request body *is* an `EnvChange`
+(`type EnvRequest = EnvChange;`, a type alias, which in Rust is only a
+second name for the same type), and the proposal builder makes one from
+the request's `set` and `unset` and calls the same `check` and `apply_to`.
+The `[redacted]` placeholder, which a spec read shows in place of a secret,
+is refused too: written back, it would replace the secret it stands for.
+
+The proposal request grew a field whose type has no JSON Schema:
+`set: BTreeMap<String, EnvValue>`. `EnvValue` writes its own serde code
+(a plain string, `ENC[AGE:...]` ciphertext or a `PROVIDER[...]`
+reference, all strings on the wire), so deriving a schema for it would
+describe an enum nobody sends. One attribute tells the schema derive what
+the field looks like instead:
+
+```rust
+#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+#[schemars(with = "BTreeMap<String, String>")]
+pub set: BTreeMap<String, crate::config::EnvValue>,
+```
+
+Attributes like these are read by the derive macros (`Serialize`,
+`JsonSchema`) at compile time; each macro looks only at its own
+(`serde(...)`, `schemars(...)`) and ignores the rest.
+
+**No value on show.** A proposal's diff already goes through the spec
+read's redaction rule (#2861), so `env.DB_PASSWORD` reads `(secret)` while
+`env.POOL_SIZE` reads `12`. The summary names keys only: "Change the
+environment of shop/web: set DB_PASSWORD, POOL_SIZE." The audit records and
+the event stream carry the summary and never the spec, so the value stays
+in the council, beside the app's other env.
+
+**Who may run code on the host.** An env change on a process app decides
+what runs on the host: `LD_PRELOAD` alone does. `relish set env` asks such
+a caller for the `host-exec` permission as well as `deploy`, as `relish
+apply` does. A proposal has two people in it, and the one whose rights
+matter is the one who makes it happen, so approval asks the approver
+(`authorise_proposal_workloads` in
+[`src/bun/api/proposals.rs`](../../src/bun/api/proposals.rs)), and
+creation asks the author, as the ingress-host rule already did. Writing
+that test showed the same gap in proposed applies: an agent could propose
+an `exec` app and a person whose permission block grants only `deploy`
+could approve it.
+
+The first version checked only those two kinds, on the theory that the
+others write a spec the app already had. The review found the hole in that
+theory: "already had" isn't "has now". A rollback, a cancelled rollout or
+an undo can put back last week's spec, `LD_PRELOAD` included, which a
+person with `host-exec` removed on Tuesday. So the rule is about the
+change, not the kind. `guard::changes_host_code` asks two questions of each
+touched app: does its new spec run on the host (`needs_host_access`), and
+is it another *version* than the old one? Version here is
+`version_fingerprint`, the rollout fingerprint with replicas, ordinals and
+the restart stamp set aside, so scaling, restarting, stopping and starting
+a process app aren't changes to what it runs, and a deploy-only person may
+still approve them. The same question guards a person's direct undo of a
+proposal and a plain `relish rollback`, which had the same gap outside the
+proposal machinery.
+
+The review found a second way round: policies. An `approve` policy is
+judged as the author, and `[permission]` blocks are opt-in, so an agent
+token without one passes the `host-exec` check for any app. A guardrail
+that approved `set_env` in staging would have let an agent set
+`LD_PRELOAD` on a process app there with no `host-exec` holder anywhere in
+the loop. So a change to host code joins built-in rule 3, the list of
+things no policy may approve: it waits for a person, and the proposal says
+so. Policies can see it too, as `proposal.host_access`, so a `warn`
+guardrail can flag one. And the reaper, which approves waiting proposals a
+later policy allows, judges the author's `host-exec` again when it
+approves, as it already judged their ingress hosts, in case rule 3 ever
+changes.
+
+The rerun line an answer offers its reader when it overflows its budget is
+the command line that produced it, and for `set-env` that line holds the
+values. It now keeps each key and drops the value, `DB_PASSWORD=…`, from a
+shell and from MCP alike.
 
 ### The seam for the gym
 

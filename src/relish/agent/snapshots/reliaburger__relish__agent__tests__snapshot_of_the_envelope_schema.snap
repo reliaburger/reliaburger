@@ -512,6 +512,11 @@ expression: "schema_of::<Envelope<Value>>()"
           "const": "proposal_reason",
           "description": "A proposal's reason (#1682).",
           "type": "string"
+        },
+        {
+          "const": "fault_reason",
+          "description": "A Smoker fault's `--reason` (#2843).",
+          "type": "string"
         }
       ]
     },

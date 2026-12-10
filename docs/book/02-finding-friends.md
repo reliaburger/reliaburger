@@ -2359,12 +2359,14 @@ An app with neither `exec` nor `script` runs an image (or, with only a `command`
 
 | Dimension | Weight | Logic |
 |-----------|--------|-------|
-| Bin-packing | 50 | Prefer nodes fuller in CPU and memory, evenly (maximise density) |
+| Fit | 50 | Prefer nodes emptier in CPU and memory after placement, evenly (spread, the default); with `strategy = "pack"`, fuller ones |
 | Preferred labels | 20 | Prefer nodes matching soft constraints |
 | Image locality | 15 | Prefer nodes with cached images (Phase 5) |
 | Stability | 5 | Prefer longer-running nodes |
 
 These are points, not percentages. Image locality is wired into scoring, but nodes don't report their cached images to the leader yet, so in a live cluster it currently scores zero everywhere (#1214). Stability isn't a reported uptime either: the leader counts from when its own gossip table first saw the node, so a leader restart or failover makes every node look new again.
+
+Until 0.3.6 the fit row was bin-packing, always: prefer the fuller node. We come back to why that changed below.
 
 Spread used to be a weight too, and it took two bugs to get it out of the table. At 10 points against bin-packing's 50, the bin-packer put every replica of an app on one node, which defeats the point of having replicas. At 60 points, scored as "runs this app or doesn't", it beat bin-packing for a node with no replica at all, but once every candidate ran one, bin-packing chose again. Lose one node of three running four replicas and both survivors run the app, so the busier one took both replacements: three replicas on one node, one on the other. No weight fixes that for good, because the next dimension someone adds can outvote it. So the replica count is the first sort key and the weighted score only breaks ties:
 
@@ -2390,6 +2392,59 @@ let score = match (cpu, memory) {
 `cpu` and `memory` are each node's utilisation after the placement, in percent, or `None` when the node reports none of that resource (`checked_div` returns `None` rather than panicking on a zero divisor). The score is their average less a tenth of the gap between them. A node at 90% CPU and 30% memory averages 60 but scores 54; a node at 60% of both scores 60. The lopsided one would strand its memory, because nothing can use memory without CPU to run on.
 
 A few Rust details. `match` on a tuple lets us handle all four combinations of present and absent in one place, and the compiler refuses to build it if we miss one. The `|` in `(Some(only), None) | (None, Some(only))` is an or-pattern: both arms bind `only`, so they share one body. `abs_diff` gives the distance between two unsigned numbers without the underflow that `cpu - memory` would hit when memory is bigger (in debug builds that's a panic, in release a wrap to a huge number). `saturating_sub` stops at zero for the same reason. And the whole thing is integers: a float score could round differently on another machine and break a tie the other way, and determinism is the point of the tiebreak.
+
+#### Spread by default (0.3.6)
+
+For most of the project the fit row said "prefer the fuller node". The design doc called it "bin-packing first": pack apps onto as few nodes as possible, and the others stay empty for a big workload. That's a real benefit, and Nomad and Borg both offer it. It also rests on an assumption, that requests tell the scheduler how busy a node is.
+
+They often don't. An app that states no `cpu` or `memory` requests zero of it, and a zero request never makes a node look fuller. In December 2026 the "slow under load" benchmark ran the same shop on a three-node Reliaburger lab and on k3s (#2859). Its BusyBox fleet states no requests. On Reliaburger every fleet app went to node 1: the nodes looked equal, so the lowest node id won, and after that node 1 was the fullest by the only measure the scheduler had. The shop's database, which does ask for 500m, then went to the fullest node, node 1 again. k3s spread the same workload over its three nodes, and under load our packed node starved the staging app the benchmark measures. The soak had shown the same thing for months without anyone calling it a bug: the busiest node took every fresh one-replica app (more on that in chapter 15).
+
+Kubernetes avoids it in two ways, and we copied both. Its default scoring, `LeastAllocated`, prefers the node with the most free room after placement. And for scoring only, it counts a pod with no requests as 100 millicores and 200 MiB. The maintainer's call, on 9 December 2026, was "Spread by default". Packing stays, as an opt-in per app:
+
+```toml
+[app.batch-cache.placement]
+strategy = "pack"   # the default is "spread"
+```
+
+The strategy is an enum, not a string, and serde maps the TOML word onto a variant:
+
+```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlacementStrategy {
+    #[default]
+    Spread,
+    Pack,
+}
+```
+
+`#[derive(Default)]` on an enum needs to know which variant is the default, and `#[default]` marks it. In `PlacementSpec` the field is `#[serde(default, skip_serializing_if = "PlacementStrategy::is_spread")]`: a config that doesn't mention it gets `Spread`, and a spec that never set it encodes exactly as it did before the field existed. `strategy = "fill"` is refused when the config is parsed, as every unknown value of an enum is.
+
+The score itself changed by one closure:
+
+```rust
+let fullness = |used: u64| match strategy {
+    PlacementStrategy::Spread => BASIS_POINTS - used,
+    PlacementStrategy::Pack => used,
+};
+let score = match (cpu, memory) {
+    (Some(cpu), Some(memory)) => {
+        fullness((cpu + memory) / 2).saturating_sub(cpu.abs_diff(memory) / 10)
+    }
+    (Some(only), None) | (None, Some(only)) => fullness(only),
+    (None, None) => BASIS_POINTS / 2,
+};
+```
+
+`fullness` is a closure that captures `strategy` from the enclosing function by reference; Python would write it as a nested function, Go as a function literal. `BASIS_POINTS - used` can't underflow because `utilisation_after` caps every utilisation at `BASIS_POINTS`, 10,000.
+
+Basis points, hundredths of a percent, came out of review. The first version of this change kept whole percentages, as the bin-packer had used, and its tests ran on 4-core nodes. The Studio's reviewer simulated bigger ones. On a 64-core, 256 GiB node a nominal request is 0.16% of the CPU and 0.08% of the memory, so the next app's percentage didn't move until about twelve apps had landed, and the total was also divided by 100 before nodes were compared. Every node tied, and the lowest node id took all twelve: the bug we were fixing, back again on bigger machines. So the fit is now in basis points, and `score_nodes` sorts on `ScoreParts::rank`, the weighted sum before any division. The 0-90 total survives only for `relish agent explain`, where people read it. Both strategies keep the imbalance penalty, so a lopsided node still loses to a balanced one.
+
+The nominal request needed more than the closure. `scoring_request` turns a zero CPU request into 100m and a zero memory request into 200 MiB for the app being placed. But the node's side has to count the same way, or ten request-less apps on node 1 still leave it looking empty. So `ClusterStateCache` keeps a separate `nominal_topup` per node, what its request-less instances would add at the nominal size. `reserve` adds to it for each placement in the pass, and `reserve_committed_instance` adds once for each committed instance, remembering which ones it has counted in a `HashSet` so a second reservation of the same instance doesn't count twice. It is never added to `allocated`. Admission and the capacity filter still count what the app asked for, zero, so a request-less app that fitted a full node before still fits it now. Only the ranking changed.
+
+What stayed: the replica count of the app is still the first sort key, so one app's replicas spread under either strategy, and the lowest node id still breaks the last tie. The uptime bonus stayed too. It's worth at most five points, a lab's nodes boot minutes apart, and it still keeps a freshly joined node from taking everything while it catches up. Daemon sets aren't scored, and jobs never pass through this scorer: the task-array leader already hands chunks to the node holding the fewest.
+
+The tests came first. `request_less_apps_spread_over_equal_nodes` places twelve apps with no requests on three equal nodes and checks no node takes more than five; before the change node 1 took all twelve. `a_database_after_the_fleet_goes_to_an_emptiest_node` is the benchmark's second half. `committed_request_less_instances_count_towards_spread` covers the leader's pass, which reserves what's already committed before it places anything. `a_request_less_app_is_admitted_onto_a_full_node` checks the nominal request never refuses anything. The three tests that pinned packing (`pack_prefers_fuller_nodes`, `memory_heavy_app_packs_onto_the_memory_full_node` and `schedule_with_pack_bin_packs_onto_fuller_node`) now set `strategy = "pack"` and pass as before.
 
 **Phase 3: Select.** Pick the first node in that order. Ties end at `NodeId` (alphabetical), which gives us deterministic results. The same inputs always produce the same placement. This matters for debugging and for the property-based tests.
 

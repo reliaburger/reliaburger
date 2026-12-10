@@ -63,6 +63,12 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
         Operation,
     ),
     audited(Post, "/v1/scale/{app}/{namespace}", "app.scaled", Operation),
+    audited(
+        Post,
+        "/v1/env/{app}/{namespace}",
+        "app.env_changed",
+        Operation,
+    ),
     audited(Post, "/v1/exec/{app}/{namespace}", "app.exec", Operation),
     // One record per tunnelled connection, when its WebSocket opens.
     audited(
